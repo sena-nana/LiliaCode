@@ -641,8 +641,8 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                             let display_tools: Vec<String> =
                                 tools.iter().take(12).cloned().collect();
                             let overflow = tools.len().saturating_sub(display_tools.len());
-                            widget(super::horizontal_scroll_strip("MCP 工具列表")).children(
-                                widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).with(
+                            widget(super::horizontal_scroll_strip("MCP 工具列表"))
+                                .children(widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).with(
                                     move |container| {
                                         for name in display_tools {
                                             container.add(tag(name));
@@ -651,9 +651,8 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                             container.add(tag(format!("+{overflow} 个工具")));
                                         }
                                     },
-                                ),
-                            )
-                            .into_any()
+                                ))
+                                .into_any()
                         },
                     ),
                     dynamic(
@@ -679,8 +678,8 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                 prompts.iter().take(max_items).cloned().collect();
                             let hidden = resources.len().saturating_sub(res_slice.len())
                                 + prompts.len().saturating_sub(prompt_slice.len());
-                            widget(super::horizontal_scroll_strip("MCP 资源与提示")).children(
-                                widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).with(
+                            widget(super::horizontal_scroll_strip("MCP 资源与提示"))
+                                .children(widget(Stack::row(0.0).gap_step(SpacingStep::Xs)).with(
                                     move |container| {
                                         for r in res_slice {
                                             container.add(tag(format!("资源: {r}")));
@@ -692,9 +691,8 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                             container.add(tag(format!("+{hidden} 项")));
                                         }
                                     },
-                                ),
-                            )
-                            .into_any()
+                                ))
+                                .into_any()
                         },
                     ),
                     dynamic(
@@ -1495,48 +1493,47 @@ pub(super) fn build_skills_management_card(store: Store<WorkbenchStore>) -> impl
                                 let edit_source = source_val.clone();
                                 let delete_name = delete_name.clone();
                                 let delete_source = delete_source.clone();
-                                widget(Stack::row(0.0).gap_step(SpacingRole::Buttons))
-                                    .children((
-                                        bind_target_dynamic(
-                                            subtle_small_button("编辑"),
-                                            edit_target.clone(),
-                                        )
-                                        .on_cx(
-                                            move |_, _: &Activate, cx| {
-                                                cx.dispatch_program_all(
-                                                    crate::messages::DesktopMessage::from(
-                                                        SettingsMsg::EditSkill {
-                                                            name: edit_name.clone(),
-                                                            source: edit_source.clone(),
-                                                        },
-                                                    ),
-                                                );
-                                            },
-                                        ),
-                                        bind_target_dynamic(
-                                            danger_small_button("删除"),
-                                            delete_target.clone(),
-                                        )
-                                        .on_cx(
-                                            move |_, _: &Activate, cx| {
-                                                settings
-                                                    .pending_delete_skill_name()
-                                                    .set(delete_name.clone());
-                                                settings
-                                                    .pending_delete_skill_scope()
-                                                    .set(delete_source.clone());
-                                                cx.dispatch_program_all(
-                                                    crate::messages::DesktopMessage::from(
-                                                        ShellMsg::RequestConfirm(
-                                                            PendingConfirmAction::DeleteGlobalSkill(
-                                                                delete_name.clone(),
-                                                            ),
+                                widget(Stack::row(0.0).gap_step(SpacingRole::Buttons)).children((
+                                    bind_target_dynamic(
+                                        subtle_small_button("编辑"),
+                                        edit_target.clone(),
+                                    )
+                                    .on_cx(
+                                        move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    SettingsMsg::EditSkill {
+                                                        name: edit_name.clone(),
+                                                        source: edit_source.clone(),
+                                                    },
+                                                ),
+                                            );
+                                        },
+                                    ),
+                                    bind_target_dynamic(
+                                        danger_small_button("删除"),
+                                        delete_target.clone(),
+                                    )
+                                    .on_cx(
+                                        move |_, _: &Activate, cx| {
+                                            settings
+                                                .pending_delete_skill_name()
+                                                .set(delete_name.clone());
+                                            settings
+                                                .pending_delete_skill_scope()
+                                                .set(delete_source.clone());
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    ShellMsg::RequestConfirm(
+                                                        PendingConfirmAction::DeleteGlobalSkill(
+                                                            delete_name.clone(),
                                                         ),
                                                     ),
-                                                );
-                                            },
-                                        ),
-                                    ))
+                                                ),
+                                            );
+                                        },
+                                    ),
+                                ))
                             },
                         ),
                     )),

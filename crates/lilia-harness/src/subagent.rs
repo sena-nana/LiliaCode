@@ -36,7 +36,6 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
-use lilia_storage::SqliteProductStore;
 use crate::HarnessError;
 use crate::context_cache::LiliaContextPrefixOrder;
 use crate::engine::{
@@ -44,6 +43,7 @@ use crate::engine::{
 };
 use crate::permission_mode::{extract_command_and_paths_from_args, is_safe_bypass_command};
 use crate::plan_mode::PLAN_PROFILE_SUFFIX;
+use lilia_storage::SqliteProductStore;
 
 pub const SUBAGENT_PLUGIN_ID: &str = "lilia.plugin.subagent";
 pub const SUBAGENT_RUNNER_ID: &str = "lilia.plugin.subagent.runner";
@@ -909,11 +909,9 @@ impl SubagentManager {
         let sandbox = WorkspaceSandbox::new(&preserved.worktree_path)
             .map_err(|err| HarnessError::Agent(err.to_string()))?;
         let status = git_status(&sandbox).map_err(|err| HarnessError::Agent(err.to_string()))?;
-        let (staged, diff_text, truncated) = if let Some(base) = preserved.base_commit.as_deref()
-        {
+        let (staged, diff_text, truncated) = if let Some(base) = preserved.base_commit.as_deref() {
             let mut staged_set: BTreeSet<String> = status.staged.into_iter().collect();
-            for p in git_changed_files_against(&preserved.worktree_path, &format!("{base}..HEAD"))
-            {
+            for p in git_changed_files_against(&preserved.worktree_path, &format!("{base}..HEAD")) {
                 staged_set.insert(p);
             }
             let (raw_diff, truncated) =
@@ -1005,7 +1003,11 @@ impl SubagentManager {
             // Conflict pre-check 1: never silently overwrite an existing parent file with a
             // conflicting untracked file from the subagent worktree. Walk directories if any.
             let mut untracked_files = Vec::new();
-            collect_untracked_files_recursive(&child_sandbox, &status.untracked, &mut untracked_files)?;
+            collect_untracked_files_recursive(
+                &child_sandbox,
+                &status.untracked,
+                &mut untracked_files,
+            )?;
             let mut untracked_payloads: Vec<(String, Vec<u8>, bool)> = Vec::new();
             for rel in untracked_files {
                 let src = child_sandbox
@@ -1039,11 +1041,7 @@ impl SubagentManager {
                 if run_git_apply(parent_sandbox.root(), &diff_bytes, true).is_ok() {
                     run_git_apply(parent_sandbox.root(), &diff_bytes, false)?;
                 } else {
-                    run_git_apply_3way_safe(
-                        parent_sandbox.root(),
-                        &diff_bytes,
-                        &changed_tracked,
-                    )?;
+                    run_git_apply_3way_safe(parent_sandbox.root(), &diff_bytes, &changed_tracked)?;
                 }
                 for p in changed_tracked
                     .into_iter()
@@ -1663,7 +1661,9 @@ impl SubagentManager {
         } else if let Some(builtin_role) = lilia_contracts::harness_subagent_role_prompt(&role) {
             role_instructions.push(builtin_role.trim().to_owned());
         } else {
-            role_instructions.push(format!("Role: {role}. Focus strictly on the assigned subtask."));
+            role_instructions.push(format!(
+                "Role: {role}. Focus strictly on the assigned subtask."
+            ));
         }
         prompt_sections.push(format!(
             "<subagent-instructions>\n{}\n</subagent-instructions>",
@@ -1725,43 +1725,43 @@ impl SubagentManager {
             .and_then(|def| def.model.as_deref())
             .map(str::trim)
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("inherit"));
-        let (provider_hint, model_name, mut child_system_instructions) =
-            if let Some(resolver) = self.prompt_resolver.as_ref() {
-                let target = resolver.resolve_prompt_target(
-                    &parent_profile.profile_id,
-                    parent_task_id.as_ref(),
-                    None,
-                    custom_model,
-                );
-                let instructions = resolver.static_system_instructions_for_target(&target);
-                (target.provider_id, target.model_id, instructions)
-            } else {
-                let default_provider = self.model.default_provider();
-                let provider_hint =
-                    (!default_provider.trim().is_empty()).then_some(default_provider);
-                let model_name = custom_model
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        provider_hint.as_deref().and_then(|pid| {
-                            self.provider_models
-                                .lock()
-                                .ok()
-                                .and_then(|guard| guard.get(pid).cloned())
-                        })
+        let (provider_hint, model_name, mut child_system_instructions) = if let Some(resolver) =
+            self.prompt_resolver.as_ref()
+        {
+            let target = resolver.resolve_prompt_target(
+                &parent_profile.profile_id,
+                parent_task_id.as_ref(),
+                None,
+                custom_model,
+            );
+            let instructions = resolver.static_system_instructions_for_target(&target);
+            (target.provider_id, target.model_id, instructions)
+        } else {
+            let default_provider = self.model.default_provider();
+            let provider_hint = (!default_provider.trim().is_empty()).then_some(default_provider);
+            let model_name = custom_model
+                .map(str::to_owned)
+                .or_else(|| {
+                    provider_hint.as_deref().and_then(|pid| {
+                        self.provider_models
+                            .lock()
+                            .ok()
+                            .and_then(|guard| guard.get(pid).cloned())
                     })
-                    .or_else(|| {
-                        child_profile
-                            .adapters
-                            .first()
-                            .map(|adapter| adapter.model.clone())
-                    })
-                    .unwrap_or_else(|| "deepseek-chat".to_owned());
-                (
-                    provider_hint,
-                    model_name,
-                    child_profile.system_instructions.clone(),
-                )
-            };
+                })
+                .or_else(|| {
+                    child_profile
+                        .adapters
+                        .first()
+                        .map(|adapter| adapter.model.clone())
+                })
+                .unwrap_or_else(|| "deepseek-chat".to_owned());
+            (
+                provider_hint,
+                model_name,
+                child_profile.system_instructions.clone(),
+            )
+        };
 
         let max_steps = effective_budget
             .max_child_steps
@@ -1934,10 +1934,8 @@ impl SubagentManager {
             }
         }
 
-        let _child_skill_guard = self.propagate_parent_active_skills(
-            parent_session_id,
-            &child_session_id,
-        );
+        let _child_skill_guard =
+            self.propagate_parent_active_skills(parent_session_id, &child_session_id);
 
         child_system_instructions.extend(self.parent_prefix_provider_injections(parent_session_id));
 
@@ -2173,15 +2171,20 @@ impl SubagentManager {
         }) else {
             return Vec::new();
         };
-        let Some(latest_turn_id) = session.events.iter().rev().find_map(|env| match &env.event {
-            AgentEvent::ContextInjected {
-                turn_id,
-                provenance,
-                placement: ContextInjectionPlacement::Prefix,
-                ..
-            } if provenance.source_kind == CONTEXT_SOURCE_PROVIDER => Some(turn_id.as_str()),
-            _ => None,
-        }) else {
+        let Some(latest_turn_id) = session
+            .events
+            .iter()
+            .rev()
+            .find_map(|env| match &env.event {
+                AgentEvent::ContextInjected {
+                    turn_id,
+                    provenance,
+                    placement: ContextInjectionPlacement::Prefix,
+                    ..
+                } if provenance.source_kind == CONTEXT_SOURCE_PROVIDER => Some(turn_id.as_str()),
+                _ => None,
+            })
+        else {
             return Vec::new();
         };
         session
@@ -2565,42 +2568,41 @@ impl SubagentManager {
                                 write_permitted,
                                 child_permission_mode,
                             ) {
-                            let broker = self
-                                .approval_broker
-                                .read()
-                                .ok()
-                                .and_then(|g| g.clone());
+                            let broker = self.approval_broker.read().ok().and_then(|g| g.clone());
                             let perm_req = PermissionRequest {
                                 session_id: child_session_id.to_owned(),
                                 turn_id: turn_id.clone(),
                                 action_id: tool_call.call_id.clone(),
                                 tool: tool_call.name.clone(),
                                 side_effect: descriptor.side_effect,
-                                summary: format!("Subagent ({role}) requests tool `{}`", tool_call.name),
+                                summary: format!(
+                                    "Subagent ({role}) requests tool `{}`",
+                                    tool_call.name
+                                ),
                                 version: 1,
                             };
                             match broker.and_then(|b| {
                                 b.request_approval(parent_session_id, subagent_id, &perm_req)
                             }) {
-                                Some(PermissionDecisionKind::Approved) => Ok(Some(AgentToolApproval {
-                                    request: perm_req,
-                                    decision: PermissionDecision {
-                                        session_id: child_session_id.to_owned(),
-                                        turn_id: turn_id.clone(),
-                                        action_id: tool_call.call_id.clone(),
-                                        version: 1,
-                                        decision: PermissionDecisionKind::Approved,
-                                    },
-                                })),
-                                Some(_) => {
-                                    Err(AgentError::new(
-                                        "agent.permission.denied",
-                                        format!(
-                                            "tool `{}` approval was denied by parent",
-                                            tool_call.name
-                                        ),
-                                    ))
+                                Some(PermissionDecisionKind::Approved) => {
+                                    Ok(Some(AgentToolApproval {
+                                        request: perm_req,
+                                        decision: PermissionDecision {
+                                            session_id: child_session_id.to_owned(),
+                                            turn_id: turn_id.clone(),
+                                            action_id: tool_call.call_id.clone(),
+                                            version: 1,
+                                            decision: PermissionDecisionKind::Approved,
+                                        },
+                                    }))
                                 }
+                                Some(_) => Err(AgentError::new(
+                                    "agent.permission.denied",
+                                    format!(
+                                        "tool `{}` approval was denied by parent",
+                                        tool_call.name
+                                    ),
+                                )),
                                 None => Err(AgentError::new(
                                     "agent.permission.read_only",
                                     format!(
@@ -2640,7 +2642,8 @@ impl SubagentManager {
                                         isolated_worktree,
                                         write_permitted,
                                         child_permission_mode,
-                                    ) {
+                                    )
+                                {
                                     Some(AgentToolApproval {
                                         request: PermissionRequest {
                                             session_id: child_session_id.to_owned(),
@@ -2857,7 +2860,11 @@ impl SubagentManager {
             let step_progress = format!(
                 "Step {}/{max_steps}: completed {} ({})",
                 step + 1,
-                if executed_tools.len() == 1 { "tool" } else { "tools" },
+                if executed_tools.len() == 1 {
+                    "tool"
+                } else {
+                    "tools"
+                },
                 executed_tools.join(", ")
             );
             self.flush_child_step(
@@ -3287,7 +3294,10 @@ fn save_worktree_index(
     Ok(())
 }
 
-fn derive_worktree_merge_base(parent_root: &Path, worktree_path: &Path) -> Result<String, HarnessError> {
+fn derive_worktree_merge_base(
+    parent_root: &Path,
+    worktree_path: &Path,
+) -> Result<String, HarnessError> {
     let parent_head_out = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(parent_root)
@@ -3320,7 +3330,8 @@ fn derive_worktree_merge_base(parent_root: &Path, worktree_path: &Path) -> Resul
     let base = String::from_utf8_lossy(&mb_out.stdout).trim().to_owned();
     if base.is_empty() {
         return Err(HarnessError::Agent(
-            "cannot merge legacy subagent worktree without `base_commit`: no common merge-base".into(),
+            "cannot merge legacy subagent worktree without `base_commit`: no common merge-base"
+                .into(),
         ));
     }
     Ok(base)
@@ -3402,7 +3413,11 @@ fn git_diff_against_bounded(
     }
 }
 
-fn run_git_apply(parent_root: &Path, diff_bytes: &[u8], check_only: bool) -> Result<(), HarnessError> {
+fn run_git_apply(
+    parent_root: &Path,
+    diff_bytes: &[u8],
+    check_only: bool,
+) -> Result<(), HarnessError> {
     let mut cmd = std::process::Command::new("git");
     cmd.arg("apply");
     if check_only {
@@ -3428,7 +3443,9 @@ fn run_git_apply(parent_root: &Path, diff_bytes: &[u8], check_only: bool) -> Res
         let write_result = match writer {
             Some(handle) => match handle.join() {
                 Ok(res) => res,
-                Err(_) => Err(std::io::Error::other("git apply stdin writer thread panicked")),
+                Err(_) => Err(std::io::Error::other(
+                    "git apply stdin writer thread panicked",
+                )),
             },
             None => Ok(()),
         };
@@ -3436,7 +3453,11 @@ fn run_git_apply(parent_root: &Path, diff_bytes: &[u8], check_only: bool) -> Res
     });
     let apply_out = apply_out.map_err(HarnessError::Io)?;
     if !apply_out.status.success() {
-        let phase = if check_only { "conflict check" } else { "apply" };
+        let phase = if check_only {
+            "conflict check"
+        } else {
+            "apply"
+        };
         return Err(HarnessError::Agent(format!(
             "git {phase} from subagent worktree failed: {}",
             String::from_utf8_lossy(&apply_out.stderr).trim()
@@ -3479,7 +3500,9 @@ fn run_git_apply_3way_safe(
         let write_result = match writer {
             Some(handle) => match handle.join() {
                 Ok(res) => res,
-                Err(_) => Err(std::io::Error::other("git apply stdin writer thread panicked")),
+                Err(_) => Err(std::io::Error::other(
+                    "git apply stdin writer thread panicked",
+                )),
             },
             None => Ok(()),
         };
@@ -3544,7 +3567,10 @@ fn summarize_workspace_context(sandbox: &WorkspaceSandbox) -> String {
     parts.join("\n")
 }
 
-fn inspect_worktree_changes(worktree_path: &std::path::Path, base_commit: Option<&str>) -> Option<String> {
+fn inspect_worktree_changes(
+    worktree_path: &std::path::Path,
+    base_commit: Option<&str>,
+) -> Option<String> {
     let sandbox = WorkspaceSandbox::new(worktree_path).ok()?;
     let status = git_status(&sandbox).ok()?;
     let committed_files = base_commit
@@ -3799,7 +3825,10 @@ mod tests {
 
         let defs = discover_custom_agents(Some(&home), Some(&ws));
         assert_eq!(defs.len(), 2);
-        let reviewer = defs.iter().find(|d| d.name == "reviewer").expect("reviewer");
+        let reviewer = defs
+            .iter()
+            .find(|d| d.name == "reviewer")
+            .expect("reviewer");
         assert_eq!(reviewer.description.as_deref(), Some("Security auditor"));
         assert_eq!(
             reviewer.allowed_tools,
@@ -3811,7 +3840,10 @@ mod tests {
         assert_eq!(reviewer.system_prompt, "Focus on security and edge cases.");
 
         let builder = defs.iter().find(|d| d.name == "builder").expect("builder");
-        assert_eq!(builder.allowed_tools, vec!["workspace.read_file", "terminal.exec"]);
+        assert_eq!(
+            builder.allowed_tools,
+            vec!["workspace.read_file", "terminal.exec"]
+        );
         assert_eq!(builder.system_prompt, "Build and test changes.");
     }
 
@@ -3838,18 +3870,27 @@ mod tests {
         run_git(&["config", "user.email", "test@lilia.local"]);
         run_git(&["config", "user.name", "Test"]);
         let file = repo.join("notes.txt");
-        std::fs::write(&file, "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")
-            .expect("write base");
+        std::fs::write(
+            &file,
+            "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n",
+        )
+        .expect("write base");
         run_git(&["add", "notes.txt"]);
         run_git(&["commit", "-m", "base"]);
 
         // Create child diff changing line9 while parent advances and changes line1 cleanly.
-        std::fs::write(&file, "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9-child\n")
-            .expect("write child");
+        std::fs::write(
+            &file,
+            "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9-child\n",
+        )
+        .expect("write child");
         let child_diff = run_git(&["diff", "--binary", "HEAD"]);
         run_git(&["checkout", "--", "notes.txt"]);
-        std::fs::write(&file, "line1-parent\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")
-            .expect("write parent");
+        std::fs::write(
+            &file,
+            "line1-parent\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n",
+        )
+        .expect("write parent");
         run_git(&["add", "notes.txt"]);
         run_git(&["commit", "-m", "parent edit"]);
 
@@ -3861,14 +3902,23 @@ mod tests {
 
         // Now test conflicting edit on line1 -> should error and leave parent intact without markers.
         run_git(&["checkout", "--", "notes.txt"]);
-        std::fs::write(&file, "line1-parent\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")
-            .expect("reset parent");
+        std::fs::write(
+            &file,
+            "line1-parent\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n",
+        )
+        .expect("reset parent");
         let conflict_diff = {
-            std::fs::write(&file, "line1-child\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")
-                .expect("write conflict");
+            std::fs::write(
+                &file,
+                "line1-child\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n",
+            )
+            .expect("write conflict");
             let d = run_git(&["diff", "--binary", "HEAD"]);
-            std::fs::write(&file, "line1-parent-changed\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")
-                .expect("write parent conflict");
+            std::fs::write(
+                &file,
+                "line1-parent-changed\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n",
+            )
+            .expect("write parent conflict");
             d
         };
         let err = run_git_apply_3way_safe(&repo, &conflict_diff, &[String::from("notes.txt")])

@@ -13,8 +13,8 @@ use nana_ui_platform::WindowId;
 use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::messages::{CodingMsg, DesktopMessage};
 use crate::store::{
-    FilesStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
-    WorkbenchStoreStoreFields, WorkspaceFileEntryRow, WorkspaceTreeSnapshot,
+    FilesStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStoreStoreFields,
+    WorkspaceFileEntryRow, WorkspaceTreeSnapshot,
 };
 
 use super::files::{
@@ -265,12 +265,10 @@ fn prune_stale_descendants(
         let Some(rest) = key.strip_prefix(&prefix) else {
             return true;
         };
-        let immediate_child = rest
-            .split_once('/')
-            .map_or(key.as_str(), |(seg, _)| {
-                let len = prefix.len() + seg.len();
-                &key[..len]
-            });
+        let immediate_child = rest.split_once('/').map_or(key.as_str(), |(seg, _)| {
+            let len = prefix.len() + seg.len();
+            &key[..len]
+        });
         surviving_dirs.contains(immediate_child)
     });
 }
@@ -443,11 +441,7 @@ impl LiliaDesktopApp {
                 .workspace_files_truncated()
                 .get_untracked()
             {
-                store
-                    .tools()
-                    .files()
-                    .workspace_files_truncated()
-                    .set(false);
+                store.tools().files().workspace_files_truncated().set(false);
             }
         }
 
@@ -521,7 +515,8 @@ impl LiliaDesktopApp {
 
         let trimmed = filter.trim().to_owned();
         if trimmed.is_empty() {
-            let mut snap = Arc::unwrap_or_clone(store.tools().files().workspace_tree().get_untracked());
+            let mut snap =
+                Arc::unwrap_or_clone(store.tools().files().workspace_tree().get_untracked());
             if !snap.filter_query.is_empty()
                 || !snap.filter_entries.is_empty()
                 || snap.filter_truncated
@@ -538,13 +533,16 @@ impl LiliaDesktopApp {
         }
 
         if self.dispatch_context_for(window_id, context).is_some() {
-            let mut snap = Arc::unwrap_or_clone(store.tools().files().workspace_tree().get_untracked());
+            let mut snap =
+                Arc::unwrap_or_clone(store.tools().files().workspace_tree().get_untracked());
             if !snap.filter_loading {
                 snap.filter_loading = true;
                 store.tools().files().workspace_tree().set(Arc::new(snap));
             }
-            self.workspace_tree.filter_debounce_at =
-                Some((Instant::now() + Duration::from_millis(FILTER_DEBOUNCE_MS), trimmed));
+            self.workspace_tree.filter_debounce_at = Some((
+                Instant::now() + Duration::from_millis(FILTER_DEBOUNCE_MS),
+                trimmed,
+            ));
             cx.flush_reactive()?;
             return Ok(());
         }
@@ -636,7 +634,11 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    pub(in crate::app) fn prune_workspace_tree_prefix(&mut self, window_id: WindowId, prefix: &str) {
+    pub(in crate::app) fn prune_workspace_tree_prefix(
+        &mut self,
+        window_id: WindowId,
+        prefix: &str,
+    ) {
         let trimmed = prefix.trim().trim_matches('/').replace('\\', "/");
         if trimmed.is_empty() {
             return;
@@ -684,7 +686,12 @@ impl LiliaDesktopApp {
         let store = session.store;
         let active_project = store.shell().active_project_id().get_untracked();
         let root = self.active_workspace_root(store)?;
-        self.schedule_flat_workspace_index_refresh(window_id, context, root.as_deref(), &active_project)
+        self.schedule_flat_workspace_index_refresh(
+            window_id,
+            context,
+            root.as_deref(),
+            &active_project,
+        )
     }
 
     fn load_workspace_tree_dirs(
@@ -722,7 +729,8 @@ impl LiliaDesktopApp {
             if dirs_to_fetch.is_empty() {
                 return Ok(());
             }
-            let mut snap = Arc::unwrap_or_clone(store.tools().files().workspace_tree().get_untracked());
+            let mut snap =
+                Arc::unwrap_or_clone(store.tools().files().workspace_tree().get_untracked());
             snap.project_id = active_project.clone();
             for dir in &dirs_to_fetch {
                 snap.loading_dirs.insert(dir.clone());
@@ -733,7 +741,8 @@ impl LiliaDesktopApp {
             std::thread::spawn(move || {
                 let mut loaded = Vec::with_capacity(dirs_to_fetch.len());
                 for dir in dirs_to_fetch {
-                    let rows = list_single_workspace_dir_with_sandbox(sandbox.as_deref(), &root, &dir);
+                    let rows =
+                        list_single_workspace_dir_with_sandbox(sandbox.as_deref(), &root, &dir);
                     loaded.push((dir, rows));
                 }
                 dispatch_ctx.dispatch(
@@ -862,13 +871,8 @@ impl LiliaDesktopApp {
                 .unwrap_or_default();
             if invalidate_all {
                 self.workspace_tree.flat_index_dirty = true;
-                let _ = self.invalidate_workspace_tree_dirs(
-                    window_id,
-                    cx,
-                    Some(context),
-                    None,
-                    false,
-                );
+                let _ =
+                    self.invalidate_workspace_tree_dirs(window_id, cx, Some(context), None, false);
                 changed = true;
             } else if !dirty_dirs.is_empty() {
                 self.workspace_tree.flat_index_dirty = true;

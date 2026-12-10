@@ -1801,12 +1801,11 @@ pub(in crate::app) fn custom_profile_row_from_named(
     profile: &NamedCustomProfile,
     active_profile_id: &str,
 ) -> CustomProfileRow {
-    let instruction_preview = lilia_harness::filter_user_custom_instructions(
-        &profile.spec.system_instructions,
-    )
-    .into_iter()
-    .next()
-    .unwrap_or_default();
+    let instruction_preview =
+        lilia_harness::filter_user_custom_instructions(&profile.spec.system_instructions)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
     CustomProfileRow {
         name: profile.name.clone(),
         base_mode: profile.spec.mode.as_str().to_owned(),

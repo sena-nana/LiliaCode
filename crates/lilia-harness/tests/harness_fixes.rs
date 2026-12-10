@@ -2524,11 +2524,15 @@ fn ptc_propagates_session_allowed_tools_and_auto_edit_writes_with_checkpoints() 
 fn proxy_bridge_streams_sse_through_http_proxy_and_applies_cw_override() {
     use lilia_harness::proxy_bridge::{LocalProxyBridge, is_non_loopback_http_endpoint};
 
-    assert!(is_non_loopback_http_endpoint("http://192.168.1.42:11434/v1"));
+    assert!(is_non_loopback_http_endpoint(
+        "http://192.168.1.42:11434/v1"
+    ));
     assert!(is_non_loopback_http_endpoint("http://ollama.lan:11434/v1"));
     assert!(!is_non_loopback_http_endpoint("http://127.0.0.1:11434/v1"));
     assert!(!is_non_loopback_http_endpoint("http://localhost:11434/v1"));
-    assert!(!is_non_loopback_http_endpoint("https://192.168.1.42:11434/v1"));
+    assert!(!is_non_loopback_http_endpoint(
+        "https://192.168.1.42:11434/v1"
+    ));
 
     // 1. Direct LocalProxyBridge test: client -> bridge -> mock HTTP proxy -> chunked SSE stream.
     let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
@@ -2568,20 +2572,29 @@ fn proxy_bridge_streams_sse_through_http_proxy_and_applies_cw_override() {
         .build()
         .expect("build direct client");
     let resp = direct_client
-        .post(format!("{}/chat/completions?foo=bar", bridge.local_endpoint()))
+        .post(format!(
+            "{}/chat/completions?foo=bar",
+            bridge.local_endpoint()
+        ))
         .header("content-type", "application/json")
         .body(r#"{"stream":true}"#)
         .send()
         .expect("send through bridge");
     assert_eq!(resp.status().as_u16(), 200);
     assert_eq!(
-        resp.headers().get("x-proxied-by").and_then(|v| v.to_str().ok()),
+        resp.headers()
+            .get("x-proxied-by")
+            .and_then(|v| v.to_str().ok()),
         Some("test")
     );
     let text = resp.text().expect("read streamed sse");
     assert!(text.contains("{\"chunk\":1}") && text.contains("{\"chunk\":2}"));
     let _ = proxy_server.join();
-    let req_head = saw_proxy_req.lock().unwrap().clone().expect("proxy saw request");
+    let req_head = saw_proxy_req
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("proxy saw request");
     assert!(
         req_head.starts_with("POST http://192.168.50.10:11434/v1/chat/completions?foo=bar "),
         "expected absolute-URI proxy request, got: {req_head}"
@@ -2640,7 +2653,9 @@ fn proxy_bridge_streams_sse_through_http_proxy_and_applies_cw_override() {
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Proxy + cw_override").expect("create task");
+    let task = runtime
+        .create_task(None, "Proxy + cw_override")
+        .expect("create task");
     let run = runtime
         .run_task_prompt(&task.id, "Say Proxied SSE OK")
         .expect("run task via proxy");
@@ -2652,7 +2667,10 @@ fn proxy_bridge_streams_sse_through_http_proxy_and_applies_cw_override() {
         .find(|m| m.role == AgentRole::Assistant)
         .map(|m| m.content.clone())
         .unwrap_or_default();
-    assert!(reply.contains("Proxied SSE OK"), "unexpected reply: {reply}");
+    assert!(
+        reply.contains("Proxied SSE OK"),
+        "unexpected reply: {reply}"
+    );
     assert_eq!(e2e_saw_proxy.load(Ordering::SeqCst), 1);
     let _ = e2e_proxy_server.join();
 
@@ -2666,11 +2684,25 @@ fn anthropic_vs_openai_cost_and_context_utilization_accounting() {
     use mutsuki_agent_contracts::{AgentEventEnvelope, AgentEventMeta};
 
     // 1. Model table updates
-    assert_eq!(lookup_model_spec("claude-opus-4-6").unwrap().context_window, 200_000);
-    assert_eq!(lookup_model_spec("gemini-2.5-pro").unwrap().context_window, 1_048_576);
-    assert_eq!(lookup_model_spec("gpt-4.1").unwrap().context_window, 1_047_576);
+    assert_eq!(
+        lookup_model_spec("claude-opus-4-6").unwrap().context_window,
+        200_000
+    );
+    assert_eq!(
+        lookup_model_spec("gemini-2.5-pro").unwrap().context_window,
+        1_048_576
+    );
+    assert_eq!(
+        lookup_model_spec("gpt-4.1").unwrap().context_window,
+        1_047_576
+    );
     assert_eq!(lookup_model_spec("gpt-5").unwrap().context_window, 400_000);
-    assert_eq!(lookup_model_spec("ollama/qwen2.5:32b").unwrap().input_usd_per_1m, 0.0);
+    assert_eq!(
+        lookup_model_spec("ollama/qwen2.5:32b")
+            .unwrap()
+            .input_usd_per_1m,
+        0.0
+    );
 
     // 2. Cost accounting: Anthropic excludes cache tokens from input_tokens; OpenAI includes them.
     let anthropic_usage = AgentUsage {
@@ -2721,7 +2753,10 @@ fn anthropic_vs_openai_cost_and_context_utilization_accounting() {
     );
     // 120_000 / 128_000 = 0.9375 (not (120_000 + 100_000) / 128_000 = 172%!)
     let util_oai = oai_view.context_utilization.expect("openai util");
-    assert!((util_oai - 0.9375).abs() < 1e-6, "expected 0.9375, got {util_oai}");
+    assert!(
+        (util_oai - 0.9375).abs() < 1e-6,
+        "expected 0.9375, got {util_oai}"
+    );
 
     let events_anthropic = vec![AgentEventEnvelope {
         session_id: "s-ant".into(),
@@ -2748,7 +2783,10 @@ fn anthropic_vs_openai_cost_and_context_utilization_accounting() {
     );
     // (10_000 + 80_000 + 5_000) / 200_000 = 0.475
     let util_ant = ant_view.context_utilization.expect("anthropic util");
-    assert!((util_ant - 0.475).abs() < 1e-6, "expected 0.475, got {util_ant}");
+    assert!(
+        (util_ant - 0.475).abs() < 1e-6,
+        "expected 0.475, got {util_ant}"
+    );
 }
 
 #[test]
@@ -2760,7 +2798,10 @@ fn cjk_compaction_single_turn_overflow_and_zero_tool_model_summary() {
     // CJK estimation: ~1.5 tokens/char (30 CJK chars => 45 tokens, vs ~7 under naive /4).
     let cjk = "你好世界测试压缩上下文窗口估算准确性分析报告内容摘要";
     let cjk_tokens = estimate_text_tokens(cjk);
-    assert!(cjk_tokens >= 36, "expected CJK tokens >= 36, got {cjk_tokens}");
+    assert!(
+        cjk_tokens >= 36,
+        "expected CJK tokens >= 36, got {cjk_tokens}"
+    );
     assert!(estimate_prompt_overhead_tokens(&["sys".into()], &[]) > 0);
 
     // Single-turn session with 4 tool-call/result rounds inside 1 user turn:
@@ -2789,7 +2830,9 @@ fn cjk_compaction_single_turn_overflow_and_zero_tool_model_summary() {
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Single-Turn Compaction").expect("task");
+    let task = runtime
+        .create_task(None, "Single-Turn Compaction")
+        .expect("task");
     let run = runtime
         .run_task_prompt(&task.id, "Inspect workspace 4 times")
         .expect("run single turn");
@@ -2808,7 +2851,10 @@ fn cjk_compaction_single_turn_overflow_and_zero_tool_model_summary() {
             true,
         )
         .expect("compact single-turn");
-    assert!(report.compacted, "expected single-turn compaction to succeed");
+    assert!(
+        report.compacted,
+        "expected single-turn compaction to succeed"
+    );
     assert!(report.compacted_message_count < report.original_message_count);
 
     let reqs = adapter.seen_requests.lock().unwrap();
@@ -2816,7 +2862,12 @@ fn cjk_compaction_single_turn_overflow_and_zero_tool_model_summary() {
     assert!(
         summary_req.request.tools.is_empty(),
         "compaction model request must have zero tools, got: {:?}",
-        summary_req.request.tools.iter().map(|t| &t.name).collect::<Vec<_>>()
+        summary_req
+            .request
+            .tools
+            .iter()
+            .map(|t| &t.name)
+            .collect::<Vec<_>>()
     );
     assert!(summary_req.request.tools_explicit);
 }
@@ -2892,45 +2943,51 @@ fn ptc_scoped_deny_rule_and_command_prefix_and_glob_and_bypass_hardening() {
 
     // Prefix rule must reject shell chaining, subshells, newlines, and non-word boundaries!
     assert_eq!(
-        runtime
-            .engine()
-            .permission_modes()
-            .evaluate_rule("terminal.exec", Some("cargo test --locked"), None),
+        runtime.engine().permission_modes().evaluate_rule(
+            "terminal.exec",
+            Some("cargo test --locked"),
+            None
+        ),
         Some(PermissionRuleAction::Allow)
     );
     assert_eq!(
-        runtime
-            .engine()
-            .permission_modes()
-            .evaluate_rule("terminal.exec", Some("cargo test && rm -rf /"), None),
+        runtime.engine().permission_modes().evaluate_rule(
+            "terminal.exec",
+            Some("cargo test && rm -rf /"),
+            None
+        ),
         None
     );
     assert_eq!(
-        runtime
-            .engine()
-            .permission_modes()
-            .evaluate_rule("terminal.exec", Some("cargo test; whoami"), None),
+        runtime.engine().permission_modes().evaluate_rule(
+            "terminal.exec",
+            Some("cargo test; whoami"),
+            None
+        ),
         None
     );
     assert_eq!(
-        runtime
-            .engine()
-            .permission_modes()
-            .evaluate_rule("terminal.exec", Some("cargo test $(whoami)"), None),
+        runtime.engine().permission_modes().evaluate_rule(
+            "terminal.exec",
+            Some("cargo test $(whoami)"),
+            None
+        ),
         None
     );
     assert_eq!(
-        runtime
-            .engine()
-            .permission_modes()
-            .evaluate_rule("terminal.exec", Some("cargo test\nwhoami"), None),
+        runtime.engine().permission_modes().evaluate_rule(
+            "terminal.exec",
+            Some("cargo test\nwhoami"),
+            None
+        ),
         None
     );
     assert_eq!(
-        runtime
-            .engine()
-            .permission_modes()
-            .evaluate_rule("terminal.exec", Some("cargo testing"), None),
+        runtime.engine().permission_modes().evaluate_rule(
+            "terminal.exec",
+            Some("cargo testing"),
+            None
+        ),
         None
     );
 
@@ -3003,9 +3060,10 @@ fn approval_rejection_reason_flows_into_model_tool_result() {
 
     let reqs = adapter.seen_requests.lock().unwrap();
     assert!(reqs.len() >= 2);
-    let saw_reason_in_model = reqs[1].request.messages.iter().any(|m| {
-        m.role == AgentRole::Tool && m.content.contains("use foo.rs instead of bar.rs")
-    });
+    let saw_reason_in_model =
+        reqs[1].request.messages.iter().any(|m| {
+            m.role == AgentRole::Tool && m.content.contains("use foo.rs instead of bar.rs")
+        });
     assert!(
         saw_reason_in_model,
         "expected model step 2 to receive rejection reason in Tool message, got: {:?}",
@@ -3018,7 +3076,9 @@ fn fork_task_preserves_bypass_model_and_reasoning_effort() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime =
         LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open runtime");
-    let source = runtime.create_task(None, "Source Task").expect("create source");
+    let source = runtime
+        .create_task(None, "Source Task")
+        .expect("create source");
     runtime
         .set_task_lilia_permission_mode(&source.id, LiliaPermissionMode::Bypass)
         .expect("set Bypass");
@@ -3029,9 +3089,7 @@ fn fork_task_preserves_bypass_model_and_reasoning_effort() {
         .set_task_reasoning_effort(&source.id, ReasoningEffort::High)
         .expect("set reasoning");
 
-    let forked = runtime
-        .fork_task(&source.id, None)
-        .expect("fork task");
+    let forked = runtime.fork_task(&source.id, None).expect("fork task");
     assert_eq!(
         runtime.task_lilia_permission_mode(&forked.id),
         LiliaPermissionMode::Bypass
@@ -3128,7 +3186,9 @@ fn subagent_worktree_index_persistence_committed_merge_and_conflict_check() {
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Subagent Worktree Commit").expect("task");
+    let task = runtime
+        .create_task(None, "Subagent Worktree Commit")
+        .expect("task");
     runtime
         .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
         .expect("set Bypass");
@@ -3144,14 +3204,19 @@ fn subagent_worktree_index_persistence_committed_merge_and_conflict_check() {
 
     // index.json must exist and contain the preserved worktree
     let index_path = home.path().join("worktrees").join("index.json");
-    assert!(index_path.is_file(), "expected worktrees/index.json to be persisted");
+    assert!(
+        index_path.is_file(),
+        "expected worktrees/index.json to be persisted"
+    );
     let index_raw = std::fs::read_to_string(&index_path).expect("read index.json");
     let index_map: serde_json::Map<String, Value> =
         serde_json::from_str(&index_raw).expect("parse index.json");
     assert_eq!(index_map.len(), 1);
     let (subagent_id, entry_val) = index_map.into_iter().next().unwrap();
     assert!(
-        entry_val["base_commit"].as_str().is_some_and(|s| !s.is_empty()),
+        entry_val["base_commit"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
         "expected base_commit recorded in index.json: {entry_val}"
     );
     assert!(!repo.path().join("committed.txt").exists());
@@ -3173,7 +3238,8 @@ fn subagent_worktree_index_persistence_committed_merge_and_conflict_check() {
         .inspect_subagent_worktree_diff(&subagent_id)
         .expect("inspect preserved worktree diff after restart");
     assert!(
-        diff.staged.iter().any(|p| p == "committed.txt") && diff.diff.contains("from subagent commit"),
+        diff.staged.iter().any(|p| p == "committed.txt")
+            && diff.diff.contains("from subagent commit"),
         "expected committed.txt diff, got: {diff:?}"
     );
 
@@ -3233,8 +3299,12 @@ fn crash_recovery_repairs_dangling_tool_calls_and_lists_interrupted_tasks() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime =
         LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open runtime");
-    let task = runtime.create_task(None, "Crash Victim").expect("create task");
-    let session = runtime.ensure_task_session(&task.id).expect("ensure session");
+    let task = runtime
+        .create_task(None, "Crash Victim")
+        .expect("create task");
+    let session = runtime
+        .ensure_task_session(&task.id)
+        .expect("ensure session");
 
     // Simulate hard crash mid-turn: TurnState("running") + ToolCallStarted without ToolResult.
     runtime
@@ -3289,7 +3359,10 @@ fn crash_recovery_repairs_dangling_tool_calls_and_lists_interrupted_tasks() {
         )
         .expect("append simulated crash state");
 
-    let mut stored_task = runtime.product_store().get_task(&task.id).expect("get task");
+    let mut stored_task = runtime
+        .product_store()
+        .get_task(&task.id)
+        .expect("get task");
     let expected = ExpectedRevision::new(stored_task.revision.get()).unwrap();
     stored_task.status = ProductTaskStatus::Running;
     runtime
@@ -3316,7 +3389,11 @@ fn crash_recovery_repairs_dangling_tool_calls_and_lists_interrupted_tasks() {
         !timeline.iter().any(|ev| {
             serde_json::to_value(ev)
                 .ok()
-                .and_then(|v| v.get("status").and_then(Value::as_str).map(|s| s == "running"))
+                .and_then(|v| {
+                    v.get("status")
+                        .and_then(Value::as_str)
+                        .map(|s| s == "running")
+                })
                 .unwrap_or(false)
         }),
         "dangling tool call must not remain permanently `running` in timeline projection: {timeline:?}"
@@ -3371,10 +3448,17 @@ fn plan_mode_readonly_dynamic_tools_and_full_profile_spec_editing() {
                         ]
                     }
                 }),
-                "resources/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } }),
-                "prompts/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }),
+                "resources/list" => {
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } })
+                }
+                "prompts/list" => {
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } })
+                }
                 _ => {
-                    let _ = write!(s, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
                     continue;
                 }
             };
@@ -3396,13 +3480,18 @@ fn plan_mode_readonly_dynamic_tools_and_full_profile_spec_editing() {
     .expect("open runtime");
 
     runtime
-        .upsert_mcp_server(McpConfigScope::Global, McpServerConfig::http("srv", mcp_url))
+        .upsert_mcp_server(
+            McpConfigScope::Global,
+            McpServerConfig::http("srv", mcp_url),
+        )
         .expect("upsert mcp");
     let status = runtime.connect_mcp_server("srv").expect("connect mcp");
     assert!(status.connected);
     let _ = mcp_srv.join();
 
-    runtime.switch_mode(LiliaMode::Code).expect("switch mode syncs mcp tools");
+    runtime
+        .switch_mode(LiliaMode::Code)
+        .expect("switch mode syncs mcp tools");
     let code_descriptors = runtime.engine().tools_for_profile("lilia.profile.code");
     let read_docs_desc = code_descriptors
         .iter()
@@ -3424,7 +3513,10 @@ fn plan_mode_readonly_dynamic_tools_and_full_profile_spec_editing() {
     // Verify full LiliaProfileSpec editing (tool_allowlist, max_steps, default_permission_mode).
     let mut custom = LiliaProfileSpec::default_for_mode(LiliaMode::Code);
     custom.profile_id = "lilia.profile.custom_tight".into();
-    custom.tool_allowlist = Some(vec!["workspace.read_file".into(), "mcp.srv.read_docs".into()]);
+    custom.tool_allowlist = Some(vec![
+        "workspace.read_file".into(),
+        "mcp.srv.read_docs".into(),
+    ]);
     custom.max_steps = Some(7);
     custom.default_permission_mode = Some(LiliaPermissionMode::Bypass);
 
@@ -3495,7 +3587,9 @@ fn checkpoint_covers_rename_path_and_create_dir() {
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Checkpoint Rename/Mkdir").expect("task");
+    let task = runtime
+        .create_task(None, "Checkpoint Rename/Mkdir")
+        .expect("task");
     runtime
         .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::AutoEdit)
         .expect("set AutoEdit");
@@ -3810,7 +3904,9 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
         let log_path = hook_log.display().to_string();
         let line = match extra_json {
             Some(js) => format!("@echo off\r\necho {tag}>> \"{log_path}\"\r\necho {js}\r\n"),
-            None => format!("@echo off\r\necho {tag}>> \"{log_path}\"\r\necho {{\"decision\":\"allow\"}}\r\n"),
+            None => format!(
+                "@echo off\r\necho {tag}>> \"{log_path}\"\r\necho {{\"decision\":\"allow\"}}\r\n"
+            ),
         };
         std::fs::write(&script, line).unwrap();
         (script.display().to_string(), Vec::<String>::new())
@@ -3836,7 +3932,12 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
     );
     for (id, event, cmd, args) in [
         ("h-stop", HookEvent::Stop, stop_cmd, stop_args),
-        ("h-compact", HookEvent::PreCompact, compact_cmd, compact_args),
+        (
+            "h-compact",
+            HookEvent::PreCompact,
+            compact_cmd,
+            compact_args,
+        ),
         ("h-ups", HookEvent::UserPromptSubmit, ups_cmd, ups_args),
     ] {
         runtime
@@ -3860,7 +3961,9 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
     }
 
     // Turn 1: invoke `/ro-skill` -> `workspace.read_file` must be blocked by skill allowed-tools!
-    let task = runtime.create_task(None, "Skill Policy Test").expect("task");
+    let task = runtime
+        .create_task(None, "Skill Policy Test")
+        .expect("task");
     let run1 = runtime
         .run_task_prompt(&task.id, "/ro-skill check ok.txt")
         .expect("run1");
@@ -3905,9 +4008,13 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
     // Exercise Wave 2 runtime wrappers directly to verify wiring.
     let report = runtime.discover_skills_with_report().expect("skill report");
     assert!(report.all_skills.iter().any(|s| s.name == "ro-skill"));
-    let _ = runtime.set_skill_enabled("ro-skill", false).expect("disable skill");
+    let _ = runtime
+        .set_skill_enabled("ro-skill", false)
+        .expect("disable skill");
     assert!(!runtime.is_skill_enabled("ro-skill").expect("is enabled"));
-    let _ = runtime.set_skill_enabled("ro-skill", true).expect("enable skill");
+    let _ = runtime
+        .set_skill_enabled("ro-skill", true)
+        .expect("enable skill");
 
     let dry = runtime
         .test_hook_dry_run(
@@ -3951,7 +4058,13 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
             source: MemorySource::Manual,
         })
         .expect("save mem");
-    assert_eq!(runtime.list_memories_for_project("proj-wrap").unwrap().len(), 1);
+    assert_eq!(
+        runtime
+            .list_memories_for_project("proj-wrap")
+            .unwrap()
+            .len(),
+        1
+    );
     let updated = runtime
         .update_memory(&mem.id, Some("T2".into()), None, None, None)
         .expect("update mem");
@@ -3995,7 +4108,9 @@ fn directory_rename_checkpoint_restore_cleans_moved_dir_and_restores_tree() {
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Dir Rename Checkpoint").expect("task");
+    let task = runtime
+        .create_task(None, "Dir Rename Checkpoint")
+        .expect("task");
     runtime
         .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::AutoEdit)
         .expect("set AutoEdit");
@@ -4006,7 +4121,9 @@ fn directory_rename_checkpoint_restore_cleans_moved_dir_and_restores_tree() {
     assert!(ws.path().join("moved_dir/sub/data.txt").is_file());
     assert!(!ws.path().join("src_dir").exists());
 
-    let checkpoints = runtime.list_task_checkpoints(&task.id).expect("checkpoints");
+    let checkpoints = runtime
+        .list_task_checkpoints(&task.id)
+        .expect("checkpoints");
     assert_eq!(checkpoints.len(), 1);
     runtime
         .restore_task_checkpoint(&task.id, &checkpoints[0].turn_id)
@@ -4076,11 +4193,15 @@ fn subagent_worktree_merge_handles_untracked_subdirs_and_missing_base_commit() {
         },
     )
     .expect("open runtime");
-    let task = runtime.create_task(None, "Untracked Subdir Worktree").expect("task");
+    let task = runtime
+        .create_task(None, "Untracked Subdir Worktree")
+        .expect("task");
     runtime
         .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
         .expect("set Bypass");
-    let run = runtime.run_task_prompt(&task.id, "Create nested file").expect("run");
+    let run = runtime
+        .run_task_prompt(&task.id, "Create nested file")
+        .expect("run");
     assert_eq!(run.status, AgentRunStatus::Completed);
     drop(runtime);
 
@@ -4096,7 +4217,11 @@ fn subagent_worktree_merge_handles_untracked_subdirs_and_missing_base_commit() {
         .as_object_mut()
         .unwrap()
         .remove("base_commit");
-    std::fs::write(&index_path, serde_json::to_string_pretty(&index_map).unwrap()).unwrap();
+    std::fs::write(
+        &index_path,
+        serde_json::to_string_pretty(&index_map).unwrap(),
+    )
+    .unwrap();
 
     let reopened = LiliaHarnessRuntime::open_with_options(
         LiliaDataPaths::from_home(home.path()),
@@ -4112,7 +4237,10 @@ fn subagent_worktree_merge_handles_untracked_subdirs_and_missing_base_commit() {
         .expect("merge worktree with untracked subdir and missing base_commit");
     assert!(merged.cleaned_up);
     assert!(
-        merged.applied_files.iter().any(|p| p == "brand_new/deep/file.txt"),
+        merged
+            .applied_files
+            .iter()
+            .any(|p| p == "brand_new/deep/file.txt"),
         "expected nested untracked file applied, got: {:?}",
         merged.applied_files
     );
@@ -4227,7 +4355,9 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
     )
     .expect("add rewrite hook");
     let task1 = rt1.create_task(None, "Rewrite Denied").expect("task1");
-    let run1 = rt1.run_task_prompt(&task1.id, "Read safe.txt").expect("run1");
+    let run1 = rt1
+        .run_task_prompt(&task1.id, "Read safe.txt")
+        .expect("run1");
     assert_eq!(run1.status, AgentRunStatus::Completed);
     let step2_msg = adapter1
         .seen_requests
@@ -4287,7 +4417,9 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         },
     )
     .expect("add fail hook");
-    let task2 = rt2.create_task(None, "Hook Error Fail Closed").expect("task2");
+    let task2 = rt2
+        .create_task(None, "Hook Error Fail Closed")
+        .expect("task2");
     rt2.allow_tool_for_session(&task2.id, "workspace.write_file")
         .expect("allow session");
     // Exit code 2 blocks write cleanly with agent.permission.denied.
@@ -4339,7 +4471,9 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
     );
 
     // Broken PermissionRequest hook in task_bridge auto_resolve must surface Err instead of swallowing!
-    let task3 = rt2.create_task(None, "PermissionRequest Error").expect("task3");
+    let task3 = rt2
+        .create_task(None, "PermissionRequest Error")
+        .expect("task3");
     rt2.upsert_hook(
         HookScope::Global,
         HookRule {
@@ -4449,14 +4583,12 @@ fn crash_recovery_finalizes_multiple_turns_filters_done_and_clears_blocked_task(
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)
         .expect("open initial runtime");
     let t_crash = runtime.create_task(None, "Crashed Task").expect("task 1");
-    let t_done = runtime.create_task(None, "Already Done Task").expect("task 2");
+    let t_done = runtime
+        .create_task(None, "Already Done Task")
+        .expect("task 2");
 
-    let sess1 = runtime
-        .ensure_task_session(&t_crash.id)
-        .expect("session 1");
-    let sess2 = runtime
-        .ensure_task_session(&t_done.id)
-        .expect("session 2");
+    let sess1 = runtime.ensure_task_session(&t_crash.id).expect("session 1");
+    let sess2 = runtime.ensure_task_session(&t_done.id).expect("session 2");
 
     // Persist two unfinished turns in sess1 (no prior TurnState on turn-2) and one unfinished turn in sess2.
     runtime
@@ -4523,7 +4655,9 @@ fn crash_recovery_finalizes_multiple_turns_filters_done_and_clears_blocked_task(
 
     let recovered_rt =
         LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
-    let interrupted = recovered_rt.list_interrupted_tasks().expect("list interrupted");
+    let interrupted = recovered_rt
+        .list_interrupted_tasks()
+        .expect("list interrupted");
     assert_eq!(
         interrupted.len(),
         1,
@@ -4928,7 +5062,9 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
             },
         )
         .expect("set explicit allow hook");
-    let t3 = runtime.create_task(None, "Explicit Allow Hook").expect("t3");
+    let t3 = runtime
+        .create_task(None, "Explicit Allow Hook")
+        .expect("t3");
     let r3 = runtime
         .run_task_prompt(&t3.id, "Write auto.txt")
         .expect("run t3");
@@ -5039,8 +5175,10 @@ fn opencode_endpoints_auto_inject_stable_per_session_header_without_overriding_e
     let opencode_explicit = Arc::new(HeaderRecordingAdapter::new());
     let openai_regular = Arc::new(HeaderRecordingAdapter::new());
 
-    let explicit_headers =
-        BTreeMap::from([(String::from("X-OpenCode-Session"), String::from("ses_custom_user"))]);
+    let explicit_headers = BTreeMap::from([(
+        String::from("X-OpenCode-Session"),
+        String::from("ses_custom_user"),
+    )]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
         LiliaDataPaths::from_home(home.path()),
@@ -5079,7 +5217,9 @@ fn opencode_endpoints_auto_inject_stable_per_session_header_without_overriding_e
     let task_b = runtime.create_task(None, "Task B").expect("task b");
     runtime.run_task_prompt(&task_b.id, "Turn 1").expect("b1");
 
-    let task_explicit = runtime.create_task(None, "Task Explicit").expect("task exp");
+    let task_explicit = runtime
+        .create_task(None, "Task Explicit")
+        .expect("task exp");
     runtime
         .set_task_provider_override(&task_explicit.id, Some("opencode-explicit"))
         .expect("override explicit");
@@ -5087,7 +5227,9 @@ fn opencode_endpoints_auto_inject_stable_per_session_header_without_overriding_e
         .run_task_prompt(&task_explicit.id, "Explicit")
         .expect("explicit run");
 
-    let task_openai = runtime.create_task(None, "Task OpenAI").expect("task openai");
+    let task_openai = runtime
+        .create_task(None, "Task OpenAI")
+        .expect("task openai");
     runtime
         .set_task_provider_override(&task_openai.id, Some("openai-regular"))
         .expect("override openai");
@@ -5110,7 +5252,10 @@ fn opencode_endpoints_auto_inject_stable_per_session_header_without_overriding_e
         .get("x-opencode-session")
         .expect("auto-injected x-opencode-session on task B turn 1");
     assert!(h_a1.starts_with("ses_"), "expected ses_ prefix, got {h_a1}");
-    assert_eq!(h_a1, h_a2, "same session must keep stable x-opencode-session");
+    assert_eq!(
+        h_a1, h_a2,
+        "same session must keep stable x-opencode-session"
+    );
     assert_ne!(
         h_a1, h_b1,
         "distinct sessions must get distinct x-opencode-session headers"
@@ -5147,7 +5292,9 @@ fn failed_turn_formats_clean_error_persists_failed_event_and_projects_timeline_e
     let adapter = Arc::new(ScriptedAdapter::new(vec![Err(ProtocolError {
         code: "agent.adapter.http_status".into(),
         class: ProtocolErrorClass::NonRetryable,
-        message: "model endpoint returned HTTP 402: This model is from OpenCode API, balance is empty".into(),
+        message:
+            "model endpoint returned HTTP 402: This model is from OpenCode API, balance is empty"
+                .into(),
         retry_after_ms: None,
     })]));
 
@@ -5166,7 +5313,11 @@ fn failed_turn_formats_clean_error_persists_failed_event_and_projects_timeline_e
     let err = runtime
         .run_task_prompt(&task.id, "Test prompt")
         .expect_err("HTTP 402 must fail without retry");
-    assert_eq!(adapter.calls.load(Ordering::SeqCst), 1, "HTTP 402 must not retry");
+    assert_eq!(
+        adapter.calls.load(Ordering::SeqCst),
+        1,
+        "HTTP 402 must not retry"
+    );
     let err_text = err.to_string();
     assert!(err_text.contains("HTTP 402"), "got: {err_text}");
     assert!(err_text.contains("balance is empty"), "got: {err_text}");
@@ -5326,7 +5477,9 @@ fn model_family_overlay_selection_adapts_system_prompt_without_changing_core() {
         .expect("open runtime");
         let task = runtime.create_task(None, "Overlay Test").expect("task");
         let inspection = runtime.inspect_prompt_assembly(Some(&task.id));
-        runtime.run_task_prompt(&task.id, "Check overlay").expect("run");
+        runtime
+            .run_task_prompt(&task.id, "Check overlay")
+            .expect("run");
 
         let seen = adapter.seen_requests.lock().unwrap();
         let sys: Vec<String> = seen[0]
@@ -5447,12 +5600,9 @@ fn subagent_shares_parent_static_system_prefix_and_places_role_in_user_prompt() 
         .join("\n");
     assert!(child_user_prompt.contains("<subagent-instructions>"));
     assert!(child_user_prompt.contains(lilia_contracts::harness_subagent_baseline()));
-    assert!(
-        child_user_prompt.contains(
-            lilia_contracts::harness_subagent_role_prompt("explorer")
-                .expect("explorer role prompt")
-        )
-    );
+    assert!(child_user_prompt.contains(
+        lilia_contracts::harness_subagent_role_prompt("explorer").expect("explorer role prompt")
+    ));
     assert!(child_user_prompt.contains("Map out crate dependencies"));
 }
 
@@ -5516,7 +5666,10 @@ fn skills_activation_preserves_static_kv_prefix_and_injects_body_in_trailing() {
     let p2 = extract_prefix(&seen[1].request.messages);
     let p3 = extract_prefix(&seen[2].request.messages);
     assert_eq!(p1, p2, "activating a skill must not change Prefix messages");
-    assert_eq!(p1, p3, "deactivating a skill must not change Prefix messages");
+    assert_eq!(
+        p1, p3,
+        "deactivating a skill must not change Prefix messages"
+    );
     let p1_joined = p1.join("\n");
     assert!(p1_joined.contains("/kv-skill"));
     assert!(!p1_joined.contains("UNIQUE_SKILL_BODY_KV_991"));
@@ -5629,9 +5782,7 @@ fn manual_plan_mode_exit_injects_one_shot_trailing_reminder_and_keeps_prefix_sta
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Manual Plan Exit")
-        .expect("task");
+    let task = runtime.create_task(None, "Manual Plan Exit").expect("task");
     runtime
         .set_task_plan_mode(&task.id, true)
         .expect("enable plan mode");
@@ -5694,7 +5845,10 @@ fn manual_plan_mode_exit_injects_one_shot_trailing_reminder_and_keeps_prefix_sta
                 && m.content.contains(plan_mode_exited_reminder())
         })
         .count();
-    assert_eq!(exit_count_turn2, 1, "Turn 2 must inject 1-shot plan exit reminder");
+    assert_eq!(
+        exit_count_turn2, 1,
+        "Turn 2 must inject 1-shot plan exit reminder"
+    );
     assert_eq!(
         exit_count_turn3, 0,
         "Turn 3 must not repeat the 1-shot plan exit reminder"
@@ -5767,7 +5921,10 @@ fn subagent_inherits_parent_task_provider_override_and_overlay() {
     .expect("open runtime");
 
     let project = runtime
-        .create_project("SubagentProviderOverride", Some(&ws.path().display().to_string()))
+        .create_project(
+            "SubagentProviderOverride",
+            Some(&ws.path().display().to_string()),
+        )
         .expect("project");
     let task = runtime
         .create_task(Some(&project.id), "Provider Override Task")
@@ -5819,12 +5976,12 @@ fn custom_profile_explicit_model_and_task_provider_override_match_prompt_target(
     let home = tempfile::tempdir().expect("temp home");
     let ws = tempfile::tempdir().expect("temp workspace");
 
-    let default_adapter = Arc::new(ScriptedAdapter::new(vec![
-        text_result("Custom profile turn ok"),
-    ]));
-    let gemini_adapter = Arc::new(ScriptedAdapter::new(vec![
-        text_result("Gemini override turn ok"),
-    ]));
+    let default_adapter = Arc::new(ScriptedAdapter::new(vec![text_result(
+        "Custom profile turn ok",
+    )]));
+    let gemini_adapter = Arc::new(ScriptedAdapter::new(vec![text_result(
+        "Gemini override turn ok",
+    )]));
 
     let mut default_models = BTreeMap::new();
     default_models.insert("gpt-5.4".to_owned(), ModelCapability::default());

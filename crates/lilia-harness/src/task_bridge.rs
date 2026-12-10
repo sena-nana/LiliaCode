@@ -10,12 +10,12 @@ use lilia_contracts::{
 use lilia_plugin_extensions::HookDecisionKind;
 use lilia_storage::ProductRepository;
 use mutsuki_agent_contracts::{
-    AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AGENT_MESSAGE_CONTEXT_PLACEMENT_META,
-    AgentContentPart, AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage,
-    AgentMessageContextInjection, AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult,
-    AgentRunStatus, AgentSession, AgentToolListRequest, ApprovalDenialPolicy, CONTEXT_SOURCE_PROMPT,
-    ContextInjectionPlacement, ContextProvenance, InteractionRequest, InteractionResolution,
-    PermissionDecision, PermissionDecisionKind, PermissionRequest, ToolSideEffect,
+    AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AGENT_MESSAGE_CONTEXT_PLACEMENT_META, AgentContentPart,
+    AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage, AgentMessageContextInjection,
+    AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult, AgentRunStatus, AgentSession,
+    AgentToolListRequest, ApprovalDenialPolicy, CONTEXT_SOURCE_PROMPT, ContextInjectionPlacement,
+    ContextProvenance, InteractionRequest, InteractionResolution, PermissionDecision,
+    PermissionDecisionKind, PermissionRequest, ToolSideEffect,
 };
 
 const DEFAULT_CODING_MAX_STEPS: u32 = 24;
@@ -267,9 +267,9 @@ impl<'a> LiliaTaskBridge<'a> {
         reasoning_effort: ReasoningEffort,
         request: &mut AgentRunRequest,
     ) {
-        let (resolved_provider, resolved_model) = self
-            .engine
-            .resolve_effective_provider_and_model(profile_id, Some(task_id), None, None);
+        let (resolved_provider, resolved_model) =
+            self.engine
+                .resolve_effective_provider_and_model(profile_id, Some(task_id), None, None);
         request.provider_hint = resolved_provider;
         request.model = resolved_model;
         let mut meta = match request.metadata.take() {
@@ -378,7 +378,10 @@ impl<'a> LiliaTaskBridge<'a> {
         Ok(())
     }
 
-    pub fn subscribe_task_stream(&self, task_id: &TaskId) -> Result<TaskStreamHandle, HarnessError> {
+    pub fn subscribe_task_stream(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<TaskStreamHandle, HarnessError> {
         let session = self.ensure_task_session(task_id)?;
         let baseline = session.events.last().map_or(0, |e| e.sequence);
         self.engine
@@ -731,11 +734,7 @@ impl<'a> LiliaTaskBridge<'a> {
                     } else {
                         "stop hook requires approval"
                     };
-                    let reason = format_hook_denial_reason(
-                        stop_outcome.reason,
-                        &notices,
-                        fallback,
-                    );
+                    let reason = format_hook_denial_reason(stop_outcome.reason, &notices, fallback);
                     let _ = self.record_hook_notices_in_session(
                         session_id,
                         turn_id,
@@ -773,11 +772,7 @@ impl<'a> LiliaTaskBridge<'a> {
         }
     }
 
-    fn notify_turn_status_if_needed(
-        &self,
-        session_id: &str,
-        status: &AgentRunStatus,
-    ) {
+    fn notify_turn_status_if_needed(&self, session_id: &str, status: &AgentRunStatus) {
         match status {
             AgentRunStatus::WaitingApproval => {
                 self.fire_notification_hook(session_id, "Agent turn waiting for approval");
@@ -825,7 +820,9 @@ impl<'a> LiliaTaskBridge<'a> {
             return Err(HarnessError::Agent("task prompt must not be empty".into()));
         }
         let mut session = self.ensure_task_session(task_id)?;
-        let ws_for_prompt = self.engine.resolve_effective_workspace(Some(&session.session_id));
+        let ws_for_prompt = self
+            .engine
+            .resolve_effective_workspace(Some(&session.session_id));
         let mut effective_prompt =
             self.prepare_slash_skill_prompt(&session.session_id, ws_for_prompt.as_deref(), prompt);
         let hooks_for_prompt = self.engine.hook_engine(ws_for_prompt.as_deref())?;
@@ -884,12 +881,9 @@ impl<'a> LiliaTaskBridge<'a> {
         if !effective_prompt.trim().is_empty() {
             let _ = self.auto_title_task_if_default(task_id, &effective_prompt);
         }
-        let prompt_target = self.engine.resolve_prompt_target(
-            &session.profile_id,
-            Some(task_id),
-            None,
-            None,
-        );
+        let prompt_target =
+            self.engine
+                .resolve_prompt_target(&session.profile_id, Some(task_id), None, None);
         let effective_provider = prompt_target.provider_id.clone();
         let effective_model = Some(prompt_target.model_id.clone());
         let context_window = self.engine.effective_context_window_for_provider(
@@ -1093,7 +1087,10 @@ impl<'a> LiliaTaskBridge<'a> {
                             continue;
                         }
                     }
-                    self.fire_notification_hook(&active_session_id, &format!("Agent turn failed: {err}"));
+                    self.fire_notification_hook(
+                        &active_session_id,
+                        &format!("Agent turn failed: {err}"),
+                    );
                     let _ = self.fire_turn_end_hooks(
                         &active_session_id,
                         &turn_id,
@@ -1503,7 +1500,8 @@ impl<'a> LiliaTaskBridge<'a> {
                 .set_session_active_skills(session_id, vec![invocation.skill.name.clone()]);
             return invocation.expanded_prompt;
         }
-        self.engine.set_session_active_skills(session_id, Vec::new());
+        self.engine
+            .set_session_active_skills(session_id, Vec::new());
         prompt.to_owned()
     }
 
@@ -1728,10 +1726,7 @@ impl<'a> LiliaTaskBridge<'a> {
             revision: ProductRevision::INITIAL,
         };
         self.product_store.replace_binding_for_task(replacement)?;
-        let baseline = replacement_session
-            .events
-            .last()
-            .map_or(0, |e| e.sequence);
+        let baseline = replacement_session.events.last().map_or(0, |e| e.sequence);
         self.engine.record_task_session_binding(
             &task.id,
             &replacement_session.session_id,
@@ -2019,12 +2014,14 @@ impl<'a> LiliaTaskBridge<'a> {
         let summary = if options.use_model_summary && self.engine.has_registered_provider() {
             let prompt =
                 build_model_compaction_prompt(&split.earlier_messages, options.max_summary_chars);
-            match self.engine.summarize_messages_with_model_override_for_session(
-                Some(&source.session_id),
-                &target_profile_id,
-                &prompt,
-                model_override.as_deref(),
-            ) {
+            match self
+                .engine
+                .summarize_messages_with_model_override_for_session(
+                    Some(&source.session_id),
+                    &target_profile_id,
+                    &prompt,
+                    model_override.as_deref(),
+                ) {
                 Ok(text) if !text.trim().is_empty() => text,
                 Err(err @ HarnessError::Cancelled { .. }) => return Err(err),
                 _ => {
@@ -2170,7 +2167,10 @@ impl<'a> LiliaTaskBridge<'a> {
                 Err(err)
             }
             Err(err) => {
-                self.fire_notification_hook(&session.session_id, &format!("Agent turn failed: {err}"));
+                self.fire_notification_hook(
+                    &session.session_id,
+                    &format!("Agent turn failed: {err}"),
+                );
                 let _ =
                     self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
                 Err(err)
@@ -2294,7 +2294,10 @@ impl<'a> LiliaTaskBridge<'a> {
                 {
                     let _ = self.engine.plan_modes().restore_active(task_id);
                 }
-                self.fire_notification_hook(&session.session_id, &format!("Agent turn failed: {err}"));
+                self.fire_notification_hook(
+                    &session.session_id,
+                    &format!("Agent turn failed: {err}"),
+                );
                 let _ =
                     self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
                 Err(err)

@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
@@ -920,8 +920,11 @@ fn ensure_automation_run_log_columns(conn: &rusqlite::Connection) -> Result<(), 
         .filter_map(Result::ok)
         .collect();
     if !cols.iter().any(|c| c == "run_status") {
-        conn.execute("ALTER TABLE automation_run_logs ADD COLUMN run_status TEXT", [])
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        conn.execute(
+            "ALTER TABLE automation_run_logs ADD COLUMN run_status TEXT",
+            [],
+        )
+        .map_err(|err| HarnessError::Persistence(err.to_string()))?;
     }
     Ok(())
 }
@@ -1321,7 +1324,11 @@ fn parse_timezone_spec(raw: Option<&str>) -> Result<CronTimezone, HarnessError> 
         if let Some(sign) = etc_rest.chars().next().filter(|c| *c == '+' || *c == '-')
             && let Ok(hours) = etc_rest[1..].parse::<i32>()
         {
-            let secs = if sign == '-' { hours * 3600 } else { -hours * 3600 };
+            let secs = if sign == '-' {
+                hours * 3600
+            } else {
+                -hours * 3600
+            };
             if (-14 * 3600..=14 * 3600).contains(&secs) {
                 return Ok(CronTimezone::FixedOffsetSecs(secs));
             }
@@ -1340,27 +1347,25 @@ fn parse_timezone_spec(raw: Option<&str>) -> Result<CronTimezone, HarnessError> 
         let digits = trimmed[1..].trim();
         let (hours, mins) = if let Some((h, m)) = digits.split_once(':') {
             (
-                h.parse::<i32>().map_err(|_| {
-                    HarnessError::Agent(format!("invalid cron timezone `{s}`"))
-                })?,
-                m.parse::<i32>().map_err(|_| {
-                    HarnessError::Agent(format!("invalid cron timezone `{s}`"))
-                })?,
+                h.parse::<i32>()
+                    .map_err(|_| HarnessError::Agent(format!("invalid cron timezone `{s}`")))?,
+                m.parse::<i32>()
+                    .map_err(|_| HarnessError::Agent(format!("invalid cron timezone `{s}`")))?,
             )
         } else if digits.len() == 4 {
             (
-                digits[..2].parse::<i32>().map_err(|_| {
-                    HarnessError::Agent(format!("invalid cron timezone `{s}`"))
-                })?,
-                digits[2..].parse::<i32>().map_err(|_| {
-                    HarnessError::Agent(format!("invalid cron timezone `{s}`"))
-                })?,
+                digits[..2]
+                    .parse::<i32>()
+                    .map_err(|_| HarnessError::Agent(format!("invalid cron timezone `{s}`")))?,
+                digits[2..]
+                    .parse::<i32>()
+                    .map_err(|_| HarnessError::Agent(format!("invalid cron timezone `{s}`")))?,
             )
         } else {
             (
-                digits.parse::<i32>().map_err(|_| {
-                    HarnessError::Agent(format!("invalid cron timezone `{s}`"))
-                })?,
+                digits
+                    .parse::<i32>()
+                    .map_err(|_| HarnessError::Agent(format!("invalid cron timezone `{s}`")))?,
                 0,
             )
         };
@@ -1493,9 +1498,8 @@ pub fn local_timezone_offset_secs(unix_secs: i64) -> i32 {
             milliseconds: 0,
         };
         let mut local_st = WinSystemTime::default();
-        let ok = unsafe {
-            SystemTimeToTzSpecificLocalTime(core::ptr::null(), &utc_st, &mut local_st)
-        };
+        let ok =
+            unsafe { SystemTimeToTzSpecificLocalTime(core::ptr::null(), &utc_st, &mut local_st) };
         if ok != 0 {
             let local_days = days_from_civil(
                 i64::from(local_st.year),
@@ -1802,12 +1806,9 @@ mod tests {
         // 2026-01-05 09:00:00 UTC is Monday (1_767_603_600_000 ms).
         // In UTC, next `*/15 9-17 * * mon-fri` after 09:00:00 is 09:15:00 (+900_000 ms).
         let mon_09_00_ms: u64 = 1_767_603_600_000;
-        let next_utc = next_cron_run_after_ms_in_timezone(
-            "*/15 9-17 * * mon-fri",
-            mon_09_00_ms,
-            Some("UTC"),
-        )
-        .expect("next utc");
+        let next_utc =
+            next_cron_run_after_ms_in_timezone("*/15 9-17 * * mon-fri", mon_09_00_ms, Some("UTC"))
+                .expect("next utc");
         assert_eq!(next_utc, mon_09_00_ms + 15 * 60_000);
 
         // Explicit timezone offset (+08:00): 2026-01-05 09:00:00 UTC is 17:00:00 +08:00,
@@ -1901,7 +1902,10 @@ mod tests {
             .list_automation_runs(Some("auto-long-approval"))
             .expect("list runs");
         assert_eq!(persisted.len(), 1);
-        assert_eq!(persisted[0].run_status, AutomationRunStatus::WaitingApproval);
+        assert_eq!(
+            persisted[0].run_status,
+            AutomationRunStatus::WaitingApproval
+        );
         assert!(persisted[0].is_waiting_approval());
     }
 
@@ -1937,31 +1941,62 @@ mod tests {
         );
 
         // 2. Timezone validation (±14:00 + IANA zones) and clearing back to None
-        assert!(next_cron_run_after_ms_in_timezone("0 9 * * *", 1_767_603_600_000, Some("+14:00")).is_ok());
-        assert!(next_cron_run_after_ms_in_timezone("0 9 * * *", 1_767_603_600_000, Some("-14:00")).is_ok());
-        assert!(next_cron_run_after_ms_in_timezone("0 9 * * *", 1_767_603_600_000, Some("+14:30")).is_err());
-        assert!(next_cron_run_after_ms_in_timezone("0 9 * * *", 1_767_603_600_000, Some("+15:00")).is_err());
-        assert!(next_cron_run_after_ms_in_timezone("0 9 * * *", 1_767_603_600_000, Some("Invalid/Zone")).is_err());
+        assert!(
+            next_cron_run_after_ms_in_timezone("0 9 * * *", 1_767_603_600_000, Some("+14:00"))
+                .is_ok()
+        );
+        assert!(
+            next_cron_run_after_ms_in_timezone("0 9 * * *", 1_767_603_600_000, Some("-14:00"))
+                .is_ok()
+        );
+        assert!(
+            next_cron_run_after_ms_in_timezone("0 9 * * *", 1_767_603_600_000, Some("+14:30"))
+                .is_err()
+        );
+        assert!(
+            next_cron_run_after_ms_in_timezone("0 9 * * *", 1_767_603_600_000, Some("+15:00"))
+                .is_err()
+        );
+        assert!(
+            next_cron_run_after_ms_in_timezone(
+                "0 9 * * *",
+                1_767_603_600_000,
+                Some("Invalid/Zone")
+            )
+            .is_err()
+        );
 
         // DST spring-forward in America/New_York: 2026-03-08 02:00 EST -> 03:00 EDT.
         // Start just after 2026-03-08 00:30 EST (= 05:30 UTC). `0 9 * * *` must fire at 09:00 EDT (= 13:00 UTC),
         // NOT 14:00 UTC (which an un-updated UTC-day-cached EST -05:00 offset would have produced!).
-        let mar8_0530_utc_ms = (days_from_civil(2026, 3, 8) * 86_400 + 5 * 3_600 + 1_800) as u64 * 1_000;
-        let expected_ny_spring_ms = (days_from_civil(2026, 3, 8) * 86_400 + 13 * 3_600) as u64 * 1_000;
+        let mar8_0530_utc_ms =
+            (days_from_civil(2026, 3, 8) * 86_400 + 5 * 3_600 + 1_800) as u64 * 1_000;
+        let expected_ny_spring_ms =
+            (days_from_civil(2026, 3, 8) * 86_400 + 13 * 3_600) as u64 * 1_000;
         assert_eq!(
-            next_cron_run_after_ms_in_timezone("0 9 * * *", mar8_0530_utc_ms, Some("America/New_York"))
-                .unwrap(),
+            next_cron_run_after_ms_in_timezone(
+                "0 9 * * *",
+                mar8_0530_utc_ms,
+                Some("America/New_York")
+            )
+            .unwrap(),
             expected_ny_spring_ms
         );
 
         // DST fall-back in America/New_York: 2026-11-01 02:00 EDT -> 01:00 EST.
         // Start at 2026-11-01 00:30 EDT (= 04:30 UTC). `0 9 * * *` must fire at 09:00 EST (= 14:00 UTC),
         // NOT 13:00 UTC!
-        let nov1_0430_utc_ms = (days_from_civil(2026, 11, 1) * 86_400 + 4 * 3_600 + 1_800) as u64 * 1_000;
-        let expected_ny_fall_ms = (days_from_civil(2026, 11, 1) * 86_400 + 14 * 3_600) as u64 * 1_000;
+        let nov1_0430_utc_ms =
+            (days_from_civil(2026, 11, 1) * 86_400 + 4 * 3_600 + 1_800) as u64 * 1_000;
+        let expected_ny_fall_ms =
+            (days_from_civil(2026, 11, 1) * 86_400 + 14 * 3_600) as u64 * 1_000;
         assert_eq!(
-            next_cron_run_after_ms_in_timezone("0 9 * * *", nov1_0430_utc_ms, Some("America/New_York"))
-                .unwrap(),
+            next_cron_run_after_ms_in_timezone(
+                "0 9 * * *",
+                nov1_0430_utc_ms,
+                Some("America/New_York")
+            )
+            .unwrap(),
             expected_ny_fall_ms
         );
 

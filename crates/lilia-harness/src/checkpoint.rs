@@ -134,7 +134,11 @@ impl std::fmt::Debug for WorkspaceCheckpointStore {
     }
 }
 
-type NetRestorePlan = (Vec<String>, BTreeMap<String, Option<Vec<u8>>>, BTreeSet<String>);
+type NetRestorePlan = (
+    Vec<String>,
+    BTreeMap<String, Option<Vec<u8>>>,
+    BTreeSet<String>,
+);
 
 impl WorkspaceCheckpointStore {
     pub fn from_lilia_home(lilia_home: impl AsRef<Path>) -> Self {
@@ -630,7 +634,9 @@ impl WorkspaceCheckpointStore {
         let redo_path = session_dir.join(REDO_MANIFEST_FILE_NAME);
         let bytes = fs::read(&redo_path).map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
-                HarnessError::Agent(format!("no redo snapshot available for session `{session_id}`"))
+                HarnessError::Agent(format!(
+                    "no redo snapshot available for session `{session_id}`"
+                ))
             } else {
                 HarnessError::Io(err)
             }
@@ -785,7 +791,10 @@ impl WorkspaceCheckpointStore {
     ) -> Result<(), HarnessError> {
         let post = Self::capture_workspace_exec_snapshot(sandbox);
         for (rel, pre_bytes) in &pre.files {
-            if self.has_file_entry(session_id, turn_id, rel).unwrap_or(false) {
+            if self
+                .has_file_entry(session_id, turn_id, rel)
+                .unwrap_or(false)
+            {
                 continue;
             }
             let changed = match post.files.get(rel) {
@@ -810,7 +819,9 @@ impl WorkspaceCheckpointStore {
         for rel in post.files.keys() {
             if !pre.files.contains_key(rel)
                 && !pre.truncated_files.contains(rel)
-                && !self.has_file_entry(session_id, turn_id, rel).unwrap_or(false)
+                && !self
+                    .has_file_entry(session_id, turn_id, rel)
+                    .unwrap_or(false)
             {
                 let _ = self.record_staged_snapshot(
                     session_id,
@@ -1601,11 +1612,17 @@ mod tests {
         let sandbox = WorkspaceSandbox::new(workspace.path()).expect("sandbox");
         let store = WorkspaceCheckpointStore::from_lilia_home(home.path());
 
-        sandbox.write_atomic("keep.txt", b"v1\n").expect("seed keep");
-        sandbox.write_atomic("edit.txt", b"v1\n").expect("seed edit");
+        sandbox
+            .write_atomic("keep.txt", b"v1\n")
+            .expect("seed keep");
+        sandbox
+            .write_atomic("edit.txt", b"v1\n")
+            .expect("seed edit");
 
         let pre_snap = WorkspaceCheckpointStore::capture_workspace_exec_snapshot(&sandbox);
-        sandbox.write_atomic("edit.txt", b"v2\n").expect("mutate edit");
+        sandbox
+            .write_atomic("edit.txt", b"v2\n")
+            .expect("mutate edit");
         sandbox
             .write_atomic("keep.txt", b"v2\n")
             .expect("mutate keep");

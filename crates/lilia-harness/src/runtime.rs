@@ -58,8 +58,8 @@ use lilia_plugin_web::{
 };
 use lilia_plugin_workspace::{WorkspaceError, WorkspaceResolver, WorkspaceSandbox};
 use lilia_storage::{
-    LegacyImportPreview, LegacyImportReport, LiliaDataPaths, MigrationRunRecord,
-    ProductRepository, SqliteProductStore, execute_legacy_import as run_legacy_import,
+    LegacyImportPreview, LegacyImportReport, LiliaDataPaths, MigrationRunRecord, ProductRepository,
+    SqliteProductStore, execute_legacy_import as run_legacy_import,
     list_migration_runs as query_migration_runs, preview_legacy_import as inspect_legacy_import,
 };
 use mutsuki_agent_contracts::{
@@ -374,8 +374,7 @@ impl LiliaHarnessRuntime {
             .compile_agent_profile()
             .map_err(|err| HarnessError::Profile(err.message))?;
         let custom_profiles = read_custom_profiles(&paths)?;
-        let mut compiled_profiles =
-            Vec::with_capacity(all_specs.len() + custom_profiles.len());
+        let mut compiled_profiles = Vec::with_capacity(all_specs.len() + custom_profiles.len());
         for spec in &all_specs {
             compiled_profiles.push(
                 spec.compile_agent_profile()
@@ -518,19 +517,20 @@ impl LiliaHarnessRuntime {
                             continue;
                         }
                     };
-                    let manifest =
-                        match serde_json::from_str::<lilia_plugin_creator::UserPluginManifest>(&raw)
-                        {
-                            Ok(manifest) => manifest,
-                            Err(err) => {
-                                boot_diagnostics.push(UserPluginLoadDiagnostic {
-                                    plugin_id: plugin.plugin_id,
-                                    stage: "manifest_parse".to_owned(),
-                                    error: err.to_string(),
-                                });
-                                continue;
-                            }
-                        };
+                    let manifest = match serde_json::from_str::<
+                        lilia_plugin_creator::UserPluginManifest,
+                    >(&raw)
+                    {
+                        Ok(manifest) => manifest,
+                        Err(err) => {
+                            boot_diagnostics.push(UserPluginLoadDiagnostic {
+                                plugin_id: plugin.plugin_id,
+                                stage: "manifest_parse".to_owned(),
+                                error: err.to_string(),
+                            });
+                            continue;
+                        }
+                    };
                     if lilia_plugin_creator::process_runtime::resolve_plugin_entrypoint(
                         &plugin_dir,
                         &manifest,
@@ -1746,7 +1746,10 @@ impl LiliaHarnessRuntime {
         self.engine.subscribe_session_stream(session_id)
     }
 
-    pub fn subscribe_task_stream(&self, task_id: &TaskId) -> Result<TaskStreamHandle, HarnessError> {
+    pub fn subscribe_task_stream(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<TaskStreamHandle, HarnessError> {
         self.task_bridge().subscribe_task_stream(task_id)
     }
 
@@ -3415,7 +3418,10 @@ impl LiliaTurnExecutor {
         self.engine.subscribe_session_stream(session_id)
     }
 
-    pub fn subscribe_task_stream(&self, task_id: &TaskId) -> Result<TaskStreamHandle, HarnessError> {
+    pub fn subscribe_task_stream(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<TaskStreamHandle, HarnessError> {
         self.task_bridge().subscribe_task_stream(task_id)
     }
 
@@ -4163,14 +4169,20 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp home");
         let ws = temp.path().join("ws");
         std::fs::create_dir_all(&ws).expect("ws");
-        let runtime =
-            LiliaHarnessRuntime::open_in_dir(temp.path(), LiliaMode::Standard).expect("open runtime");
-        let project = runtime.create_project("proj", Some(ws.to_string_lossy().as_ref())).expect("proj");
-        let task = runtime.create_task(Some(&project.id), "stream test").expect("task");
+        let runtime = LiliaHarnessRuntime::open_in_dir(temp.path(), LiliaMode::Standard)
+            .expect("open runtime");
+        let project = runtime
+            .create_project("proj", Some(ws.to_string_lossy().as_ref()))
+            .expect("proj");
+        let task = runtime
+            .create_task(Some(&project.id), "stream test")
+            .expect("task");
 
         // Ensure initial bound session & subscribe via TaskStreamHandle.
         let s1 = runtime.ensure_task_session(&task.id).expect("s1");
-        let mut stream = runtime.subscribe_task_stream(&task.id).expect("subscribe task stream");
+        let mut stream = runtime
+            .subscribe_task_stream(&task.id)
+            .expect("subscribe task stream");
         assert_eq!(stream.tracker.current_session_id(), s1.session_id);
         assert!(stream.tracker.matches_session(Some(&s1.session_id)));
 
@@ -4179,7 +4191,9 @@ mod tests {
             .engine()
             .create_session("lilia.profile.standard", Some("stream test".into()))
             .expect("s2");
-        runtime.engine().record_task_session_binding(&task.id, &s2.session_id, 0);
+        runtime
+            .engine()
+            .record_task_session_binding(&task.id, &s2.session_id, 0);
         assert!(stream.tracker.matches_session(Some(&s2.session_id)));
         runtime
             .engine()

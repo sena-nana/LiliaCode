@@ -99,7 +99,8 @@ pub fn prepare_file_attachment(
     let mut mime_type = detect_mime_type_from_header(source_path, &header).to_owned();
     let office_kind = detect_office_extension(source_path);
     let stored_size_bytes = if let Some(kind) = office_kind {
-        let extracted = extract_office_document_text(source_path, kind, MAX_INLINE_TEXT_ATTACHMENT_BYTES)?;
+        let extracted =
+            extract_office_document_text(source_path, kind, MAX_INLINE_TEXT_ATTACHMENT_BYTES)?;
         let bytes = extracted.as_bytes();
         fs::write(&stored_path, bytes)?;
         mime_type = String::from("text/plain");
@@ -511,14 +512,13 @@ pub fn detect_mime_type_from_header(path: &Path, header: &[u8]) -> &'static str 
         Some("md" | "markdown" | "mdx") => "text/markdown",
         Some(
             "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi" | "go" | "java"
-            | "kt" | "kts" | "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "hh" | "cs" | "fs"
-            | "rb" | "php" | "swift" | "lua" | "zig" | "dart" | "r" | "scala" | "clj"
-            | "ex" | "exs" | "erl" | "hs" | "ml" | "vue" | "svelte" | "astro" | "toml"
-            | "yaml" | "yml" | "xml" | "html" | "htm" | "css" | "scss" | "sass" | "less"
-            | "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "bat" | "cmd" | "sql"
-            | "proto" | "graphql" | "gql" | "env" | "ini" | "cfg" | "conf" | "properties"
-            | "tf" | "tfvars" | "hcl" | "nix" | "gradle" | "cmake" | "diff" | "patch"
-            | "txt" | "csv" | "tsv" | "log" | "lock",
+            | "kt" | "kts" | "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "hh" | "cs" | "fs" | "rb"
+            | "php" | "swift" | "lua" | "zig" | "dart" | "r" | "scala" | "clj" | "ex" | "exs"
+            | "erl" | "hs" | "ml" | "vue" | "svelte" | "astro" | "toml" | "yaml" | "yml" | "xml"
+            | "html" | "htm" | "css" | "scss" | "sass" | "less" | "sh" | "bash" | "zsh" | "fish"
+            | "ps1" | "psm1" | "bat" | "cmd" | "sql" | "proto" | "graphql" | "gql" | "env" | "ini"
+            | "cfg" | "conf" | "properties" | "tf" | "tfvars" | "hcl" | "nix" | "gradle" | "cmake"
+            | "diff" | "patch" | "txt" | "csv" | "tsv" | "log" | "lock",
         ) => "text/plain",
         _ if is_likely_utf8_text(header) => "text/plain",
         _ => "application/octet-stream",

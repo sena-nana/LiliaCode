@@ -97,9 +97,7 @@ fn titlebar_expanded_sidebar_aligns_breadcrumb_with_primary_and_expands_dynamica
         .expect("mount workbench");
 
         document.context_mut().flush_reactive().expect("flush");
-        document
-            .flush(viewport, &mut shaper)
-            .expect("layout flush");
+        document.flush(viewport, &mut shaper).expect("layout flush");
 
         let title_bar_id = document
             .context()
@@ -123,7 +121,9 @@ fn titlebar_expanded_sidebar_aligns_breadcrumb_with_primary_and_expands_dynamica
             .node(leading_slot_id)
             .and_then(|n| n.children.first().copied())
             .expect("title_leading child");
-        let title_leading_box = world.layout_box(title_leading_id).expect("title_leading box");
+        let title_leading_box = world
+            .layout_box(title_leading_id)
+            .expect("title_leading box");
         let left_zone_id = world
             .node(title_leading_id)
             .and_then(|n| n.children.first().copied())
@@ -212,17 +212,13 @@ fn titlebar_collapsed_sidebar_shows_compensation_buttons_and_shifts_breadcrumb()
         .expect("mount window");
     app.set_viewport_size(1280.0, 800.0);
     document.context_mut().flush_reactive().expect("flush");
-    document
-        .flush(viewport, &mut shaper)
-        .expect("layout flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
 
     // Collapse sidebar via real app method
     app.toggle_sidebar(WindowId::PRIMARY, document.context_mut())
         .expect("collapse sidebar");
     document.context_mut().flush_reactive().expect("flush");
-    document
-        .flush(viewport, &mut shaper)
-        .expect("layout flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
 
     let (new_task_id, settings_id, breadcrumb_id) = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
@@ -301,9 +297,7 @@ fn titlebar_collapsed_sidebar_shows_compensation_buttons_and_shifts_breadcrumb()
     app.dispatch_window_action(WindowId::PRIMARY, document.context_mut(), &new_task_action)
         .expect("execute ACTION_NEW_TASK");
     document.context_mut().flush_reactive().expect("flush");
-    document
-        .flush(viewport, &mut shaper)
-        .expect("layout flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(
@@ -339,9 +333,7 @@ fn titlebar_collapsed_sidebar_shows_compensation_buttons_and_shifts_breadcrumb()
     app.select_tab(WindowId::PRIMARY, document.context_mut(), target_tab)
         .expect("switch to Settings");
     document.context_mut().flush_reactive().expect("flush");
-    document
-        .flush(viewport, &mut shaper)
-        .expect("layout flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
 
     let back_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
@@ -401,9 +393,7 @@ fn titlebar_collapsed_sidebar_shows_compensation_buttons_and_shifts_breadcrumb()
     app.select_tab(WindowId::PRIMARY, document.context_mut(), back_tab)
         .expect("return to Conversation");
     document.context_mut().flush_reactive().expect("flush");
-    document
-        .flush(viewport, &mut shaper)
-        .expect("layout flush");
+    document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
@@ -424,7 +414,8 @@ fn titlebar_offscreen_snapshots_render_expanded_collapsed_and_settings() {
 
     let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
     let size = Size::new(1280, 800);
-    let dump_dir = std::env::var_os("LILIA_DUMP_TITLEBAR_SNAPSHOT_DIR").map(std::path::PathBuf::from);
+    let dump_dir =
+        std::env::var_os("LILIA_DUMP_TITLEBAR_SNAPSHOT_DIR").map(std::path::PathBuf::from);
     if let Some(ref dir) = dump_dir {
         std::fs::create_dir_all(dir).expect("create snapshot dump dir");
     }
@@ -461,8 +452,9 @@ fn titlebar_offscreen_snapshots_render_expanded_collapsed_and_settings() {
             .set_theme_tokens(builtin_theme_arc(appearance))
             .expect("install builtin theme");
         let mut shaper = NanaTextShaper::default();
-        let handles = mount_workbench_view_with_handles(document.context_mut(), doc_id, store_state)
-            .expect("mount workbench");
+        let handles =
+            mount_workbench_view_with_handles(document.context_mut(), doc_id, store_state)
+                .expect("mount workbench");
         let items = compute_breadcrumb_items(handles.store);
         document
             .context_mut()
@@ -494,7 +486,13 @@ fn titlebar_offscreen_snapshots_render_expanded_collapsed_and_settings() {
         frames.push(pixels.to_vec());
     }
 
-    assert_ne!(frames[0], frames[1], "expanded vs collapsed dark must differ");
+    assert_ne!(
+        frames[0], frames[1],
+        "expanded vs collapsed dark must differ"
+    );
     assert_ne!(frames[0], frames[2], "dark vs light expanded must differ");
-    assert_ne!(frames[1], frames[3], "conversation vs settings collapsed must differ");
+    assert_ne!(
+        frames[1], frames[3],
+        "conversation vs settings collapsed must differ"
+    );
 }

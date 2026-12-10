@@ -467,9 +467,9 @@ impl MemoryService {
         scope: Option<MemoryScope>,
         tags: Option<Vec<String>>,
     ) -> Result<MemoryRecord, HarnessError> {
-        let existing = self.get_memory(id)?.ok_or_else(|| {
-            HarnessError::Agent(format!("memory `{}` not found", id.trim()))
-        })?;
+        let existing = self
+            .get_memory(id)?
+            .ok_or_else(|| HarnessError::Agent(format!("memory `{}` not found", id.trim())))?;
         let next_scope = scope.unwrap_or(existing.scope);
         let (next_project_id, next_task_id) = match next_scope {
             MemoryScope::Global => (None, None),
@@ -614,7 +614,10 @@ impl MemoryService {
         Ok(selected)
     }
 
-    fn query_fts_bm25_scores(&self, query_tokens: &BTreeSet<String>) -> std::collections::HashMap<String, i64> {
+    fn query_fts_bm25_scores(
+        &self,
+        query_tokens: &BTreeSet<String>,
+    ) -> std::collections::HashMap<String, i64> {
         let mut out = std::collections::HashMap::new();
         if query_tokens.is_empty() {
             return out;
@@ -732,7 +735,10 @@ pub fn extract_memories_from_turn_with_extractor(
         && let Ok(items) = cb(user_prompt, assistant_reply)
         && !items.is_empty()
     {
-        return items.into_iter().take(MAX_AUTO_EXTRACTED_PER_TURN).collect();
+        return items
+            .into_iter()
+            .take(MAX_AUTO_EXTRACTED_PER_TURN)
+            .collect();
     }
     extract_memories_from_turn(user_prompt, assistant_reply)
 }
@@ -1151,19 +1157,128 @@ fn has_negative_polarity(text: &str) -> bool {
 fn strip_polarity_tokens(tokens: &BTreeSet<String>) -> BTreeSet<String> {
     const STOP: &[&str] = &[
         // Polarity / directive / English stop words
-        "always", "never", "use", "using", "used", "uses", "do", "does", "did", "not", "don",
-        "dont", "prefer", "remember", "that", "this", "these", "those", "the", "our", "we", "you",
-        "your", "they", "their", "should", "must", "can", "could", "will", "would", "shall",
-        "may", "might", "instead", "rather", "than", "project", "please", "of", "for", "in",
-        "to", "is", "are", "was", "were", "be", "been", "being", "on", "with", "by", "as",
-        "at", "from", "into", "about", "an", "and", "or", "if", "so", "it", "its", "has",
-        "have", "had", "all", "any", "when", "what", "which", "who", "how", "make", "sure",
-        "keep", "mind", "note", "stack", "repo", "repository", "codebase", "app", "default",
-        "mode", "avoid", "stop", "longer",
+        "always",
+        "never",
+        "use",
+        "using",
+        "used",
+        "uses",
+        "do",
+        "does",
+        "did",
+        "not",
+        "don",
+        "dont",
+        "prefer",
+        "remember",
+        "that",
+        "this",
+        "these",
+        "those",
+        "the",
+        "our",
+        "we",
+        "you",
+        "your",
+        "they",
+        "their",
+        "should",
+        "must",
+        "can",
+        "could",
+        "will",
+        "would",
+        "shall",
+        "may",
+        "might",
+        "instead",
+        "rather",
+        "than",
+        "project",
+        "please",
+        "of",
+        "for",
+        "in",
+        "to",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "on",
+        "with",
+        "by",
+        "as",
+        "at",
+        "from",
+        "into",
+        "about",
+        "an",
+        "and",
+        "or",
+        "if",
+        "so",
+        "it",
+        "its",
+        "has",
+        "have",
+        "had",
+        "all",
+        "any",
+        "when",
+        "what",
+        "which",
+        "who",
+        "how",
+        "make",
+        "sure",
+        "keep",
+        "mind",
+        "note",
+        "stack",
+        "repo",
+        "repository",
+        "codebase",
+        "app",
+        "default",
+        "mode",
+        "avoid",
+        "stop",
+        "longer",
         // Chinese stop words (single chars and 2-char bigrams)
-        "的", "了", "和", "与", "在", "是", "为", "对", "把", "将", "都", "请", "要", "用",
-        "使用", "不要", "禁止", "不再", "记住", "请记", "我们", "以后", "默认", "习惯", "必须",
-        "项目", "本项", "目使", "偏好", "约定", "决定",
+        "的",
+        "了",
+        "和",
+        "与",
+        "在",
+        "是",
+        "为",
+        "对",
+        "把",
+        "将",
+        "都",
+        "请",
+        "要",
+        "用",
+        "使用",
+        "不要",
+        "禁止",
+        "不再",
+        "记住",
+        "请记",
+        "我们",
+        "以后",
+        "默认",
+        "习惯",
+        "必须",
+        "项目",
+        "本项",
+        "目使",
+        "偏好",
+        "约定",
+        "决定",
     ];
     tokens
         .iter()
@@ -1450,16 +1565,12 @@ impl MemoryToolsRunner {
                             .get("scope")
                             .and_then(Value::as_str)
                             .map(MemoryScope::parse);
-                        let tags = req
-                            .input
-                            .get("tags")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect()
-                            });
+                        let tags = req.input.get("tags").and_then(Value::as_array).map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        });
                         self.service
                             .update_memory(&id, title, content, scope, tags)
                             .map(|updated| json!({ "updated": updated }))
@@ -2164,8 +2275,12 @@ mod tests {
         };
         let p1 = ProjectId::new("proj-1").unwrap();
         let p2 = ProjectId::new("proj-2").unwrap();
-        store.create_project(Project::new(p1.clone(), "P1").unwrap()).unwrap();
-        store.create_project(Project::new(p2.clone(), "P2").unwrap()).unwrap();
+        store
+            .create_project(Project::new(p1.clone(), "P1").unwrap())
+            .unwrap();
+        store
+            .create_project(Project::new(p2.clone(), "P2").unwrap())
+            .unwrap();
         let t1 = TaskId::new("task-1").unwrap();
         let t2 = TaskId::new("task-2").unwrap();
         store
@@ -2360,13 +2475,7 @@ mod tests {
 
         // 4. Updating scope Project -> Global clears project_id so list_memories_for_project excludes it
         let promoted = svc
-            .update_memory(
-                &rust_mem.id,
-                None,
-                None,
-                Some(MemoryScope::Global),
-                None,
-            )
+            .update_memory(&rust_mem.id, None, None, Some(MemoryScope::Global), None)
             .unwrap();
         assert_eq!(promoted.scope, MemoryScope::Global);
         assert_eq!(promoted.project_id, None);

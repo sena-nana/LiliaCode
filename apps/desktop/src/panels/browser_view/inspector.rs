@@ -146,7 +146,8 @@ pub(super) fn build_active_details_section(store: Store<WorkbenchStore>) -> impl
                                         format!("{role_label} · {}", target.label)
                                     };
                                     chip_row.add(bind_target(
-                                        widget(Stack::row(0.0).shrink(0.0)).children(tag(chip_label)),
+                                        widget(Stack::row(0.0).shrink(0.0))
+                                            .children(tag(chip_label)),
                                         target_ids::browser_target_chip_id(&chip_target_id),
                                     ));
                                 }

@@ -96,9 +96,9 @@ pub use lilia_plugin_extensions::{
     DEFAULT_HOOK_TIMEOUT_MS, ExtensionsError, HookCommandDecision, HookConfigStore,
     HookDecisionKind, HookDryRunResult, HookEngine, HookEvent, HookExecutionOutcome,
     HookMatcherKind, HookPayload, HookRule, HookScope, SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
-    SKILLS_CONTEXT_PROVIDER_ID, SkillDescriptor,
-    SkillDiscoveryReport, SkillParseWarning, SkillRegistry, SkillScope, SkillsConfig,
-    SlashSkillInvocation, create_global_skill, delete_global_skill,
+    SKILLS_CONTEXT_PROVIDER_ID, SkillDescriptor, SkillDiscoveryReport, SkillParseWarning,
+    SkillRegistry, SkillScope, SkillsConfig, SlashSkillInvocation, create_global_skill,
+    delete_global_skill,
 };
 pub use lilia_plugin_mcp::{
     ClaudeImportOptions, ClaudeImportReport, InMemoryCredentialResolver, KeyringCredentialResolver,

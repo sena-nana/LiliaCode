@@ -128,8 +128,21 @@ fn is_openai_reasoning_model(model: &str) -> bool {
 
 fn is_open_weight_model(model: &str) -> bool {
     const PREFIXES: &[&str] = &[
-        "qwen", "qwq", "kimi", "moonshot", "glm", "chatglm", "minimax", "llama", "mistral",
-        "codestral", "mixtral", "yi-", "step-", "baichuan", "internlm",
+        "qwen",
+        "qwq",
+        "kimi",
+        "moonshot",
+        "glm",
+        "chatglm",
+        "minimax",
+        "llama",
+        "mistral",
+        "codestral",
+        "mixtral",
+        "yi-",
+        "step-",
+        "baichuan",
+        "internlm",
     ];
     PREFIXES
         .iter()
@@ -504,7 +517,10 @@ mod tests {
 
     #[test]
     fn prefix_hash_remains_invariant_between_plan_and_execution() {
-        let tools = vec!["coding.apply_patch".to_owned(), "workspace.read_file".to_owned()];
+        let tools = vec![
+            "coding.apply_patch".to_owned(),
+            "workspace.read_file".to_owned(),
+        ];
         let plan_view = build_prompt_assembly_inspection(
             LiliaMode::Code,
             "lilia.profile.code",
@@ -538,11 +554,6 @@ mod tests {
                 .iter()
                 .any(|l| l.placement == "Trailing" && l.segment_id == "trailing.plan_mode")
         );
-        assert!(
-            exec_view
-                .layers
-                .iter()
-                .all(|l| l.placement == "Prefix")
-        );
+        assert!(exec_view.layers.iter().all(|l| l.placement == "Prefix"));
     }
 }

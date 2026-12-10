@@ -4792,7 +4792,10 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
         ],
     )]);
     base_store.conversation.timeline.telemetry_context_window = 128_000;
-    base_store.conversation.timeline.telemetry_context_used_tokens = 48_000;
+    base_store
+        .conversation
+        .timeline
+        .telemetry_context_used_tokens = 48_000;
     base_store.conversation.timeline.telemetry_context_percent = Some(38);
     base_store.settings.cache_hit_label = String::from("82%");
     base_store.conversation.timeline.telemetry_cost_label = String::from("$0.04");
@@ -4817,12 +4820,9 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
         let mut shaper = NanaTextShaper::default();
         let mut themed = base_store.clone();
         themed.shell.theme_name = theme_name.to_owned();
-        let handles = crate::view::mount_workbench_view_with_handles(
-            document.context_mut(),
-            doc_id,
-            themed,
-        )
-        .expect("mount");
+        let handles =
+            crate::view::mount_workbench_view_with_handles(document.context_mut(), doc_id, themed)
+                .expect("mount");
         let registry = handles.targets.clone();
         let viewport = LayoutViewport::new(size.width as f32, size.height as f32);
         document.context_mut().flush_reactive().expect("flush");

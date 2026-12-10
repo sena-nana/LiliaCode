@@ -223,9 +223,8 @@ pub(crate) fn validate_proxy_url(raw: &str) -> Result<(), HarnessError> {
             "proxy_url `{trimmed}` must start with http://, https://, socks5://, or socks5h://"
         )));
     }
-    let parsed = reqwest::Url::parse(trimmed).map_err(|err| {
-        HarnessError::Agent(format!("invalid proxy_url `{trimmed}`: {err}"))
-    })?;
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|err| HarnessError::Agent(format!("invalid proxy_url `{trimmed}`: {err}")))?;
     if parsed.host_str().is_none() {
         return Err(HarnessError::Agent(format!(
             "proxy_url `{trimmed}` is missing a host"

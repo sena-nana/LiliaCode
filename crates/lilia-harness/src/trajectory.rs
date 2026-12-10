@@ -266,7 +266,9 @@ pub fn pending_approvals_from_events(events: &[AgentEventEnvelope]) -> Vec<Permi
         .collect()
 }
 
-fn turn_settlement_from_events(events: &[AgentEventEnvelope]) -> (BTreeSet<String>, BTreeSet<String>) {
+fn turn_settlement_from_events(
+    events: &[AgentEventEnvelope],
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut latest_states: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     let mut settled = BTreeSet::new();
     let mut interrupted = BTreeSet::new();
@@ -291,10 +293,7 @@ fn turn_settlement_from_events(events: &[AgentEventEnvelope]) -> (BTreeSet<Strin
         }
     }
     for (turn_id, status) in latest_states {
-        if matches!(
-            status,
-            "completed" | "failed" | "cancelled" | "interrupted"
-        ) {
+        if matches!(status, "completed" | "failed" | "cancelled" | "interrupted") {
             settled.insert(turn_id.to_owned());
         }
         if matches!(status, "failed" | "cancelled" | "interrupted") {
@@ -389,7 +388,9 @@ pub fn replay_session_steps(events: &[AgentEventEnvelope]) -> Vec<SessionReplayS
         let prefix = &events[..=idx];
         let env = &events[idx];
         match &env.event {
-            AgentEvent::UserMessage { content, metadata, .. } => {
+            AgentEvent::UserMessage {
+                content, metadata, ..
+            } => {
                 accumulated.push(AgentMessage {
                     role: AgentRole::User,
                     content: content.clone(),
@@ -405,7 +406,11 @@ pub fn replay_session_steps(events: &[AgentEventEnvelope]) -> Vec<SessionReplayS
         }
         let kind = serde_json::to_value(&env.event)
             .ok()
-            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(ToOwned::to_owned))
+            .and_then(|v| {
+                v.get("type")
+                    .and_then(|t| t.as_str())
+                    .map(ToOwned::to_owned)
+            })
             .unwrap_or_else(|| "event".to_owned());
         let messages_so_far = match env.meta.turn_id.as_deref() {
             Some(tid) => derive_model_messages(prefix, tid, &accumulated),

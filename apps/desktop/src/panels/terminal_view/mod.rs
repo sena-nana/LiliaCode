@@ -11,8 +11,8 @@ use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
     IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
-    heading_row, heading_tools, node_ref, on_cleanup, on_mount, scroll_foot_fade,
-    segmented_option, signal, status_badge, theme_signal, use_context, when, widget,
+    heading_row, heading_tools, node_ref, on_cleanup, on_mount, scroll_foot_fade, segmented_option,
+    signal, status_badge, theme_signal, use_context, when, widget,
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, DisplaySpec, Entity,

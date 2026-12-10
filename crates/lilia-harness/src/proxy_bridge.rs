@@ -382,29 +382,28 @@ async fn handle_connection(
         req_builder = req_builder.body(body);
     }
 
-    let mut upstream_resp = match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, req_builder.send())
-        .await
-    {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(err)) => {
-            return write_simple_error(
-                &mut write_half,
-                502,
-                "Bad Gateway",
-                &format!("upstream proxy request failed: {err}"),
-            )
-            .await;
-        }
-        Err(_) => {
-            return write_simple_error(
-                &mut write_half,
-                504,
-                "Gateway Timeout",
-                "upstream proxy response headers timed out",
-            )
-            .await;
-        }
-    };
+    let mut upstream_resp =
+        match tokio::time::timeout(UPSTREAM_IDLE_READ_TIMEOUT, req_builder.send()).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
+                return write_simple_error(
+                    &mut write_half,
+                    502,
+                    "Bad Gateway",
+                    &format!("upstream proxy request failed: {err}"),
+                )
+                .await;
+            }
+            Err(_) => {
+                return write_simple_error(
+                    &mut write_half,
+                    504,
+                    "Gateway Timeout",
+                    "upstream proxy response headers timed out",
+                )
+                .await;
+            }
+        };
 
     let status = upstream_resp.status();
     let reason = status.canonical_reason().unwrap_or("OK");
@@ -499,7 +498,10 @@ async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
                 return Ok(None);
             }
             return String::from_utf8(buf).map(Some).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP line")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid UTF-8 in HTTP line",
+                )
             });
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
@@ -513,7 +515,10 @@ async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
             buf.extend_from_slice(&available[..take]);
             reader.consume(take);
             return String::from_utf8(buf).map(Some).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP line")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid UTF-8 in HTTP line",
+                )
             });
         }
         let len = available.len();
@@ -648,12 +653,7 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
                 "premature EOF while reading chunk size",
             ));
         };
-        let hex_part = size_line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex_part, 16).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
         })?;
@@ -751,24 +751,18 @@ mod tests {
     #[test]
     fn proxy_bridge_supports_socks_preserves_query_disables_redirects_and_bounds_body() {
         // 1. Accept socks5:// / socks5h:// and reject unsupported schemes upfront.
-        let socks_bridge = LocalProxyBridge::start(
-            "http://127.0.0.1:9999/v1",
-            Some("socks5://127.0.0.1:1080"),
-        )
-        .expect("socks5 proxy should be supported");
+        let socks_bridge =
+            LocalProxyBridge::start("http://127.0.0.1:9999/v1", Some("socks5://127.0.0.1:1080"))
+                .expect("socks5 proxy should be supported");
         drop(socks_bridge);
 
-        let err = LocalProxyBridge::start(
-            "http://127.0.0.1:9999/v1",
-            Some("ftp://127.0.0.1:21"),
-        )
-        .expect_err("unsupported proxy scheme should be rejected");
+        let err = LocalProxyBridge::start("http://127.0.0.1:9999/v1", Some("ftp://127.0.0.1:21"))
+            .expect_err("unsupported proxy scheme should be rejected");
         assert!(err.to_string().contains("socks5://"));
 
         // 2. IPv6 formatting helper must not double-bracket `[::1]`.
-        let bridge_v6 =
-            LocalProxyBridge::start("http://[::1]:59999/v1?api-version=2025-01", None)
-                .expect("start IPv6 bridge");
+        let bridge_v6 = LocalProxyBridge::start("http://[::1]:59999/v1?api-version=2025-01", None)
+            .expect("start IPv6 bridge");
         assert!(!bridge_v6.local_addr().to_string().contains("[["));
         let drop_start = Instant::now();
         drop(bridge_v6);
@@ -820,7 +814,10 @@ mod tests {
             .build()
             .unwrap();
         let resp = client
-            .get(format!("{}/chat/completions?stream=true", bridge.local_endpoint()))
+            .get(format!(
+                "{}/chat/completions?stream=true",
+                bridge.local_endpoint()
+            ))
             .send()
             .expect("GET chat/completions");
         assert_eq!(resp.status().as_u16(), 200);

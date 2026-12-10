@@ -1,6 +1,6 @@
 use super::*;
-use std::sync::Arc;
 use crate::store::WorkspaceTreeSnapshot;
+use std::sync::Arc;
 
 impl LiliaDesktopApp {
     pub fn refresh_workspace_files(
@@ -395,7 +395,11 @@ impl LiliaDesktopApp {
                     ..Default::default()
                 },
             };
-            store.tools().files().workspace_tree().set(Arc::new(next_tree));
+            store
+                .tools()
+                .files()
+                .workspace_tree()
+                .set(Arc::new(next_tree));
         }
         let (entries, truncated) = match root {
             Some(dir) if dir.is_dir() => collect_workspace_files_with_truncated(&dir),
@@ -867,20 +871,25 @@ impl LiliaDesktopApp {
         if from_rel == to_rel {
             return self.cancel_rename_workspace_path(window_id, cx);
         }
-        let is_dir = store.tools().files().workspace_tree().with(|snap| {
-            snap.dir_children
-                .values()
-                .flat_map(|rows| rows.iter())
-                .find(|e| e.path == from_rel)
-                .map(|e| e.is_dir)
-        }).unwrap_or_else(|| {
-            store.tools().files().workspace_files().with(|files| {
-                files
-                    .iter()
+        let is_dir = store
+            .tools()
+            .files()
+            .workspace_tree()
+            .with(|snap| {
+                snap.dir_children
+                    .values()
+                    .flat_map(|rows| rows.iter())
                     .find(|e| e.path == from_rel)
-                    .is_some_and(|e| e.is_dir)
+                    .map(|e| e.is_dir)
             })
-        });
+            .unwrap_or_else(|| {
+                store.tools().files().workspace_files().with(|files| {
+                    files
+                        .iter()
+                        .find(|e| e.path == from_rel)
+                        .is_some_and(|e| e.is_dir)
+                })
+            });
         let project_id = self.active_project_id_parsed(store)?;
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             let harness = self.harness_arc();

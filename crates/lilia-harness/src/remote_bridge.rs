@@ -1544,13 +1544,7 @@ impl RemoteBridgeServer {
             Ok(server) => Ok(server),
             Err(_) if preferred_port != 0 => {
                 let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-                Self::start_with_advertised_host(
-                    fallback_addr,
-                    None,
-                    manager,
-                    handler,
-                    true,
-                )
+                Self::start_with_advertised_host(fallback_addr, None, manager, handler, true)
             }
             Err(err) => Err(err),
         }
@@ -2333,17 +2327,21 @@ mod tests {
         assert_eq!(status.configured_port, busy_port);
 
         // With busy_port occupied, start_lan falls back to an ephemeral free port.
-        let fallback_bridge =
-            super::RemoteBridgeServer::start_lan(runtime.remote_manager(), runtime.remote_handler())
-                .expect("start_lan fallback on bind conflict");
+        let fallback_bridge = super::RemoteBridgeServer::start_lan(
+            runtime.remote_manager(),
+            runtime.remote_handler(),
+        )
+        .expect("start_lan fallback on bind conflict");
         assert_ne!(fallback_bridge.local_addr().port(), busy_port);
         fallback_bridge.shutdown();
 
         // Once the conflict clears, start_lan binds the persisted configured_port directly.
         drop(conflict);
-        let fixed_bridge =
-            super::RemoteBridgeServer::start_lan(runtime.remote_manager(), runtime.remote_handler())
-                .expect("start_lan configured port");
+        let fixed_bridge = super::RemoteBridgeServer::start_lan(
+            runtime.remote_manager(),
+            runtime.remote_handler(),
+        )
+        .expect("start_lan configured port");
         assert_eq!(fixed_bridge.local_addr().port(), busy_port);
         fixed_bridge.shutdown();
     }
@@ -2398,7 +2396,10 @@ mod tests {
                 model: "claude-sonnet-4-6".into(),
                 credential_key: String::new(),
                 is_default: true,
-                models: vec!["claude-sonnet-4-6".into(), "claude-3-5-haiku-20241022".into()],
+                models: vec![
+                    "claude-sonnet-4-6".into(),
+                    "claude-3-5-haiku-20241022".into(),
+                ],
                 ..Default::default()
             })
             .expect("save provider profile");

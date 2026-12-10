@@ -1006,7 +1006,8 @@ impl LiliaDesktopApp {
         initial.settings.prompt_prefix_tokens = prompt_inspection.estimated_prefix_tokens;
         initial.settings.prompt_tool_tokens = prompt_inspection.estimated_tool_tokens;
         initial.settings.prompt_plan_mode_active = prompt_inspection.plan_mode_active;
-        initial.settings.prompt_layers = Self::prompt_layer_rows_from_inspection(&prompt_inspection);
+        initial.settings.prompt_layers =
+            Self::prompt_layer_rows_from_inspection(&prompt_inspection);
 
         let browser_available = guard.browser_available();
         initial.tools.browser.browser_available = browser_available;
@@ -1297,7 +1298,11 @@ impl LiliaDesktopApp {
                     project_id: active_project_id.clone(),
                     ..Default::default()
                 });
-            store.tools().files().workspace_tree().set(Arc::new(next_tree));
+            store
+                .tools()
+                .files()
+                .workspace_tree()
+                .set(Arc::new(next_tree));
         }
 
         Ok(())

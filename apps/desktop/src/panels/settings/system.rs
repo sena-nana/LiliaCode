@@ -716,7 +716,8 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                     .keyed(|layer| layer.segment_id.clone())
                                     .each(|layer| {
                                         reactive_tag(move || {
-                                            let placement = if layer.placement().get() == "Trailing" {
+                                            let placement = if layer.placement().get() == "Trailing"
+                                            {
                                                 "动态尾部"
                                             } else {
                                                 "静态前缀"
@@ -744,11 +745,9 @@ pub(super) fn build_telemetry_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                     target_ids::SETTINGS_TELEMETRY_PROMPT_PREVIEW_TOGGLE,
                                 )
                                 .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(
-                                        crate::messages::DesktopMessage::from(
-                                            SettingsMsg::TogglePromptPreview,
-                                        ),
-                                    );
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        SettingsMsg::TogglePromptPreview,
+                                    ));
                                 })
                             },
                         )),

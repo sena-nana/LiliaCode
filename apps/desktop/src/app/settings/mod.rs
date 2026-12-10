@@ -1202,10 +1202,9 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<(), DesktopError> {
-        let active_task = lilia_harness::TaskId::new(
-            store.shell().active_task_id().get_untracked().as_str(),
-        )
-        .ok();
+        let active_task =
+            lilia_harness::TaskId::new(store.shell().active_task_id().get_untracked().as_str())
+                .ok();
         let (introspection, prompt_inspection) = {
             let guard = self.harness_read();
             let introspection = guard.inspect_runtime().map_err(DesktopError::from)?;
@@ -1223,9 +1222,7 @@ impl LiliaDesktopApp {
     ) {
         let settings = store.settings();
         if settings.prompt_model_id().get_untracked() != inspection.model_id {
-            settings
-                .prompt_model_id()
-                .set(inspection.model_id.clone());
+            settings.prompt_model_id().set(inspection.model_id.clone());
         }
         if settings.prompt_model_family().get_untracked() != inspection.model_family_label {
             settings

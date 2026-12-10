@@ -408,7 +408,9 @@ impl LiliaDesktopApp {
                 generation,
                 project_id,
                 dirs,
-            } => self.handle_workspace_tree_dirs_loaded(window_id, cx, generation, project_id, dirs),
+            } => {
+                self.handle_workspace_tree_dirs_loaded(window_id, cx, generation, project_id, dirs)
+            }
             CodingMsg::WorkspaceTreeFilterLoaded {
                 generation,
                 project_id,
@@ -2148,5 +2150,4 @@ impl LiliaDesktopApp {
             },
         )
     }
-
 }

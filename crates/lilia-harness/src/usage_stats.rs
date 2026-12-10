@@ -291,8 +291,12 @@ fn compute_range_stats(
 
         let model_key = clean_model.unwrap_or("默认模型").to_owned();
         let entry = model_accums.entry(model_key).or_default();
-        entry.total_tokens = entry.total_tokens.saturating_add(session_usage.total_tokens);
-        entry.input_tokens = entry.input_tokens.saturating_add(session_usage.input_tokens);
+        entry.total_tokens = entry
+            .total_tokens
+            .saturating_add(session_usage.total_tokens);
+        entry.input_tokens = entry
+            .input_tokens
+            .saturating_add(session_usage.input_tokens);
         entry.output_tokens = entry
             .output_tokens
             .saturating_add(session_usage.output_tokens);

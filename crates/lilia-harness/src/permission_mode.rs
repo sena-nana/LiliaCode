@@ -492,7 +492,16 @@ fn contains_chain_or_subshell(text: &str) -> bool {
                     || bytes[i..].starts_with(b">(")
                     || matches!(
                         b,
-                        b'&' | b';' | b'|' | b'>' | b'<' | b'(' | b')' | b'{' | b'}' | b'\n' | b'\r'
+                        b'&' | b';'
+                            | b'|'
+                            | b'>'
+                            | b'<'
+                            | b'('
+                            | b')'
+                            | b'{'
+                            | b'}'
+                            | b'\n'
+                            | b'\r'
                     ))
             {
                 return true;
@@ -601,7 +610,10 @@ fn tokenize_segment(segment: &str) -> Vec<String> {
     let mut in_double = false;
     let mut chars = segment.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\\' && !in_single && let Some(next) = chars.next() {
+        if ch == '\\'
+            && !in_single
+            && let Some(next) = chars.next()
+        {
             current.push(next);
             continue;
         }
@@ -633,9 +645,7 @@ fn is_env_assignment_token(tok: &str) -> bool {
     };
     !name.is_empty()
         && !name.starts_with('-')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn normalize_command_tokens(segment: &str, strip_env_wrappers: bool) -> Vec<String> {
@@ -708,7 +718,11 @@ fn extract_git_subcommand(args: &[String]) -> Option<(&str, &[String])> {
         let arg = args[i].as_str();
         if matches!(
             arg,
-            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--exec-path"
+            "-c" | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--exec-path"
                 | "--config-env"
         ) {
             i += 2;
@@ -732,17 +746,30 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
 
     if matches!(
         cmd,
-        "sudo" | "su" | "doas" | "shutdown" | "reboot" | "halt" | "poweroff" | "fdisk" | "parted"
-            | "diskpart" | "format" | "mkfs" | "chmod" | "chown" | "truncate"
+        "sudo"
+            | "su"
+            | "doas"
+            | "shutdown"
+            | "reboot"
+            | "halt"
+            | "poweroff"
+            | "fdisk"
+            | "parted"
+            | "diskpart"
+            | "format"
+            | "mkfs"
+            | "chmod"
+            | "chown"
+            | "truncate"
     ) || cmd.starts_with("mkfs.")
     {
         return true;
     }
 
     if cmd == "dd" {
-        return args
-            .iter()
-            .any(|arg| arg.starts_with("if=") || arg.starts_with("of=/dev/") || arg.starts_with("of=\\\\.\\"));
+        return args.iter().any(|arg| {
+            arg.starts_with("if=") || arg.starts_with("of=/dev/") || arg.starts_with("of=\\\\.\\")
+        });
     }
 
     if cmd == "rm" {
@@ -799,9 +826,7 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
         }
     }
 
-    if matches!(cmd, "python" | "python3" | "py")
-        && args.iter().any(|a| has_short_c_flag(a))
-    {
+    if matches!(cmd, "python" | "python3" | "py") && args.iter().any(|a| has_short_c_flag(a)) {
         return true;
     }
 
@@ -848,9 +873,9 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
     }
 
     if cmd == "cmd"
-        && args
-            .iter()
-            .any(|a| matches!(a.as_str(), "/c" | "/k") || a.starts_with("/c:") || a.starts_with("/k:"))
+        && args.iter().any(|a| {
+            matches!(a.as_str(), "/c" | "/k") || a.starts_with("/c:") || a.starts_with("/k:")
+        })
     {
         return true;
     }
@@ -867,9 +892,7 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
     }
 
     if matches!(cmd, "iex" | "invoke-expression")
-        || args
-            .iter()
-            .any(|a| a == "iex" || a == "invoke-expression")
+        || args.iter().any(|a| a == "iex" || a == "invoke-expression")
     {
         return true;
     }
@@ -879,8 +902,7 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
     {
         if sub == "push"
             && sub_args.iter().any(|a| {
-                matches!(a.as_str(), "-f" | "--force" | "--force-with-lease")
-                    || a.starts_with('+')
+                matches!(a.as_str(), "-f" | "--force" | "--force-with-lease") || a.starts_with('+')
             })
         {
             return true;
@@ -947,8 +969,17 @@ pub fn is_safe_bypass_command(command: &str) -> bool {
             let cmd = command_basename(&tokens[0]);
             if matches!(
                 cmd,
-                "sh" | "bash" | "zsh" | "dash" | "ksh" | "pwsh" | "powershell" | "cmd"
-                    | "python" | "python3" | "perl" | "ruby"
+                "sh" | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "ksh"
+                    | "pwsh"
+                    | "powershell"
+                    | "cmd"
+                    | "python"
+                    | "python3"
+                    | "perl"
+                    | "ruby"
             ) {
                 return false;
             }
@@ -1035,8 +1066,7 @@ fn extract_subshell_fragments(text: &str) -> Vec<&str> {
         }
         if !in_single {
             if bytes[i..].starts_with(b"$(")
-                || (!in_double
-                    && (bytes[i..].starts_with(b"<(") || bytes[i..].starts_with(b">(")))
+                || (!in_double && (bytes[i..].starts_with(b"<(") || bytes[i..].starts_with(b">(")))
             {
                 let start = i + 2;
                 if let Some(end) = find_matching_delim(bytes, start, b'(', b')') {
@@ -1482,7 +1512,11 @@ mod tests {
         );
         // Ask rule MUST catch chained invocations as well.
         assert_eq!(
-            registry.evaluate_rule("terminal.exec", Some("cargo test && git push origin main"), None),
+            registry.evaluate_rule(
+                "terminal.exec",
+                Some("cargo test && git push origin main"),
+                None
+            ),
             Some(PermissionRuleAction::Ask)
         );
 

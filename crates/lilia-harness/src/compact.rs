@@ -155,7 +155,8 @@ pub(crate) fn partition_session_for_compaction_with_force(
             return None;
         };
 
-        let mut kept_call_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut kept_call_ids: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for msg in &recent_messages {
             let Some(meta) = msg.metadata.as_ref() else {
                 continue;
@@ -191,9 +192,8 @@ pub(crate) fn partition_session_for_compaction_with_force(
             .events
             .iter()
             .filter(|env| {
-                let matches_kept_turn = |turn_id: &str| {
-                    last_user_turn_id.is_some_and(|tid| tid == turn_id)
-                };
+                let matches_kept_turn =
+                    |turn_id: &str| last_user_turn_id.is_some_and(|tid| tid == turn_id);
                 match &env.event {
                     AgentEvent::UserMessage { turn_id, .. }
                     | AgentEvent::FinalResponse { turn_id, .. }
@@ -511,7 +511,9 @@ pub fn estimate_text_tokens(text: &str) -> u64 {
             non_ascii += 1;
         }
     }
-    ascii.saturating_add(non_ascii.saturating_mul(6)).div_ceil(4)
+    ascii
+        .saturating_add(non_ascii.saturating_mul(6))
+        .div_ceil(4)
 }
 
 /// Estimates static prompt overhead (system instructions + tool schema definitions) in tokens.
@@ -552,9 +554,12 @@ pub fn estimate_messages_tokens(messages: &[AgentMessage]) -> u64 {
                     mutsuki_agent_contracts::AgentContentPart::Image { width, height, .. } => {
                         match (width, height) {
                             (Some(w), Some(h)) if *w > 0 && *h > 0 => {
-                                let tiles = ((*w as u64).div_ceil(512) * (*h as u64).div_ceil(512))
-                                    .max(1);
-                                tiles.saturating_mul(170).saturating_add(85).clamp(256, 2_048)
+                                let tiles =
+                                    ((*w as u64).div_ceil(512) * (*h as u64).div_ceil(512)).max(1);
+                                tiles
+                                    .saturating_mul(170)
+                                    .saturating_add(85)
+                                    .clamp(256, 2_048)
                             }
                             _ => 512,
                         }
@@ -577,9 +582,7 @@ pub fn estimate_messages_tokens(messages: &[AgentMessage]) -> u64 {
         .sum()
 }
 
-fn summarize_message_parts(
-    parts: &[mutsuki_agent_contracts::AgentContentPart],
-) -> Option<String> {
+fn summarize_message_parts(parts: &[mutsuki_agent_contracts::AgentContentPart]) -> Option<String> {
     if parts.is_empty() {
         return None;
     }

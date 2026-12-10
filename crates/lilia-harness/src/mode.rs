@@ -8,12 +8,12 @@ use mutsuki_agent_services::AgentRuntimeProfileBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::ask_user::ASK_USER_TOOL_NAME;
-use crate::permission_mode::{LiliaPermissionMode, glob_matches};
 use crate::context_cache::LiliaContextPrefixOrder;
 use crate::memory_service::{
     MEMORY_CONTEXT_PROVIDER_ID, MEMORY_DELETE_TOOL_NAME, MEMORY_SAVE_TOOL_NAME,
     MEMORY_SEARCH_TOOL_NAME, MEMORY_TOOLS_PLUGIN_ID, MEMORY_UPDATE_TOOL_NAME,
 };
+use crate::permission_mode::{LiliaPermissionMode, glob_matches};
 use crate::plan_mode::SUBMIT_PLAN_TOOL_NAME;
 use crate::subagent::{
     SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME, SUBAGENT_PLUGIN_ID,
@@ -220,7 +220,10 @@ impl LiliaProfileSpec {
         self.build_context_prefix_order_with_mcp(&[])
     }
 
-    pub fn build_context_prefix_order_with_mcp(&self, mcp_tools: &[String]) -> LiliaContextPrefixOrder {
+    pub fn build_context_prefix_order_with_mcp(
+        &self,
+        mcp_tools: &[String],
+    ) -> LiliaContextPrefixOrder {
         self.build_context_prefix_order_with_dynamic_tools(mcp_tools, &[])
     }
 

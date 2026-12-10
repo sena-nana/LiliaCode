@@ -735,7 +735,9 @@ mod tests {
         let info = service
             .spawn_session(temp.path(), None, 80, 10)
             .expect("spawn pty session");
-        let len0 = service.scrollback_len(&info.session_id).expect("scrollback_len");
+        let len0 = service
+            .scrollback_len(&info.session_id)
+            .expect("scrollback_len");
         assert_eq!(len0, 0);
 
         // Emit >10 lines in the live PTY so scrollback fills, then scroll back via service API.
@@ -769,8 +771,13 @@ mod tests {
         let total_sb = service
             .scrollback_len(&info.session_id)
             .expect("scrollback_len after output");
-        assert!(total_sb >= 5, "expected buffered scrollback >= 5, got {total_sb}");
-        let bottom_snap = service.screen_snapshot(&info.session_id).expect("bottom snap");
+        assert!(
+            total_sb >= 5,
+            "expected buffered scrollback >= 5, got {total_sb}"
+        );
+        let bottom_snap = service
+            .screen_snapshot(&info.session_id)
+            .expect("bottom snap");
         service
             .set_scrollback(&info.session_id, 5)
             .expect("set_scrollback");

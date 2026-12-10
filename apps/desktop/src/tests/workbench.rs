@@ -5709,8 +5709,10 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
                 depth: 0,
             }]),
         );
-        tree.dir_children
-            .insert(String::from("src"), std::sync::Arc::from(vec![lib_row.clone()]));
+        tree.dir_children.insert(
+            String::from("src"),
+            std::sync::Arc::from(vec![lib_row.clone()]),
+        );
         session
             .store
             .tools()
@@ -12794,7 +12796,9 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
         mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
     for _ in 0..3 {
         document.context_mut().flush_reactive().expect("flush");
-        document.flush(narrow_viewport, &mut shaper).expect("layout");
+        document
+            .flush(narrow_viewport, &mut shaper)
+            .expect("layout");
     }
 
     let assert_sidebar_rows_projected_single_line = |doc: &RuntimeDocument| {
@@ -12809,7 +12813,9 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
                 .context()
                 .world()
                 .node_style(*node_id)
-                .unwrap_or_else(|| panic!("projected NodeStyle for SidebarRow `{label}` must exist"));
+                .unwrap_or_else(|| {
+                    panic!("projected NodeStyle for SidebarRow `{label}` must exist")
+                });
             assert_eq!(
                 projected.layout.white_space,
                 WhiteSpaceSpec::Nowrap,
@@ -12892,7 +12898,9 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
         .expect("StatusBar narrow layout box");
 
     let wide_viewport = LayoutViewport::new(1600.0, 800.0);
-    document.flush(wide_viewport, &mut shaper).expect("wide layout");
+    document
+        .flush(wide_viewport, &mut shaper)
+        .expect("wide layout");
     let sb_wide_box = document
         .context()
         .world()
@@ -12910,7 +12918,10 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
         .active_tab()
         .set(crate::store::WorkbenchTab::Settings);
     for _ in 0..3 {
-        document.context_mut().flush_reactive().expect("flush settings");
+        document
+            .context_mut()
+            .flush_reactive()
+            .expect("flush settings");
         document
             .flush(narrow_viewport, &mut shaper)
             .expect("settings layout");
@@ -12928,7 +12939,9 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
         for (node_id, entity) in segmented_bars {
             let (label, chrome, wrap) = doc
                 .context()
-                .read(entity, |s| (s.label.clone(), s.chrome_value(), s.wrap_value()))
+                .read(entity, |s| {
+                    (s.label.clone(), s.chrome_value(), s.wrap_value())
+                })
                 .expect("read SegmentedControl");
             seen.push((label.clone(), chrome, wrap));
             if chrome != SelectionChrome::Segmented || label.is_none() {
@@ -12944,7 +12957,9 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
                 .world()
                 .node_style(node_id)
                 .unwrap_or_else(|| {
-                    panic!("[{ctx}] projected NodeStyle for SegmentedControl `{label:?}` must exist")
+                    panic!(
+                        "[{ctx}] projected NodeStyle for SegmentedControl `{label:?}` must exist"
+                    )
                 });
             assert_eq!(
                 projected.layout.flex_wrap,
@@ -13019,12 +13034,19 @@ fn settings_telemetry_syncs_prompt_assembly_and_toggles_preview() {
     let settings = store.settings();
 
     let baseline_hash = settings.prompt_prefix_hash().get_untracked();
-    assert!(!baseline_hash.is_empty(), "prompt prefix hash must populate on mount");
+    assert!(
+        !baseline_hash.is_empty(),
+        "prompt prefix hash must populate on mount"
+    );
     assert!(!settings.prompt_model_family().get_untracked().is_empty());
     let layers = settings.prompt_layers().get_untracked();
     assert!(layers.iter().any(|l| l.segment_id == "builtin.000.core"));
     assert!(layers.iter().any(|l| l.segment_id == "builtin.010.mode"));
-    assert!(layers.iter().any(|l| l.segment_id == "builtin.020.model_overlay"));
+    assert!(
+        layers
+            .iter()
+            .any(|l| l.segment_id == "builtin.020.model_overlay")
+    );
     assert!(!settings.prompt_plan_mode_active().get_untracked());
     assert!(!settings.prompt_preview_expanded().get_untracked());
 
@@ -13033,7 +13055,10 @@ fn settings_telemetry_syncs_prompt_assembly_and_toggles_preview() {
         .active_settings_section()
         .set(crate::store::SettingsSection::Advanced);
     settings.advanced_subtab().set(String::from("system"));
-    document.context_mut().flush_reactive().expect("flush settings");
+    document
+        .context_mut()
+        .flush_reactive()
+        .expect("flush settings");
     document
         .flush(viewport, &mut shaper)
         .expect("layout settings");
@@ -13045,7 +13070,10 @@ fn settings_telemetry_syncs_prompt_assembly_and_toggles_preview() {
         crate::messages::SettingsMsg::TogglePromptPreview.into(),
     )
     .expect("toggle prompt preview open");
-    document.context_mut().flush_reactive().expect("flush expanded");
+    document
+        .context_mut()
+        .flush_reactive()
+        .expect("flush expanded");
     document
         .flush(viewport, &mut shaper)
         .expect("layout expanded");
@@ -13098,8 +13126,12 @@ fn settings_telemetry_syncs_prompt_assembly_and_toggles_preview() {
     assert!(!settings.prompt_preview_expanded().get_untracked());
 
     // Saving a new default provider must immediately synchronize `prompt_model_id` & `prompt_model_family`.
-    settings.draft_provider_id().set(String::from("gemini-test"));
-    settings.draft_provider_label().set(String::from("Gemini Test"));
+    settings
+        .draft_provider_id()
+        .set(String::from("gemini-test"));
+    settings
+        .draft_provider_label()
+        .set(String::from("Gemini Test"));
     settings
         .draft_protocol_family()
         .set(String::from("openai.chat-completions"));
@@ -13248,8 +13280,7 @@ fn footer_menus_have_no_hints_and_model_reasoning_slider_works() {
     );
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1901).expect("valid document id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -13288,15 +13319,17 @@ fn footer_menus_have_no_hints_and_model_reasoning_slider_works() {
             is_local_keyless: false,
         },
     ]);
-    store.conversation().composer().provider_models().set(
-        std::collections::BTreeMap::from([(
+    store
+        .conversation()
+        .composer()
+        .provider_models()
+        .set(std::collections::BTreeMap::from([(
             String::from("deepseek"),
             vec![
                 String::from("deepseek-v4"),
                 String::from("deepseek-reasoner"),
             ],
-        )]),
-    );
+        )]));
     store
         .conversation()
         .timeline()
@@ -13429,8 +13462,11 @@ fn whole_app_workspace_tree_lazy_dir_expand_and_filter() {
     std::fs::create_dir_all(workspace.path().join("empty_dir")).expect("create empty_dir");
     std::fs::create_dir_all(workspace.path().join("src").join("nested"))
         .expect("create src/nested");
-    std::fs::write(workspace.path().join("src").join("lib.rs"), "pub fn ok() {}\n")
-        .expect("write src/lib.rs");
+    std::fs::write(
+        workspace.path().join("src").join("lib.rs"),
+        "pub fn ok() {}\n",
+    )
+    .expect("write src/lib.rs");
     std::fs::write(
         workspace.path().join("src").join("nested").join("deep.rs"),
         "pub fn deep() {}\n",
@@ -13482,8 +13518,16 @@ fn whole_app_workspace_tree_lazy_dir_expand_and_filter() {
             .dir_children
             .get("")
             .expect("root directory should be loaded lazily");
-        assert!(root_entries.iter().any(|e| e.path == "README.md" && !e.is_dir));
-        assert!(root_entries.iter().any(|e| e.path == "empty_dir" && e.is_dir));
+        assert!(
+            root_entries
+                .iter()
+                .any(|e| e.path == "README.md" && !e.is_dir)
+        );
+        assert!(
+            root_entries
+                .iter()
+                .any(|e| e.path == "empty_dir" && e.is_dir)
+        );
         assert!(root_entries.iter().any(|e| e.path == "src" && e.is_dir));
         assert!(
             !root_entries.iter().any(|e| e.path == "ignored_dir"),
@@ -13520,8 +13564,16 @@ fn whole_app_workspace_tree_lazy_dir_expand_and_filter() {
             .dir_children
             .get("src")
             .expect("expanded src should be loaded");
-        assert!(src_entries.iter().any(|e| e.path == "src/lib.rs" && !e.is_dir));
-        assert!(src_entries.iter().any(|e| e.path == "src/nested" && e.is_dir));
+        assert!(
+            src_entries
+                .iter()
+                .any(|e| e.path == "src/lib.rs" && !e.is_dir)
+        );
+        assert!(
+            src_entries
+                .iter()
+                .any(|e| e.path == "src/nested" && e.is_dir)
+        );
         assert!(
             !snap.dir_children.contains_key("src/nested"),
             "collapsed grandchild src/nested must remain unloaded"

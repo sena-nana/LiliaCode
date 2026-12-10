@@ -540,20 +540,21 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                 bind_target(
                     widget(SidebarRow::new(display_name.clone()).tools_rest(RowToolsRest::Reserve))
                         .leading(leading)
-                    .tools(tools)
-                    .bind(move |row| {
-                        let next_name = project_item.name().get();
-                        if !next_name.is_empty() && row.label.as_ref() != next_name {
-                            row.label = Arc::from(next_name);
-                        }
-                        let active_project = shell.active_project_id().get();
-                        let active_task = shell.active_task_id().get();
-                        row.state = if active_project == active_check_id && active_task.is_empty() {
-                            SidebarRowState::Active
-                        } else {
-                            SidebarRowState::Idle
-                        };
-                    })
+                        .tools(tools)
+                        .bind(move |row| {
+                            let next_name = project_item.name().get();
+                            if !next_name.is_empty() && row.label.as_ref() != next_name {
+                                row.label = Arc::from(next_name);
+                            }
+                            let active_project = shell.active_project_id().get();
+                            let active_task = shell.active_task_id().get();
+                            row.state =
+                                if active_project == active_check_id && active_task.is_empty() {
+                                    SidebarRowState::Active
+                                } else {
+                                    SidebarRowState::Idle
+                                };
+                        })
                         .on_cx(move |_, _: &Activate, cx| {
                             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                 ShellMsg::SelectProject(select_id.clone()),
