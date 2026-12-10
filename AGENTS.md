@@ -1,11 +1,5 @@
 # Agent 入口规范
 
-<!-- CODEGRAPH_START -->
-## CodeGraph
-
-仓库根目录存在 `.codegraph/` 时，理解或定位代码应先使用 `codegraph_explore` / `codegraph_node`，或 shell 中的 `codegraph explore` / `codegraph node`，再使用文本搜索。
-<!-- CODEGRAPH_END -->
-
 ## 项目级 Skills
 
 本仓库通过 `.agents/skills` 提供应用开发、边界、验证、设计、Git 与 Agent Debug 工作流。使用 Skill 前必须完整读取对应 `SKILL.md`；若 Skill 仍描述已删除的旧宿主或工具链，以本文件和当前 Cargo workspace 为准，不恢复旧入口。

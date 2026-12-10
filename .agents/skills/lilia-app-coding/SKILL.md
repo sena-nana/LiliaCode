@@ -8,7 +8,6 @@ description: Coding workflow for the LiliaCode native desktop app. Use when impl
 ## Start With Context
 
 - Read the relevant module, data contract, and tests before editing. `apps/desktop` is the only desktop implementation: Rust native NanaUI/WGPU, no web host, no Tauri, no JavaScript toolchain.
-- Use CodeGraph first only when the index reflects the current native workspace; the index can lag behind architecture migrations, and stale hits from removed code are worse than a text search. Verify the symbol exists before building on it.
 - Run `cargo xtask verify` as the default gate; see `$lilia-app-validation` for choosing checks by risk.
 - For complex tasks, split work into clear sub-tasks and use subagents only where the boundary is clean enough for independent investigation or validation.
 

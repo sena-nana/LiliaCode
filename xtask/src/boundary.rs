@@ -11,7 +11,6 @@ const FORBIDDEN_DEPENDENCIES: &[&str] =
 const FORBIDDEN_EXTENSIONS: &[&str] = &["js", "jsx", "mjs", "cjs", "ts", "tsx", "vue"];
 const IGNORED_DIRECTORIES: &[&str] = &[
     ".git",
-    ".codegraph",
     "target",
     "node_modules",
     "build",
