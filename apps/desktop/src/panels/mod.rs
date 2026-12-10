@@ -119,7 +119,7 @@ pub(crate) fn composer_card_with_focus(focused: bool) -> Card {
         .border(border_role, HAIRLINE)
         .radius(RadiusTier::Xxl)
         .gap_step(SpacingStep::Xs)
-        .padding_step(SpacingStep::Md, SpacingStep::Sm);
+        .padding_step(SpacingStep::Sm, SpacingStep::Sm);
     card.style.set_elevation(Some(ElevationRole::Surface));
     {
         let layout = card.style.layout_mut();

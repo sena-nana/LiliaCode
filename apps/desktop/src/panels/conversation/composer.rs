@@ -200,7 +200,23 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
     let action_button = dynamic(
         move || is_active_task_generating(store),
         move |generating| {
-            let make_send_btn = move |tooltip_ready: &'static str| {
+            if *generating {
+                bind_target(
+                    widget(
+                        IconButton::new(tabler::PLAYER_STOP, "停止")
+                            .round(true)
+                            .kind(ButtonKind::Primary)
+                            .size(ControlSize::Medium),
+                    )
+                    .flex_shrink(0.0),
+                    target_ids::COMPOSER_STOP,
+                )
+                .tooltip(|| Some(Arc::<str>::from("停止生成")))
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::StopGeneration));
+                })
+                .into_any()
+            } else {
                 bind_target(
                     widget(
                         IconButton::new(tabler::ARROW_UP, "发送")
@@ -215,7 +231,7 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
                     Some(Arc::<str>::from(if has_blocking_interaction(store) {
                         "请先处理上方待确认项"
                     } else {
-                        tooltip_ready
+                        "发送"
                     }))
                 })
                 .disabled(move || {
@@ -226,36 +242,7 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::SubmitPrompt));
                 })
-            };
-
-            if *generating {
-                let stop_btn = bind_target(
-                    widget(
-                        Button::new("停止")
-                            .kind(ButtonKind::Danger)
-                            .size(ControlSize::Small)
-                            .icon(tabler::PLAYER_STOP),
-                    )
-                    .flex_shrink(0.0),
-                    target_ids::COMPOSER_STOP,
-                )
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::StopGeneration));
-                });
-
-                widget(
-                    Stack::row(0.0)
-                        .gap_step(SpacingStep::Xs)
-                        .align(AlignSpec::Center)
-                        .shrink(0.0),
-                )
-                .children((
-                    stop_btn,
-                    make_send_btn("加入待发送队列（当前回复完成后自动发送）"),
-                ))
                 .into_any()
-            } else {
-                make_send_btn("发送").into_any()
             }
         },
     );
