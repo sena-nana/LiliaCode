@@ -366,6 +366,7 @@ where
         .children((body, memory_pills, actions));
 
     build_rail_row(
+        AlignSpec::Baseline,
         icon,
         || false,
         || false,
@@ -579,6 +580,7 @@ where
         .children((head, detail));
 
     build_rail_row(
+        AlignSpec::Start,
         icon,
         connect_top,
         connect_bottom,

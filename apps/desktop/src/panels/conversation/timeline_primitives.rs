@@ -92,8 +92,11 @@ where
 }
 
 /// `[rail | body]` with segmented top/bottom 1px rail lines anchored to the
-/// disc center so first/last steps never leak stray line stubs.
+/// disc center so first/last steps never leak stray line stubs. `align`
+/// places the disc against the body: `Start` for bodies whose first row is
+/// a small-control-high header, `Baseline` for free-flowing text.
 pub(super) fn build_rail_row<I, FT, FB, B>(
+    align: AlignSpec,
     icon_view: I,
     connect_top: FT,
     connect_bottom: FB,
@@ -159,7 +162,7 @@ where
     widget(
         Stack::row(0.0)
             .gap_step(TIMELINE_RAIL_GAP)
-            .align(AlignSpec::Start)
+            .align(align)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0))
             .with_layout(move |layout| {

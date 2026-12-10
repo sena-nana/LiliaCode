@@ -142,6 +142,7 @@ pub(super) fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl Int
                     ));
 
                     build_rail_row(
+                        AlignSpec::Start,
                         icon,
                         connect_top,
                         || false,
@@ -222,6 +223,7 @@ pub(super) fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl Int
                     .children((status_line, reply_text));
 
                 build_rail_row(
+                    AlignSpec::Baseline,
                     icon,
                     || false,
                     || false,
@@ -482,6 +484,7 @@ fn build_live_tool_step(
     );
 
     build_rail_row(
+        AlignSpec::Start,
         leading,
         connect_top,
         connect_bottom,
