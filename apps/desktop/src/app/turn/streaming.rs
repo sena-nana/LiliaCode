@@ -598,6 +598,7 @@ impl LiliaDesktopApp {
             self.persist_drafts_sync();
         }
         self.sync_active_task_projection(
+            window_id,
             store,
             (!project_id.is_empty()).then_some(project_id.as_str()),
             Some(&task_id),

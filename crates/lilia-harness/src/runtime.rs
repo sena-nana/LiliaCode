@@ -697,10 +697,28 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn set_active_workspace_root(&self, path: Option<PathBuf>) {
-        if let Ok(mut guard) = self.active_workspace_fallback.lock() {
-            *guard = path.clone();
+        self.switch_active_workspace_root(path);
+        self.reconcile_workspace_servers();
+    }
+
+    /// Records the active workspace root without touching MCP connections; returns whether it changed.
+    pub fn switch_active_workspace_root(&self, path: Option<PathBuf>) -> bool {
+        match self.active_workspace_fallback.lock() {
+            Ok(guard) if *guard == path => false,
+            Ok(mut guard) => {
+                *guard = path;
+                true
+            }
+            Err(_) => true,
         }
-        let _ = self.engine.mcp_manager().sync_workspace_servers(path);
+    }
+
+    /// Reconciles MCP connections and profile tool lists with the current workspace root.
+    pub fn reconcile_workspace_servers(&self) {
+        let _ = self
+            .engine
+            .mcp_manager()
+            .sync_workspace_servers(self.active_workspace_dir());
         let _ = self.sync_mcp_tools_into_profiles();
     }
 

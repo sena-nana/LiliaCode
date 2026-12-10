@@ -129,14 +129,9 @@ impl LiliaDesktopApp {
         }
 
         if action.as_str() == ACTION_NEW_TASK {
-            let (project_id, task_id, title, created_default) =
+            let (project_id, task_id, _title, created_default) =
                 self.create_bound_task(&current_project)?;
-            self.sync_store_from_harness(
-                store,
-                Some(&project_id),
-                Some(&task_id),
-                Some(format!("已新建会话 {title}")),
-            )?;
+            self.activate_created_task(window_id, cx, &project_id, &task_id)?;
             if created_default {
                 self.show_toast(
                     store,

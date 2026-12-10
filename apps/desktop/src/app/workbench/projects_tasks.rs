@@ -440,12 +440,7 @@ impl LiliaDesktopApp {
             .as_ref()
             .map(|p| p.id.as_str().to_owned())
             .unwrap_or_default();
-        self.sync_store_from_harness(
-            store,
-            (!resolved_project_id.is_empty()).then_some(resolved_project_id.as_str()),
-            Some(created.id.as_str()),
-            Some(format!("已创建任务：{title}")),
-        )?;
+        self.activate_created_task(window_id, cx, &resolved_project_id, created.id.as_str())?;
         self.show_toast(store, "success", format!("已创建任务：{title}"));
         self.persist_workspace_layout_prefs(window_id);
         self.sync_breadcrumb(window_id, cx)?;
@@ -465,7 +460,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let (resolved_project_id, task_id, title, _created_default) =
+        let (resolved_project_id, task_id, _title, _created_default) =
             self.create_bound_task(project_id)?;
         if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
@@ -473,12 +468,7 @@ impl LiliaDesktopApp {
         if !store.shell().activity_focus_id().get_untracked().is_empty() {
             store.shell().activity_focus_id().set(String::new());
         }
-        self.sync_store_from_harness(
-            store,
-            (!resolved_project_id.is_empty()).then_some(resolved_project_id.as_str()),
-            Some(&task_id),
-            Some(format!("已新建会话 {title}")),
-        )?;
+        self.activate_created_task(window_id, cx, &resolved_project_id, &task_id)?;
         self.persist_workspace_layout_prefs(window_id);
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;

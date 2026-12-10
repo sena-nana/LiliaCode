@@ -769,10 +769,14 @@ impl LiliaDesktopApp {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let projects = self.harness_read().list_projects()?;
-        Ok(projects
-            .into_iter()
-            .find(|project| project.id.as_str() == trimmed))
+        let Ok(project_id) = ProjectId::new(trimmed) else {
+            return Ok(None);
+        };
+        match self.harness_read().product_store().get_project(&project_id) {
+            Ok(project) => Ok(Some(project)),
+            Err(lilia_contracts::ProductError::NotFound { .. }) => Ok(None),
+            Err(err) => Err(DesktopError::Harness(HarnessError::Agent(err.to_string()))),
+        }
     }
 
     pub(in crate::app) fn build_initial_store_inner(
@@ -1220,7 +1224,9 @@ impl LiliaDesktopApp {
             .iter()
             .find(|project| project.id.as_str() == active_project_id)
             .and_then(project_workspace_root);
-        guard.set_active_workspace_root(active_workspace);
+        if guard.switch_active_workspace_root(active_workspace) {
+            guard.reconcile_workspace_servers();
+        }
         let skills = guard
             .list_skills()
             .map(|list| skill_rows_from_descriptors(&list))
@@ -1921,10 +1927,11 @@ impl LiliaDesktopApp {
 
     pub(in crate::app) fn sync_active_task_projection(
         &mut self,
+        window_id: WindowId,
         store: Store<WorkbenchStore>,
         preferred_project_id: Option<&str>,
         preferred_task_id: Option<&str>,
-    ) -> Result<(), DesktopError> {
+    ) -> Result<bool, DesktopError> {
         let guard = self.harness_read();
         let projects = guard.list_projects()?;
         let tasks = guard.list_tasks()?;
@@ -1979,12 +1986,15 @@ impl LiliaDesktopApp {
             .iter()
             .find(|project| project.id.as_str() == active_project_id)
             .and_then(project_workspace_root);
-        guard.set_active_workspace_root(active_workspace);
+        let workspace_changed = guard.switch_active_workspace_root(active_workspace);
         drop(guard);
+        if workspace_changed {
+            self.reconcile_workspace_servers(window_id);
+        }
         let sync_seq = self.next_selection_req_seq.fetch_add(1, Ordering::AcqRel);
         self.latest_selection_req_seq
             .store(sync_seq, Ordering::Release);
-        self.apply_task_selection_to_store(
+        let project_switched = self.apply_task_selection_to_store(
             store,
             &projects,
             &tasks,
@@ -2001,7 +2011,68 @@ impl LiliaDesktopApp {
             &subagents,
             &checkpoints,
         );
+        Ok(project_switched)
+    }
+
+    pub(in crate::app) fn activate_created_task(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let project_switched = self.sync_active_task_projection(
+            window_id,
+            store,
+            (!project_id.is_empty()).then_some(project_id),
+            Some(task_id),
+        )?;
+        self.sync_browser_viewport(store, None);
+        if project_switched {
+            let active_project_id = store.shell().active_project_id().get_untracked();
+            Self::sync_open_files_project_tabs(store, &active_project_id);
+            self.sync_skills_from_report(store);
+            self.sync_workspace_tree_for_project(window_id, None, true)?;
+            let _ = self.refresh_diff_with_ctx(window_id, cx, None);
+        }
         Ok(())
+    }
+
+    fn reconcile_workspace_servers(&self, window_id: WindowId) {
+        let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) else {
+            let rows = {
+                let guard = self.harness_read();
+                guard.reconcile_workspace_servers();
+                crate::app::settings::collect_mcp_server_rows(&guard)
+            };
+            if let Some(session) = self.windows.get(&window_id) {
+                let settings = session.store.settings();
+                if settings.mcp_servers().get_untracked() != rows {
+                    settings.mcp_servers().set(rows);
+                }
+            }
+            return;
+        };
+        let harness = self.harness_arc();
+        std::thread::spawn(move || {
+            let rows = {
+                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                guard.reconcile_workspace_servers();
+                crate::app::settings::collect_mcp_server_rows(&guard)
+            };
+            dispatch_ctx.dispatch(
+                crate::messages::SettingsMsg::McpRowsLoaded {
+                    rows,
+                    toast: None,
+                    clear_draft: false,
+                }
+                .into(),
+            );
+        });
     }
 
     pub(in crate::app) fn spawn_load_task_selection(
@@ -2110,7 +2181,9 @@ impl LiliaDesktopApp {
                 .iter()
                 .find(|project| project.id.as_str() == project_id)
                 .and_then(project_workspace_root);
-            guard.set_active_workspace_root(active_workspace);
+            if guard.switch_active_workspace_root(active_workspace) {
+                guard.reconcile_workspace_servers();
+            }
             drop(guard);
             dispatch_ctx.dispatch(
                 ShellMsg::TaskSelectionLoaded(Box::new(TaskSelectionPayload {
