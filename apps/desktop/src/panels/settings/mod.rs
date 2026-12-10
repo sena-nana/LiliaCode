@@ -253,6 +253,16 @@ pub(crate) fn scope_label_zh(scope: &str) -> &'static str {
     }
 }
 
+const PROVIDER_SETTINGS_MAX_WIDTH: f32 = 1080.0;
+
+fn settings_content_max_width(section: SettingsSection) -> f32 {
+    if section == SettingsSection::Providers {
+        PROVIDER_SETTINGS_MAX_WIDTH
+    } else {
+        CHAT_CONTENT_MAX_WIDTH
+    }
+}
+
 pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let settings = store.settings();
     let initial_section = settings.active_settings_section().get_untracked();
@@ -461,7 +471,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
             widget(
                 settings_section_column()
                     .width(LengthSpec::Percent(100.0))
-                    .max_width(CHAT_CONTENT_MAX_WIDTH),
+                    .max_width(settings_content_max_width(section_val)),
             )
             .children(body_view)
         },
@@ -469,12 +479,17 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
 
     widget(
         SettingsPage::new(settings_model(), settings_state_for(initial_section))
-            .content_max_width(CHAT_CONTENT_MAX_WIDTH),
+            .content_max_width(settings_content_max_width(initial_section)),
     )
     .bind(move |page| {
-        let next = settings_state_for(settings.active_settings_section().get());
+        let section = settings.active_settings_section().get();
+        let next = settings_state_for(section);
         if page.state != next {
             page.state = next;
+        }
+        let width = Some(settings_content_max_width(section));
+        if page.content_max_width != width {
+            page.content_max_width = width;
         }
     })
     .content(page_content)

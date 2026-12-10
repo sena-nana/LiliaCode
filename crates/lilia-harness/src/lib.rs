@@ -186,8 +186,8 @@ pub use prompt_engine::{
     is_legacy_default_system_instruction,
 };
 pub use provider_config::{
-    CREDENTIAL_SERVICE, DetectedEnvProvider, KeychainCredentialBroker, LiliaProviderPreset,
-    LiliaProviderProfile, PROVIDERS_FILE_NAME, ProviderConnectionTestResult,
+    CREDENTIAL_SERVICE, DetectedEnvProvider, KeychainCredentialBroker, LiliaModelLimits,
+    LiliaProviderPreset, LiliaProviderProfile, PROVIDERS_FILE_NAME, ProviderConnectionTestResult,
     builtin_provider_presets, default_credential_key_for_provider, delete_provider_profile,
     delete_provider_secret, detect_env_providers, has_provider_credential,
     is_local_keyless_endpoint, list_provider_models, load_provider_profiles,

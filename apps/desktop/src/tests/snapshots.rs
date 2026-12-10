@@ -149,6 +149,7 @@ fn offscreen_snapshots_render_diff_and_settings_tabs_in_light_and_dark_themes() 
                     protocol_family: String::from("openai.chat-completions"),
                     endpoint: String::from("https://api.openai.com/v1"),
                     model: String::from("gpt-4o-mini"),
+                    models: vec![String::from("gpt-4o-mini")],
                     credential_key: String::from("provider.openai-main"),
                     is_default: true,
                     has_credential: true,
@@ -858,6 +859,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             protocol_family: String::from("openai.chat-completions"),
             endpoint: String::from("https://api.openai.com/v1"),
             model: String::from("gpt-4o-mini"),
+            models: vec![String::from("gpt-4o-mini")],
             credential_key: String::from("provider.openai-main"),
             is_default: true,
             has_credential: true,
@@ -869,6 +871,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             protocol_family: String::from("anthropic.messages"),
             endpoint: String::from("https://api.anthropic.com/v1"),
             model: String::from("claude-sonnet-4-20250514"),
+            models: vec![String::from("claude-sonnet-4-20250514")],
             credential_key: String::from("provider.anthropic-main"),
             is_default: false,
             has_credential: true,
@@ -1093,10 +1096,35 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     settings_providers_dark.shell.inspector_visible = false;
     settings_providers_dark.shell.toast_visible = false;
     settings_providers_dark.settings.draft_provider_id = String::from("openai-main");
+    settings_providers_dark.settings.editing_provider_id = String::from("openai-main");
+    settings_providers_dark.settings.draft_provider_label = String::from("OpenAI");
     settings_providers_dark.settings.draft_protocol_family =
         String::from("openai.chat-completions");
     settings_providers_dark.settings.draft_endpoint = String::from("https://api.openai.com/v1");
-    settings_providers_dark.settings.draft_model = String::from("gpt-4o-mini");
+    settings_providers_dark.settings.provider_draft_open = true;
+    settings_providers_dark.settings.draft_provider_model_rows = vec![
+        crate::store::DraftProviderModelRow::new(
+            String::from("gpt-4o"),
+            true,
+            lilia_harness::LiliaModelLimits {
+                context_window: Some(128_000),
+                max_output_tokens: Some(16_000),
+            },
+        ),
+        crate::store::DraftProviderModelRow::new(
+            String::from("gpt-4o-mini"),
+            true,
+            lilia_harness::LiliaModelLimits::default(),
+        ),
+        crate::store::DraftProviderModelRow::new(
+            String::from("gpt-4.1"),
+            false,
+            lilia_harness::LiliaModelLimits::default(),
+        ),
+    ];
+
+    let mut provider_catalog_dark = settings_providers_dark.clone();
+    provider_catalog_dark.settings.provider_catalog_open = true;
 
     let mut plugins_dark = overview_base.clone();
     plugins_dark.shell.theme_name = String::from("dark");
@@ -1194,6 +1222,11 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             settings_providers_dark,
         ),
         (
+            "redesign-settings-provider-catalog-dark.png",
+            ThemeAppearance::Dark,
+            provider_catalog_dark,
+        ),
+        (
             "redesign-plugins-dark.png",
             ThemeAppearance::Dark,
             plugins_dark,
@@ -1212,9 +1245,14 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
         let (_mounted, _store) =
             mount_workbench_view(document.context_mut(), doc_id, store.clone()).expect("mount");
         let viewport = LayoutViewport::new(showcase_size.width as f32, showcase_size.height as f32);
-        for _ in 0..3 {
+        for step in 0..3 {
             document.context_mut().flush_reactive().expect("flush");
             document.flush(viewport, &mut shaper).expect("layout");
+            if step == 1 {
+                document
+                    .context_mut()
+                    .advance_animations(std::time::Duration::from_secs(1));
+            }
         }
 
         let bg = document
@@ -4410,6 +4448,7 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
                     proxy_url: None,
                     custom_headers: std::collections::BTreeMap::new(),
                     context_window_override: None,
+                    model_limits: Default::default(),
                 },
                 None,
             )
@@ -4726,6 +4765,7 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
             protocol_family: String::from("openai"),
             endpoint: String::from("https://api.deepseek.com/v1"),
             model: String::from("deepseek-v4"),
+            models: vec![String::from("deepseek-v4")],
             credential_key: String::from("deepseek"),
             is_default: true,
             has_credential: true,
@@ -4737,6 +4777,7 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
             protocol_family: String::from("anthropic"),
             endpoint: String::from("https://api.anthropic.com"),
             model: String::from("claude-sonnet-4"),
+            models: vec![String::from("claude-sonnet-4")],
             credential_key: String::from("anthropic"),
             is_default: false,
             has_credential: true,

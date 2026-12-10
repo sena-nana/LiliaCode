@@ -94,6 +94,7 @@ use crate::prompt_engine::{
     PromptAssemblyInspection, ResolvedPromptTarget, assemble_static_system_segments,
     build_prompt_assembly_inspection, filter_user_custom_instructions,
 };
+use crate::provider_config::LiliaModelLimits;
 use crate::proxy_bridge::{LocalProxyBridge, is_non_loopback_http_endpoint};
 use crate::session_store::SqliteSessionPersistence;
 use crate::subagent::{
@@ -150,6 +151,7 @@ pub enum LiliaProviderConfig {
         proxy_url: Option<String>,
         custom_headers: BTreeMap<String, String>,
         context_window_override: Option<u64>,
+        model_limits: BTreeMap<String, LiliaModelLimits>,
     },
 }
 
@@ -1189,6 +1191,7 @@ pub struct LiliaAgentEngine {
     provider_protocols: Arc<Mutex<BTreeMap<String, String>>>,
     prompt_resolver: Arc<PromptResolver>,
     provider_context_windows: Mutex<BTreeMap<String, u64>>,
+    provider_model_limits: Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>,
     provider_proxies: Mutex<BTreeMap<String, String>>,
     provider_bridges: Mutex<BTreeMap<String, Arc<LocalProxyBridge>>>,
     retired_bridges: Mutex<Vec<Arc<LocalProxyBridge>>>,
@@ -1541,6 +1544,7 @@ impl LiliaAgentEngine {
         let mut initial_provider_remote_flags = BTreeMap::new();
         let mut initial_provider_protocols = BTreeMap::new();
         let mut initial_provider_context_windows = BTreeMap::new();
+        let mut initial_provider_model_limits = BTreeMap::new();
         let mut initial_provider_proxies = BTreeMap::new();
         let mut initial_provider_bridges = BTreeMap::new();
         let pending_denial_reasons: Arc<Mutex<HashMap<(String, String), String>>> =
@@ -1552,9 +1556,12 @@ impl LiliaAgentEngine {
             if let Some(model_name) = model_opt {
                 initial_provider_models.insert(pid.clone(), model_name);
             }
-            let (_, _, proxy_opt, _, cw_opt) = unwrap_provider_options(provider_cfg);
+            let (_, _, proxy_opt, _, cw_opt, limits) = unwrap_provider_options(provider_cfg);
             if let Some(cw) = cw_opt.filter(|v| *v > 0) {
                 initial_provider_context_windows.insert(pid.clone(), cw);
+            }
+            if !limits.is_empty() {
+                initial_provider_model_limits.insert(pid.clone(), limits);
             }
             if let Some(proxy) = proxy_opt {
                 initial_provider_proxies.insert(pid.clone(), proxy);
@@ -2201,6 +2208,7 @@ impl LiliaAgentEngine {
             provider_protocols,
             prompt_resolver,
             provider_context_windows: Mutex::new(initial_provider_context_windows),
+            provider_model_limits: Mutex::new(initial_provider_model_limits),
             provider_proxies: Mutex::new(initial_provider_proxies),
             provider_bridges: Mutex::new(initial_provider_bridges),
             retired_bridges: Mutex::new(Vec::new()),
@@ -2561,12 +2569,6 @@ impl LiliaAgentEngine {
             .filter(|id| !id.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| self.default_provider_id());
-        let override_tokens = resolved_provider.as_ref().and_then(|pid| {
-            self.provider_context_windows
-                .lock()
-                .ok()
-                .and_then(|guard| guard.get(pid).copied())
-        });
         let resolved_model = model_id
             .map(str::trim)
             .filter(|m| !m.is_empty())
@@ -2580,7 +2582,42 @@ impl LiliaAgentEngine {
                 })
             })
             .or_else(|| self.active_default_model());
+        let override_tokens = self
+            .context_window_override_for(resolved_provider.as_deref(), resolved_model.as_deref());
         crate::pricing::effective_context_window(resolved_model.as_deref(), override_tokens)
+    }
+
+    fn model_limits_for(&self, provider_id: &str, model_id: &str) -> Option<LiliaModelLimits> {
+        self.provider_model_limits
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(provider_id.trim())?.get(model_id.trim()).copied())
+    }
+
+    fn context_window_override_for(
+        &self,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Option<u64> {
+        let provider_id = provider_id?;
+        model_id
+            .and_then(|model| self.model_limits_for(provider_id, model))
+            .and_then(|limits| limits.context_window)
+            .or_else(|| {
+                self.provider_context_windows
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(provider_id.trim()).copied())
+            })
+    }
+
+    pub fn model_max_output_tokens(
+        &self,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Option<u64> {
+        self.model_limits_for(provider_id?, model_id?)
+            .and_then(|limits| limits.max_output_tokens)
     }
 
     pub fn provider_proxy_url(&self, provider_id: &str) -> Option<String> {
@@ -2847,7 +2884,7 @@ impl LiliaAgentEngine {
     pub fn upsert_provider(&self, cfg: LiliaProviderConfig) -> Result<(), HarnessError> {
         let (provider_id, model_opt, set_as_default) = provider_meta(&cfg);
         let protocol_hint = provider_protocol_hint(&cfg);
-        let (_, _, proxy_opt, _, cw_opt) = unwrap_provider_options(&cfg);
+        let (_, _, proxy_opt, _, cw_opt, limits) = unwrap_provider_options(&cfg);
         let tools = public_ordered_tools(&self.bundle.tools);
         let (provider, bridge_opt) =
             build_model_provider(&cfg, &tools, Arc::clone(&self.pending_denial_reasons))?;
@@ -2888,6 +2925,13 @@ impl LiliaAgentEngine {
                 guard.remove(&provider_id);
             }
         }
+        if let Ok(mut guard) = self.provider_model_limits.lock() {
+            if limits.is_empty() {
+                guard.remove(&provider_id);
+            } else {
+                guard.insert(provider_id.clone(), limits);
+            }
+        }
         if let Ok(mut guard) = self.provider_proxies.lock() {
             if let Some(proxy) = proxy_opt {
                 guard.insert(provider_id.clone(), proxy);
@@ -2920,6 +2964,9 @@ impl LiliaAgentEngine {
             guard.remove(target);
         }
         if let Ok(mut guard) = self.provider_context_windows.lock() {
+            guard.remove(target);
+        }
+        if let Ok(mut guard) = self.provider_model_limits.lock() {
             guard.remove(target);
         }
         if let Ok(mut guard) = self.provider_proxies.lock() {
@@ -3816,6 +3863,14 @@ impl LiliaAgentEngine {
         );
         request.provider_hint = resolved_provider;
         request.model = resolved_model;
+        if let Some(max_tok) =
+            self.model_max_output_tokens(request.provider_hint.as_deref(), request.model.as_deref())
+        {
+            let meta = request.metadata.get_or_insert_with(|| json!({}));
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("max_output_tokens".into(), json!(max_tok));
+            }
+        }
 
         let effective_effort = if reasoning_effort != ReasoningEffort::Auto {
             reasoning_effort
@@ -4092,12 +4147,8 @@ impl LiliaAgentEngine {
             .filter(|m| !m.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| self.effective_model_for_profile(&session.profile_id));
-        let cw_override = provider_id.as_ref().and_then(|pid| {
-            self.provider_context_windows
-                .lock()
-                .ok()
-                .and_then(|guard| guard.get(pid).copied())
-        });
+        let cw_override =
+            self.context_window_override_for(provider_id.as_deref(), model_id.as_deref());
 
         let (sub_usage, sub_cost) =
             self.aggregate_subagent_telemetry(&session, model_id.as_deref());
@@ -4918,6 +4969,7 @@ type UnwrappedProviderOptions<'a> = (
     Option<String>,
     BTreeMap<String, String>,
     Option<u64>,
+    BTreeMap<String, LiliaModelLimits>,
 );
 
 fn unwrap_provider_options(config: &LiliaProviderConfig) -> UnwrappedProviderOptions<'_> {
@@ -4926,14 +4978,19 @@ fn unwrap_provider_options(config: &LiliaProviderConfig) -> UnwrappedProviderOpt
     let mut proxy_url = None;
     let mut custom_headers = BTreeMap::new();
     let mut context_window_override = None;
+    let mut model_limits = BTreeMap::new();
     while let LiliaProviderConfig::WithOptions {
         base,
         models: extra_models,
         proxy_url: extra_proxy,
         custom_headers: extra_headers,
         context_window_override: extra_cw,
+        model_limits: extra_limits,
     } = current
     {
+        for (model, limits) in extra_limits {
+            model_limits.entry(model.clone()).or_insert(*limits);
+        }
         for m in extra_models {
             let trimmed = m.trim();
             if !trimmed.is_empty() && !models.iter().any(|existing| existing == trimmed) {
@@ -4961,6 +5018,7 @@ fn unwrap_provider_options(config: &LiliaProviderConfig) -> UnwrappedProviderOpt
         proxy_url,
         custom_headers,
         context_window_override,
+        model_limits,
     )
 }
 
@@ -5093,7 +5151,7 @@ fn extract_memories_via_model_gateway(
 }
 
 fn provider_protocol_hint(config: &LiliaProviderConfig) -> String {
-    let (base, _, _, _, _) = unwrap_provider_options(config);
+    let (base, ..) = unwrap_provider_options(config);
     match base {
         LiliaProviderConfig::OpenAi { .. } => "openai.chat-completions".to_owned(),
         LiliaProviderConfig::Anthropic { .. } => "anthropic.messages".to_owned(),
@@ -5114,7 +5172,7 @@ fn provider_protocol_hint(config: &LiliaProviderConfig) -> String {
 }
 
 fn provider_meta(config: &LiliaProviderConfig) -> (String, Option<String>, bool) {
-    let (base, extra_models, _, _, _) = unwrap_provider_options(config);
+    let (base, extra_models, ..) = unwrap_provider_options(config);
     match base {
         LiliaProviderConfig::OpenAi {
             provider_id,
@@ -5284,12 +5342,21 @@ fn apply_context_window_override(
     models: &mut BTreeMap<String, ModelCapability>,
     compatibility: &mut BTreeMap<String, Value>,
     cw_override: Option<u64>,
+    model_limits: &BTreeMap<String, LiliaModelLimits>,
 ) {
     if let Some(cw) = cw_override.filter(|&w| w > 0) {
         for cap in models.values_mut() {
             cap.context_window = cw;
         }
         compatibility.insert("context_window_override".into(), json!(cw));
+    }
+    for (model, limits) in model_limits {
+        if let (Some(cap), Some(cw)) = (
+            models.get_mut(model),
+            limits.context_window.filter(|&w| w > 0),
+        ) {
+            cap.context_window = cw;
+        }
     }
 }
 
@@ -5403,8 +5470,14 @@ fn build_model_provider(
     config: &LiliaProviderConfig,
     tools: &[mutsuki_agent_contracts::AgentToolDescriptor],
     pending_denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
-) -> Result<(Arc<AdapterBackedModelProvider>, Option<Arc<LocalProxyBridge>>), HarnessError> {
-    let (base, extra_models, proxy_url, custom_headers, cw_override) =
+) -> Result<
+    (
+        Arc<AdapterBackedModelProvider>,
+        Option<Arc<LocalProxyBridge>>,
+    ),
+    HarnessError,
+> {
+    let (base, extra_models, proxy_url, custom_headers, cw_override, model_limits) =
         unwrap_provider_options(config);
     match base {
         LiliaProviderConfig::Adapter {
@@ -5432,6 +5505,7 @@ fn build_model_provider(
                 &mut merged_descriptor.models,
                 &mut merged_descriptor.compatibility,
                 cw_override,
+                &model_limits,
             );
             if endpoint_supports_prompt_cache_key(&merged_descriptor.endpoint) {
                 merged_descriptor
@@ -5495,7 +5569,12 @@ fn build_model_provider(
             if endpoint_supports_prompt_cache_key(endpoint) {
                 compatibility.insert("supports_prompt_cache_key".into(), json!(true));
             }
-            apply_context_window_override(&mut models, &mut compatibility, cw_override);
+            apply_context_window_override(
+                &mut models,
+                &mut compatibility,
+                cw_override,
+                &model_limits,
+            );
             let descriptor = ProviderInstanceDescriptor {
                 provider_id: provider_id.clone(),
                 adapter_id: adapter_desc.adapter_id,
@@ -5558,6 +5637,7 @@ fn build_model_provider(
                 &mut descriptor.models,
                 &mut descriptor.compatibility,
                 cw_override,
+                &model_limits,
             );
             let provider = AdapterBackedModelProvider::new(descriptor, adapter, tools.to_vec())
                 .map_err(|err| HarnessError::Agent(err.message))?;

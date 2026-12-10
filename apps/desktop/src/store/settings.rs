@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 
 use lilia_harness::{
-    DetectedEnvProvider, LiliaMode, LiliaProviderProfile, LiliaTrajectoryView,
+    DetectedEnvProvider, LiliaMode, LiliaModelLimits, LiliaProviderProfile, LiliaTrajectoryView,
     RuntimeIntrospection, RuntimeScopeSummary, UserPluginSummary, has_provider_credential,
     is_local_keyless_endpoint,
 };
-use nana_ui::runtime::view::Store;
+use nana_ui::runtime::view::{Store, StorePath};
 
-use super::SettingsSection;
+use super::{SettingsSection, WorkbenchStore, WorkbenchStoreStoreFields};
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct McpServerRow {
@@ -197,6 +197,50 @@ impl ProviderTestStatus {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Store)]
+pub struct DraftProviderModelRow {
+    pub id: String,
+    pub enabled: bool,
+    pub context_window: String,
+    pub max_output: String,
+}
+
+impl DraftProviderModelRow {
+    pub fn new(id: String, enabled: bool, limits: LiliaModelLimits) -> Self {
+        let to_text = |value: Option<u64>| value.map(|v| v.to_string()).unwrap_or_default();
+        Self {
+            id,
+            enabled,
+            context_window: to_text(limits.context_window),
+            max_output: to_text(limits.max_output_tokens),
+        }
+    }
+
+    pub fn limits(&self) -> Result<LiliaModelLimits, InvalidTokenLimit> {
+        Ok(LiliaModelLimits {
+            context_window: parse_token_limit(&self.context_window)?,
+            max_output_tokens: parse_token_limit(&self.max_output)?,
+        })
+    }
+
+    pub fn limits_valid(&self) -> bool {
+        !self.enabled || self.limits().is_ok()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderDraftSnapshot {
+    pub id: String,
+    pub label: String,
+    pub protocol_family: String,
+    pub endpoint: String,
+    pub api_key: String,
+    pub is_default: bool,
+    pub models: Vec<DraftProviderModelRow>,
+    pub proxy_url: String,
+    pub custom_headers: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct ProviderProfileRow {
     pub id: String,
@@ -204,6 +248,7 @@ pub struct ProviderProfileRow {
     pub protocol_family: String,
     pub endpoint: String,
     pub model: String,
+    pub models: Vec<String>,
     pub credential_key: String,
     pub is_default: bool,
     pub has_credential: bool,
@@ -222,6 +267,11 @@ impl ProviderProfileRow {
             protocol_family: profile.protocol_family.clone(),
             endpoint: profile.endpoint.clone(),
             model: profile.model.clone(),
+            models: if profile.models.is_empty() {
+                vec![profile.model.clone()]
+            } else {
+                profile.models.clone()
+            },
             credential_key: profile.credential_key.clone(),
             is_default: profile.is_default,
             has_credential: has_provider_credential(&profile.credential_key),
@@ -443,7 +493,6 @@ pub fn user_plugin_rows_from_summaries(plugins: &[UserPluginSummary]) -> Vec<Use
 pub enum SettingsEditor {
     #[default]
     None,
-    Provider,
     Mcp,
     Skill,
     Hook,
@@ -468,19 +517,19 @@ pub struct SettingsStore {
     pub provider_advanced_open: bool,
     pub draft_protocol_family: String,
     pub draft_endpoint: String,
-    pub draft_model: String,
     pub draft_api_key: String,
     pub editing_provider_id: String,
     pub provider_test_state: ProviderTestStatus,
     pub provider_models_loading: bool,
-    pub discovered_provider_models: Vec<String>,
     pub provider_models_error: String,
     pub draft_provider_is_default: bool,
-    pub draft_provider_models: Vec<String>,
+    pub draft_provider_model_rows: Vec<DraftProviderModelRow>,
     pub draft_provider_model_input: String,
     pub draft_provider_proxy_url: String,
     pub draft_provider_custom_headers: String,
-    pub draft_provider_context_window: String,
+    pub provider_draft_open: bool,
+    pub provider_catalog_open: bool,
+    pub draft_provider_baseline: ProviderDraftSnapshot,
     pub provider_models_by_id: BTreeMap<String, Vec<String>>,
     pub permission_rules: Vec<PermissionRuleRow>,
     pub draft_editing_permission_rule_id: String,
@@ -659,19 +708,19 @@ impl SettingsStore {
             provider_advanced_open: false,
             draft_protocol_family: String::from("openai.chat-completions"),
             draft_endpoint: String::new(),
-            draft_model: String::new(),
             draft_api_key: String::new(),
             editing_provider_id: String::new(),
             provider_test_state: ProviderTestStatus::Idle,
             provider_models_loading: false,
-            discovered_provider_models: Vec::new(),
             provider_models_error: String::new(),
             draft_provider_is_default: true,
-            draft_provider_models: Vec::new(),
+            draft_provider_model_rows: Vec::new(),
             draft_provider_model_input: String::new(),
             draft_provider_proxy_url: String::new(),
             draft_provider_custom_headers: String::new(),
-            draft_provider_context_window: String::new(),
+            provider_draft_open: false,
+            provider_catalog_open: false,
+            draft_provider_baseline: ProviderDraftSnapshot::default(),
             provider_models_by_id: BTreeMap::new(),
             permission_rules: Vec::new(),
             draft_editing_permission_rule_id: String::new(),
@@ -850,4 +899,35 @@ fn default_lilia_home_display() -> String {
         }
     }
     String::from("~/.lilia")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidTokenLimit;
+
+pub fn parse_token_limit(raw: &str) -> Result<Option<u64>, InvalidTokenLimit> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .filter(|v| *v > 0)
+        .map(Some)
+        .ok_or(InvalidTokenLimit)
+}
+
+pub fn provider_draft_snapshot(store: Store<WorkbenchStore>) -> ProviderDraftSnapshot {
+    let settings = store.settings();
+    ProviderDraftSnapshot {
+        id: settings.draft_provider_id().get(),
+        label: settings.draft_provider_label().get(),
+        protocol_family: settings.draft_protocol_family().get(),
+        endpoint: settings.draft_endpoint().get(),
+        api_key: settings.draft_api_key().get(),
+        is_default: settings.draft_provider_is_default().get(),
+        models: settings.draft_provider_model_rows().get(),
+        proxy_url: settings.draft_provider_proxy_url().get(),
+        custom_headers: settings.draft_provider_custom_headers().get(),
+    }
 }

@@ -58,3 +58,13 @@
 - 支持异步后台 Subagent、`http`/`prompt` Hook、工作区与技能目录热监听。
 - 扩展 `lilia-plugin-creator` manifest 支持向桌面端注册自定义斜杠命令与轻量结果卡片/面板。
 - Remote Bridge 补齐自签/指纹固定 TLS、默认开启 HMAC、mDNS 局域网发现、桌面主动发起回合双向 SSE 推流，以及桌面与 `lilia-service --serve` 的 SQLite 冲突自动重载。
+
+## 4. 模型服务配置（对齐 `dsh` 的 provider → models 结构）
+
+- **单一服务目录**：快速预设只来自 `lilia_harness::builtin_provider_presets()`（含建议的 profile id，如 `openai-main` / `ollama-local`），桌面端不再维护第二份预设表；设置页按目录渲染「服务目录」，并以接口地址判断是否已添加。
+- **页面内编辑，不用侧栏抽屉**：模型服务页为左侧服务列表 + 右侧内联详情（连接、模型表、高级选项），「添加服务」在同一内容区切换为服务目录网格；选好预设后回到列表并直接编辑新草稿。草稿以载入时的快照为基线判断「有未保存的更改」，放弃即重新载入该服务；保存后保持选中刚保存的服务。设置页在此分区放宽内容最大宽度以容纳双栏。
+- **模型表**：每行一个模型，含启用勾选、上下文窗口、最大输出与默认标记；「设为默认」把该模型移到首位，与「首个已启用模型即默认」规则保持一致。
+- **模型是一等配置**：每个服务保存启用模型列表，排在最前的已启用模型即默认模型；`providers.json` 中 `model` 与 `models[0]` 保持一致。
+- **按模型的词元上限**：`LiliaProviderProfile.model_limits` 以模型 id 为键保存 `context_window` 与 `max_output_tokens`（对应 `dsh` 的 `contextWindow` / `maxTokens`）。只保留已启用模型且大于 0 的值；未设置时回落到内置模型表。
+- **解析优先级**：上下文窗口为「模型上限 → 服务级 `context_window_override`（旧字段，仅兼容读取）→ 内置模型表」；最大输出为「任务级覆盖 → 模型上限 → 适配器默认」，经请求元数据 `max_output_tokens` 下发。
+- **旧数据迁移**：编辑仍带服务级 `context_window_override` 的服务时，把该值填入各启用模型的上下文窗口，保存后服务级字段清空；未编辑的旧文件继续按回落规则生效，不做自动改写。

@@ -600,8 +600,8 @@ fn desktop_save_provider_profile_writes_non_secret_providers_json() {
         session
             .store
             .settings()
-            .draft_model()
-            .set(String::from("gpt-4o-mini"));
+            .draft_provider_model_rows()
+            .set(enabled_model_rows(&["gpt-4o-mini"]));
         session
             .store
             .settings()
@@ -622,8 +622,19 @@ fn desktop_save_provider_profile_writes_non_secret_providers_json() {
     assert_eq!(providers[0].model, "gpt-4o-mini");
     assert!(providers[0].is_default);
     assert_eq!(
-        session.store.settings().draft_provider_id().get_untracked(),
-        ""
+        session
+            .store
+            .settings()
+            .editing_provider_id()
+            .get_untracked(),
+        "openai-main"
+    );
+    assert!(
+        session
+            .store
+            .settings()
+            .provider_draft_open()
+            .get_untracked()
     );
 
     let raw_json =
@@ -651,8 +662,8 @@ fn desktop_save_provider_profile_writes_non_secret_providers_json() {
     session
         .store
         .settings()
-        .draft_model()
-        .set(String::from("gpt-4o-mini"));
+        .draft_provider_model_rows()
+        .set(enabled_model_rows(&["gpt-4o-mini"]));
     let err = app
         .save_provider_profile(WindowId::PRIMARY, document.context_mut())
         .expect_err("must reject invalid endpoint");
@@ -2845,7 +2856,18 @@ fn whole_app_settings_sections_and_provider_presets() {
             endpoint
         );
         assert_eq!(
-            session.store.settings().draft_model().get_untracked(),
+            session
+                .store
+                .settings()
+                .draft_provider_model_rows()
+                .get_untracked()
+                .into_iter()
+                .filter(|row| row.enabled)
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+                .first()
+                .map(String::as_str)
+                .unwrap_or_default(),
             model
         );
     }
@@ -3126,6 +3148,154 @@ fn whole_app_toast_notification_and_dismiss() {
 }
 
 #[test]
+fn desktop_provider_editor_enables_fetched_models_as_multi_select() {
+    use crate::messages::SettingsMsg;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+
+    let doc_id = DocumentId::new(1211).expect("valid doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    app.apply_provider_preset(WindowId::PRIMARY, document.context_mut(), "custom")
+        .expect("custom preset");
+    {
+        let settings = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .settings();
+        settings
+            .draft_provider_id()
+            .set(String::from("local-multi"));
+        settings
+            .draft_endpoint()
+            .set(String::from("http://127.0.0.1:1/v1"));
+    }
+
+    let fetched = vec![
+        String::from("model-a"),
+        String::from("model-b"),
+        String::from("model-c"),
+    ];
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        SettingsMsg::ProviderModelsLoaded {
+            result: Ok(fetched.clone()),
+        }
+        .into(),
+    )
+    .expect("models loaded");
+    {
+        let settings = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .settings();
+        assert_eq!(
+            settings
+                .draft_provider_model_rows()
+                .get_untracked()
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            fetched
+        );
+        assert_eq!(
+            settings
+                .draft_provider_model_rows()
+                .get_untracked()
+                .into_iter()
+                .filter(|row| row.enabled)
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            fetched
+        );
+    }
+
+    for msg in [
+        SettingsMsg::ToggleDraftProviderModel(String::from("model-a")),
+        SettingsMsg::ToggleDraftProviderModel(String::from("model-c")),
+        SettingsMsg::ToggleDraftProviderModel(String::from("model-a")),
+        SettingsMsg::AddDraftProviderModel(String::from("model-manual")),
+    ] {
+        app.process_desktop_message(WindowId::PRIMARY, document.context_mut(), None, msg.into())
+            .expect("edit enabled models");
+    }
+    {
+        let settings = app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .settings();
+        assert_eq!(
+            settings
+                .draft_provider_model_rows()
+                .get_untracked()
+                .into_iter()
+                .filter(|row| row.enabled)
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            vec!["model-a", "model-b", "model-manual"]
+        );
+        assert_eq!(
+            settings.draft_provider_model_rows().get_untracked().len(),
+            4
+        );
+    }
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        SettingsMsg::ToggleDraftProviderModel(String::from("model-a")).into(),
+    )
+    .expect("disable model-a");
+    app.save_provider_profile(WindowId::PRIMARY, document.context_mut())
+        .expect("save provider");
+
+    let saved = app
+        .harness_read()
+        .list_provider_profiles()
+        .expect("list profiles")
+        .into_iter()
+        .find(|p| p.id == "local-multi")
+        .expect("saved provider");
+    assert_eq!(saved.model, "model-b");
+    assert_eq!(saved.models, vec!["model-b", "model-manual"]);
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        SettingsMsg::EditProviderProfile(String::from("local-multi")).into(),
+    )
+    .expect("edit provider");
+    for model in ["model-b", "model-manual"] {
+        app.process_desktop_message(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            SettingsMsg::ToggleDraftProviderModel(String::from(model)).into(),
+        )
+        .expect("disable model");
+    }
+    let err = app
+        .save_provider_profile(WindowId::PRIMARY, document.context_mut())
+        .expect_err("saving without enabled models must fail");
+    assert!(err.to_string().contains("至少启用一个模型"));
+}
+
+#[test]
 fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
@@ -3154,8 +3324,18 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
             "http://127.0.0.1:11434/v1"
         );
         assert_eq!(
-            session.store.settings().draft_model().get_untracked(),
-            "qwen2.5-coder:7b"
+            session
+                .store
+                .settings()
+                .draft_provider_model_rows()
+                .get_untracked()
+                .into_iter()
+                .filter(|row| row.enabled)
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+                .first()
+                .map(String::as_str),
+            Some("qwen2.5-coder:7b")
         );
     }
     app.save_provider_profile(WindowId::PRIMARY, document.context_mut())
@@ -3171,6 +3351,8 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
     //    and immediately clears `draft_api_key`.
     let unique_id = format!("test-cloud-{}", std::process::id());
     let secret_sample = "sk-never-write-this-to-disk-998877";
+    app.apply_provider_preset(WindowId::PRIMARY, document.context_mut(), "custom")
+        .expect("custom preset");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
@@ -3191,8 +3373,8 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
         session
             .store
             .settings()
-            .draft_model()
-            .set(String::from("gpt-4o-mini"));
+            .draft_provider_model_rows()
+            .set(enabled_model_rows(&["gpt-4o-mini"]));
         session
             .store
             .settings()
@@ -6901,6 +7083,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         proxy_url: None,
         custom_headers: std::collections::BTreeMap::new(),
         context_window_override: None,
+        model_limits: Default::default(),
     };
     runtime
         .save_provider_profile_with_secret(profile, None)
@@ -7549,6 +7732,7 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
                 proxy_url: None,
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
+                model_limits: Default::default(),
             },
             None,
         )
@@ -7567,6 +7751,7 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
                 proxy_url: None,
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
+                model_limits: Default::default(),
             },
             None,
         )
@@ -9152,6 +9337,7 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
         proxy_url: None,
         custom_headers: std::collections::BTreeMap::new(),
         context_window_override: None,
+        model_limits: Default::default(),
     };
     runtime
         .save_provider_profile_with_secret(profile, None)
@@ -10314,6 +10500,7 @@ fn p0_1_attachment_created_via_prepare_file_attachment_survives_restart() {
                     proxy_url: None,
                     custom_headers: std::collections::BTreeMap::new(),
                     context_window_override: None,
+                    model_limits: Default::default(),
                 },
                 None,
             )
@@ -10571,6 +10758,7 @@ fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
                 proxy_url: None,
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
+                model_limits: Default::default(),
             },
             None,
         )
@@ -10651,6 +10839,7 @@ fn p1_5_apply_launch_request_drains_all_queued_cli_prompts_sequentially() {
                 proxy_url: None,
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
+                model_limits: Default::default(),
             },
             None,
         )
@@ -10823,6 +11012,7 @@ fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
                 proxy_url: None,
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
+                model_limits: Default::default(),
             },
             None,
         )
@@ -12916,7 +13106,9 @@ fn settings_telemetry_syncs_prompt_assembly_and_toggles_preview() {
     settings
         .draft_endpoint()
         .set(String::from("http://127.0.0.1:18080/v1"));
-    settings.draft_model().set(String::from("gemini-2.5-pro"));
+    settings
+        .draft_provider_model_rows()
+        .set(enabled_model_rows(&["gemini-2.5-pro"]));
     settings.draft_provider_is_default().set(true);
     app.process_desktop_message(
         WindowId::PRIMARY,
@@ -13077,6 +13269,7 @@ fn footer_menus_have_no_hints_and_model_reasoning_slider_works() {
             protocol_family: String::from("openai"),
             endpoint: String::from("https://api.deepseek.com/v1"),
             model: String::from("deepseek-v4"),
+            models: vec![String::from("deepseek-v4")],
             credential_key: String::from("deepseek"),
             is_default: true,
             has_credential: true,
@@ -13088,6 +13281,7 @@ fn footer_menus_have_no_hints_and_model_reasoning_slider_works() {
             protocol_family: String::from("anthropic"),
             endpoint: String::from("https://api.anthropic.com"),
             model: String::from("claude-sonnet-4"),
+            models: vec![String::from("claude-sonnet-4")],
             credential_key: String::from("anthropic"),
             is_default: false,
             has_credential: true,
@@ -13451,4 +13645,206 @@ fn whole_app_workspace_tree_lazy_dir_expand_and_filter() {
             "parent dir src must no longer list deleted src/nested"
         );
     }
+}
+
+#[test]
+fn desktop_provider_editor_saves_per_model_limits_and_migrates_provider_override() {
+    use lilia_harness::{LiliaModelLimits, LiliaProviderProfile};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+
+    let doc_id = DocumentId::new(1213).expect("valid doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    app.apply_provider_preset(WindowId::PRIMARY, document.context_mut(), "ollama")
+        .expect("ollama preset");
+    let settings = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .settings();
+    settings.draft_provider_model_rows().update(|rows| {
+        rows[0].context_window = String::from("32000");
+        rows[0].max_output = String::from("4096");
+        rows[1].max_output = String::from("8192");
+    });
+    app.save_provider_profile(WindowId::PRIMARY, document.context_mut())
+        .expect("save provider");
+
+    let saved = app
+        .harness_read()
+        .list_provider_profiles()
+        .expect("list profiles")
+        .into_iter()
+        .find(|p| p.id == "ollama-local")
+        .expect("saved provider");
+    assert_eq!(
+        saved.model_limits,
+        std::collections::BTreeMap::from([
+            (
+                String::from("deepseek-r1:8b"),
+                LiliaModelLimits {
+                    context_window: None,
+                    max_output_tokens: Some(8192),
+                },
+            ),
+            (
+                String::from("qwen2.5-coder:7b"),
+                LiliaModelLimits {
+                    context_window: Some(32_000),
+                    max_output_tokens: Some(4096),
+                },
+            ),
+        ])
+    );
+
+    app.harness_read()
+        .save_provider_profile(LiliaProviderProfile {
+            id: String::from("legacy"),
+            protocol_family: String::from("openai.chat-completions"),
+            endpoint: String::from("http://127.0.0.1:11434/v1"),
+            model: String::from("m1"),
+            models: vec![String::from("m1"), String::from("m2")],
+            context_window_override: Some(64_000),
+            ..Default::default()
+        })
+        .expect("save legacy profile");
+    app.edit_provider_profile(WindowId::PRIMARY, document.context_mut(), "legacy")
+        .expect("edit legacy");
+    assert!(
+        settings
+            .draft_provider_model_rows()
+            .get_untracked()
+            .iter()
+            .all(|row| row.context_window == "64000")
+    );
+    app.save_provider_profile(WindowId::PRIMARY, document.context_mut())
+        .expect("save migrated");
+    let migrated = app
+        .harness_read()
+        .list_provider_profiles()
+        .expect("list profiles")
+        .into_iter()
+        .find(|p| p.id == "legacy")
+        .expect("migrated provider");
+    assert_eq!(migrated.context_window_override, None);
+    assert!(
+        ["m1", "m2"]
+            .iter()
+            .all(|m| migrated.model_limits[*m].context_window == Some(64_000))
+    );
+}
+
+fn enabled_model_rows(models: &[&str]) -> Vec<crate::store::DraftProviderModelRow> {
+    models
+        .iter()
+        .map(|model| {
+            crate::store::DraftProviderModelRow::new(
+                (*model).to_owned(),
+                true,
+                lilia_harness::LiliaModelLimits::default(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn desktop_inline_provider_editor_keeps_selection_and_discards_changes() {
+    use crate::messages::SettingsMsg;
+    use crate::store::provider_draft_snapshot;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+
+    let doc_id = DocumentId::new(1214).expect("valid doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("layout");
+
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
+    let settings = store.settings();
+    let send = |app: &mut LiliaDesktopApp, document: &mut RuntimeDocument, msg: SettingsMsg| {
+        app.process_desktop_message(WindowId::PRIMARY, document.context_mut(), None, msg.into())
+            .expect("settings message");
+    };
+
+    send(
+        &mut app,
+        &mut document,
+        SettingsMsg::OpenProviderCatalog(true),
+    );
+    assert!(settings.provider_catalog_open().get_untracked());
+    send(
+        &mut app,
+        &mut document,
+        SettingsMsg::ApplyProviderPreset(String::from("ollama")),
+    );
+    assert!(!settings.provider_catalog_open().get_untracked());
+    assert!(settings.provider_draft_open().get_untracked());
+    assert!(settings.editing_provider_id().get_untracked().is_empty());
+
+    send(
+        &mut app,
+        &mut document,
+        SettingsMsg::SetDraftDefaultModel(String::from("deepseek-r1:8b")),
+    );
+    send(&mut app, &mut document, SettingsMsg::SaveProviderProfile);
+
+    let saved = app
+        .harness_read()
+        .list_provider_profiles()
+        .expect("list profiles")
+        .into_iter()
+        .find(|p| p.id == "ollama-local")
+        .expect("saved provider");
+    assert_eq!(saved.model, "deepseek-r1:8b");
+    assert_eq!(saved.models, vec!["deepseek-r1:8b", "qwen2.5-coder:7b"]);
+    assert_eq!(
+        settings.editing_provider_id().get_untracked(),
+        "ollama-local"
+    );
+    assert_eq!(
+        provider_draft_snapshot(store),
+        settings.draft_provider_baseline().get_untracked()
+    );
+
+    settings
+        .draft_provider_label()
+        .set(String::from("Changed label"));
+    settings.draft_provider_model_rows().update(|rows| {
+        rows[0].max_output = String::from("2048");
+    });
+    assert_ne!(
+        provider_draft_snapshot(store),
+        settings.draft_provider_baseline().get_untracked()
+    );
+    send(&mut app, &mut document, SettingsMsg::ResetProviderForm);
+    assert_eq!(settings.draft_provider_label().get_untracked(), saved.label);
+    assert!(
+        settings
+            .draft_provider_model_rows()
+            .get_untracked()
+            .iter()
+            .all(|row| row.max_output.is_empty())
+    );
+    assert_eq!(
+        provider_draft_snapshot(store),
+        settings.draft_provider_baseline().get_untracked()
+    );
 }

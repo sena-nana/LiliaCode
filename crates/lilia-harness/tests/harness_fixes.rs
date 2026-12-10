@@ -142,6 +142,87 @@ fn anthropic_provider_sends_generous_max_tokens_instead_of_1024_fallback() {
     );
 }
 
+#[test]
+fn per_model_limits_drive_request_max_tokens_and_context_window() {
+    use lilia_harness::LiliaModelLimits;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+    let seen_max_tokens = Arc::new(Mutex::new(None::<u64>));
+    let seen_srv = Arc::clone(&seen_max_tokens);
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let body = read_http_request(&mut stream);
+        *seen_srv.lock().unwrap() = body["max_tokens"].as_u64();
+        write_http_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "id": "msg_limits_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-20250514",
+                "content": [{ "type": "text", "text": "limits ok" }],
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 20, "output_tokens": 8 }
+            }),
+        );
+    });
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            providers: vec![LiliaProviderConfig::WithOptions {
+                base: Box::new(LiliaProviderConfig::Anthropic {
+                    provider_id: "anthropic-limits".into(),
+                    endpoint,
+                    model: "claude-sonnet-4-20250514".into(),
+                    credential: CredentialRef {
+                        credential_id: "anthropic-key".into(),
+                        revision: 1,
+                    },
+                    credentials: Arc::new(TestCredentials),
+                    set_as_default: true,
+                }),
+                models: vec!["claude-sonnet-4-20250514".into(), "claude-other".into()],
+                proxy_url: None,
+                custom_headers: BTreeMap::new(),
+                context_window_override: Some(100_000),
+                model_limits: BTreeMap::from([(
+                    "claude-sonnet-4-20250514".to_owned(),
+                    LiliaModelLimits {
+                        context_window: Some(64_000),
+                        max_output_tokens: Some(4_096),
+                    },
+                )]),
+            }],
+            default_provider_id: Some("anthropic-limits".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let task = runtime.create_task(None, "Per-model limits").expect("task");
+    let run = runtime
+        .run_task_prompt(&task.id, "Say hello")
+        .expect("run turn");
+    assert_eq!(run.status, AgentRunStatus::Completed);
+    let _ = server.join();
+
+    assert_eq!(*seen_max_tokens.lock().unwrap(), Some(4_096));
+    let trajectory = runtime.task_trajectory(&task.id).expect("trajectory");
+    assert_eq!(trajectory.context_window, Some(64_000));
+    assert_eq!(
+        runtime
+            .engine()
+            .effective_context_window_for_provider(Some("anthropic-limits"), Some("claude-other")),
+        100_000
+    );
+}
+
 struct ScriptedAdapter {
     descriptor: ModelProtocolAdapterDescriptor,
     responses: Arc<Mutex<Vec<Result<AgentModelGenerateResult, ProtocolError>>>>,
@@ -2551,6 +2632,7 @@ fn proxy_bridge_streams_sse_through_http_proxy_and_applies_cw_override() {
                 proxy_url: Some(e2e_proxy_url),
                 custom_headers: BTreeMap::new(),
                 context_window_override: Some(123_456),
+                model_limits: Default::default(),
             }],
             default_provider_id: Some("lan-openai".into()),
             ..Default::default()
@@ -4914,6 +4996,7 @@ fn opencode_endpoints_auto_inject_stable_per_session_header_without_overriding_e
                     proxy_url: None,
                     custom_headers,
                     context_window_override: None,
+                    model_limits: Default::default(),
                 }
             }
         }

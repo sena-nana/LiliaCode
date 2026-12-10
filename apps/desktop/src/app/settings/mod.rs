@@ -53,13 +53,6 @@ impl LiliaDesktopApp {
                         SettingsEditor::None => {
                             store.settings().active_editor().set(SettingsEditor::None);
                         }
-                        SettingsEditor::Provider => {
-                            Self::clear_provider_draft_fields(store);
-                            store
-                                .settings()
-                                .active_editor()
-                                .set(SettingsEditor::Provider);
-                        }
                         SettingsEditor::Mcp => {
                             Self::reset_mcp_form(store);
                             store.settings().active_editor().set(SettingsEditor::Mcp);
@@ -107,7 +100,6 @@ impl LiliaDesktopApp {
                     let store = session.store;
                     match store.settings().active_editor().get_untracked() {
                         SettingsEditor::None => {}
-                        SettingsEditor::Provider => Self::clear_provider_draft_fields(store),
                         SettingsEditor::Mcp => Self::reset_mcp_form(store),
                         SettingsEditor::Skill => Self::reset_skill_form(store),
                         SettingsEditor::Hook => Self::reset_hook_form(store),
@@ -167,7 +159,7 @@ impl LiliaDesktopApp {
                 Ok(())
             }
             SettingsMsg::ApplyProviderPreset(preset) => {
-                self.apply_provider_preset(window_id, cx, preset)
+                self.apply_provider_preset(window_id, cx, &preset)
             }
             SettingsMsg::SetDraftProtocolFamily(protocol) => {
                 if let Some(session) = self.windows.get(&window_id) {
@@ -189,9 +181,6 @@ impl LiliaDesktopApp {
             SettingsMsg::SaveProviderProfile => self.save_provider_profile(window_id, cx),
             SettingsMsg::EditProviderProfile(provider_id) => {
                 self.edit_provider_profile(window_id, cx, &provider_id)
-            }
-            SettingsMsg::SetDefaultProvider(provider_id) => {
-                self.set_default_provider(window_id, cx, &provider_id)
             }
             SettingsMsg::TestProviderConnection(target_id) => match context {
                 Some(ctx) => self.start_test_provider_connection(window_id, cx, ctx, target_id),
@@ -415,8 +404,13 @@ impl LiliaDesktopApp {
                     apply_providers_sync_payload(store, *payload);
                     self.sync_permission_rules(store);
                     let _ = self.sync_runtime_introspection(store);
-                    if reset_form {
-                        Self::clear_provider_draft_fields(store);
+                    let settings = store.settings();
+                    let draft_clean = !settings.provider_draft_open().get_untracked()
+                        || (!settings.editing_provider_id().get_untracked().is_empty()
+                            && crate::store::provider_draft_snapshot(store)
+                                == settings.draft_provider_baseline().get_untracked());
+                    if reset_form || draft_clean {
+                        let _ = self.reload_provider_selection(store);
                     }
                     if let Some(err) = error {
                         self.show_toast(store, "error", err);
@@ -585,8 +579,14 @@ impl LiliaDesktopApp {
             SettingsMsg::AddDraftProviderModel(model) => {
                 self.add_draft_provider_model(window_id, cx, &model)
             }
-            SettingsMsg::RemoveDraftProviderModel(model) => {
-                self.remove_draft_provider_model(window_id, cx, &model)
+            SettingsMsg::ToggleDraftProviderModel(model) => {
+                self.toggle_draft_provider_model(window_id, cx, &model)
+            }
+            SettingsMsg::SetDraftDefaultModel(model) => {
+                self.set_draft_default_model(window_id, cx, &model)
+            }
+            SettingsMsg::OpenProviderCatalog(open) => {
+                self.open_provider_catalog(window_id, cx, open)
             }
             SettingsMsg::AddPermissionRule => self.add_permission_rule_action(window_id, cx),
             SettingsMsg::RemovePermissionRule(rule_id) => {
@@ -1105,6 +1105,10 @@ impl LiliaDesktopApp {
             shell.activity_focus_id().set(String::new());
         }
         self.sync_permission_rules(store);
+        if section == SettingsSection::Providers && !settings.provider_draft_open().get_untracked()
+        {
+            let _ = self.reload_provider_selection(store);
+        }
         if section == SettingsSection::MemoryAutomations {
             self.sync_active_project_memory_ids(store);
         }

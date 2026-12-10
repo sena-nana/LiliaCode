@@ -12,13 +12,6 @@ pub(crate) fn editor_drawer_title(store: Store<WorkbenchStore>) -> String {
     let settings = store.settings();
     match settings.active_editor().get() {
         SettingsEditor::None => String::from("编辑配置"),
-        SettingsEditor::Provider => {
-            if settings.editing_provider_id().get().trim().is_empty() {
-                String::from("新增模型服务")
-            } else {
-                String::from("编辑模型服务")
-            }
-        }
         SettingsEditor::Mcp => {
             if settings.draft_mcp_editing_name().get().trim().is_empty() {
                 String::from("新增 MCP 服务")
@@ -92,7 +85,6 @@ pub(crate) fn build_settings_editor_body(store: Store<WorkbenchStore>) -> impl I
         move || settings.active_editor().get(),
         move |editor| match editor {
             SettingsEditor::None => ().into_any(),
-            SettingsEditor::Provider => providers::build_provider_editor_body(store),
             SettingsEditor::Mcp => capabilities::build_mcp_editor_body(store),
             SettingsEditor::Skill => capabilities::build_skill_editor_body(store),
             SettingsEditor::Hook => capabilities::build_hook_editor_body(store),
@@ -119,7 +111,6 @@ pub(crate) fn build_settings_editor_footer(store: Store<WorkbenchStore>) -> impl
         move || settings.active_editor().get(),
         move |editor| match editor {
             SettingsEditor::None => ().into_any(),
-            SettingsEditor::Provider => providers::build_provider_editor_footer(store),
             SettingsEditor::Mcp => capabilities::build_mcp_editor_footer(store),
             SettingsEditor::Skill => capabilities::build_skill_editor_footer(store),
             SettingsEditor::Hook => capabilities::build_hook_editor_footer(store),

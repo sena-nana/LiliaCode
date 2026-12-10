@@ -60,12 +60,34 @@ pub struct LiliaProviderProfile {
     pub custom_headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_override: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_limits: BTreeMap<String, LiliaModelLimits>,
+}
+
+/// Per-model token limits; unset values fall back to the built-in model table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiliaModelLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+}
+
+impl LiliaModelLimits {
+    fn normalized(self) -> Option<Self> {
+        let limits = Self {
+            context_window: self.context_window.filter(|&n| n > 0),
+            max_output_tokens: self.max_output_tokens.filter(|&n| n > 0),
+        };
+        (limits != Self::default()).then_some(limits)
+    }
 }
 
 /// Built-in provider preset metadata for quick setup in UI or CLI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiliaProviderPreset {
     pub id: String,
+    pub profile_id: String,
     pub label: String,
     pub protocol_family: String,
     pub endpoint: String,
@@ -159,6 +181,19 @@ impl LiliaProviderProfile {
 
         let context_window_override = self.context_window_override.filter(|&n| n > 0);
 
+        let model_limits = self
+            .model_limits
+            .into_iter()
+            .filter_map(|(name, limits)| {
+                let name = name.trim().to_owned();
+                let known = name == model || models.contains(&name);
+                if !known {
+                    return None;
+                }
+                limits.normalized().map(|limits| (name, limits))
+            })
+            .collect();
+
         Ok(Self {
             id,
             label,
@@ -171,6 +206,7 @@ impl LiliaProviderProfile {
             proxy_url,
             custom_headers,
             context_window_override,
+            model_limits,
         })
     }
 }
@@ -621,30 +657,46 @@ const ENV_PROVIDER_SPECS: [EnvProviderSpec; 6] = [
     },
 ];
 
-/// Returns built-in provider presets (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, OpenCode Go, Ollama).
+/// Returns the built-in provider catalog used for quick setup.
 pub fn builtin_provider_presets() -> Vec<LiliaProviderPreset> {
     let mut presets: Vec<LiliaProviderPreset> = ENV_PROVIDER_SPECS
         .iter()
-        .map(|spec| LiliaProviderPreset {
-            id: spec.provider_id.trim_end_matches("-env").to_owned(),
-            label: spec.label.to_owned(),
-            protocol_family: spec.protocol_family.to_owned(),
-            endpoint: spec.endpoint.to_owned(),
-            default_model: spec.default_model.to_owned(),
-            models: spec.models.iter().map(|s| (*s).to_owned()).collect(),
-            env_var: Some(spec.env_var.to_owned()),
-            base_url_env_var: Some(spec.base_url_env_var.to_owned()),
+        .map(|spec| {
+            let id = spec.provider_id.trim_end_matches("-env").to_owned();
+            LiliaProviderPreset {
+                profile_id: format!("{id}-main"),
+                id,
+                label: spec.label.to_owned(),
+                protocol_family: spec.protocol_family.to_owned(),
+                endpoint: spec.endpoint.to_owned(),
+                default_model: spec.default_model.to_owned(),
+                models: spec.models.iter().map(|s| (*s).to_owned()).collect(),
+                env_var: Some(spec.env_var.to_owned()),
+                base_url_env_var: Some(spec.base_url_env_var.to_owned()),
+            }
         })
         .collect();
     presets.push(LiliaProviderPreset {
         id: "ollama".to_owned(),
-        label: "Ollama (Local)".to_owned(),
+        profile_id: "ollama-local".to_owned(),
+        label: "Ollama 本地".to_owned(),
         protocol_family: "openai.chat-completions".to_owned(),
         endpoint: "http://127.0.0.1:11434/v1".to_owned(),
         default_model: "qwen2.5-coder:7b".to_owned(),
         models: vec!["qwen2.5-coder:7b".to_owned(), "deepseek-r1:8b".to_owned()],
         env_var: None,
         base_url_env_var: Some("OLLAMA_HOST".to_owned()),
+    });
+    presets.push(LiliaProviderPreset {
+        id: "lmstudio".to_owned(),
+        profile_id: "lmstudio-local".to_owned(),
+        label: "LM Studio 本地".to_owned(),
+        protocol_family: "openai.chat-completions".to_owned(),
+        endpoint: "http://127.0.0.1:1234/v1".to_owned(),
+        default_model: "local-model".to_owned(),
+        models: vec!["local-model".to_owned()],
+        env_var: None,
+        base_url_env_var: None,
     });
     presets
 }
@@ -718,6 +770,7 @@ where
         proxy_url: None,
         custom_headers: BTreeMap::new(),
         context_window_override: None,
+        model_limits: Default::default(),
     };
     Some((profile, trimmed.to_owned()))
 }
@@ -1046,6 +1099,7 @@ pub fn profile_to_provider_config(
         && profile.proxy_url.is_none()
         && profile.custom_headers.is_empty()
         && profile.context_window_override.is_none()
+        && profile.model_limits.is_empty()
     {
         base
     } else {
@@ -1055,6 +1109,7 @@ pub fn profile_to_provider_config(
             proxy_url: profile.proxy_url.clone(),
             custom_headers: profile.custom_headers.clone(),
             context_window_override: profile.context_window_override,
+            model_limits: profile.model_limits.clone(),
         }
     };
     Ok(Some(cfg))
@@ -1081,6 +1136,7 @@ mod tests {
             proxy_url: Some("http://127.0.0.1:7890".into()),
             custom_headers: BTreeMap::from([("X-Org-Id".into(), "org-1".into())]),
             context_window_override: Some(128_000),
+            model_limits: Default::default(),
         };
         let saved = save_provider_profile(&paths, first.clone()).expect("save first");
         assert_eq!(saved, vec![first]);
@@ -1151,6 +1207,35 @@ mod tests {
             ..Default::default()
         };
         assert!(save_provider_profile(&paths, bad_proxy).is_err());
+    }
+
+    #[test]
+    fn model_limits_persist_only_for_enabled_models_with_positive_values() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = LiliaDataPaths::from_home(temp.path());
+        let limits = |cw, max| LiliaModelLimits {
+            context_window: cw,
+            max_output_tokens: max,
+        };
+        let profile = LiliaProviderProfile {
+            id: "limits".into(),
+            protocol_family: "openai.chat-completions".into(),
+            endpoint: "http://127.0.0.1:11434/v1".into(),
+            model: "a".into(),
+            models: vec!["a".into(), "b".into()],
+            model_limits: BTreeMap::from([
+                ("a".into(), limits(Some(64_000), Some(0))),
+                ("b".into(), limits(Some(0), None)),
+                ("removed".into(), limits(Some(32_000), Some(1_024))),
+            ]),
+            ..Default::default()
+        };
+        save_provider_profile(&paths, profile).expect("save");
+        let saved = load_provider_profiles(&paths).expect("load");
+        assert_eq!(
+            saved[0].model_limits,
+            BTreeMap::from([("a".to_owned(), limits(Some(64_000), None))])
+        );
     }
 
     #[test]

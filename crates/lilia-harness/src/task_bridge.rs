@@ -282,6 +282,12 @@ impl<'a> LiliaTaskBridge<'a> {
         if let Some(temp) = self.task_temperature_override(task_id) {
             meta.insert("temperature".into(), serde_json::json!(temp));
         }
+        if let Some(max_tok) = self
+            .engine
+            .model_max_output_tokens(request.provider_hint.as_deref(), request.model.as_deref())
+        {
+            meta.insert("max_output_tokens".into(), serde_json::json!(max_tok));
+        }
         if let Some(max_tok) = self.task_max_output_tokens_override(task_id) {
             meta.insert("max_output_tokens".into(), serde_json::json!(max_tok));
         }

@@ -683,20 +683,19 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
             .snapshot
             .as_ref()
             .ok_or_else(|| XtaskError::failure("agent_debug_missing_snapshot", "providers"))?,
-        "lilia.settings.provider.new",
+        "lilia.settings.provider.presets",
     )?;
     session.capture(&session.run_dir.join("settings-providers.png"))?;
 
-    ui_click(&session, "lilia.settings.provider.new")?;
+    ui_click(&session, "lilia.settings.provider.preset.custom")?;
     let providers_resp = session.send(&AgentDebugRequest::UiSnapshot)?;
-    require_ok(&providers_resp, "ui-snapshot providers drawer")?;
-    let providers_snapshot = providers_resp
-        .snapshot
-        .as_ref()
-        .ok_or_else(|| XtaskError::failure("agent_debug_missing_snapshot", "providers drawer"))?;
-    assert_snapshot_contains(providers_snapshot, "lilia.settings.editor.drawer")?;
+    require_ok(&providers_resp, "ui-snapshot provider inline editor")?;
+    let providers_snapshot = providers_resp.snapshot.as_ref().ok_or_else(|| {
+        XtaskError::failure("agent_debug_missing_snapshot", "provider inline editor")
+    })?;
     assert_snapshot_contains(providers_snapshot, "lilia.settings.provider.save")?;
-    session.capture(&session.run_dir.join("settings-provider-drawer.png"))?;
+    assert_snapshot_contains(providers_snapshot, "lilia.settings.provider.new")?;
+    session.capture(&session.run_dir.join("settings-provider-editor.png"))?;
     ui_click(&session, "lilia.settings.provider.cancel-edit")?;
 
     ui_click(&session, "lilia.settings.section.advanced")?;

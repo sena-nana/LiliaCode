@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use lilia_harness::{
-    HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, LiliaProfileSpec,
-    LiliaProviderProfile, NamedCustomProfile, PermissionRule, PermissionRuleAction,
-    ProviderConnectionTestResult, WebSearchConfig, WebSearchProviderKind,
+    HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaModelLimits, LiliaPermissionMode,
+    LiliaProfileSpec, LiliaProviderProfile, NamedCustomProfile, PermissionRule,
+    PermissionRuleAction, ProviderConnectionTestResult, WebSearchConfig, WebSearchProviderKind,
     default_credential_key_for_provider, delete_search_api_key, list_provider_models,
     test_provider_connection,
 };
@@ -16,9 +16,10 @@ use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::messages::{DesktopMessage, ProvidersSyncPayload, SettingsMsg};
 use crate::store::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, CustomProfileExtra, CustomProfileRow,
-    PermissionRuleRow, ProviderTestStatus, SettingsEditor, SettingsStoreStoreFields,
-    WebSearchSettingsState, WorkbenchStore, WorkbenchStoreStoreFields,
-    detected_env_rows_from_harness, permission_mode_label_zh, provider_rows_from_profiles,
+    DraftProviderModelRow, PermissionRuleRow, ProviderDraftSnapshot, ProviderTestStatus,
+    SettingsEditor, SettingsStoreStoreFields, WebSearchSettingsState, WorkbenchStore,
+    WorkbenchStoreStoreFields, detected_env_rows_from_harness, permission_mode_label_zh,
+    provider_draft_snapshot, provider_rows_from_profiles,
 };
 
 impl LiliaDesktopApp {
@@ -53,7 +54,9 @@ impl LiliaDesktopApp {
                 "接口地址必须以 http:// 或 https:// 开头",
             ))));
         }
-        let model = settings.draft_model().get_untracked();
+        let rows = settings.draft_provider_model_rows().get_untracked();
+        let (model_owned, models) = resolve_enabled_models(&rows)?;
+        let model_limits = collect_model_limits(&rows)?;
         let api_key = settings.draft_api_key().get_untracked();
         let trimmed_api_key = api_key.trim();
         let editing_id = settings.editing_provider_id().get_untracked();
@@ -65,18 +68,11 @@ impl LiliaDesktopApp {
             protocol_family.trim().to_owned()
         };
         let endpoint_owned = endpoint.trim().to_owned();
-        let model_owned = model.trim().to_owned();
         let api_key_owned = trimmed_api_key.to_owned();
-        let mut models = settings.draft_provider_models().get_untracked();
-        if !model_owned.is_empty() && !models.iter().any(|m| m == &model_owned) {
-            models.insert(0, model_owned.clone());
-        }
         let proxy_raw = settings.draft_provider_proxy_url().get_untracked();
         let proxy_url = (!proxy_raw.trim().is_empty()).then(|| proxy_raw.trim().to_owned());
         let custom_headers =
             parse_custom_headers(&settings.draft_provider_custom_headers().get_untracked());
-        let context_window_override =
-            parse_context_window(&settings.draft_provider_context_window().get_untracked())?;
 
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
@@ -110,7 +106,8 @@ impl LiliaDesktopApp {
                     models,
                     proxy_url,
                     custom_headers,
-                    context_window_override,
+                    context_window_override: None,
+                    model_limits,
                 };
                 let res = if !editing_trimmed.is_empty() && editing_trimmed != trimmed_id {
                     guard.rename_provider_profile(
@@ -181,7 +178,8 @@ impl LiliaDesktopApp {
             models,
             proxy_url,
             custom_headers,
-            context_window_override,
+            context_window_override: None,
+            model_limits,
         };
         let _saved = if !editing_trimmed.is_empty() && editing_trimmed != trimmed_id {
             self.harness_read().rename_provider_profile(
@@ -196,8 +194,8 @@ impl LiliaDesktopApp {
             )?
         };
 
-        Self::clear_provider_draft_fields(store);
         self.sync_providers(store)?;
+        self.reload_provider_selection(store)?;
         let _ = self.sync_runtime_introspection(store);
 
         self.show_toast(store, "success", format!("已保存模型服务 `{trimmed_id}`"));
@@ -217,18 +215,79 @@ impl LiliaDesktopApp {
             .draft_protocol_family()
             .set(String::from("openai.chat-completions"));
         settings.draft_endpoint().set(String::new());
-        settings.draft_model().set(String::new());
-        settings.draft_provider_models().set(Vec::new());
+        settings.draft_provider_model_rows().set(Vec::new());
         settings.draft_provider_model_input().set(String::new());
         settings.draft_provider_proxy_url().set(String::new());
         settings.draft_provider_custom_headers().set(String::new());
-        settings.draft_provider_context_window().set(String::new());
         settings.draft_provider_is_default().set(default_if_first);
         settings.provider_test_state().set(ProviderTestStatus::Idle);
         settings.provider_models_loading().set(false);
-        settings.discovered_provider_models().set(Vec::new());
         settings.provider_models_error().set(String::new());
-        settings.active_editor().set(SettingsEditor::None);
+        settings.provider_draft_open().set(false);
+        settings
+            .draft_provider_baseline()
+            .set(ProviderDraftSnapshot::default());
+    }
+
+    fn load_provider_draft(store: Store<WorkbenchStore>, profile: LiliaProviderProfile) {
+        let settings = store.settings();
+        settings.editing_provider_id().set(profile.id.clone());
+        settings.draft_provider_id().set(profile.id);
+        settings.draft_provider_label().set(profile.label);
+        let has_adv = profile.proxy_url.is_some() || !profile.custom_headers.is_empty();
+        settings.provider_advanced_open().set(has_adv);
+        settings
+            .draft_protocol_family()
+            .set(profile.protocol_family);
+        settings.draft_endpoint().set(profile.endpoint);
+        let mut enabled = vec![profile.model.clone()];
+        enabled.extend(profile.models.into_iter().filter(|m| m != &profile.model));
+        let mut limits = profile.model_limits;
+        let rows = enabled
+            .into_iter()
+            .map(|model| {
+                let mut entry = limits.remove(&model).unwrap_or_default();
+                if let Some(cw) = profile.context_window_override {
+                    entry.context_window.get_or_insert(cw);
+                }
+                DraftProviderModelRow::new(model, true, entry)
+            })
+            .collect();
+        settings.draft_provider_model_rows().set(rows);
+        settings.draft_provider_model_input().set(String::new());
+        settings
+            .draft_provider_proxy_url()
+            .set(profile.proxy_url.unwrap_or_default());
+        settings
+            .draft_provider_custom_headers()
+            .set(format_custom_headers(&profile.custom_headers));
+        settings.draft_api_key().set(String::new());
+        settings.draft_provider_is_default().set(profile.is_default);
+        settings.provider_test_state().set(ProviderTestStatus::Idle);
+        settings.provider_models_loading().set(false);
+        settings.provider_models_error().set(String::new());
+        settings.provider_draft_open().set(true);
+        settings
+            .draft_provider_baseline()
+            .set(provider_draft_snapshot(store));
+    }
+
+    pub(in crate::app) fn reload_provider_selection(
+        &self,
+        store: Store<WorkbenchStore>,
+    ) -> Result<(), DesktopError> {
+        let preferred = store.settings().draft_provider_id().get_untracked();
+        let mut profiles = self.harness_read().list_provider_profiles()?;
+        let chosen = profiles
+            .iter()
+            .position(|p| p.id == preferred.trim())
+            .or_else(|| profiles.iter().position(|p| p.is_default))
+            .or((!profiles.is_empty()).then_some(0));
+        match chosen {
+            Some(index) => Self::load_provider_draft(store, profiles.swap_remove(index)),
+            None => Self::clear_provider_draft_fields(store),
+        }
+        Ok(())
     }
 
     pub fn edit_provider_profile(
@@ -241,44 +300,12 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let settings = store.settings();
         let profiles = self.harness_read().list_provider_profiles()?;
         let Some(profile) = profiles.into_iter().find(|p| p.id == provider_id) else {
             return Ok(());
         };
-        settings.editing_provider_id().set(profile.id.clone());
-        settings.draft_provider_id().set(profile.id);
-        settings.draft_provider_label().set(profile.label);
-        let has_adv = profile.proxy_url.is_some()
-            || !profile.custom_headers.is_empty()
-            || profile.context_window_override.is_some();
-        settings.provider_advanced_open().set(has_adv);
-        settings
-            .draft_protocol_family()
-            .set(profile.protocol_family);
-        settings.draft_endpoint().set(profile.endpoint);
-        settings.draft_model().set(profile.model);
-        settings.draft_provider_models().set(profile.models);
-        settings.draft_provider_model_input().set(String::new());
-        settings
-            .draft_provider_proxy_url()
-            .set(profile.proxy_url.unwrap_or_default());
-        settings
-            .draft_provider_custom_headers()
-            .set(format_custom_headers(&profile.custom_headers));
-        settings.draft_provider_context_window().set(
-            profile
-                .context_window_override
-                .map(|v| v.to_string())
-                .unwrap_or_default(),
-        );
-        settings.draft_api_key().set(String::new());
-        settings.draft_provider_is_default().set(profile.is_default);
-        settings.provider_test_state().set(ProviderTestStatus::Idle);
-        settings.provider_models_loading().set(false);
-        settings.discovered_provider_models().set(Vec::new());
-        settings.provider_models_error().set(String::new());
-        settings.active_editor().set(SettingsEditor::Provider);
+        Self::load_provider_draft(store, profile);
+        store.settings().provider_catalog_open().set(false);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -292,7 +319,27 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        Self::clear_provider_draft_fields(store);
+        let editing = store.settings().editing_provider_id().get_untracked();
+        if editing.trim().is_empty() {
+            Self::clear_provider_draft_fields(store);
+        } else {
+            store.settings().draft_provider_id().set(editing);
+        }
+        self.reload_provider_selection(store)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn open_provider_catalog(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        open: bool,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        session.store.settings().provider_catalog_open().set(open);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -342,10 +389,10 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let _ = self.harness_read().delete_provider_profile(provider_id)?;
-        if reset_form {
-            Self::clear_provider_draft_fields(store);
-        }
         self.sync_providers(store)?;
+        if reset_form {
+            self.reload_provider_selection(store)?;
+        }
         let _ = self.sync_runtime_introspection(store);
         self.show_toast(store, "info", format!("已删除模型服务 `{provider_id}`"));
         cx.flush_reactive()?;
@@ -471,133 +518,57 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let (id, protocol, endpoint, model, preset_models): (&str, &str, &str, &str, Vec<String>) =
-            match preset {
-                "openai" => (
-                    "openai-main",
-                    "openai.chat-completions",
-                    "https://api.openai.com/v1",
-                    "gpt-4o-mini",
-                    vec![
-                        String::from("gpt-4o-mini"),
-                        String::from("gpt-4o"),
-                        String::from("gpt-4.1"),
-                    ],
-                ),
-                "anthropic" => (
-                    "anthropic-main",
-                    "anthropic.messages",
-                    "https://api.anthropic.com",
-                    "claude-sonnet-4-20250514",
-                    vec![
-                        String::from("claude-sonnet-4-20250514"),
-                        String::from("claude-opus-4-20250514"),
-                    ],
-                ),
-                "deepseek" => (
-                    "deepseek-main",
-                    "openai.chat-completions",
-                    "https://api.deepseek.com/v1",
-                    "deepseek-chat",
-                    vec![
-                        String::from("deepseek-chat"),
-                        String::from("deepseek-reasoner"),
-                    ],
-                ),
-                "gemini" => (
-                    "gemini-main",
-                    "openai.chat-completions",
-                    "https://generativelanguage.googleapis.com/v1beta/openai",
-                    "gemini-2.5-flash",
-                    vec![
-                        String::from("gemini-2.5-flash"),
-                        String::from("gemini-2.5-pro"),
-                        String::from("gemini-2.0-flash"),
-                    ],
-                ),
-                "openrouter" => (
-                    "openrouter-main",
-                    "openai.chat-completions",
-                    "https://openrouter.ai/api/v1",
-                    "anthropic/claude-sonnet-4",
-                    vec![
-                        String::from("anthropic/claude-sonnet-4"),
-                        String::from("openai/gpt-4o"),
-                        String::from("google/gemini-2.5-pro"),
-                    ],
-                ),
-                "opencode-go" => (
-                    "opencode-go-main",
-                    "openai.chat-completions",
-                    "https://opencode.ai/inference/go/openai/v1",
-                    "deepseek-v4.1-flash",
-                    vec![
-                        String::from("deepseek-v4.1-flash"),
-                        String::from("deepseek-v4-pro"),
-                        String::from("kimi-k3"),
-                        String::from("glm-5.3"),
-                        String::from("minimax-m3"),
-                        String::from("qwen3.8-max"),
-                    ],
-                ),
-                "ollama" => (
-                    "ollama-local",
-                    "openai.chat-completions",
-                    "http://127.0.0.1:11434/v1",
-                    "qwen2.5-coder:7b",
-                    vec![
-                        String::from("qwen2.5-coder:7b"),
-                        String::from("deepseek-r1:8b"),
-                    ],
-                ),
-                "lmstudio" => (
-                    "lmstudio-local",
-                    "openai.chat-completions",
-                    "http://127.0.0.1:1234/v1",
-                    "local-model",
-                    vec![String::from("local-model")],
-                ),
-                _ => (
-                    "custom-provider",
-                    "openai.chat-completions",
-                    "",
-                    "",
-                    Vec::new(),
-                ),
-            };
-        let preset_label = match preset {
-            "openai" => "OpenAI",
-            "anthropic" => "Anthropic",
-            "deepseek" => "DeepSeek",
-            "gemini" => "Gemini",
-            "openrouter" => "OpenRouter",
-            "opencode-go" => "OpenCode Go",
-            "ollama" => "Ollama 本地",
-            "lmstudio" => "LM Studio 本地",
-            _ => "自定义模型服务",
-        };
+        let catalog_entry = lilia_harness::builtin_provider_presets()
+            .into_iter()
+            .find(|entry| entry.id == preset);
+        let is_custom = catalog_entry.is_none();
+        let entry = catalog_entry.unwrap_or_else(|| lilia_harness::LiliaProviderPreset {
+            id: String::from("custom"),
+            profile_id: String::from("custom-provider"),
+            label: String::from("自定义模型服务"),
+            protocol_family: String::from("openai.chat-completions"),
+            endpoint: String::new(),
+            default_model: String::new(),
+            models: Vec::new(),
+            env_var: None,
+            base_url_env_var: None,
+        });
         let default_if_first = settings.providers().get_untracked().is_empty();
         settings.editing_provider_id().set(String::new());
-        settings.draft_provider_id().set(id.to_owned());
-        settings.draft_provider_label().set(preset_label.to_owned());
-        settings.provider_advanced_open().set(preset == "custom");
-        settings.draft_protocol_family().set(protocol.to_owned());
-        settings.draft_endpoint().set(endpoint.to_owned());
-        settings.draft_model().set(model.to_owned());
-        settings.draft_provider_models().set(preset_models);
+        settings.draft_provider_id().set(entry.profile_id);
+        settings.draft_provider_label().set(entry.label);
+        settings.provider_advanced_open().set(is_custom);
+        settings.draft_protocol_family().set(entry.protocol_family);
+        settings.draft_endpoint().set(entry.endpoint);
+        let mut preset_models = Vec::new();
+        if !entry.default_model.is_empty() {
+            preset_models.push(entry.default_model.clone());
+        }
+        preset_models.extend(
+            entry
+                .models
+                .into_iter()
+                .filter(|m| m != &entry.default_model),
+        );
+        settings.draft_provider_model_rows().set(
+            preset_models
+                .into_iter()
+                .map(|model| DraftProviderModelRow::new(model, true, LiliaModelLimits::default()))
+                .collect(),
+        );
         settings.draft_provider_model_input().set(String::new());
         settings.draft_provider_proxy_url().set(String::new());
         settings.draft_provider_custom_headers().set(String::new());
-        settings.draft_provider_context_window().set(String::new());
         settings.draft_api_key().set(String::new());
-        if default_if_first {
-            settings.draft_provider_is_default().set(true);
-        }
+        settings.draft_provider_is_default().set(default_if_first);
         settings.provider_test_state().set(ProviderTestStatus::Idle);
         settings.provider_models_loading().set(false);
-        settings.discovered_provider_models().set(Vec::new());
         settings.provider_models_error().set(String::new());
-        settings.active_editor().set(SettingsEditor::Provider);
+        settings
+            .draft_provider_baseline()
+            .set(ProviderDraftSnapshot::default());
+        settings.provider_draft_open().set(true);
+        settings.provider_catalog_open().set(false);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -640,7 +611,9 @@ impl LiliaDesktopApp {
             .trim()
             .to_owned();
         let endpoint = settings.draft_endpoint().get_untracked().trim().to_owned();
-        let model = settings.draft_model().get_untracked().trim().to_owned();
+        let model = resolve_enabled_models(&settings.draft_provider_model_rows().get_untracked())
+            .map(|(primary, _)| primary)
+            .unwrap_or_default();
         let editing_id = settings.editing_provider_id().get_untracked();
         let editing_trimmed = editing_id.trim();
         let credential_key = if !editing_trimmed.is_empty() && id == editing_trimmed {
@@ -793,25 +766,34 @@ impl LiliaDesktopApp {
         settings.provider_models_loading().set(false);
         match result {
             Ok(models) if models.is_empty() => {
-                settings.discovered_provider_models().set(Vec::new());
                 settings
                     .provider_models_error()
-                    .set(String::from("服务端未返回可用模型列表，请手动输入模型名称"));
-                self.show_toast(store, "warning", "未发现可用模型，请手动输入模型名称");
+                    .set(String::from("服务端未返回可用模型列表，请手动添加模型"));
+                self.show_toast(store, "warning", "未发现可用模型，请手动添加模型");
             }
             Ok(models) => {
                 let count = models.len();
-                if settings.draft_model().get_untracked().trim().is_empty()
-                    && let Some(first) = models.first()
-                {
-                    settings.draft_model().set(first.clone());
-                }
-                settings.discovered_provider_models().set(models);
+                settings.draft_provider_model_rows().update(|rows| {
+                    let enable_fetched = !rows.iter().any(|row| row.enabled);
+                    for model in &models {
+                        if !rows.iter().any(|row| &row.id == model) {
+                            rows.push(DraftProviderModelRow::new(
+                                model.clone(),
+                                false,
+                                LiliaModelLimits::default(),
+                            ));
+                        }
+                    }
+                    if enable_fetched {
+                        for row in rows.iter_mut() {
+                            row.enabled = models.contains(&row.id);
+                        }
+                    }
+                });
                 settings.provider_models_error().set(String::new());
                 self.show_toast(store, "success", format!("已获取 {count} 个可用模型"));
             }
             Err(err) => {
-                settings.discovered_provider_models().set(Vec::new());
                 settings.provider_models_error().set(err.clone());
                 self.show_toast(store, "warning", format!("获取模型列表失败：{err}"));
             }
@@ -1162,22 +1144,25 @@ impl LiliaDesktopApp {
         };
         let settings = session.store.settings();
         let trimmed = model.trim().to_owned();
-        if !trimmed.is_empty() {
-            settings.draft_provider_models().update(|list| {
-                if !list.iter().any(|m| m == &trimmed) {
-                    list.push(trimmed.clone());
-                }
-            });
-            if settings.draft_model().get_untracked().trim().is_empty() {
-                settings.draft_model().set(trimmed);
-            }
-            settings.draft_provider_model_input().set(String::new());
-            cx.flush_reactive()?;
+        if trimmed.is_empty() {
+            return Ok(());
         }
+        settings.draft_provider_model_rows().update(|rows| {
+            match rows.iter_mut().find(|row| row.id == trimmed) {
+                Some(row) => row.enabled = true,
+                None => rows.push(DraftProviderModelRow::new(
+                    trimmed,
+                    true,
+                    LiliaModelLimits::default(),
+                )),
+            }
+        });
+        settings.draft_provider_model_input().set(String::new());
+        cx.flush_reactive()?;
         Ok(())
     }
 
-    pub(in crate::app) fn remove_draft_provider_model(
+    pub(in crate::app) fn toggle_draft_provider_model(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
@@ -1186,10 +1171,39 @@ impl LiliaDesktopApp {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
-        let settings = session.store.settings();
-        settings.draft_provider_models().update(|list| {
-            list.retain(|m| m != model);
-        });
+        session
+            .store
+            .settings()
+            .draft_provider_model_rows()
+            .update(|rows| {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == model) {
+                    row.enabled = !row.enabled;
+                }
+            });
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn set_draft_default_model(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        model: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        session
+            .store
+            .settings()
+            .draft_provider_model_rows()
+            .update(|rows| {
+                if let Some(index) = rows.iter().position(|row| row.id == model) {
+                    let mut row = rows.remove(index);
+                    row.enabled = true;
+                    rows.insert(0, row);
+                }
+            });
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1903,21 +1917,38 @@ fn format_custom_headers(headers: &BTreeMap<String, String>) -> String {
         .join("\n")
 }
 
-fn parse_context_window(raw: &str) -> Result<Option<u64>, DesktopError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
+fn resolve_enabled_models(
+    rows: &[DraftProviderModelRow],
+) -> Result<(String, Vec<String>), DesktopError> {
+    let mut models: Vec<String> = Vec::new();
+    for row in rows.iter().filter(|row| row.enabled) {
+        let trimmed = row.id.trim();
+        if !trimmed.is_empty() && !models.iter().any(|m| m == trimmed) {
+            models.push(trimmed.to_owned());
+        }
     }
-    let parsed = trimmed
-        .parse::<u64>()
-        .ok()
-        .filter(|v| *v > 0)
-        .ok_or_else(|| {
-            DesktopError::Harness(HarnessError::Agent(String::from(
-                "上下文窗口覆盖必须为大于 0 的整数",
+    let primary = models.first().cloned().ok_or_else(|| {
+        DesktopError::Harness(HarnessError::Agent(String::from("请至少启用一个模型")))
+    })?;
+    Ok((primary, models))
+}
+
+fn collect_model_limits(
+    rows: &[DraftProviderModelRow],
+) -> Result<BTreeMap<String, LiliaModelLimits>, DesktopError> {
+    let mut limits = BTreeMap::new();
+    for row in rows.iter().filter(|row| row.enabled) {
+        let parsed = row.limits().map_err(|_| {
+            DesktopError::Harness(HarnessError::Agent(format!(
+                "模型 `{}` 的参数必须为大于 0 的整数词元数",
+                row.id
             )))
         })?;
-    Ok(Some(parsed))
+        if parsed != LiliaModelLimits::default() {
+            limits.insert(row.id.trim().to_owned(), parsed);
+        }
+    }
+    Ok(limits)
 }
 
 fn uuid_suffix() -> u64 {
