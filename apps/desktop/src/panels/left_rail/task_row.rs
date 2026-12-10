@@ -68,6 +68,10 @@ pub(super) fn build_task_row(
 
                 let row_target = target_ids::task_target_id(&task_id);
                 let stop_target = target_ids::task_stop_target_id(&task_id);
+                let quick_archive_target = target_ids::task_quick_archive_target_id(&task_id);
+                let quick_archive_id = task_id.clone();
+                let quick_archive_check_id = task_id.clone();
+                let archive_confirming = signal(false);
                 let unread_target = target_ids::task_unread_dot_target_id(&task_id);
                 let menu_target = target_ids::task_menu_target_id(&task_id);
                 let pin_target = target_ids::task_pin_target_id(&task_id);
@@ -384,13 +388,51 @@ pub(super) fn build_task_row(
                     stop_target,
                 );
 
+                let quick_archive_btn = bind_target(
+                    widget(sidebar_row_tool_button(tabler::ARCHIVE, "归档会话"))
+                        .visible(move || {
+                            !shell
+                                .archived_task_ids()
+                                .get()
+                                .iter()
+                                .any(|id| id == &quick_archive_check_id)
+                        })
+                        .bind(move |button| {
+                            let confirming = archive_confirming.get();
+                            let (icon, label, kind) = if confirming {
+                                (tabler::CHECK, "确认归档", ButtonKind::Danger)
+                            } else {
+                                (tabler::ARCHIVE, "归档会话", ButtonKind::Text)
+                            };
+                            button.icon = icon;
+                            button.kind = kind;
+                            if button.label.as_ref() != label {
+                                button.label = Arc::from(label);
+                                if let Some(tooltip) = button.tooltip.as_mut() {
+                                    tooltip.label = Arc::from(label);
+                                }
+                            }
+                        })
+                        .on_cx(move |_, _: &Activate, cx| {
+                            if archive_confirming.get_untracked() {
+                                archive_confirming.set(false);
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::ToggleArchiveTask(quick_archive_id.clone()),
+                                ));
+                            } else {
+                                archive_confirming.set(true);
+                            }
+                        }),
+                    quick_archive_target,
+                );
+
                 let tools = widget(
                     Stack::row(0.0)
                         .gap_step(SpacingRole::IconTools)
                         .align(AlignSpec::Center)
                         .shrink(0.0),
                 )
-                .children((stop_btn, menu));
+                .children((stop_btn, quick_archive_btn, menu));
 
                 let snippet_task_id = select_id.clone();
                 let snippet_view = when(
@@ -482,6 +524,11 @@ pub(super) fn build_task_row(
                         } else {
                             SidebarRowState::Idle
                         };
+                    })
+                    .on(move |ev: &PointerHoverChanged| {
+                        if !ev.hovered {
+                            archive_confirming.set_if_changed(false);
+                        }
                     })
                     .on_cx(move |_, _: &Activate, cx| {
                         cx.dispatch_program_all(crate::messages::DesktopMessage::from(

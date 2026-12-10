@@ -48,6 +48,7 @@ pub const TASK_PREFIX: &str = "lilia.task.";
 pub const TASK_MENU_PREFIX: &str = "lilia.task.menu.";
 pub const TASK_PIN_PREFIX: &str = "lilia.task.pin.";
 pub const TASK_ARCHIVE_PREFIX: &str = "lilia.task.archive.";
+pub const TASK_QUICK_ARCHIVE_PREFIX: &str = "lilia.task.quick-archive.";
 pub const TASK_RENAME_PREFIX: &str = "lilia.task.rename.";
 pub const TASK_DELETE_PREFIX: &str = "lilia.task.delete.";
 pub const TASK_UNREAD_DOT_PREFIX: &str = "lilia.task.unread.";
@@ -805,6 +806,10 @@ pub fn task_pin_target_id(task_id: &str) -> String {
 
 pub fn task_archive_target_id(task_id: &str) -> String {
     format!("{TASK_ARCHIVE_PREFIX}{task_id}")
+}
+
+pub fn task_quick_archive_target_id(task_id: &str) -> String {
+    format!("{TASK_QUICK_ARCHIVE_PREFIX}{task_id}")
 }
 
 pub fn task_rename_target_id(task_id: &str) -> String {

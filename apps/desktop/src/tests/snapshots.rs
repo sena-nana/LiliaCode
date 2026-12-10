@@ -2322,6 +2322,24 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
         target_id: &str,
     ) {
+        let target = registered_target(host, target_id);
+        host.click_target(WindowId::PRIMARY, &target)
+            .unwrap_or_else(|e| panic!("click registered target `{target_id}` failed: {e:?}"));
+    }
+
+    fn hover_registered_target(
+        host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+        target_id: &str,
+    ) {
+        let target = registered_target(host, target_id);
+        host.hover_target(WindowId::PRIMARY, &target)
+            .unwrap_or_else(|e| panic!("hover registered target `{target_id}` failed: {e:?}"));
+    }
+
+    fn registered_target(
+        host: &HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+        target_id: &str,
+    ) -> Target {
         let node = {
             let program = host.program();
             let session = program
@@ -2338,12 +2356,10 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
                 .mounted_node_id(window.document.context().world(), target_id)
                 .unwrap_or_else(|| panic!("target `{target_id}` must be mounted"))
         };
-        let target = Target {
+        Target {
             node: Some(node.get()),
             ..Default::default()
-        };
-        host.click_target(WindowId::PRIMARY, &target)
-            .unwrap_or_else(|e| panic!("click registered target `{target_id}` failed: {e:?}"));
+        }
     }
 
     fn send_key(
@@ -2813,6 +2829,79 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             "ToastStack must clear after subsequent toast auto-dismiss"
         );
     }
+
+    // d2. Sidebar quick archive: hover reveals it, first click arms, leaving resets, second click archives
+    let archive_task = host
+        .program()
+        .state
+        .inner
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .shell()
+        .active_task_id()
+        .get_untracked();
+    let task_row_target = target_ids::task_target_id(&archive_task);
+    let quick_archive_target = target_ids::task_quick_archive_target_id(&archive_task);
+    let is_archived = |host: &HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>| {
+        host.program()
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .shell()
+            .archived_task_ids()
+            .get_untracked()
+            .iter()
+            .any(|id| id == &archive_task)
+    };
+    hover_registered_target(&mut host, &task_row_target);
+    settle_host(&mut host, 6);
+    click_registered_target(&mut host, &quick_archive_target);
+    settle_host(&mut host, 6);
+    assert!(
+        !is_archived(&host),
+        "first quick-archive click must only arm the confirmation"
+    );
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("armed quick-archive button must satisfy NanaUI contract");
+    hover_registered_target(&mut host, target_ids::TAB_DIFF);
+    settle_host(&mut host, 6);
+    hover_registered_target(&mut host, &task_row_target);
+    settle_host(&mut host, 6);
+    click_registered_target(&mut host, &quick_archive_target);
+    settle_host(&mut host, 6);
+    assert!(
+        !is_archived(&host),
+        "leaving the row must disarm the quick-archive confirmation"
+    );
+    click_registered_target(&mut host, &quick_archive_target);
+    settle_host(&mut host, 6);
+    assert!(
+        is_archived(&host),
+        "second quick-archive click must archive the task"
+    );
+    {
+        let program = host.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        program
+            .state
+            .inner
+            .toggle_archive_task(
+                WindowId::PRIMARY,
+                window.document.context_mut(),
+                &archive_task,
+            )
+            .expect("restore archived task");
+    }
+    assert!(!is_archived(&host));
+    host.advance_clock(Duration::from_secs(5));
+    host.turn_until_quiescent(Duration::from_millis(16), 24);
+    host.present(WindowId::PRIMARY);
 
     // e. Inspector Diff -> click 分栏 (Split diff mode)
     click_registered_target(&mut host, target_ids::TAB_DIFF);

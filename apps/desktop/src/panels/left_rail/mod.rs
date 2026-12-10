@@ -3,6 +3,7 @@ mod workspace_tree;
 
 use std::sync::{Arc, Mutex};
 
+use nana_ui::ButtonKind;
 use nana_ui::Icon as BuiltinIcon;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
@@ -12,10 +13,10 @@ use nana_ui::runtime::view::{
 };
 use nana_ui::runtime::{
     ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, Entity, IconButton,
-    LengthSpec, PopoverPlacement, RowToolsRest, SemanticColorRole, SettingsBack, SettingsSidebar,
-    SettingsTabSelected, SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, SidebarRowTone,
-    SidebarSection, SidebarSectionState, Spinner, StableNodeId, Stack, Text,
-    sidebar_row_depth_inset, sidebar_row_tool_button, sidebar_section_tool_button,
+    LengthSpec, PointerHoverChanged, PopoverPlacement, RowToolsRest, SemanticColorRole,
+    SettingsBack, SettingsSidebar, SettingsTabSelected, SidebarFrame, SidebarRow, SidebarRowIcon,
+    SidebarRowState, SidebarRowTone, SidebarSection, SidebarSectionState, Spinner, StableNodeId,
+    Stack, Text, sidebar_row_depth_inset, sidebar_row_tool_button, sidebar_section_tool_button,
 };
 use nana_ui::theme::{
     RadiusTier, SpacingRole, SpacingStep, TextWeight, TypeRole, space, type_scale,
