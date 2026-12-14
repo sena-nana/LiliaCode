@@ -1854,7 +1854,16 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
                 .contains("1 个项目")
         );
         // Preview MUST NOT have auto-imported anything
-        assert!(session.store.shell().projects().is_empty());
+        assert!(
+            !session
+                .store
+                .shell()
+                .projects()
+                .get_untracked()
+                .iter()
+                .any(|p| p.name == "Legacy Project")
+        );
+        assert_eq!(session.store.shell().projects().len(), 1);
     }
     app.execute_legacy_import_action(WindowId::PRIMARY, document.context_mut())
         .expect("execute legacy import");

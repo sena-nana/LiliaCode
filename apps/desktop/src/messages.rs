@@ -140,7 +140,6 @@ pub enum ShellMsg {
     TogglePinTask(String),
     ToggleArchiveTask(String),
     ToggleTaskSortMode,
-    ToggleArchivedSection,
     SetCloseToTray(bool),
     ToggleCloseToTray,
     SetSidebarSearch(String),
@@ -180,10 +179,9 @@ pub enum ShellMsg {
     SystemAppearanceChanged(nana_ui_platform::SystemAppearance),
     TogglePinProject(String),
     ToggleArchiveProject(String),
-    ToggleArchivedProjectsSection,
     MoveTaskToProject {
         task_id: String,
-        project_id: Option<String>,
+        project_id: String,
     },
     SidebarMessageSearchCompleted {
         seq: u64,

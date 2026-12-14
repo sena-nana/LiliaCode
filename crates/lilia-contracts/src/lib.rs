@@ -47,8 +47,8 @@ pub use assistant::{
     auto_reasoning_effort_for_tier, auto_turn_decision_request_instruction,
     auto_turn_decision_system_instruction, auto_turn_decision_tier_policy, builtin_preset_label,
     harness_compaction_request_instruction, harness_compaction_system_instruction,
-    harness_core_prompt, harness_minimal_core_prompt, harness_mode_addendum,
-    harness_model_overlay, harness_plan_mode_active_reminder, harness_plan_mode_approved_reminder,
+    harness_core_prompt, harness_minimal_core_prompt, harness_mode_addendum, harness_model_overlay,
+    harness_plan_mode_active_reminder, harness_plan_mode_approved_reminder,
     harness_plan_mode_exited_reminder, harness_subagent_baseline, harness_subagent_role_names,
     harness_subagent_role_prompt, harness_windows_platform_note, plan_mode_preset,
     prompt_optimize_request_instruction, prompt_optimize_requirements,
@@ -96,10 +96,11 @@ pub use memory::{
 };
 pub use milestone::{ProductMilestone, ProductMilestoneStatus};
 pub use project::{
-    GitWorkspaceRef, ProductProjectArchiveConversationEntry, ProductProjectArchiveInput,
+    DEFAULT_WORKSPACE_PROJECT_ID, DEFAULT_WORKSPACE_PROJECT_NAME, GitWorkspaceRef,
+    ProductProjectArchiveConversationEntry, ProductProjectArchiveInput,
     ProductProjectArchiveOutcome, ProductProjectArchiveTaskEntry, ProductProjectRemovalOutcome,
     ProductProjectReorderEntry, ProductProjectReorderOutcome, Project, ProjectArchiveState,
-    ProjectSettings,
+    ProjectSettings, default_workspace_project_id, is_default_workspace_project_id,
 };
 pub use projection::{
     ArtifactProjection, PRODUCT_TIMELINE_STORE_ID, PendingProjection, PendingProjectionStatus,

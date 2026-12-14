@@ -1361,7 +1361,7 @@ mod platform {
         fn reap_child_exit_code(&self) -> Option<i32> {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
             loop {
-                let res = {
+                {
                     let Ok(mut guard) = self.child.lock() else {
                         return None;
                     };
@@ -1374,14 +1374,13 @@ mod platform {
                             *guard = None;
                             return code;
                         }
-                        Ok(None) => Ok(()),
+                        Ok(None) => {}
                         Err(_) => {
                             *guard = None;
                             return None;
                         }
                     }
-                };
-                let _ = res;
+                }
                 if std::time::Instant::now() >= deadline {
                     return None;
                 }

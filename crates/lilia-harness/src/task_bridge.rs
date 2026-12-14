@@ -346,11 +346,19 @@ impl<'a> LiliaTaskBridge<'a> {
         project_id: Option<&ProjectId>,
         title: &str,
     ) -> Result<ProductTask, HarnessError> {
-        if let Some(pid) = project_id {
-            let _ = self.product_store.get_project(pid)?;
-        }
+        let resolved_project_id = match project_id {
+            Some(pid) => {
+                let _ = self.product_store.get_project(pid)?;
+                pid.clone()
+            }
+            None => {
+                self.product_store
+                    .ensure_default_workspace_project(None)?
+                    .id
+            }
+        };
         let task_id = TaskId::new(format!("task-{}", Uuid::new_v4()))?;
-        let mut task = ProductTask::new(task_id, project_id.cloned(), title)?;
+        let mut task = ProductTask::new(task_id, resolved_project_id, title)?;
         let now = now_unix_ms();
         task.created_at = now;
         task.updated_at = now;
@@ -1853,7 +1861,7 @@ impl<'a> LiliaTaskBridge<'a> {
             None
         };
 
-        let new_task = self.create_task(source_task.project_id.as_ref(), &fork_title)?;
+        let new_task = self.create_task(Some(&source_task.project_id), &fork_title)?;
         if source_plan_mode {
             let _ = self.engine.plan_modes().set_enabled(&new_task.id, true);
         }
@@ -2541,7 +2549,7 @@ impl<'a> LiliaTaskBridge<'a> {
             .product_store
             .get_task(task_id)
             .ok()
-            .and_then(|task| task.project_id.map(|pid| pid.as_str().to_owned()));
+            .map(|task| task.project_id.as_str().to_owned());
         let assistant_reply = result
             .messages
             .iter()

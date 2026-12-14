@@ -903,8 +903,8 @@ mod tests {
         let projects = listed_projects["projects"]
             .as_array()
             .expect("projects array");
-        assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0]["id"], project_id);
+        assert_eq!(projects.len(), 2);
+        assert!(projects.iter().any(|p| p["id"] == project_id));
 
         let created_task = execute_cli(
             &argv(&["--create-task", &project_id, "Wire M1 harness"]),
@@ -934,7 +934,7 @@ mod tests {
         .expect("status");
         assert_eq!(status["active_mode"], "creator");
         assert_eq!(status["profile_id"], "lilia.profile.creator");
-        assert_eq!(status["project_count"], 1);
+        assert_eq!(status["project_count"], 2);
         assert_eq!(status["task_count"], 1);
     }
 
@@ -1658,7 +1658,7 @@ mod tests {
 
     #[test]
     fn service_daemon_uses_configured_remote_port_when_bind_is_omitted_and_formats_run_notifications()
-    {
+     {
         let home = tempfile::tempdir().expect("temp home");
         let paths = LiliaDataPaths::from_home(home.path());
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe free port");
@@ -1699,9 +1699,8 @@ mod tests {
             summary: "Nightly summary ready".to_owned(),
             error: None,
         };
-        let (title, body, tag) =
-            automation_run_notification_content(&completed_run, "completed")
-                .expect("completed notification");
+        let (title, body, tag) = automation_run_notification_content(&completed_run, "completed")
+            .expect("completed notification");
         assert!(title.contains("Completed"));
         assert_eq!(body, "Nightly summary ready");
         assert_eq!(tag, "automation:auto-1:run-1");

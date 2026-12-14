@@ -538,7 +538,7 @@ impl LiliaDesktopApp {
             .permission_mode()
             .get_untracked();
         let (project_id, task_id) = if current_task.is_empty() {
-            let (pid, tid, _, _) = self.create_bound_task(&current_project)?;
+            let (pid, tid, _) = self.create_bound_task(&current_project)?;
             if let Ok(parsed_new_task) = TaskId::new(&tid) {
                 let _ = self.harness_read().set_task_lilia_permission_mode(
                     &parsed_new_task,

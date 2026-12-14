@@ -165,8 +165,7 @@ mod tests {
         let project = lilia_contracts::Project::new(project_id.clone(), "Demo").unwrap();
         store.create_project(project).unwrap();
         let task =
-            lilia_contracts::ProductTask::new(task_id.clone(), Some(project_id.clone()), "Task")
-                .unwrap();
+            lilia_contracts::ProductTask::new(task_id.clone(), project_id.clone(), "Task").unwrap();
         store.create_task(task).unwrap();
 
         let milestone =

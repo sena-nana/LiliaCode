@@ -1430,7 +1430,7 @@ impl MemoryToolsRunner {
             .product_store
             .get_task(&task_id)
             .ok()
-            .and_then(|task| task.project_id.map(|pid| pid.as_str().to_owned()));
+            .map(|task| task.project_id.as_str().to_owned());
         (project_id, Some(task_id.as_str().to_owned()))
     }
 
@@ -1735,7 +1735,7 @@ impl MemoryContextRunner {
             .product_store
             .get_task(&task_id)
             .ok()
-            .and_then(|task| task.project_id.map(|pid| pid.as_str().to_owned()));
+            .map(|task| task.project_id.as_str().to_owned());
         (project_id, Some(task_id.as_str().to_owned()))
     }
 
@@ -2284,10 +2284,10 @@ mod tests {
         let t1 = TaskId::new("task-1").unwrap();
         let t2 = TaskId::new("task-2").unwrap();
         store
-            .create_task(ProductTask::new(t1.clone(), Some(p1.clone()), "T1").unwrap())
+            .create_task(ProductTask::new(t1.clone(), p1.clone(), "T1").unwrap())
             .unwrap();
         store
-            .create_task(ProductTask::new(t2.clone(), Some(p2.clone()), "T2").unwrap())
+            .create_task(ProductTask::new(t2.clone(), p2.clone(), "T2").unwrap())
             .unwrap();
         store
             .upsert_binding(&AgentSessionBinding {

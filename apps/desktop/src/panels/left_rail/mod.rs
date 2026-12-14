@@ -15,12 +15,10 @@ use nana_ui::runtime::{
     ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, Entity, IconButton,
     LengthSpec, PointerHoverChanged, PopoverPlacement, RowToolsRest, SemanticColorRole,
     SettingsBack, SettingsSidebar, SettingsTabSelected, SidebarFrame, SidebarRow, SidebarRowIcon,
-    SidebarRowState, SidebarRowTone, SidebarSection, SidebarSectionState, Spinner, StableNodeId,
-    Stack, Text, sidebar_row_depth_inset, sidebar_row_tool_button, sidebar_section_tool_button,
+    SidebarRowState, SidebarRowTone, Spinner, StableNodeId, Stack, Text, sidebar_row_depth_inset,
+    sidebar_row_tool_button,
 };
-use nana_ui::theme::{
-    RadiusTier, SpacingRole, SpacingStep, TextWeight, TypeRole, space, type_scale,
-};
+use nana_ui::theme::{RadiusTier, SpacingRole, SpacingStep, TypeRole, space, type_scale};
 
 use crate::actions::ACTION_NEW_TASK;
 use crate::messages::{ConversationMsg, PendingConfirmAction, SettingsMsg, ShellMsg};

@@ -205,17 +205,6 @@ impl LiliaDesktopApp {
             ShellMsg::ToggleTaskSortMode => {
                 self.toggle_task_sort_mode(window_id, cx)?;
             }
-            ShellMsg::ToggleArchivedSection => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    let next = !session
-                        .store
-                        .shell()
-                        .archived_section_expanded()
-                        .get_untracked();
-                    session.store.shell().archived_section_expanded().set(next);
-                    cx.flush_reactive()?;
-                }
-            }
             ShellMsg::SetCloseToTray(enabled) => {
                 self.set_close_to_tray(window_id, cx, enabled)?;
             }
@@ -391,22 +380,11 @@ impl LiliaDesktopApp {
             ShellMsg::ToggleArchiveProject(project_id) => {
                 self.toggle_archive_project(window_id, cx, &project_id)?;
             }
-            ShellMsg::ToggleArchivedProjectsSection => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    let next = !session
-                        .store
-                        .shell()
-                        .archived_projects_expanded()
-                        .get_untracked();
-                    session.store.shell().archived_projects_expanded().set(next);
-                    cx.flush_reactive()?;
-                }
-            }
             ShellMsg::MoveTaskToProject {
                 task_id,
                 project_id,
             } => {
-                self.move_task_to_project(window_id, cx, &task_id, project_id.as_deref())?;
+                self.move_task_to_project(window_id, cx, &task_id, &project_id)?;
             }
             ShellMsg::SidebarMessageSearchCompleted { seq, query, hits } => {
                 let latest_seq = self.sidebar_search_seq.load(Ordering::Acquire);
@@ -742,22 +720,19 @@ impl LiliaDesktopApp {
     pub(in crate::app) fn create_bound_task(
         &self,
         preferred_project_id: &str,
-    ) -> Result<(String, String, String, bool), DesktopError> {
-        let project = self.resolve_existing_project(preferred_project_id)?;
+    ) -> Result<(String, String, String), DesktopError> {
+        let project = match self.resolve_existing_project(preferred_project_id)? {
+            Some(project) if project.archive == ProjectArchiveState::Active => project,
+            _ => self.harness_read().ensure_default_workspace_project()?,
+        };
         let seq = self.next_task_seq.fetch_add(1, Ordering::Relaxed);
         let title = format!("Task #{seq}");
-        let created_task = self
-            .harness_read()
-            .create_task(project.as_ref().map(|p| &p.id), &title)?;
+        let created_task = self.harness_read().create_task(Some(&project.id), &title)?;
         let _ = self.harness_read().ensure_task_session(&created_task.id)?;
         Ok((
-            project
-                .as_ref()
-                .map(|p| p.id.as_str().to_owned())
-                .unwrap_or_default(),
+            project.id.as_str().to_owned(),
             created_task.id.as_str().to_owned(),
             title,
-            false,
         ))
     }
 
@@ -2102,22 +2077,14 @@ impl LiliaDesktopApp {
             let resolved_task = match (&preferred_project_id, &preferred_task_id, &current_task) {
                 (Some(project_id), None, Some(cur)) => {
                     let keep = tasks.iter().any(|task| {
-                        task.id.as_str() == cur
-                            && task
-                                .project_id
-                                .as_ref()
-                                .is_some_and(|pid| pid.as_str() == project_id)
+                        task.id.as_str() == cur && task.project_id.as_str() == project_id
                     });
                     if keep {
                         Some(cur.clone())
                     } else {
                         tasks
                             .iter()
-                            .find(|task| {
-                                task.project_id
-                                    .as_ref()
-                                    .is_some_and(|pid| pid.as_str() == project_id)
-                            })
+                            .find(|task| task.project_id.as_str() == project_id)
                             .map(|task| task.id.as_str().to_owned())
                     }
                 }
@@ -2128,8 +2095,7 @@ impl LiliaDesktopApp {
                     tasks
                         .iter()
                         .find(|task| task.id.as_str() == tid)
-                        .and_then(|task| task.project_id.as_ref())
-                        .map(|id| id.as_str().to_owned())
+                        .map(|task| task.project_id.as_str().to_owned())
                 })
             });
             let Ok(ResolvedSelection {
@@ -2391,11 +2357,9 @@ pub(super) fn resolve_selection_with_harness(
     let selected_task = preferred_task_id
         .and_then(|id| tasks.iter().find(|task| task.id.as_str() == id))
         .or_else(|| match preferred_project_id {
-            Some(project_id) => tasks.iter().find(|task| {
-                task.project_id
-                    .as_ref()
-                    .is_some_and(|pid| pid.as_str() == project_id)
-            }),
+            Some(project_id) => tasks
+                .iter()
+                .find(|task| task.project_id.as_str() == project_id),
             None => tasks.first(),
         });
 
@@ -2406,19 +2370,11 @@ pub(super) fn resolve_selection_with_harness(
     let active_project_id = preferred_project_id
         .and_then(|id| projects.iter().find(|project| project.id.as_str() == id))
         .map(|project| project.id.as_str().to_owned())
+        .or_else(|| selected_task.map(|task| task.project_id.as_str().to_owned()))
         .or_else(|| {
-            selected_task
-                .and_then(|task| task.project_id.as_ref())
-                .map(|id| id.as_str().to_owned())
-        })
-        .or_else(|| {
-            if selected_task.is_some() {
-                None
-            } else {
-                projects
-                    .first()
-                    .map(|project| project.id.as_str().to_owned())
-            }
+            projects
+                .first()
+                .map(|project| project.id.as_str().to_owned())
         })
         .unwrap_or_default();
 

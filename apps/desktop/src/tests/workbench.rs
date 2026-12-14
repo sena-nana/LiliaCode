@@ -100,7 +100,11 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.shell().projects().len(), 0);
+        assert_eq!(session.store.shell().projects().len(), 1);
+        assert_eq!(
+            session.store.shell().projects().get_untracked()[0].id,
+            lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+        );
         assert_eq!(session.store.shell().tasks().len(), 0);
     }
 
@@ -114,15 +118,11 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
 
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.shell().projects().len(), 0);
+        assert_eq!(session.store.shell().projects().len(), 1);
         assert_eq!(session.store.shell().tasks().len(), 1);
-        assert!(
-            session
-                .store
-                .shell()
-                .active_project_id()
-                .get_untracked()
-                .is_empty()
+        assert_eq!(
+            session.store.shell().active_project_id().get_untracked(),
+            lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
         );
     }
 
@@ -148,7 +148,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
 
     let (created_project_id, created_task_id) = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.shell().projects().len(), 1);
+        assert_eq!(session.store.shell().projects().len(), 2);
         assert_eq!(session.store.shell().tasks().len(), 2);
         let project_id = session.store.shell().active_project_id().get_untracked();
         let task_id = session.store.shell().active_task_id().get_untracked();
@@ -203,7 +203,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
     let reopened_session = reopened_app
         .window_session(WindowId::PRIMARY)
         .expect("reopened session");
-    assert_eq!(reopened_session.store.shell().projects().len(), 1);
+    assert_eq!(reopened_session.store.shell().projects().len(), 2);
     assert_eq!(reopened_session.store.shell().tasks().len(), 2);
     assert_eq!(
         reopened_session
@@ -1533,11 +1533,10 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
     assert!(target_ids.contains(&crate::target_ids::TAB_TERMINAL));
     assert!(target_ids.contains(&crate::target_ids::TITLEBAR_MORE_PANELS));
     assert!(target_ids.contains(&crate::target_ids::TAB_SETTINGS));
-    assert!(target_ids.contains(&crate::target_ids::STATUS_PROJECT_OPEN));
+    assert!(target_ids.contains(&crate::target_ids::STATUS_PROJECT_PICKER));
     assert!(target_ids.contains(&crate::target_ids::COMPOSER_MODE_MENU));
     assert!(target_ids.contains(&crate::target_ids::COMPOSER_INPUT));
-    // Sidebar header "打开项目" tool button stays visible at rest for discoverability.
-    assert!(target_ids.contains(&crate::target_ids::PROJECT_OPEN));
+    assert!(!target_ids.contains(&"lilia.workbench.open-project"));
     assert!(!target_ids.contains(&crate::target_ids::INSPECTOR));
     assert!(!target_ids.contains(&crate::target_ids::SETTINGS_PROVIDER_SAVE));
 
@@ -1564,7 +1563,7 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         }),
     );
     assert_eq!(new_task_res["ok"], true);
-    assert_eq!(new_task_res["observation"]["projectCount"], 0);
+    assert_eq!(new_task_res["observation"]["projectCount"], 1);
     assert_eq!(new_task_res["observation"]["taskCount"], 1);
 
     let toggle_res = crate::agent_debug::handle_sync_request(
@@ -1707,6 +1706,16 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
 
     let proj_dir = tempfile::tempdir().expect("temp proj");
     std::fs::write(proj_dir.path().join("README.md"), "# Agent Debug Proj\n").expect("write");
+    let picker_res = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::STATUS_PROJECT_PICKER,
+        }),
+    );
+    assert_eq!(picker_res["ok"], true);
     let open_proj_res = crate::agent_debug::handle_sync_request(
         &mut app,
         WindowId::PRIMARY,
@@ -1718,7 +1727,7 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
         }),
     );
     assert_eq!(open_proj_res["ok"], true);
-    assert_eq!(open_proj_res["observation"]["projectCount"], 1);
+    assert_eq!(open_proj_res["observation"]["projectCount"], 2);
 
     let settings_res = crate::agent_debug::handle_sync_request(
         &mut app,
@@ -1832,9 +1841,7 @@ fn performance_fixture_v2_seeds_and_loads_persisted_events() {
     let task_id = TaskId::new("v2-perf-task").expect("task id");
     runtime
         .product_store()
-        .create_task(
-            ProductTask::new(task_id.clone(), Some(project_id), "Perf Task").expect("task"),
-        )
+        .create_task(ProductTask::new(task_id.clone(), project_id, "Perf Task").expect("task"))
         .expect("create task");
     let profile_id = runtime.active_profile().profile_id.clone();
     runtime
@@ -2033,9 +2040,7 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
     let task_id = TaskId::new("task-tl").expect("task id");
     runtime
         .product_store()
-        .create_task(
-            ProductTask::new(task_id.clone(), Some(project_id), "Timeline Task").expect("task"),
-        )
+        .create_task(ProductTask::new(task_id.clone(), project_id, "Timeline Task").expect("task"))
         .expect("create task");
     let profile_id = runtime.active_profile().profile_id.clone();
     runtime
@@ -2619,7 +2624,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
 
     let project_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.shell().projects().len(), 1);
+        assert_eq!(session.store.shell().projects().len(), 2);
         let pid = session.store.shell().active_project_id().get_untracked();
         assert!(!pid.is_empty());
         assert!(session.store.tools().git().git_is_repo().get_untracked());
@@ -2652,7 +2657,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
             .shell()
             .projects()
             .len(),
-        1
+        2
     );
 
     app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &project_id)
@@ -3477,7 +3482,11 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(session.store.shell().tasks().len(), 0);
-        assert_eq!(session.store.shell().projects().len(), 0);
+        assert_eq!(session.store.shell().projects().len(), 1);
+        assert_eq!(
+            session.store.shell().projects().get_untracked()[0].id,
+            lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+        );
     }
 }
 
@@ -8740,24 +8749,32 @@ fn wave2_cold_start_guard_and_unscoped_new_task_behavior() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
 
-    // Zero projects -> NEW_TASK creates unscoped chat without silently binding cwd as Default Workspace.
+    // No user project opened -> NEW_TASK binds to the built-in default workspace backed by $LILIA_HOME/workspace.
     app.dispatch_window_action(
         WindowId::PRIMARY,
         document.context_mut(),
         &ActionId::new(ACTION_NEW_TASK),
     )
-    .expect("new unscoped task");
+    .expect("new default-workspace task");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.shell().projects().len(), 0);
+        assert_eq!(session.store.shell().projects().len(), 1);
+        assert_eq!(
+            session.store.shell().projects().get_untracked()[0].id,
+            lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+        );
+        assert_eq!(
+            session.store.shell().projects().get_untracked()[0].workspace_path,
+            home.path().join("workspace").display().to_string()
+        );
         assert_eq!(session.store.shell().tasks().len(), 1);
-        assert!(
-            session
-                .store
-                .shell()
-                .active_project_id()
-                .get_untracked()
-                .is_empty()
+        assert_eq!(
+            session.store.shell().active_project_id().get_untracked(),
+            lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+        );
+        assert_eq!(
+            session.store.shell().tasks().get_untracked()[0].project_id,
+            lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
         );
 
         // Simulate cold start before background provider sync completes.
@@ -8793,6 +8810,30 @@ fn wave2_cold_start_guard_and_unscoped_new_task_behavior() {
         .submit_prompt(WindowId::PRIMARY, document.context_mut())
         .expect_err("submit after init with no provider should error");
     assert!(err.to_string().contains("尚未配置模型服务"));
+
+    // Default workspace project cannot be deleted or archived via desktop actions.
+    app.delete_project(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID,
+    )
+    .expect("guard delete default workspace");
+    app.toggle_archive_project(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID,
+    )
+    .expect("guard archive default workspace");
+    let session = app.window_session(WindowId::PRIMARY).expect("session");
+    assert_eq!(session.store.shell().projects().len(), 1);
+    assert!(
+        session
+            .store
+            .shell()
+            .archived_project_ids()
+            .get_untracked()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -9194,13 +9235,8 @@ fn wave2_task_pin_archive_move_project_and_project_pin_archive_persist() {
             .expect("pin task");
         app.toggle_archive_task(WindowId::PRIMARY, document.context_mut(), &tid_archived)
             .expect("archive task");
-        app.move_task_to_project(
-            WindowId::PRIMARY,
-            document.context_mut(),
-            &tid_pinned,
-            Some(&pb),
-        )
-        .expect("move task to b");
+        app.move_task_to_project(WindowId::PRIMARY, document.context_mut(), &tid_pinned, &pb)
+            .expect("move task to b");
         app.toggle_pin_project(WindowId::PRIMARY, document.context_mut(), &pb)
             .expect("pin project b");
         app.toggle_archive_project(WindowId::PRIMARY, document.context_mut(), &pa)
@@ -12746,6 +12782,11 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
     initial.shell.sidebar_width_px = 180;
     initial.shell.projects = vec![
         crate::store::ProjectRow {
+            id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
+            name: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_NAME),
+            workspace_path: String::from("G:\\DefaultWorkspace"),
+        },
+        crate::store::ProjectRow {
             id: String::from("proj-long"),
             name: String::from(long_project),
             workspace_path: String::from("G:\\LongProj"),
@@ -12773,7 +12814,7 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
         },
         crate::store::TaskRow {
             id: String::from("task-temp"),
-            project_id: String::new(),
+            project_id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
             title: String::from(temp_task),
             status: String::from("idle"),
             updated_at_ms: 0,
@@ -12882,8 +12923,8 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
         long_task_box.x + long_task_box.width
     );
     assert!(
-        (temp_task_box.x - long_proj_box.x).abs() < 0.5,
-        "top-level temporary chat row must stay unindented (proj_x={}, temp_x={})",
+        ((temp_task_box.x - long_proj_box.x) - expected_indent).abs() < 0.5,
+        "default workspace session row must indent by {expected_indent}px (proj_x={}, temp_x={})",
         long_proj_box.x,
         temp_task_box.x
     );
@@ -13899,4 +13940,210 @@ fn desktop_inline_provider_editor_keeps_selection_and_discards_changes() {
         provider_draft_snapshot(store),
         settings.draft_provider_baseline().get_untracked()
     );
+}
+
+#[test]
+fn sidebar_hides_archived_header_folder_buttons_and_task_leading_icons() {
+    use nana_ui::runtime::{ListItemVisual, SidebarFrame, SidebarRow, SidebarSection, Text};
+
+    let doc_id = DocumentId::new(1215).expect("valid document id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    let mut initial = WorkbenchStore::initial(LiliaMode::Standard);
+    initial.shell.sidebar_visible = true;
+    initial.shell.projects = vec![
+        crate::store::ProjectRow {
+            id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
+            name: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_NAME),
+            workspace_path: String::from("/tmp/default-workspace"),
+        },
+        crate::store::ProjectRow {
+            id: String::from("proj-active"),
+            name: String::from("Active Project"),
+            workspace_path: String::from("/tmp/active-project"),
+        },
+        crate::store::ProjectRow {
+            id: String::from("proj-archived"),
+            name: String::from("Archived Project"),
+            workspace_path: String::from("/tmp/archived-project"),
+        },
+    ];
+    initial.shell.tasks = vec![
+        crate::store::TaskRow {
+            id: String::from("task-proj-active"),
+            project_id: String::from("proj-active"),
+            title: String::from("Visible Project Task"),
+            status: String::from("Draft"),
+            updated_at_ms: 2_000,
+        },
+        crate::store::TaskRow {
+            id: String::from("task-proj-archived"),
+            project_id: String::from("proj-active"),
+            title: String::from("Archived Project Task"),
+            status: String::from("Done"),
+            updated_at_ms: 1_900,
+        },
+        crate::store::TaskRow {
+            id: String::from("task-temp-active"),
+            project_id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
+            title: String::from("Visible Default Workspace Task"),
+            status: String::from("Draft"),
+            updated_at_ms: 1_800,
+        },
+        crate::store::TaskRow {
+            id: String::from("task-temp-archived"),
+            project_id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
+            title: String::from("Archived Temp Task"),
+            status: String::from("Done"),
+            updated_at_ms: 1_700,
+        },
+    ];
+    initial.shell.archived_project_ids = vec![String::from("proj-archived")];
+    initial.shell.archived_task_ids = vec![
+        String::from("task-proj-archived"),
+        String::from("task-temp-archived"),
+    ];
+    initial.shell.collapsed_project_ids = vec![String::from("proj-active")];
+    initial.shell.active_project_id = String::from("proj-active");
+    initial.shell.active_task_id = String::from("task-proj-active");
+
+    let handles =
+        crate::view::mount_workbench_view_with_handles(document.context_mut(), doc_id, initial)
+            .expect("mount workbench");
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+    }
+
+    let assert_sidebar_state = |doc: &RuntimeDocument| {
+        let mounted_targets = handles.targets.mounted_targets(doc.context().world());
+        assert!(
+            !mounted_targets.contains("lilia.workbench.open-project"),
+            "sidebar must not mount create/open-folder button"
+        );
+        assert!(
+            !mounted_targets.contains("lilia.workbench.sidebar.archived-toggle"),
+            "sidebar must not mount archived toggle"
+        );
+        assert!(
+            !mounted_targets
+                .iter()
+                .any(|id| id.starts_with("lilia.project.collapse.")),
+            "project rows must not mount left collapse chevron button"
+        );
+        assert!(
+            !mounted_targets.iter().any(|id| id.ends_with(".unscoped")),
+            "sidebar must not mount move-to-unscoped menu target"
+        );
+        assert!(
+            !mounted_targets.contains(&crate::target_ids::project_delete_target_id(
+                lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+            )),
+            "default workspace project must not expose delete menu item"
+        );
+        assert!(
+            !mounted_targets.contains(&crate::target_ids::project_archive_target_id(
+                lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+            )),
+            "default workspace project must not expose archive menu item"
+        );
+
+        let frames = find_entities::<SidebarFrame>(doc.context(), handles.mounted.roots());
+        assert_eq!(frames.len(), 1);
+        let sidebar_root = &[frames[0].0];
+
+        let sidebar_texts: Vec<String> = find_entities::<Text>(doc.context(), sidebar_root)
+            .into_iter()
+            .filter_map(|(_, entity)| doc.context().read(entity, |t| t.value.to_string()).ok())
+            .collect();
+        assert!(
+            !sidebar_texts.iter().any(|text| text == "项目"),
+            "sidebar body must not display top '项目' header title"
+        );
+
+        let section_titles: Vec<String> =
+            find_entities::<SidebarSection>(doc.context(), sidebar_root)
+                .into_iter()
+                .filter_map(|(_, entity)| doc.context().read(entity, |s| s.title.to_string()).ok())
+                .collect();
+        assert!(
+            !section_titles
+                .iter()
+                .any(|title| title == "已归档" || title == "已归档项目" || title == "临时对话"),
+            "sidebar must not render archived or temporary sections: {section_titles:?}"
+        );
+
+        let rows: Vec<(nana_ui::runtime::StableNodeId, String)> =
+            find_entities::<SidebarRow>(doc.context(), sidebar_root)
+                .into_iter()
+                .filter_map(|(id, entity)| {
+                    doc.context()
+                        .read(entity, |row| (id, row.label.to_string()))
+                        .ok()
+                })
+                .collect();
+        let row_labels: Vec<&str> = rows.iter().map(|(_, label)| label.as_str()).collect();
+        assert!(row_labels.contains(&lilia_harness::DEFAULT_WORKSPACE_PROJECT_NAME));
+        assert!(row_labels.contains(&"Active Project"));
+        assert!(row_labels.contains(&"Visible Project Task"));
+        assert!(row_labels.contains(&"Visible Default Workspace Task"));
+        assert!(!row_labels.contains(&"Archived Project"));
+        assert!(!row_labels.contains(&"Archived Project Task"));
+        assert!(!row_labels.contains(&"Archived Temp Task"));
+
+        let row_visual = |label: &str| {
+            let (id, _) = rows
+                .iter()
+                .find(|(_, row_label)| row_label == label)
+                .unwrap_or_else(|| panic!("missing SidebarRow `{label}`"));
+            doc.context()
+                .world()
+                .widget_visual_as::<ListItemVisual>(*id)
+                .cloned()
+                .unwrap_or_default()
+        };
+
+        assert!(
+            row_visual("Active Project").leading.is_some(),
+            "project row must keep its folder icon"
+        );
+        assert_eq!(
+            row_visual("Visible Project Task").leading,
+            None,
+            "project conversation row must not have a leading icon"
+        );
+        assert_eq!(
+            row_visual("Visible Default Workspace Task").leading,
+            None,
+            "default workspace conversation row must not have a leading icon"
+        );
+    };
+
+    assert_sidebar_state(&document);
+
+    // Searching for an archived item must still keep all archived projects and tasks hidden.
+    handles
+        .store
+        .shell()
+        .sidebar_search()
+        .set(String::from("Archived"));
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+    }
+    let frames = find_entities::<SidebarFrame>(document.context(), handles.mounted.roots());
+    let sidebar_root = &[frames[0].0];
+    let search_row_labels: Vec<String> =
+        find_entities::<SidebarRow>(document.context(), sidebar_root)
+            .into_iter()
+            .filter_map(|(_, entity)| {
+                document
+                    .context()
+                    .read(entity, |row| row.label.to_string())
+                    .ok()
+            })
+            .collect();
+    assert!(!search_row_labels.iter().any(|l| l.contains("Archived")));
 }

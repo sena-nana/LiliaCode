@@ -345,11 +345,19 @@ pub fn execute_legacy_import(
             if known_task_ids.contains(tid.as_str()) {
                 skipped_existing.tasks += 1;
             } else {
-                let project_id = row
+                let project_id = match row
                     .project_id
                     .as_deref()
                     .and_then(|raw| ProjectId::new(raw.to_owned()).ok())
-                    .filter(|pid| known_project_ids.contains(pid.as_str()));
+                    .filter(|pid| known_project_ids.contains(pid.as_str()))
+                {
+                    Some(pid) => pid,
+                    None => {
+                        let default_proj = product_store.ensure_default_workspace_project(None)?;
+                        known_project_ids.insert(default_proj.id.as_str().to_owned());
+                        default_proj.id
+                    }
+                };
                 let title = if row.title.trim().is_empty() {
                     format!("Legacy Task {}", tid.as_str())
                 } else {
@@ -432,11 +440,19 @@ pub fn execute_legacy_import(
             if existing_conversations.contains(cid.as_str()) {
                 skipped_existing.conversations += 1;
             } else {
-                let project_id = row
+                let project_id = match row
                     .project_id
                     .as_deref()
                     .and_then(|raw| ProjectId::new(raw.to_owned()).ok())
-                    .filter(|pid| known_project_ids.contains(pid.as_str()));
+                    .filter(|pid| known_project_ids.contains(pid.as_str()))
+                {
+                    Some(pid) => pid,
+                    None => {
+                        let default_proj = product_store.ensure_default_workspace_project(None)?;
+                        known_project_ids.insert(default_proj.id.as_str().to_owned());
+                        default_proj.id
+                    }
+                };
                 let task_id = row
                     .task_id
                     .as_deref()

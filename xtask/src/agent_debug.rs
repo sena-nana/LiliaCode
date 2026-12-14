@@ -536,7 +536,7 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
     }
     write_value(&session.run_dir.join("task-created.json"), &task_created)?;
 
-    // 2b) Open a local project directory explicitly via lilia.workbench.open-project
+    // 2b) Open a local project directory explicitly via status bar project picker menu
     let sample_project = session.run_dir.join("sample-project");
     std::fs::create_dir_all(&sample_project).map_err(|err| {
         XtaskError::failure(
@@ -550,6 +550,8 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
             format!("failed writing sample project README.md: {err}"),
         )
     })?;
+    let before_project_count = project_count;
+    ui_click(&session, "lilia.status-bar.project-picker")?;
     let open_project_reply = session.send(&AgentDebugRequest::UiClick {
         target_id: String::from("lilia.status-bar.project-open"),
         path: Some(sample_project.display().to_string()),
@@ -563,7 +565,7 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
     while project_opened_reply
         .observation
         .as_ref()
-        .is_none_or(|obs| obs.project_count < 1)
+        .is_none_or(|obs| obs.project_count <= before_project_count)
     {
         if Instant::now() >= project_deadline {
             let observed = project_opened_reply
@@ -573,7 +575,9 @@ fn run_with_viewport(capture_enabled: bool, viewport: Option<(u32, u32, &str)>) 
                 .unwrap_or(0);
             return Err(XtaskError::failure(
                 "agent_debug_open_project_failed",
-                format!("expected projectCount >= 1 after opening project, got {observed}"),
+                format!(
+                    "expected projectCount > {before_project_count} after opening project, got {observed}"
+                ),
             ));
         }
         std::thread::sleep(Duration::from_millis(50));

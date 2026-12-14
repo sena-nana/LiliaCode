@@ -33,13 +33,10 @@ pub const THEME_DARK: &str = "lilia.workbench.theme.dark";
 pub const THEME_TOGGLE: &str = "lilia.workbench.theme.toggle";
 
 pub const NEW_TASK: &str = "lilia.workbench.new-task";
-pub const PROJECT_OPEN: &str = "lilia.workbench.open-project";
 pub const SIDEBAR_SEARCH_TOGGLE: &str = "lilia.workbench.sidebar.search-toggle";
 pub const SIDEBAR_SEARCH: &str = "lilia.workbench.sidebar.search";
 pub const SIDEBAR_SORT_TOGGLE: &str = "lilia.workbench.sidebar.sort-toggle";
-pub const SIDEBAR_ARCHIVED_TOGGLE: &str = "lilia.workbench.sidebar.archived-toggle";
 pub const PROJECT_PREFIX: &str = "lilia.project.";
-pub const PROJECT_COLLAPSE_PREFIX: &str = "lilia.project.collapse.";
 pub const PROJECT_NEW_TASK_PREFIX: &str = "lilia.project.new-task.";
 pub const PROJECT_MENU_PREFIX: &str = "lilia.project.menu.";
 pub const PROJECT_RENAME_PREFIX: &str = "lilia.project.rename.";
@@ -765,10 +762,6 @@ pub fn approval_deny_target_id(action_id: &str) -> String {
 
 pub fn composer_permission_target_id(mode: &str) -> String {
     format!("{COMPOSER_PERMISSION_PREFIX}{mode}")
-}
-
-pub fn project_collapse_target_id(project_id: &str) -> String {
-    format!("{PROJECT_COLLAPSE_PREFIX}{project_id}")
 }
 
 pub fn project_new_task_target_id(project_id: &str) -> String {

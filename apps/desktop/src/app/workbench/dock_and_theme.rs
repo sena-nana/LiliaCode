@@ -129,16 +129,8 @@ impl LiliaDesktopApp {
         }
 
         if action.as_str() == ACTION_NEW_TASK {
-            let (project_id, task_id, _title, created_default) =
-                self.create_bound_task(&current_project)?;
+            let (project_id, task_id, _title) = self.create_bound_task(&current_project)?;
             self.activate_created_task(window_id, cx, &project_id, &task_id)?;
-            if created_default {
-                self.show_toast(
-                    store,
-                    "info",
-                    "未打开本地项目，已默认关联当前目录，可随时在左下角切换项目",
-                );
-            }
             self.persist_workspace_layout_prefs(window_id);
             self.sync_breadcrumb(window_id, cx)?;
             cx.flush_reactive()?;

@@ -1018,7 +1018,7 @@ impl LiliaDesktopApp {
                 .list_tasks()?
                 .into_iter()
                 .find(|t| t.id == parsed_task)
-                .and_then(|t| t.project_id.map(|pid| pid.as_str().to_owned()))
+                .map(|t| t.project_id.as_str().to_owned())
         };
         if let Some(pid) = project_id
             && let Some(session) = self.windows.get(&window_id)

@@ -1167,9 +1167,7 @@ impl HarnessRemoteCommandHandler {
                 .product_store
                 .get_task(&task_id)
                 .map_err(product_to_remote_error)?;
-            task.project_id.ok_or_else(|| {
-                RemoteError::invalid_request("task is not bound to a project workspace")
-            })?
+            task.project_id
         } else {
             return Err(RemoteError::invalid_request(
                 "coding.get_diff requires `projectId` or `taskId`",
@@ -1830,15 +1828,11 @@ fn project_remote_timeline_events(events: &[AgentEventEnvelope]) -> Vec<RemoteTi
 }
 
 fn serialize_task_summary(task: &ProductTask, project_names: &BTreeMap<String, String>) -> Value {
-    let project_name = task
-        .project_id
-        .as_ref()
-        .and_then(|pid| project_names.get(pid.as_str()))
-        .cloned();
+    let project_name = project_names.get(task.project_id.as_str()).cloned();
     json!({
         "taskId": task.id.as_str(),
         "id": task.id.as_str(),
-        "projectId": task.project_id.as_ref().map(|p| p.as_str()),
+        "projectId": task.project_id.as_str(),
         "projectName": project_name,
         "title": task.title,
         "status": task_status_str(task.status),

@@ -706,7 +706,7 @@ impl LiliaDesktopApp {
         let current_project = store.shell().active_project_id().get_untracked();
         let current_task = store.shell().active_task_id().get_untracked();
         let (project_id, task_id) = if current_task.is_empty() {
-            let (pid, tid, _, _) = self.create_bound_task(&current_project)?;
+            let (pid, tid, _) = self.create_bound_task(&current_project)?;
             (pid, tid)
         } else {
             (current_project, current_task)
@@ -1034,7 +1034,7 @@ impl LiliaDesktopApp {
         let project_id = tasks
             .iter()
             .find(|t| t.id.as_str() == task_id)
-            .and_then(|t| t.project_id.as_ref())?;
+            .map(|t| &t.project_id)?;
         let projects = guard.list_projects().ok()?;
         projects
             .iter()
@@ -1213,14 +1213,7 @@ impl LiliaDesktopApp {
         let current_project = store.shell().active_project_id().get_untracked();
         let current_task = store.shell().active_task_id().get_untracked();
         let (project_id, task_id) = if current_task.is_empty() {
-            let (pid, tid, _, created_default) = self.create_bound_task(&current_project)?;
-            if created_default {
-                self.show_toast(
-                    store,
-                    "info",
-                    "未打开本地项目，已默认关联当前目录，可随时在左下角切换项目",
-                );
-            }
+            let (pid, tid, _) = self.create_bound_task(&current_project)?;
             (pid, tid)
         } else {
             (current_project, current_task)
@@ -1271,11 +1264,7 @@ impl LiliaDesktopApp {
         let forked = self
             .harness_read()
             .fork_task(&parsed_task, at_user_turn_index)?;
-        let project_id = forked
-            .project_id
-            .as_ref()
-            .map(|id| id.as_str().to_owned())
-            .unwrap_or_else(|| store.shell().active_project_id().get_untracked());
+        let project_id = forked.project_id.as_str().to_owned();
         let msg = format!("已分叉新会话：{}", forked.title);
         self.sync_store_from_harness(
             store,

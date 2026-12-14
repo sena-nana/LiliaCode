@@ -519,9 +519,7 @@ fn execute_ui_click(
 
     if matches!(
         target_id,
-        target_ids::PROJECT_OPEN
-            | target_ids::STATUS_PROJECT_OPEN
-            | target_ids::WELCOME_OPEN_PROJECT
+        target_ids::STATUS_PROJECT_OPEN | target_ids::WELCOME_OPEN_PROJECT
     ) && let Some(path) = path
     {
         app.open_project_folder(window_id, cx, path)

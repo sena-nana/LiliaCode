@@ -34,7 +34,11 @@ pub enum ProductTaskPriority {
 #[serde(rename_all = "camelCase")]
 pub struct ProductTask {
     pub id: TaskId,
-    pub project_id: Option<ProjectId>,
+    #[serde(
+        default = "crate::default_workspace_project_id",
+        deserialize_with = "crate::task::deserialize_project_id_or_default"
+    )]
+    pub project_id: ProjectId,
     pub title: String,
     pub description: Option<String>,
     pub status: ProductTaskStatus,
@@ -103,7 +107,11 @@ pub struct ProductTaskArchiveOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct ProductTaskMoveInput {
     pub task_id: TaskId,
-    pub target_project_id: Option<ProjectId>,
+    #[serde(
+        default = "crate::default_workspace_project_id",
+        deserialize_with = "crate::task::deserialize_project_id_or_default"
+    )]
+    pub target_project_id: ProjectId,
     pub target_parent_id: Option<TaskId>,
     pub expected_revision: crate::ExpectedRevision,
     pub moved_at: i64,
@@ -117,12 +125,22 @@ pub struct ProductTaskMoveOutcome {
     pub moved_conversation_ids: Vec<ConversationId>,
 }
 
+pub(crate) fn deserialize_project_id_or_default<'de, D>(
+    deserializer: D,
+) -> Result<ProjectId, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        Some(raw) if !raw.trim().is_empty() => {
+            ProjectId::new(raw).map_err(serde::de::Error::custom)
+        }
+        _ => Ok(crate::default_workspace_project_id()),
+    }
+}
+
 impl ProductTask {
-    pub fn new(
-        id: TaskId,
-        project_id: Option<ProjectId>,
-        title: impl Into<String>,
-    ) -> ProductResult<Self> {
+    pub fn new(id: TaskId, project_id: ProjectId, title: impl Into<String>) -> ProductResult<Self> {
         let title = title.into();
         if title.trim().is_empty() {
             return Err(ProductError::InvalidInput {
@@ -162,7 +180,7 @@ impl ProductTask {
 pub struct TaskDependencyGraph {
     /// task_id → dependency ids
     edges: HashMap<String, Vec<String>>,
-    project_of: HashMap<String, Option<String>>,
+    project_of: HashMap<String, String>,
 }
 
 impl TaskDependencyGraph {
@@ -173,12 +191,12 @@ impl TaskDependencyGraph {
     pub fn register_task(
         &mut self,
         task_id: &TaskId,
-        project_id: Option<&ProjectId>,
+        project_id: &ProjectId,
         depends_on: &[TaskId],
     ) {
         self.project_of.insert(
             task_id.as_str().to_string(),
-            project_id.map(|id| id.as_str().to_string()),
+            project_id.as_str().to_string(),
         );
         self.edges.insert(
             task_id.as_str().to_string(),
@@ -192,7 +210,7 @@ impl TaskDependencyGraph {
     pub fn validate_dependencies(
         &self,
         task_id: &TaskId,
-        project_id: Option<&ProjectId>,
+        project_id: &ProjectId,
         depends_on: &[TaskId],
     ) -> ProductResult<Vec<TaskId>> {
         let mut seen = HashSet::new();
@@ -215,8 +233,7 @@ impl TaskDependencyGraph {
                     entity: "task".into(),
                     id: key.to_string(),
                 })?;
-            let expected = project_id.map(|id| id.as_str().to_string());
-            if dep_project.as_deref() != expected.as_deref() {
+            if dep_project.as_str() != project_id.as_str() {
                 return Err(ProductError::InvalidInput {
                     field: "depends_on".into(),
                     message: "dependency must belong to the same project".into(),
@@ -271,10 +288,10 @@ mod tests {
         let b = TaskId::new("b").unwrap();
         let project = ProjectId::new("p1").unwrap();
         let mut graph = TaskDependencyGraph::new();
-        graph.register_task(&a, Some(&project), &[]);
-        graph.register_task(&b, Some(&project), std::slice::from_ref(&a));
+        graph.register_task(&a, &project, &[]);
+        graph.register_task(&b, &project, std::slice::from_ref(&a));
         let err = graph
-            .validate_dependencies(&a, Some(&project), std::slice::from_ref(&b))
+            .validate_dependencies(&a, &project, std::slice::from_ref(&b))
             .unwrap_err();
         assert!(matches!(
             err,
@@ -291,10 +308,10 @@ mod tests {
         let b = TaskId::new("b").unwrap();
         let project = ProjectId::new("p1").unwrap();
         let mut graph = TaskDependencyGraph::new();
-        graph.register_task(&a, Some(&project), &[]);
-        graph.register_task(&b, Some(&project), &[]);
+        graph.register_task(&a, &project, &[]);
+        graph.register_task(&b, &project, &[]);
         let deps = graph
-            .validate_dependencies(&b, Some(&project), std::slice::from_ref(&a))
+            .validate_dependencies(&b, &project, std::slice::from_ref(&a))
             .unwrap();
         assert_eq!(deps, vec![a]);
     }

@@ -2300,12 +2300,9 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
                 .inner
                 .window_session(WindowId::PRIMARY)
                 .is_some_and(|s| {
-                    !s.store
-                        .shell()
-                        .active_project_id()
-                        .get_untracked()
-                        .trim()
-                        .is_empty()
+                    let pid = s.store.shell().active_project_id().get_untracked();
+                    !pid.trim().is_empty()
+                        && !lilia_harness::is_default_workspace_project_id(&pid)
                         && !s.store.tools().files().workspace_files().is_empty()
                 });
             if ready {

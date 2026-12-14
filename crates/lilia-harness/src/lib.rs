@@ -66,8 +66,10 @@ pub use engine::{
 pub use lilia_contracts::{
     BrowserControl, BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind,
     BrowserOperation, BrowserPage, BrowserRequest, BrowserScope, BrowserState,
-    BrowserTabRestoration, BrowserTarget, ProductTask, ProductTaskStatus, ProductWorkflowRunStatus,
-    Project, ProjectId, TaskId, is_opaque_browser_resource_ref,
+    BrowserTabRestoration, BrowserTarget, DEFAULT_WORKSPACE_PROJECT_ID,
+    DEFAULT_WORKSPACE_PROJECT_NAME, ProductTask, ProductTaskStatus, ProductWorkflowRunStatus,
+    Project, ProjectId, TaskId, default_workspace_project_id, is_default_workspace_project_id,
+    is_opaque_browser_resource_ref,
 };
 pub use lilia_plugin_browser::{
     BrowserArtifactStore, BrowserBackend, BrowserBackendOutcome, BrowserConsoleLogEntry,

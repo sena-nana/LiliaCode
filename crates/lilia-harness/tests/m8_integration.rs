@@ -580,7 +580,10 @@ fn m8_plan_mode_restricts_writes_handles_revision_feedback_and_exits_on_approval
     };
     let prefix_0 = prefix_messages(&reqs[0]);
     let prefix_3 = prefix_messages(&reqs[3]);
-    assert!(!prefix_0.is_empty(), "expected static prefix system messages");
+    assert!(
+        !prefix_0.is_empty(),
+        "expected static prefix system messages"
+    );
     assert_eq!(
         prefix_0, prefix_3,
         "static prefix system messages must remain byte-identical across Plan Mode transitions"
@@ -623,7 +626,12 @@ fn m8_plan_mode_restricts_writes_handles_revision_feedback_and_exits_on_approval
         .filter(|m| m["role"] == "tool" && m["name"] == "submit_plan")
         .filter_map(|m| m["content"].as_str())
         .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
-        .find_map(|parsed| parsed.get("system_reminder").and_then(Value::as_str).map(str::to_owned));
+        .find_map(|parsed| {
+            parsed
+                .get("system_reminder")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
     assert_eq!(
         approved_reminder.as_deref(),
         Some(plan_mode_approved_reminder()),
@@ -903,7 +911,7 @@ fn m8_fork_task_at_specific_turn_and_full_history_creates_independent_product_ta
         .fork_task(&task_a.id, Some(1))
         .expect("fork at turn 1");
     assert_ne!(task_b.id, task_a.id);
-    assert_eq!(task_b.project_id, Some(project.id.clone()));
+    assert_eq!(task_b.project_id, project.id);
     assert_eq!(task_b.title, "Main Branch (Fork)");
 
     let msgs_b = runtime.task_messages(&task_b.id).expect("msgs B");

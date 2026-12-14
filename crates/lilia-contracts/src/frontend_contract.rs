@@ -89,12 +89,12 @@ mod tests {
         vec![
             ProductEntity::Project(Project::new(project_id.clone(), "Project").unwrap()),
             ProductEntity::Task(
-                ProductTask::new(task_id.clone(), Some(project_id.clone()), "Task").unwrap(),
+                ProductTask::new(task_id.clone(), project_id.clone(), "Task").unwrap(),
             ),
             ProductEntity::Conversation(
                 ProductConversation::new(
                     conversation_id.clone(),
-                    Some(project_id.clone()),
+                    project_id.clone(),
                     Some(task_id.clone()),
                     "Conversation",
                 )

@@ -32,7 +32,11 @@ pub enum ProductConversationStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ProductConversation {
     pub id: ConversationId,
-    pub project_id: Option<ProjectId>,
+    #[serde(
+        default = "crate::default_workspace_project_id",
+        deserialize_with = "crate::task::deserialize_project_id_or_default"
+    )]
+    pub project_id: ProjectId,
     pub task_id: Option<TaskId>,
     pub title: String,
     pub status: ProductConversationStatus,
@@ -55,7 +59,7 @@ pub struct ProductConversation {
 impl ProductConversation {
     pub fn new(
         id: ConversationId,
-        project_id: Option<ProjectId>,
+        project_id: ProjectId,
         task_id: Option<TaskId>,
         title: impl Into<String>,
     ) -> Result<Self, crate::ProductError> {
@@ -138,7 +142,7 @@ mod tests {
     fn conversation_can_bind_multiple_sessions_and_fork_without_copying_bindings() {
         let mut source = ProductConversation::new(
             ConversationId::new("conversation-1").unwrap(),
-            Some(ProjectId::new("project-1").unwrap()),
+            ProjectId::new("project-1").unwrap(),
             Some(TaskId::new("task-1").unwrap()),
             "Source",
         )
@@ -162,7 +166,7 @@ mod tests {
     fn timeline_cursor_cannot_move_backwards() {
         let mut conversation = ProductConversation::new(
             ConversationId::new("conversation-1").unwrap(),
-            None,
+            crate::default_workspace_project_id(),
             None,
             "Conversation",
         )

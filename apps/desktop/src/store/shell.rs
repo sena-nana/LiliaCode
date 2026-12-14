@@ -224,11 +224,7 @@ impl TaskRow {
     pub fn from_task(task: &ProductTask) -> Self {
         Self {
             id: task.id.as_str().to_owned(),
-            project_id: task
-                .project_id
-                .as_ref()
-                .map(|id| id.as_str().to_owned())
-                .unwrap_or_default(),
+            project_id: task.project_id.as_str().to_owned(),
             title: task.title.clone(),
             status: task_status_label(task.status).to_owned(),
             updated_at_ms: task.updated_at.max(task.created_at),
@@ -284,7 +280,6 @@ pub struct ShellStore {
     pub collapsed_project_ids: Vec<String>,
     pub pinned_task_ids: Vec<String>,
     pub archived_task_ids: Vec<String>,
-    pub archived_section_expanded: bool,
     pub task_sort_mode: String,
     pub close_to_tray: bool,
     pub diff_split_layout: bool,
@@ -326,7 +321,6 @@ pub struct ShellStore {
     pub theme_preference: String,
     pub pinned_project_ids: Vec<String>,
     pub archived_project_ids: Vec<String>,
-    pub archived_projects_expanded: bool,
     pub sidebar_message_matches: BTreeMap<String, String>,
     pub interrupted_tasks: Vec<InterruptedTaskRow>,
     pub global_pending_interactions: Vec<GlobalPendingInteractionRow>,
@@ -343,7 +337,6 @@ impl ShellStore {
             collapsed_project_ids: Vec::new(),
             pinned_task_ids: Vec::new(),
             archived_task_ids: Vec::new(),
-            archived_section_expanded: false,
             task_sort_mode: default_task_sort_mode(),
             close_to_tray: false,
             diff_split_layout: false,
@@ -384,7 +377,6 @@ impl ShellStore {
             theme_preference: String::from("dark"),
             pinned_project_ids: Vec::new(),
             archived_project_ids: Vec::new(),
-            archived_projects_expanded: false,
             sidebar_message_matches: BTreeMap::new(),
             interrupted_tasks: Vec::new(),
             global_pending_interactions: Vec::new(),

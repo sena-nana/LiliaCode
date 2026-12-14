@@ -214,6 +214,7 @@ pub struct UserPluginLoadDiagnostic {
 /// Product Harness authority backed by Mutsuki `PluginScopeManager`, [`SqliteProductStore`], and [`LiliaAgentEngine`].
 pub struct LiliaHarnessRuntime {
     paths: LiliaDataPaths,
+    default_workspace_dir: PathBuf,
     product_store: Arc<SqliteProductStore>,
     scope_manager: PluginScopeManager,
     root_scope: ScopeId,
@@ -285,29 +286,18 @@ impl WorkspaceResolver for TaskWorkspaceResolver {
             if let Some(task_id) = self.resolve_bound_task_session(sid)
                 && let Ok(task) = self.product_store.get_task(&task_id)
             {
-                if let Some(project_id) = task.project_id.as_ref() {
-                    if let Ok(project) = self.product_store.get_project(project_id) {
-                        let bound = project
-                            .git_workspace
-                            .as_ref()
-                            .and_then(|git| {
-                                git.worktree_path.as_deref().or(git.repository.as_deref())
-                            })
-                            .or(project.workspace_path.as_deref())
-                            .map(str::trim)
-                            .filter(|p| !p.is_empty());
-                        if let Some(path) = bound {
-                            return WorkspaceSandbox::with_max_read_bytes(
-                                path,
-                                self.max_read_bytes,
-                            );
-                        }
+                if let Ok(project) = self.product_store.get_project(&task.project_id) {
+                    let bound = project
+                        .git_workspace
+                        .as_ref()
+                        .and_then(|git| git.worktree_path.as_deref().or(git.repository.as_deref()))
+                        .or(project.workspace_path.as_deref())
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty());
+                    if let Some(path) = bound {
+                        return WorkspaceSandbox::with_max_read_bytes(path, self.max_read_bytes);
                     }
-                    return Err(WorkspaceError::Unbound);
                 }
-                // Task explicitly has `project_id: None` — never leak another project's
-                // `active_workspace_fallback` into an unbound task; only honor an explicit
-                // static single-workspace root if one was configured at runtime boot.
                 if let Some(path) = self.static_fallback.as_ref() {
                     return WorkspaceSandbox::with_max_read_bytes(path, self.max_read_bytes);
                 }
@@ -356,7 +346,15 @@ impl LiliaHarnessRuntime {
         std::fs::create_dir_all(&browser_artifacts_dir)?;
         std::fs::create_dir_all(&remote_dir)?;
 
+        let default_workspace_dir = options
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| paths.default_workspace_dir());
+        std::fs::create_dir_all(&default_workspace_dir)?;
+
         let product_store = Arc::new(SqliteProductStore::open(paths.product_db())?);
+        let default_workspace_str = default_workspace_dir.display().to_string();
+        product_store.ensure_default_workspace_project(Some(&default_workspace_str))?;
         let remote_manager = Arc::new(RemoteControlManager::open_in_dir(&remote_dir)?);
         let scope_manager = PluginScopeManager::new();
         let root_scope = scope_manager
@@ -471,6 +469,7 @@ impl LiliaHarnessRuntime {
 
         let runtime = Self {
             paths,
+            default_workspace_dir,
             product_store,
             scope_manager,
             root_scope,
@@ -746,6 +745,17 @@ impl LiliaHarnessRuntime {
 
     pub fn paths(&self) -> &LiliaDataPaths {
         &self.paths
+    }
+
+    pub fn default_workspace_dir(&self) -> &Path {
+        &self.default_workspace_dir
+    }
+
+    pub fn ensure_default_workspace_project(&self) -> Result<Project, HarnessError> {
+        let ws = self.default_workspace_dir.display().to_string();
+        Ok(self
+            .product_store
+            .ensure_default_workspace_project(Some(&ws))?)
     }
 
     pub fn product_store(&self) -> &SqliteProductStore {

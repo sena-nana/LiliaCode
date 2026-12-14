@@ -914,7 +914,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
     assert_eq!(code, 200);
     assert_eq!(harness_status["payload"]["activeMode"], json!("standard"));
     assert_eq!(harness_status["payload"]["taskCount"], json!(1));
-    assert_eq!(harness_status["payload"]["projectCount"], json!(1));
+    assert_eq!(harness_status["payload"]["projectCount"], json!(2));
 
     let (code, mode_switch) = dispatch(
         "d-6",

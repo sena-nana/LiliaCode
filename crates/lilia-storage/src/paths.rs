@@ -76,9 +76,14 @@ impl LiliaDataPaths {
         self.home.join("artifacts")
     }
 
+    /// Default workspace root used for conversations without an explicit local project.
+    pub fn default_workspace_dir(&self) -> PathBuf {
+        self.home.join("workspace")
+    }
+
     pub fn ensure_layout(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.home())?;
-        for sub in ["config", "db", "cache", "artifacts"] {
+        for sub in ["config", "db", "cache", "artifacts", "workspace"] {
             std::fs::create_dir_all(self.home.join(sub))?;
         }
         Ok(())

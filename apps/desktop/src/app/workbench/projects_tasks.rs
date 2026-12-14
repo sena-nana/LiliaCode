@@ -121,16 +121,25 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
+        if lilia_harness::is_default_workspace_project_id(project_id) {
+            self.show_toast(store, "warning", "默认工作区不可删除");
+            cx.flush_reactive()?;
+            self.sync_window_toast(window_id, cx)?;
+            return Ok(());
+        }
         let pid = ProjectId::new(project_id).map_err(HarnessError::from)?;
         self.harness_read().delete_project(&pid)?;
 
         let active_project = store.shell().active_project_id().get_untracked();
         let active_task = store.shell().active_task_id().get_untracked();
-        let preferred_project = (active_project != project_id && !active_project.is_empty())
-            .then_some(active_project.as_str());
+        let preferred_project = if active_project != project_id && !active_project.is_empty() {
+            active_project.as_str()
+        } else {
+            lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+        };
         self.sync_store_from_harness(
             store,
-            preferred_project,
+            Some(preferred_project),
             (!active_task.is_empty()).then_some(active_task.as_str()),
             Some(format!("已删除项目 `{project_id}`")),
         )?;
@@ -241,23 +250,15 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let tasks = self.harness_read().list_tasks()?;
-        let keep_current = tasks.iter().any(|task| {
-            task.id.as_str() == current_task
-                && task
-                    .project_id
-                    .as_ref()
-                    .is_some_and(|pid| pid.as_str() == project_id)
-        });
+        let keep_current = tasks
+            .iter()
+            .any(|task| task.id.as_str() == current_task && task.project_id.as_str() == project_id);
         let next_task = if keep_current {
             Some(current_task)
         } else {
             tasks
                 .iter()
-                .find(|task| {
-                    task.project_id
-                        .as_ref()
-                        .is_some_and(|pid| pid.as_str() == project_id)
-                })
+                .find(|task| task.project_id.as_str() == project_id)
                 .map(|task| task.id.as_str().to_owned())
         };
         self.sync_store_from_harness(
@@ -294,8 +295,7 @@ impl LiliaDesktopApp {
         let project_id = tasks
             .iter()
             .find(|task| task.id.as_str() == task_id)
-            .and_then(|task| task.project_id.as_ref())
-            .map(|id| id.as_str().to_owned());
+            .map(|task| task.project_id.as_str().to_owned());
         self.sync_store_from_harness(
             store,
             project_id.as_deref(),
@@ -392,11 +392,7 @@ impl LiliaDesktopApp {
 
         let next_task = tasks
             .iter()
-            .find(|task| {
-                task.project_id
-                    .as_ref()
-                    .is_some_and(|pid| pid.as_str() == project_id)
-            })
+            .find(|task| task.project_id.as_str() == project_id)
             .map(|task| task.id.as_str().to_owned());
 
         if store.shell().active_tab().get_untracked().is_full_page() {
@@ -428,18 +424,18 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let target_project = self.resolve_existing_project(project_id)?;
+        let target_project = match self.resolve_existing_project(project_id)? {
+            Some(project) if project.archive == ProjectArchiveState::Active => project,
+            _ => self.harness_read().ensure_default_workspace_project()?,
+        };
         let created = self
             .harness_read()
-            .create_task(target_project.as_ref().map(|p| &p.id), title)?;
+            .create_task(Some(&target_project.id), title)?;
         let _ = self.harness_read().ensure_task_session(&created.id)?;
         if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
-        let resolved_project_id = target_project
-            .as_ref()
-            .map(|p| p.id.as_str().to_owned())
-            .unwrap_or_default();
+        let resolved_project_id = target_project.id.as_str().to_owned();
         self.activate_created_task(window_id, cx, &resolved_project_id, created.id.as_str())?;
         self.show_toast(store, "success", format!("已创建任务：{title}"));
         self.persist_workspace_layout_prefs(window_id);
@@ -460,8 +456,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let (resolved_project_id, task_id, _title, _created_default) =
-            self.create_bound_task(project_id)?;
+        let (resolved_project_id, task_id, _title) = self.create_bound_task(project_id)?;
         if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
@@ -659,6 +654,12 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
+        if lilia_harness::is_default_workspace_project_id(project_id) {
+            self.show_toast(store, "warning", "默认工作区不可归档");
+            cx.flush_reactive()?;
+            self.sync_window_toast(window_id, cx)?;
+            return Ok(());
+        }
         let parsed_pid = ProjectId::new(project_id).map_err(HarnessError::from)?;
         let mut project = self
             .harness_read()
@@ -710,26 +711,21 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         task_id: &str,
-        target_project_id: Option<&str>,
+        target_project_id: &str,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
         let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
-        let parsed_pid = target_project_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ProjectId::new)
-            .transpose()
-            .map_err(HarnessError::from)?;
+        let parsed_pid = ProjectId::new(target_project_id.trim()).map_err(HarnessError::from)?;
         self.harness_read()
             .product_store()
-            .move_task_project(&parsed_task, parsed_pid.as_ref())
+            .move_task_project(&parsed_task, &parsed_pid)
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
         let active_task = store.shell().active_task_id().get_untracked();
         let next_pref_proj = if active_task == task_id {
-            parsed_pid.as_ref().map(|p| p.as_str().to_owned())
+            Some(parsed_pid.as_str().to_owned())
         } else {
             let cur = store.shell().active_project_id().get_untracked();
             (!cur.is_empty()).then_some(cur)
@@ -740,15 +736,7 @@ impl LiliaDesktopApp {
             (!active_task.is_empty()).then_some(active_task.as_str()),
             None,
         )?;
-        self.show_toast(
-            store,
-            "success",
-            if parsed_pid.is_some() {
-                "已将会话移动到目标项目"
-            } else {
-                "已将会话移至临时对话"
-            },
-        );
+        self.show_toast(store, "success", "已将会话移动到目标项目");
         self.sync_breadcrumb(window_id, cx)?;
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;

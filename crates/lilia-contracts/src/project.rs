@@ -7,6 +7,17 @@ use crate::{
     ProjectAssetId, ProjectId, TaskId,
 };
 
+pub const DEFAULT_WORKSPACE_PROJECT_ID: &str = "proj-default-workspace";
+pub const DEFAULT_WORKSPACE_PROJECT_NAME: &str = "默认工作区";
+
+pub fn default_workspace_project_id() -> ProjectId {
+    ProjectId::new(DEFAULT_WORKSPACE_PROJECT_ID).expect("default workspace project id is non-empty")
+}
+
+pub fn is_default_workspace_project_id(id: &str) -> bool {
+    id.trim() == DEFAULT_WORKSPACE_PROJECT_ID
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectArchiveState {

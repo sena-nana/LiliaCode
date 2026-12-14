@@ -98,6 +98,10 @@ pub trait ProductRepository: Send + Sync {
         expected: ExpectedRevision,
     ) -> ProductResult<ProductTask>;
     fn get_project(&self, project_id: &ProjectId) -> ProductResult<Project>;
+    fn ensure_default_workspace_project(
+        &self,
+        workspace_path: Option<&str>,
+    ) -> ProductResult<Project>;
     fn list_projects(&self) -> ProductResult<Vec<Project>>;
     fn get_task(&self, task_id: &TaskId) -> ProductResult<ProductTask>;
     fn list_tasks(&self) -> ProductResult<Vec<ProductTask>>;

@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.product_store().create_project(project)?;
 
     let task_id = TaskId::new(TASK_ID)?;
-    let mut task = ProductTask::new(task_id.clone(), Some(project_id), "Performance Task")?;
+    let mut task = ProductTask::new(task_id.clone(), project_id, "Performance Task")?;
     task.created_at = 1_700_000_000_000;
     task.updated_at = 1_700_000_000_000;
     runtime.product_store().create_task(task)?;

@@ -7063,7 +7063,7 @@ mod wave1_tests {
             .create_task(
                 lilia_contracts::ProductTask::new(
                     lilia_contracts::TaskId::new("task-sec").unwrap(),
-                    Some(project.id),
+                    project.id,
                     "sec",
                 )
                 .unwrap(),

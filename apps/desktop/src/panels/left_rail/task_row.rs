@@ -52,8 +52,6 @@ pub(super) fn build_task_row(
                 let select_id = task_id.clone();
                 let active_id = active_id.clone();
                 let running_id = task_id.clone();
-                let attention_id = task_id.clone();
-                let pinned_leading_id = task_id.clone();
                 let tone_attention_id = task_id.clone();
                 let stop_id = task_id.clone();
                 let stop_check_id = task_id.clone();
@@ -191,31 +189,7 @@ pub(super) fn build_task_row(
                                                     crate::messages::DesktopMessage::from(
                                                         ShellMsg::MoveTaskToProject {
                                                             task_id: tid.clone(),
-                                                            project_id: Some(pid.clone()),
-                                                        },
-                                                    ),
-                                                );
-                                            },
-                                        ),
-                                        move_target,
-                                    ));
-                                }
-                                if !current_task_project.is_empty() {
-                                    let tid = move_task_id.clone();
-                                    let move_target =
-                                        target_ids::task_move_project_target_id(&tid, "unscoped");
-                                    menu.add(bind_target(
-                                        widget(
-                                            ActionMenuItem::new("移至临时对话")
-                                                .leading(tabler::FOLDER_OFF),
-                                        )
-                                        .on_cx(
-                                            move |_, _: &Activate, cx| {
-                                                cx.dispatch_program_all(
-                                                    crate::messages::DesktopMessage::from(
-                                                        ShellMsg::MoveTaskToProject {
-                                                            task_id: tid.clone(),
-                                                            project_id: None,
+                                                            project_id: pid.clone(),
                                                         },
                                                     ),
                                                 );
@@ -263,63 +237,23 @@ pub(super) fn build_task_row(
                     },
                 );
 
-                let leading = dynamic(
+                let running_spinner = when(
                     move || {
-                        let is_running = conv
-                            .live()
+                        conv.live()
                             .generating_task_ids()
                             .get()
                             .iter()
                             .any(|id| id == &running_id)
-                            || task_item.status().get() == "Running";
-                        let elicitations = settings.mcp_elicitations().get();
-                        let needs_attention = (shell.active_task_id().get() == attention_id
-                            && (!conv.interactions().approvals().is_empty()
-                                || !conv.interactions().pending_ask_users().is_empty()
-                                || !conv.interactions().pending_plan_reviews().is_empty()
-                                || elicitations.iter().any(|row| {
-                                    row.target_task_id.is_empty()
-                                        || row.target_task_id == attention_id
-                                })))
-                            || elicitations.iter().any(|row| {
-                                !row.target_task_id.is_empty() && row.target_task_id == attention_id
-                            })
-                            || shell
-                                .global_pending_interactions()
-                                .get()
-                                .iter()
-                                .any(|row| row.task_id == attention_id)
-                            || matches!(task_item.status().get().as_str(), "Waiting" | "Blocked");
-                        let is_pinned = shell
-                            .pinned_task_ids()
-                            .get()
-                            .iter()
-                            .any(|id| id == &pinned_leading_id);
-                        if needs_attention {
-                            2u8
-                        } else if is_running {
-                            1u8
-                        } else if is_pinned {
-                            3u8
-                        } else {
-                            0u8
-                        }
+                            || task_item.status().get() == "Running"
                     },
-                    |state| match state {
-                        1 => widget(
+                    || {
+                        widget(
                             Spinner::new("正在运行")
                                 .label_visible(false)
                                 .size(type_scale::META),
                         )
-                        .into_any(),
-                        2 => widget(SidebarRowIcon::new(tabler::ALERT_CIRCLE)).into_any(),
-                        3 => widget(SidebarRowIcon::new(tabler::PIN)).into_any(),
-                        _ => widget(SidebarRowIcon::new(tabler::MESSAGE)).into_any(),
                     },
                 );
-
-                let leading_slot =
-                    widget(Stack::row(0.0).align(AlignSpec::Center).shrink(0.0)).children(leading);
 
                 let dot_base = Stack::row(0.0)
                     .shrink(0.0)
@@ -369,7 +303,7 @@ pub(super) fn build_task_row(
                         .align(AlignSpec::Center)
                         .shrink(0.0),
                 )
-                .children((unread_dot, trailing_time));
+                .children((running_spinner, unread_dot, trailing_time));
 
                 let stop_btn = bind_target(
                     widget(sidebar_row_tool_button(tabler::PLAYER_STOP, "停止该会话"))
@@ -449,11 +383,11 @@ pub(super) fn build_task_row(
                             let tid = snippet_task_id.clone();
                             widget(
                                 Stack::row(0.0)
-                                    .padding_step(SpacingStep::Xl, SpacingStep::Xxs)
+                                    .padding_step(SpacingStep::Md, SpacingStep::Xxs)
                                     .with_layout(move |layout| {
                                         if outer_indent > 0.0 {
                                             layout.padding_left =
-                                                Some(LengthSpec::Px(space::XL + outer_indent));
+                                                Some(LengthSpec::Px(space::MD + outer_indent));
                                         }
                                     })
                                     .width(LengthSpec::Fill)
@@ -487,7 +421,6 @@ pub(super) fn build_task_row(
                             .depth(depth)
                             .tools_rest(RowToolsRest::Yield),
                     )
-                    .leading(leading_slot)
                     .trailing(trailing)
                     .tools(tools)
                     .bind(move |row| {
