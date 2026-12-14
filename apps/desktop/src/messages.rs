@@ -10,6 +10,7 @@ use crate::store::{SettingsSection, WorkbenchTab};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingConfirmAction {
     DeleteProject(String),
+    ArchiveAllProjectTasks(String),
     DeleteTask(String),
     GitDiscardFile(String),
     GitRevertHunk {
@@ -195,6 +196,30 @@ pub enum ShellMsg {
     DismissInterruptedTasksBanner,
     ResumeInterruptedTask(String),
     GlobalPendingRefreshed(Vec<crate::store::GlobalPendingInteractionRow>),
+    OpenSidebarContextMenu {
+        kind: crate::store::SidebarMenuKind,
+        target_id: String,
+        anchor: Option<(f32, f32)>,
+    },
+    SetSidebarContextMenuSubview(String),
+    CloseSidebarContextMenu,
+    MarkSidebarContextMenuClosed,
+    OpenWorkspaceSettings(String),
+    CloseWorkspaceSettings,
+    SetWorkspaceSettingsName(String),
+    SetWorkspaceSettingsPermissionMode(String),
+    SetWorkspaceSettingsReasoningEffort(String),
+    SetWorkspaceSettingsPlanMode(bool),
+    SaveWorkspaceSettings,
+    OpenProjectDirectory(String),
+    CopyProjectPath(String),
+    ForkTask(String),
+    CopyTaskId(String),
+    ContinueTaskInProject {
+        task_id: String,
+        project_id: String,
+    },
+    OpenTaskInNewWindow(String),
 }
 
 #[derive(Debug)]

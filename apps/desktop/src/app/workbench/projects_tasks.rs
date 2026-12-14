@@ -432,6 +432,7 @@ impl LiliaDesktopApp {
             .harness_read()
             .create_task(Some(&target_project.id), title)?;
         let _ = self.harness_read().ensure_task_session(&created.id)?;
+        self.apply_project_defaults_to_task(&target_project, &created.id);
         if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
@@ -963,6 +964,613 @@ impl LiliaDesktopApp {
             .set(rows);
         cx.flush_reactive()?;
         Ok(())
+    }
+
+    pub fn open_sidebar_context_menu(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        kind: crate::store::SidebarMenuKind,
+        target_id: &str,
+        anchor: Option<(f32, f32)>,
+    ) -> Result<(), DesktopError> {
+        if kind == crate::store::SidebarMenuKind::None || target_id.trim().is_empty() {
+            return self.close_sidebar_context_menu(window_id, cx);
+        }
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let shell_store = store.shell();
+        if shell_store.confirm_open().get_untracked()
+            || shell_store.workspace_settings_open().get_untracked()
+        {
+            return Ok(());
+        }
+        let exists = match kind {
+            crate::store::SidebarMenuKind::None => false,
+            crate::store::SidebarMenuKind::Project => shell_store
+                .projects()
+                .get_untracked()
+                .iter()
+                .any(|p| p.id == target_id),
+            crate::store::SidebarMenuKind::Task => shell_store
+                .tasks()
+                .get_untracked()
+                .iter()
+                .any(|t| t.id == target_id),
+        };
+        if !exists {
+            return Ok(());
+        }
+        let resolved_anchor = anchor.unwrap_or_else(|| {
+            let trigger_target = match kind {
+                crate::store::SidebarMenuKind::Project => {
+                    crate::target_ids::project_menu_target_id(target_id)
+                }
+                crate::store::SidebarMenuKind::Task => {
+                    crate::target_ids::task_menu_target_id(target_id)
+                }
+                crate::store::SidebarMenuKind::None => String::new(),
+            };
+            session
+                .targets
+                .mounted_node_id(cx.world(), &trigger_target)
+                .and_then(|node_id| {
+                    let world = cx.world();
+                    let bounds = world.layout_box(node_id)?;
+                    let (mut scroll_x, mut scroll_y) = (0.0f32, 0.0f32);
+                    let mut parent = world.parent_id(node_id);
+                    while let Some(pid) = parent {
+                        if let Some(offset) = world.scroll_offset(pid) {
+                            scroll_x += offset.x;
+                            scroll_y += offset.y;
+                        }
+                        parent = world.parent_id(pid);
+                    }
+                    Some((bounds.x - scroll_x, bounds.bottom() - scroll_y + 4.0))
+                })
+                .unwrap_or((180.0, 120.0))
+        });
+
+        let shell_entity = session.shell;
+        let menu_entity = session.sidebar_context_menu;
+        let viewport = nana_ui::runtime::LayoutBox {
+            x: 0.0,
+            y: 0.0,
+            width: self.ui.window_size.0.max(320.0),
+            height: self.ui.window_size.1.max(240.0),
+        };
+
+        shell_store.sidebar_menu_kind().set(kind);
+        shell_store
+            .sidebar_menu_target_id()
+            .set(target_id.to_owned());
+        shell_store.sidebar_menu_subview().set(String::new());
+        cx.flush_reactive()?;
+
+        cx.update_component(menu_entity, |menu, _| {
+            menu.x = resolved_anchor.0;
+            menu.y = resolved_anchor.1;
+            menu.open = true;
+            menu.place_in(viewport);
+        })?;
+        if let Some(overlay_id) = cx.read(shell_entity, |s| s.overlay)? {
+            let host = Entity::<OverlayHost>::from_stable_id(overlay_id);
+            let _ = cx.activate_overlay(host, menu_entity)?;
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn set_sidebar_context_menu_subview(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        subview: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        session
+            .store
+            .shell()
+            .sidebar_menu_subview()
+            .set(subview.to_owned());
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn close_sidebar_context_menu(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let menu_entity = session.sidebar_context_menu;
+        let shell_entity = session.shell;
+        if let Some(overlay_id) = cx.read(shell_entity, |s| s.overlay)? {
+            let active = cx
+                .world()
+                .overlay_host(overlay_id)
+                .and_then(|state| state.active);
+            if active == Some(menu_entity.stable_id()) {
+                let _ = cx.dismiss_overlay(Entity::<OverlayHost>::from_stable_id(overlay_id));
+            }
+        }
+        self.mark_sidebar_context_menu_closed(window_id, cx)
+    }
+
+    pub fn mark_sidebar_context_menu_closed(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let menu_entity = session.sidebar_context_menu;
+        let _ = cx.update_component(menu_entity, |menu, _| {
+            menu.open = false;
+        });
+        let shell = session.store.shell();
+        if shell.sidebar_menu_kind().get_untracked() != crate::store::SidebarMenuKind::None {
+            shell
+                .sidebar_menu_kind()
+                .set(crate::store::SidebarMenuKind::None);
+        }
+        if !shell.sidebar_menu_target_id().get_untracked().is_empty() {
+            shell.sidebar_menu_target_id().set(String::new());
+        }
+        if !shell.sidebar_menu_subview().get_untracked().is_empty() {
+            shell.sidebar_menu_subview().set(String::new());
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn open_workspace_settings(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        project_id: &str,
+    ) -> Result<(), DesktopError> {
+        let _ = self.close_sidebar_context_menu(window_id, cx);
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let shell_entity = session.shell;
+        let dialog = session.workspace_settings_dialog;
+        let parsed_pid = ProjectId::new(project_id).map_err(HarnessError::from)?;
+        let project = self
+            .harness_read()
+            .product_store()
+            .get_project(&parsed_pid)
+            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+        let shell = store.shell();
+        shell
+            .workspace_settings_project_id()
+            .set(project.id.as_str().to_owned());
+        shell.workspace_settings_name().set(project.name);
+        shell
+            .workspace_settings_path()
+            .set(project.workspace_path.unwrap_or_default());
+        shell.workspace_settings_permission_mode().set(
+            project
+                .settings
+                .values
+                .get("default_permission_mode")
+                .cloned()
+                .unwrap_or_default(),
+        );
+        shell.workspace_settings_reasoning_effort().set(
+            project
+                .settings
+                .values
+                .get("default_reasoning_effort")
+                .cloned()
+                .unwrap_or_default(),
+        );
+        shell.workspace_settings_plan_mode().set(
+            project
+                .settings
+                .values
+                .get("default_plan_mode")
+                .is_some_and(|v| v == "true"),
+        );
+        shell.workspace_settings_open().set(true);
+        cx.flush_reactive()?;
+        if let Some(overlay_id) = cx.read(shell_entity, |s| s.overlay)? {
+            let _ = cx.activate_overlay(Entity::<OverlayHost>::from_stable_id(overlay_id), dialog);
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn close_workspace_settings(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let dialog_id = session.workspace_settings_dialog.stable_id();
+        if let Some(overlay_id) = cx.read(session.shell, |s| s.overlay)? {
+            let active = cx
+                .world()
+                .overlay_host(overlay_id)
+                .and_then(|state| state.active);
+            if active == Some(dialog_id) {
+                let _ = cx.dismiss_overlay(Entity::<OverlayHost>::from_stable_id(overlay_id));
+            }
+        }
+        if let Some(session) = self.windows.get(&window_id)
+            && session
+                .store
+                .shell()
+                .workspace_settings_open()
+                .get_untracked()
+        {
+            session.store.shell().workspace_settings_open().set(false);
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn save_workspace_settings(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let shell = store.shell();
+        let project_id = shell.workspace_settings_project_id().get_untracked();
+        if project_id.trim().is_empty() {
+            return self.close_workspace_settings(window_id, cx);
+        }
+        let name = shell.workspace_settings_name().get_untracked();
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            self.show_toast(store, "warning", "工作区名称不能为空");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let permission_mode = shell.workspace_settings_permission_mode().get_untracked();
+        let reasoning_effort = shell.workspace_settings_reasoning_effort().get_untracked();
+        let plan_mode = shell.workspace_settings_plan_mode().get_untracked();
+
+        let parsed_pid = ProjectId::new(&project_id).map_err(HarnessError::from)?;
+        let mut project = self
+            .harness_read()
+            .product_store()
+            .get_project(&parsed_pid)
+            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+        project.name = trimmed_name.to_owned();
+        if permission_mode.trim().is_empty() {
+            project.settings.values.remove("default_permission_mode");
+        } else {
+            project.settings.values.insert(
+                String::from("default_permission_mode"),
+                permission_mode.trim().to_owned(),
+            );
+        }
+        if reasoning_effort.trim().is_empty() {
+            project.settings.values.remove("default_reasoning_effort");
+        } else {
+            project.settings.values.insert(
+                String::from("default_reasoning_effort"),
+                reasoning_effort.trim().to_owned(),
+            );
+        }
+        if plan_mode {
+            project
+                .settings
+                .values
+                .insert(String::from("default_plan_mode"), String::from("true"));
+        } else {
+            project.settings.values.remove("default_plan_mode");
+        }
+        project.revision = project.revision.next();
+        self.harness_read()
+            .product_store()
+            .upsert_project(&project)
+            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+
+        self.close_workspace_settings(window_id, cx)?;
+        let active_project = store.shell().active_project_id().get_untracked();
+        let active_task = store.shell().active_task_id().get_untracked();
+        self.sync_store_from_harness(
+            store,
+            (!active_project.is_empty()).then_some(active_project.as_str()),
+            (!active_task.is_empty()).then_some(active_task.as_str()),
+            None,
+        )?;
+        self.sync_breadcrumb(window_id, cx)?;
+        self.show_toast(store, "success", "已保存工作区设置");
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn open_project_directory(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        project_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let parsed_pid = ProjectId::new(project_id).map_err(HarnessError::from)?;
+        let project = self
+            .harness_read()
+            .product_store()
+            .get_project(&parsed_pid)
+            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+        let Some(raw_path) = project
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            self.show_toast(store, "warning", "该工作区未绑定本地目录");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        };
+        let dir = Path::new(raw_path);
+        if lilia_harness::is_default_workspace_project_id(project_id) && !dir.exists() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if !dir.exists() {
+            self.show_toast(store, "warning", format!("工作区目录不存在：{raw_path}"));
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        if let Err(err) = crate::app::coding::reveal_path_in_system_file_manager(dir) {
+            self.show_toast(store, "error", err);
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    pub fn copy_project_path(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        project_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let parsed_pid = ProjectId::new(project_id).map_err(HarnessError::from)?;
+        let project = self
+            .harness_read()
+            .product_store()
+            .get_project(&parsed_pid)
+            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+        let Some(raw_path) = project
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            self.show_toast(store, "warning", "该工作区未绑定本地目录");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        };
+        match crate::clipboard::write_text(raw_path) {
+            Ok(()) => self.show_toast(store, "info", "已复制工作区路径"),
+            Err(err) => self.show_toast(store, "danger", format!("复制工作区路径失败: {err:?}")),
+        }
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn archive_all_project_tasks(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        project_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let mut archived = store.shell().archived_task_ids().get_untracked();
+        let mut pinned = store.shell().pinned_task_ids().get_untracked();
+        let target_ids: Vec<String> = store
+            .shell()
+            .tasks()
+            .get_untracked()
+            .into_iter()
+            .filter(|t| t.project_id == project_id && !archived.iter().any(|aid| aid == &t.id))
+            .map(|t| t.id)
+            .collect();
+        if target_ids.is_empty() {
+            self.show_toast(store, "info", "当前工作区没有可归档的对话");
+            self.sync_window_toast(window_id, cx)?;
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+        let guard = self.harness_read();
+        let product_store = guard.product_store();
+        for task_id in &target_ids {
+            if let Ok(parsed_task) = TaskId::new(task_id) {
+                product_store
+                    .set_task_archived(&parsed_task, true)
+                    .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+                let _ = product_store.set_task_pinned(&parsed_task, false);
+            }
+            if !archived.iter().any(|id| id == task_id) {
+                archived.push(task_id.clone());
+            }
+            pinned.retain(|id| id != task_id);
+        }
+        drop(guard);
+
+        self.persistence.update_layout_prefs(
+            |prefs| {
+                prefs.archived_task_ids = archived.clone();
+                prefs.pinned_task_ids = pinned.clone();
+            },
+            false,
+            false,
+        );
+        store.shell().archived_task_ids().set(archived);
+        store.shell().pinned_task_ids().set(pinned);
+        let active_task = store.shell().active_task_id().get_untracked();
+        if target_ids.iter().any(|id| id == &active_task) {
+            let next_task = self
+                .harness_read()
+                .list_tasks()?
+                .into_iter()
+                .find(|t| t.project_id.as_str() == project_id && !t.archived)
+                .map(|t| t.id.as_str().to_owned());
+            self.sync_store_from_harness(
+                store,
+                Some(project_id),
+                next_task.as_deref(),
+                None,
+            )?;
+            self.sync_breadcrumb(window_id, cx)?;
+        }
+        self.persist_workspace_layout_prefs(window_id);
+        self.show_toast(
+            store,
+            "info",
+            format!("已归档 {} 条对话", target_ids.len()),
+        );
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn copy_task_id(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        match crate::clipboard::write_text(task_id) {
+            Ok(()) => self.show_toast(store, "info", "已复制会话 ID"),
+            Err(err) => self.show_toast(store, "danger", format!("复制会话 ID 失败: {err:?}")),
+        }
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn continue_task_in_project(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        target_project_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let parsed_pid = ProjectId::new(target_project_id.trim()).map_err(HarnessError::from)?;
+        let target_project = self
+            .harness_read()
+            .product_store()
+            .get_project(&parsed_pid)
+            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+        self.harness_read()
+            .product_store()
+            .move_task_project(&parsed_task, &parsed_pid)
+            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+        if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
+            store.shell().active_tab().set(WorkbenchTab::Conversation);
+        }
+        self.sync_store_from_harness(
+            store,
+            Some(parsed_pid.as_str()),
+            Some(parsed_task.as_str()),
+            None,
+        )?;
+        let context_opt = self.dispatch_context_for(window_id, None);
+        let _ = self.sync_workspace_tree_for_project(window_id, context_opt.as_ref(), true);
+        self.persist_workspace_layout_prefs(window_id);
+        self.sync_breadcrumb(window_id, cx)?;
+        self.show_toast(
+            store,
+            "success",
+            format!("已切换到「{}」继续对话", target_project.name),
+        );
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        self.focus_composer(window_id, cx);
+        Ok(())
+    }
+
+    pub fn open_task_in_new_window(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+    ) -> Result<Vec<WindowCommand>, DesktopError> {
+        let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        if let Some(&existing_id) = self.dedicated_task_windows.get(task_id)
+            && self.windows.contains_key(&existing_id)
+        {
+            return Ok(vec![WindowCommand::Focus(existing_id)]);
+        }
+        let task = self
+            .harness_read()
+            .product_store()
+            .get_task(&parsed_task)
+            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+        let new_id = WindowId(self.next_window_seq.fetch_add(1, Ordering::Relaxed));
+        self.pending_window_initial_selection.insert(
+            new_id,
+            (
+                task.project_id.as_str().to_owned(),
+                task.id.as_str().to_owned(),
+            ),
+        );
+        self.dedicated_task_windows
+            .insert(task.id.as_str().to_owned(), new_id);
+        let title = if task.title.trim().is_empty() {
+            String::from("LiliaCode")
+        } else {
+            format!("{} — LiliaCode", task.title.trim())
+        };
+        let descriptor = nana_ui::WindowDescriptor::new(title).initial_size(
+            f64::from(crate::app::DEFAULT_WINDOW_WIDTH),
+            f64::from(crate::app::DEFAULT_WINDOW_HEIGHT),
+        );
+        if let Some(session) = self.windows.get(&window_id) {
+            let store = session.store;
+            self.show_toast(store, "info", "已在独立窗口打开会话");
+            let _ = self.sync_window_toast(window_id, cx);
+            let _ = cx.flush_reactive();
+        }
+        Ok(vec![WindowCommand::Open {
+            id: new_id,
+            settings: descriptor,
+        }])
     }
 }
 

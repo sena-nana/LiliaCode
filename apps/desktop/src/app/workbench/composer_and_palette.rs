@@ -937,6 +937,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<bool, DesktopError> {
+        let _ = self.close_sidebar_context_menu(window_id, cx);
         let _ = self.ensure_flat_workspace_index_fresh(window_id, None);
         let items = self.build_command_palette_items(window_id, cx, "");
         let Some(session) = self.windows.get(&window_id) else {
@@ -1128,6 +1129,7 @@ impl LiliaDesktopApp {
         let lower = logical.to_ascii_lowercase();
         let modal_open = self.windows.get(&window_id).is_some_and(|s| {
             s.store.shell().confirm_open().get_untracked()
+                || s.store.shell().workspace_settings_open().get_untracked()
                 || s.store.shell().command_palette_open().get_untracked()
                 || s.store
                     .tools()
@@ -1206,6 +1208,12 @@ impl LiliaDesktopApp {
         if logical == "Escape" {
             if self.is_command_palette_active(window_id, cx)? {
                 return self.close_command_palette(window_id, cx);
+            }
+            if self.windows.get(&window_id).is_some_and(|s| {
+                s.store.shell().workspace_settings_open().get_untracked()
+            }) {
+                self.close_workspace_settings(window_id, cx)?;
+                return Ok(true);
             }
             if self.windows.get(&window_id).is_some_and(|s| {
                 s.store

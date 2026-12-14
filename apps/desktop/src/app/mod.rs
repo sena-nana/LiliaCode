@@ -123,6 +123,8 @@ pub struct WindowSession {
     pub checkpoint_restore_dialog: Entity<Dialog>,
     pub subagent_worktree_diff_dialog: Entity<Dialog>,
     pub artifact_preview_dialog: Entity<Dialog>,
+    pub workspace_settings_dialog: Entity<Dialog>,
+    pub sidebar_context_menu: Entity<nana_ui::runtime::AnchoredActionMenu>,
     pub targets: crate::target_ids::TargetRegistry,
     pub dispatcher: crate::view::DesktopDispatcher,
     pub program_context: Option<RuntimeProgramContext<DesktopMessage>>,
@@ -284,10 +286,13 @@ pub struct LiliaDesktopApp {
     harness: Arc<RwLock<LiliaHarnessRuntime>>,
     windows: HashMap<WindowId, WindowSession>,
     next_task_seq: AtomicU64,
+    next_window_seq: AtomicU64,
     next_browser_tab_seq: AtomicU64,
     next_selection_req_seq: AtomicU64,
     latest_selection_req_seq: AtomicU64,
     next_markdown_texture_seq: AtomicU64,
+    pending_window_initial_selection: HashMap<WindowId, (String, String)>,
+    dedicated_task_windows: HashMap<String, WindowId>,
     remote_bridge: Arc<std::sync::Mutex<Option<RemoteBridgeServer>>>,
     tray: Option<tray::SystemTray>,
     keep_awake_guard: Option<lilia_platform::power::KeepAwakeGuard>,
@@ -433,10 +438,13 @@ impl LiliaDesktopApp {
             harness,
             windows: HashMap::new(),
             next_task_seq: AtomicU64::new(existing_tasks + 1),
+            next_window_seq: AtomicU64::new(1),
             next_browser_tab_seq: AtomicU64::new(1),
             next_selection_req_seq: AtomicU64::new(1),
             latest_selection_req_seq: AtomicU64::new(0),
             next_markdown_texture_seq: AtomicU64::new(1),
+            pending_window_initial_selection: HashMap::new(),
+            dedicated_task_windows: HashMap::new(),
             remote_bridge: Arc::new(std::sync::Mutex::new(remote_bridge)),
             tray: None,
             keep_awake_guard: None,
@@ -852,10 +860,18 @@ impl LiliaDesktopApp {
         defer_heavy_io: bool,
     ) -> Result<(), DesktopError> {
         install_theme_definition(cx, &self.theme_definition())?;
-        let initial_state = self.build_initial_store_inner(defer_heavy_io)?;
+        let explicit_selection = self.pending_window_initial_selection.remove(&window_id);
+        let initial_state = self.build_initial_store_for_selection(
+            defer_heavy_io,
+            explicit_selection
+                .as_ref()
+                .map(|(p, t)| (p.as_str(), t.as_str())),
+        )?;
         let browser_allow_localhost = self.harness_read().browser_is_allow_localhost();
-        self.persistence
-            .sync_initial_layout_prefs(&initial_state, browser_allow_localhost);
+        if window_id == WindowId::PRIMARY && explicit_selection.is_none() {
+            self.persistence
+                .sync_initial_layout_prefs(&initial_state, browser_allow_localhost);
+        }
         if !initial_state.shell.active_task_id.is_empty()
             && let Ok(parsed_task) = lilia_harness::TaskId::new(&initial_state.shell.active_task_id)
         {
@@ -902,6 +918,8 @@ impl LiliaDesktopApp {
                 checkpoint_restore_dialog: handles.checkpoint_restore_dialog,
                 subagent_worktree_diff_dialog: handles.subagent_worktree_diff_dialog,
                 artifact_preview_dialog: handles.artifact_preview_dialog,
+                workspace_settings_dialog: handles.workspace_settings_dialog,
+                sidebar_context_menu: handles.sidebar_context_menu,
                 targets: handles.targets,
                 dispatcher: handles.dispatcher,
                 program_context: None,
@@ -1073,6 +1091,7 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         action: PendingConfirmAction,
     ) -> Result<(), DesktopError> {
+        let _ = self.close_sidebar_context_menu(window_id, cx);
         let palette_open = self
             .windows
             .get(&window_id)
@@ -1127,6 +1146,9 @@ impl LiliaDesktopApp {
         match action {
             PendingConfirmAction::DeleteProject(id) => {
                 self.delete_project(window_id, cx, &id)?;
+            }
+            PendingConfirmAction::ArchiveAllProjectTasks(id) => {
+                self.archive_all_project_tasks(window_id, cx, &id)?;
             }
             PendingConfirmAction::DeleteTask(id) => {
                 self.delete_task(window_id, cx, &id)?;
@@ -1829,6 +1851,8 @@ impl ApplicationState for LiliaDesktopApp {
 
     fn window_closed(&mut self, id: WindowId) {
         self.windows.remove(&id);
+        self.pending_window_initial_selection.remove(&id);
+        self.dedicated_task_windows.retain(|_, win_id| *win_id != id);
         self.media.host_textures.remove(&id);
         self.forget_browser_texture_window(id);
         #[cfg(debug_assertions)]
@@ -1922,7 +1946,6 @@ impl ApplicationState for LiliaDesktopApp {
                     pty_ctx.dispatch(TerminalBrowserMsg::PtyWakeup(ev).into());
                 })));
             self.start_system_tray(window_id, Some(context), cfg!(test));
-            self.kick_initial_background_sync(window_id, context);
             self.sync_browser_poll_schedule(window_id);
             let lsp_ctx = context.clone();
             self.harness_read()
@@ -1949,6 +1972,7 @@ impl ApplicationState for LiliaDesktopApp {
                 context.dispatch(ShellMsg::ApplyPendingCliPrompt(first).into());
             }
         }
+        self.kick_initial_background_sync(window_id, context);
         #[cfg(debug_assertions)]
         if window_id == WindowId::PRIMARY && !self.debug_listener_started {
             self.debug_listener_started = crate::agent_debug::maybe_start_listener(context);
@@ -2064,6 +2088,7 @@ impl ApplicationState for LiliaDesktopApp {
                 let shell_store = session.store.shell();
                 let conv = session.store.conversation();
                 let modal_blocking = shell_store.confirm_open().get_untracked()
+                    || shell_store.workspace_settings_open().get_untracked()
                     || shell_store.command_palette_open().get_untracked()
                     || session
                         .store
@@ -2308,19 +2333,22 @@ impl ApplicationState for LiliaDesktopApp {
         windows: &mut HashMap<WindowId, ApplicationWindow>,
         context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
-        let mut needs_redraw = false;
+        let mut redrawn_windows: HashSet<WindowId> = HashSet::new();
         if self
             .timers
             .stream_flush_at
             .is_some_and(|deadline| now >= deadline)
         {
             self.timers.stream_flush_at = None;
-            if let Some(window) = windows.get_mut(&WindowId::PRIMARY)
-                && self
-                    .flush_pending_stream_deltas(WindowId::PRIMARY, window.document.context_mut())
-                    .is_ok()
-            {
-                needs_redraw = true;
+            let win_ids: Vec<WindowId> = windows.keys().copied().collect();
+            for win_id in win_ids {
+                if let Some(window) = windows.get_mut(&win_id)
+                    && self
+                        .flush_pending_stream_deltas(win_id, window.document.context_mut())
+                        .is_ok()
+                {
+                    redrawn_windows.insert(win_id);
+                }
             }
         }
         if self
@@ -2353,7 +2381,7 @@ impl ApplicationState for LiliaDesktopApp {
                 context,
             )
         {
-            needs_redraw = true;
+            redrawn_windows.insert(WindowId::PRIMARY);
         }
         if self
             .timers
@@ -2369,12 +2397,15 @@ impl ApplicationState for LiliaDesktopApp {
         {
             self.timers.timestamp_refresh_at = Some(now + Duration::from_secs(30));
             let now_ms = current_unix_ms();
-            if let Some(window) = windows.get_mut(&WindowId::PRIMARY) {
-                let cx = window.document.context_mut();
-                if let Some(store) = self.live_store(WindowId::PRIMARY, cx) {
-                    store.shell().now_unix_ms().set(now_ms);
-                    let _ = cx.flush_reactive();
-                    needs_redraw = true;
+            let win_ids: Vec<WindowId> = windows.keys().copied().collect();
+            for win_id in win_ids {
+                if let Some(window) = windows.get_mut(&win_id) {
+                    let cx = window.document.context_mut();
+                    if let Some(store) = self.live_store(win_id, cx) {
+                        store.shell().now_unix_ms().set(now_ms);
+                        let _ = cx.flush_reactive();
+                        redrawn_windows.insert(win_id);
+                    }
                 }
             }
         }
@@ -2433,10 +2464,13 @@ impl ApplicationState for LiliaDesktopApp {
                 self.timers.browser_poll_at = None;
             }
         }
-        if needs_redraw {
-            RuntimeProgramUpdate::redraw(WindowId::PRIMARY)
-        } else {
-            RuntimeProgramUpdate::default()
+        match redrawn_windows.len() {
+            0 => RuntimeProgramUpdate::default(),
+            1 => {
+                let id = redrawn_windows.into_iter().next().expect("single redrawn window");
+                RuntimeProgramUpdate::redraw(id)
+            }
+            _ => RuntimeProgramUpdate::redraw_all(),
         }
     }
 
@@ -2547,9 +2581,14 @@ impl LiliaDesktopApp {
 fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, String) {
     match action {
         PendingConfirmAction::DeleteProject(_) => (
-            String::from("删除项目"),
-            String::from("确定从工作区移除该项目及其会话索引吗？本地磁盘文件不会被删除。"),
-            String::from("删除项目"),
+            String::from("删除工作区"),
+            String::from("确定移除该工作区吗？其中的对话将移入默认工作区，本地磁盘文件不会被删除。"),
+            String::from("删除工作区"),
+        ),
+        PendingConfirmAction::ArchiveAllProjectTasks(_) => (
+            String::from("归档全部对话"),
+            String::from("确定将该工作区下的全部活跃对话移入归档吗？"),
+            String::from("归档全部"),
         ),
         PendingConfirmAction::DeleteTask(_) => (
             String::from("删除会话"),

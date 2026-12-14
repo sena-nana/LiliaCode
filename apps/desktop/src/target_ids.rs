@@ -36,20 +36,42 @@ pub const NEW_TASK: &str = "lilia.workbench.new-task";
 pub const SIDEBAR_SEARCH_TOGGLE: &str = "lilia.workbench.sidebar.search-toggle";
 pub const SIDEBAR_SEARCH: &str = "lilia.workbench.sidebar.search";
 pub const SIDEBAR_SORT_TOGGLE: &str = "lilia.workbench.sidebar.sort-toggle";
+pub const SIDEBAR_CONTEXT_MENU: &str = "lilia.workbench.sidebar.context-menu";
+pub const SIDEBAR_CONTEXT_MENU_BACK: &str = "lilia.workbench.sidebar.context-menu.back";
 pub const PROJECT_PREFIX: &str = "lilia.project.";
 pub const PROJECT_NEW_TASK_PREFIX: &str = "lilia.project.new-task.";
 pub const PROJECT_MENU_PREFIX: &str = "lilia.project.menu.";
+pub const PROJECT_MENU_NEW_TASK_PREFIX: &str = "lilia.project.menu-new-task.";
+pub const PROJECT_SETTINGS_PREFIX: &str = "lilia.project.settings.";
+pub const PROJECT_OPEN_DIR_PREFIX: &str = "lilia.project.open-dir.";
+pub const PROJECT_ARCHIVE_ALL_PREFIX: &str = "lilia.project.archive-all.";
 pub const PROJECT_RENAME_PREFIX: &str = "lilia.project.rename.";
 pub const PROJECT_DELETE_PREFIX: &str = "lilia.project.delete.";
 pub const TASK_PREFIX: &str = "lilia.task.";
 pub const TASK_MENU_PREFIX: &str = "lilia.task.menu.";
 pub const TASK_PIN_PREFIX: &str = "lilia.task.pin.";
+pub const TASK_FORK_PREFIX: &str = "lilia.task.fork.";
+pub const TASK_COPY_ID_PREFIX: &str = "lilia.task.copy-id.";
+pub const TASK_CONTINUE_WORKSPACE_PREFIX: &str = "lilia.task.continue-workspace.";
+pub const TASK_OPEN_WINDOW_PREFIX: &str = "lilia.task.open-window.";
 pub const TASK_ARCHIVE_PREFIX: &str = "lilia.task.archive.";
 pub const TASK_QUICK_ARCHIVE_PREFIX: &str = "lilia.task.quick-archive.";
 pub const TASK_RENAME_PREFIX: &str = "lilia.task.rename.";
 pub const TASK_DELETE_PREFIX: &str = "lilia.task.delete.";
 pub const TASK_UNREAD_DOT_PREFIX: &str = "lilia.task.unread.";
 pub const TASK_STOP_PREFIX: &str = "lilia.task.stop.";
+
+pub const WORKSPACE_SETTINGS_DIALOG: &str = "lilia.dialog.workspace-settings";
+pub const WORKSPACE_SETTINGS_NAME_INPUT: &str = "lilia.dialog.workspace-settings.name";
+pub const WORKSPACE_SETTINGS_OPEN_DIR: &str = "lilia.dialog.workspace-settings.open-dir";
+pub const WORKSPACE_SETTINGS_COPY_PATH: &str = "lilia.dialog.workspace-settings.copy-path";
+pub const WORKSPACE_SETTINGS_PERMISSION_PREFIX: &str =
+    "lilia.dialog.workspace-settings.permission.";
+pub const WORKSPACE_SETTINGS_REASONING_PREFIX: &str =
+    "lilia.dialog.workspace-settings.reasoning.";
+pub const WORKSPACE_SETTINGS_PLAN_MODE: &str = "lilia.dialog.workspace-settings.plan-mode";
+pub const WORKSPACE_SETTINGS_SAVE: &str = "lilia.dialog.workspace-settings.save";
+pub const WORKSPACE_SETTINGS_CANCEL: &str = "lilia.dialog.workspace-settings.cancel";
 
 pub const STATUS_PROJECT_PICKER: &str = "lilia.status-bar.project-picker";
 pub const STATUS_PROJECT_ITEM_PREFIX: &str = "lilia.status-bar.project.";
@@ -772,6 +794,22 @@ pub fn project_menu_target_id(project_id: &str) -> String {
     format!("{PROJECT_MENU_PREFIX}{project_id}")
 }
 
+pub fn project_menu_new_task_target_id(project_id: &str) -> String {
+    format!("{PROJECT_MENU_NEW_TASK_PREFIX}{project_id}")
+}
+
+pub fn project_settings_target_id(project_id: &str) -> String {
+    format!("{PROJECT_SETTINGS_PREFIX}{project_id}")
+}
+
+pub fn project_open_dir_target_id(project_id: &str) -> String {
+    format!("{PROJECT_OPEN_DIR_PREFIX}{project_id}")
+}
+
+pub fn project_archive_all_tasks_target_id(project_id: &str) -> String {
+    format!("{PROJECT_ARCHIVE_ALL_PREFIX}{project_id}")
+}
+
 pub fn project_rename_target_id(project_id: &str) -> String {
     format!("{PROJECT_RENAME_PREFIX}{project_id}")
 }
@@ -788,6 +826,22 @@ pub fn task_pin_target_id(task_id: &str) -> String {
     format!("{TASK_PIN_PREFIX}{task_id}")
 }
 
+pub fn task_fork_target_id(task_id: &str) -> String {
+    format!("{TASK_FORK_PREFIX}{task_id}")
+}
+
+pub fn task_copy_id_target_id(task_id: &str) -> String {
+    format!("{TASK_COPY_ID_PREFIX}{task_id}")
+}
+
+pub fn task_continue_workspace_target_id(task_id: &str) -> String {
+    format!("{TASK_CONTINUE_WORKSPACE_PREFIX}{task_id}")
+}
+
+pub fn task_open_window_target_id(task_id: &str) -> String {
+    format!("{TASK_OPEN_WINDOW_PREFIX}{task_id}")
+}
+
 pub fn task_archive_target_id(task_id: &str) -> String {
     format!("{TASK_ARCHIVE_PREFIX}{task_id}")
 }
@@ -802,6 +856,16 @@ pub fn task_rename_target_id(task_id: &str) -> String {
 
 pub fn task_delete_target_id(task_id: &str) -> String {
     format!("{TASK_DELETE_PREFIX}{task_id}")
+}
+
+pub fn workspace_settings_permission_target_id(mode: &str) -> String {
+    let key = if mode.is_empty() { "default" } else { mode };
+    format!("{WORKSPACE_SETTINGS_PERMISSION_PREFIX}{key}")
+}
+
+pub fn workspace_settings_reasoning_target_id(effort: &str) -> String {
+    let key = if effort.is_empty() { "default" } else { effort };
+    format!("{WORKSPACE_SETTINGS_REASONING_PREFIX}{key}")
 }
 
 pub fn status_project_item_target_id(project_id: &str) -> String {

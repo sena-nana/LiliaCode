@@ -2230,7 +2230,7 @@ pub(super) fn read_workspace_image_payload(
     Ok((mtime_nanos, content_hash, width, height, rgba.into_raw()))
 }
 
-pub(super) fn reveal_path_in_system_file_manager(path: &Path) -> Result<(), String> {
+pub(in crate::app) fn reveal_path_in_system_file_manager(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let mut cmd = std::process::Command::new("explorer.exe");

@@ -2,21 +2,23 @@ use std::sync::Arc;
 
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    EntityRef, IntoView, Store, StorePath, button, callout, dynamic, when, widget,
+    EntityRef, IntoView, Store, StorePath, button, callout, dynamic, segmented_option, when,
+    widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Checkbox, Dialog, DialogToggled, DiffHunk, DiffLayout, DiffReviewActions,
-    DiffView, IconButton, JustifySpec, LengthSpec, MarkdownBlock, NativeMarkdown, NodeStyle,
-    ScrollAxes, ScrollView, SemanticColorRole, Spinner, Stack, StatusTone, Text, ToggleChanged,
-    WhiteSpaceSpec,
+    Activate, AlignSpec, Button, Checkbox, ControlSize, Dialog, DialogToggled, DiffHunk,
+    DiffLayout, DiffReviewActions, DiffView, IconButton, JustifySpec, LengthSpec, MarkdownBlock,
+    NativeMarkdown, NodeStyle, ScrollAxes, ScrollView, SegmentedOptionChosen, SemanticColorRole,
+    Spinner, Stack, StatusTone, Text, TextChanged, TextInput, ToggleChanged, WhiteSpaceSpec,
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TypeRole, type_scale};
 use nana_ui::{ButtonKind, DialogSize};
 
-use crate::messages::{CodingMsg, ConversationMsg, DesktopMessage};
+use crate::messages::{CodingMsg, ConversationMsg, DesktopMessage, ShellMsg};
+use crate::panels::{horizontal_scroll_strip, single_line_segmented, truncating_text};
 use crate::store::{
-    ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, SubagentsStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, ShellStoreStoreFields,
+    SubagentsStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 use crate::target_ids;
 
@@ -591,5 +593,240 @@ pub(super) fn build_artifact_preview_dialog(
                 }
             }),
         target_ids::ARTIFACT_PREVIEW_DIALOG,
+    )
+}
+
+pub(super) fn build_workspace_settings_dialog(
+    store: Store<WorkbenchStore>,
+    dialog_ref: EntityRef<Dialog>,
+) -> impl IntoView {
+    let shell = store.shell();
+
+    let field_label = |label: &'static str| {
+        widget(
+            Text::new(label)
+                .role(TypeRole::Meta)
+                .color(SemanticColorRole::Muted),
+        )
+    };
+
+    let name_input = target_ids::bind_target(
+        widget(TextInput::new("").placeholder("输入工作区显示名称"))
+            .value(move || shell.workspace_settings_name().get())
+            .on_cx(|_, ev: &TextChanged, cx| {
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::SetWorkspaceSettingsName(
+                    ev.value.to_string(),
+                )));
+            }),
+        target_ids::WORKSPACE_SETTINGS_NAME_INPUT,
+    );
+
+    let path_row = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .padding_step(SpacingStep::Md, SpacingStep::Xs)
+            .align(AlignSpec::Center)
+            .surface(SemanticColorRole::Subtle)
+            .border(SemanticColorRole::BorderSoft, HAIRLINE)
+            .radius(RadiusTier::Sm)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Stack::row(0.0)
+                .grow(1.0)
+                .shrink(1.0)
+                .width(LengthSpec::Px(0.0))
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children(truncating_text(move || {
+            let path = shell.workspace_settings_path().get();
+            if path.trim().is_empty() {
+                String::from("未绑定本地目录")
+            } else {
+                path
+            }
+        })),
+        target_ids::bind_target(
+            widget(
+                Button::new("打开目录")
+                    .kind(ButtonKind::Subtle)
+                    .size(ControlSize::Small),
+            )
+            .on_cx(move |_, _: &Activate, cx| {
+                let pid = shell.workspace_settings_project_id().get_untracked();
+                if !pid.is_empty() {
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        ShellMsg::OpenProjectDirectory(pid),
+                    ));
+                }
+            }),
+            target_ids::WORKSPACE_SETTINGS_OPEN_DIR,
+        ),
+        target_ids::bind_target(
+            widget(
+                Button::new("复制路径")
+                    .kind(ButtonKind::Subtle)
+                    .size(ControlSize::Small),
+            )
+            .on_cx(move |_, _: &Activate, cx| {
+                let pid = shell.workspace_settings_project_id().get_untracked();
+                if !pid.is_empty() {
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::CopyProjectPath(pid)));
+                }
+            }),
+            target_ids::WORKSPACE_SETTINGS_COPY_PATH,
+        ),
+    ));
+
+    let permission_modes: &[(&str, &str)] = &[
+        ("", "跟随默认"),
+        ("ask", "默认询问"),
+        ("full", "自动编辑"),
+        ("read_only", "只读"),
+        ("bypass", "跳过确认"),
+    ];
+    let permission_segmented = widget(horizontal_scroll_strip("新对话默认权限模式")).children(
+        single_line_segmented("新对话默认权限模式").with(move |seg| {
+            for &(mode_key, label) in permission_modes {
+                let key_sel = mode_key.to_owned();
+                let key_act = mode_key.to_owned();
+                seg.add(target_ids::bind_target(
+                    segmented_option(label)
+                        .selected(move || shell.workspace_settings_permission_mode().get() == key_sel)
+                        .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                ShellMsg::SetWorkspaceSettingsPermissionMode(key_act.clone()),
+                            ));
+                        }),
+                    target_ids::workspace_settings_permission_target_id(mode_key),
+                ));
+            }
+        }),
+    );
+
+    let reasoning_efforts: &[(&str, &str)] = &[
+        ("", "跟随默认"),
+        ("auto", "自动"),
+        ("low", "低"),
+        ("medium", "中"),
+        ("high", "高"),
+    ];
+    let reasoning_segmented = widget(horizontal_scroll_strip("新对话默认推理强度")).children(
+        single_line_segmented("新对话默认推理强度").with(move |seg| {
+            for &(effort_key, label) in reasoning_efforts {
+                let key_sel = effort_key.to_owned();
+                let key_act = effort_key.to_owned();
+                seg.add(target_ids::bind_target(
+                    segmented_option(label)
+                        .selected(move || shell.workspace_settings_reasoning_effort().get() == key_sel)
+                        .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(DesktopMessage::from(
+                                ShellMsg::SetWorkspaceSettingsReasoningEffort(key_act.clone()),
+                            ));
+                        }),
+                    target_ids::workspace_settings_reasoning_target_id(effort_key),
+                ));
+            }
+        }),
+    );
+
+    let plan_mode_check = target_ids::bind_target(
+        widget(Checkbox::new("新对话默认开启计划模式", false))
+            .checked(move || shell.workspace_settings_plan_mode().get())
+            .on_cx(|_, ev: &ToggleChanged, cx| {
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::SetWorkspaceSettingsPlanMode(
+                    ev.checked,
+                )));
+            }),
+        target_ids::WORKSPACE_SETTINGS_PLAN_MODE,
+    );
+
+    let body = widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Xs)
+                .width(LengthSpec::Fill)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((field_label("工作区名称"), name_input)),
+        widget(
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Xs)
+                .width(LengthSpec::Fill)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((field_label("工作区目录"), path_row)),
+        widget(
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Xs)
+                .width(LengthSpec::Fill)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((field_label("新对话默认权限模式"), permission_segmented)),
+        widget(
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Xs)
+                .width(LengthSpec::Fill)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((field_label("新对话默认推理强度"), reasoning_segmented)),
+        plan_mode_check,
+    ));
+
+    target_ids::bind_target(
+        widget(Dialog::new("工作区设置").size(DialogSize::Medium))
+            .entity_ref(dialog_ref)
+            .open(move || shell.workspace_settings_open().get())
+            .body(body)
+            .close_action(widget(IconButton::tool(tabler::X, "关闭")).on_cx(
+                |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::CloseWorkspaceSettings));
+                },
+            ))
+            .footer(
+                widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingRole::Buttons)
+                        .justify(JustifySpec::End)
+                        .align(AlignSpec::Center)
+                        .width(LengthSpec::Fill),
+                )
+                .children((
+                    target_ids::bind_target(
+                        button("取消").kind(ButtonKind::Ghost).on_cx(
+                            |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    ShellMsg::CloseWorkspaceSettings,
+                                ));
+                            },
+                        ),
+                        target_ids::WORKSPACE_SETTINGS_CANCEL,
+                    ),
+                    target_ids::bind_target(
+                        button("保存").kind(ButtonKind::Primary).on_cx(
+                            |_, _: &Activate, cx| {
+                                cx.dispatch_program_all(DesktopMessage::from(
+                                    ShellMsg::SaveWorkspaceSettings,
+                                ));
+                            },
+                        ),
+                        target_ids::WORKSPACE_SETTINGS_SAVE,
+                    ),
+                )),
+            )
+            .on_cx(move |_, toggled: &DialogToggled, cx| {
+                if !toggled.open && shell.workspace_settings_open().get_untracked() {
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::CloseWorkspaceSettings));
+                }
+            }),
+        target_ids::WORKSPACE_SETTINGS_DIALOG,
     )
 }

@@ -14147,3 +14147,489 @@ fn sidebar_hides_archived_header_folder_buttons_and_task_leading_icons() {
             .collect();
     assert!(!search_row_labels.iter().any(|l| l.contains("Archived")));
 }
+
+#[test]
+fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
+    use nana_ui::runtime::{ActionMenuItem, Entity, SidebarRow};
+
+    use crate::{DesktopMessage, PendingConfirmAction, ShellMsg};
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let proj_a_dir = home.path().join("alpha-ws");
+    let proj_b_dir = home.path().join("beta-ws");
+    std::fs::create_dir_all(&proj_a_dir).expect("mkdir a");
+    std::fs::create_dir_all(&proj_b_dir).expect("mkdir b");
+
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let proj_a = runtime
+        .create_project("Alpha", Some(proj_a_dir.to_str().unwrap()))
+        .expect("create proj a");
+    let proj_b = runtime
+        .create_project("Beta", Some(proj_b_dir.to_str().unwrap()))
+        .expect("create proj b");
+    let task_1 = runtime
+        .create_task(Some(&proj_a.id), "First Conversation")
+        .expect("create task 1");
+    let _ = runtime
+        .ensure_task_session(&task_1.id)
+        .expect("bind session 1");
+    let task_2 = runtime
+        .create_task(Some(&proj_a.id), "Second Conversation")
+        .expect("create task 2");
+    let _ = runtime
+        .ensure_task_session(&task_2.id)
+        .expect("bind session 2");
+    let default_task = runtime
+        .create_task(
+            Some(&lilia_harness::default_workspace_project_id()),
+            "Default Workspace Conversation",
+        )
+        .expect("create default task");
+
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9801).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    let settle_doc = |app: &mut LiliaDesktopApp,
+                      doc: &mut RuntimeDocument,
+                      shaper: &mut NanaTextShaper| {
+        for _ in 0..3 {
+            let msgs = doc.context_mut().take_program_messages();
+            for raw in msgs {
+                if let Ok(msg) = raw.downcast::<DesktopMessage>() {
+                    app.process_desktop_message(WindowId::PRIMARY, doc.context_mut(), None, *msg)
+                        .expect("process queued message");
+                }
+            }
+            doc.context_mut().flush_reactive().expect("flush");
+            doc.flush(viewport, shaper).expect("layout");
+        }
+    };
+    settle_doc(&mut app, &mut document, &mut shaper);
+
+    // 1. Open project context menu for Alpha: verify all expected items and keep_tools state.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::OpenSidebarContextMenu {
+            kind: crate::store::SidebarMenuKind::Project,
+            target_id: proj_a.id.as_str().to_owned(),
+            anchor: Some((88.0, 140.0)),
+        }),
+    )
+    .expect("open project menu");
+    settle_doc(&mut app, &mut document, &mut shaper);
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let shell = session.store.shell();
+        assert_eq!(
+            shell.sidebar_menu_kind().get_untracked(),
+            crate::store::SidebarMenuKind::Project
+        );
+        assert_eq!(
+            shell.sidebar_menu_target_id().get_untracked(),
+            proj_a.id.as_str()
+        );
+        let menu_open = document
+            .context()
+            .read(session.sidebar_context_menu, |m| m.open)
+            .expect("read menu");
+        assert!(menu_open);
+
+        let mounted_targets = session.targets.mounted_targets(document.context().world());
+        for expected in [
+            crate::target_ids::project_menu_new_task_target_id(proj_a.id.as_str()),
+            crate::target_ids::project_pin_target_id(proj_a.id.as_str()),
+            crate::target_ids::project_rename_target_id(proj_a.id.as_str()),
+            crate::target_ids::project_settings_target_id(proj_a.id.as_str()),
+            crate::target_ids::project_open_dir_target_id(proj_a.id.as_str()),
+            crate::target_ids::project_archive_all_tasks_target_id(proj_a.id.as_str()),
+            crate::target_ids::project_delete_target_id(proj_a.id.as_str()),
+        ] {
+            assert!(
+                mounted_targets.contains(&expected),
+                "project menu missing expected target `{expected}`"
+            );
+        }
+
+        let proj_node = session
+            .targets
+            .mounted_node_id(
+                document.context().world(),
+                &crate::target_ids::project_target_id(proj_a.id.as_str()),
+            )
+            .expect("project row mounted");
+        let keep_tools = document
+            .context()
+            .read(
+                Entity::<SidebarRow>::from_stable_id(proj_node),
+                |row| row.keep_tools,
+            )
+            .expect("read project row");
+        assert!(keep_tools, "open project menu must keep row tools visible");
+    }
+
+    // 2. Default workspace project menu must omit Delete while keeping New Chat / Pin / Rename / Settings / Open Dir / Archive All.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::OpenSidebarContextMenu {
+            kind: crate::store::SidebarMenuKind::Project,
+            target_id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
+            anchor: Some((88.0, 96.0)),
+        }),
+    )
+    .expect("open default workspace menu");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let mounted_targets = session.targets.mounted_targets(document.context().world());
+        assert!(
+            !mounted_targets.contains(&crate::target_ids::project_delete_target_id(
+                lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+            )),
+            "default workspace menu must not expose delete"
+        );
+        assert!(mounted_targets.contains(&crate::target_ids::project_settings_target_id(
+            lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+        )));
+        assert!(mounted_targets.contains(&crate::target_ids::project_open_dir_target_id(
+            lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+        )));
+        assert!(
+            mounted_targets.contains(&crate::target_ids::project_archive_all_tasks_target_id(
+                lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+            ))
+        );
+    }
+
+    // 3. Workspace settings dialog saves name & defaults, and new tasks inherit them.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::OpenWorkspaceSettings(
+            proj_a.id.as_str().to_owned(),
+        )),
+    )
+    .expect("open workspace settings");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let shell = session.store.shell();
+        assert!(shell.workspace_settings_open().get_untracked());
+        assert_eq!(shell.workspace_settings_name().get_untracked(), "Alpha");
+    }
+    for msg in [
+        ShellMsg::SetWorkspaceSettingsName(String::from("Alpha Studio")),
+        ShellMsg::SetWorkspaceSettingsPermissionMode(String::from("full")),
+        ShellMsg::SetWorkspaceSettingsReasoningEffort(String::from("high")),
+        ShellMsg::SetWorkspaceSettingsPlanMode(true),
+        ShellMsg::SaveWorkspaceSettings,
+    ] {
+        app.process_desktop_message(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            DesktopMessage::from(msg),
+        )
+        .expect("update and save workspace settings");
+    }
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(
+            !session
+                .store
+                .shell()
+                .workspace_settings_open()
+                .get_untracked()
+        );
+        let guard = app.harness_read();
+        let saved_proj = guard
+            .product_store()
+            .get_project(&proj_a.id)
+            .expect("reload project");
+        assert_eq!(saved_proj.name, "Alpha Studio");
+        assert_eq!(
+            saved_proj
+                .settings
+                .values
+                .get("default_permission_mode")
+                .map(String::as_str),
+            Some("full")
+        );
+        assert_eq!(
+            saved_proj
+                .settings
+                .values
+                .get("default_reasoning_effort")
+                .map(String::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            saved_proj
+                .settings
+                .values
+                .get("default_plan_mode")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::NewTaskInProject(proj_a.id.as_str().to_owned())),
+    )
+    .expect("create task in configured workspace");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let created_tid = session.store.shell().active_task_id().get_untracked();
+        let parsed_tid = lilia_harness::TaskId::new(&created_tid).expect("task id");
+        let guard = app.harness_read();
+        assert_eq!(
+            guard.task_lilia_permission_mode(&parsed_tid),
+            lilia_harness::LiliaPermissionMode::AutoEdit
+        );
+        assert_eq!(
+            guard.task_reasoning_effort(&parsed_tid),
+            lilia_harness::ReasoningEffort::High
+        );
+        assert!(guard.is_task_plan_mode(&parsed_tid));
+    }
+
+    // 4. Task context menu on non-active task_1: verify items, Copy ID, Fork, Continue in another workspace, Archive All, Open in New Window.
+    let tid1 = task_1.id.as_str().to_owned();
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::OpenSidebarContextMenu {
+            kind: crate::store::SidebarMenuKind::Task,
+            target_id: tid1.clone(),
+            anchor: Some((96.0, 210.0)),
+        }),
+    )
+    .expect("open task menu");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let mounted_targets = session.targets.mounted_targets(document.context().world());
+        for expected in [
+            crate::target_ids::task_pin_target_id(&tid1),
+            crate::target_ids::task_rename_target_id(&tid1),
+            crate::target_ids::task_fork_target_id(&tid1),
+            crate::target_ids::task_continue_workspace_target_id(&tid1),
+            crate::target_ids::task_open_window_target_id(&tid1),
+            crate::target_ids::task_copy_id_target_id(&tid1),
+            crate::target_ids::task_archive_target_id(&tid1),
+            crate::target_ids::task_delete_target_id(&tid1),
+        ] {
+            assert!(
+                mounted_targets.contains(&expected),
+                "task menu missing expected target `{expected}`"
+            );
+        }
+
+        // Click "在另一个工作区继续" (keep_open = true): stays open and shows back + target workspaces.
+        let continue_node = session
+            .targets
+            .mounted_node_id(
+                document.context().world(),
+                &crate::target_ids::task_continue_workspace_target_id(&tid1),
+            )
+            .expect("continue item mounted");
+        document
+            .context_mut()
+            .activate_action_menu_item(Entity::<ActionMenuItem>::from_stable_id(continue_node))
+            .expect("activate continue-workspace");
+    }
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert_eq!(
+            session.store.shell().sidebar_menu_subview().get_untracked(),
+            "continue-workspace"
+        );
+        let menu_open = document
+            .context()
+            .read(session.sidebar_context_menu, |m| m.open)
+            .expect("read menu");
+        assert!(menu_open, "keep_open subview item must keep menu open");
+        let mounted_targets = session.targets.mounted_targets(document.context().world());
+        assert!(mounted_targets.contains(crate::target_ids::SIDEBAR_CONTEXT_MENU_BACK));
+        assert!(mounted_targets.contains(&crate::target_ids::task_move_project_target_id(
+            &tid1,
+            proj_b.id.as_str()
+        )));
+
+        // Activate "返回" -> back to root menu, still open.
+        let back_node = session
+            .targets
+            .mounted_node_id(
+                document.context().world(),
+                crate::target_ids::SIDEBAR_CONTEXT_MENU_BACK,
+            )
+            .expect("back item mounted");
+        document
+            .context_mut()
+            .activate_action_menu_item(Entity::<ActionMenuItem>::from_stable_id(back_node))
+            .expect("activate back");
+    }
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert_eq!(
+            session.store.shell().sidebar_menu_subview().get_untracked(),
+            ""
+        );
+        let menu_open = document
+            .context()
+            .read(session.sidebar_context_menu, |m| m.open)
+            .expect("read menu");
+        assert!(menu_open);
+    }
+
+    // Copy Task ID writes exact task_1 id to clipboard.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::CopyTaskId(tid1.clone())),
+    )
+    .expect("copy task id");
+    let copied = nana_ui_platform::read_shared_clipboard(&crate::clipboard::host())
+        .expect("read clipboard");
+    assert_eq!(copied.as_deref(), Some(tid1.as_str()));
+
+    // Fork non-active task_1 creates a fork and selects it.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ForkTask(tid1.clone())),
+    )
+    .expect("fork non-active task");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let active_tid = session.store.shell().active_task_id().get_untracked();
+        assert_ne!(active_tid, tid1);
+        let forked_row = session
+            .store
+            .shell()
+            .tasks()
+            .get_untracked()
+            .into_iter()
+            .find(|t| t.id == active_tid)
+            .expect("forked task present");
+        assert_eq!(forked_row.title, "First Conversation (Fork)");
+        assert_eq!(forked_row.project_id, proj_a.id.as_str());
+    }
+
+    // Continue task_1 in Beta workspace moves & activates it.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ContinueTaskInProject {
+            task_id: tid1.clone(),
+            project_id: proj_b.id.as_str().to_owned(),
+        }),
+    )
+    .expect("continue task in beta");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert_eq!(
+            session.store.shell().active_project_id().get_untracked(),
+            proj_b.id.as_str()
+        );
+        assert_eq!(
+            session.store.shell().active_task_id().get_untracked(),
+            tid1
+        );
+    }
+
+    // Archive all conversations in Alpha Studio archives Alpha's remaining tasks without touching Beta or Default.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::RequestConfirm(
+            PendingConfirmAction::ArchiveAllProjectTasks(proj_a.id.as_str().to_owned()),
+        )),
+    )
+    .expect("request archive all");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ConfirmPendingAction),
+    )
+    .expect("confirm archive all");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let archived = session.store.shell().archived_task_ids().get_untracked();
+        assert!(archived.contains(&task_2.id.as_str().to_owned()));
+        assert!(!archived.contains(&tid1));
+        assert!(!archived.contains(&default_task.id.as_str().to_owned()));
+    }
+
+    // Open task_1 in new window emits WindowCommand::Open, mounts directly onto (proj_b, tid1), and re-focuses on repeat.
+    let cmds = app
+        .process_desktop_message(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            DesktopMessage::from(ShellMsg::OpenTaskInNewWindow(tid1.clone())),
+        )
+        .expect("open task in new window");
+    let new_win_id = cmds
+        .iter()
+        .find_map(|cmd| match cmd {
+            nana_ui_platform::host::WindowCommand::Open { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("expected WindowCommand::Open");
+    assert_ne!(new_win_id, WindowId::PRIMARY);
+
+    let doc2_id = DocumentId::new(9802).expect("doc2 id");
+    let mut doc2 = RuntimeDocument::new(doc2_id);
+    app.mount_window(new_win_id, doc2.context_mut(), doc2_id)
+        .expect("mount dedicated window");
+    {
+        let sec_session = app.window_session(new_win_id).expect("secondary session");
+        assert_eq!(
+            sec_session.store.shell().active_project_id().get_untracked(),
+            proj_b.id.as_str()
+        );
+        assert_eq!(
+            sec_session.store.shell().active_task_id().get_untracked(),
+            tid1
+        );
+    }
+    let repeat_cmds = app
+        .process_desktop_message(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            DesktopMessage::from(ShellMsg::OpenTaskInNewWindow(tid1.clone())),
+        )
+        .expect("re-focus existing window");
+    assert_eq!(
+        repeat_cmds,
+        vec![nana_ui_platform::host::WindowCommand::Focus(new_win_id)]
+    );
+}

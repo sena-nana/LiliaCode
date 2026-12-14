@@ -330,6 +330,7 @@ impl LiliaDesktopApp {
                 self.handle_task_selection_loaded(window_id, cx, context, *payload)?;
             }
             ShellMsg::ViewportResized { width, height } => {
+                let _ = self.close_sidebar_context_menu(window_id, cx);
                 self.set_viewport_size(width, height);
                 self.sync_browser_viewport_to_panel_size(window_id, cx, context);
                 self.sync_window_toast(window_id, cx)?;
@@ -455,6 +456,88 @@ impl LiliaDesktopApp {
                     cx.flush_reactive()?;
                 }
             }
+            ShellMsg::OpenSidebarContextMenu {
+                kind,
+                target_id,
+                anchor,
+            } => {
+                self.open_sidebar_context_menu(window_id, cx, kind, &target_id, anchor)?;
+            }
+            ShellMsg::SetSidebarContextMenuSubview(subview) => {
+                self.set_sidebar_context_menu_subview(window_id, cx, &subview)?;
+            }
+            ShellMsg::CloseSidebarContextMenu => {
+                self.close_sidebar_context_menu(window_id, cx)?;
+            }
+            ShellMsg::MarkSidebarContextMenuClosed => {
+                self.mark_sidebar_context_menu_closed(window_id, cx)?;
+            }
+            ShellMsg::OpenWorkspaceSettings(project_id) => {
+                self.open_workspace_settings(window_id, cx, &project_id)?;
+            }
+            ShellMsg::CloseWorkspaceSettings => {
+                self.close_workspace_settings(window_id, cx)?;
+            }
+            ShellMsg::SetWorkspaceSettingsName(name) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.shell().workspace_settings_name().set(name);
+                    cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::SetWorkspaceSettingsPermissionMode(mode) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .shell()
+                        .workspace_settings_permission_mode()
+                        .set(mode);
+                    cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::SetWorkspaceSettingsReasoningEffort(effort) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .shell()
+                        .workspace_settings_reasoning_effort()
+                        .set(effort);
+                    cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::SetWorkspaceSettingsPlanMode(enabled) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .shell()
+                        .workspace_settings_plan_mode()
+                        .set(enabled);
+                    cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::SaveWorkspaceSettings => {
+                self.save_workspace_settings(window_id, cx)?;
+            }
+            ShellMsg::OpenProjectDirectory(project_id) => {
+                self.open_project_directory(window_id, cx, &project_id)?;
+            }
+            ShellMsg::CopyProjectPath(project_id) => {
+                self.copy_project_path(window_id, cx, &project_id)?;
+            }
+            ShellMsg::ForkTask(task_id) => {
+                self.fork_task_by_id(window_id, cx, &task_id, None)?;
+            }
+            ShellMsg::CopyTaskId(task_id) => {
+                self.copy_task_id(window_id, cx, &task_id)?;
+            }
+            ShellMsg::ContinueTaskInProject {
+                task_id,
+                project_id,
+            } => {
+                self.continue_task_in_project(window_id, cx, &task_id, &project_id)?;
+            }
+            ShellMsg::OpenTaskInNewWindow(task_id) => {
+                window_commands = self.open_task_in_new_window(window_id, cx, &task_id)?;
+            }
         }
         Ok(window_commands)
     }
@@ -491,6 +574,7 @@ impl LiliaDesktopApp {
             let conv = session.store.conversation();
             let tools = session.store.tools();
             let other_modal = shell.confirm_open().get_untracked()
+                || shell.workspace_settings_open().get_untracked()
                 || tools.browser().browser_image_preview_open().get_untracked()
                 || conv.overlays().markdown_lightbox_open().get_untracked()
                 || conv.overlays().artifact_preview_open().get_untracked()
@@ -729,11 +813,53 @@ impl LiliaDesktopApp {
         let title = format!("Task #{seq}");
         let created_task = self.harness_read().create_task(Some(&project.id), &title)?;
         let _ = self.harness_read().ensure_task_session(&created_task.id)?;
+        self.apply_project_defaults_to_task(&project, &created_task.id);
         Ok((
             project.id.as_str().to_owned(),
             created_task.id.as_str().to_owned(),
             title,
         ))
+    }
+
+    pub(in crate::app) fn apply_project_defaults_to_task(
+        &self,
+        project: &Project,
+        task_id: &TaskId,
+    ) {
+        let guard = self.harness_read();
+        if let Some(mode_key) = project
+            .settings
+            .values
+            .get("default_permission_mode")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            let _ = guard
+                .set_task_lilia_permission_mode(task_id, crate::store::parse_lilia_permission_mode(mode_key));
+        }
+        if let Some(effort_key) = project
+            .settings
+            .values
+            .get("default_reasoning_effort")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            let effort = match effort_key.trim().to_ascii_lowercase().as_str() {
+                "low" => ReasoningEffort::Low,
+                "medium" => ReasoningEffort::Medium,
+                "high" => ReasoningEffort::High,
+                _ => ReasoningEffort::Auto,
+            };
+            let _ = guard.set_task_reasoning_effort(task_id, effort);
+        }
+        if project
+            .settings
+            .values
+            .get("default_plan_mode")
+            .is_some_and(|v| v == "true")
+        {
+            let _ = guard.set_task_plan_mode(task_id, true);
+        }
     }
 
     pub(super) fn resolve_existing_project(
@@ -754,18 +880,27 @@ impl LiliaDesktopApp {
         }
     }
 
-    pub(in crate::app) fn build_initial_store_inner(
+    pub(in crate::app) fn build_initial_store_for_selection(
         &self,
         defer_heavy_io: bool,
+        initial_selection: Option<(&str, &str)>,
     ) -> Result<WorkbenchStore, DesktopError> {
         let guard = self.harness_read();
         let projects = guard.list_projects()?;
         let tasks = guard.list_tasks()?;
         let layout_prefs = self.persistence.layout_prefs();
-        let preferred_project = (!layout_prefs.active_project_id.is_empty())
-            .then_some(layout_prefs.active_project_id.as_str());
-        let preferred_task = (!layout_prefs.active_task_id.is_empty())
-            .then_some(layout_prefs.active_task_id.as_str());
+        let (preferred_project, preferred_task) = match initial_selection {
+            Some((proj, task)) => (
+                (!proj.is_empty()).then_some(proj),
+                (!task.is_empty()).then_some(task),
+            ),
+            None => (
+                (!layout_prefs.active_project_id.is_empty())
+                    .then_some(layout_prefs.active_project_id.as_str()),
+                (!layout_prefs.active_task_id.is_empty())
+                    .then_some(layout_prefs.active_task_id.as_str()),
+            ),
+        };
         let ResolvedSelection {
             project_id: active_project_id,
             task_id: active_task_id,

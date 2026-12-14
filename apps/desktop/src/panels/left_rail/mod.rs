@@ -1,5 +1,8 @@
+mod context_menu;
 mod task_row;
 mod workspace_tree;
+
+pub use context_menu::build_sidebar_context_menu;
 
 use std::sync::{Arc, Mutex};
 
@@ -12,21 +15,22 @@ use nana_ui::runtime::view::{
     watch_effect, when, widget,
 };
 use nana_ui::runtime::{
-    ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, Entity, IconButton,
-    LengthSpec, PointerHoverChanged, PopoverPlacement, RowToolsRest, SemanticColorRole,
-    SettingsBack, SettingsSidebar, SettingsTabSelected, SidebarFrame, SidebarRow, SidebarRowIcon,
+    ActionId, Activate, AlignSpec, ControlSize, Entity, IconButton, LengthSpec,
+    PointerHoverChanged, RowToolsRest, SecondaryPress, SemanticColorRole, SettingsBack,
+    SettingsSidebar, SettingsTabSelected, SidebarFrame, SidebarRow, SidebarRowIcon,
     SidebarRowState, SidebarRowTone, Spinner, StableNodeId, Stack, Text, sidebar_row_depth_inset,
     sidebar_row_tool_button,
 };
 use nana_ui::theme::{RadiusTier, SpacingRole, SpacingStep, TypeRole, space, type_scale};
 
 use crate::actions::ACTION_NEW_TASK;
-use crate::messages::{ConversationMsg, PendingConfirmAction, SettingsMsg, ShellMsg};
+use crate::messages::{ConversationMsg, SettingsMsg, ShellMsg};
 use crate::panels::settings::{settings_model, settings_section_from_tab_id, settings_state_for};
 use crate::store::{
     ConversationStoreStoreFields, InteractionsStoreStoreFields, LiveStreamStoreStoreFields,
-    ProjectRow, ProjectRowStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields, TaskRow,
-    TaskRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    ProjectRow, ProjectRowStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
+    SidebarMenuKind, TaskRow, TaskRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab,
 };
 use crate::target_ids::{self, TargetRegistry, bind_target};
 use crate::view::DesktopDispatcher;

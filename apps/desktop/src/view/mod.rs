@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use nana_ui::runtime::view::{Store, StorePath, entity_ref, provide, store, widget, with_refs};
 use nana_ui::runtime::{
-    AppContext, Breadcrumb, BreadcrumbItem, BreadcrumbTone, CommandPalette, ConfirmDialog,
-    DesktopShell, Dialog, DocumentId, Drawer, Entity, FrameworkError, ImageViewer, LanguageTag,
-    LayoutBox, LengthSpec, MountedView, NodeStyle, OverlayChanged, OverlayClosing, OverlayHost,
-    PanelInsets, PopoverAlignment, PositionSpec, Stack, TITLE_BAR_HEIGHT, ToastStack, ToastTone,
-    WorkspaceModel, WorkspaceMutation,
+    AnchoredActionMenu, AppContext, Breadcrumb, BreadcrumbItem, BreadcrumbTone, CommandPalette,
+    ConfirmDialog, DesktopShell, Dialog, DocumentId, Drawer, Entity, FrameworkError, ImageViewer,
+    LanguageTag, LayoutBox, LengthSpec, MountedView, NodeStyle, OverlayChanged, OverlayClosing,
+    OverlayHost, PanelInsets, PopoverAlignment, PositionSpec, Stack, TITLE_BAR_HEIGHT, ToastStack,
+    ToastTone, WorkspaceModel, WorkspaceMutation,
 };
 use nana_ui::theme::space;
 use nana_ui::{RegionId, RegionRole, RegionState, WorkspaceLayout};
@@ -19,7 +19,7 @@ pub use crate::messages::{
     CodingMsg, ConversationMsg, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg,
     TerminalBrowserMsg,
 };
-use crate::panels::{build_center_stage, build_left_rail};
+use crate::panels::{build_center_stage, build_left_rail, left_rail::build_sidebar_context_menu};
 use crate::store::{
     BrowserStoreStoreFields, ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields,
     SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
@@ -103,6 +103,8 @@ pub struct MountedWorkbenchHandles {
     pub checkpoint_restore_dialog: Entity<Dialog>,
     pub subagent_worktree_diff_dialog: Entity<Dialog>,
     pub artifact_preview_dialog: Entity<Dialog>,
+    pub workspace_settings_dialog: Entity<Dialog>,
+    pub sidebar_context_menu: Entity<AnchoredActionMenu>,
     pub targets: crate::target_ids::TargetRegistry,
     pub dispatcher: DesktopDispatcher,
 }
@@ -270,6 +272,7 @@ pub fn mount_workbench_view_with_handles(
                     subagent_worktree_diff_dialog,
                     artifact_preview_dialog,
                     settings_editor_drawer,
+                    (workspace_settings_dialog, sidebar_context_menu),
                 ),
             ),
         ),
@@ -293,6 +296,8 @@ pub fn mount_workbench_view_with_handles(
         let subagent_worktree_diff_dialog_ref = entity_ref::<Dialog>();
         let artifact_preview_dialog_ref = entity_ref::<Dialog>();
         let settings_editor_drawer_ref = entity_ref::<Drawer>();
+        let workspace_settings_dialog_ref = entity_ref::<Dialog>();
+        let sidebar_context_menu_ref = entity_ref::<AnchoredActionMenu>();
 
         let title_leading = titlebar::build_title_leading(store, breadcrumb_ref);
         let title_trailing = titlebar::build_title_trailing(store);
@@ -319,6 +324,10 @@ pub fn mount_workbench_view_with_handles(
             dialogs::build_artifact_preview_dialog(store, artifact_preview_dialog_ref);
         let settings_editor_drawer =
             overlays::build_settings_editor_drawer(store, settings_editor_drawer_ref);
+        let workspace_settings_dialog =
+            dialogs::build_workspace_settings_dialog(store, workspace_settings_dialog_ref);
+        let sidebar_context_menu =
+            build_sidebar_context_menu(store, sidebar_context_menu_ref);
 
         let mut shell_style = NodeStyle::default();
         {
@@ -367,7 +376,9 @@ pub fn mount_workbench_view_with_handles(
         .overlay(checkpoint_restore_dialog)
         .overlay(subagent_worktree_diff_dialog)
         .overlay(artifact_preview_dialog)
-        .overlay(settings_editor_drawer);
+        .overlay(settings_editor_drawer)
+        .overlay(workspace_settings_dialog)
+        .overlay(sidebar_context_menu);
 
         let root = widget(Stack::fill_column(0.0).with_layout(|layout| {
             layout.position = PositionSpec::Relative;
@@ -393,6 +404,7 @@ pub fn mount_workbench_view_with_handles(
                         subagent_worktree_diff_dialog_ref,
                         artifact_preview_dialog_ref,
                         settings_editor_drawer_ref,
+                        (workspace_settings_dialog_ref, sidebar_context_menu_ref),
                     ),
                 ),
             ),
@@ -411,7 +423,24 @@ pub fn mount_workbench_view_with_handles(
         let subagent_worktree_diff_dialog_id = subagent_worktree_diff_dialog.stable_id();
         let artifact_preview_dialog_id = artifact_preview_dialog.stable_id();
         let settings_editor_drawer_id = settings_editor_drawer.stable_id();
+        let workspace_settings_dialog_id = workspace_settings_dialog.stable_id();
+        let sidebar_context_menu_id = sidebar_context_menu.stable_id();
         cx.on(overlay_host, move |_, closing: &OverlayClosing, view_cx| {
+            if closing.root == sidebar_context_menu_id
+                && store.shell().sidebar_menu_kind().get_untracked()
+                    != crate::store::SidebarMenuKind::None
+            {
+                view_cx.dispatch_program_all(DesktopMessage::from(
+                    ShellMsg::MarkSidebarContextMenuClosed,
+                ));
+            }
+            if closing.root == workspace_settings_dialog_id
+                && store.shell().workspace_settings_open().get_untracked()
+            {
+                view_cx.dispatch_program_all(DesktopMessage::from(
+                    ShellMsg::CloseWorkspaceSettings,
+                ));
+            }
             if closing.root == settings_editor_drawer_id
                 && store.settings().active_editor().get_untracked() != SettingsEditor::None
             {
@@ -479,6 +508,21 @@ pub fn mount_workbench_view_with_handles(
             }
         })?;
         cx.on(overlay_host, move |_, changed: &OverlayChanged, view_cx| {
+            if changed.active != Some(sidebar_context_menu_id)
+                && store.shell().sidebar_menu_kind().get_untracked()
+                    != crate::store::SidebarMenuKind::None
+            {
+                view_cx.dispatch_program_all(DesktopMessage::from(
+                    ShellMsg::MarkSidebarContextMenuClosed,
+                ));
+            }
+            if changed.active != Some(workspace_settings_dialog_id)
+                && store.shell().workspace_settings_open().get_untracked()
+            {
+                view_cx.dispatch_program_all(DesktopMessage::from(
+                    ShellMsg::CloseWorkspaceSettings,
+                ));
+            }
             if changed.active != Some(settings_editor_drawer_id)
                 && store.settings().active_editor().get_untracked() != SettingsEditor::None
             {
@@ -541,6 +585,8 @@ pub fn mount_workbench_view_with_handles(
         checkpoint_restore_dialog,
         subagent_worktree_diff_dialog,
         artifact_preview_dialog,
+        workspace_settings_dialog,
+        sidebar_context_menu,
         targets,
         dispatcher,
     })

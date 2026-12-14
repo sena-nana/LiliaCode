@@ -4912,3 +4912,316 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
         "footer model popover light vs dark must differ"
     );
 }
+
+#[test]
+fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_renders_light_and_dark() {
+    use std::time::Duration;
+
+    use nana_ui::RuntimeProgramUpdate;
+    use nana_ui::runtime::view::StorePath;
+    use nana_ui::runtime::{Entity, SemanticColorRole, SidebarRow};
+    use nana_ui_devtools::agent::Target;
+    use nana_ui_devtools::agent::pixels::pixel_stats;
+    use nana_ui_devtools::headless::{HeadlessHost, HeadlessOptions, headless_geometry};
+    use nana_ui_platform::{InputModifiers, KeyState, PointerPhase, WindowId};
+
+    use crate::store::{ShellStoreStoreFields, SidebarMenuKind, WorkbenchStoreStoreFields};
+    use crate::target_ids;
+
+    let probe = gpu_probe();
+    assert!(
+        probe.available,
+        "offscreen GPU adapter unavailable: {}",
+        probe.reason.as_deref().unwrap_or("unknown reason")
+    );
+
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    let snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
+    let mut host = HeadlessHost::<nana_ui::RuntimeApplication<IsolatedDesktopApp>>::new(
+        snapshots.gpu,
+        nana_ui::WindowDescriptor::new("LiliaCode"),
+        headless_geometry((1280.0, 800.0), 1.0),
+        HeadlessOptions::default(),
+    )
+    .expect("create headless host");
+
+    let settle_host =
+        |host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>, steps: usize| {
+            host.apply_update(RuntimeProgramUpdate::redraw(WindowId::PRIMARY));
+            host.turn_until_quiescent(Duration::from_millis(16), steps);
+            host.present(WindowId::PRIMARY);
+        };
+    let target_for =
+        |host: &HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>, target_id: &str| {
+            let program = host.program();
+            let session = program
+                .state
+                .inner
+                .window_session(WindowId::PRIMARY)
+                .expect("primary session");
+            let window = program
+                .windows
+                .get(&WindowId::PRIMARY)
+                .expect("primary window");
+            let node = session
+                .targets
+                .mounted_node_id(window.document.context().world(), target_id)
+                .unwrap_or_else(|| panic!("target `{target_id}` must be mounted"));
+            Target {
+                node: Some(node.get()),
+                ..Default::default()
+            }
+        };
+
+    settle_host(&mut host, 12);
+
+    let workspace_str = workspace.path().display().to_string();
+    let (project_id, task_id) = {
+        let program = host.program_mut();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        program
+            .state
+            .inner
+            .open_project_folder(
+                WindowId::PRIMARY,
+                window.document.context_mut(),
+                &workspace_str,
+            )
+            .expect("open project folder");
+        let pid = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .shell()
+            .active_project_id()
+            .get_untracked();
+        let window = program
+            .windows
+            .get_mut(&WindowId::PRIMARY)
+            .expect("primary window");
+        program
+            .state
+            .inner
+            .new_task_in_project(WindowId::PRIMARY, window.document.context_mut(), &pid)
+            .expect("create task");
+        let tid = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .shell()
+            .active_task_id()
+            .get_untracked();
+        (pid, tid)
+    };
+    settle_host(&mut host, 12);
+
+    let project_row_target = target_ids::project_target_id(&project_id);
+    let task_row_target = target_ids::task_target_id(&task_id);
+    let task_menu_target = target_ids::task_menu_target_id(&task_id);
+
+    // 1. Right-click project row and move pointer far outside the row: menu MUST stay open.
+    let proj_point = host
+        .target_point(WindowId::PRIMARY, &target_for(&host, &project_row_target))
+        .expect("project row point");
+    host.click_button(WindowId::PRIMARY, proj_point, 2)
+        .expect("right-click project row");
+    settle_host(&mut host, 10);
+    // Move pointer away from the sidebar row into the center canvas without clicking.
+    host.mouse(
+        WindowId::PRIMARY,
+        PointerPhase::Move,
+        (720.0, 420.0),
+        -1,
+        0,
+        InputModifiers::default(),
+    )
+    .expect("move pointer away from project row");
+    settle_host(&mut host, 10);
+
+    {
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert_eq!(
+            session.store.shell().sidebar_menu_kind().get_untracked(),
+            SidebarMenuKind::Project
+        );
+        assert_eq!(
+            session.store.shell().sidebar_menu_target_id().get_untracked(),
+            project_id
+        );
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        let menu_open = window
+            .document
+            .context()
+            .read(session.sidebar_context_menu, |m| m.open)
+            .expect("read menu");
+        assert!(
+            menu_open,
+            "project right-click menu must remain open after pointer leaves row"
+        );
+        let proj_node = session
+            .targets
+            .mounted_node_id(window.document.context().world(), &project_row_target)
+            .expect("project row node");
+        let keep_tools = window
+            .document
+            .context()
+            .read(Entity::<SidebarRow>::from_stable_id(proj_node), |r| {
+                r.keep_tools
+            })
+            .expect("read keep_tools");
+        assert!(keep_tools);
+    }
+
+    // Escape closes the open context menu cleanly.
+    host.key(
+        WindowId::PRIMARY,
+        ("Escape", "Escape"),
+        KeyState::Pressed,
+        false,
+        InputModifiers::default(),
+        None,
+    )
+    .expect("escape press");
+    host.key(
+        WindowId::PRIMARY,
+        ("Escape", "Escape"),
+        KeyState::Released,
+        false,
+        InputModifiers::default(),
+        None,
+    )
+    .expect("escape release");
+    settle_host(&mut host, 10);
+    {
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        assert_eq!(
+            session.store.shell().sidebar_menu_kind().get_untracked(),
+            SidebarMenuKind::None
+        );
+    }
+
+    // 2. Hover task row and click its `...` button, then leave row: menu MUST stay open.
+    host.hover_target(WindowId::PRIMARY, &target_for(&host, &task_row_target))
+        .expect("hover task row");
+    settle_host(&mut host, 8);
+    let dots_target = target_for(&host, &task_menu_target);
+    host.click_target(WindowId::PRIMARY, &dots_target)
+        .expect("click task ... menu trigger");
+    settle_host(&mut host, 10);
+    host.mouse(
+        WindowId::PRIMARY,
+        PointerPhase::Move,
+        (720.0, 420.0),
+        -1,
+        0,
+        InputModifiers::default(),
+    )
+    .expect("move pointer away from task row");
+    settle_host(&mut host, 10);
+    {
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        assert_eq!(
+            session.store.shell().sidebar_menu_kind().get_untracked(),
+            SidebarMenuKind::Task
+        );
+        assert!(
+            window
+                .document
+                .context()
+                .read(session.sidebar_context_menu, |m| m.open)
+                .expect("read menu"),
+            "task ... menu must remain open after pointer leaves row"
+        );
+    }
+
+    // Dismiss and verify right-clicking task row in Dark and Light themes renders cleanly and passes accessibility.
+    host.click(WindowId::PRIMARY, (720.0, 420.0))
+        .expect("click outside to dismiss menu");
+    settle_host(&mut host, 10);
+
+    let mut theme_frames = Vec::new();
+    for appearance in [
+        nana_ui::theme::ThemeAppearance::Dark,
+        nana_ui::theme::ThemeAppearance::Light,
+    ] {
+        {
+            let program = host.program_mut();
+            let window = program
+                .windows
+                .get_mut(&WindowId::PRIMARY)
+                .expect("primary window");
+            program
+                .state
+                .inner
+                .set_theme(WindowId::PRIMARY, window.document.context_mut(), appearance)
+                .expect("set theme");
+        }
+        settle_host(&mut host, 10);
+
+        let task_point = host
+            .target_point(WindowId::PRIMARY, &target_for(&host, &task_row_target))
+            .expect("task row point");
+        host.click_button(WindowId::PRIMARY, task_point, 2)
+            .expect("right-click task row");
+        settle_host(&mut host, 10);
+
+        host.validate_accessibility(WindowId::PRIMARY)
+            .expect("open task context menu must satisfy NanaUI accessibility");
+
+        let clear = host
+            .with_document(WindowId::PRIMARY, |doc| {
+                let bg = doc
+                    .context()
+                    .world()
+                    .style_model()
+                    .color(SemanticColorRole::Background);
+                [bg.r, bg.g, bg.b, bg.a]
+            })
+            .expect("with_document")
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let (size, pixels) = host
+            .screenshot(WindowId::PRIMARY, clear)
+            .expect("screenshot open context menu");
+        let stats = pixel_stats(size, &pixels, clear);
+        assert!(stats.unique_colors > 10);
+        theme_frames.push(pixels);
+
+        host.click(WindowId::PRIMARY, (720.0, 420.0))
+            .expect("click outside to dismiss");
+        settle_host(&mut host, 8);
+    }
+
+    assert_ne!(
+        theme_frames[0], theme_frames[1],
+        "open sidebar context menu Dark vs Light snapshots must differ"
+    );
+}

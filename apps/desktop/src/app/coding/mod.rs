@@ -31,6 +31,7 @@ use crate::store::{
 use super::file_dialog::FileDialogPurpose;
 use super::{DesktopError, LiliaDesktopApp, has_bound_workspace};
 
+pub(in crate::app) use files::reveal_path_in_system_file_manager;
 pub(super) use files::{
     MAX_WORKSPACE_FILE_ENTRIES, collect_workspace_files, project_workspace_root,
     read_workspace_file_payload,

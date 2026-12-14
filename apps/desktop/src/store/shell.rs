@@ -270,6 +270,14 @@ pub fn task_status_label(status: ProductTaskStatus) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Store)]
+pub enum SidebarMenuKind {
+    #[default]
+    None,
+    Project,
+    Task,
+}
+
 #[derive(Clone, Debug, PartialEq, Store)]
 pub struct ShellStore {
     pub active_tab: WorkbenchTab,
@@ -324,6 +332,16 @@ pub struct ShellStore {
     pub sidebar_message_matches: BTreeMap<String, String>,
     pub interrupted_tasks: Vec<InterruptedTaskRow>,
     pub global_pending_interactions: Vec<GlobalPendingInteractionRow>,
+    pub sidebar_menu_kind: SidebarMenuKind,
+    pub sidebar_menu_target_id: String,
+    pub sidebar_menu_subview: String,
+    pub workspace_settings_open: bool,
+    pub workspace_settings_project_id: String,
+    pub workspace_settings_name: String,
+    pub workspace_settings_path: String,
+    pub workspace_settings_permission_mode: String,
+    pub workspace_settings_reasoning_effort: String,
+    pub workspace_settings_plan_mode: bool,
 }
 
 impl ShellStore {
@@ -380,6 +398,16 @@ impl ShellStore {
             sidebar_message_matches: BTreeMap::new(),
             interrupted_tasks: Vec::new(),
             global_pending_interactions: Vec::new(),
+            sidebar_menu_kind: SidebarMenuKind::None,
+            sidebar_menu_target_id: String::new(),
+            sidebar_menu_subview: String::new(),
+            workspace_settings_open: false,
+            workspace_settings_project_id: String::new(),
+            workspace_settings_name: String::new(),
+            workspace_settings_path: String::new(),
+            workspace_settings_permission_mode: String::new(),
+            workspace_settings_reasoning_effort: String::new(),
+            workspace_settings_plan_mode: false,
         }
     }
 }

@@ -32,7 +32,8 @@ use crate::store::{
     GitStoreStoreFields, InteractionsStoreStoreFields, LiveStreamStoreStoreFields,
     LiveTaskStreamState, LiveToolCallRow, PlanReviewCardRow, PlanStepRow, SettingsStoreStoreFields,
     ShellStoreStoreFields, TerminalStoreStoreFields, TimelineStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStoreStoreFields, has_blocking_interaction_untracked,
+    ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab,
+    has_blocking_interaction_untracked,
     lilia_permission_mode_key, parse_lilia_permission_mode, permission_mode_label_zh,
 };
 use crate::timeline::{StepKind, TimelineRole};
@@ -1250,21 +1251,40 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         at_user_turn_index: Option<usize>,
     ) -> Result<(), DesktopError> {
+        let current_task = self
+            .windows
+            .get(&window_id)
+            .map(|session| session.store.shell().active_task_id().get_untracked())
+            .unwrap_or_default();
+        self.fork_task_by_id(window_id, cx, &current_task, at_user_turn_index)
+    }
+
+    pub fn fork_task_by_id(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+        at_user_turn_index: Option<usize>,
+    ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        let current_task = store.shell().active_task_id().get_untracked();
-        if current_task.is_empty() {
+        let trimmed_task_id = task_id.trim();
+        if trimmed_task_id.is_empty() {
             self.show_toast(store, "warning", "当前没有可分叉的会话");
+            self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
             return Ok(());
         }
-        let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+        let parsed_task = TaskId::new(trimmed_task_id).map_err(HarnessError::from)?;
         let forked = self
             .harness_read()
             .fork_task(&parsed_task, at_user_turn_index)?;
         let project_id = forked.project_id.as_str().to_owned();
+        if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
+            store.shell().active_tab().set(WorkbenchTab::Conversation);
+        }
         let msg = format!("已分叉新会话：{}", forked.title);
         self.sync_store_from_harness(
             store,
@@ -1273,6 +1293,7 @@ impl LiliaDesktopApp {
             None,
         )?;
         self.show_toast(store, "success", msg);
+        self.sync_window_toast(window_id, cx)?;
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
         Ok(())

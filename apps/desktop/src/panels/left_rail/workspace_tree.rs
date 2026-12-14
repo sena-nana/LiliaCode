@@ -119,8 +119,6 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
 
     let project_item = shell.projects().keyed(|p| p.id.clone()).at(&project.id);
     let project_id_for_rename_check = project.id.clone();
-    let project_id_for_menu_rename = project.id.clone();
-    let project_id_for_menu_delete = project.id.clone();
     let display_name = project.name.clone();
 
     let header = dynamic(
@@ -149,10 +147,9 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                 let new_task_id = new_task_id.clone();
                 let new_task_target = target_ids::project_new_task_target_id(&project.id);
                 let menu_target = target_ids::project_menu_target_id(&project.id);
-                let menu_rename_id = project_id_for_menu_rename.clone();
-                let menu_rename_target = target_ids::project_rename_target_id(&project.id);
-                let menu_delete_id = project_id_for_menu_delete.clone();
-                let menu_delete_target = target_ids::project_delete_target_id(&project.id);
+                let menu_project_id = project.id.clone();
+                let right_click_project_id = project.id.clone();
+                let keep_tools_project_id = project.id.clone();
                 let row_target = target_ids::project_target_id(&project.id);
 
                 let new_task_button = bind_target(
@@ -166,116 +163,18 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                     new_task_target,
                 );
 
-                let is_default_workspace =
-                    lilia_harness::is_default_workspace_project_id(&project.id);
-                let menu_pin_id = project.id.clone();
-                let menu_pin_check_id = project.id.clone();
-                let menu_pin_target = target_ids::project_pin_target_id(&project.id);
-                let menu_archive_id = project.id.clone();
-                let menu_archive_check_id = project.id.clone();
-                let menu_archive_target = target_ids::project_archive_target_id(&project.id);
                 let project_menu = bind_target(
-                    widget(
-                        ActionMenu::new()
-                            .trigger_icon(tabler::DOTS, "项目操作")
-                            .bare_trigger(true)
-                            .compact_trigger(true)
-                            .placement(PopoverPlacement::Right),
-                    )
-                    .with(move |menu| {
-                        menu.add(bind_target(
-                            widget(ActionMenuItem::new("置顶项目").leading(tabler::PIN))
-                                .bind(move |item| {
-                                    let is_pinned = shell
-                                        .pinned_project_ids()
-                                        .get()
-                                        .iter()
-                                        .any(|id| id == &menu_pin_check_id);
-                                    item.label = Arc::from(if is_pinned {
-                                        "取消置顶项目"
-                                    } else {
-                                        "置顶项目"
-                                    });
-                                    item.leading = Some(if is_pinned {
-                                        tabler::PINNED_OFF
-                                    } else {
-                                        tabler::PIN
-                                    });
-                                })
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        ShellMsg::TogglePinProject(menu_pin_id.clone()),
-                                    ));
-                                }),
-                            menu_pin_target.clone(),
-                        ));
-                        if !is_default_workspace {
-                            menu.add(bind_target(
-                                widget(ActionMenuItem::new("归档项目").leading(tabler::ARCHIVE))
-                                    .bind(move |item| {
-                                        let is_archived = shell
-                                            .archived_project_ids()
-                                            .get()
-                                            .iter()
-                                            .any(|id| id == &menu_archive_check_id);
-                                        item.label = Arc::from(if is_archived {
-                                            "取消归档项目"
-                                        } else {
-                                            "归档项目"
-                                        });
-                                        item.leading = Some(if is_archived {
-                                            tabler::ARCHIVE_OFF
-                                        } else {
-                                            tabler::ARCHIVE
-                                        });
-                                    })
-                                    .on_cx(move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(
-                                            crate::messages::DesktopMessage::from(
-                                                ShellMsg::ToggleArchiveProject(
-                                                    menu_archive_id.clone(),
-                                                ),
-                                            ),
-                                        );
-                                    }),
-                                menu_archive_target.clone(),
-                            ));
-                        }
-                        menu.add(bind_target(
-                            widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL)).on_cx(
-                                move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        ShellMsg::StartRenameProject(menu_rename_id.clone()),
-                                    ));
+                    widget(sidebar_row_tool_button(tabler::DOTS, "工作区操作")).on_cx(
+                        move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::OpenSidebarContextMenu {
+                                    kind: SidebarMenuKind::Project,
+                                    target_id: menu_project_id.clone(),
+                                    anchor: None,
                                 },
-                            ),
-                            menu_rename_target.clone(),
-                        ));
-                        if !is_default_workspace {
-                            menu.add(divider());
-                            menu.add(bind_target(
-                                widget(
-                                    ActionMenuItem::new("删除项目")
-                                        .leading(tabler::TRASH)
-                                        .danger(true),
-                                )
-                                .on_cx(
-                                    move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(
-                                            crate::messages::DesktopMessage::from(
-                                                ShellMsg::RequestConfirm(
-                                                    PendingConfirmAction::DeleteProject(
-                                                        menu_delete_id.clone(),
-                                                    ),
-                                                ),
-                                            ),
-                                        );
-                                    },
-                                ),
-                                menu_delete_target.clone(),
                             ));
-                        }
-                    }),
+                        },
+                    ),
                     menu_target,
                 );
 
@@ -304,10 +203,22 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                                 } else {
                                     SidebarRowState::Idle
                                 };
+                            row.keep_tools = shell.sidebar_menu_kind().get()
+                                == SidebarMenuKind::Project
+                                && shell.sidebar_menu_target_id().get() == keep_tools_project_id;
                         })
                         .on_cx(move |_, _: &Activate, cx| {
                             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                 ShellMsg::SelectProject(select_id.clone()),
+                            ));
+                        })
+                        .on_cx(move |_, press: &SecondaryPress, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::OpenSidebarContextMenu {
+                                    kind: SidebarMenuKind::Project,
+                                    target_id: right_click_project_id.clone(),
+                                    anchor: Some((press.x, press.y)),
+                                },
                             ));
                         }),
                     row_target,
