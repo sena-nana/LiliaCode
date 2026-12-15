@@ -422,7 +422,9 @@ where
                 None => {
                     super::is_active_stream_visible(w)
                         && active_live_stream(w).is_some_and(|s| {
-                            !s.live_tools.is_empty() || !s.reasoning_text.trim().is_empty()
+                            s.effective_segments()
+                                .first()
+                                .is_some_and(|seg| seg.kind.is_step())
                         })
                 }
             }

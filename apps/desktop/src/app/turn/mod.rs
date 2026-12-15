@@ -30,7 +30,7 @@ use crate::store::{
     AskUserCardRow, AskUserOptionRow, AskUserQuestionRow, ComposerStoreStoreFields,
     ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, FilesStoreStoreFields,
     GitStoreStoreFields, InteractionsStoreStoreFields, LiveStreamStoreStoreFields,
-    LiveTaskStreamState, LiveToolCallRow, PlanReviewCardRow, PlanStepRow, SettingsStoreStoreFields,
+    LiveTaskStreamState, PlanReviewCardRow, PlanStepRow, SettingsStoreStoreFields,
     ShellStoreStoreFields, TerminalStoreStoreFields, TimelineStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab,
     has_blocking_interaction_untracked,
@@ -1079,12 +1079,21 @@ impl LiliaDesktopApp {
         }
         let workspace_root = self.workspace_root_for_task(task_id);
         let parts = attachments_to_content_parts(&attachments);
-        let spawn_res = self.spawn_turn_worker(
+        let optimistic_prompt = {
+            let formatted = format_prompt_with_attachments(&trimmed_raw, &attachments);
+            if formatted.trim().is_empty() && !attachments.is_empty() {
+                format!("{} 个附件", attachments.len())
+            } else {
+                formatted
+            }
+        };
+        let spawn_res = self.spawn_turn_worker_with_prompt(
             window_id,
             cx,
             context,
             task_id.to_owned(),
             "正在发送排队消息...",
+            Some(optimistic_prompt),
             move |exec, tid| {
                 let expanded_raw = expand_prompt_mentions_with_mcp(
                     &trimmed_raw,

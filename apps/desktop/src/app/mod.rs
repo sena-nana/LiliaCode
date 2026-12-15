@@ -178,10 +178,51 @@ impl ThemePreference {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PendingStreamChunkKind {
+    Reasoning,
+    Reply,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingStreamChunk {
+    pub kind: PendingStreamChunkKind,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct PendingStreamDelta {
-    pub reasoning: String,
-    pub reply: String,
+    pub chunks: Vec<PendingStreamChunk>,
+}
+
+impl PendingStreamDelta {
+    fn push_chunk(&mut self, kind: PendingStreamChunkKind, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        if let Some(last) = self.chunks.last_mut()
+            && last.kind == kind
+        {
+            last.text.push_str(delta);
+        } else {
+            self.chunks.push(PendingStreamChunk {
+                kind,
+                text: delta.to_owned(),
+            });
+        }
+    }
+
+    pub(super) fn push_reasoning(&mut self, delta: &str) {
+        self.push_chunk(PendingStreamChunkKind::Reasoning, delta);
+    }
+
+    pub(super) fn push_reply(&mut self, delta: &str) {
+        self.push_chunk(PendingStreamChunkKind::Reply, delta);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]

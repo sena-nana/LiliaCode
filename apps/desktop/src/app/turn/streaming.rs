@@ -18,12 +18,43 @@ impl LiliaDesktopApp {
             + Send
             + 'static,
     {
-        self.spawn_turn_worker_with_prepare(
+        self.spawn_turn_worker_with_prompt(
             window_id,
             cx,
             context,
             task_id,
             initial_status,
+            None,
+            run_fn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_turn_worker_with_prompt<F>(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        task_id: String,
+        initial_status: &str,
+        pending_user_prompt: Option<String>,
+        run_fn: F,
+    ) -> Result<(), DesktopError>
+    where
+        F: FnOnce(
+                &lilia_harness::LiliaTurnExecutor,
+                &TaskId,
+            ) -> Result<lilia_harness::AgentRunResult, HarnessError>
+            + Send
+            + 'static,
+    {
+        self.spawn_turn_worker_with_prepare_and_prompt(
+            window_id,
+            cx,
+            context,
+            task_id,
+            initial_status,
+            pending_user_prompt,
             |exec, tid| {
                 let session = exec.ensure_task_session(tid)?;
                 Ok((session.session_id, ()))
@@ -40,6 +71,43 @@ impl LiliaDesktopApp {
         context: &RuntimeProgramContext<DesktopMessage>,
         task_id: String,
         initial_status: &str,
+        prepare_fn: P,
+        run_fn: R,
+    ) -> Result<(), DesktopError>
+    where
+        T: Send + 'static,
+        P: FnOnce(&lilia_harness::LiliaTurnExecutor, &TaskId) -> Result<(String, T), HarnessError>
+            + Send
+            + 'static,
+        R: FnOnce(
+                &lilia_harness::LiliaTurnExecutor,
+                &TaskId,
+                T,
+            ) -> Result<lilia_harness::AgentRunResult, HarnessError>
+            + Send
+            + 'static,
+    {
+        self.spawn_turn_worker_with_prepare_and_prompt(
+            window_id,
+            cx,
+            context,
+            task_id,
+            initial_status,
+            None,
+            prepare_fn,
+            run_fn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn spawn_turn_worker_with_prepare_and_prompt<T, P, R>(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        task_id: String,
+        initial_status: &str,
+        pending_user_prompt: Option<String>,
         prepare_fn: P,
         run_fn: R,
     ) -> Result<(), DesktopError>
@@ -88,6 +156,11 @@ impl LiliaDesktopApp {
         let mut streams = store.conversation().live().live_streams().get_untracked();
         let mut stream_state = LiveTaskStreamState::empty(task_id.clone());
         stream_state.status_label = initial_status.to_owned();
+        if let Some(prompt) = pending_user_prompt
+            && !prompt.trim().is_empty()
+        {
+            stream_state.set_pending_user_prompt(prompt);
+        }
         streams.insert(task_id.clone(), stream_state);
         store.conversation().live().live_streams().set(streams);
         store
@@ -595,13 +668,38 @@ impl LiliaDesktopApp {
         self.sync_breadcrumb(window_id, cx)?;
 
         let parts = attachments_to_content_parts(&attachments);
+        let optimistic_prompt = {
+            let formatted = format_prompt_with_attachments(&trimmed_raw, &attachments);
+            if formatted.trim().is_empty() && !attachments.is_empty() {
+                format!("{} 个附件", attachments.len())
+            } else {
+                formatted
+            }
+        };
         let spawn_result = if let Some(user_turn_index) = editing_turn {
-            self.spawn_turn_worker_with_prepare(
+            let mut entries = store
+                .conversation()
+                .timeline()
+                .timeline_entries()
+                .get_untracked();
+            if let Some(cut_idx) = entries.iter().position(|e| {
+                e.role == crate::timeline::TimelineRole::User
+                    && e.user_turn_index == Some(user_turn_index)
+            }) {
+                entries.truncate(cut_idx);
+                store
+                    .conversation()
+                    .timeline()
+                    .timeline_entries()
+                    .set(entries);
+            }
+            self.spawn_turn_worker_with_prepare_and_prompt(
                 window_id,
                 cx,
                 context,
                 task_id,
                 "正在重新生成...",
+                Some(optimistic_prompt),
                 move |exec, tid| {
                     let expanded_raw = expand_prompt_mentions_with_mcp(
                         &trimmed_raw,
@@ -625,12 +723,13 @@ impl LiliaDesktopApp {
                 |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
             )
         } else {
-            self.spawn_turn_worker(
+            self.spawn_turn_worker_with_prompt(
                 window_id,
                 cx,
                 context,
                 task_id,
                 "正在连接模型...",
+                Some(optimistic_prompt),
                 move |exec, tid| {
                     let expanded_raw = expand_prompt_mentions_with_mcp(
                         &trimmed_raw,
@@ -770,8 +869,7 @@ impl LiliaDesktopApp {
             .pending_stream_deltas
             .entry(task_id.to_owned())
             .or_default()
-            .reasoning
-            .push_str(delta);
+            .push_reasoning(delta);
         self.publish_desktop_remote_event(
             "turn.event",
             task_id,
@@ -798,8 +896,7 @@ impl LiliaDesktopApp {
             .pending_stream_deltas
             .entry(task_id.to_owned())
             .or_default()
-            .reply
-            .push_str(delta);
+            .push_reply(delta);
         self.publish_desktop_remote_event(
             "turn.event",
             task_id,
@@ -860,23 +957,7 @@ impl LiliaDesktopApp {
         let entry = streams
             .entry(task_id.to_owned())
             .or_insert_with(|| LiveTaskStreamState::empty(task_id.to_owned()));
-        if let Some(existing) = entry
-            .live_tools
-            .iter_mut()
-            .find(|item| item.call_id == call_id)
-        {
-            existing.tool_name = tool_name.to_owned();
-            existing.summary = summary.to_owned();
-            existing.status = String::from("running");
-        } else {
-            entry.live_tools.push(LiveToolCallRow {
-                call_id: call_id.to_owned(),
-                tool_name: tool_name.to_owned(),
-                summary: summary.to_owned(),
-                status: String::from("running"),
-                detail: String::new(),
-            });
-        }
+        entry.push_tool_started(call_id, tool_name, summary);
         store.conversation().live().live_streams().set(streams);
         cx.flush_reactive()?;
         Ok(())
@@ -898,15 +979,7 @@ impl LiliaDesktopApp {
         let store = session.store;
         let mut streams = store.conversation().live().live_streams().get_untracked();
         if let Some(entry) = streams.get_mut(task_id) {
-            let status = if ok { "done" } else { "failed" };
-            if let Some(existing) = entry
-                .live_tools
-                .iter_mut()
-                .find(|item| item.call_id == call_id)
-            {
-                existing.status = String::from(status);
-                existing.detail = detail.to_owned();
-            }
+            entry.push_tool_finished(call_id, ok, detail);
             store.conversation().live().live_streams().set(streams);
             cx.flush_reactive()?;
         }
@@ -939,12 +1012,7 @@ impl LiliaDesktopApp {
             .live_streams()
             .get_untracked()
             .get(task_id)
-            .map(|s| {
-                (
-                    !s.reply_text.trim().is_empty(),
-                    !s.reply_text.trim().is_empty() || !s.live_tools.is_empty(),
-                )
-            })
+            .map(|s| (!s.reply_text.trim().is_empty(), s.has_live_content()))
             .unwrap_or((false, false));
 
         if error.is_some()
@@ -1321,7 +1389,7 @@ impl LiliaDesktopApp {
         let mut image_texts = Vec::new();
         let mut changed = false;
         for (task_id, delta) in pending {
-            if delta.reasoning.is_empty() && delta.reply.is_empty() {
+            if delta.is_empty() {
                 continue;
             }
             if !Self::is_task_generating(store, &task_id) {
@@ -1331,19 +1399,20 @@ impl LiliaDesktopApp {
             let entry = streams
                 .entry(task_id.clone())
                 .or_insert_with(|| LiveTaskStreamState::empty(task_id.clone()));
-            if !delta.reasoning.is_empty() {
-                entry.reasoning_text.push_str(&delta.reasoning);
-                if entry.reply_text.is_empty() && entry.status_label.is_empty() {
-                    entry.status_label = String::from("正在思考...");
-                }
-            }
-            if !delta.reply.is_empty() {
-                entry.reply_text.push_str(&delta.reply);
-                if task_id == active_task
-                    && entry.reply_text.contains("![")
-                    && (delta.reply.contains(')') || delta.reply.contains('\n'))
-                {
-                    image_texts.push(entry.reply_text.clone());
+            for chunk in delta.chunks {
+                match chunk.kind {
+                    crate::app::PendingStreamChunkKind::Reasoning => {
+                        entry.push_reasoning_delta(&chunk.text);
+                    }
+                    crate::app::PendingStreamChunkKind::Reply => {
+                        entry.push_reply_delta(&chunk.text);
+                        if task_id == active_task
+                            && entry.reply_text.contains("![")
+                            && (chunk.text.contains(')') || chunk.text.contains('\n'))
+                        {
+                            image_texts.push(entry.reply_text.clone());
+                        }
+                    }
                 }
             }
         }

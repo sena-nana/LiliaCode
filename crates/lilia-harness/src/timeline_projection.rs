@@ -31,6 +31,11 @@ pub fn project_trajectory_to_timeline_events(
     trajectory: Option<&LiliaTrajectoryView>,
 ) -> Vec<TimelineProjectionEvent> {
     let limits = &timeline_contract().display_text_limits;
+    let transcript_user_messages: Vec<&AgentMessage> = messages
+        .iter()
+        .filter(|m| m.role == AgentRole::User)
+        .collect();
+    let mut projected_user_ordinal = 0usize;
     let mut out = Vec::new();
     let mut covered_user: HashMap<String, usize> = HashMap::new();
     let mut covered_reply: HashMap<String, usize> = HashMap::new();
@@ -107,10 +112,22 @@ pub fn project_trajectory_to_timeline_events(
             match group.source_kind.as_str() {
                 "user" => {
                     for (item_idx, item) in items.iter().enumerate() {
-                        let trimmed = item.summary.trim();
+                        let content_owned: String;
+                        let effective_content: &str = if !item.summary.trim().is_empty() {
+                            item.summary
+                        } else if let Some(msg) =
+                            transcript_user_messages.get(projected_user_ordinal)
+                        {
+                            content_owned = effective_message_content(msg);
+                            content_owned.as_str()
+                        } else {
+                            ""
+                        };
+                        let trimmed = effective_content.trim();
                         if trimmed.is_empty() {
                             continue;
                         }
+                        projected_user_ordinal += 1;
                         let id = stable_item_id("user", group_idx, item_idx, item);
                         let seq = alloc_seq(item.sequence);
                         *covered_user.entry(trimmed.to_owned()).or_default() += 1;
@@ -120,7 +137,7 @@ pub fn project_trajectory_to_timeline_events(
                             agent_session,
                             seq,
                             item.turn_id.map(str::to_owned),
-                            item.summary,
+                            effective_content,
                             true,
                         ));
                     }
@@ -138,6 +155,9 @@ pub fn project_trajectory_to_timeline_events(
                     out.extend(entries);
                 }
                 _ => {
+                    if is_internal_context_assembly_group(&group.source_kind) {
+                        continue;
+                    }
                     let source_id = group.provenance.as_ref().map(|p| p.source_id.as_str());
                     let steps = project_process_group(
                         task_id,
@@ -159,6 +179,7 @@ pub fn project_trajectory_to_timeline_events(
                 }
             }
         }
+        ensure_user_leads_same_turn(&mut out);
     }
 
     for (index, message) in messages.iter().enumerate() {
@@ -300,6 +321,36 @@ pub fn project_trajectory_to_timeline_events(
     }
 
     out
+}
+
+fn is_internal_context_assembly_group(source_kind: &str) -> bool {
+    matches!(source_kind, "persona" | "context_provider" | "prompt")
+}
+
+fn ensure_user_leads_same_turn(events: &mut Vec<TimelineProjectionEvent>) {
+    for idx in 0..events.len() {
+        if events[idx].kind != "user_message" {
+            continue;
+        }
+        let Some(tid) = events[idx].turn_id.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mut first_same_turn = None;
+        for j in (0..idx).rev() {
+            if events[j].kind == "user_message" {
+                break;
+            }
+            if events[j].turn_id.as_deref() == Some(tid) {
+                first_same_turn = Some(j);
+            }
+        }
+        if let Some(target_idx) = first_same_turn
+            && target_idx < idx
+        {
+            let user_event = events.remove(idx);
+            events.insert(target_idx, user_event);
+        }
+    }
 }
 
 fn stable_item_id(
@@ -1036,5 +1087,255 @@ mod tests {
             reply.payload["recalledMemories"],
             json!([{ "scope": "project", "title": "SQLite WAL" }])
         );
+    }
+
+    #[test]
+    fn filters_internal_context_assembly_and_keeps_chronological_thinking_order() {
+        let task_id = TaskId::new("task-chrono").unwrap();
+        let session = AgentSessionRef::new("sess-chrono").unwrap();
+        let events = vec![
+            AgentEventEnvelope {
+                session_id: "sess-chrono".into(),
+                sequence: 1,
+                meta: AgentEventMeta::new("e1", "test").with_turn("t1"),
+                event: AgentEvent::ContextInjected {
+                    turn_id: "t1".into(),
+                    text: "system persona".into(),
+                    provenance: ContextProvenance::new(
+                        "mutsuki.agent.context.conversation",
+                        "persona",
+                        "builtin.000.core",
+                        "0",
+                    ),
+                    placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-chrono".into(),
+                sequence: 2,
+                meta: AgentEventMeta::new("e2", "test").with_turn("t1"),
+                event: AgentEvent::ContextInjected {
+                    turn_id: "t1".into(),
+                    text: "workspace tree".into(),
+                    provenance: ContextProvenance::new(
+                        "lilia.context.workspace_tree",
+                        "context_provider",
+                        "lilia.context.workspace_tree",
+                        "0",
+                    ),
+                    placement: mutsuki_agent_contracts::ContextInjectionPlacement::Trailing,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-chrono".into(),
+                sequence: 3,
+                meta: AgentEventMeta::new("e3", "test").with_turn("t1"),
+                event: AgentEvent::ContextInjected {
+                    turn_id: "t1".into(),
+                    text: "prompt fragment".into(),
+                    provenance: ContextProvenance::new("rules", "prompt", "rules.1", "0"),
+                    placement: mutsuki_agent_contracts::ContextInjectionPlacement::Trailing,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-chrono".into(),
+                sequence: 4,
+                meta: AgentEventMeta::new("e4", "test").with_turn("t1"),
+                event: AgentEvent::UserMessage {
+                    turn_id: "t1".into(),
+                    content: "Check Cargo.toml".into(),
+                    metadata: None,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-chrono".into(),
+                sequence: 5,
+                meta: AgentEventMeta::new("e5", "test").with_turn("t1"),
+                event: AgentEvent::ReasoningDelta {
+                    turn_id: "t1".into(),
+                    text: "First thought".into(),
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-chrono".into(),
+                sequence: 6,
+                meta: AgentEventMeta::new("e6", "test").with_turn("t1"),
+                event: AgentEvent::ToolCall {
+                    turn_id: "t1".into(),
+                    call_id: "c1".into(),
+                    name: "read_file".into(),
+                    input: json!({ "path": "Cargo.toml" }),
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-chrono".into(),
+                sequence: 7,
+                meta: AgentEventMeta::new("e7", "test").with_turn("t1"),
+                event: AgentEvent::ToolResult {
+                    turn_id: "t1".into(),
+                    call_id: "c1".into(),
+                    summary: "read Cargo.toml".into(),
+                    details: None,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-chrono".into(),
+                sequence: 8,
+                meta: AgentEventMeta::new("e8", "test").with_turn("t1"),
+                event: AgentEvent::ReasoningDelta {
+                    turn_id: "t1".into(),
+                    text: "Second thought".into(),
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-chrono".into(),
+                sequence: 9,
+                meta: AgentEventMeta::new("e9", "test").with_turn("t1"),
+                event: AgentEvent::FinalResponse {
+                    turn_id: "t1".into(),
+                    summary: "All good.".into(),
+                    result: None,
+                },
+            },
+        ];
+
+        let view = LiliaTrajectoryView::from_events("sess-chrono", &events);
+        let projected = project_trajectory_to_timeline_events(
+            &task_id,
+            &session,
+            &[
+                AgentMessage::user("Check Cargo.toml"),
+                AgentMessage::assistant("All good."),
+            ],
+            Some(&view),
+        );
+        let kinds: Vec<&str> = projected.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "user_message",
+                "thinking",
+                "file_read",
+                "thinking",
+                "assistant_message",
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_attachment_only_user_message_before_thinking_and_reply() {
+        let task_id = TaskId::new("task-attach").unwrap();
+        let session = AgentSessionRef::new("sess-attach").unwrap();
+        let events = vec![
+            AgentEventEnvelope {
+                session_id: "sess-attach".into(),
+                sequence: 1,
+                meta: AgentEventMeta::new("e1", "test").with_turn("t1"),
+                event: AgentEvent::UserMessage {
+                    turn_id: "t1".into(),
+                    content: String::new(),
+                    metadata: None,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-attach".into(),
+                sequence: 2,
+                meta: AgentEventMeta::new("e2", "test").with_turn("t1"),
+                event: AgentEvent::ReasoningDelta {
+                    turn_id: "t1".into(),
+                    text: "Inspecting attached image".into(),
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-attach".into(),
+                sequence: 3,
+                meta: AgentEventMeta::new("e3", "test").with_turn("t1"),
+                event: AgentEvent::FinalResponse {
+                    turn_id: "t1".into(),
+                    summary: "Done inspecting.".into(),
+                    result: None,
+                },
+            },
+        ];
+        let view = LiliaTrajectoryView::from_events("sess-attach", &events);
+        let messages = vec![
+            AgentMessage::user("").with_parts(vec![mutsuki_agent_contracts::AgentContentPart::Text {
+                text: "image".into(),
+            }]),
+            AgentMessage::assistant("Done inspecting."),
+        ];
+        let projected =
+            project_trajectory_to_timeline_events(&task_id, &session, &messages, Some(&view));
+        let kinds: Vec<&str> = projected.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["user_message", "thinking", "assistant_message"]);
+    }
+
+    #[test]
+    fn hoists_same_turn_user_message_before_pre_turn_visible_context_without_moving_compaction() {
+        let task_id = TaskId::new("task-hoist").unwrap();
+        let session = AgentSessionRef::new("sess-hoist").unwrap();
+        let events = vec![
+            AgentEventEnvelope {
+                session_id: "sess-hoist".into(),
+                sequence: 1,
+                meta: AgentEventMeta::new("e0", "test").with_turn("compact-origin"),
+                event: AgentEvent::ContextInjected {
+                    turn_id: "compact-origin".into(),
+                    text: "Earlier summary".into(),
+                    provenance: ContextProvenance::new(
+                        "lilia.compaction",
+                        "compaction",
+                        "sess-prev",
+                        "2",
+                    ),
+                    placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-hoist".into(),
+                sequence: 2,
+                meta: AgentEventMeta::new("e1", "test").with_turn("t1"),
+                event: AgentEvent::ContextInjected {
+                    turn_id: "t1".into(),
+                    text: "workspace rules".into(),
+                    provenance: ContextProvenance::new("p", "workspace", "AGENTS.md", "1"),
+                    placement: mutsuki_agent_contracts::ContextInjectionPlacement::Prefix,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-hoist".into(),
+                sequence: 3,
+                meta: AgentEventMeta::new("e2", "test").with_turn("t1"),
+                event: AgentEvent::UserMessage {
+                    turn_id: "t1".into(),
+                    content: "Question".into(),
+                    metadata: None,
+                },
+            },
+            AgentEventEnvelope {
+                session_id: "sess-hoist".into(),
+                sequence: 4,
+                meta: AgentEventMeta::new("e3", "test").with_turn("t1"),
+                event: AgentEvent::ReasoningDelta {
+                    turn_id: "t1".into(),
+                    text: "Thinking".into(),
+                },
+            },
+        ];
+        let view = LiliaTrajectoryView::from_events("sess-hoist", &events);
+        let projected = project_trajectory_to_timeline_events(
+            &task_id,
+            &session,
+            &[AgentMessage::user("Question")],
+            Some(&view),
+        );
+        let kinds: Vec<&str> = projected.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["note", "user_message", "context", "thinking"]
+        );
+        assert_eq!(projected[0].turn_id.as_deref(), Some("compact-origin"));
+        assert_eq!(projected[1].turn_id.as_deref(), Some("t1"));
+        assert_eq!(projected[2].turn_id.as_deref(), Some("t1"));
     }
 }

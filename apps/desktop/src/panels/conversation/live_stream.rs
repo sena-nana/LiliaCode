@@ -1,18 +1,21 @@
+use std::collections::HashSet;
+
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, Store, StorePath, collapse, dynamic, signal, when, widget,
+    AnyView, IntoView, Signal, Store, StorePath, collapse, dynamic, signal, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, IconButton, IconGlyph, LengthSpec, NodeStyle, ScrollAxes, ScrollView,
-    SemanticColorRole, Spinner, Stack, Text, WhiteSpaceSpec,
+    Activate, AlignSpec, IconButton, IconGlyph, JustifySpec, LengthSpec, NodeStyle, PositionSpec,
+    ScrollAxes, ScrollView, SemanticColorRole, Spinner, Stack, Text, WhiteSpaceSpec,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole, space, type_scale};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, ThemeToken, TypeRole, space, type_scale};
 
 use crate::messages::{ConversationMsg, DesktopMessage};
 use crate::panels::truncating_text;
 use crate::store::{
-    ConversationStoreStoreFields, LiveStreamStoreStoreFields, TimelineStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields,
+    ConversationStoreStoreFields, LiveStreamSegment, LiveStreamSegmentKind,
+    LiveStreamStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 use crate::timeline::{
@@ -23,215 +26,143 @@ use super::timeline_primitives::{
     StepHeaderProps, build_rail_row, build_step_header, render_markdown_content,
     timeline_body_column, title_weight_for_role,
 };
+use super::timeline_row::BUBBLE_MAX_WIDTH;
 use super::{
     active_live_stream, active_live_tools, is_active_stream_visible, is_active_task_generating,
 };
 
+fn lookup_segment(store: Store<WorkbenchStore>, seg_id: &str) -> Option<LiveStreamSegment> {
+    active_live_stream(store).and_then(|s| {
+        s.effective_segments()
+            .into_iter()
+            .find(|seg| seg.id == seg_id)
+    })
+}
+
+fn segment_connect_top(store: Store<WorkbenchStore>, seg_id: &str) -> bool {
+    let segs = active_live_stream(store)
+        .map(|s| s.effective_segments())
+        .unwrap_or_default();
+    match segs.iter().position(|s| s.id == seg_id) {
+        Some(pos) if pos > 0 => segs[pos - 1].kind.is_step(),
+        Some(0) => store
+            .conversation()
+            .timeline()
+            .timeline_entries()
+            .with(|rows| rows.last().is_some_and(|r| r.is_step())),
+        _ => false,
+    }
+}
+
+fn segment_connect_bottom(store: Store<WorkbenchStore>, seg_id: &str) -> bool {
+    let segs = active_live_stream(store)
+        .map(|s| s.effective_segments())
+        .unwrap_or_default();
+    segs.iter()
+        .position(|s| s.id == seg_id)
+        .is_some_and(|pos| pos + 1 < segs.len() && segs[pos + 1].kind.is_step())
+}
+
+fn build_live_status_line(store: Store<WorkbenchStore>) -> impl IntoView {
+    widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .align(AlignSpec::Center)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Spinner::new("正在执行")
+                .label_visible(false)
+                .size(type_scale::HINT),
+        ),
+        truncating_text(move || {
+            active_live_stream(store)
+                .map(|s| s.status_label)
+                .unwrap_or_default()
+        })
+        .foreground(Some(SemanticColorRole::Muted)),
+    ))
+}
+
 pub(super) fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl IntoView {
-    let conv = store.conversation();
     when(
         move || is_active_stream_visible(store),
         move || {
-            let reasoning_expanded = signal(false);
+            let expanded_thinking_ids = signal(HashSet::<String>::new());
 
-            let live_tools_section = when(
-                move || !active_live_tools(store).is_empty(),
+            let segments_view = dynamic(
                 move || {
-                    dynamic(
-                        move || {
-                            active_live_tools(store)
-                                .into_iter()
-                                .map(|t| t.call_id)
-                                .collect::<Vec<String>>()
-                        },
-                        move |call_ids| {
-                            let col = bind_target_dynamic(
-                                widget(
-                                    Stack::column(0.0)
-                                        .gap(0.0)
-                                        .width(LengthSpec::Fill)
-                                        .min_width(LengthSpec::Px(0.0)),
-                                ),
-                                target_ids::STREAMING_TOOLS_LIST.to_owned(),
-                            );
-                            col.with(|stack| {
-                                for (idx, call_id) in call_ids.iter().enumerate() {
-                                    stack.add(build_live_tool_step(store, call_id, idx));
+                    active_live_stream(store)
+                        .map(|s| s.effective_segments())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|seg| (seg.id, seg.kind, seg.call_id))
+                        .collect::<Vec<(String, LiveStreamSegmentKind, String)>>()
+                },
+                move |segment_keys| {
+                    let col = bind_target_dynamic(
+                        widget(
+                            Stack::column(0.0)
+                                .gap(0.0)
+                                .width(LengthSpec::Fill)
+                                .min_width(LengthSpec::Px(0.0)),
+                        ),
+                        target_ids::STREAMING_TOOLS_LIST.to_owned(),
+                    );
+                    col.with(|stack| {
+                        for (seg_id, kind, call_id) in segment_keys {
+                            match kind {
+                                LiveStreamSegmentKind::User => {
+                                    stack.add(build_live_user_bubble(store, seg_id));
                                 }
-                            })
-                        },
-                    )
+                                LiveStreamSegmentKind::Thinking => {
+                                    stack.add(build_live_thinking_step(
+                                        store,
+                                        seg_id,
+                                        expanded_thinking_ids,
+                                    ));
+                                }
+                                LiveStreamSegmentKind::Tool => {
+                                    stack.add(build_live_tool_step(store, seg_id, call_id));
+                                }
+                                LiveStreamSegmentKind::Reply => {
+                                    stack.add(build_live_reply_segment(store, seg_id));
+                                }
+                            }
+                        }
+                    })
                 },
             );
 
-            let reasoning_block = when(
+            let standalone_status_row = when(
                 move || {
-                    active_live_stream(store).is_some_and(|s| !s.reasoning_text.trim().is_empty())
+                    is_active_task_generating(store)
+                        && active_live_stream(store).is_some_and(|s| {
+                            !s.status_label.trim().is_empty()
+                                && s.effective_segments()
+                                    .last()
+                                    .is_none_or(|seg| seg.kind != LiveStreamSegmentKind::Reply)
+                        })
                 },
                 move || {
-                    let connect_top = move || {
-                        !active_live_tools(store).is_empty()
-                            || conv
-                                .timeline()
-                                .timeline_entries()
-                                .with(|rows| rows.last().is_some_and(|r| r.is_step()))
-                    };
-
                     let icon = widget(
-                        IconGlyph::new(timeline_step_icon(StepKind::Thinking))
+                        IconGlyph::new(tabler::SPARKLES)
                             .size_role(TypeRole::Meta)
-                            .role(timeline_tone_icon_role(TimelineTone::Running))
+                            .role(SemanticColorRole::Accent)
                             .decorative(),
                     );
-
-                    let head = build_step_header(
-                        StepHeaderProps {
-                            title_src: move || String::from("思考"),
-                            detail_src: move || {
-                                let chars = active_live_stream(store)
-                                    .map(|s| s.reasoning_text.chars().count())
-                                    .unwrap_or(0);
-                                format!("{chars} 字")
-                            },
-                            tone_src: move || TimelineTone::Running,
-                            weight_src: move || TextWeight::Medium,
-                            expandable_src: move || true,
-                            expanded_src: move || reasoning_expanded.get(),
-                            trailing_actions: Vec::new(),
-                            header_target: None,
-                        },
-                        move |_| {
-                            reasoning_expanded.set_if_changed(!reasoning_expanded.get_untracked());
-                        },
-                    );
-
-                    let reasoning_body = widget(
-                        ScrollView::new(ScrollAxes::Vertical)
-                            .label("实时思考过程")
-                            .follow_end(true)
-                            .with_layout(|layout| {
-                                layout.width = Some(LengthSpec::Fill);
-                                layout.min_width = Some(LengthSpec::Px(0.0));
-                                layout.min_height = Some(LengthSpec::Px(0.0));
-                                layout.max_height = Some(LengthSpec::Px(space::XXXL * 9.0));
-                                layout.allow_shrink = true;
-                            }),
-                    )
-                    .children(
-                        widget({
-                            let mut t = Text::new("")
-                                .role(TypeRole::Hint)
-                                .color(SemanticColorRole::Muted);
-                            {
-                                let layout = t.style.layout_mut();
-                                layout.width = Some(LengthSpec::Fill);
-                                layout.white_space = WhiteSpaceSpec::Normal;
-                            }
-                            t
-                        })
-                        .value(move || {
-                            active_live_stream(store)
-                                .map(|s| s.reasoning_text)
-                                .unwrap_or_default()
-                        }),
-                    );
-
-                    let body = widget(timeline_body_column(SpacingStep::Xs)).children((
-                        head,
-                        collapse(move || reasoning_expanded.get(), reasoning_body).animate(true),
-                    ));
-
                     build_rail_row(
-                        AlignSpec::Start,
+                        AlignSpec::Baseline,
                         icon,
-                        connect_top,
                         || false,
+                        || false,
+                        SpacingStep::Sm,
                         SpacingStep::Xs,
-                        SpacingStep::Xs,
-                        body,
+                        build_live_status_line(store),
                     )
                 },
             );
-
-            let show_reply_row = move || {
-                let status_non_empty = is_active_task_generating(store)
-                    && active_live_stream(store).is_some_and(|s| !s.status_label.trim().is_empty());
-                let reply_non_empty =
-                    active_live_stream(store).is_some_and(|s| !s.reply_text.is_empty());
-                status_non_empty || reply_non_empty
-            };
-
-            let reply_row = when(show_reply_row, move || {
-                let icon = widget(
-                    IconGlyph::new(tabler::SPARKLES)
-                        .size_role(TypeRole::Meta)
-                        .role(SemanticColorRole::Accent)
-                        .decorative(),
-                );
-
-                let status_line = when(
-                    move || {
-                        is_active_task_generating(store)
-                            && active_live_stream(store)
-                                .is_some_and(|s| !s.status_label.trim().is_empty())
-                    },
-                    move || {
-                        widget(
-                            Stack::row(0.0)
-                                .gap_step(SpacingStep::Xs)
-                                .align(AlignSpec::Center)
-                                .min_width(LengthSpec::Px(0.0)),
-                        )
-                        .children((
-                            widget(
-                                Spinner::new("正在执行")
-                                    .label_visible(false)
-                                    .size(type_scale::HINT),
-                            ),
-                            truncating_text(move || {
-                                active_live_stream(store)
-                                    .map(|s| s.status_label)
-                                    .unwrap_or_default()
-                            })
-                            .foreground(Some(SemanticColorRole::Muted)),
-                        ))
-                    },
-                );
-
-                let reply_text = when(
-                    move || active_live_stream(store).is_some_and(|s| !s.reply_text.is_empty()),
-                    move || {
-                        let mut style = NodeStyle::default();
-                        {
-                            let layout = style.layout_mut();
-                            layout.width = Some(LengthSpec::Fill);
-                            layout.min_width = Some(LengthSpec::Px(0.0));
-                        }
-                        render_markdown_content(
-                            move || {
-                                active_live_stream(store)
-                                    .map(|s| s.reply_text)
-                                    .unwrap_or_default()
-                            },
-                            style,
-                            Some(store),
-                        )
-                    },
-                );
-
-                let body = widget(timeline_body_column(SpacingStep::Xs))
-                    .children((status_line, reply_text));
-
-                build_rail_row(
-                    AlignSpec::Baseline,
-                    icon,
-                    || false,
-                    || false,
-                    SpacingStep::Sm,
-                    SpacingStep::Xs,
-                    body,
-                )
-            });
 
             bind_target(
                 widget(
@@ -242,16 +173,238 @@ pub(super) fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl Int
                 ),
                 target_ids::STREAMING_REPLY_ROW,
             )
-            .children((live_tools_section, reasoning_block, reply_row))
+            .children((segments_view, standalone_status_row))
         },
     )
 }
 
-fn build_live_tool_step(
+fn build_live_user_bubble(store: Store<WorkbenchStore>, seg_id: &str) -> impl IntoView {
+    let bubble = Stack::column(0.0)
+        .padding_step(SpacingStep::Lg, SpacingStep::Md)
+        .surface(SemanticColorRole::Raised)
+        .border(SemanticColorRole::BorderSoft, HAIRLINE)
+        .width(LengthSpec::Shrink)
+        .shrink(1.0)
+        .min_width(LengthSpec::Px(0.0))
+        .max_width(BUBBLE_MAX_WIDTH);
+    let mut bubble_style = bubble.node_style();
+    bubble_style.corner_radii = Some([
+        Some(RadiusTier::Lg),
+        Some(RadiusTier::Lg),
+        Some(RadiusTier::Xs),
+        Some(RadiusTier::Lg),
+    ]);
+    let bubble = bubble.style(bubble_style);
+
+    let mut md_style = NodeStyle::default();
+    {
+        let layout = md_style.layout_mut();
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        layout.width = Some(LengthSpec::Shrink);
+    }
+    let seg_id_md = seg_id.to_owned();
+    let body = widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Shrink)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children(render_markdown_content(
+        move || {
+            lookup_segment(store, &seg_id_md)
+                .map(|s| s.text)
+                .unwrap_or_default()
+        },
+        md_style,
+        Some(store),
+    ));
+
+    widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Xs)
+            .justify(JustifySpec::End)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0))
+            .with_layout(|layout| {
+                layout.position = PositionSpec::Relative;
+                layout.theme.padding_top = Some(ThemeToken::Space(SpacingStep::Sm).into());
+                layout.theme.padding_bottom = Some(ThemeToken::Space(SpacingStep::Sm).into());
+            }),
+    )
+    .children(widget(bubble).children(body))
+}
+
+fn build_live_thinking_step(
     store: Store<WorkbenchStore>,
-    call_id: &str,
-    index: usize,
+    seg_id: &str,
+    expanded_thinking_ids: Signal<HashSet<String>>,
 ) -> impl IntoView {
+    let seg_id_top = seg_id.to_owned();
+    let seg_id_bottom = seg_id.to_owned();
+    let seg_id_tone = seg_id.to_owned();
+    let seg_id_detail = seg_id.to_owned();
+    let seg_id_exp = seg_id.to_owned();
+    let seg_id_toggle = seg_id.to_owned();
+    let seg_id_collapse = seg_id.to_owned();
+    let seg_id_body = seg_id.to_owned();
+
+    let tone_fn = move || {
+        let settled = lookup_segment(store, &seg_id_tone).is_some_and(|s| s.settled);
+        if !settled && is_active_task_generating(store) {
+            TimelineTone::Running
+        } else {
+            TimelineTone::Settled
+        }
+    };
+    let tone_for_icon = tone_fn.clone();
+
+    let icon = widget(
+        IconGlyph::new(timeline_step_icon(StepKind::Thinking))
+            .size_role(TypeRole::Meta)
+            .role(timeline_tone_icon_role(tone_fn()))
+            .decorative(),
+    )
+    .bind(move |glyph| {
+        let tone = tone_for_icon();
+        glyph.style.foreground = Some(timeline_tone_icon_role(tone));
+    });
+
+    let head = build_step_header(
+        StepHeaderProps {
+            title_src: move || String::from("思考"),
+            detail_src: move || {
+                let chars = lookup_segment(store, &seg_id_detail)
+                    .map(|s| s.text.chars().count())
+                    .unwrap_or(0);
+                format!("{chars} 字")
+            },
+            tone_src: tone_fn,
+            weight_src: move || title_weight_for_role(TimelineRole::Step(StepKind::Thinking)),
+            expandable_src: move || true,
+            expanded_src: move || expanded_thinking_ids.get().contains(&seg_id_exp),
+            trailing_actions: Vec::new(),
+            header_target: None,
+        },
+        move |_| {
+            expanded_thinking_ids.update(|set| {
+                if !set.remove(&seg_id_toggle) {
+                    set.insert(seg_id_toggle.clone());
+                }
+            });
+        },
+    );
+
+    let reasoning_body = widget(
+        ScrollView::new(ScrollAxes::Vertical)
+            .label("实时思考过程")
+            .follow_end(true)
+            .with_layout(|layout| {
+                layout.width = Some(LengthSpec::Fill);
+                layout.min_width = Some(LengthSpec::Px(0.0));
+                layout.min_height = Some(LengthSpec::Px(0.0));
+                layout.max_height = Some(LengthSpec::Px(space::XXXL * 9.0));
+                layout.allow_shrink = true;
+            }),
+    )
+    .children(
+        widget({
+            let mut t = Text::new("")
+                .role(TypeRole::Hint)
+                .color(SemanticColorRole::Muted);
+            {
+                let layout = t.style.layout_mut();
+                layout.width = Some(LengthSpec::Fill);
+                layout.white_space = WhiteSpaceSpec::Normal;
+            }
+            t
+        })
+        .value(move || {
+            lookup_segment(store, &seg_id_body)
+                .map(|s| s.text)
+                .unwrap_or_default()
+        }),
+    );
+
+    let body = widget(timeline_body_column(SpacingStep::Xs)).children((
+        head,
+        collapse(
+            move || expanded_thinking_ids.get().contains(&seg_id_collapse),
+            reasoning_body,
+        )
+        .animate(true),
+    ));
+
+    build_rail_row(
+        AlignSpec::Start,
+        icon,
+        move || segment_connect_top(store, &seg_id_top),
+        move || segment_connect_bottom(store, &seg_id_bottom),
+        SpacingStep::Xs,
+        SpacingStep::Xs,
+        body,
+    )
+}
+
+fn build_live_reply_segment(store: Store<WorkbenchStore>, seg_id: &str) -> impl IntoView {
+    let icon = widget(
+        IconGlyph::new(tabler::SPARKLES)
+            .size_role(TypeRole::Meta)
+            .role(SemanticColorRole::Accent)
+            .decorative(),
+    );
+
+    let seg_id_status = seg_id.to_owned();
+    let status_line = when(
+        move || {
+            is_active_task_generating(store)
+                && active_live_stream(store).is_some_and(|s| {
+                    !s.status_label.trim().is_empty()
+                        && s.effective_segments()
+                            .last()
+                            .is_some_and(|seg| seg.id == seg_id_status)
+                })
+        },
+        move || build_live_status_line(store),
+    );
+
+    let seg_id_vis = seg_id.to_owned();
+    let seg_id_md = seg_id.to_owned();
+    let reply_text = when(
+        move || lookup_segment(store, &seg_id_vis).is_some_and(|s| !s.text.is_empty()),
+        move || {
+            let mut style = NodeStyle::default();
+            {
+                let layout = style.layout_mut();
+                layout.width = Some(LengthSpec::Fill);
+                layout.min_width = Some(LengthSpec::Px(0.0));
+            }
+            let seg_id_src = seg_id_md.clone();
+            render_markdown_content(
+                move || {
+                    lookup_segment(store, &seg_id_src)
+                        .map(|s| s.text)
+                        .unwrap_or_default()
+                },
+                style,
+                Some(store),
+            )
+        },
+    );
+
+    let body = widget(timeline_body_column(SpacingStep::Xs)).children((status_line, reply_text));
+
+    build_rail_row(
+        AlignSpec::Baseline,
+        icon,
+        || false,
+        || false,
+        SpacingStep::Sm,
+        SpacingStep::Xs,
+        body,
+    )
+}
+
+fn build_live_tool_step(store: Store<WorkbenchStore>, seg_id: &str, call_id: &str) -> impl IntoView {
     let conv = store.conversation();
     let initial_tool = active_live_tools(store)
         .into_iter()
@@ -269,26 +422,11 @@ fn build_live_tool_step(
     };
     let step_kind = StepKind::from_tool(&tool_name);
 
-    let cid_connect_top = call_id.to_owned();
-    let connect_top = move || {
-        if index > 0 {
-            let _ = &cid_connect_top;
-            return true;
-        }
-        conv.timeline()
-            .timeline_entries()
-            .with(|rows| rows.last().is_some_and(|r| r.is_step()))
-    };
+    let seg_id_top = seg_id.to_owned();
+    let connect_top = move || segment_connect_top(store, &seg_id_top);
 
-    let cid_connect_bottom = call_id.to_owned();
-    let connect_bottom = move || {
-        let tools = active_live_tools(store);
-        let pos = tools.iter().position(|t| t.call_id == cid_connect_bottom);
-        let has_next_tool = pos.is_some_and(|i| i + 1 < tools.len());
-        let has_reasoning =
-            active_live_stream(store).is_some_and(|s| !s.reasoning_text.trim().is_empty());
-        has_next_tool || has_reasoning
-    };
+    let seg_id_bottom = seg_id.to_owned();
+    let connect_bottom = move || segment_connect_bottom(store, &seg_id_bottom);
 
     let cid_status = call_id.to_owned();
     let leading = dynamic(

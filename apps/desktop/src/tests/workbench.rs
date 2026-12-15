@@ -14968,6 +14968,143 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
 }
 
 #[test]
+fn live_stream_segments_preserve_chronological_interleaving_of_user_thinking_tools_and_reply() {
+    use crate::store::{LiveStreamSegmentKind, LiveTaskStreamState};
+
+    let mut state = LiveTaskStreamState::empty("task-chrono");
+    state.set_pending_user_prompt(String::from("请检查 Cargo.toml"));
+    state.push_reasoning_delta("step 1");
+    state.push_tool_started("c1", "read_file", "read_file: Cargo.toml");
+    state.push_tool_finished("c1", true, "ok");
+    state.push_reasoning_delta("step 2");
+    state.push_reply_delta("final");
+
+    let segs = state.effective_segments();
+    assert_eq!(segs.len(), 5);
+    assert_eq!(segs[0].kind, LiveStreamSegmentKind::User);
+    assert_eq!(segs[0].text, "请检查 Cargo.toml");
+    assert_eq!(segs[1].kind, LiveStreamSegmentKind::Thinking);
+    assert_eq!(segs[1].text, "step 1");
+    assert!(segs[1].settled);
+    assert_eq!(segs[2].kind, LiveStreamSegmentKind::Tool);
+    assert_eq!(segs[2].call_id, "c1");
+    assert!(segs[2].settled);
+    assert_eq!(segs[3].kind, LiveStreamSegmentKind::Thinking);
+    assert_eq!(segs[3].text, "step 2");
+    assert!(segs[3].settled);
+    assert_eq!(segs[4].kind, LiveStreamSegmentKind::Reply);
+    assert_eq!(segs[4].text, "final");
+}
+
+#[test]
+fn live_stream_renders_user_before_interleaved_thinking_tool_thinking_and_reply_in_vertical_order() {
+    use nana_ui::runtime::NativeMarkdown;
+
+    let mut state = crate::store::LiveTaskStreamState::empty("task-1");
+    state.set_pending_user_prompt(String::from("USER_PROMPT_MARKER"));
+    state.push_reasoning_delta("THINK_ONE_MARKER");
+    state.push_tool_started("call-1", "read_file", "TOOL_SUMMARY_MARKER");
+    state.push_tool_finished("call-1", true, "done");
+    state.push_reasoning_delta("THINK_TWO_MARKER");
+    state.push_reply_delta("REPLY_BODY_MARKER");
+
+    let mut initial = crate::store::WorkbenchStore::initial(lilia_harness::LiliaMode::Standard);
+    initial.shell.projects = vec![crate::store::ProjectRow {
+        id: String::from("proj-1"),
+        name: String::from("Proj"),
+        workspace_path: String::from("/tmp/proj"),
+    }];
+    initial.shell.tasks = vec![crate::store::TaskRow {
+        id: String::from("task-1"),
+        project_id: String::from("proj-1"),
+        title: String::from("Chrono Task"),
+        status: String::from("running"),
+        updated_at_ms: 0,
+    }];
+    initial.shell.active_project_id = String::from("proj-1");
+    initial.shell.active_task_id = String::from("task-1");
+    initial.conversation.live.generating_task_ids = vec![String::from("task-1")];
+    initial
+        .conversation
+        .live
+        .live_streams
+        .insert(String::from("task-1"), state);
+
+    let doc_id = DocumentId::new(8391).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 900.0);
+    let (mounted, _store) =
+        mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
+    for _ in 0..4 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+    }
+
+    let find_md_y = |needle: &str| -> f32 {
+        let node_id = find_entities::<NativeMarkdown>(document.context(), mounted.roots())
+            .into_iter()
+            .find(|(_, e)| {
+                document
+                    .context()
+                    .read(*e, |md| md.plain_text().contains(needle))
+                    .unwrap_or(false)
+            })
+            .unwrap_or_else(|| panic!("missing NativeMarkdown containing {needle}"))
+            .0;
+        document
+            .context()
+            .world()
+            .layout_box(node_id)
+            .unwrap_or_else(|| panic!("missing layout box for {needle}"))
+            .y
+    };
+    let find_text_ys = |needle: &str| -> Vec<f32> {
+        let mut ys: Vec<f32> =
+            find_entities::<nana_ui::runtime::Text>(document.context(), mounted.roots())
+                .into_iter()
+                .filter(|(_, e)| {
+                    document
+                        .context()
+                        .read(*e, |t| t.value.contains(needle))
+                        .unwrap_or(false)
+                })
+                .filter_map(|(id, _)| {
+                    document
+                        .context()
+                        .world()
+                        .layout_box(id)
+                        .map(|rect| rect.y)
+                })
+                .collect();
+        ys.sort_by(|a, b| a.total_cmp(b));
+        ys
+    };
+
+    let user_y = find_md_y("USER_PROMPT_MARKER");
+    let reply_y = find_md_y("REPLY_BODY_MARKER");
+    let thinking_ys = find_text_ys("思考");
+    let tool_ys = find_text_ys("TOOL_SUMMARY_MARKER");
+
+    assert!(
+        thinking_ys.len() >= 2,
+        "expected 2 distinct thinking blocks in chronological order, got {thinking_ys:?}"
+    );
+    assert_eq!(tool_ys.len(), 1, "expected 1 tool row, got {tool_ys:?}");
+    let thinking1_y = thinking_ys[0];
+    let tool1_y = tool_ys[0];
+    let thinking2_y = thinking_ys[1];
+
+    assert!(
+        user_y < thinking1_y
+            && thinking1_y < tool1_y
+            && tool1_y < thinking2_y
+            && thinking2_y < reply_y,
+        "expected strict vertical chronological order: user({user_y}) < thinking1({thinking1_y}) < tool1({tool1_y}) < thinking2({thinking2_y}) < reply({reply_y})"
+    );
+}
+
+#[test]
 fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restart() {
     use crate::messages::{ConversationMsg, DesktopMessage, ShellMsg};
 
