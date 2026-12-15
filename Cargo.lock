@@ -2381,6 +2381,7 @@ name = "lilia-platform"
 version = "0.1.0"
 dependencies = [
  "keyring",
+ "keyring-core",
  "reqwest",
  "uuid",
  "windows",

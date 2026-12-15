@@ -43,7 +43,7 @@ use lilia_plugin_extensions::{
 use lilia_plugin_mcp::{
     KeyringCredentialResolver, McpConfigScope, McpElicitationRequest, McpError, McpManager,
     McpOAuthConfig, McpOAuthTokenSet, McpServerConfig, McpServerStatus, McpTransportConfig,
-    delete_server_auth_token, read_server_auth_token, run_oauth_pkce_login,
+    delete_server_auth_token, has_server_auth_token, run_oauth_pkce_login,
     store_server_auth_token,
 };
 use lilia_plugin_remote::{
@@ -53,8 +53,9 @@ use lilia_plugin_remote::{
 };
 use lilia_plugin_terminal::{PtySessionManager, TerminalExecutionTracker, TerminalStreamListener};
 use lilia_plugin_web::{
-    WebPluginConfig, WebSearchConfig, load_web_search_config as load_web_search_cfg,
-    read_search_api_key, save_web_search_config as save_web_search_cfg, store_search_api_key,
+    WebPluginConfig, WebSearchConfig, has_search_api_key,
+    load_web_search_config as load_web_search_cfg, save_web_search_config as save_web_search_cfg,
+    store_search_api_key,
 };
 use lilia_plugin_workspace::{WorkspaceError, WorkspaceResolver, WorkspaceSandbox};
 use lilia_storage::{
@@ -100,14 +101,14 @@ use crate::profile_store::{
 use crate::prompt_engine::PromptAssemblyInspection;
 use crate::provider_config::{
     DetectedEnvProvider, LiliaProviderPreset, LiliaProviderProfile, ProviderConnectionTestResult,
-    builtin_provider_presets as catalog_provider_presets, default_credential_key_for_provider,
+    builtin_provider_presets as catalog_provider_presets,
     delete_provider_profile as remove_provider_profile, delete_provider_secret,
     detect_env_providers as scan_env_providers, env_provider_template,
     list_provider_models as fetch_provider_models, load_provider_profiles,
     profile_to_provider_config, rename_provider_profile as rename_saved_provider_profile,
     save_provider_profile as persist_provider_profile,
-    set_default_provider_profile as update_default_provider_profile, store_provider_secret,
-    test_provider_connection as probe_provider_connection,
+    set_default_provider_profile as update_default_provider_profile,
+    store_provider_secret_with_rotation, test_provider_connection as probe_provider_connection,
 };
 use crate::remote_bridge::{
     AttachedServiceInfo, HarnessRemoteCommandHandler, RemoteBridgeServer, SharedHarnessMode,
@@ -984,7 +985,7 @@ impl LiliaHarnessRuntime {
 
     pub fn has_mcp_auth_token(&self, credential_key: &str) -> bool {
         let trimmed = credential_key.trim();
-        !trimmed.is_empty() && read_server_auth_token(trimmed).ok().flatten().is_some()
+        !trimmed.is_empty() && has_server_auth_token(trimmed)
     }
 
     pub fn upsert_mcp_server(
@@ -1198,7 +1199,7 @@ impl LiliaHarnessRuntime {
             .map(str::trim)
             .filter(|k| !k.is_empty())
             .or_else(|| config.provider.default_credential_key())
-            .is_some_and(|key| read_search_api_key(key).ok().flatten().is_some())
+            .is_some_and(has_search_api_key)
     }
 
     pub fn save_web_search_config(
@@ -1894,10 +1895,11 @@ impl LiliaHarnessRuntime {
     ) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
         let trimmed_secret = api_key.map(str::trim).filter(|value| !value.is_empty());
         if let Some(secret) = trimmed_secret {
-            if profile.credential_key.trim().is_empty() {
-                profile.credential_key = default_credential_key_for_provider(&profile.id);
-            }
-            store_provider_secret(&profile.credential_key, secret)?;
+            profile.credential_key = store_provider_secret_with_rotation(
+                &profile.id,
+                &profile.credential_key,
+                secret,
+            )?;
         }
         let target_id = profile.id.trim().to_owned();
         let profiles = persist_provider_profile(&self.paths, profile)?;
@@ -2011,10 +2013,11 @@ impl LiliaHarnessRuntime {
         let old_trimmed = old_id.trim();
         let trimmed_secret = api_key.map(str::trim).filter(|v| !v.is_empty());
         if let Some(secret) = trimmed_secret {
-            if new_profile.credential_key.trim().is_empty() {
-                new_profile.credential_key = default_credential_key_for_provider(&new_profile.id);
-            }
-            store_provider_secret(&new_profile.credential_key, secret)?;
+            new_profile.credential_key = store_provider_secret_with_rotation(
+                &new_profile.id,
+                &new_profile.credential_key,
+                secret,
+            )?;
         }
         let target_id = new_profile.id.trim().to_owned();
         let profiles = rename_saved_provider_profile(&self.paths, old_trimmed, new_profile)?;

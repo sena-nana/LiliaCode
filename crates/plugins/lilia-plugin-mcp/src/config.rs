@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lilia_platform::credential::{
-    DEFAULT_CREDENTIAL_SERVICE, delete_secret, read_secret, store_secret,
+    DEFAULT_CREDENTIAL_SERVICE, delete_secret, has_secret, read_secret, store_secret,
 };
 use lilia_storage::LiliaDataPaths;
 use serde::{Deserialize, Serialize};
@@ -122,6 +122,10 @@ pub fn read_server_auth_token(credential_key: &str) -> Result<Option<String>, Mc
 pub fn delete_server_auth_token(credential_key: &str) -> Result<(), McpError> {
     validate_credential_key(credential_key)?;
     delete_secret(credential_key).map_err(|err| McpError::Credential(err.to_string()))
+}
+
+pub fn has_server_auth_token(credential_key: &str) -> bool {
+    validate_credential_key(credential_key).is_ok() && has_secret(credential_key)
 }
 
 /// OAuth 2.0 / PKCE metadata discovered via `.well-known/oauth-protected-resource` or

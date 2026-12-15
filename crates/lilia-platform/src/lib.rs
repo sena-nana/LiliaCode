@@ -20,7 +20,7 @@ pub use autostart::{
 };
 pub use credential::{
     CredentialEntry, DEFAULT_CREDENTIAL_SERVICE, KeyringStatus, check_keyring_status,
-    check_keyring_status_for, delete_secret, has_secret, read_secret, store_secret,
+    check_keyring_status_for, delete_secret, has_secret, has_secret_in, read_secret, store_secret,
 };
 pub use error::{PlatformError, PlatformResult};
 pub use notification::{

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use lilia_platform::credential::{
-    DEFAULT_CREDENTIAL_SERVICE, delete_secret, read_secret, store_secret,
+    DEFAULT_CREDENTIAL_SERVICE, delete_secret, has_secret, read_secret, store_secret,
 };
 use lilia_storage::LiliaDataPaths;
 use reqwest::Method;
@@ -139,6 +139,10 @@ pub fn read_search_api_key(credential_key: &str) -> Result<Option<String>, WebEr
 pub fn delete_search_api_key(credential_key: &str) -> Result<(), WebError> {
     validate_credential_key(credential_key)?;
     delete_secret(credential_key).map_err(|err| WebError::Credential(err.to_string()))
+}
+
+pub fn has_search_api_key(credential_key: &str) -> bool {
+    validate_credential_key(credential_key).is_ok() && has_secret(credential_key)
 }
 
 /// Non-secret web search configuration persisted at `$LILIA_HOME/config/web.json`.

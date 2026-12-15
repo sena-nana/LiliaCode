@@ -11,6 +11,35 @@ pub struct CredentialEntry {
     inner: keyring::Entry,
 }
 
+fn map_keyring_error(code: &'static str, error: keyring::Error) -> PlatformError {
+    #[cfg(target_os = "macos")]
+    if let keyring::Error::PlatformFailure(ref inner) | keyring::Error::NoStorageAccess(ref inner) =
+        error
+    {
+        let debug = format!("{inner:?}");
+        if debug.contains("code: -25244") {
+            return PlatformError::new(
+                "credential_owner_mismatch",
+                "系统钥匙串中已存在由旧版本保存的凭据，当前版本无法直接覆盖，请重新输入并保存 API Key",
+                false,
+            );
+        }
+        if debug.contains("code: -25293") || debug.contains("code: -128") {
+            return PlatformError::transient(
+                code,
+                "系统钥匙串授权失败，请允许访问登录钥匙串，或重新输入 API Key 后保存",
+            );
+        }
+        if debug.contains("code: -25308") {
+            return PlatformError::transient(
+                code,
+                "系统钥匙串当前已锁定，请先解锁登录钥匙串后重试",
+            );
+        }
+    }
+    PlatformError::transient(code, error)
+}
+
 impl CredentialEntry {
     pub fn open(service: &str, key: &str) -> PlatformResult<Self> {
         let trimmed = key.trim();
@@ -32,21 +61,27 @@ impl CredentialEntry {
         match self.inner.get_secret() {
             Ok(secret) => Ok(Some(secret)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(PlatformError::transient("credential_read_failed", error)),
+            Err(error) => Err(map_keyring_error("credential_read_failed", error)),
         }
     }
 
     pub fn write(&self, secret: &[u8]) -> PlatformResult<()> {
+        #[cfg(target_os = "macos")]
+        if let Err(err) = self.delete()
+            && err.code == "credential_owner_mismatch"
+        {
+            return Err(err);
+        }
         self.inner
             .set_secret(secret)
-            .map_err(|error| PlatformError::transient("credential_write_failed", error))
+            .map_err(|error| map_keyring_error("credential_write_failed", error))
     }
 
     /// Deleting an absent entry succeeds, so callers can converge on "gone".
     pub fn delete(&self) -> PlatformResult<()> {
         match self.inner.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(PlatformError::transient("credential_delete_failed", error)),
+            Err(error) => Err(map_keyring_error("credential_delete_failed", error)),
         }
     }
 }
@@ -118,9 +153,39 @@ pub fn delete_secret_in(service: &str, key: &str) -> PlatformResult<()> {
     entry.delete()
 }
 
+/// Returns `true` when an entry exists under `(service, key)` without decrypting on macOS.
+pub fn has_secret_in(service: &str, key: &str) -> PlatformResult<bool> {
+    let trimmed_service = service.trim();
+    let trimmed_key = key.trim();
+    if trimmed_service.is_empty() || trimmed_key.is_empty() {
+        return Ok(false);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(err) = keyring::Entry::store_status() {
+            return Err(PlatformError::transient("credential_read_failed", err));
+        }
+        let spec = std::collections::HashMap::from([
+            ("service", trimmed_service),
+            ("user", trimmed_key),
+        ]);
+        match keyring_core::Entry::search(&spec) {
+            Ok(entries) => Ok(!entries.is_empty()),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(error) => Err(map_keyring_error("credential_read_failed", error)),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(read_secret_in(trimmed_service, trimmed_key)?.is_some())
+    }
+}
+
 /// Returns `true` when a non-empty UTF-8 secret is currently stored under `key`.
 pub fn has_secret(key: &str) -> bool {
-    read_secret(key).ok().flatten().is_some()
+    has_secret_in(DEFAULT_CREDENTIAL_SERVICE, key).unwrap_or(false)
 }
 
 /// Diagnostic snapshot describing whether the OS keyring backend is accessible.
@@ -214,5 +279,100 @@ mod tests {
         let status = check_keyring_status();
         assert_eq!(status.service, DEFAULT_CREDENTIAL_SERVICE);
         assert!(!status.backend_detail.is_empty());
+    }
+
+    struct SecretCleanupGuard(String);
+
+    impl Drop for SecretCleanupGuard {
+        fn drop(&mut self) {
+            let _ = delete_secret(&self.0);
+        }
+    }
+
+    #[test]
+    fn secret_roundtrip_overwrite_and_existence_check() {
+        if !check_keyring_status().available {
+            return;
+        }
+        let key = format!("test.lilia.roundtrip.{}", uuid::Uuid::new_v4());
+        let _cleanup = SecretCleanupGuard(key.clone());
+
+        assert!(!has_secret(&key));
+        assert_eq!(
+            has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &key).expect("has_secret_in"),
+            false
+        );
+
+        store_secret(&key, "initial-secret").expect("store initial secret");
+        assert!(has_secret(&key));
+        assert_eq!(
+            has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &key).expect("has_secret_in after store"),
+            true
+        );
+
+        store_secret(&key, "updated-secret").expect("overwrite secret");
+        assert_eq!(
+            read_secret(&key).expect("read updated secret").as_deref(),
+            Some("updated-secret")
+        );
+
+        delete_secret(&key).expect("delete secret");
+        assert!(!has_secret(&key));
+        assert_eq!(read_secret(&key).expect("read deleted secret"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    struct SecurityCliCleanupGuard(String);
+
+    #[cfg(target_os = "macos")]
+    impl Drop for SecurityCliCleanupGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("/usr/bin/security")
+                .args([
+                    "delete-generic-password",
+                    "-s",
+                    DEFAULT_CREDENTIAL_SERVICE,
+                    "-a",
+                    &self.0,
+                ])
+                .output();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cross_binary_entry_checks_existence_and_reports_owner_mismatch() {
+        if !check_keyring_status().available {
+            return;
+        }
+        let key = format!("test.lilia.crossbin.{}", uuid::Uuid::new_v4());
+        let _cleanup = SecurityCliCleanupGuard(key.clone());
+
+        let status = std::process::Command::new("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-s",
+                DEFAULT_CREDENTIAL_SERVICE,
+                "-a",
+                &key,
+                "-w",
+                "initial-secret",
+            ])
+            .status()
+            .expect("run /usr/bin/security add-generic-password");
+        assert!(
+            status.success(),
+            "failed to seed keychain entry with /usr/bin/security"
+        );
+
+        assert!(has_secret(&key));
+        assert_eq!(
+            has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &key).expect("metadata check"),
+            true
+        );
+
+        let err = store_secret(&key, "replaced-by-lilia")
+            .expect_err("cross-binary overwrite must fail fast with owner mismatch");
+        assert_eq!(err.code, "credential_owner_mismatch");
     }
 }

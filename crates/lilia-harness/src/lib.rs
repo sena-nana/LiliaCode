@@ -195,7 +195,8 @@ pub use provider_config::{
     is_local_keyless_endpoint, list_provider_models, load_provider_profiles,
     parse_models_response_json, profile_to_provider_config, providers_file_path,
     rename_provider_profile, resolve_provider_credential, save_provider_profile,
-    set_default_provider_profile, store_provider_secret, test_provider_connection,
+    set_default_provider_profile, store_provider_secret, store_provider_secret_with_rotation,
+    test_provider_connection,
 };
 pub use remote_bridge::{
     AttachedServiceInfo, HarnessRemoteCommandHandler, RemoteBridgeServer,

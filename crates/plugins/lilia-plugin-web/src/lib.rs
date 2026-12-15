@@ -20,7 +20,8 @@ pub use search::{
     InMemoryWebCredentialResolver, KeyringWebCredentialResolver, MAX_SEARCH_RESULTS,
     WEB_CONFIG_FILE_NAME, WebCredentialResolver, WebSearchConfig, WebSearchHit,
     WebSearchProviderKind, WebSearchRequest, WebSearchResponse, delete_search_api_key,
-    load_web_search_config, parse_duckduckgo_html, read_search_api_key, save_web_search_config,
+    has_search_api_key, load_web_search_config, parse_duckduckgo_html, read_search_api_key,
+    save_web_search_config,
     search_web, store_search_api_key, web_config_file_path,
 };
 pub use ssrf::{SsrfPolicy, is_blocked_ip, validate_parsed_url, validate_public_url};

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use lilia_platform::credential::{
-    DEFAULT_CREDENTIAL_SERVICE, delete_secret, has_secret, read_secret, read_secret_in,
-    store_secret,
+    DEFAULT_CREDENTIAL_SERVICE, delete_secret, has_secret, has_secret_in, read_secret,
+    read_secret_in, store_secret,
 };
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
@@ -342,6 +342,35 @@ pub fn store_provider_secret(credential_key: &str, secret: &str) -> Result<(), H
         return Err(HarnessError::Agent("API secret must not be empty".into()));
     }
     store_secret(trimmed_key, trimmed_secret).map_err(|err| HarnessError::Agent(err.to_string()))
+}
+
+pub fn store_provider_secret_with_rotation(
+    provider_id: &str,
+    credential_key: &str,
+    secret: &str,
+) -> Result<String, HarnessError> {
+    let primary_key = if credential_key.trim().is_empty() {
+        default_credential_key_for_provider(provider_id)
+    } else {
+        credential_key.trim().to_owned()
+    };
+    validate_credential_key(&primary_key)?;
+    let trimmed_secret = secret.trim();
+    if trimmed_secret.is_empty() {
+        return Err(HarnessError::Agent("API secret must not be empty".into()));
+    }
+    match store_secret(&primary_key, trimmed_secret) {
+        Ok(()) => Ok(primary_key),
+        Err(err) if err.code == "credential_owner_mismatch" => {
+            let base = default_credential_key_for_provider(provider_id);
+            let uuid_hex = uuid::Uuid::new_v4().simple().to_string();
+            let rotated_key = format!("{base}.{}", &uuid_hex[..8]);
+            store_secret(&rotated_key, trimmed_secret)
+                .map_err(|err| HarnessError::Agent(err.to_string()))?;
+            Ok(rotated_key)
+        }
+        Err(err) => Err(HarnessError::Agent(err.to_string())),
+    }
 }
 
 pub fn delete_provider_secret(credential_key: &str) -> Result<(), HarnessError> {
@@ -1058,7 +1087,8 @@ pub fn profile_to_provider_config(
 ) -> Result<Option<LiliaProviderConfig>, HarnessError> {
     let family = profile.protocol_family.to_ascii_lowercase();
     let is_anthropic = family.starts_with("anthropic");
-    let has_secret = resolve_provider_credential(&profile.credential_key)?.is_some();
+    let has_secret = has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &profile.credential_key)
+        .map_err(|err| HarnessError::Agent(err.to_string()))?;
     let keyless_local = !is_anthropic && is_local_keyless_endpoint(&profile.endpoint);
     if !has_secret && !keyless_local {
         return Ok(None);
