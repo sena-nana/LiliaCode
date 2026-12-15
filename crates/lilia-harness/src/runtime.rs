@@ -108,6 +108,7 @@ use crate::provider_config::{
     profile_to_provider_config, rename_provider_profile as rename_saved_provider_profile,
     save_provider_profile as persist_provider_profile,
     set_default_provider_profile as update_default_provider_profile,
+    set_default_provider_profile_and_model as update_default_provider_profile_and_model,
     store_provider_secret_with_rotation, test_provider_connection as probe_provider_connection,
 };
 use crate::remote_bridge::{
@@ -418,7 +419,9 @@ impl LiliaHarnessRuntime {
         let shared_mode = Arc::new(Mutex::new(SharedHarnessMode {
             active_mode: initial_mode,
             profile_id: active_profile.profile_id.clone(),
-            default_permission_mode: initial_mode.capabilities().default_permission_mode,
+            default_permission_mode: LiliaPermissionMode::from_agent_mode(
+                initial_mode.capabilities().default_permission_mode,
+            ),
         }));
         let mode_resolver_shared = Arc::clone(&shared_mode);
         let fallback_mode_name = initial_mode.as_str().to_owned();
@@ -465,7 +468,7 @@ impl LiliaHarnessRuntime {
         if let Some(perm) = active_spec.default_permission_mode
             && let Ok(mut guard) = shared_mode.lock()
         {
-            guard.default_permission_mode = perm.as_agent_mode();
+            guard.default_permission_mode = perm;
         }
 
         let runtime = Self {
@@ -804,10 +807,9 @@ impl LiliaHarnessRuntime {
         self.engine.set_profile_spec_settings(&spec);
         self.engine.configure_profile(&compiled)?;
         self.active_mode = mode;
-        let effective_default_perm = spec
-            .default_permission_mode
-            .map(|m| m.as_agent_mode())
-            .unwrap_or_else(|| mode.capabilities().default_permission_mode);
+        let effective_default_perm = spec.default_permission_mode.unwrap_or_else(|| {
+            LiliaPermissionMode::from_agent_mode(mode.capabilities().default_permission_mode)
+        });
         self.active_spec = spec;
         if let Ok(mut guard) = self.shared_mode.lock() {
             guard.active_mode = mode;
@@ -834,10 +836,11 @@ impl LiliaHarnessRuntime {
         self.engine.set_profile_spec_settings(&spec);
         self.engine.configure_profile(&compiled)?;
         if spec.mode == self.active_mode() {
-            let effective_default_perm = spec
-                .default_permission_mode
-                .map(|m| m.as_agent_mode())
-                .unwrap_or_else(|| spec.mode.capabilities().default_permission_mode);
+            let effective_default_perm = spec.default_permission_mode.unwrap_or_else(|| {
+                LiliaPermissionMode::from_agent_mode(
+                    spec.mode.capabilities().default_permission_mode,
+                )
+            });
             self.active_spec = spec;
             if let Ok(mut guard) = self.shared_mode.lock() {
                 guard.profile_id = compiled.profile_id.clone();
@@ -896,10 +899,11 @@ impl LiliaHarnessRuntime {
                     .map_err(|err| HarnessError::Profile(err.message))?;
                 self.engine.set_profile_spec_settings(&spec);
                 self.engine.configure_profile(&compiled)?;
-                let effective_default_perm = spec
-                    .default_permission_mode
-                    .map(|m| m.as_agent_mode())
-                    .unwrap_or_else(|| LiliaMode::Standard.capabilities().default_permission_mode);
+                let effective_default_perm = spec.default_permission_mode.unwrap_or_else(|| {
+                    LiliaPermissionMode::from_agent_mode(
+                        LiliaMode::Standard.capabilities().default_permission_mode,
+                    )
+                });
                 if let Ok(mut guard) = self.shared_mode.lock() {
                     guard.active_mode = LiliaMode::Standard;
                     guard.profile_id = compiled.profile_id.clone();
@@ -927,10 +931,9 @@ impl LiliaHarnessRuntime {
         self.engine.set_profile_spec_settings(&spec);
         self.engine.configure_profile(&compiled)?;
         self.active_mode = spec.mode;
-        let effective_default_perm = spec
-            .default_permission_mode
-            .map(|m| m.as_agent_mode())
-            .unwrap_or_else(|| spec.mode.capabilities().default_permission_mode);
+        let effective_default_perm = spec.default_permission_mode.unwrap_or_else(|| {
+            LiliaPermissionMode::from_agent_mode(spec.mode.capabilities().default_permission_mode)
+        });
         self.active_spec = spec.clone();
         if let Ok(mut guard) = self.shared_mode.lock() {
             guard.active_mode = spec.mode;
@@ -1400,7 +1403,9 @@ impl LiliaHarnessRuntime {
             .unwrap_or_else(|_| {
                 (
                     self.active_profile.profile_id.clone(),
-                    self.capabilities().default_permission_mode,
+                    LiliaPermissionMode::from_agent_mode(
+                        self.capabilities().default_permission_mode,
+                    ),
                 )
             });
         LiliaTaskBridge::new(
@@ -1409,6 +1414,43 @@ impl LiliaHarnessRuntime {
             profile_id,
             permission_mode,
         )
+    }
+
+    pub fn global_lilia_permission_mode(&self) -> LiliaPermissionMode {
+        let (profile_id, fallback) = self
+            .shared_mode
+            .lock()
+            .map(|guard| (guard.profile_id.clone(), guard.default_permission_mode))
+            .unwrap_or_else(|_| {
+                (
+                    self.active_profile.profile_id.clone(),
+                    LiliaPermissionMode::from_agent_mode(
+                        self.capabilities().default_permission_mode,
+                    ),
+                )
+            });
+        self.engine
+            .effective_lilia_permission_mode(None, Some(&profile_id), fallback)
+    }
+
+    pub fn set_global_lilia_permission_mode(
+        &self,
+        mode: LiliaPermissionMode,
+    ) -> Result<(), HarnessError> {
+        self.engine.permission_modes().set_global_default(mode)
+    }
+
+    pub fn default_reasoning_effort(&self) -> ReasoningEffort {
+        self.engine.task_overrides().default_reasoning_effort()
+    }
+
+    pub fn set_default_reasoning_effort(
+        &self,
+        effort: ReasoningEffort,
+    ) -> Result<(), HarnessError> {
+        self.engine
+            .task_overrides()
+            .set_default_reasoning_effort(effort)
     }
 
     pub fn turn_executor(&self) -> LiliaTurnExecutor {
@@ -1940,6 +1982,25 @@ impl LiliaHarnessRuntime {
         let target = provider_id.trim();
         let profiles = update_default_provider_profile(&self.paths, target)?;
         if let Some(profile) = profiles.iter().find(|item| item.id == target) {
+            self.sync_provider_into_engine(profile)?;
+            let _ = self.engine.set_default_provider(&profile.id);
+        }
+        Ok(profiles)
+    }
+
+    pub fn set_default_provider_and_model(
+        &self,
+        provider_id: &str,
+        model: Option<&str>,
+    ) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
+        let target = provider_id.trim();
+        let profiles = update_default_provider_profile_and_model(&self.paths, target, model)?;
+        if let Some(profile) = profiles.iter().find(|item| item.id == target)
+            && self
+                .engine
+                .set_default_provider_and_model(&profile.id, Some(&profile.model))
+                .is_err()
+        {
             self.sync_provider_into_engine(profile)?;
             let _ = self.engine.set_default_provider(&profile.id);
         }
@@ -3409,7 +3470,9 @@ impl LiliaTurnExecutor {
             .unwrap_or_else(|_| {
                 (
                     format!("lilia.profile.{}", LiliaMode::Standard.as_str()),
-                    LiliaMode::Standard.capabilities().default_permission_mode,
+                    LiliaPermissionMode::from_agent_mode(
+                        LiliaMode::Standard.capabilities().default_permission_mode,
+                    ),
                 )
             });
         LiliaTaskBridge::new(
@@ -3418,6 +3481,30 @@ impl LiliaTurnExecutor {
             profile_id,
             permission_mode,
         )
+    }
+
+    pub fn global_lilia_permission_mode(&self) -> LiliaPermissionMode {
+        let (profile_id, fallback) = self
+            .shared_mode
+            .lock()
+            .map(|guard| (guard.profile_id.clone(), guard.default_permission_mode))
+            .unwrap_or_else(|_| {
+                (
+                    format!("lilia.profile.{}", LiliaMode::Standard.as_str()),
+                    LiliaPermissionMode::from_agent_mode(
+                        LiliaMode::Standard.capabilities().default_permission_mode,
+                    ),
+                )
+            });
+        self.engine
+            .effective_lilia_permission_mode(None, Some(&profile_id), fallback)
+    }
+
+    pub fn set_global_lilia_permission_mode(
+        &self,
+        mode: LiliaPermissionMode,
+    ) -> Result<(), HarnessError> {
+        self.engine.permission_modes().set_global_default(mode)
     }
 
     pub fn ensure_task_session(&self, task_id: &TaskId) -> Result<AgentSession, HarnessError> {

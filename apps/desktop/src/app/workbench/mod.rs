@@ -1068,6 +1068,11 @@ impl LiliaDesktopApp {
                     &pairs,
                 );
             }
+        } else {
+            initial.conversation.composer.permission_mode =
+                lilia_permission_mode_key(guard.global_lilia_permission_mode()).to_owned();
+            initial.conversation.composer.task_reasoning_effort =
+                reasoning_effort_key(guard.default_reasoning_effort()).to_owned();
         }
         let (used_tokens, context_window, context_percent, cost_label) =
             telemetry_conversation_metrics(trajectory_view.as_ref());
@@ -1293,10 +1298,10 @@ impl LiliaDesktopApp {
         } else {
             (
                 false,
-                String::from("ask"),
+                lilia_permission_mode_key(guard.global_lilia_permission_mode()).to_owned(),
                 None,
                 None,
-                String::from("auto"),
+                reasoning_effort_key(guard.default_reasoning_effort()).to_owned(),
                 Vec::new(),
                 Vec::new(),
             )
@@ -2079,10 +2084,10 @@ impl LiliaDesktopApp {
         } else {
             (
                 false,
-                String::from("ask"),
+                lilia_permission_mode_key(guard.global_lilia_permission_mode()).to_owned(),
                 None,
                 None,
-                String::from("auto"),
+                reasoning_effort_key(guard.default_reasoning_effort()).to_owned(),
                 Vec::new(),
                 Vec::new(),
             )
@@ -2265,10 +2270,10 @@ impl LiliaDesktopApp {
             } else {
                 (
                     false,
-                    String::from("ask"),
+                    lilia_permission_mode_key(guard.global_lilia_permission_mode()).to_owned(),
                     None,
                     None,
-                    String::from("auto"),
+                    reasoning_effort_key(guard.default_reasoning_effort()).to_owned(),
                     Vec::new(),
                     Vec::new(),
                 )

@@ -14966,3 +14966,217 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
         assert!(pinned.contains(&extra_id));
     }
 }
+
+#[test]
+fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restart() {
+    use crate::messages::{ConversationMsg, DesktopMessage, ShellMsg};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+    let ws_configured = tempfile::tempdir().expect("temp ws configured");
+
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    runtime
+        .save_provider_profile_with_secret(
+            lilia_harness::LiliaProviderProfile {
+                id: String::from("prov-a"),
+                label: String::from("Provider A"),
+                protocol_family: String::from("openai.chat-completions"),
+                endpoint: String::from("http://127.0.0.1:11434/v1"),
+                model: String::from("model-a1"),
+                credential_key: String::new(),
+                is_default: true,
+                models: vec![String::from("model-a1"), String::from("model-a2")],
+                proxy_url: None,
+                custom_headers: std::collections::BTreeMap::new(),
+                context_window_override: None,
+                model_limits: Default::default(),
+            },
+            None,
+        )
+        .expect("save prov-a");
+    runtime
+        .save_provider_profile_with_secret(
+            lilia_harness::LiliaProviderProfile {
+                id: String::from("prov-b"),
+                label: String::from("Provider B"),
+                protocol_family: String::from("openai.chat-completions"),
+                endpoint: String::from("http://127.0.0.1:11434/v1"),
+                model: String::from("model-b1"),
+                credential_key: String::new(),
+                is_default: false,
+                models: vec![String::from("model-b1"), String::from("model-b2")],
+                proxy_url: None,
+                custom_headers: std::collections::BTreeMap::new(),
+                context_window_override: None,
+                model_limits: Default::default(),
+            },
+            None,
+        )
+        .expect("save prov-b");
+    let proj_default = runtime
+        .create_project("Default", Some(ws.path().to_str().unwrap()))
+        .expect("create proj default");
+    let mut proj_override = runtime
+        .create_project("Configured", Some(ws_configured.path().to_str().unwrap()))
+        .expect("create proj configured");
+    proj_override
+        .settings
+        .values
+        .insert(String::from("default_permission_mode"), String::from("read_only"));
+    proj_override.revision = proj_override.revision.next();
+    runtime
+        .product_store()
+        .upsert_project(&proj_override)
+        .expect("save configured project");
+
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9811).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+
+    let settle_doc = |app: &mut LiliaDesktopApp,
+                      doc: &mut RuntimeDocument,
+                      shaper: &mut NanaTextShaper| {
+        for _ in 0..3 {
+            let msgs = doc.context_mut().take_program_messages();
+            for raw in msgs {
+                if let Ok(msg) = raw.downcast::<DesktopMessage>() {
+                    app.process_desktop_message(WindowId::PRIMARY, doc.context_mut(), None, *msg)
+                        .expect("process queued message");
+                }
+            }
+            doc.context_mut().flush_reactive().expect("flush");
+            doc.flush(viewport, shaper).expect("layout");
+        }
+    };
+    settle_doc(&mut app, &mut document, &mut shaper);
+
+    // 1. With no active task, set permission=bypass, then choose non-default provider+model and effort=high.
+    // Switching model when active_task_id is empty MUST NOT wipe out permission_mode="bypass".
+    for msg in [
+        DesktopMessage::from(ConversationMsg::SetTaskPermissionMode(String::from("bypass"))),
+        DesktopMessage::from(ConversationMsg::SetTaskModelOverride {
+            provider_id: Some(String::from("prov-b")),
+            model: Some(String::from("model-b2")),
+        }),
+        DesktopMessage::from(ConversationMsg::SetTaskReasoningEffort(String::from("high"))),
+    ] {
+        app.process_desktop_message(WindowId::PRIMARY, document.context_mut(), None, msg)
+            .expect("apply global composer settings");
+    }
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let composer = session.store.conversation().composer();
+        assert_eq!(composer.permission_mode().get_untracked(), "bypass");
+        assert_eq!(composer.task_reasoning_effort().get_untracked(), "high");
+        assert_eq!(composer.task_provider_override().get_untracked(), None);
+        assert_eq!(composer.task_model_override().get_untracked(), None);
+        let providers = session.store.settings().providers().get_untracked();
+        let default_prov = providers
+            .iter()
+            .find(|p| p.is_default)
+            .expect("default provider");
+        assert_eq!(default_prov.id, "prov-b");
+        assert_eq!(default_prov.model, "model-b2");
+    }
+
+    // 2. Creating a new task in a normal workspace inherits global Bypass & High effort.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::NewTaskInProject(
+            proj_default.id.as_str().to_owned(),
+        )),
+    )
+    .expect("new task in default project");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let tid = session.store.shell().active_task_id().get_untracked();
+        assert!(!tid.is_empty());
+        assert_eq!(
+            session
+                .store
+                .conversation()
+                .composer()
+                .permission_mode()
+                .get_untracked(),
+            "bypass"
+        );
+        assert_eq!(
+            session
+                .store
+                .conversation()
+                .composer()
+                .task_reasoning_effort()
+                .get_untracked(),
+            "high"
+        );
+        let parsed = lilia_harness::TaskId::new(&tid).expect("tid");
+        assert_eq!(
+            app.harness_read().task_lilia_permission_mode(&parsed),
+            lilia_harness::LiliaPermissionMode::Bypass
+        );
+    }
+
+    // 3. Explicit workspace default_permission_mode still takes precedence over global default.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::NewTaskInProject(
+            proj_override.id.as_str().to_owned(),
+        )),
+    )
+    .expect("new task in configured project");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let tid = session.store.shell().active_task_id().get_untracked();
+        let parsed = lilia_harness::TaskId::new(&tid).expect("tid");
+        assert_eq!(
+            app.harness_read().task_lilia_permission_mode(&parsed),
+            lilia_harness::LiliaPermissionMode::ReadOnly
+        );
+        assert_eq!(
+            session
+                .store
+                .conversation()
+                .composer()
+                .permission_mode()
+                .get_untracked(),
+            "read_only"
+        );
+    }
+
+    drop(app);
+
+    // 4. Reopening desktop app on the same LILIA_HOME preserves global model, permission, and effort.
+    let reopened_runtime =
+        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    assert_eq!(
+        reopened_runtime.global_lilia_permission_mode(),
+        lilia_harness::LiliaPermissionMode::Bypass
+    );
+    assert_eq!(
+        reopened_runtime.default_reasoning_effort(),
+        lilia_harness::ReasoningEffort::High
+    );
+    let reopened_app = LiliaDesktopApp::from_harness(reopened_runtime).expect("reopen app");
+    let providers = reopened_app
+        .harness_read()
+        .list_provider_profiles()
+        .expect("list providers");
+    let default_prov = providers
+        .into_iter()
+        .find(|p| p.is_default)
+        .expect("default provider after restart");
+    assert_eq!(default_prov.id, "prov-b");
+    assert_eq!(default_prov.model, "model-b2");
+}

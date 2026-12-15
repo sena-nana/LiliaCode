@@ -435,12 +435,29 @@ pub fn set_default_provider_profile(
     paths: &LiliaDataPaths,
     provider_id: &str,
 ) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
+    set_default_provider_profile_and_model(paths, provider_id, None)
+}
+
+pub fn set_default_provider_profile_and_model(
+    paths: &LiliaDataPaths,
+    provider_id: &str,
+    model: Option<&str>,
+) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
     let target = provider_id.trim();
+    let cleaned_model = model.map(str::trim).filter(|m| !m.is_empty());
     let mut profiles = load_provider_profiles(paths)?;
     let mut found = false;
     for profile in &mut profiles {
         if profile.id == target {
             profile.is_default = true;
+            if let Some(next_model) = cleaned_model {
+                profile.model = next_model.to_owned();
+                if !profile.models.is_empty()
+                    && !profile.models.iter().any(|item| item == next_model)
+                {
+                    profile.models.insert(0, next_model.to_owned());
+                }
+            }
             found = true;
         } else {
             profile.is_default = false;

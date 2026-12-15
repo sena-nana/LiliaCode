@@ -41,7 +41,10 @@ use crate::context_cache::LiliaContextPrefixOrder;
 use crate::engine::{
     PromptResolver, ReasoningEffort, TaskModelSettingsRegistry, resolve_task_id_for_session,
 };
-use crate::permission_mode::{extract_command_and_paths_from_args, is_safe_bypass_command};
+use crate::permission_mode::{
+    LiliaPermissionMode, PermissionModeRegistry, extract_command_and_paths_from_args,
+    is_safe_bypass_command,
+};
 use crate::plan_mode::PLAN_PROFILE_SUFFIX;
 use lilia_storage::SqliteProductStore;
 
@@ -686,6 +689,7 @@ pub struct SubagentManager {
     worktree_git_lock: Arc<Mutex<()>>,
     product_store: Option<Arc<SqliteProductStore>>,
     task_overrides: Option<Arc<TaskModelSettingsRegistry>>,
+    permission_modes: Option<Arc<PermissionModeRegistry>>,
     prompt_resolver: Option<Arc<PromptResolver>>,
     active_session_skills: Option<ActiveSessionSkillsMap>,
     live_tx: broadcast::Sender<SubagentLiveUpdate>,
@@ -729,6 +733,7 @@ impl SubagentManager {
             worktree_git_lock: Arc::new(Mutex::new(())),
             product_store: None,
             task_overrides: None,
+            permission_modes: None,
             prompt_resolver: None,
             active_session_skills: None,
             live_tx,
@@ -795,6 +800,14 @@ impl SubagentManager {
         self
     }
 
+    pub fn with_permission_modes(
+        mut self,
+        permission_modes: Arc<PermissionModeRegistry>,
+    ) -> Self {
+        self.permission_modes = Some(permission_modes);
+        self
+    }
+
     pub(crate) fn with_prompt_resolver(mut self, resolver: Arc<PromptResolver>) -> Self {
         self.prompt_resolver = Some(resolver);
         self
@@ -834,6 +847,18 @@ impl SubagentManager {
             return;
         };
         let _ = save_worktree_index(home, &guard);
+    }
+
+    fn parent_is_bypass(&self, parent_session_id: &str) -> bool {
+        self.permission_modes.as_ref().is_some_and(|pm| {
+            let task_mode = resolve_task_id_for_session(
+                self.product_store.as_deref(),
+                Some(&self.parent_sessions),
+                parent_session_id,
+            )
+            .and_then(|tid| pm.lilia_mode_for(&tid));
+            task_mode.or_else(|| pm.global_default()) == Some(LiliaPermissionMode::Bypass)
+        })
     }
 
     pub fn with_workspace_isolation(
@@ -2559,6 +2584,7 @@ impl SubagentManager {
                         } else {
                             Ok(tool_call.input.clone())
                         };
+                        let parent_is_bypass = self.parent_is_bypass(parent_session_id);
                         let broker_approval = if let Ok(ref eff_in) = effective_input
                             && descriptor.requires_approval
                             && !subagent_tool_auto_approved(
@@ -2567,6 +2593,7 @@ impl SubagentManager {
                                 isolated_worktree,
                                 write_permitted,
                                 child_permission_mode,
+                                parent_is_bypass,
                             ) {
                             let broker = self.approval_broker.read().ok().and_then(|g| g.clone());
                             let perm_req = PermissionRequest {
@@ -2642,6 +2669,7 @@ impl SubagentManager {
                                         isolated_worktree,
                                         write_permitted,
                                         child_permission_mode,
+                                        parent_is_bypass,
                                     )
                                 {
                                     Some(AgentToolApproval {
@@ -3207,15 +3235,13 @@ fn subagent_tool_auto_approved(
     isolated_worktree: bool,
     write_permitted: bool,
     child_permission_mode: AgentPermissionMode,
+    parent_is_bypass: bool,
 ) -> bool {
-    if !isolated_worktree
+    if (!isolated_worktree && !parent_is_bypass)
         || !write_permitted
         || child_permission_mode == AgentPermissionMode::ReadOnly
     {
         return false;
-    }
-    if descriptor.side_effect == ToolSideEffect::WorkspaceWrite {
-        return true;
     }
     if descriptor.name == "terminal.exec" {
         let (cmd, paths) = extract_command_and_paths_from_args(input);
@@ -3225,7 +3251,10 @@ fn subagent_tool_auto_approved(
         });
         return cwd_safe && cmd.as_deref().is_some_and(is_safe_bypass_command);
     }
-    false
+    if parent_is_bypass {
+        return true;
+    }
+    descriptor.side_effect == ToolSideEffect::WorkspaceWrite
 }
 
 struct WorktreeIsolationGuard {

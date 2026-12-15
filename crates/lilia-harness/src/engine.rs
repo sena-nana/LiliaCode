@@ -215,6 +215,8 @@ pub struct TaskModelOverridesState {
     pub thinking_budget_overrides: BTreeMap<String, u64>,
     #[serde(default)]
     pub mode_overrides: BTreeMap<String, LiliaMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Durable registry for per-task provider, model, generation parameters, reasoning effort, and mode overrides.
@@ -310,12 +312,38 @@ impl TaskModelSettingsRegistry {
         self.persist(&cloned)
     }
 
+    pub fn default_reasoning_effort(&self) -> ReasoningEffort {
+        self.state
+            .read()
+            .ok()
+            .and_then(|guard| guard.default_reasoning_effort)
+            .unwrap_or(ReasoningEffort::Auto)
+    }
+
+    pub fn set_default_reasoning_effort(&self, effort: ReasoningEffort) -> Result<(), HarnessError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| HarnessError::Runtime("task overrides lock poisoned".into()))?;
+        guard.default_reasoning_effort = (effort != ReasoningEffort::Auto).then_some(effort);
+        let cloned = guard.clone();
+        drop(guard);
+        self.persist(&cloned)
+    }
+
     pub fn reasoning_effort(&self, task_id: &str) -> ReasoningEffort {
         let key = task_id.trim();
         self.state
             .read()
             .ok()
-            .and_then(|guard| guard.reasoning_efforts.get(key).copied())
+            .map(|guard| {
+                guard
+                    .reasoning_efforts
+                    .get(key)
+                    .copied()
+                    .or(guard.default_reasoning_effort)
+                    .unwrap_or(ReasoningEffort::Auto)
+            })
             .unwrap_or(ReasoningEffort::Auto)
     }
 
@@ -332,7 +360,9 @@ impl TaskModelSettingsRegistry {
             .state
             .write()
             .map_err(|_| HarnessError::Runtime("task overrides lock poisoned".into()))?;
-        if effort == ReasoningEffort::Auto {
+        let matches_global_default =
+            guard.default_reasoning_effort.unwrap_or(ReasoningEffort::Auto) == effort;
+        if matches_global_default {
             guard.reasoning_efforts.remove(&key);
         } else {
             guard.reasoning_efforts.insert(key, effort);
@@ -1644,6 +1674,7 @@ impl LiliaAgentEngine {
         .with_tool_hook(Arc::clone(&hook_bridge) as Arc<dyn SubagentToolHook>)
         .with_lilia_home(lilia_home.clone())
         .with_task_context(config.product_store.clone(), Arc::clone(&task_overrides))
+        .with_permission_modes(Arc::clone(&permission_modes))
         .with_prompt_resolver(Arc::clone(&prompt_resolver))
         .with_workspace_isolation(
             config.workspace_root.clone(),
@@ -2076,7 +2107,10 @@ impl LiliaAgentEngine {
                     )
                 {
                     allowed.extend(ptc_permission_modes.session_allowed_tools(&task_id));
-                    match ptc_permission_modes.lilia_mode_for(&task_id) {
+                    match ptc_permission_modes
+                        .lilia_mode_for(&task_id)
+                        .or_else(|| ptc_permission_modes.global_default())
+                    {
                         Some(LiliaPermissionMode::AutoEdit) => {
                             for tool in ptc_allowed_tools
                                 .list(AgentToolListRequest {
@@ -2100,6 +2134,26 @@ impl LiliaAgentEngine {
                             }
                         }
                         Some(LiliaPermissionMode::Ask | LiliaPermissionMode::ReadOnly) | None => {}
+                    }
+                } else if ptc_permission_modes.global_default() == Some(LiliaPermissionMode::Bypass) {
+                    for tool in ptc_allowed_tools
+                        .list(AgentToolListRequest {
+                            profile_id: Some(profile_id),
+                        })
+                        .tools
+                    {
+                        allowed.insert(tool.name);
+                    }
+                } else if ptc_permission_modes.global_default() == Some(LiliaPermissionMode::AutoEdit) {
+                    for tool in ptc_allowed_tools
+                        .list(AgentToolListRequest {
+                            profile_id: Some(profile_id),
+                        })
+                        .tools
+                    {
+                        if tool.side_effect == ToolSideEffect::WorkspaceWrite {
+                            allowed.insert(tool.name);
+                        }
                     }
                 }
                 (!allowed.is_empty()).then_some(allowed)
@@ -2560,6 +2614,26 @@ impl LiliaAgentEngine {
         &self.permission_modes
     }
 
+    pub fn effective_lilia_permission_mode(
+        &self,
+        task_id: Option<&lilia_contracts::TaskId>,
+        profile_id: Option<&str>,
+        fallback: LiliaPermissionMode,
+    ) -> LiliaPermissionMode {
+        if let Some(explicit) = task_id.and_then(|tid| self.permission_modes.lilia_mode_for(tid)) {
+            return explicit;
+        }
+        if let Some(global) = self.permission_modes.global_default() {
+            return global;
+        }
+        if let Some(profile_default) =
+            profile_id.and_then(|pid| self.effective_lilia_permission_for_profile(pid))
+        {
+            return profile_default;
+        }
+        fallback
+    }
+
     pub fn task_overrides(&self) -> &Arc<TaskModelSettingsRegistry> {
         &self.task_overrides
     }
@@ -3001,6 +3075,14 @@ impl LiliaAgentEngine {
     }
 
     pub fn set_default_provider(&self, provider_id: &str) -> Result<(), HarnessError> {
+        self.set_default_provider_and_model(provider_id, None)
+    }
+
+    pub fn set_default_provider_and_model(
+        &self,
+        provider_id: &str,
+        model: Option<&str>,
+    ) -> Result<(), HarnessError> {
         let target = provider_id.trim();
         let registered = self.bundle.model.list_provider_ids();
         if !registered.iter().any(|id| id == target) {
@@ -3009,6 +3091,11 @@ impl LiliaAgentEngine {
             )));
         }
         self.bundle.model.set_default_provider(target.to_owned());
+        if let Some(cleaned_model) = model.map(str::trim).filter(|m| !m.is_empty())
+            && let Ok(mut guard) = self.provider_models.lock()
+        {
+            guard.insert(target.to_owned(), cleaned_model.to_owned());
+        }
         Ok(())
     }
 
@@ -5973,13 +6060,17 @@ impl HarnessPtcHookBridge {
         }
 
         if tool_name == "terminal.exec"
-            && let Some(sid) = session_id
-            && let Some(task_id) = resolve_task_id_for_session(
-                self.product_store.as_deref(),
-                self.subagent_parent_sessions.as_ref(),
-                sid,
-            )
-            && self.permission_modes.lilia_mode_for(&task_id) == Some(LiliaPermissionMode::Bypass)
+            && session_id
+                .and_then(|sid| {
+                    resolve_task_id_for_session(
+                        self.product_store.as_deref(),
+                        self.subagent_parent_sessions.as_ref(),
+                        sid,
+                    )
+                })
+                .and_then(|tid| self.permission_modes.lilia_mode_for(&tid))
+                .or_else(|| self.permission_modes.global_default())
+                == Some(LiliaPermissionMode::Bypass)
         {
             let rule_allowed = rule_action == Some(PermissionRuleAction::Allow);
             if !rule_allowed && !cmd.as_deref().is_some_and(is_safe_bypass_command) {
@@ -6045,13 +6136,16 @@ impl HarnessPtcHookBridge {
                         Some(PermissionRuleAction::Allow) | None => {}
                     }
                     if tool_name == "terminal.exec"
-                        && let Some(sid) = session_id
-                        && let Some(task_id) = resolve_task_id_for_session(
-                            self.product_store.as_deref(),
-                            self.subagent_parent_sessions.as_ref(),
-                            sid,
-                        )
-                        && self.permission_modes.lilia_mode_for(&task_id)
+                        && session_id
+                            .and_then(|sid| {
+                                resolve_task_id_for_session(
+                                    self.product_store.as_deref(),
+                                    self.subagent_parent_sessions.as_ref(),
+                                    sid,
+                                )
+                            })
+                            .and_then(|tid| self.permission_modes.lilia_mode_for(&tid))
+                            .or_else(|| self.permission_modes.global_default())
                             == Some(LiliaPermissionMode::Bypass)
                     {
                         let rule_allowed = mod_rule == Some(PermissionRuleAction::Allow);
@@ -6343,13 +6437,19 @@ impl HookInterceptingToolRunner {
         if check_bypass_safety
             && !already_approved
             && req.name == "terminal.exec"
-            && let Some(sid) = req.session_id.as_deref()
-            && let Some(task_id) = resolve_task_id_for_session(
-                self.product_store.as_deref(),
-                self.subagent_parent_sessions.as_ref(),
-                sid,
-            )
-            && self.permission_modes.lilia_mode_for(&task_id) == Some(LiliaPermissionMode::Bypass)
+            && req
+                .session_id
+                .as_deref()
+                .and_then(|sid| {
+                    resolve_task_id_for_session(
+                        self.product_store.as_deref(),
+                        self.subagent_parent_sessions.as_ref(),
+                        sid,
+                    )
+                })
+                .and_then(|tid| self.permission_modes.lilia_mode_for(&tid))
+                .or_else(|| self.permission_modes.global_default())
+                == Some(LiliaPermissionMode::Bypass)
         {
             let rule_allowed = rule_action == Some(PermissionRuleAction::Allow);
             if !rule_allowed && !cmd_arg.as_deref().is_some_and(is_safe_bypass_command) {

@@ -61,13 +61,16 @@ impl LiliaDesktopApp {
             .composer()
             .plan_mode_enabled()
             .get_untracked();
-        if !current_task.is_empty() {
-            let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
-            if was_plan {
-                let _ = self.harness_read().set_task_plan_mode(&parsed_task, false);
+        {
+            let guard = self.harness_read();
+            guard.set_global_lilia_permission_mode(mode)?;
+            if !current_task.is_empty() {
+                let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+                if was_plan {
+                    let _ = guard.set_task_plan_mode(&parsed_task, false);
+                }
+                guard.set_task_lilia_permission_mode(&parsed_task, mode)?;
             }
-            self.harness_read()
-                .set_task_lilia_permission_mode(&parsed_task, mode)?;
         }
         if was_plan {
             store

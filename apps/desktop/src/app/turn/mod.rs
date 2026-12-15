@@ -1581,40 +1581,38 @@ impl LiliaDesktopApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        if let Ok(parsed_task) = TaskId::new(&task_id) {
-            let override_res = {
-                let guard = self.harness_read();
-                guard
-                    .set_task_provider_override(&parsed_task, cleaned_provider.as_deref())
-                    .and_then(|_| {
-                        guard.set_task_model_override(&parsed_task, cleaned_model.as_deref())
-                    })
-            };
-            if let Err(err) = override_res {
-                self.show_toast(store, "danger", err.to_string());
-                self.sync_window_toast(window_id, cx)?;
-                cx.flush_reactive()?;
-                return Ok(());
-            }
-        } else if let Some(pid) = cleaned_provider.as_deref() {
-            let res = self.harness_read().set_default_provider_profile(pid);
+        if let Some(pid) = cleaned_provider.as_deref() {
+            let res = self
+                .harness_read()
+                .set_default_provider_and_model(pid, cleaned_model.as_deref());
             if let Err(err) = res {
                 self.show_toast(store, "danger", err.to_string());
                 self.sync_window_toast(window_id, cx)?;
                 cx.flush_reactive()?;
                 return Ok(());
             }
+            if let Ok(parsed_task) = TaskId::new(&task_id) {
+                let guard = self.harness_read();
+                let _ = guard.set_task_provider_override(&parsed_task, None);
+                let _ = guard.set_task_model_override(&parsed_task, None);
+            }
+        } else if cleaned_model.is_none() {
+            if let Ok(parsed_task) = TaskId::new(&task_id) {
+                let guard = self.harness_read();
+                let _ = guard.set_task_provider_override(&parsed_task, None);
+                let _ = guard.set_task_model_override(&parsed_task, None);
+            }
+        } else if let Ok(parsed_task) = TaskId::new(&task_id) {
+            let override_res = self
+                .harness_read()
+                .set_task_model_override(&parsed_task, cleaned_model.as_deref());
+            if let Err(err) = override_res {
+                self.show_toast(store, "danger", err.to_string());
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                return Ok(());
+            }
         }
-        store
-            .conversation()
-            .composer()
-            .task_provider_override()
-            .set(cleaned_provider);
-        store
-            .conversation()
-            .composer()
-            .task_model_override()
-            .set(cleaned_model.clone());
         let active_project = store.shell().active_project_id().get_untracked();
         self.sync_store_from_harness(
             store,
@@ -1622,8 +1620,11 @@ impl LiliaDesktopApp {
             (!task_id.is_empty()).then_some(task_id.as_str()),
             None,
         )?;
-        let label = cleaned_model.unwrap_or_else(|| String::from("全局默认模型"));
-        self.show_toast(store, "info", format!("当前会话模型已切换为 {label}"));
+        let toast = match cleaned_model {
+            Some(model_name) => format!("已切换默认模型为 {model_name}"),
+            None => String::from("已恢复全局默认模型"),
+        };
+        self.show_toast(store, "info", toast);
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;
         Ok(())
@@ -1652,9 +1653,12 @@ impl LiliaDesktopApp {
             ReasoningEffort::Auto => "auto",
         };
         let task_id = store.shell().active_task_id().get_untracked();
-        if let Ok(parsed_task) = TaskId::new(&task_id) {
-            self.harness_read()
-                .set_task_reasoning_effort(&parsed_task, effort)?;
+        {
+            let guard = self.harness_read();
+            guard.set_default_reasoning_effort(effort)?;
+            if let Ok(parsed_task) = TaskId::new(&task_id) {
+                guard.set_task_reasoning_effort(&parsed_task, effort)?;
+            }
         }
         store
             .conversation()

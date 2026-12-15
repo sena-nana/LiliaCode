@@ -16,7 +16,7 @@ use lilia_plugin_remote::{
 use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::{LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_contracts::{
-    AgentEvent, AgentEventEnvelope, AgentPermissionMode, AgentRunStatus, InteractionKind,
+    AgentEvent, AgentEventEnvelope, AgentRunStatus, InteractionKind,
     InteractionResolution, ModelStreamEvent, PermissionDecision, PermissionDecisionKind,
 };
 use mutsuki_runtime_host::PluginScopeManager;
@@ -26,6 +26,7 @@ use crate::HarnessError;
 use crate::ask_user::{parse_ask_user_form, pending_interactions_from_events};
 use crate::engine::LiliaAgentEngine;
 use crate::mode::LiliaMode;
+use crate::permission_mode::LiliaPermissionMode;
 use crate::plan_mode::{SUBMIT_PLAN_TOOL_NAME, parse_plan_submission};
 use crate::profile_store::load_profile_spec;
 use crate::provider_config::load_provider_profiles;
@@ -36,7 +37,7 @@ use crate::trajectory::pending_approvals_from_events;
 pub(crate) struct SharedHarnessMode {
     pub active_mode: LiliaMode,
     pub profile_id: String,
-    pub default_permission_mode: AgentPermissionMode,
+    pub default_permission_mode: LiliaPermissionMode,
 }
 
 /// Real PC-authoritative [`RemoteCommandHandler`] wired to `ProductRepository`,
@@ -980,7 +981,9 @@ impl HarnessRemoteCommandHandler {
                 .map_err(|_| RemoteError::internal("shared harness mode lock poisoned"))?;
             guard.active_mode = mode;
             guard.profile_id = compiled.profile_id.clone();
-            guard.default_permission_mode = mode.capabilities().default_permission_mode;
+            guard.default_permission_mode = spec.default_permission_mode.unwrap_or_else(|| {
+                LiliaPermissionMode::from_agent_mode(mode.capabilities().default_permission_mode)
+            });
         }
 
         self.emit_event(

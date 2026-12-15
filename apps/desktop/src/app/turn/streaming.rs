@@ -532,19 +532,8 @@ impl LiliaDesktopApp {
 
         let current_project = store.shell().active_project_id().get_untracked();
         let current_task = store.shell().active_task_id().get_untracked();
-        let selected_perm_mode = store
-            .conversation()
-            .composer()
-            .permission_mode()
-            .get_untracked();
         let (project_id, task_id) = if current_task.is_empty() {
             let (pid, tid, _) = self.create_bound_task(&current_project)?;
-            if let Ok(parsed_new_task) = TaskId::new(&tid) {
-                let _ = self.harness_read().set_task_lilia_permission_mode(
-                    &parsed_new_task,
-                    parse_lilia_permission_mode(&selected_perm_mode),
-                );
-            }
             (pid, tid)
         } else {
             (current_project, current_task)

@@ -6102,3 +6102,146 @@ fn custom_profile_explicit_model_and_task_provider_override_match_prompt_target(
         .join("\n");
     assert!(gemini_sys.contains(ModelPromptFamily::Gemini.overlay_text()));
 }
+
+#[test]
+fn global_permission_model_and_effort_persist_and_bypass_allows_safe_shell_wrappers() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        tool_call_result(
+            "call-shell-safe",
+            "terminal.exec",
+            json!({ "program": "sh", "args": ["-c", "echo bypass-shell-ok"] }),
+        ),
+        tool_call_result(
+            "call-write-after-shell",
+            "workspace.write_file",
+            json!({ "path": "bypass_ok.txt", "content": "ok\n" }),
+        ),
+        text_result("Bypass shell and write completed"),
+        tool_call_result(
+            "call-shell-danger",
+            "terminal.exec",
+            json!({ "program": "sh", "args": ["-c", "rm -rf /tmp/forbidden-bypass"] }),
+        ),
+    ]));
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![adapter.provider_config()],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    runtime
+        .save_provider_profile_with_secret(
+            lilia_harness::LiliaProviderProfile {
+                id: "prov-main".into(),
+                label: "Main".into(),
+                protocol_family: "openai.chat".into(),
+                endpoint: "http://127.0.0.1:0".into(),
+                model: "gpt-4o".into(),
+                credential_key: String::new(),
+                is_default: true,
+                models: vec!["gpt-4o".into(), "gpt-4.1".into()],
+                proxy_url: None,
+                custom_headers: Default::default(),
+                context_window_override: None,
+                model_limits: Default::default(),
+            },
+            None,
+        )
+        .expect("save provider");
+    runtime
+        .set_default_provider_and_model("prov-main", Some("gpt-4.1"))
+        .expect("set default provider and model");
+    runtime
+        .set_global_lilia_permission_mode(LiliaPermissionMode::Bypass)
+        .expect("set global bypass");
+    runtime
+        .set_default_reasoning_effort(ReasoningEffort::High)
+        .expect("set global reasoning effort");
+    drop(runtime);
+
+    let reopened_profiles = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code)
+        .expect("reopen persisted profiles");
+    assert_eq!(
+        reopened_profiles.engine().default_provider_id().as_deref(),
+        Some("prov-main")
+    );
+    assert_eq!(
+        reopened_profiles.engine().active_default_model().as_deref(),
+        Some("gpt-4.1")
+    );
+    assert_eq!(
+        reopened_profiles.global_lilia_permission_mode(),
+        LiliaPermissionMode::Bypass
+    );
+    assert_eq!(
+        reopened_profiles.default_reasoning_effort(),
+        ReasoningEffort::High
+    );
+    drop(reopened_profiles);
+
+    let reopened = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![adapter.provider_config()],
+            ..Default::default()
+        },
+    )
+    .expect("reopen runtime");
+    reopened
+        .engine()
+        .set_default_provider_and_model("scripted", Some("gpt-4.1"))
+        .expect("set scripted default model");
+    assert_eq!(
+        reopened.global_lilia_permission_mode(),
+        LiliaPermissionMode::Bypass
+    );
+    assert_eq!(reopened.default_reasoning_effort(), ReasoningEffort::High);
+
+    let proj = reopened
+        .create_project("Bypass", Some(&ws.path().display().to_string()))
+        .expect("project");
+    let task = reopened
+        .create_task(Some(&proj.id), "Global Defaults Task")
+        .expect("task");
+    assert_eq!(
+        reopened.task_lilia_permission_mode(&task.id),
+        LiliaPermissionMode::Bypass
+    );
+
+    let res = reopened
+        .run_task_prompt(&task.id, "Run safe shell wrapper then write")
+        .expect("safe bypass run");
+    assert_eq!(res.status, AgentRunStatus::Completed);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("bypass_ok.txt")).unwrap(),
+        "ok\n"
+    );
+
+    let seen = adapter.seen_requests.lock().unwrap();
+    assert_eq!(seen[0].request.model, "gpt-4.1");
+    assert_eq!(
+        seen[0]
+            .request
+            .metadata
+            .as_ref()
+            .and_then(|m| m["reasoningEffort"].as_str()),
+        Some("high")
+    );
+    drop(seen);
+
+    let danger_res = reopened
+        .run_task_prompt(&task.id, "Run destructive shell wrapper")
+        .expect("danger run should pause");
+    assert_eq!(danger_res.status, AgentRunStatus::WaitingApproval);
+}

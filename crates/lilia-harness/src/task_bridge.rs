@@ -20,7 +20,7 @@ use mutsuki_agent_contracts::{
 
 const DEFAULT_CODING_MAX_STEPS: u32 = 24;
 const MAX_TRANSIENT_TURN_RETRIES: usize = 2;
-const MAX_SESSION_AUTO_APPROVAL_ROUNDS: usize = 32;
+const MAX_SESSION_AUTO_APPROVAL_ROUNDS: usize = 128;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -69,7 +69,7 @@ pub struct LiliaTaskBridge<'a> {
     product_store: &'a dyn ProductRepository,
     engine: &'a LiliaAgentEngine,
     default_profile_id: Cow<'a, str>,
-    default_permission_mode: AgentPermissionMode,
+    default_permission_mode: LiliaPermissionMode,
 }
 
 impl<'a> LiliaTaskBridge<'a> {
@@ -77,13 +77,13 @@ impl<'a> LiliaTaskBridge<'a> {
         product_store: &'a dyn ProductRepository,
         engine: &'a LiliaAgentEngine,
         default_profile_id: impl Into<Cow<'a, str>>,
-        default_permission_mode: AgentPermissionMode,
+        default_permission_mode: impl Into<LiliaPermissionMode>,
     ) -> Self {
         Self {
             product_store,
             engine,
             default_profile_id: default_profile_id.into(),
-            default_permission_mode,
+            default_permission_mode: default_permission_mode.into(),
         }
     }
 
@@ -121,23 +121,15 @@ impl<'a> LiliaTaskBridge<'a> {
     }
 
     pub fn task_permission_mode(&self, task_id: &TaskId) -> AgentPermissionMode {
-        self.engine
-            .permission_modes()
-            .mode_for(task_id)
-            .unwrap_or(self.default_permission_mode)
+        self.task_lilia_permission_mode(task_id).as_agent_mode()
     }
 
     pub fn task_lilia_permission_mode(&self, task_id: &TaskId) -> LiliaPermissionMode {
-        if let Some(explicit) = self.engine.permission_modes().lilia_mode_for(task_id) {
-            return explicit;
-        }
-        if let Some(mode) = self
-            .engine
-            .effective_lilia_permission_for_profile(&self.default_profile_id)
-        {
-            return mode;
-        }
-        LiliaPermissionMode::from_agent_mode(self.default_permission_mode)
+        self.engine.effective_lilia_permission_mode(
+            Some(task_id),
+            Some(self.default_profile_id.as_ref()),
+            self.default_permission_mode,
+        )
     }
 
     pub fn set_task_permission_mode(
@@ -1240,7 +1232,6 @@ impl<'a> LiliaTaskBridge<'a> {
         if permission_mode == AgentPermissionMode::ReadOnly {
             return Ok(result);
         }
-        let lilia_mode = self.effective_lilia_permission_mode_for_task(task_id);
         let model_override = self.task_model_override(task_id);
         let reasoning_effort = self.task_reasoning_effort(task_id);
         let ws = self.engine.resolve_effective_workspace(Some(session_id));
@@ -1252,6 +1243,7 @@ impl<'a> LiliaTaskBridge<'a> {
             {
                 break;
             }
+            let lilia_mode = self.effective_lilia_permission_mode_for_task(task_id);
             let session_opt = self.engine.get_session(session_id).ok();
             let mut decisions = Vec::with_capacity(result.pending_approvals.len());
             let mut staged_denial_reasons: Vec<(String, String)> = Vec::new();
