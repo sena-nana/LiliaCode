@@ -174,17 +174,8 @@ impl LiliaDesktopApp {
         let mut archived = store.shell().archived_task_ids().get_untracked();
         if archived.iter().any(|id| id == task_id) {
             archived.retain(|id| id != task_id);
-            store.shell().archived_task_ids().set(archived.clone());
+            store.shell().archived_task_ids().set(archived);
         }
-        self.persistence.update_layout_prefs(
-            |prefs| {
-                prefs.pinned_task_ids = pinned;
-                prefs.archived_task_ids = archived;
-            },
-            false,
-            false,
-        );
-        self.persist_workspace_layout_prefs(window_id);
 
         let mut gen_ids = store
             .conversation()
@@ -472,33 +463,6 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    pub fn toggle_project_collapse(
-        &mut self,
-        window_id: WindowId,
-        cx: &mut AppContext,
-        project_id: &str,
-    ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        let mut collapsed = store.shell().collapsed_project_ids().get_untracked();
-        if collapsed.iter().any(|id| id == project_id) {
-            collapsed.retain(|id| id != project_id);
-        } else {
-            collapsed.push(project_id.to_owned());
-        }
-        self.persistence.update_layout_prefs(
-            |prefs| prefs.collapsed_project_ids = collapsed.clone(),
-            false,
-            false,
-        );
-        store.shell().collapsed_project_ids().set(collapsed);
-        self.persist_workspace_layout_prefs(window_id);
-        cx.flush_reactive()?;
-        Ok(())
-    }
-
     pub fn toggle_pin_task(
         &mut self,
         window_id: WindowId,
@@ -521,13 +485,7 @@ impl LiliaDesktopApp {
         } else {
             pinned.retain(|id| id != task_id);
         }
-        self.persistence.update_layout_prefs(
-            |prefs| prefs.pinned_task_ids = pinned.clone(),
-            false,
-            false,
-        );
         store.shell().pinned_task_ids().set(pinned);
-        self.persist_workspace_layout_prefs(window_id);
         self.show_toast(
             store,
             "info",
@@ -542,6 +500,63 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
+    pub(in crate::app) fn is_task_running(
+        &self,
+        store: Store<WorkbenchStore>,
+        task_id: &str,
+    ) -> bool {
+        !task_id.is_empty()
+            && (self
+                .windows
+                .values()
+                .any(|session| Self::is_task_generating(session.store, task_id))
+                || store
+                    .shell()
+                    .tasks()
+                    .get_untracked()
+                    .iter()
+                    .any(|t| t.id == task_id && t.status == "Running"))
+    }
+
+    fn persist_archive_tasks(
+        &self,
+        store: Store<WorkbenchStore>,
+        task_ids: &[String],
+    ) -> Result<Vec<ArchivedTaskUndoItem>, DesktopError> {
+        let mut archived = store.shell().archived_task_ids().get_untracked();
+        let mut pinned = store.shell().pinned_task_ids().get_untracked();
+        let to_archive: Vec<String> = task_ids
+            .iter()
+            .filter(|task_id| !archived.iter().any(|id| id == *task_id))
+            .cloned()
+            .collect();
+        if to_archive.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut undo_items = Vec::with_capacity(to_archive.len());
+        let guard = self.harness_read();
+        let product_store = guard.product_store();
+        for task_id in &to_archive {
+            let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+            let was_pinned = pinned.iter().any(|id| id == task_id);
+            product_store
+                .set_task_archived(&parsed_task, true)
+                .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+            let _ = product_store.set_task_pinned(&parsed_task, false);
+            archived.push(task_id.clone());
+            pinned.retain(|id| id != task_id);
+            undo_items.push(ArchivedTaskUndoItem {
+                task_id: task_id.clone(),
+                was_pinned,
+            });
+        }
+        drop(guard);
+
+        store.shell().archived_task_ids().set(archived);
+        store.shell().pinned_task_ids().set(pinned);
+        Ok(undo_items)
+    }
+
     pub fn toggle_archive_task(
         &mut self,
         window_id: WindowId,
@@ -552,49 +567,112 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
         let mut archived = store.shell().archived_task_ids().get_untracked();
         let now_archived = !archived.iter().any(|id| id == task_id);
+        if now_archived {
+            if self.is_task_running(store, task_id) {
+                return self.request_confirm(
+                    window_id,
+                    cx,
+                    PendingConfirmAction::ArchiveRunningTask(task_id.to_owned()),
+                );
+            }
+            return self.archive_task_immediately(window_id, cx, task_id);
+        }
+
+        let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
         self.harness_read()
             .product_store()
-            .set_task_archived(&parsed_task, now_archived)
+            .set_task_archived(&parsed_task, false)
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
-        if now_archived {
-            let _ = self
-                .harness_read()
-                .product_store()
-                .set_task_pinned(&parsed_task, false);
-            archived.push(task_id.to_owned());
-            let mut pinned = store.shell().pinned_task_ids().get_untracked();
-            if pinned.iter().any(|id| id == task_id) {
-                pinned.retain(|id| id != task_id);
-                store.shell().pinned_task_ids().set(pinned.clone());
-            }
-            self.persistence.update_layout_prefs(
-                |prefs| prefs.pinned_task_ids = pinned,
-                false,
-                false,
-            );
-        } else {
-            archived.retain(|id| id != task_id);
-        }
-        self.persistence.update_layout_prefs(
-            |prefs| prefs.archived_task_ids = archived.clone(),
-            false,
-            false,
-        );
+        archived.retain(|id| id != task_id);
         store.shell().archived_task_ids().set(archived);
-        self.persist_workspace_layout_prefs(window_id);
-        self.show_toast(
+        self.show_toast(store, "info", "已取消归档");
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub(in crate::app) fn archive_task_immediately(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let undo_items = self.persist_archive_tasks(store, &[task_id.to_owned()])?;
+        if undo_items.is_empty() {
+            return Ok(());
+        }
+        self.show_toast_with_action(
             store,
             "info",
-            if now_archived {
-                "已归档会话"
-            } else {
-                "已取消归档"
-            },
+            "已归档会话",
+            Some(PendingToastAction::UndoArchiveTasks(undo_items)),
         );
         self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    pub fn undo_archive_tasks(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        toast_id: StableNodeId,
+        items: Vec<ArchivedTaskUndoItem>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        if !session
+            .active_toasts
+            .iter()
+            .any(|item| item.stable_id() == toast_id)
+        {
+            return Ok(());
+        }
+        let store = session.store;
+        self.dismiss_toast_node(window_id, cx, toast_id)?;
+
+        let mut archived = store.shell().archived_task_ids().get_untracked();
+        let mut pinned = store.shell().pinned_task_ids().get_untracked();
+        let mut restored_count = 0usize;
+        let guard = self.harness_read();
+        let product_store = guard.product_store();
+        for item in &items {
+            if let Ok(parsed_task) = TaskId::new(&item.task_id)
+                && product_store.get_task(&parsed_task).is_ok()
+            {
+                product_store
+                    .set_task_archived(&parsed_task, false)
+                    .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+                if item.was_pinned {
+                    let _ = product_store.set_task_pinned(&parsed_task, true);
+                    if !pinned.iter().any(|id| id == &item.task_id) {
+                        pinned.push(item.task_id.clone());
+                    }
+                }
+                archived.retain(|id| id != &item.task_id);
+                restored_count += 1;
+            }
+        }
+        drop(guard);
+
+        store.shell().archived_task_ids().set(archived);
+        store.shell().pinned_task_ids().set(pinned);
+        if restored_count > 0 {
+            let msg = if restored_count == 1 {
+                String::from("已撤销归档")
+            } else {
+                format!("已撤销归档 {} 条对话", restored_count)
+            };
+            self.show_toast(store, "info", msg);
+            self.sync_window_toast(window_id, cx)?;
+        }
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1391,8 +1469,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let mut archived = store.shell().archived_task_ids().get_untracked();
-        let mut pinned = store.shell().pinned_task_ids().get_untracked();
+        let archived = store.shell().archived_task_ids().get_untracked();
         let target_ids: Vec<String> = store
             .shell()
             .tasks()
@@ -1401,38 +1478,14 @@ impl LiliaDesktopApp {
             .filter(|t| t.project_id == project_id && !archived.iter().any(|aid| aid == &t.id))
             .map(|t| t.id)
             .collect();
-        if target_ids.is_empty() {
+        let undo_items = self.persist_archive_tasks(store, &target_ids)?;
+        if undo_items.is_empty() {
             self.show_toast(store, "info", "当前工作区没有可归档的对话");
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
             return Ok(());
         }
-        let guard = self.harness_read();
-        let product_store = guard.product_store();
-        for task_id in &target_ids {
-            if let Ok(parsed_task) = TaskId::new(task_id) {
-                product_store
-                    .set_task_archived(&parsed_task, true)
-                    .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
-                let _ = product_store.set_task_pinned(&parsed_task, false);
-            }
-            if !archived.iter().any(|id| id == task_id) {
-                archived.push(task_id.clone());
-            }
-            pinned.retain(|id| id != task_id);
-        }
-        drop(guard);
 
-        self.persistence.update_layout_prefs(
-            |prefs| {
-                prefs.archived_task_ids = archived.clone();
-                prefs.pinned_task_ids = pinned.clone();
-            },
-            false,
-            false,
-        );
-        store.shell().archived_task_ids().set(archived);
-        store.shell().pinned_task_ids().set(pinned);
         let active_task = store.shell().active_task_id().get_untracked();
         if target_ids.iter().any(|id| id == &active_task) {
             let next_task = self
@@ -1448,12 +1501,13 @@ impl LiliaDesktopApp {
                 None,
             )?;
             self.sync_breadcrumb(window_id, cx)?;
+            self.persist_workspace_layout_prefs(window_id);
         }
-        self.persist_workspace_layout_prefs(window_id);
-        self.show_toast(
+        self.show_toast_with_action(
             store,
             "info",
-            format!("已归档 {} 条对话", target_ids.len()),
+            format!("已归档 {} 条对话", undo_items.len()),
+            Some(PendingToastAction::UndoArchiveTasks(undo_items)),
         );
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;

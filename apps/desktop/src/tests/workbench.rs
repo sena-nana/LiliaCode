@@ -2683,32 +2683,6 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
         assert_ne!(active_task, first_task_id);
     }
 
-    app.toggle_project_collapse(WindowId::PRIMARY, document.context_mut(), &project_id)
-        .expect("collapse project");
-    document.flush(viewport, &mut shaper).expect("layout flush");
-    assert_eq!(
-        app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .shell()
-            .collapsed_project_ids()
-            .get_untracked(),
-        vec![project_id.clone()]
-    );
-
-    app.toggle_project_collapse(WindowId::PRIMARY, document.context_mut(), &project_id)
-        .expect("expand project");
-    document.flush(viewport, &mut shaper).expect("layout flush");
-    assert!(
-        app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .shell()
-            .collapsed_project_ids()
-            .get_untracked()
-            .is_empty()
-    );
-
     // Verify sidebar search filters cleanly across matching and non-matching queries.
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
@@ -6798,12 +6772,6 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
     .expect("open files panel");
     app.resize_inspector(WindowId::PRIMARY, document.context_mut(), 540.0)
         .expect("resize inspector");
-    app.toggle_project_collapse(
-        WindowId::PRIMARY,
-        document.context_mut(),
-        &opened_project_id,
-    )
-    .expect("collapse project");
     drop(app);
 
     let runtime2 =
@@ -6847,14 +6815,6 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
             .permission_mode()
             .get_untracked(),
         "full"
-    );
-    assert_eq!(
-        session2
-            .store
-            .shell()
-            .collapsed_project_ids()
-            .get_untracked(),
-        vec![opened_project_id]
     );
 }
 
@@ -14005,7 +13965,6 @@ fn sidebar_hides_archived_header_folder_buttons_and_task_leading_icons() {
         String::from("task-proj-archived"),
         String::from("task-temp-archived"),
     ];
-    initial.shell.collapsed_project_ids = vec![String::from("proj-active")];
     initial.shell.active_project_id = String::from("proj-active");
     initial.shell.active_task_id = String::from("task-proj-active");
 
@@ -14632,4 +14591,378 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
         repeat_cmds,
         vec![nana_ui_platform::host::WindowCommand::Focus(new_win_id)]
     );
+}
+
+#[test]
+fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast_undo() {
+    use crate::{DesktopMessage, PendingConfirmAction, ShellMsg};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let proj_dir = home.path().join("archive-proj");
+    std::fs::create_dir_all(&proj_dir).expect("mkdir");
+    let project = runtime
+        .create_project("Archive Project", Some(proj_dir.to_str().unwrap()))
+        .expect("project");
+    let idle_task = runtime
+        .create_task(Some(&project.id), "Idle Pinned Task")
+        .expect("idle task");
+    let generating_task = runtime
+        .create_task(Some(&project.id), "Generating Task")
+        .expect("generating task");
+    let persisted_running_task = runtime
+        .create_task(Some(&project.id), "Persisted Running Task")
+        .expect("persisted running task");
+    let extra_task = runtime
+        .create_task(Some(&project.id), "Extra Pinned Task")
+        .expect("extra task");
+
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9810).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+    app.set_viewport_size(1280.0, 800.0);
+
+    let settle_doc = |app: &mut LiliaDesktopApp,
+                      doc: &mut RuntimeDocument,
+                      shaper: &mut NanaTextShaper| {
+        for _ in 0..3 {
+            let msgs = doc.context_mut().take_program_messages();
+            for raw in msgs {
+                if let Ok(msg) = raw.downcast::<DesktopMessage>() {
+                    app.process_desktop_message(WindowId::PRIMARY, doc.context_mut(), None, *msg)
+                        .expect("process queued message");
+                }
+            }
+            doc.context_mut().flush_reactive().expect("flush");
+            doc.flush(viewport, shaper).expect("layout");
+        }
+    };
+    settle_doc(&mut app, &mut document, &mut shaper);
+
+    let idle_id = idle_task.id.as_str().to_owned();
+    let gen_id = generating_task.id.as_str().to_owned();
+    let running_id = persisted_running_task.id.as_str().to_owned();
+    let extra_id = extra_task.id.as_str().to_owned();
+
+    // Pin idle_task and extra_task so Undo restores pinned state too.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::TogglePinTask(idle_id.clone())),
+    )
+    .expect("pin idle task");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::TogglePinTask(extra_id.clone())),
+    )
+    .expect("pin extra task");
+    settle_doc(&mut app, &mut document, &mut shaper);
+
+    // 1. Non-running task archives immediately without ConfirmDialog, shows Undo toast, and Undo restores archive + pin.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ToggleArchiveTask(idle_id.clone())),
+    )
+    .expect("archive idle task");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(!session.store.shell().confirm_open().get_untracked());
+        assert!(
+            session
+                .store
+                .shell()
+                .archived_task_ids()
+                .get_untracked()
+                .contains(&idle_id)
+        );
+        assert!(
+            !session
+                .store
+                .shell()
+                .pinned_task_ids()
+                .get_untracked()
+                .contains(&idle_id)
+        );
+        assert!(session.store.shell().toast_visible().get_untracked());
+        let toast_entity = *session.active_toasts.last().expect("archive toast");
+        let action_label = document
+            .context()
+            .read(toast_entity, |t| t.action.as_deref().map(str::to_owned))
+            .expect("read toast");
+        assert_eq!(action_label.as_deref(), Some("撤销"));
+        assert!(
+            session
+                .targets
+                .mounted_node_id(document.context().world(), crate::target_ids::TOAST_ACTION)
+                .is_some()
+        );
+    }
+
+    let undo_click = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::TOAST_ACTION,
+        }),
+    );
+    assert_eq!(undo_click["ok"], true);
+    document.flush(viewport, &mut shaper).expect("flush after undo click");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(
+            !session
+                .store
+                .shell()
+                .archived_task_ids()
+                .get_untracked()
+                .contains(&idle_id),
+            "toast Undo must unarchive the task"
+        );
+        assert!(
+            session
+                .store
+                .shell()
+                .pinned_task_ids()
+                .get_untracked()
+                .contains(&idle_id),
+            "toast Undo must restore pinned state"
+        );
+        assert_eq!(
+            session.store.shell().toast_message().get_untracked(),
+            "已撤销归档"
+        );
+        let stored = app
+            .harness_read()
+            .product_store()
+            .get_task(&idle_task.id)
+            .expect("stored idle task");
+        assert!(!stored.archived);
+        assert!(stored.pinned);
+    }
+
+    // 2. Running task (generating_task_ids) prompts ConfirmDialog; cancel keeps unarchived, confirm archives + Undo restores.
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session
+            .store
+            .conversation()
+            .live()
+            .generating_task_ids()
+            .set(vec![gen_id.clone()]);
+    }
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ToggleArchiveTask(gen_id.clone())),
+    )
+    .expect("archive generating task prompts confirm");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.shell().confirm_open().get_untracked());
+        assert!(
+            session
+                .store
+                .shell()
+                .confirm_message()
+                .get_untracked()
+                .contains("正在运行")
+        );
+        assert!(
+            !session
+                .store
+                .shell()
+                .archived_task_ids()
+                .get_untracked()
+                .contains(&gen_id)
+        );
+    }
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::CancelPendingAction),
+    )
+    .expect("cancel archive running task");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(!session.store.shell().confirm_open().get_untracked());
+        assert!(
+            !session
+                .store
+                .shell()
+                .archived_task_ids()
+                .get_untracked()
+                .contains(&gen_id)
+        );
+    }
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ToggleArchiveTask(gen_id.clone())),
+    )
+    .expect("reopen confirm for generating task");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ConfirmPendingAction),
+    )
+    .expect("confirm archive running task");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(!session.store.shell().confirm_open().get_untracked());
+        assert!(
+            session
+                .store
+                .shell()
+                .archived_task_ids()
+                .get_untracked()
+                .contains(&gen_id)
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(document.context().world(), crate::target_ids::TOAST_ACTION)
+                .is_some()
+        );
+    }
+    let undo_running_click = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::TOAST_ACTION,
+        }),
+    );
+    assert_eq!(undo_running_click["ok"], true);
+    document.flush(viewport, &mut shaper).expect("flush after undo running click");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(
+            !session
+                .store
+                .shell()
+                .archived_task_ids()
+                .get_untracked()
+                .contains(&gen_id)
+        );
+    }
+
+    // 3. Task with status == "Running" also triggers running confirmation.
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session
+            .store
+            .conversation()
+            .live()
+            .generating_task_ids()
+            .set(Vec::new());
+        let mut tasks = session.store.shell().tasks().get_untracked();
+        if let Some(row) = tasks.iter_mut().find(|t| t.id == running_id) {
+            row.status = String::from("Running");
+        }
+        session.store.shell().tasks().set(tasks);
+    }
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ToggleArchiveTask(running_id.clone())),
+    )
+    .expect("archive Running-status task prompts confirm");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(session.store.shell().confirm_open().get_untracked());
+        assert!(
+            !session
+                .store
+                .shell()
+                .archived_task_ids()
+                .get_untracked()
+                .contains(&running_id)
+        );
+    }
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::CancelPendingAction),
+    )
+    .expect("cancel Running-status confirm");
+
+    // 4. ArchiveAllProjectTasks shows Undo toast and Undo restores all tasks and their pins.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::RequestConfirm(
+            PendingConfirmAction::ArchiveAllProjectTasks(project.id.as_str().to_owned()),
+        )),
+    )
+    .expect("request archive all");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ConfirmPendingAction),
+    )
+    .expect("confirm archive all");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let archived = session.store.shell().archived_task_ids().get_untracked();
+        assert!(archived.contains(&idle_id));
+        assert!(archived.contains(&extra_id));
+        assert!(
+            session
+                .targets
+                .mounted_node_id(document.context().world(), crate::target_ids::TOAST_ACTION)
+                .is_some()
+        );
+    }
+    let undo_all_click = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::TOAST_ACTION,
+        }),
+    );
+    assert_eq!(undo_all_click["ok"], true);
+    document.flush(viewport, &mut shaper).expect("flush after undo all click");
+    settle_doc(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let archived = session.store.shell().archived_task_ids().get_untracked();
+        assert!(!archived.contains(&idle_id));
+        assert!(!archived.contains(&gen_id));
+        assert!(!archived.contains(&running_id));
+        assert!(!archived.contains(&extra_id));
+        let pinned = session.store.shell().pinned_task_ids().get_untracked();
+        assert!(pinned.contains(&idle_id));
+        assert!(pinned.contains(&extra_id));
+    }
 }

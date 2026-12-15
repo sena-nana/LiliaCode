@@ -282,7 +282,6 @@ fn build_task_context_items(
     let tid_open_win = task_id.to_owned();
     let tid_copy_id = task_id.to_owned();
     let tid_archive = task_id.to_owned();
-    let tid_archive_check = task_id.to_owned();
     let tid_delete = task_id.to_owned();
     let continue_target = target_ids::task_continue_workspace_target_id(task_id);
 
@@ -352,29 +351,13 @@ fn build_task_context_items(
     );
 
     let archive_item = bind_target(
-        widget(ActionMenuItem::new("归档").leading(tabler::ARCHIVE))
-            .bind(move |item| {
-                let is_archived = shell
-                    .archived_task_ids()
-                    .get()
-                    .iter()
-                    .any(|id| id == &tid_archive_check);
-                item.label = Arc::from(if is_archived {
-                    "取消归档"
-                } else {
-                    "归档"
-                });
-                item.leading = Some(if is_archived {
-                    tabler::ARCHIVE_OFF
-                } else {
-                    tabler::ARCHIVE
-                });
-            })
-            .on_cx(move |_, _: &Activate, cx| {
+        widget(ActionMenuItem::new("归档").leading(tabler::ARCHIVE)).on_cx(
+            move |_, _: &Activate, cx| {
                 cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleArchiveTask(
                     tid_archive.clone(),
                 )));
-            }),
+            },
+        ),
         target_ids::task_archive_target_id(task_id),
     );
 

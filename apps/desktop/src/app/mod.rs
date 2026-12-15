@@ -20,9 +20,9 @@ use lilia_harness::{
 use lilia_storage::LiliaDataPaths;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
-    ActionRegistry, AppContext, Breadcrumb, CommandPalette, ConfirmDialog, DesktopShell, Dialog,
-    DocumentId, Entity, FrameworkError, ImageViewer, Keymap, KeymapState, MountedView,
-    StableNodeId, Toast, ToastDismissed, ToastStack, ToastTone,
+    ActionRegistry, AppContext, Breadcrumb, Button, CommandPalette, ConfirmDialog, DesktopShell,
+    Dialog, DocumentId, Entity, FrameworkError, ImageViewer, Keymap, KeymapState, MountedView,
+    StableNodeId, Toast, ToastAction, ToastDismissed, ToastStack, ToastTone,
 };
 use nana_ui::settings::AppearanceSettings;
 use nana_ui::theme::{CompiledTheme, ThemeAppearance, ThemeDefinition, install_theme_definition};
@@ -223,6 +223,24 @@ pub(super) fn compute_next_automation_wakeup_from_specs(
     }
 }
 
+pub(in crate::app) enum PendingToastAction {
+    UndoArchiveTasks(Vec<crate::messages::ArchivedTaskUndoItem>),
+}
+
+impl PendingToastAction {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::UndoArchiveTasks(_) => "撤销",
+        }
+    }
+}
+
+struct PendingToast {
+    tone: String,
+    message: String,
+    action: Option<PendingToastAction>,
+}
+
 pub(in crate::app) struct WindowUiState {
     pub(super) confirm_close_bypass: bool,
     pub(super) close_to_tray_toast_shown: bool,
@@ -237,7 +255,7 @@ pub(in crate::app) struct WindowUiState {
     pub(super) viewport_width_px: f32,
     pub(super) window_size: (f32, f32),
     pub(super) window_scale_factor: f64,
-    pub(super) pending_toasts: VecDeque<(String, String)>,
+    pending_toasts: VecDeque<PendingToast>,
     pub(super) pending_confirm_action: Option<PendingConfirmAction>,
 }
 
@@ -329,23 +347,6 @@ impl LiliaDesktopApp {
         let appearance = theme_preference.resolve(None);
         let appearance_settings = read_appearance_settings_from_home(&home);
         let layout_prefs = read_workspace_layout_prefs_from_home(&home);
-        // Migrate legacy layout_prefs task pins/archives to SqliteProductStore if not yet persisted.
-        for pinned_id in &layout_prefs.pinned_task_ids {
-            if let Ok(tid) = lilia_harness::TaskId::new(pinned_id)
-                && existing_tasks_list.iter().any(|t| t.id == tid && !t.pinned)
-            {
-                let _ = harness.product_store().set_task_pinned(&tid, true);
-            }
-        }
-        for archived_id in &layout_prefs.archived_task_ids {
-            if let Ok(tid) = lilia_harness::TaskId::new(archived_id)
-                && existing_tasks_list
-                    .iter()
-                    .any(|t| t.id == tid && !t.archived)
-            {
-                let _ = harness.product_store().set_task_archived(&tid, true);
-            }
-        }
         let mut persisted_drafts = read_drafts_from_home(&home);
         let (drafts_mutated, removed_draft_paths) =
             prune_orphaned_drafts_state(&valid_task_ids, &mut persisted_drafts);
@@ -929,10 +930,61 @@ impl LiliaDesktopApp {
         );
         self.sync_dock_targets(window_id, cx);
         if let Some((tone, message)) = initial_toast {
-            self.ui.pending_toasts.push_back((tone, message));
+            self.ui.pending_toasts.push_back(PendingToast {
+                tone,
+                message,
+                action: None,
+            });
             self.sync_window_toast(window_id, cx)?;
         }
         Ok(())
+    }
+
+    fn toast_action_button_id(cx: &AppContext, toast: Entity<Toast>) -> Option<StableNodeId> {
+        let close_id = cx.toast_close_button(toast);
+        let node = cx.world().node(toast.stable_id())?;
+        node.children.iter().copied().find(|&child| {
+            Some(child) != close_id
+                && cx
+                    .read(Entity::<Button>::from_stable_id(child), |_| ())
+                    .is_ok()
+        })
+    }
+
+    fn unregister_toast_targets(session: &WindowSession, cx: &AppContext, entity: Entity<Toast>) {
+        if let Some(close_id) = cx.toast_close_button(entity) {
+            session
+                .targets
+                .unregister(crate::target_ids::TOAST_DISMISS, close_id);
+        }
+        if let Some(action_id) = Self::toast_action_button_id(cx, entity) {
+            session
+                .targets
+                .unregister(crate::target_ids::TOAST_ACTION, action_id);
+        }
+    }
+
+    fn refresh_toast_targets(session: &WindowSession, cx: &AppContext) {
+        if let Some(next_close) = session
+            .active_toasts
+            .last()
+            .and_then(|item| cx.toast_close_button(*item))
+        {
+            session
+                .targets
+                .register(crate::target_ids::TOAST_DISMISS, next_close);
+        }
+        if let Some(next_action) = session
+            .active_toasts
+            .iter()
+            .rev()
+            .find(|item| cx.read(**item, |t| t.action.is_some()).unwrap_or(false))
+            .and_then(|item| Self::toast_action_button_id(cx, *item))
+        {
+            session
+                .targets
+                .register(crate::target_ids::TOAST_ACTION, next_action);
+        }
     }
 
     pub(crate) fn sync_window_toast(
@@ -951,31 +1003,49 @@ impl LiliaDesktopApp {
             })?;
             session.toast_viewport_size = viewport;
         }
-        while let Some((tone, message)) = self.ui.pending_toasts.pop_front() {
-            let tone_val = toast_tone_from_str(&tone);
-            let (title, description) = split_toast_copy(tone_val, &message);
+        let mut pushed_any = false;
+        while let Some(pending) = self.ui.pending_toasts.pop_front() {
+            let tone_val = toast_tone_from_str(&pending.tone);
+            let (title, description) = split_toast_copy(tone_val, &pending.message);
             let mut toast = Toast::new(title, tone_val)
                 .dismissible(true)
                 .close_label("关闭提示");
             if let Some(desc) = description {
                 toast = toast.description(desc);
             }
+            if let Some(action) = pending.action.as_ref() {
+                toast = toast.action(action.label());
+            }
             if tone_val != ToastTone::Danger {
-                toast = toast.timeout(Duration::from_secs(4));
+                let secs = if pending.action.is_some() { 6 } else { 4 };
+                toast = toast.timeout(Duration::from_secs(secs));
             }
             let entity = cx.push_toast(session.toast_stack, toast)?;
-            if let Some(close_id) = cx.toast_close_button(entity) {
-                session
-                    .targets
-                    .register(crate::target_ids::TOAST_DISMISS, close_id);
-            }
             let toast_id = entity.stable_id();
             cx.on(entity, move |_, _: &ToastDismissed, view_cx| {
                 view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                     ShellMsg::DismissToastNode(toast_id),
                 ));
             })?;
+            if let Some(action) = pending.action {
+                match action {
+                    PendingToastAction::UndoArchiveTasks(items) => {
+                        cx.on(entity, move |_, _: &ToastAction, view_cx| {
+                            view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::UndoArchiveTasks {
+                                    toast_id,
+                                    items: items.clone(),
+                                },
+                            ));
+                        })?;
+                    }
+                }
+            }
             session.active_toasts.push(entity);
+            pushed_any = true;
+        }
+        if pushed_any {
+            Self::refresh_toast_targets(session, cx);
         }
         let has_toasts = !session.active_toasts.is_empty();
         if session.store.shell().toast_visible().get_untracked() != has_toasts {
@@ -990,12 +1060,8 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
         if let Some(session) = self.windows.get_mut(&window_id) {
-            for entity in session.active_toasts.drain(..) {
-                if let Some(close_id) = cx.toast_close_button(entity) {
-                    session
-                        .targets
-                        .unregister(crate::target_ids::TOAST_DISMISS, close_id);
-                }
+            for entity in std::mem::take(&mut session.active_toasts) {
+                Self::unregister_toast_targets(session, cx, entity);
             }
             cx.clear_toasts(session.toast_stack)?;
             if session.store.shell().toast_visible().get_untracked() {
@@ -1019,21 +1085,9 @@ impl LiliaDesktopApp {
                 .position(|item| item.stable_id() == toast_id)
             {
                 let entity = session.active_toasts.remove(pos);
-                if let Some(close_id) = cx.toast_close_button(entity) {
-                    session
-                        .targets
-                        .unregister(crate::target_ids::TOAST_DISMISS, close_id);
-                }
+                Self::unregister_toast_targets(session, cx, entity);
                 let _ = cx.remove_toast(session.toast_stack, entity)?;
-                if let Some(next_close) = session
-                    .active_toasts
-                    .last()
-                    .and_then(|item| cx.toast_close_button(*item))
-                {
-                    session
-                        .targets
-                        .register(crate::target_ids::TOAST_DISMISS, next_close);
-                }
+                Self::refresh_toast_targets(session, cx);
             }
             let has_toasts = !session.active_toasts.is_empty();
             if session.store.shell().toast_visible().get_untracked() != has_toasts {
@@ -1045,6 +1099,16 @@ impl LiliaDesktopApp {
     }
 
     fn show_toast(&mut self, store: Store<WorkbenchStore>, tone: &str, message: impl Into<String>) {
+        self.show_toast_with_action(store, tone, message, None);
+    }
+
+    pub(in crate::app) fn show_toast_with_action(
+        &mut self,
+        store: Store<WorkbenchStore>,
+        tone: &str,
+        message: impl Into<String>,
+        action: Option<PendingToastAction>,
+    ) {
         let message = message.into();
         let shell = store.shell();
         if shell.toast_message().get_untracked() != message {
@@ -1056,7 +1120,11 @@ impl LiliaDesktopApp {
         if !shell.toast_visible().get_untracked() {
             shell.toast_visible().set(true);
         }
-        self.ui.pending_toasts.push_back((tone.to_owned(), message));
+        self.ui.pending_toasts.push_back(PendingToast {
+            tone: tone.to_owned(),
+            message,
+            action,
+        });
     }
 
     pub fn automation_tick_deadline(&self) -> Option<Instant> {
@@ -1149,6 +1217,9 @@ impl LiliaDesktopApp {
             }
             PendingConfirmAction::ArchiveAllProjectTasks(id) => {
                 self.archive_all_project_tasks(window_id, cx, &id)?;
+            }
+            PendingConfirmAction::ArchiveRunningTask(id) => {
+                self.archive_task_immediately(window_id, cx, &id)?;
             }
             PendingConfirmAction::DeleteTask(id) => {
                 self.delete_task(window_id, cx, &id)?;
@@ -2589,6 +2660,11 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("归档全部对话"),
             String::from("确定将该工作区下的全部活跃对话移入归档吗？"),
             String::from("归档全部"),
+        ),
+        PendingConfirmAction::ArchiveRunningTask(_) => (
+            String::from("归档运行中的对话"),
+            String::from("该对话正在运行中，确定要将其归档吗？"),
+            String::from("仍要归档"),
         ),
         PendingConfirmAction::DeleteTask(_) => (
             String::from("删除会话"),

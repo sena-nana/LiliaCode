@@ -250,6 +250,7 @@ pub const SUBAGENT_WORKTREE_CLEANUP_PREFIX: &str = "lilia.subagents.worktree.cle
 pub const SUBAGENT_WORKTREE_DIFF_DIALOG: &str = "lilia.subagents.worktree.diff-dialog";
 
 pub const TOAST_DISMISS: &str = "lilia.toast.dismiss";
+pub const TOAST_ACTION: &str = "lilia.toast.action";
 pub const PLUGINS_REFRESH: &str = "lilia.plugins.refresh";
 pub const PLUGINS_SCAFFOLD: &str = "lilia.plugins.scaffold";
 

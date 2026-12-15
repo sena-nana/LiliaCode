@@ -60,8 +60,6 @@ pub(super) fn build_task_row(
                 let stop_target = target_ids::task_stop_target_id(&task_id);
                 let quick_archive_target = target_ids::task_quick_archive_target_id(&task_id);
                 let quick_archive_id = task_id.clone();
-                let quick_archive_check_id = task_id.clone();
-                let archive_confirming = signal(false);
                 let unread_target = target_ids::task_unread_dot_target_id(&task_id);
                 let menu_target = target_ids::task_menu_target_id(&task_id);
                 let menu_task_id = task_id.clone();
@@ -169,40 +167,13 @@ pub(super) fn build_task_row(
                 );
 
                 let quick_archive_btn = bind_target(
-                    widget(sidebar_row_tool_button(tabler::ARCHIVE, "归档会话"))
-                        .visible(move || {
-                            !shell
-                                .archived_task_ids()
-                                .get()
-                                .iter()
-                                .any(|id| id == &quick_archive_check_id)
-                        })
-                        .bind(move |button| {
-                            let confirming = archive_confirming.get();
-                            let (icon, label, kind) = if confirming {
-                                (tabler::CHECK, "确认归档", ButtonKind::Danger)
-                            } else {
-                                (tabler::ARCHIVE, "归档会话", ButtonKind::Text)
-                            };
-                            button.icon = icon;
-                            button.kind = kind;
-                            if button.label.as_ref() != label {
-                                button.label = Arc::from(label);
-                                if let Some(tooltip) = button.tooltip.as_mut() {
-                                    tooltip.label = Arc::from(label);
-                                }
-                            }
-                        })
-                        .on_cx(move |_, _: &Activate, cx| {
-                            if archive_confirming.get_untracked() {
-                                archive_confirming.set(false);
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    ShellMsg::ToggleArchiveTask(quick_archive_id.clone()),
-                                ));
-                            } else {
-                                archive_confirming.set(true);
-                            }
-                        }),
+                    widget(sidebar_row_tool_button(tabler::ARCHIVE, "归档会话")).on_cx(
+                        move |_, _: &Activate, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                ShellMsg::ToggleArchiveTask(quick_archive_id.clone()),
+                            ));
+                        },
+                    ),
                     quick_archive_target,
                 );
 
@@ -305,11 +276,6 @@ pub(super) fn build_task_row(
                         };
                         row.keep_tools = shell.sidebar_menu_kind().get() == SidebarMenuKind::Task
                             && shell.sidebar_menu_target_id().get() == keep_tools_task_id;
-                    })
-                    .on(move |ev: &PointerHoverChanged| {
-                        if !ev.hovered {
-                            archive_confirming.set_if_changed(false);
-                        }
                     })
                     .on_cx(move |_, _: &Activate, cx| {
                         cx.dispatch_program_all(crate::messages::DesktopMessage::from(

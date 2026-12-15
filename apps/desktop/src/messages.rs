@@ -11,6 +11,7 @@ use crate::store::{SettingsSection, WorkbenchTab};
 pub enum PendingConfirmAction {
     DeleteProject(String),
     ArchiveAllProjectTasks(String),
+    ArchiveRunningTask(String),
     DeleteTask(String),
     GitDiscardFile(String),
     GitRevertHunk {
@@ -109,6 +110,12 @@ pub struct ProvidersSyncPayload {
     pub web_search_cfg: Option<(String, String, String, u32, bool)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchivedTaskUndoItem {
+    pub task_id: String,
+    pub was_pinned: bool,
+}
+
 #[derive(Debug)]
 pub enum ShellMsg {
     RequestConfirm(PendingConfirmAction),
@@ -137,9 +144,12 @@ pub enum ShellMsg {
     OpenProjectFolder(String),
     FileDialogFailed,
     NewTaskInProject(String),
-    ToggleProjectCollapse(String),
     TogglePinTask(String),
     ToggleArchiveTask(String),
+    UndoArchiveTasks {
+        toast_id: StableNodeId,
+        items: Vec<ArchivedTaskUndoItem>,
+    },
     ToggleTaskSortMode,
     SetCloseToTray(bool),
     ToggleCloseToTray,

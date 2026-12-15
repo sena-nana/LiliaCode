@@ -44,8 +44,8 @@ use crate::composer::{
     unrecognized_slash_command,
 };
 use crate::messages::{
-    CodingMsg, ConversationMsg, DesktopMessage, ShellMsg, TaskCheckpointInfo, TaskSelectionPayload,
-    TerminalBrowserMsg,
+    ArchivedTaskUndoItem, CodingMsg, ConversationMsg, DesktopMessage, PendingConfirmAction,
+    ShellMsg, TaskCheckpointInfo, TaskSelectionPayload, TerminalBrowserMsg,
 };
 use crate::store::{
     ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields,
@@ -81,9 +81,9 @@ use super::settings::{
 };
 use super::terminal_browser::pty_tab_rows_from_sessions;
 use super::{
-    DesktopError, LiliaDesktopApp, ResolvedSelection, ThemePreference, appearance_name,
-    has_bound_workspace, interaction_rows_from_requests, write_appearance_settings_to_home,
-    write_theme_preference_to_home,
+    DesktopError, LiliaDesktopApp, PendingToastAction, ResolvedSelection, ThemePreference,
+    appearance_name, has_bound_workspace, interaction_rows_from_requests,
+    write_appearance_settings_to_home, write_theme_preference_to_home,
 };
 
 impl LiliaDesktopApp {
@@ -193,14 +193,14 @@ impl LiliaDesktopApp {
             ShellMsg::NewTaskInProject(project_id) => {
                 self.new_task_in_project(window_id, cx, &project_id)?;
             }
-            ShellMsg::ToggleProjectCollapse(project_id) => {
-                self.toggle_project_collapse(window_id, cx, &project_id)?;
-            }
             ShellMsg::TogglePinTask(task_id) => {
                 self.toggle_pin_task(window_id, cx, &task_id)?;
             }
             ShellMsg::ToggleArchiveTask(task_id) => {
                 self.toggle_archive_task(window_id, cx, &task_id)?;
+            }
+            ShellMsg::UndoArchiveTasks { toast_id, items } => {
+                self.undo_archive_tasks(window_id, cx, toast_id, items)?;
             }
             ShellMsg::ToggleTaskSortMode => {
                 self.toggle_task_sort_mode(window_id, cx)?;
@@ -974,14 +974,6 @@ impl LiliaDesktopApp {
         if let Some(height_px) = layout_prefs.right_terminal_dock_height_px {
             initial.tools.terminal.right_terminal_dock_height_px =
                 (height_px as f32).clamp(140.0, 520.0).round() as u32;
-        }
-        if !layout_prefs.collapsed_project_ids.is_empty() {
-            initial.shell.collapsed_project_ids = layout_prefs
-                .collapsed_project_ids
-                .iter()
-                .filter(|id| projects.iter().any(|p| p.id.as_str() == id.as_str()))
-                .cloned()
-                .collect();
         }
         initial.shell.pinned_project_ids = projects
             .iter()
@@ -1929,8 +1921,6 @@ impl LiliaDesktopApp {
             |prefs| {
                 prefs.active_project_id = active_project_id.to_owned();
                 prefs.active_task_id = active_task_id.to_owned();
-                prefs.pinned_task_ids = next_pinned_tasks;
-                prefs.archived_task_ids = next_archived_tasks;
             },
             false,
             false,

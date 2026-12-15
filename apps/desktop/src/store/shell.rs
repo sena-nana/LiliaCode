@@ -125,8 +125,6 @@ pub struct WorkspaceLayoutPrefs {
     #[serde(default)]
     pub inspector_visible: bool,
     #[serde(default)]
-    pub inspector_pinned: bool,
-    #[serde(default)]
     pub diff_split_layout: bool,
     #[serde(default)]
     pub active_project_id: String,
@@ -142,12 +140,6 @@ pub struct WorkspaceLayoutPrefs {
     pub right_terminal_dock_height_px: Option<u32>,
     #[serde(default)]
     pub active_mode: String,
-    #[serde(default)]
-    pub collapsed_project_ids: Vec<String>,
-    #[serde(default)]
-    pub pinned_task_ids: Vec<String>,
-    #[serde(default)]
-    pub archived_task_ids: Vec<String>,
     #[serde(default = "default_task_sort_mode")]
     pub task_sort_mode: String,
     #[serde(default)]
@@ -169,7 +161,6 @@ impl Default for WorkspaceLayoutPrefs {
         Self {
             sidebar_visible: true,
             inspector_visible: false,
-            inspector_pinned: false,
             diff_split_layout: false,
             active_project_id: String::new(),
             active_task_id: String::new(),
@@ -178,9 +169,6 @@ impl Default for WorkspaceLayoutPrefs {
             sidebar_width_px: None,
             right_terminal_dock_height_px: None,
             active_mode: String::new(),
-            collapsed_project_ids: Vec::new(),
-            pinned_task_ids: Vec::new(),
-            archived_task_ids: Vec::new(),
             task_sort_mode: default_task_sort_mode(),
             close_to_tray: false,
             browser_allow_localhost: false,
@@ -285,7 +273,6 @@ pub struct ShellStore {
     pub appearance_settings: AppearanceSettings,
     pub sidebar_visible: bool,
     pub sidebar_search: String,
-    pub collapsed_project_ids: Vec<String>,
     pub pinned_task_ids: Vec<String>,
     pub archived_task_ids: Vec<String>,
     pub task_sort_mode: String,
@@ -352,7 +339,6 @@ impl ShellStore {
             appearance_settings: AppearanceSettings::default(),
             sidebar_visible: true,
             sidebar_search: String::new(),
-            collapsed_project_ids: Vec::new(),
             pinned_task_ids: Vec::new(),
             archived_task_ids: Vec::new(),
             task_sort_mode: default_task_sort_mode(),

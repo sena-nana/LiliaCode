@@ -137,7 +137,6 @@ impl AppPersistence {
         self.layout_prefs = WorkspaceLayoutPrefs {
             sidebar_visible: initial.shell.sidebar_visible,
             inspector_visible: initial.shell.inspector_visible,
-            inspector_pinned: false,
             diff_split_layout: initial.shell.diff_split_layout,
             active_project_id: initial.shell.active_project_id.clone(),
             active_task_id: initial.shell.active_task_id.clone(),
@@ -154,9 +153,6 @@ impl AppPersistence {
                 initial.tools.terminal.right_terminal_dock_height_px,
             ),
             active_mode: initial.conversation.composer.active_mode.clone(),
-            collapsed_project_ids: initial.shell.collapsed_project_ids.clone(),
-            pinned_task_ids: initial.shell.pinned_task_ids.clone(),
-            archived_task_ids: initial.shell.archived_task_ids.clone(),
             task_sort_mode: initial.shell.task_sort_mode.clone(),
             close_to_tray: initial.shell.close_to_tray,
             browser_allow_localhost,

@@ -2865,7 +2865,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         );
     }
 
-    // d2. Sidebar quick archive: hover reveals it, first click arms, leaving resets, second click archives
+    // d2. Sidebar quick archive: single click archives immediately and shows Undo toast
     let archive_task = host
         .program()
         .state
@@ -2894,46 +2894,41 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     hover_registered_target(&mut host, &task_row_target);
     settle_host(&mut host, 6);
     click_registered_target(&mut host, &quick_archive_target);
-    settle_host(&mut host, 6);
-    assert!(
-        !is_archived(&host),
-        "first quick-archive click must only arm the confirmation"
-    );
-    host.validate_accessibility(WindowId::PRIMARY)
-        .expect("armed quick-archive button must satisfy NanaUI contract");
-    hover_registered_target(&mut host, target_ids::TAB_DIFF);
-    settle_host(&mut host, 6);
-    hover_registered_target(&mut host, &task_row_target);
-    settle_host(&mut host, 6);
-    click_registered_target(&mut host, &quick_archive_target);
-    settle_host(&mut host, 6);
-    assert!(
-        !is_archived(&host),
-        "leaving the row must disarm the quick-archive confirmation"
-    );
-    click_registered_target(&mut host, &quick_archive_target);
-    settle_host(&mut host, 6);
+    settle_host(&mut host, 12);
     assert!(
         is_archived(&host),
-        "second quick-archive click must archive the task"
+        "single quick-archive click must archive a non-running task immediately"
     );
     {
-        let program = host.program_mut();
-        let window = program
-            .windows
-            .get_mut(&WindowId::PRIMARY)
-            .expect("primary window");
-        program
+        let program = host.program();
+        let session = program
             .state
             .inner
-            .toggle_archive_task(
-                WindowId::PRIMARY,
-                window.document.context_mut(),
-                &archive_task,
-            )
-            .expect("restore archived task");
+            .window_session(WindowId::PRIMARY)
+            .expect("session");
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        assert!(session.store.shell().toast_visible().get_untracked());
+        assert!(
+            session
+                .targets
+                .mounted_node_id(window.document.context().world(), target_ids::TOAST_ACTION)
+                .is_some(),
+            "archive toast must expose Undo action target"
+        );
     }
-    assert!(!is_archived(&host));
+    host.validate_accessibility(WindowId::PRIMARY)
+        .expect("archive undo toast must satisfy NanaUI contract");
+    click_registered_target(&mut host, target_ids::TOAST_ACTION);
+    settle_host(&mut host, 12);
+    assert!(
+        !is_archived(&host),
+        "clicking toast Undo action must restore archived task"
+    );
+    hover_registered_target(&mut host, target_ids::TAB_DIFF);
+    settle_host(&mut host, 2);
     host.advance_clock(Duration::from_secs(5));
     host.turn_until_quiescent(Duration::from_millis(16), 24);
     host.present(WindowId::PRIMARY);

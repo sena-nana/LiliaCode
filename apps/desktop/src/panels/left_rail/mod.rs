@@ -6,7 +6,6 @@ pub use context_menu::build_sidebar_context_menu;
 
 use std::sync::{Arc, Mutex};
 
-use nana_ui::ButtonKind;
 use nana_ui::Icon as BuiltinIcon;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
@@ -15,11 +14,10 @@ use nana_ui::runtime::view::{
     watch_effect, when, widget,
 };
 use nana_ui::runtime::{
-    ActionId, Activate, AlignSpec, ControlSize, Entity, IconButton, LengthSpec,
-    PointerHoverChanged, RowToolsRest, SecondaryPress, SemanticColorRole, SettingsBack,
-    SettingsSidebar, SettingsTabSelected, SidebarFrame, SidebarRow, SidebarRowIcon,
-    SidebarRowState, SidebarRowTone, Spinner, StableNodeId, Stack, Text, sidebar_row_depth_inset,
-    sidebar_row_tool_button,
+    ActionId, Activate, AlignSpec, ControlSize, Entity, IconButton, LengthSpec, RowToolsRest,
+    SecondaryPress, SemanticColorRole, SettingsBack, SettingsSidebar, SettingsTabSelected,
+    SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, SidebarRowTone, Spinner,
+    StableNodeId, Stack, Text, sidebar_row_depth_inset, sidebar_row_tool_button,
 };
 use nana_ui::theme::{RadiusTier, SpacingRole, SpacingStep, TypeRole, space, type_scale};
 
