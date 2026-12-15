@@ -350,6 +350,9 @@ impl LiliaDesktopApp {
                 "当前没有选中用于审批的任务",
             ))));
         }
+        if self.guard_task_writable(window_id, cx, &current_task)? {
+            return Ok(());
+        }
 
         let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
         let kind = if resolution.approved {

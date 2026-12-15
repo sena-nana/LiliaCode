@@ -60,6 +60,18 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         message: ConversationMsg,
     ) -> Result<(), DesktopError> {
+        if message.mutation_policy()
+            == crate::messages::ConversationMutationPolicy::RequiresWritableActiveTask
+        {
+            let active_task = self
+                .windows
+                .get(&window_id)
+                .map(|s| s.store.shell().active_task_id().get_untracked())
+                .unwrap_or_default();
+            if self.guard_task_writable(window_id, cx, &active_task)? {
+                return Ok(());
+            }
+        }
         match message {
             ConversationMsg::PickComposerAttachments => {
                 if context.is_some() {
@@ -636,6 +648,44 @@ impl LiliaDesktopApp {
                 .any(|id| id == task_id)
     }
 
+    pub(in crate::app) fn task_read_only_reason(
+        &self,
+        store: nana_ui::runtime::view::Store<crate::store::WorkbenchStore>,
+        task_id: &str,
+    ) -> Option<lilia_harness::TaskReadOnlyReason> {
+        if task_id.is_empty() {
+            return None;
+        }
+        if let Some(reason) = crate::store::task_read_only_reason_untracked(store, task_id) {
+            return Some(reason);
+        }
+        TaskId::new(task_id).ok().and_then(|parsed| {
+            match self.harness_read().task_access_state(&parsed).ok()? {
+                lilia_harness::TaskAccessState::Writable => None,
+                lilia_harness::TaskAccessState::ReadOnly(reason) => Some(reason),
+            }
+        })
+    }
+
+    pub(in crate::app) fn guard_task_writable(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        task_id: &str,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(false);
+        };
+        let store = session.store;
+        let Some(reason) = self.task_read_only_reason(store, task_id) else {
+            return Ok(false);
+        };
+        self.show_toast(store, "warning", reason.user_message());
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(true)
+    }
+
     pub fn submit_prompt(
         &mut self,
         window_id: WindowId,
@@ -646,6 +696,9 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let active_task = store.shell().active_task_id().get_untracked();
+        if self.guard_task_writable(window_id, cx, &active_task)? {
+            return Ok(());
+        }
         if Self::is_task_generating(store, &active_task) {
             return self.enqueue_active_composer_prompt(window_id, cx);
         }
@@ -706,6 +759,9 @@ impl LiliaDesktopApp {
 
         let current_project = store.shell().active_project_id().get_untracked();
         let current_task = store.shell().active_task_id().get_untracked();
+        if self.guard_task_writable(window_id, cx, &current_task)? {
+            return Ok(());
+        }
         let (project_id, task_id) = if current_task.is_empty() {
             let (pid, tid, _) = self.create_bound_task(&current_project)?;
             (pid, tid)
@@ -794,6 +850,9 @@ impl LiliaDesktopApp {
         }
         let active_task = store.shell().active_task_id().get_untracked();
         if active_task.is_empty() {
+            return Ok(());
+        }
+        if self.guard_task_writable(window_id, cx, &active_task)? {
             return Ok(());
         }
         let raw_prompt = store
@@ -1051,6 +1110,13 @@ impl LiliaDesktopApp {
         task_id: &str,
         item: crate::store::QueuedPromptItem,
     ) -> Result<(), DesktopError> {
+        if let Some(session) = self.windows.get(&window_id)
+            && self
+                .task_read_only_reason(session.store, task_id)
+                .is_some()
+        {
+            return Ok(());
+        }
         let trimmed_raw = item.prompt.trim().to_owned();
         let attachments = item.attachments.clone();
         if attachments.is_empty() && trimmed_raw.starts_with('/') {
@@ -1133,6 +1199,13 @@ impl LiliaDesktopApp {
         task_id: &str,
         item: crate::store::QueuedPromptItem,
     ) -> Result<(), DesktopError> {
+        if let Some(session) = self.windows.get(&window_id)
+            && self
+                .task_read_only_reason(session.store, task_id)
+                .is_some()
+        {
+            return Ok(());
+        }
         let trimmed_raw = item.prompt.trim().to_owned();
         if item.attachments.is_empty() && trimmed_raw.starts_with('/') {
             let is_active_task = self
@@ -1222,6 +1295,9 @@ impl LiliaDesktopApp {
         let store = session.store;
         let current_project = store.shell().active_project_id().get_untracked();
         let current_task = store.shell().active_task_id().get_untracked();
+        if self.guard_task_writable(window_id, cx, &current_task)? {
+            return Ok(());
+        }
         let (project_id, task_id) = if current_task.is_empty() {
             let (pid, tid, _) = self.create_bound_task(&current_project)?;
             (pid, tid)
@@ -1353,6 +1429,9 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
+        if self.guard_task_writable(window_id, cx, &current_task)? {
+            return Ok(());
+        }
         if Self::is_task_generating(store, &current_task) {
             self.show_toast(
                 store,
@@ -1449,6 +1528,9 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let active_task = store.shell().active_task_id().get_untracked();
+        if self.guard_task_writable(window_id, cx, &active_task)? {
+            return Ok(());
+        }
         let Some(entry) = store
             .conversation()
             .timeline()

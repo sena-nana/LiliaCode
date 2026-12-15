@@ -12,7 +12,7 @@ use lilia_harness::{
     LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaProfileSpec, LiliaProviderConfig,
     SubAgentRunStatus, SubagentExecutionMode, SubagentSpawnRequest, SubagentTaskSpec,
     TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE,
-    is_mutating_tool_blocked_in_plan_mode,
+    TaskAccessState, TaskReadOnlyReason, is_mutating_tool_blocked_in_plan_mode,
 };
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
@@ -908,4 +908,152 @@ fn p2_workspace_file_ops_mcp_allowlist_browser_and_remote_hmac() {
         .remote_set_require_hmac(false)
         .expect("disable require_hmac");
     assert!(!reopened.remote_require_hmac());
+}
+
+#[test]
+fn archived_task_blocks_prompt_edit_regenerate_and_compact_but_allows_fork_and_restore() {
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+
+    let server = thread::spawn(move || {
+        for idx in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_http_request(&mut stream);
+            let resp = json!({
+                "id": format!("chatcmpl-arch-{idx}"),
+                "object": "chat.completion",
+                "model": "gpt-4o-mini",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("reply-{idx}") },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+            });
+            let body = serde_json::to_string(&resp).expect("serialize");
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(http.as_bytes()).expect("write response");
+        }
+    });
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            providers: vec![openai_provider(endpoint)],
+            default_provider_id: Some("p2-provider".into()),
+            ..LiliaHarnessOptions::default()
+        },
+    )
+    .expect("open runtime");
+    let project = runtime
+        .create_project("Archive Guard Proj", Some(workspace.path().to_str().unwrap()))
+        .expect("create project");
+    let task = runtime
+        .create_task(Some(&project.id), "Guarded Task")
+        .expect("create task");
+
+    let first = runtime
+        .run_task_prompt(&task.id, "First active turn")
+        .expect("active task prompt succeeds");
+    assert_eq!(first.status, AgentRunStatus::Completed);
+
+    runtime
+        .product_store()
+        .set_task_archived(&task.id, true)
+        .expect("archive task");
+
+    assert!(
+        runtime
+            .run_task_prompt(&task.id, "Should be rejected while archived")
+            .is_err(),
+        "run_task_prompt must reject archived tasks"
+    );
+    assert!(
+        runtime
+            .turn_executor()
+            .prepare_regenerate_session(&task.id, Some(0))
+            .is_err(),
+        "prepare_regenerate_session must reject archived tasks"
+    );
+    assert!(
+        runtime
+            .turn_executor()
+            .prepare_edit_session(&task.id, 0, "Edited while archived")
+            .is_err(),
+        "prepare_edit_session must reject archived tasks"
+    );
+    assert!(
+        runtime.compact_task_session(&task.id).is_err(),
+        "compact_task_session must reject archived tasks"
+    );
+    assert!(
+        runtime.set_task_plan_mode(&task.id, true).is_err(),
+        "set_task_plan_mode must reject archived tasks"
+    );
+    assert!(
+        runtime
+            .turn_executor()
+            .restore_task_checkpoint(&task.id, "turn-1")
+            .is_err(),
+        "restore_task_checkpoint must reject archived tasks"
+    );
+    assert_eq!(
+        runtime.task_access_state(&task.id).expect("access state"),
+        TaskAccessState::ReadOnly(TaskReadOnlyReason::TaskArchived)
+    );
+
+    let forked = runtime
+        .fork_task(&task.id, None)
+        .expect("forking an archived task must still succeed");
+    assert!(!forked.archived, "forked task must be active (unarchived)");
+
+    runtime
+        .product_store()
+        .set_task_archived(&task.id, false)
+        .expect("unarchive task");
+    let resumed = runtime
+        .run_task_prompt(&task.id, "Resumed after unarchive")
+        .expect("unarchived task prompt must succeed again");
+    assert_eq!(resumed.status, AgentRunStatus::Completed);
+
+    let mut archived_project = runtime
+        .product_store()
+        .get_project(&project.id)
+        .expect("get project");
+    archived_project.archive = lilia_contracts::ProjectArchiveState::Archived;
+    archived_project.revision = archived_project.revision.next();
+    runtime
+        .product_store()
+        .upsert_project(&archived_project)
+        .expect("archive project");
+    assert_eq!(
+        runtime.task_access_state(&task.id).expect("project archived state"),
+        TaskAccessState::ReadOnly(TaskReadOnlyReason::ProjectArchived)
+    );
+    assert!(
+        runtime
+            .run_task_prompt(&task.id, "Should be rejected while parent project archived")
+            .is_err(),
+        "run_task_prompt must reject tasks under archived project"
+    );
+
+    archived_project.archive = lilia_contracts::ProjectArchiveState::Active;
+    archived_project.revision = archived_project.revision.next();
+    runtime
+        .product_store()
+        .upsert_project(&archived_project)
+        .expect("unarchive project");
+    let after_project_restore = runtime
+        .run_task_prompt(&task.id, "Resumed after project unarchive")
+        .expect("prompt must succeed after unarchiving project");
+    assert_eq!(after_project_restore.status, AgentRunStatus::Completed);
+
+    server.join().expect("mock server");
 }

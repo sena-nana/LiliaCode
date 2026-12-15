@@ -25,9 +25,8 @@ use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
 use crate::panels::{CHAT_CONTENT_MAX_WIDTH, build_dock_tool_pane, build_settings_view};
 use crate::store::{
     ConversationStoreStoreFields, InterruptedTaskRowStoreFields, LiveStreamStoreStoreFields,
-    LiveTaskStreamState, LiveToolCallRow, SettingsSection, SettingsStoreStoreFields,
-    ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    WorkbenchTab,
+    LiveTaskStreamState, LiveToolCallRow, SettingsSection, ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab, active_conversation_capabilities,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -383,12 +382,9 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     );
 
+    let _ = settings;
     let provider_warning_banner = when(
-        move || {
-            shell.providers_initialized().get()
-                && !settings.provider_ready().get()
-                && !conv.timeline().timeline_entries().is_empty()
-        },
+        move || active_conversation_capabilities(store).show_provider_warning,
         move || {
             callout(
                 tabler::ALERT_TRIANGLE,
@@ -413,7 +409,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
     );
 
     let blocking_interactions = when(
-        move || crate::store::has_blocking_interaction(store),
+        move || active_conversation_capabilities(store).show_blocking_interactions,
         move || {
             widget(
                 nana_ui::runtime::ScrollView::new(nana_ui::runtime::ScrollAxes::Vertical)

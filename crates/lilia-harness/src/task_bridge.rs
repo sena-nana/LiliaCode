@@ -5,7 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
     AgentSessionBinding, AgentSessionRef, BindingId, ExpectedRevision, ProductEntity,
-    ProductRevision, ProductTask, ProductTaskStatus, Project, ProjectId, TaskId,
+    ProductRevision, ProductTask, ProductTaskStatus, Project, ProjectArchiveState, ProjectId,
+    TaskId,
 };
 use lilia_plugin_extensions::HookDecisionKind;
 use lilia_storage::ProductRepository;
@@ -65,6 +66,27 @@ pub struct PreparedTaskTurn {
 }
 
 /// Task-first bridge over [`ProductRepository`] (`product.db`) and [`LiliaAgentEngine`] (`sessions.sqlite3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskReadOnlyReason {
+    TaskArchived,
+    ProjectArchived,
+}
+
+impl TaskReadOnlyReason {
+    pub const fn user_message(self) -> &'static str {
+        match self {
+            Self::TaskArchived => "该对话已归档，无法继续对话，请先取消归档",
+            Self::ProjectArchived => "该对话所属工作区已归档，无法继续对话，请先取消归档工作区",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskAccessState {
+    Writable,
+    ReadOnly(TaskReadOnlyReason),
+}
+
 pub struct LiliaTaskBridge<'a> {
     product_store: &'a dyn ProductRepository,
     engine: &'a LiliaAgentEngine,
@@ -366,7 +388,7 @@ impl<'a> LiliaTaskBridge<'a> {
     }
 
     pub fn set_task_plan_mode(&self, task_id: &TaskId, enabled: bool) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_task(task_id)?;
+        let _ = self.require_mutable_task(task_id)?;
         self.engine.plan_modes().set_enabled(task_id, enabled)?;
         if !self
             .product_store
@@ -388,6 +410,31 @@ impl<'a> LiliaTaskBridge<'a> {
             .record_task_session_binding(task_id, &session.session_id, baseline);
         self.engine
             .subscribe_task_stream(task_id, &session.session_id)
+    }
+
+    pub fn task_access_state(&self, task_id: &TaskId) -> Result<TaskAccessState, HarnessError> {
+        let task = self.product_store.get_task(task_id)?;
+        if task.archived {
+            return Ok(TaskAccessState::ReadOnly(TaskReadOnlyReason::TaskArchived));
+        }
+        if let Ok(project) = self.product_store.get_project(&task.project_id)
+            && project.archive == ProjectArchiveState::Archived
+        {
+            return Ok(TaskAccessState::ReadOnly(
+                TaskReadOnlyReason::ProjectArchived,
+            ));
+        }
+        Ok(TaskAccessState::Writable)
+    }
+
+    fn require_mutable_task(&self, task_id: &TaskId) -> Result<ProductTask, HarnessError> {
+        let task = self.product_store.get_task(task_id)?;
+        match self.task_access_state(task_id)? {
+            TaskAccessState::Writable => Ok(task),
+            TaskAccessState::ReadOnly(reason) => {
+                Err(HarnessError::Agent(reason.user_message().into()))
+            }
+        }
     }
 
     pub fn ensure_task_session(&self, task_id: &TaskId) -> Result<AgentSession, HarnessError> {
@@ -816,6 +863,7 @@ impl<'a> LiliaTaskBridge<'a> {
         prompt: &str,
         parts: Vec<AgentContentPart>,
     ) -> Result<AgentRunResult, HarnessError> {
+        self.require_mutable_task(task_id)?;
         if prompt.trim().is_empty() && parts.is_empty() {
             return Err(HarnessError::Agent("task prompt must not be empty".into()));
         }
@@ -1596,7 +1644,7 @@ impl<'a> LiliaTaskBridge<'a> {
         task_id: &TaskId,
         user_turn_index: Option<usize>,
     ) -> Result<PreparedTaskTurn, HarnessError> {
-        let _ = self.product_store.get_task(task_id)?;
+        let _ = self.require_mutable_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let binding = bindings.first().ok_or_else(|| {
             HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
@@ -1659,7 +1707,7 @@ impl<'a> LiliaTaskBridge<'a> {
         if trimmed.is_empty() && parts.is_empty() {
             return Err(HarnessError::Agent("task prompt must not be empty".into()));
         }
-        let task = self.product_store.get_task(task_id)?;
+        let task = self.require_mutable_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let binding = bindings.first().ok_or_else(|| {
             HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
@@ -1925,7 +1973,7 @@ impl<'a> LiliaTaskBridge<'a> {
         options: ContextCompactionOptions,
         force_intra_turn: bool,
     ) -> Result<ContextCompactionReport, HarnessError> {
-        let task = self.product_store.get_task(task_id)?;
+        let task = self.require_mutable_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let binding = bindings.first().ok_or_else(|| {
             HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
@@ -2109,7 +2157,7 @@ impl<'a> LiliaTaskBridge<'a> {
         mut decisions: Vec<PermissionDecision>,
         rejection_reasons: HashMap<String, String>,
     ) -> Result<AgentRunResult, HarnessError> {
-        let _ = self.product_store.get_task(task_id)?;
+        let _ = self.require_mutable_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let old_session_id = bindings
             .first()
@@ -2197,7 +2245,7 @@ impl<'a> LiliaTaskBridge<'a> {
         turn_id: &str,
         mut resolutions: Vec<InteractionResolution>,
     ) -> Result<AgentRunResult, HarnessError> {
-        let _ = self.product_store.get_task(task_id)?;
+        let _ = self.require_mutable_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let old_session_id = bindings
             .first()
@@ -2476,7 +2524,7 @@ impl<'a> LiliaTaskBridge<'a> {
         turn_id: &str,
         rewind_conversation: bool,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
-        let task = self.product_store.get_task(task_id)?;
+        let task = self.require_mutable_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let binding = bindings.first().ok_or_else(|| {
             HarnessError::Agent(format!(

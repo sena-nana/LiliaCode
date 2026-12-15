@@ -516,6 +516,9 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let active_task = store.shell().active_task_id().get_untracked();
+        if self.guard_task_writable(window_id, cx, &active_task)? {
+            return Ok(());
+        }
         if Self::is_task_generating(store, &active_task) {
             if override_prompt.is_none() && clear_draft {
                 return self.enqueue_active_composer_prompt(window_id, cx);
@@ -1063,7 +1066,9 @@ impl LiliaDesktopApp {
             .set(gen_ids);
         self.sync_tray_running_count(running_count);
 
-        if is_background_task && !cancelled {
+        let is_archived_task =
+            crate::store::task_read_only_reason_untracked(store, task_id).is_some();
+        if is_background_task && !cancelled && !is_archived_task {
             let mut unread = store
                 .conversation()
                 .live()
@@ -1270,7 +1275,11 @@ impl LiliaDesktopApp {
             .queued_prompts()
             .get(task_id)
             .is_some_and(|queue| !queue.is_empty());
-        if ((completed_cleanly && !cancelled) || steered) && !has_error && has_queued {
+        if ((completed_cleanly && !cancelled) || steered)
+            && !has_error
+            && has_queued
+            && !is_archived_task
+        {
             let has_blocking_for_task = if let Ok(parsed_task) = TaskId::new(task_id) {
                 let guard = self.harness_read();
                 let pending_interactions = guard

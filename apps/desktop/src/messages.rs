@@ -454,6 +454,107 @@ pub enum ConversationMsg {
     GlobalUsageLoaded(Box<crate::store::GlobalUsageOverview>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConversationMutationPolicy {
+    ReadOnly,
+    RequiresWritableActiveTask,
+    SlashCommand,
+}
+
+impl ConversationMsg {
+    pub const fn mutation_policy(&self) -> ConversationMutationPolicy {
+        match self {
+            Self::PickComposerAttachments
+            | Self::AttachComposerFiles(_)
+            | Self::PasteClipboardAttachments
+            | Self::RemoveComposerAttachment(_)
+            | Self::SelectMentionFile(_)
+            | Self::DraftPromptChanged(_)
+            | Self::SubmitPrompt
+            | Self::EditQueuedPrompt(_)
+            | Self::CancelQueuedPrompt(_)
+            | Self::SteerQueuedPrompt(_)
+            | Self::TogglePlanMode
+            | Self::CompactActiveSession
+            | Self::TimelineQuote(_)
+            | Self::TimelineRetry(_)
+            | Self::TimelineRegenerate(_)
+            | Self::TimelineStartEdit(_)
+            | Self::RequestRestoreCodeCheckpoint(_)
+            | Self::SetCheckpointRewindConversation(_)
+            | Self::ConfirmRestoreCodeCheckpoint { .. }
+            | Self::ToggleAskUserOption { .. }
+            | Self::SetAskUserFreeText { .. }
+            | Self::SetPlanRevisionFeedback { .. }
+            | Self::SubmitAskUser { .. }
+            | Self::ApprovePlan { .. }
+            | Self::RevisePlan { .. }
+            | Self::CancelInteraction { .. }
+            | Self::ResolveApproval { .. }
+            | Self::ResolveApprovalWithReason { .. }
+            | Self::AllowToolForSession { .. }
+            | Self::AllowToolDurablyAndApprove { .. }
+            | Self::ApproveAllPending
+            | Self::SetApprovalRejectionReason { .. }
+            | Self::UseSkillInComposer(_)
+            | Self::SkillPromptLoaded { .. }
+            | Self::AttachmentsPrepared { .. } => {
+                ConversationMutationPolicy::RequiresWritableActiveTask
+            }
+            Self::ExecuteSlashCommand(_) => ConversationMutationPolicy::SlashCommand,
+            Self::StreamReasoningDelta { .. }
+            | Self::StreamTextDelta { .. }
+            | Self::StreamStatusNote { .. }
+            | Self::StreamToolCallStarted { .. }
+            | Self::StreamToolCallFinished { .. }
+            | Self::TurnFinished { .. }
+            | Self::StopGeneration
+            | Self::StopTaskGeneration(_)
+            | Self::CompactSessionCompleted { .. }
+            | Self::ForkActiveSession
+            | Self::TimelineToggleExpand(_)
+            | Self::TimelineInspect(_)
+            | Self::TimelineCopy(_)
+            | Self::TimelineFork(_)
+            | Self::CancelEditUserMessage
+            | Self::CloseCheckpointRestoreDialog
+            | Self::MarkCheckpointRestoreDialogClosed
+            | Self::CodeCheckpointPreviewLoaded { .. }
+            | Self::CodeCheckpointRestored { .. }
+            | Self::AddDurablePermissionRule { .. }
+            | Self::RemoveDurablePermissionRule(_)
+            | Self::SetTaskPermissionMode(_)
+            | Self::SetTaskModelOverride { .. }
+            | Self::SetTaskReasoningEffort(_)
+            | Self::CopyMarkdownCode(_)
+            | Self::OpenConversationSearch
+            | Self::CloseConversationSearch
+            | Self::SetConversationSearchQuery(_)
+            | Self::NextConversationSearchMatch
+            | Self::PrevConversationSearchMatch
+            | Self::OpenAttachmentPreview { .. }
+            | Self::InlineImagesDecoded(_)
+            | Self::AttachmentThumbnailsDecoded(_)
+            | Self::ActivateMarkdownLink(_)
+            | Self::OpenMarkdownImage { .. }
+            | Self::OpenMarkdownDiagram { .. }
+            | Self::MarkdownImageLightboxReady { .. }
+            | Self::CloseMarkdownLightbox
+            | Self::MarkMarkdownLightboxClosed
+            | Self::ToggleLiveToolExpand(_)
+            | Self::InspectLiveTool { .. }
+            | Self::ExportConversationMarkdown
+            | Self::MarkdownExportPrepared { .. }
+            | Self::MarkdownExportCompleted { .. }
+            | Self::OpenArtifactPreview { .. }
+            | Self::OpenArtifactInBrowser { .. }
+            | Self::CloseArtifactPreview
+            | Self::MarkArtifactPreviewClosed
+            | Self::GlobalUsageLoaded(_) => ConversationMutationPolicy::ReadOnly,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum CodingMsg {
     SelectWorkspaceFile(String),

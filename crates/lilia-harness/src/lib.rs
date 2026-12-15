@@ -216,7 +216,9 @@ pub use subagent::{
     SubagentWorktreeDiff, SubagentWorktreeMergeResult, discover_custom_agents,
     intersect_delegation_policy, project_subagent_tree,
 };
-pub use task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
+pub use task_bridge::{
+    LiliaTaskBridge, PreparedTaskTurn, TaskAccessState, TaskReadOnlyReason,
+};
 pub use terminal::{
     DEFAULT_TERMINAL_SCROLLBACK_ROWS, LiliaPtyTerminalService, TerminalEmulator,
     TerminalWakeupEvent, TerminalWakeupSink, TerminalWakeupSubscription, clamp_terminal_dimensions,

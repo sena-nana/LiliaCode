@@ -121,7 +121,7 @@ use crate::subagent::{
     SubagentLiveSubscription, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
     SubagentWorktreeMergeResult,
 };
-use crate::task_bridge::{LiliaTaskBridge, PreparedTaskTurn};
+use crate::task_bridge::{LiliaTaskBridge, PreparedTaskTurn, TaskAccessState};
 use crate::terminal::LiliaPtyTerminalService;
 use crate::trajectory::LiliaTrajectoryView;
 
@@ -1488,6 +1488,10 @@ impl LiliaHarnessRuntime {
 
     pub fn ensure_task_session(&self, task_id: &TaskId) -> Result<AgentSession, HarnessError> {
         self.task_bridge().ensure_task_session(task_id)
+    }
+
+    pub fn task_access_state(&self, task_id: &TaskId) -> Result<TaskAccessState, HarnessError> {
+        self.task_bridge().task_access_state(task_id)
     }
 
     pub fn run_task_prompt(
@@ -3509,6 +3513,10 @@ impl LiliaTurnExecutor {
 
     pub fn ensure_task_session(&self, task_id: &TaskId) -> Result<AgentSession, HarnessError> {
         self.task_bridge().ensure_task_session(task_id)
+    }
+
+    pub fn task_access_state(&self, task_id: &TaskId) -> Result<TaskAccessState, HarnessError> {
+        self.task_bridge().task_access_state(task_id)
     }
 
     pub fn subscribe_session_stream(

@@ -9,7 +9,8 @@ use crate::repository::{ProductRepository, ensure_expected_revision};
 use lilia_contracts::{
     AgentSessionBinding, AgentSessionRef, AssignmentId, BindingId, ConflictKind, ConversationId,
     DEFAULT_WORKSPACE_PROJECT_NAME, ExpectedRevision, LiliaCodeTaskHandoff, MilestoneId, Page,
-    PageRequest, ProductCommandMeta, ProductCommandResult, ProductConversationStatus,
+    PageRequest, ProductCommandMeta, ProductCommandResult, ProductConversation,
+    ProductConversationStatus,
     ProductEntity, ProductEntityKind, ProductError, ProductEvent, ProductEventSequence,
     ProductProjectArchiveInput, ProductProjectArchiveOutcome, ProductProjectRemovalOutcome,
     ProductProjectReorderEntry, ProductProjectReorderOutcome, ProductResult, ProductRevision,
@@ -599,17 +600,16 @@ impl SqliteProductStore {
                     entity: "task".into(),
                     id: task_id.as_str().into(),
                 })?;
-            let current_rev = task.revision;
-            if task.archived != archived {
-                task.archived = archived;
-                task.updated_at = current_unix_ms_i64();
-                task.revision = current_rev.next();
-                update_entity_on(
-                    &transaction,
-                    &ProductEntity::Task(task.clone()),
-                    ExpectedRevision::new(current_rev.get())?,
-                )?;
-            }
+            let now = current_unix_ms_i64();
+            let mut conversations = load_task_conversations_on(&transaction, task_id)?;
+            apply_task_archive_state_on(
+                &transaction,
+                &mut task,
+                &mut conversations,
+                archived,
+                now,
+                None,
+            )?;
             transaction.commit().map_err(db_err)?;
             Ok(task)
         })
@@ -1415,33 +1415,7 @@ impl ProductRepository for SqliteProductStore {
             })?;
             ensure_expected_revision(input.expected_revision, task.revision)?;
 
-            let conversation_payloads = {
-                let mut statement = transaction
-                    .prepare(
-                        "SELECT payload_json FROM product_entities WHERE kind = 'conversation' ORDER BY id ASC",
-                    )
-                    .map_err(db_err)?;
-                let rows = statement
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(db_err)?;
-                let mut payloads = Vec::new();
-                for row in rows {
-                    payloads.push(row.map_err(db_err)?);
-                }
-                payloads
-            };
-            let mut conversations = Vec::new();
-            for payload in conversation_payloads {
-                let ProductEntity::Conversation(conversation) =
-                    decode_json::<ProductEntity>(&payload).map_err(db_err)?
-                else {
-                    continue;
-                };
-                if conversation.task_id.as_ref() == Some(&input.task_id) {
-                    conversations.push(conversation);
-                }
-            }
-            conversations.sort_by(|left, right| left.id.cmp(&right.id));
+            let mut conversations = load_task_conversations_on(&transaction, &input.task_id)?;
             let mut requested_ids = input
                 .conversations
                 .iter()
@@ -1463,58 +1437,14 @@ impl ProductRepository for SqliteProductStore {
                 ensure_expected_revision(entry.expected_revision, conversation.revision)?;
             }
 
-            let action = if input.archived {
-                "archived"
-            } else {
-                "restored"
-            };
-            let mut last_sequence = None;
-            if task.archived != input.archived {
-                let revision = task.revision;
-                task.archived = input.archived;
-                task.updated_at = task.updated_at.max(input.updated_at);
-                task.revision = revision.next();
-                let entity = ProductEntity::Task(task.clone());
-                update_entity_on(
-                    &transaction,
-                    &entity,
-                    ExpectedRevision::new(revision.get())?,
-                )?;
-                last_sequence = Some(record_product_event_on(
-                    &transaction,
-                    meta,
-                    &entity,
-                    action,
-                )?);
-            }
-            let desired_status = if input.archived {
-                ProductConversationStatus::Closed
-            } else {
-                ProductConversationStatus::Active
-            };
-            for conversation in &mut conversations {
-                if conversation.archived == input.archived && conversation.status == desired_status
-                {
-                    continue;
-                }
-                let revision = conversation.revision;
-                conversation.archived = input.archived;
-                conversation.status = desired_status;
-                conversation.updated_at = conversation.updated_at.max(input.updated_at);
-                conversation.revision = revision.next();
-                let entity = ProductEntity::Conversation(conversation.clone());
-                update_entity_on(
-                    &transaction,
-                    &entity,
-                    ExpectedRevision::new(revision.get())?,
-                )?;
-                last_sequence = Some(record_product_event_on(
-                    &transaction,
-                    meta,
-                    &entity,
-                    action,
-                )?);
-            }
+            let last_sequence = apply_task_archive_state_on(
+                &transaction,
+                &mut task,
+                &mut conversations,
+                input.archived,
+                input.updated_at,
+                Some(meta),
+            )?;
             let sequence = last_sequence.ok_or_else(|| ProductError::InvalidState {
                 message: "task archive state already matches the requested value".into(),
             })?;
@@ -3181,6 +3111,74 @@ fn load_project_on(conn: &Connection, id: &ProjectId) -> ProductResult<Option<Pr
     .map_err(db_err)
 }
 
+fn load_task_conversations_on(
+    conn: &Connection,
+    task_id: &TaskId,
+) -> ProductResult<Vec<ProductConversation>> {
+    let mut statement = conn
+        .prepare("SELECT payload_json FROM product_entities WHERE kind = 'conversation' ORDER BY id ASC")
+        .map_err(db_err)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(db_err)?;
+    let mut conversations = Vec::new();
+    for row in rows {
+        let payload = row.map_err(db_err)?;
+        if let ProductEntity::Conversation(conversation) =
+            decode_json::<ProductEntity>(&payload).map_err(db_err)?
+            && conversation.task_id.as_ref() == Some(task_id)
+        {
+            conversations.push(conversation);
+        }
+    }
+    conversations.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(conversations)
+}
+
+fn apply_task_archive_state_on(
+    conn: &Connection,
+    task: &mut ProductTask,
+    conversations: &mut [ProductConversation],
+    archived: bool,
+    updated_at: i64,
+    meta: Option<&ProductCommandMeta>,
+) -> ProductResult<Option<ProductEventSequence>> {
+    let action = if archived { "archived" } else { "restored" };
+    let mut last_sequence = None;
+    if task.archived != archived {
+        let revision = task.revision;
+        task.archived = archived;
+        task.updated_at = task.updated_at.max(updated_at);
+        task.revision = revision.next();
+        let entity = ProductEntity::Task(task.clone());
+        update_entity_on(conn, &entity, ExpectedRevision::new(revision.get())?)?;
+        if let Some(meta) = meta {
+            last_sequence = Some(record_product_event_on(conn, meta, &entity, action)?);
+        }
+    }
+    let desired_status = if archived {
+        ProductConversationStatus::Closed
+    } else {
+        ProductConversationStatus::Active
+    };
+    for conversation in conversations {
+        if conversation.archived == archived && conversation.status == desired_status {
+            continue;
+        }
+        let revision = conversation.revision;
+        conversation.archived = archived;
+        conversation.status = desired_status;
+        conversation.updated_at = conversation.updated_at.max(updated_at);
+        conversation.revision = revision.next();
+        let entity = ProductEntity::Conversation(conversation.clone());
+        update_entity_on(conn, &entity, ExpectedRevision::new(revision.get())?)?;
+        if let Some(meta) = meta {
+            last_sequence = Some(record_product_event_on(conn, meta, &entity, action)?);
+        }
+    }
+    Ok(last_sequence)
+}
+
 fn load_task_on(conn: &Connection, id: &TaskId) -> ProductResult<Option<ProductTask>> {
     let task = conn
         .query_row(
@@ -4832,6 +4830,27 @@ mod tests {
         let archived = store.set_task_archived(&task.id, true).unwrap();
         assert!(archived.archived);
         assert!(store.get_task(&task.id).unwrap().archived);
+
+        let (bound_task, bound_conv) = task_archive_fixture(&store, "direct-sync");
+        store.set_task_archived(&bound_task.id, true).unwrap();
+        let ProductEntity::Conversation(archived_conv) = store
+            .get_entity(ProductEntityKind::Conversation, bound_conv.id.as_str())
+            .expect("bound conversation after archive")
+        else {
+            panic!("expected conversation entity");
+        };
+        assert!(archived_conv.archived);
+        assert_eq!(archived_conv.status, ProductConversationStatus::Closed);
+
+        store.set_task_archived(&bound_task.id, false).unwrap();
+        let ProductEntity::Conversation(restored_conv) = store
+            .get_entity(ProductEntityKind::Conversation, bound_conv.id.as_str())
+            .expect("bound conversation after restore")
+        else {
+            panic!("expected conversation entity");
+        };
+        assert!(!restored_conv.archived);
+        assert_eq!(restored_conv.status, ProductConversationStatus::Active);
     }
 
     #[test]

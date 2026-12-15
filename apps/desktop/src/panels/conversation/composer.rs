@@ -4,7 +4,8 @@ use lilia_harness::LiliaMode;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, Store, StoreList, StorePath, callout, divider, dynamic, signal, when, widget,
+    AnyView, IntoView, Store, StoreList, StorePath, callout, divider, dynamic, signal,
+    status_badge, when, widget,
 };
 use nana_ui::runtime::{
     ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ContentFit, ControlSize,
@@ -23,14 +24,151 @@ use crate::store::{
     ComposerAttachmentRowStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
     FilesStoreStoreFields, LiveStreamStoreStoreFields, QueuedPromptItemStoreFields,
     SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, has_blocking_interaction,
-    mode_label_zh, permission_mode_label_zh,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, active_task_read_only_reason,
+    has_blocking_interaction, mode_label_zh, permission_mode_label_zh,
 };
 use crate::target_ids::{self, bind_target};
 
 use super::{is_active_stream_visible, is_active_task_generating};
 
 pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
+    dynamic(
+        move || active_task_read_only_reason(store),
+        move |reason| match *reason {
+            Some(r) => build_archived_composer_bar(store, r).into_any(),
+            None => build_active_composer_block(store).into_any(),
+        },
+    )
+}
+
+fn build_archived_composer_bar(
+    store: Store<WorkbenchStore>,
+    reason: lilia_harness::TaskReadOnlyReason,
+) -> impl IntoView {
+    let shell = store.shell();
+    let (hint_copy, unarchive_label) = match reason {
+        lilia_harness::TaskReadOnlyReason::TaskArchived => (
+            "此对话已归档，当前为只读状态，取消归档后可继续对话",
+            "取消归档",
+        ),
+        lilia_harness::TaskReadOnlyReason::ProjectArchived => (
+            "所属工作区已归档，当前为只读状态，取消归档工作区后可继续对话",
+            "取消归档工作区",
+        ),
+    };
+    let leading = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::Center)
+            .grow(1.0)
+            .shrink(1.0)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            IconGlyph::new(tabler::ARCHIVE)
+                .size_role(TypeRole::Body)
+                .role(SemanticColorRole::Muted)
+                .decorative(),
+        ),
+        status_badge("已归档")
+            .tone(StatusTone::Warning)
+            .compact(true),
+        widget(
+            Text::new(hint_copy)
+                .role(TypeRole::Hint)
+                .color(SemanticColorRole::Muted)
+                .truncating(),
+        )
+        .flex_shrink(1.0)
+        .min_width(LengthSpec::Px(0.0)),
+    ));
+
+    let unarchive_btn = bind_target(
+        widget(
+            Button::new(unarchive_label)
+                .kind(ButtonKind::Primary)
+                .size(ControlSize::Small)
+                .icon(tabler::ARCHIVE_OFF),
+        )
+        .on_cx(move |_, _: &Activate, cx| match reason {
+            lilia_harness::TaskReadOnlyReason::TaskArchived => {
+                let task_id = shell.active_task_id().get_untracked();
+                if !task_id.is_empty() {
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleArchiveTask(
+                        task_id,
+                    )));
+                }
+            }
+            lilia_harness::TaskReadOnlyReason::ProjectArchived => {
+                let active_task = shell.active_task_id().get_untracked();
+                let project_id = shell
+                    .tasks()
+                    .get_untracked()
+                    .into_iter()
+                    .find(|t| t.id == active_task)
+                    .map(|t| t.project_id)
+                    .unwrap_or_else(|| shell.active_project_id().get_untracked());
+                if !project_id.is_empty() {
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleArchiveProject(
+                        project_id,
+                    )));
+                }
+            }
+        }),
+        target_ids::CONVERSATION_UNARCHIVE,
+    );
+
+    let new_task_btn = bind_target(
+        widget(
+            Button::new("新对话")
+                .kind(ButtonKind::Subtle)
+                .size(ControlSize::Small)
+                .icon(tabler::PLUS),
+        )
+        .on_cx(move |_, _: &Activate, cx| {
+            let project_id = shell.active_project_id().get_untracked();
+            cx.dispatch_program_all(DesktopMessage::from(ShellMsg::NewTaskInProject(project_id)));
+        }),
+        target_ids::CONVERSATION_ARCHIVED_NEW_TASK,
+    );
+
+    let actions = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .align(AlignSpec::Center)
+            .shrink(0.0),
+    )
+    .children((unarchive_btn, new_task_btn));
+
+    let bar = widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((leading, actions));
+
+    let card = bind_target(
+        widget(composer_card_with_focus(false)).children(bar),
+        target_ids::CONVERSATION_ARCHIVED_BANNER,
+    );
+
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .width(LengthSpec::Percent(100.0))
+            .min_width(LengthSpec::Px(0.0))
+            .shrink(0.0),
+    )
+    .children((
+        card,
+        build_composer_footer_bar(store, widget(Stack::row(0.0)).into_any()),
+    ))
+}
+
+fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let conv = store.conversation();
     let tools = store.tools();

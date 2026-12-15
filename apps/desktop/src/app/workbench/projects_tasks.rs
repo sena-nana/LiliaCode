@@ -240,18 +240,16 @@ impl LiliaDesktopApp {
             );
             return Ok(());
         }
-        let tasks = self.harness_read().list_tasks()?;
-        let keep_current = tasks
-            .iter()
-            .any(|task| task.id.as_str() == current_task && task.project_id.as_str() == project_id);
-        let next_task = if keep_current {
-            Some(current_task)
-        } else {
-            tasks
-                .iter()
-                .find(|task| task.project_id.as_str() == project_id)
-                .map(|task| task.id.as_str().to_owned())
-        };
+        let guard = self.harness_read();
+        let projects = guard.list_projects()?;
+        let tasks = guard.list_tasks()?;
+        drop(guard);
+        let next_task = super::select_default_active_task_id(
+            &projects,
+            &tasks,
+            Some(project_id),
+            Some(current_task.as_str()),
+        );
         self.sync_store_from_harness(
             store,
             Some(project_id),
@@ -350,6 +348,7 @@ impl LiliaDesktopApp {
         let guard = self.harness_read();
         let project_id = open_project_folder_blocking(&guard, trimmed)
             .map_err(|msg| DesktopError::Harness(HarnessError::Agent(msg)))?;
+        let projects = guard.list_projects()?;
         let tasks = guard.list_tasks()?;
         drop(guard);
 
@@ -381,10 +380,8 @@ impl LiliaDesktopApp {
                 .push_back(prompt.to_owned());
         }
 
-        let next_task = tasks
-            .iter()
-            .find(|task| task.project_id.as_str() == project_id)
-            .map(|task| task.id.as_str().to_owned());
+        let next_task =
+            super::select_default_active_task_id(&projects, &tasks, Some(&project_id), None);
 
         if store.shell().active_tab().get_untracked().is_full_page() {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
@@ -519,7 +516,7 @@ impl LiliaDesktopApp {
     }
 
     fn persist_archive_tasks(
-        &self,
+        &mut self,
         store: Store<WorkbenchStore>,
         task_ids: &[String],
     ) -> Result<Vec<ArchivedTaskUndoItem>, DesktopError> {
@@ -538,6 +535,7 @@ impl LiliaDesktopApp {
         let product_store = guard.product_store();
         for task_id in &to_archive {
             let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+            let _ = guard.interrupt_task(&parsed_task);
             let was_pinned = pinned.iter().any(|id| id == task_id);
             product_store
                 .set_task_archived(&parsed_task, true)
@@ -554,6 +552,61 @@ impl LiliaDesktopApp {
 
         store.shell().archived_task_ids().set(archived);
         store.shell().pinned_task_ids().set(pinned);
+        let active_task = store.shell().active_task_id().get_untracked();
+        let mut gen_ids = store
+            .conversation()
+            .live()
+            .generating_task_ids()
+            .get_untracked();
+        let gen_before = gen_ids.len();
+        gen_ids.retain(|id| !to_archive.iter().any(|archived_id| archived_id == id));
+        if gen_ids.len() != gen_before {
+            let remaining = gen_ids.len();
+            store
+                .conversation()
+                .live()
+                .generating_task_ids()
+                .set(gen_ids);
+            self.sync_tray_running_count(remaining);
+        }
+        let mut streams = store.conversation().live().live_streams().get_untracked();
+        let streams_before = streams.len();
+        for task_id in &to_archive {
+            streams.remove(task_id);
+        }
+        if streams.len() != streams_before {
+            store.conversation().live().live_streams().set(streams);
+        }
+        let mut unread = store.conversation().live().unread_task_ids().get_untracked();
+        let unread_before = unread.len();
+        unread.retain(|id| !to_archive.iter().any(|archived_id| archived_id == id));
+        if unread.len() != unread_before {
+            store.conversation().live().unread_task_ids().set(unread);
+        }
+        let mut interrupted = store.shell().interrupted_tasks().get_untracked();
+        let interrupted_before = interrupted.len();
+        interrupted.retain(|row| !to_archive.iter().any(|archived_id| archived_id == &row.task_id));
+        if interrupted.len() != interrupted_before {
+            store.shell().interrupted_tasks().set(interrupted);
+        }
+        let mut queues_changed = false;
+        for task_id in &to_archive {
+            if self.persistence.queued_prompts_mut().remove(task_id).is_some() {
+                queues_changed = true;
+            }
+            self.composer.pre_edit_drafts.remove(task_id);
+            if task_id == &active_task {
+                store
+                    .conversation()
+                    .composer()
+                    .editing_user_turn_index()
+                    .set(None);
+                self.sync_active_queued_prompts_to_store(store, task_id);
+            }
+        }
+        if queues_changed {
+            self.persist_drafts_sync();
+        }
         Ok(undo_items)
     }
 
@@ -587,6 +640,8 @@ impl LiliaDesktopApp {
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
         archived.retain(|id| id != task_id);
         store.shell().archived_task_ids().set(archived);
+        self.refresh_global_pending_interactions(window_id, None);
+        self.sync_breadcrumb(window_id, cx)?;
         self.show_toast(store, "info", "已取消归档");
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;
@@ -607,6 +662,8 @@ impl LiliaDesktopApp {
         if undo_items.is_empty() {
             return Ok(());
         }
+        self.refresh_global_pending_interactions(window_id, None);
+        self.sync_breadcrumb(window_id, cx)?;
         self.show_toast_with_action(
             store,
             "info",
@@ -664,6 +721,8 @@ impl LiliaDesktopApp {
 
         store.shell().archived_task_ids().set(archived);
         store.shell().pinned_task_ids().set(pinned);
+        self.refresh_global_pending_interactions(window_id, None);
+        self.sync_breadcrumb(window_id, cx)?;
         if restored_count > 0 {
             let msg = if restored_count == 1 {
                 String::from("已撤销归档")
@@ -771,6 +830,8 @@ impl LiliaDesktopApp {
             archived.retain(|id| id != project_id);
         }
         store.shell().archived_project_ids().set(archived);
+        self.refresh_global_pending_interactions(window_id, None);
+        self.sync_breadcrumb(window_id, cx)?;
         self.show_toast(
             store,
             "info",
@@ -852,6 +913,15 @@ impl LiliaDesktopApp {
         if store.shell().active_tab().get_untracked().is_full_page() {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
+        if self.task_read_only_reason(store, &active_task).is_some() {
+            let active_project = store.shell().active_project_id().get_untracked();
+            let (resolved_project_id, new_task_id, _) = self.create_bound_task(&active_project)?;
+            self.activate_created_task(window_id, cx, &resolved_project_id, &new_task_id)?;
+        }
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
         let provider_ready = self.harness_read().has_registered_provider();
         if provider_ready {
             store.settings().provider_ready().set(true);
@@ -883,6 +953,9 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         task_id: &str,
     ) -> Result<(), DesktopError> {
+        if self.guard_task_writable(window_id, cx, task_id)? {
+            return Ok(());
+        }
         self.select_task(window_id, cx, task_id)?;
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -1488,12 +1561,12 @@ impl LiliaDesktopApp {
 
         let active_task = store.shell().active_task_id().get_untracked();
         if target_ids.iter().any(|id| id == &active_task) {
-            let next_task = self
-                .harness_read()
-                .list_tasks()?
-                .into_iter()
-                .find(|t| t.project_id.as_str() == project_id && !t.archived)
-                .map(|t| t.id.as_str().to_owned());
+            let guard = self.harness_read();
+            let projects = guard.list_projects()?;
+            let tasks = guard.list_tasks()?;
+            drop(guard);
+            let next_task =
+                super::select_default_active_task_id(&projects, &tasks, Some(project_id), None);
             self.sync_store_from_harness(
                 store,
                 Some(project_id),
@@ -1503,6 +1576,7 @@ impl LiliaDesktopApp {
             self.sync_breadcrumb(window_id, cx)?;
             self.persist_workspace_layout_prefs(window_id);
         }
+        self.refresh_global_pending_interactions(window_id, None);
         self.show_toast_with_action(
             store,
             "info",

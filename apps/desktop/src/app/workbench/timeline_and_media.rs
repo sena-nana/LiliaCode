@@ -91,6 +91,10 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
+        let active_task = store.shell().active_task_id().get_untracked();
+        if self.guard_task_writable(window_id, cx, &active_task)? {
+            return Ok(());
+        }
         let Some(entry) = store
             .conversation()
             .timeline()

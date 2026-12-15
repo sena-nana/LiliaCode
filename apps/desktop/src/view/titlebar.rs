@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    EntityRef, IntoView, Store, StoreList, StorePath, dynamic, node_ref, on_mount, when, widget,
+    EntityRef, IntoView, Store, StoreList, StorePath, dynamic, node_ref, on_mount, status_badge,
+    when, widget,
 };
 use nana_ui::runtime::{
     ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Breadcrumb, ControlSize, Entity,
     IconButton, IconGlyph, JustifySpec, LengthSpec, ListItem, ListItemRole, MenuItemMark,
     OverflowSpec, PointerEventsSpec, PopoverAlignment, PopoverPlacement, SemanticColorRole, Stack,
-    Text,
+    StatusTone, Text,
 };
 use nana_ui::theme::{
     ControlHeight, HAIRLINE, ShapeRole, SpacingRole, SpacingStep, TextWeight, TypeRole, space,
@@ -21,7 +22,7 @@ use crate::messages::{DesktopMessage, ShellMsg};
 use crate::store::{
     BrowserStoreStoreFields, GitStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
-    is_dock_pane_open,
+    active_conversation_capabilities, is_dock_pane_open,
 };
 use crate::target_ids;
 
@@ -216,6 +217,23 @@ pub(super) fn build_title_leading(
 pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell_store = store.shell();
     let tools_store = store.tools();
+
+    let archived_badge = when(
+        move || {
+            shell_store.active_tab().get() != WorkbenchTab::Settings
+                && active_conversation_capabilities(store).show_archived_status
+        },
+        move || {
+            target_ids::bind_target(
+                widget(Stack::row(0.0).align(AlignSpec::Center).shrink(0.0)).children(
+                    status_badge("已归档")
+                        .tone(StatusTone::Warning)
+                        .compact(true),
+                ),
+                target_ids::TITLEBAR_ARCHIVED_BADGE,
+            )
+        },
+    );
 
     let global_pending_badge = when(
         move || !shell_store.global_pending_interactions().is_empty(),
@@ -595,5 +613,5 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                 layout.padding_right = Some(LengthSpec::Px(space::XS));
             }),
     )
-    .children((global_pending_badge, tool_triggers))
+    .children((archived_badge, global_pending_badge, tool_triggers))
 }

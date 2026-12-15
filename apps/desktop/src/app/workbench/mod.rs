@@ -897,8 +897,12 @@ impl LiliaDesktopApp {
             None => (
                 (!layout_prefs.active_project_id.is_empty())
                     .then_some(layout_prefs.active_project_id.as_str()),
-                (!layout_prefs.active_task_id.is_empty())
-                    .then_some(layout_prefs.active_task_id.as_str()),
+                (!layout_prefs.active_task_id.is_empty()
+                    && tasks.iter().any(|t| {
+                        t.id.as_str() == layout_prefs.active_task_id
+                            && is_task_actively_selectable(t, &projects)
+                    }))
+                .then_some(layout_prefs.active_task_id.as_str()),
             ),
         };
         let ResolvedSelection {
@@ -1007,7 +1011,7 @@ impl LiliaDesktopApp {
                 .collect();
         }
         initial.shell.global_pending_interactions =
-            collect_global_pending_interactions(&guard, &tasks);
+            collect_global_pending_interactions(&guard, &projects, &tasks);
         initial.shell.task_sort_mode = if layout_prefs.task_sort_mode == "title" {
             String::from("title")
         } else {
@@ -2205,19 +2209,12 @@ impl LiliaDesktopApp {
                 return;
             };
             let resolved_task = match (&preferred_project_id, &preferred_task_id, &current_task) {
-                (Some(project_id), None, Some(cur)) => {
-                    let keep = tasks.iter().any(|task| {
-                        task.id.as_str() == cur && task.project_id.as_str() == project_id
-                    });
-                    if keep {
-                        Some(cur.clone())
-                    } else {
-                        tasks
-                            .iter()
-                            .find(|task| task.project_id.as_str() == project_id)
-                            .map(|task| task.id.as_str().to_owned())
-                    }
-                }
+                (Some(project_id), None, Some(cur)) => select_default_active_task_id(
+                    &projects,
+                    &tasks,
+                    Some(project_id.as_str()),
+                    Some(cur.as_str()),
+                ),
                 _ => preferred_task_id,
             };
             let resolved_project = preferred_project_id.or_else(|| {
@@ -2448,8 +2445,9 @@ impl LiliaDesktopApp {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+                let projects = guard.list_projects().unwrap_or_default();
                 let tasks = guard.list_tasks().unwrap_or_default();
-                let rows = collect_global_pending_interactions(&guard, &tasks);
+                let rows = collect_global_pending_interactions(&guard, &projects, &tasks);
                 drop(guard);
                 dispatch_ctx.dispatch(ShellMsg::GlobalPendingRefreshed(rows).into());
             });
@@ -2457,8 +2455,9 @@ impl LiliaDesktopApp {
         }
         let rows = {
             let guard = self.harness_read();
+            let projects = guard.list_projects().unwrap_or_default();
             let tasks = guard.list_tasks().unwrap_or_default();
-            collect_global_pending_interactions(&guard, &tasks)
+            collect_global_pending_interactions(&guard, &projects, &tasks)
         };
         if let Some(session) = self.windows.get(&window_id)
             && session
@@ -2477,6 +2476,44 @@ impl LiliaDesktopApp {
     }
 }
 
+pub(super) fn is_task_actively_selectable(task: &ProductTask, projects: &[Project]) -> bool {
+    !task.archived
+        && !projects.iter().any(|project| {
+            project.id == task.project_id && project.archive == ProjectArchiveState::Archived
+        })
+}
+
+pub(super) fn select_default_active_task_id(
+    projects: &[Project],
+    tasks: &[ProductTask],
+    preferred_project_id: Option<&str>,
+    keep_task_id: Option<&str>,
+) -> Option<String> {
+    if let Some(keep) = keep_task_id
+        && let Some(project_id) = preferred_project_id
+        && tasks.iter().any(|task| {
+            task.id.as_str() == keep
+                && task.project_id.as_str() == project_id
+                && is_task_actively_selectable(task, projects)
+        })
+    {
+        return Some(keep.to_owned());
+    }
+    match preferred_project_id {
+        Some(project_id) => tasks
+            .iter()
+            .find(|task| {
+                task.project_id.as_str() == project_id
+                    && is_task_actively_selectable(task, projects)
+            })
+            .map(|task| task.id.as_str().to_owned()),
+        None => tasks
+            .iter()
+            .find(|task| is_task_actively_selectable(task, projects))
+            .map(|task| task.id.as_str().to_owned()),
+    }
+}
+
 pub(super) fn resolve_selection_with_harness(
     harness: &lilia_harness::LiliaHarnessRuntime,
     projects: &[Project],
@@ -2486,11 +2523,9 @@ pub(super) fn resolve_selection_with_harness(
 ) -> Result<ResolvedSelection, DesktopError> {
     let selected_task = preferred_task_id
         .and_then(|id| tasks.iter().find(|task| task.id.as_str() == id))
-        .or_else(|| match preferred_project_id {
-            Some(project_id) => tasks
-                .iter()
-                .find(|task| task.project_id.as_str() == project_id),
-            None => tasks.first(),
+        .or_else(|| {
+            select_default_active_task_id(projects, tasks, preferred_project_id, None)
+                .and_then(|id| tasks.iter().find(|task| task.id.as_str() == id))
         });
 
     let active_task_id = selected_task
@@ -2717,14 +2752,17 @@ pub(super) fn extract_match_snippet(text: &str, match_char_idx: usize, max_chars
 
 pub(crate) fn collect_global_pending_interactions(
     harness: &lilia_harness::LiliaHarnessRuntime,
+    projects: &[Project],
     tasks: &[ProductTask],
 ) -> Vec<crate::store::GlobalPendingInteractionRow> {
     let mut rows = Vec::new();
     for task in tasks {
-        if matches!(
-            task.status,
-            lilia_harness::ProductTaskStatus::Done | lilia_harness::ProductTaskStatus::Cancelled
-        ) {
+        if !is_task_actively_selectable(task, projects)
+            || matches!(
+                task.status,
+                lilia_harness::ProductTaskStatus::Done | lilia_harness::ProductTaskStatus::Cancelled
+            )
+        {
             continue;
         }
         let approvals = harness

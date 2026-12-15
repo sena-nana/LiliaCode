@@ -183,12 +183,19 @@ pub fn compute_breadcrumb_items(store: Store<WorkbenchStore>) -> Vec<BreadcrumbI
         .into_iter()
         .find(|row| row.id == project_id)
         .map(|row| row.name);
+    let is_archived = crate::store::task_read_only_reason_untracked(store, &task_id).is_some();
     let task_title = shell
         .tasks()
         .get_untracked()
         .into_iter()
         .find(|row| row.id == task_id)
-        .map(|row| row.title);
+        .map(|row| {
+            if is_archived {
+                format!("{}（已归档）", row.title)
+            } else {
+                row.title
+            }
+        });
 
     match (project_name, task_title) {
         (Some(project), Some(task)) => vec![

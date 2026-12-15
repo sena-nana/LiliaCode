@@ -21,6 +21,10 @@ impl LiliaDesktopApp {
             return Ok(0);
         };
         let store = session.store;
+        let active_task = store.shell().active_task_id().get_untracked();
+        if self.guard_task_writable(window_id, cx, &active_task)? {
+            return Ok(0);
+        }
         let home = self.harness_read().paths().home().to_path_buf();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             let count_hint = paths.len();
@@ -103,6 +107,13 @@ impl LiliaDesktopApp {
             return Ok(false);
         };
         let store = session.store;
+        let active_task = store.shell().active_task_id().get_untracked();
+        if self
+            .task_read_only_reason(store, &active_task)
+            .is_some()
+        {
+            return Ok(false);
+        }
         let clipboard = crate::clipboard::host();
         let Some(found) = crate::clipboard::read_attachments(&clipboard) else {
             return Ok(false);
@@ -163,6 +174,10 @@ impl LiliaDesktopApp {
             return Ok(false);
         };
         let store = session.store;
+        let active_task = store.shell().active_task_id().get_untracked();
+        if self.guard_task_writable(window_id, cx, &active_task)? {
+            return Ok(false);
+        }
         let home = self.harness_read().paths().home().to_path_buf();
         let clipboard = crate::clipboard::host();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
@@ -444,6 +459,21 @@ impl LiliaDesktopApp {
             return Ok(false);
         };
 
+        if matches!(
+            parsed,
+            ParsedSlashCommand::Plan
+                | ParsedSlashCommand::Compact
+                | ParsedSlashCommand::Effort(_)
+                | ParsedSlashCommand::Permissions(_)
+                | ParsedSlashCommand::Model(_)
+                | ParsedSlashCommand::Skill { .. }
+                | ParsedSlashCommand::McpPrompt { .. }
+        ) {
+            let active_task = store.shell().active_task_id().get_untracked();
+            if self.guard_task_writable(window_id, cx, &active_task)? {
+                return Ok(true);
+            }
+        }
         if matches!(parsed, ParsedSlashCommand::Skill { .. })
             && has_blocking_interaction_untracked(store)
         {
@@ -778,7 +808,8 @@ impl LiliaDesktopApp {
             .composer()
             .custom_profiles()
             .get_untracked();
-        let archived_ids = store.shell().archived_task_ids().get_untracked();
+        let archived_task_ids = store.shell().archived_task_ids().get_untracked();
+        let archived_project_ids = store.shell().archived_project_ids().get_untracked();
 
         let project_limit = if tokens.is_empty() { 4 } else { 12 };
         let mut added_projects = 0usize;
@@ -808,7 +839,10 @@ impl LiliaDesktopApp {
         let task_limit = if tokens.is_empty() { 5 } else { 15 };
         let mut added_tasks = 0usize;
         for task in &tasks {
-            let is_archived = archived_ids.iter().any(|id| id == &task.id);
+            let is_archived = archived_task_ids.iter().any(|id| id == &task.id)
+                || archived_project_ids
+                    .iter()
+                    .any(|id| id == &task.project_id);
             if tokens.is_empty() && is_archived {
                 continue;
             }
@@ -826,10 +860,11 @@ impl LiliaDesktopApp {
             } else {
                 format!("{} · {}", task.title, project_name)
             };
+            if is_archived {
+                label.push_str("（已归档）");
+            }
             if task.id == active_task_id {
                 label.push_str("（当前）");
-            } else if is_archived {
-                label.push_str("（已归档）");
             }
             items.push(
                 nana_ui::runtime::CommandPaletteItem::new(
@@ -1309,7 +1344,10 @@ impl LiliaDesktopApp {
                 return Ok(true);
             }
             let active_task = store.shell().active_task_id().get_untracked();
-            if has_blocking_interaction_untracked(store) && !modal_open {
+            if has_blocking_interaction_untracked(store)
+                && !modal_open
+                && crate::store::task_read_only_reason_untracked(store, &active_task).is_none()
+            {
                 if let Some(approval) = store
                     .conversation()
                     .interactions()
@@ -1390,6 +1428,11 @@ impl LiliaDesktopApp {
         if !modal_open
             && let Some(store) = self.windows.get(&window_id).map(|s| s.store)
             && has_blocking_interaction_untracked(store)
+            && crate::store::task_read_only_reason_untracked(
+                store,
+                &store.shell().active_task_id().get_untracked(),
+            )
+            .is_none()
         {
             if primary && !key.modifiers.shift && !key.modifiers.alt && logical == "Enter" {
                 if let Some(approval) = store

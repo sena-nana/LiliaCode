@@ -15528,3 +15528,391 @@ fn panel_toolbar_segmented_controls_use_compact_and_search_chips_expose_accessib
         Some(String::from("使用正则表达式"))
     );
 }
+
+#[test]
+fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarchive() {
+    use crate::view::compute_breadcrumb_items;
+    use crate::{ConversationMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let proj_dir = home.path().join("archived-ui-proj");
+    std::fs::create_dir_all(&proj_dir).expect("mkdir");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let project = runtime
+        .create_project("Archived UI Proj", Some(proj_dir.to_str().unwrap()))
+        .expect("project");
+    let task_a = runtime
+        .create_task(Some(&project.id), "Alpha Chat")
+        .expect("task a");
+    let task_b = runtime
+        .create_task(Some(&project.id), "Beta Chat")
+        .expect("task b");
+    let task_a_id = task_a.id.as_str().to_owned();
+    let task_b_id = task_b.id.as_str().to_owned();
+    let proj_id = project.id.as_str().to_owned();
+
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(9891).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+    app.set_viewport_size(1280.0, 800.0);
+
+    let settle = |app: &mut LiliaDesktopApp,
+                  doc: &mut RuntimeDocument,
+                  shaper: &mut NanaTextShaper| {
+        for _ in 0..3 {
+            let msgs = doc.context_mut().take_program_messages();
+            for raw in msgs {
+                if let Ok(msg) = raw.downcast::<DesktopMessage>() {
+                    app.process_desktop_message(WindowId::PRIMARY, doc.context_mut(), None, *msg)
+                        .expect("process queued message");
+                }
+            }
+            doc.context_mut().flush_reactive().expect("flush");
+            doc.flush(viewport, shaper).expect("layout");
+        }
+    };
+    settle(&mut app, &mut document, &mut shaper);
+
+    app.select_task(WindowId::PRIMARY, document.context_mut(), &task_a_id)
+        .expect("select task a");
+    settle(&mut app, &mut document, &mut shaper);
+
+    // Before archiving: normal composer mounted, archived UI not mounted, breadcrumb has no archived suffix.
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let world = document.context().world();
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::COMPOSER_INPUT)
+                .is_some()
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::CONVERSATION_ARCHIVED_BANNER)
+                .is_none()
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::TITLEBAR_ARCHIVED_BADGE)
+                .is_none()
+        );
+        let crumbs: Vec<String> = compute_breadcrumb_items(session.store)
+            .into_iter()
+            .map(|c| c.label.to_string())
+            .collect();
+        assert_eq!(crumbs, vec!["Archived UI Proj", "Alpha Chat"]);
+    }
+
+    // Archive active task_a.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ToggleArchiveTask(task_a_id.clone())),
+    )
+    .expect("archive task a");
+    settle(&mut app, &mut document, &mut shaper);
+
+    // Verify archived status is clearly displayed and editable composer is replaced.
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let world = document.context().world();
+        assert_eq!(
+            session.store.shell().active_task_id().get_untracked(),
+            task_a_id
+        );
+        let crumbs: Vec<String> = compute_breadcrumb_items(session.store)
+            .into_iter()
+            .map(|c| c.label.to_string())
+            .collect();
+        assert_eq!(crumbs, vec!["Archived UI Proj", "Alpha Chat（已归档）"]);
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::TITLEBAR_ARCHIVED_BADGE)
+                .is_some(),
+            "titlebar must display archived badge"
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::CONVERSATION_ARCHIVED_BANNER)
+                .is_some(),
+            "conversation must display archived banner"
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::CONVERSATION_UNARCHIVE)
+                .is_some(),
+            "archived banner must expose unarchive button"
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::COMPOSER_INPUT)
+                .is_none(),
+            "archived conversation must unmount editable composer input"
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::COMPOSER_SEND)
+                .is_none(),
+            "archived conversation must unmount send button"
+        );
+    }
+
+    // Command palette must show （已归档） even when the archived task is active.
+    let palette_items =
+        app.build_command_palette_items(WindowId::PRIMARY, document.context(), "Alpha");
+    let alpha_item = palette_items
+        .iter()
+        .find(|item| item.action.as_str() == format!("jump.task:{task_a_id}"))
+        .expect("alpha task in command palette");
+    assert!(
+        alpha_item.label.contains("（已归档）") && alpha_item.label.contains("（当前）"),
+        "active archived task palette item must show both archived and active tags, got: {}",
+        alpha_item.label
+    );
+
+    // Attempting to submit prompt or compact must be blocked with archived toast.
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session
+            .store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .set(String::from("Attempt on archived conversation"));
+    }
+    app.submit_prompt(WindowId::PRIMARY, document.context_mut())
+        .expect("submit_prompt blocked gracefully");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(
+            session
+                .store
+                .shell()
+                .toast_message()
+                .get_untracked()
+                .contains("已归档"),
+            "submitting on archived task must show archived warning toast"
+        );
+        assert!(
+            app.harness_read()
+                .task_messages(&task_a.id)
+                .expect("messages")
+                .is_empty(),
+            "no message may be persisted on an archived task"
+        );
+    }
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ConversationMsg::CompactActiveSession),
+    )
+    .expect("compact blocked gracefully");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(
+            session
+                .store
+                .shell()
+                .toast_message()
+                .get_untracked()
+                .contains("已归档")
+        );
+    }
+
+    // Central ConversationMsg mutation gate must also block TogglePlanMode & ApproveAllPending.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ConversationMsg::TogglePlanMode),
+    )
+    .expect("plan mode blocked via central gate");
+    assert!(!app.harness_read().is_task_plan_mode(&task_a.id));
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ConversationMsg::ApproveAllPending),
+    )
+    .expect("approve_all blocked via central gate");
+
+    // Clicking the unarchive button restores the conversation and remounts the composer.
+    let unarchive_click = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::CONVERSATION_UNARCHIVE,
+        }),
+    );
+    assert_eq!(unarchive_click["ok"], true);
+    document
+        .flush(viewport, &mut shaper)
+        .expect("flush after unarchive click");
+    settle(&mut app, &mut document, &mut shaper);
+
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let world = document.context().world();
+        assert!(
+            !session
+                .store
+                .shell()
+                .archived_task_ids()
+                .get_untracked()
+                .contains(&task_a_id)
+        );
+        let crumbs: Vec<String> = compute_breadcrumb_items(session.store)
+            .into_iter()
+            .map(|c| c.label.to_string())
+            .collect();
+        assert_eq!(crumbs, vec!["Archived UI Proj", "Alpha Chat"]);
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::TITLEBAR_ARCHIVED_BADGE)
+                .is_none()
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::CONVERSATION_ARCHIVED_BANNER)
+                .is_none()
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::COMPOSER_INPUT)
+                .is_some()
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::COMPOSER_SEND)
+                .is_some()
+        );
+    }
+
+    // Archiving the parent project must also place active tasks into read-only archived UI and restore via CONVERSATION_UNARCHIVE.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ToggleArchiveProject(proj_id.clone())),
+    )
+    .expect("archive parent project");
+    settle(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let world = document.context().world();
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::TITLEBAR_ARCHIVED_BADGE)
+                .is_some(),
+            "task under archived project must display titlebar archived badge"
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::CONVERSATION_ARCHIVED_BANNER)
+                .is_some(),
+            "task under archived project must display archived banner"
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::COMPOSER_INPUT)
+                .is_none(),
+            "task under archived project must unmount editable composer"
+        );
+    }
+    let unarchive_proj_click = crate::agent_debug::handle_sync_request(
+        &mut app,
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &serde_json::json!({
+            "command": "ui-click",
+            "targetId": crate::target_ids::CONVERSATION_UNARCHIVE,
+        }),
+    );
+    assert_eq!(unarchive_proj_click["ok"], true);
+    document
+        .flush(viewport, &mut shaper)
+        .expect("flush after project unarchive click");
+    settle(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let world = document.context().world();
+        assert!(
+            !session
+                .store
+                .shell()
+                .archived_project_ids()
+                .get_untracked()
+                .contains(&proj_id)
+        );
+        assert!(
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::COMPOSER_INPUT)
+                .is_some(),
+            "unarchiving parent project must remount editable composer"
+        );
+    }
+
+    // Archiving all tasks in a project and selecting that project must never auto-select an archived task.
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::RequestConfirm(
+            PendingConfirmAction::ArchiveAllProjectTasks(proj_id.clone()),
+        )),
+    )
+    .expect("request archive all");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ConfirmPendingAction),
+    )
+    .expect("confirm archive all");
+    settle(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let archived = session.store.shell().archived_task_ids().get_untracked();
+        assert!(archived.contains(&task_a_id));
+        assert!(archived.contains(&task_b_id));
+        assert!(
+            session.store.shell().active_task_id().get_untracked().is_empty(),
+            "archiving all tasks in a project must not fall back to an archived task"
+        );
+    }
+
+    app.select_project(WindowId::PRIMARY, document.context_mut(), &proj_id)
+        .expect("select project with only archived tasks");
+    settle(&mut app, &mut document, &mut shaper);
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert!(
+            session.store.shell().active_task_id().get_untracked().is_empty(),
+            "selecting a project with only archived tasks must keep active_task_id empty"
+        );
+    }
+}

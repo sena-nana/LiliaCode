@@ -17,7 +17,7 @@ use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg};
 use crate::panels::horizontal_scroll_strip;
 use crate::store::{
     ConversationStoreStoreFields, SettingsSection, TimelineStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields,
+    WorkbenchStoreStoreFields, active_conversation_capabilities,
 };
 use crate::target_ids::{self, bind_target};
 use crate::timeline::{
@@ -483,7 +483,10 @@ where
 
     let retry = bind_target(
         widget(row_action(tabler::REFRESH, "重试"))
-            .visible(move || row.get().can_retry_error())
+            .visible(move || {
+                row.get().can_retry_error()
+                    && wb.is_none_or(|w| active_conversation_capabilities(w).can_mutate_timeline)
+            })
             .on_cx(move |_, _: &Activate, cx| {
                 cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::TimelineRetry(
                     retry_id.clone(),
@@ -615,17 +618,22 @@ where
     let regen_target = target_ids::timeline_regenerate_target_id(&regen_id);
     let fork_target = target_ids::timeline_fork_target_id(&fork_id);
 
-    let can_edit = move || row.get().can_edit();
-    let can_restore_checkpoint = move || row.get().can_restore_checkpoint();
+    let wb = use_context::<Store<WorkbenchStore>>();
+    let can_mutate = move || {
+        wb.is_none_or(|w| active_conversation_capabilities(w).can_mutate_timeline)
+    };
+
+    let can_edit = move || can_mutate() && row.get().can_edit();
+    let can_restore_checkpoint = move || can_mutate() && row.get().can_restore_checkpoint();
     let can_retry = move || {
         let entry = row.get();
-        entry.can_retry && !entry.is_step()
+        can_mutate() && entry.can_retry && !entry.is_step()
     };
-    let can_regenerate = move || row.get().can_regenerate();
+    let can_regenerate = move || can_mutate() && row.get().can_regenerate();
 
     let quote = bind_target(
         widget(row_action(tabler::QUOTE, "引用"))
-            .visible(move || row.can_copy().get())
+            .visible(move || can_mutate() && row.can_copy().get())
             .on_cx(move |_, _: &Activate, cx| {
                 cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::TimelineQuote(
                     quote_id.clone(),
@@ -703,7 +711,6 @@ where
         restore_target,
     );
 
-    let wb = use_context::<Store<WorkbenchStore>>();
     let id_for_last = row.id().get_untracked();
     let role_for_last = row.role().get_untracked();
     let is_last_reply_row = move || {
@@ -728,7 +735,14 @@ where
     reveal_within(
         reveal,
         widget(bar)
-            .visible(move || row.get().has_actions())
+            .visible(move || {
+                let entry = row.get();
+                if can_mutate() {
+                    entry.has_actions()
+                } else {
+                    entry.can_copy || entry.can_branch
+                }
+            })
             .children((
                 quote,
                 copy,

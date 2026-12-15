@@ -3,12 +3,15 @@ use std::collections::BTreeMap;
 use lilia_harness::{
     PairedDeviceSummary, ProductTask, ProductTaskStatus, Project, RemoteControlStatus,
 };
-use nana_ui::runtime::view::{Store, StorePath};
+use nana_ui::runtime::view::{Store, StoreList, StorePath};
 use nana_ui::runtime::{DockAxis, DockNode};
 use nana_ui::settings::AppearanceSettings;
 use serde::{Deserialize, Serialize};
 
-use super::{WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab};
+use super::{
+    ConversationStoreStoreFields, SettingsStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab,
+};
 
 pub fn dock_id_for_tab(tab: WorkbenchTab) -> Option<&'static str> {
     match tab {
@@ -102,6 +105,107 @@ pub fn is_dock_pane_open_untracked(store: Store<WorkbenchStore>, tab: WorkbenchT
         .get_untracked()
         .iter()
         .any(|hidden| hidden == id)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveConversationCapabilities {
+    pub read_only_reason: Option<lilia_harness::TaskReadOnlyReason>,
+    pub can_send: bool,
+    pub can_mutate_timeline: bool,
+    pub show_archived_status: bool,
+    pub show_provider_warning: bool,
+    pub show_blocking_interactions: bool,
+}
+
+pub fn active_task_read_only_reason(
+    store: Store<WorkbenchStore>,
+) -> Option<lilia_harness::TaskReadOnlyReason> {
+    let shell = store.shell();
+    let active_task = shell.active_task_id().get();
+    if active_task.is_empty() {
+        return None;
+    }
+    if shell
+        .archived_task_ids()
+        .get()
+        .iter()
+        .any(|id| id == &active_task)
+    {
+        return Some(lilia_harness::TaskReadOnlyReason::TaskArchived);
+    }
+    let project_id = shell
+        .tasks()
+        .get()
+        .into_iter()
+        .find(|t| t.id == active_task)
+        .map(|t| t.project_id)
+        .unwrap_or_else(|| shell.active_project_id().get());
+    if !project_id.is_empty()
+        && shell
+            .archived_project_ids()
+            .get()
+            .iter()
+            .any(|id| id == &project_id)
+    {
+        return Some(lilia_harness::TaskReadOnlyReason::ProjectArchived);
+    }
+    None
+}
+
+pub fn task_read_only_reason_untracked(
+    store: Store<WorkbenchStore>,
+    task_id: &str,
+) -> Option<lilia_harness::TaskReadOnlyReason> {
+    if task_id.is_empty() {
+        return None;
+    }
+    let shell = store.shell();
+    if shell
+        .archived_task_ids()
+        .get_untracked()
+        .iter()
+        .any(|id| id == task_id)
+    {
+        return Some(lilia_harness::TaskReadOnlyReason::TaskArchived);
+    }
+    let project_id = shell
+        .tasks()
+        .get_untracked()
+        .into_iter()
+        .find(|t| t.id == task_id)
+        .map(|t| t.project_id)
+        .unwrap_or_else(|| shell.active_project_id().get_untracked());
+    if !project_id.is_empty()
+        && shell
+            .archived_project_ids()
+            .get_untracked()
+            .iter()
+            .any(|id| id == &project_id)
+    {
+        return Some(lilia_harness::TaskReadOnlyReason::ProjectArchived);
+    }
+    None
+}
+
+pub fn active_conversation_capabilities(
+    store: Store<WorkbenchStore>,
+) -> ActiveConversationCapabilities {
+    let read_only_reason = active_task_read_only_reason(store);
+    let writable = read_only_reason.is_none();
+    let shell = store.shell();
+    let settings = store.settings();
+    let conv = store.conversation();
+    ActiveConversationCapabilities {
+        read_only_reason,
+        can_send: writable,
+        can_mutate_timeline: writable,
+        show_archived_status: !writable,
+        show_provider_warning: writable
+            && shell.providers_initialized().get()
+            && !settings.provider_ready().get()
+            && !conv.timeline().timeline_entries().is_empty(),
+        show_blocking_interactions: writable && crate::store::has_blocking_interaction(store),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
