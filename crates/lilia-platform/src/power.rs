@@ -47,9 +47,9 @@ fn reap_if_exited(slot: &mut Option<std::process::Child>) -> bool {
 pub fn set_system_awake(active: bool) -> PlatformResult<()> {
     static CAFFEINATE_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
     let slot = CAFFEINATE_CHILD.get_or_init(|| Mutex::new(None));
-    let mut guard = slot
-        .lock()
-        .map_err(|_| crate::PlatformError::new("system_awake_lock", "caffeinate mutex poisoned", true))?;
+    let mut guard = slot.lock().map_err(|_| {
+        crate::PlatformError::new("system_awake_lock", "caffeinate mutex poisoned", true)
+    })?;
     if active {
         reap_if_exited(&mut guard);
         if guard.is_none() {
@@ -69,11 +69,11 @@ pub fn set_system_awake(active: bool) -> PlatformResult<()> {
                 })?;
             *guard = Some(child);
         }
-    } else if let Some(mut child) = guard.take() {
-        if child.try_wait().ok().flatten().is_none() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    } else if let Some(mut child) = guard.take()
+        && child.try_wait().ok().flatten().is_none()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
     }
     Ok(())
 }
@@ -82,9 +82,9 @@ pub fn set_system_awake(active: bool) -> PlatformResult<()> {
 pub fn set_system_awake(active: bool) -> PlatformResult<()> {
     static INHIBIT_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
     let slot = INHIBIT_CHILD.get_or_init(|| Mutex::new(None));
-    let mut guard = slot
-        .lock()
-        .map_err(|_| crate::PlatformError::new("system_awake_lock", "inhibit mutex poisoned", true))?;
+    let mut guard = slot.lock().map_err(|_| {
+        crate::PlatformError::new("system_awake_lock", "inhibit mutex poisoned", true)
+    })?;
     if active {
         reap_if_exited(&mut guard);
         if guard.is_none() {

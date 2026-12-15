@@ -92,8 +92,9 @@ use crate::plan_mode::{
     submit_plan_tool_descriptor,
 };
 use crate::prompt_engine::{
-    PromptAssemblyInspection, ResolvedPromptTarget, assemble_static_system_segments,
-    build_prompt_assembly_inspection, filter_user_custom_instructions,
+    PromptAssemblyInspection, PromptAssemblyInspectionInput, ResolvedPromptTarget,
+    assemble_static_system_segments, build_prompt_assembly_inspection,
+    filter_user_custom_instructions,
 };
 use crate::provider_config::LiliaModelLimits;
 use crate::proxy_bridge::{LocalProxyBridge, is_non_loopback_http_endpoint};
@@ -320,7 +321,10 @@ impl TaskModelSettingsRegistry {
             .unwrap_or(ReasoningEffort::Auto)
     }
 
-    pub fn set_default_reasoning_effort(&self, effort: ReasoningEffort) -> Result<(), HarnessError> {
+    pub fn set_default_reasoning_effort(
+        &self,
+        effort: ReasoningEffort,
+    ) -> Result<(), HarnessError> {
         let mut guard = self
             .state
             .write()
@@ -360,8 +364,10 @@ impl TaskModelSettingsRegistry {
             .state
             .write()
             .map_err(|_| HarnessError::Runtime("task overrides lock poisoned".into()))?;
-        let matches_global_default =
-            guard.default_reasoning_effort.unwrap_or(ReasoningEffort::Auto) == effort;
+        let matches_global_default = guard
+            .default_reasoning_effort
+            .unwrap_or(ReasoningEffort::Auto)
+            == effort;
         if matches_global_default {
             guard.reasoning_efforts.remove(&key);
         } else {
@@ -971,12 +977,14 @@ impl std::fmt::Debug for TerminalStreamSubscription {
     }
 }
 
+type ProfilePromptMetaMap = Arc<RwLock<BTreeMap<String, (LiliaMode, Vec<String>)>>>;
+
 /// Single source of truth for resolving active provider, model, protocol family,
 /// Plan Mode state, and cache-ordered static system segments across main turns,
 /// session forks/rebinds, subagents, and desktop UI inspection.
 pub(crate) struct PromptResolver {
     model: ModelGateway,
-    profile_prompt_meta: Arc<RwLock<BTreeMap<String, (LiliaMode, Vec<String>)>>>,
+    profile_prompt_meta: ProfilePromptMetaMap,
     profile_providers: Arc<Mutex<BTreeMap<String, String>>>,
     profile_models: Arc<Mutex<BTreeMap<String, String>>>,
     provider_models: Arc<Mutex<BTreeMap<String, String>>>,
@@ -1222,7 +1230,7 @@ pub struct LiliaAgentEngine {
     subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
     mounted_context_providers: Arc<RwLock<BTreeSet<String>>>,
     user_context_providers: Arc<RwLock<Vec<String>>>,
-    profile_prompt_meta: Arc<RwLock<BTreeMap<String, (LiliaMode, Vec<String>)>>>,
+    profile_prompt_meta: ProfilePromptMetaMap,
     profile_models: Arc<Mutex<BTreeMap<String, String>>>,
     profile_providers: Arc<Mutex<BTreeMap<String, String>>>,
     profile_max_steps: Mutex<BTreeMap<String, u32>>,
@@ -2135,7 +2143,8 @@ impl LiliaAgentEngine {
                         }
                         Some(LiliaPermissionMode::Ask | LiliaPermissionMode::ReadOnly) | None => {}
                     }
-                } else if ptc_permission_modes.global_default() == Some(LiliaPermissionMode::Bypass) {
+                } else if ptc_permission_modes.global_default() == Some(LiliaPermissionMode::Bypass)
+                {
                     for tool in ptc_allowed_tools
                         .list(AgentToolListRequest {
                             profile_id: Some(profile_id),
@@ -2144,7 +2153,9 @@ impl LiliaAgentEngine {
                     {
                         allowed.insert(tool.name);
                     }
-                } else if ptc_permission_modes.global_default() == Some(LiliaPermissionMode::AutoEdit) {
+                } else if ptc_permission_modes.global_default()
+                    == Some(LiliaPermissionMode::AutoEdit)
+                {
                     for tool in ptc_allowed_tools
                         .list(AgentToolListRequest {
                             profile_id: Some(profile_id),
@@ -2935,17 +2946,17 @@ impl LiliaAgentEngine {
         tool_ids.sort();
         tool_ids.dedup();
         let tool_tokens = crate::compact::estimate_prompt_overhead_tokens(&[], &tools);
-        build_prompt_assembly_inspection(
+        build_prompt_assembly_inspection(PromptAssemblyInspectionInput {
             mode,
             profile_id,
             model_id,
             protocol_family,
-            user_custom,
-            cfg!(target_os = "windows"),
-            &tool_ids,
-            tool_tokens,
-            plan_mode,
-        )
+            user_custom_instructions: user_custom,
+            include_windows_note: cfg!(target_os = "windows"),
+            sorted_tool_ids: &tool_ids,
+            estimated_tool_tokens: tool_tokens,
+            plan_mode_active: plan_mode,
+        })
     }
 
     pub fn register_adapter_provider(

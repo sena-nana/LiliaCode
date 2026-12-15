@@ -28,8 +28,8 @@ use nana_ui::{ButtonKind, CardKind, SplitAxis};
 
 use crate::messages::{DesktopMessage, ShellMsg, TerminalBrowserMsg};
 use crate::panels::{
-    PANEL_INSET_X, centered_empty_slot, horizontal_scroll_strip, panel_toolbar,
-    single_line_segmented, surface_item_card,
+    PANEL_INSET_X, centered_empty_slot, compact_single_line_segmented, horizontal_scroll_strip,
+    panel_toolbar, surface_item_card,
 };
 use crate::store::{
     BrowserConsoleRowStoreFields, BrowserHostRequestRowStoreFields, BrowserNetworkRowStoreFields,

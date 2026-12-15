@@ -308,17 +308,32 @@ pub(crate) fn layer_label_for_segment(segment_id: &str) -> String {
     }
 }
 
+pub(crate) struct PromptAssemblyInspectionInput<'a> {
+    pub(crate) mode: LiliaMode,
+    pub(crate) profile_id: &'a str,
+    pub(crate) model_id: &'a str,
+    pub(crate) protocol_family: &'a str,
+    pub(crate) user_custom_instructions: &'a [String],
+    pub(crate) include_windows_note: bool,
+    pub(crate) sorted_tool_ids: &'a [String],
+    pub(crate) estimated_tool_tokens: u64,
+    pub(crate) plan_mode_active: bool,
+}
+
 pub(crate) fn build_prompt_assembly_inspection(
-    mode: LiliaMode,
-    profile_id: &str,
-    model_id: &str,
-    protocol_family: &str,
-    user_custom_instructions: &[String],
-    include_windows_note: bool,
-    sorted_tool_ids: &[String],
-    estimated_tool_tokens: u64,
-    plan_mode_active: bool,
+    input: PromptAssemblyInspectionInput<'_>,
 ) -> PromptAssemblyInspection {
+    let PromptAssemblyInspectionInput {
+        mode,
+        profile_id,
+        model_id,
+        protocol_family,
+        user_custom_instructions,
+        include_windows_note,
+        sorted_tool_ids,
+        estimated_tool_tokens,
+        plan_mode_active,
+    } = input;
     let family = ModelPromptFamily::detect(model_id, protocol_family);
     let segments = assemble_static_system_segments(
         mode,
@@ -521,28 +536,28 @@ mod tests {
             "coding.apply_patch".to_owned(),
             "workspace.read_file".to_owned(),
         ];
-        let plan_view = build_prompt_assembly_inspection(
-            LiliaMode::Code,
-            "lilia.profile.code",
-            "claude-sonnet-4-6",
-            "anthropic.messages",
-            &[],
-            true,
-            &tools,
-            120,
-            true,
-        );
-        let exec_view = build_prompt_assembly_inspection(
-            LiliaMode::Code,
-            "lilia.profile.code",
-            "claude-sonnet-4-6",
-            "anthropic.messages",
-            &[],
-            true,
-            &tools,
-            120,
-            false,
-        );
+        let plan_view = build_prompt_assembly_inspection(PromptAssemblyInspectionInput {
+            mode: LiliaMode::Code,
+            profile_id: "lilia.profile.code",
+            model_id: "claude-sonnet-4-6",
+            protocol_family: "anthropic.messages",
+            user_custom_instructions: &[],
+            include_windows_note: true,
+            sorted_tool_ids: &tools,
+            estimated_tool_tokens: 120,
+            plan_mode_active: true,
+        });
+        let exec_view = build_prompt_assembly_inspection(PromptAssemblyInspectionInput {
+            mode: LiliaMode::Code,
+            profile_id: "lilia.profile.code",
+            model_id: "claude-sonnet-4-6",
+            protocol_family: "anthropic.messages",
+            user_custom_instructions: &[],
+            include_windows_note: true,
+            sorted_tool_ids: &tools,
+            estimated_tool_tokens: 120,
+            plan_mode_active: false,
+        });
         assert_eq!(plan_view.prefix_hash, exec_view.prefix_hash);
         assert_eq!(
             plan_view.estimated_prefix_tokens,

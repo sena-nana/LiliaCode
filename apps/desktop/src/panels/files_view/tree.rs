@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn workspace_tree_filter_keeps_and_expands_ancestors() {
-        let entries = vec![
+        let entries = [
             WorkspaceFileEntryRow {
                 path: String::from("src"),
                 name: String::from("src"),

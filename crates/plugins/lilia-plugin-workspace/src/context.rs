@@ -99,16 +99,16 @@ pub fn collect_tree_context_item(
         }
         lines.join("\n")
     };
-    Ok(build_item(
-        TREE_CONTEXT_PROVIDER_ID,
-        "workspace:tree",
-        "workspace",
-        tree_summary,
-        ContextPriority::Normal,
-        "workspace:tree",
+    Ok(build_item(ContextItemSpec {
+        provider_id: TREE_CONTEXT_PROVIDER_ID,
+        item_id: "workspace:tree",
+        category: "workspace",
+        summary: tree_summary,
+        priority: ContextPriority::Normal,
+        source_id: "workspace:tree",
         source_version,
-        ContextInjectionPlacement::Trailing,
-    ))
+        placement: ContextInjectionPlacement::Trailing,
+    }))
 }
 
 /// Collects only static workspace rule files (`$LILIA_HOME/rules.md`, root `AGENTS.md` / `CLAUDE.md`
@@ -126,22 +126,23 @@ pub fn collect_static_rules_context_items(
     // 1. Global `$LILIA_HOME/rules.md` (if present).
     if let Some(lilia_home) = resolve_lilia_home(config) {
         let global_rules = lilia_home.join("rules.md");
-        if let Some((trimmed, truncated)) = read_external_rule_bounded(&global_rules, rules_limit)? {
+        if let Some((trimmed, truncated)) = read_external_rule_bounded(&global_rules, rules_limit)?
+        {
             let summary = if truncated {
                 format!("$LILIA_HOME/rules.md excerpt (truncated):\n{trimmed}")
             } else {
                 format!("$LILIA_HOME/rules.md excerpt:\n{trimmed}")
             };
-            items.push(build_item(
-                CONTEXT_PROVIDER_ID,
-                "workspace:global_rules_md",
-                "workspace_rules",
+            items.push(build_item(ContextItemSpec {
+                provider_id: CONTEXT_PROVIDER_ID,
+                item_id: "workspace:global_rules_md",
+                category: "workspace_rules",
                 summary,
-                ContextPriority::High,
-                "$LILIA_HOME/rules.md",
+                priority: ContextPriority::High,
+                source_id: "$LILIA_HOME/rules.md",
                 source_version,
-                ContextInjectionPlacement::Prefix,
-            ));
+                placement: ContextInjectionPlacement::Prefix,
+            }));
         }
     }
 
@@ -190,10 +191,7 @@ pub fn collect_static_rules_context_items(
         if !rel_path.contains('/') {
             continue;
         }
-        let file_name = abs_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let file_name = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if file_name != "AGENTS.md" && file_name != "CLAUDE.md" {
             continue;
         }
@@ -209,16 +207,17 @@ pub fn collect_static_rules_context_items(
                     } else {
                         format!("Scoped rules hint (`{rel_path}`):\n{trimmed}")
                     };
-                    items.push(build_item(
-                        CONTEXT_PROVIDER_ID,
-                        &format!("workspace:scoped_rules:{rel_path}"),
-                        "workspace_rules",
+                    let scoped_id = format!("workspace:scoped_rules:{rel_path}");
+                    items.push(build_item(ContextItemSpec {
+                        provider_id: CONTEXT_PROVIDER_ID,
+                        item_id: &scoped_id,
+                        category: "workspace_rules",
                         summary,
-                        ContextPriority::Normal,
-                        &rel_path,
+                        priority: ContextPriority::Normal,
+                        source_id: &rel_path,
                         source_version,
-                        ContextInjectionPlacement::Prefix,
-                    ));
+                        placement: ContextInjectionPlacement::Prefix,
+                    }));
                     scoped_count += 1;
                 }
             }
@@ -248,16 +247,16 @@ fn push_sandbox_rule_item(
                 } else {
                     format!("{rel_path} excerpt:\n{trimmed}")
                 };
-                items.push(build_item(
-                    CONTEXT_PROVIDER_ID,
+                items.push(build_item(ContextItemSpec {
+                    provider_id: CONTEXT_PROVIDER_ID,
                     item_id,
-                    "workspace_rules",
+                    category: "workspace_rules",
                     summary,
                     priority,
-                    rel_path,
+                    source_id: rel_path,
                     source_version,
-                    ContextInjectionPlacement::Prefix,
-                ));
+                    placement: ContextInjectionPlacement::Prefix,
+                }));
             }
             Ok(())
         }
@@ -369,34 +368,36 @@ fn read_external_rule_bounded(
     Ok(Some((trimmed, truncated)))
 }
 
-fn build_item(
-    provider_id: &str,
-    item_id: &str,
-    category: &str,
+struct ContextItemSpec<'a> {
+    provider_id: &'a str,
+    item_id: &'a str,
+    category: &'a str,
     summary: String,
     priority: ContextPriority,
-    source_id: &str,
-    source_version: &str,
+    source_id: &'a str,
+    source_version: &'a str,
     placement: ContextInjectionPlacement,
-) -> ContextItemRef {
-    let estimated_bytes = summary.len() as u64;
+}
+
+fn build_item(spec: ContextItemSpec<'_>) -> ContextItemRef {
+    let estimated_bytes = spec.summary.len() as u64;
     let estimated_tokens = estimated_bytes.div_ceil(4).max(1);
     ContextItemRef {
-        item_id: item_id.to_owned(),
-        category: category.to_owned(),
-        summary,
+        item_id: spec.item_id.to_owned(),
+        category: spec.category.to_owned(),
+        summary: spec.summary,
         details: None,
-        priority,
+        priority: spec.priority,
         estimated_tokens,
         estimated_bytes,
         provenance: ContextProvenance::new(
-            provider_id,
+            spec.provider_id,
             CONTEXT_SOURCE_PROVIDER,
-            source_id,
-            source_version,
+            spec.source_id,
+            spec.source_version,
         ),
         required: false,
-        placement,
+        placement: spec.placement,
     }
 }
 

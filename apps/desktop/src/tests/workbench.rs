@@ -12201,7 +12201,7 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
 
 #[test]
 fn titlebar_mounts_visible_window_controls_without_overlap() {
-    use nana_ui::runtime::{AppTitleBar, AppTitleBarControls, Entity, TITLE_BAR_HEIGHT};
+    use nana_ui::runtime::{AppTitleBar, AppTitleBarControls, Entity};
 
     let doc_id = DocumentId::new(9305).expect("valid document id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -12239,7 +12239,6 @@ fn titlebar_mounts_visible_window_controls_without_overlap() {
         world.is_mounted(controls_id),
         "AppTitleBarControls must be mounted"
     );
-    let controls_node = world.node(controls_id).expect("controls node");
     let controls_layout = world
         .layout_node(controls_id)
         .expect("controls layout node");
@@ -12257,6 +12256,9 @@ fn titlebar_mounts_visible_window_controls_without_overlap() {
 
     #[cfg(not(target_os = "macos"))]
     {
+        use nana_ui::runtime::TITLE_BAR_HEIGHT;
+
+        let controls_node = world.node(controls_id).expect("controls node");
         assert_eq!(
             controls_node.children.len(),
             3,
@@ -14226,10 +14228,9 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
             .expect("project row mounted");
         let keep_tools = document
             .context()
-            .read(
-                Entity::<SidebarRow>::from_stable_id(proj_node),
-                |row| row.keep_tools,
-            )
+            .read(Entity::<SidebarRow>::from_stable_id(proj_node), |row| {
+                row.keep_tools
+            })
             .expect("read project row");
         assert!(keep_tools, "open project menu must keep row tools visible");
     }
@@ -14256,12 +14257,16 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
             )),
             "default workspace menu must not expose delete"
         );
-        assert!(mounted_targets.contains(&crate::target_ids::project_settings_target_id(
-            lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
-        )));
-        assert!(mounted_targets.contains(&crate::target_ids::project_open_dir_target_id(
-            lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
-        )));
+        assert!(
+            mounted_targets.contains(&crate::target_ids::project_settings_target_id(
+                lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+            ))
+        );
+        assert!(
+            mounted_targets.contains(&crate::target_ids::project_open_dir_target_id(
+                lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
+            ))
+        );
         assert!(
             mounted_targets.contains(&crate::target_ids::project_archive_all_tasks_target_id(
                 lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
@@ -14427,10 +14432,12 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
         assert!(menu_open, "keep_open subview item must keep menu open");
         let mounted_targets = session.targets.mounted_targets(document.context().world());
         assert!(mounted_targets.contains(crate::target_ids::SIDEBAR_CONTEXT_MENU_BACK));
-        assert!(mounted_targets.contains(&crate::target_ids::task_move_project_target_id(
-            &tid1,
-            proj_b.id.as_str()
-        )));
+        assert!(
+            mounted_targets.contains(&crate::target_ids::task_move_project_target_id(
+                &tid1,
+                proj_b.id.as_str()
+            ))
+        );
 
         // Activate "返回" -> back to root menu, still open.
         let back_node = session
@@ -14467,8 +14474,8 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
         DesktopMessage::from(ShellMsg::CopyTaskId(tid1.clone())),
     )
     .expect("copy task id");
-    let copied = nana_ui_platform::read_shared_clipboard(&crate::clipboard::host())
-        .expect("read clipboard");
+    let copied =
+        nana_ui_platform::read_shared_clipboard(&crate::clipboard::host()).expect("read clipboard");
     assert_eq!(copied.as_deref(), Some(tid1.as_str()));
 
     // Fork non-active task_1 creates a fork and selects it.
@@ -14514,10 +14521,7 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
             session.store.shell().active_project_id().get_untracked(),
             proj_b.id.as_str()
         );
-        assert_eq!(
-            session.store.shell().active_task_id().get_untracked(),
-            tid1
-        );
+        assert_eq!(session.store.shell().active_task_id().get_untracked(), tid1);
     }
 
     // Archive all conversations in Alpha Studio archives Alpha's remaining tasks without touching Beta or Default.
@@ -14571,7 +14575,11 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
     {
         let sec_session = app.window_session(new_win_id).expect("secondary session");
         assert_eq!(
-            sec_session.store.shell().active_project_id().get_untracked(),
+            sec_session
+                .store
+                .shell()
+                .active_project_id()
+                .get_untracked(),
             proj_b.id.as_str()
         );
         assert_eq!(
@@ -14718,7 +14726,9 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
         }),
     );
     assert_eq!(undo_click["ok"], true);
-    document.flush(viewport, &mut shaper).expect("flush after undo click");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("flush after undo click");
     settle_doc(&mut app, &mut document, &mut shaper);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
@@ -14855,7 +14865,9 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
         }),
     );
     assert_eq!(undo_running_click["ok"], true);
-    document.flush(viewport, &mut shaper).expect("flush after undo running click");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("flush after undo running click");
     settle_doc(&mut app, &mut document, &mut shaper);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
@@ -14952,7 +14964,9 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
         }),
     );
     assert_eq!(undo_all_click["ok"], true);
-    document.flush(viewport, &mut shaper).expect("flush after undo all click");
+    document
+        .flush(viewport, &mut shaper)
+        .expect("flush after undo all click");
     settle_doc(&mut app, &mut document, &mut shaper);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
@@ -14997,7 +15011,8 @@ fn live_stream_segments_preserve_chronological_interleaving_of_user_thinking_too
 }
 
 #[test]
-fn live_stream_renders_user_before_interleaved_thinking_tool_thinking_and_reply_in_vertical_order() {
+fn live_stream_renders_user_before_interleaved_thinking_tool_thinking_and_reply_in_vertical_order()
+{
     use nana_ui::runtime::NativeMarkdown;
 
     let mut state = crate::store::LiveTaskStreamState::empty("task-1");
@@ -15069,13 +15084,7 @@ fn live_stream_renders_user_before_interleaved_thinking_tool_thinking_and_reply_
                         .read(*e, |t| t.value.contains(needle))
                         .unwrap_or(false)
                 })
-                .filter_map(|(id, _)| {
-                    document
-                        .context()
-                        .world()
-                        .layout_box(id)
-                        .map(|rect| rect.y)
-                })
+                .filter_map(|(id, _)| document.context().world().layout_box(id).map(|rect| rect.y))
                 .collect();
         ys.sort_by(|a, b| a.total_cmp(b));
         ys
@@ -15157,10 +15166,10 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
     let mut proj_override = runtime
         .create_project("Configured", Some(ws_configured.path().to_str().unwrap()))
         .expect("create proj configured");
-    proj_override
-        .settings
-        .values
-        .insert(String::from("default_permission_mode"), String::from("read_only"));
+    proj_override.settings.values.insert(
+        String::from("default_permission_mode"),
+        String::from("read_only"),
+    );
     proj_override.revision = proj_override.revision.next();
     runtime
         .product_store()
@@ -15195,12 +15204,16 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
     // 1. With no active task, set permission=bypass, then choose non-default provider+model and effort=high.
     // Switching model when active_task_id is empty MUST NOT wipe out permission_mode="bypass".
     for msg in [
-        DesktopMessage::from(ConversationMsg::SetTaskPermissionMode(String::from("bypass"))),
+        DesktopMessage::from(ConversationMsg::SetTaskPermissionMode(String::from(
+            "bypass",
+        ))),
         DesktopMessage::from(ConversationMsg::SetTaskModelOverride {
             provider_id: Some(String::from("prov-b")),
             model: Some(String::from("model-b2")),
         }),
-        DesktopMessage::from(ConversationMsg::SetTaskReasoningEffort(String::from("high"))),
+        DesktopMessage::from(ConversationMsg::SetTaskReasoningEffort(String::from(
+            "high",
+        ))),
     ] {
         app.process_desktop_message(WindowId::PRIMARY, document.context_mut(), None, msg)
             .expect("apply global composer settings");
@@ -15316,4 +15329,202 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
         .expect("default provider after restart");
     assert_eq!(default_prov.id, "prov-b");
     assert_eq!(default_prov.model, "model-b2");
+}
+
+#[test]
+fn diagram_lightbox_renders_diagram_view_and_handles_invalid_mermaid() {
+    use crate::messages::{ConversationMsg, DesktopMessage};
+    use nana_ui::runtime::{DiagramView, Text};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(9310).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 800.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("flush layout");
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ConversationMsg::OpenMarkdownDiagram {
+            source: String::from("stateDiagram-v2\n  [*] --> Idle\n  Idle --> Running"),
+        }),
+    )
+    .expect("open valid diagram lightbox");
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("flush layout");
+    }
+
+    let dialog_id = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session
+            .targets
+            .mounted_node_id(
+                document.context().world(),
+                crate::target_ids::MARKDOWN_DIAGRAM_DIALOG,
+            )
+            .expect("diagram dialog mounted")
+    };
+    let diagrams = find_entities::<DiagramView>(document.context(), &[dialog_id]);
+    assert_eq!(
+        diagrams.len(),
+        1,
+        "valid Mermaid lightbox should mount one DiagramView"
+    );
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ConversationMsg::OpenMarkdownDiagram {
+            source: String::from("notADiagram\n  broken -> node"),
+        }),
+    )
+    .expect("open invalid diagram lightbox");
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("flush layout");
+    }
+
+    let diagrams_after = find_entities::<DiagramView>(document.context(), &[dialog_id]);
+    assert!(
+        diagrams_after.is_empty(),
+        "invalid Mermaid lightbox should fall back without mounting DiagramView"
+    );
+    let fallback_texts = find_entities::<Text>(document.context(), &[dialog_id]);
+    let has_raw_source = fallback_texts.into_iter().any(|(_, ent)| {
+        document
+            .context()
+            .read(ent, |t| t.value.contains("notADiagram"))
+            .unwrap_or(false)
+    });
+    assert!(
+        has_raw_source,
+        "invalid Mermaid fallback should render original source text"
+    );
+}
+
+#[test]
+fn panel_toolbar_segmented_controls_use_compact_and_search_chips_expose_accessible_names() {
+    use crate::messages::{CodingMsg, DesktopMessage, ShellMsg};
+    use nana_ui::runtime::{Chip, Entity, SegmentedControl, SelectionChrome};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(9311).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1440.0, 900.0);
+
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    document.context_mut().flush_reactive().expect("flush");
+    document.flush(viewport, &mut shaper).expect("flush layout");
+
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(ShellMsg::ToggleRightPanel(
+            crate::store::WorkbenchTab::Files,
+        )),
+    )
+    .expect("open files panel");
+    app.process_desktop_message(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        None,
+        DesktopMessage::from(CodingMsg::SetFilesSidebarMode("search")),
+    )
+    .expect("open files search mode");
+    for _ in 0..3 {
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("flush layout");
+    }
+
+    let roots = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .mounted
+        .roots()
+        .to_vec();
+    let files_segmented = find_entities::<SegmentedControl>(document.context(), &roots)
+        .into_iter()
+        .find(|(_, ent)| {
+            document
+                .context()
+                .read(*ent, |s| s.label.as_deref() == Some("文件侧栏视图"))
+                .unwrap_or(false)
+        })
+        .map(|(_, ent)| {
+            document
+                .context()
+                .read(ent, |s| {
+                    (s.chrome_value(), s.compact_value(), s.wrap_value())
+                })
+                .expect("read segmented")
+        })
+        .expect("files toolbar segmented control mounted");
+    assert_eq!(
+        files_segmented,
+        (SelectionChrome::Segmented, true, false),
+        "panel toolbar segmented control must be compact and nowrap"
+    );
+
+    let (case_id, regex_id) = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let world = document.context().world();
+        (
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::FILES_SEARCH_CASE_TOGGLE)
+                .expect("case toggle chip mounted"),
+            session
+                .targets
+                .mounted_node_id(world, crate::target_ids::FILES_SEARCH_REGEX_TOGGLE)
+                .expect("regex toggle chip mounted"),
+        )
+    };
+    let case_chip = document
+        .context()
+        .read(Entity::<Chip>::from_stable_id(case_id), |c| {
+            (c.label.clone(), c.accessible_name.clone())
+        })
+        .expect("read case chip");
+    assert_eq!(case_chip.0.as_ref(), "Aa 区分大小写");
+    assert_eq!(case_chip.1.as_deref(), Some("区分大小写"));
+
+    let regex_chip = document
+        .context()
+        .read(Entity::<Chip>::from_stable_id(regex_id), |c| {
+            (c.label.clone(), c.accessible_name.clone())
+        })
+        .expect("read regex chip");
+    assert_eq!(regex_chip.0.as_ref(), ".* 正则");
+    assert_eq!(regex_chip.1.as_deref(), Some("使用正则表达式"));
+    assert_eq!(
+        document
+            .context()
+            .world()
+            .accessibility(case_id)
+            .and_then(|a| a.label.as_deref().map(str::to_owned)),
+        Some(String::from("区分大小写"))
+    );
+    assert_eq!(
+        document
+            .context()
+            .world()
+            .accessibility(regex_id)
+            .and_then(|a| a.label.as_deref().map(str::to_owned)),
+        Some(String::from("使用正则表达式"))
+    );
 }

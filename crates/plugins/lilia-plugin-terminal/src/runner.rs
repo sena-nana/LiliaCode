@@ -231,17 +231,26 @@ fn validate_exec_inputs(
     }
     // Relative paths with subdirectories (including `./...`) must stay inside the workspace sandbox.
     if !prog_path.is_absolute() && (trimmed_prog.contains('/') || trimmed_prog.contains('\\')) {
-        let mut resolved = sandbox.resolve_existing(trimmed_prog);
-        #[cfg(windows)]
-        if resolved.is_err() && prog_path.extension().is_none() {
-            for ext in ["exe", "cmd", "bat", "com"] {
-                let candidate = format!("{trimmed_prog}.{ext}");
-                if let Ok(path) = sandbox.resolve_existing(&candidate) {
-                    resolved = Ok(path);
-                    break;
+        let resolved = {
+            #[cfg(windows)]
+            {
+                let mut resolved = sandbox.resolve_existing(trimmed_prog);
+                if resolved.is_err() && prog_path.extension().is_none() {
+                    for ext in ["exe", "cmd", "bat", "com"] {
+                        let candidate = format!("{trimmed_prog}.{ext}");
+                        if let Ok(path) = sandbox.resolve_existing(&candidate) {
+                            resolved = Ok(path);
+                            break;
+                        }
+                    }
                 }
+                resolved
             }
-        }
+            #[cfg(not(windows))]
+            {
+                sandbox.resolve_existing(trimmed_prog)
+            }
+        };
         resolved?;
     }
     for (idx, arg) in request.args.iter().enumerate() {

@@ -92,6 +92,15 @@ pub(crate) fn single_line_segmented(label: impl Into<Arc<str>>) -> El<SegmentedC
     widget(SegmentedControl::new().wrap(false).label(label))
 }
 
+pub(crate) fn compact_single_line_segmented(label: impl Into<Arc<str>>) -> El<SegmentedControl> {
+    widget(
+        SegmentedControl::new()
+            .wrap(false)
+            .compact(true)
+            .label(label),
+    )
+}
+
 pub(crate) fn truncating_text(value: impl IntoProp<String>) -> El<Text> {
     widget(Text::new("").truncating())
         .flex_shrink(1.0)

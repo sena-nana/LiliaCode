@@ -332,19 +332,23 @@ where
                 .map(|mem| {
                     let dispatcher = dispatcher.clone();
                     let label = format!("记忆引用：{} ({})", mem.title, mem.scope);
-                    widget(Chip::new(label).size(ControlSize::Small)).on_cx(
-                        move |_, _: &Activate, _cx| {
-                            if let Some(d) = &dispatcher {
-                                d.dispatch(SettingsMsg::SetMemoryAutoSubtab("memories").into());
-                                d.dispatch(
-                                    SettingsMsg::SelectSettingsSection(
-                                        SettingsSection::MemoryAutomations,
-                                    )
-                                    .into(),
-                                );
-                            }
-                        },
+                    let spoken = format!("在记忆设置中查看 {}（{}）", mem.title, mem.scope);
+                    widget(
+                        Chip::new(label)
+                            .size(ControlSize::Small)
+                            .accessible_name(spoken),
                     )
+                    .on_cx(move |_, _: &Activate, _cx| {
+                        if let Some(d) = &dispatcher {
+                            d.dispatch(SettingsMsg::SetMemoryAutoSubtab("memories").into());
+                            d.dispatch(
+                                SettingsMsg::SelectSettingsSection(
+                                    SettingsSection::MemoryAutomations,
+                                )
+                                .into(),
+                            );
+                        }
+                    })
                 })
                 .collect();
             widget(horizontal_scroll_strip("记忆标签"))

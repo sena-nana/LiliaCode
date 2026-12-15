@@ -1951,6 +1951,27 @@ fn has_bound_workspace(project: &Project) -> bool {
             .is_some_and(|path| !path.trim().is_empty())
 }
 
+fn has_blocking_modal_open(store: Store<WorkbenchStore>) -> bool {
+    let shell = store.shell();
+    let conv = store.conversation();
+    shell.confirm_open().get_untracked()
+        || shell.workspace_settings_open().get_untracked()
+        || shell.command_palette_open().get_untracked()
+        || store
+            .tools()
+            .browser()
+            .browser_image_preview_open()
+            .get_untracked()
+        || conv.overlays().markdown_lightbox_open().get_untracked()
+        || conv.overlays().artifact_preview_open().get_untracked()
+        || conv.overlays().checkpoint_restore_open().get_untracked()
+        || store
+            .tools()
+            .subagents()
+            .subagent_worktree_diff_open()
+            .get_untracked()
+}
+
 impl ApplicationState for LiliaDesktopApp {
     type Message = DesktopMessage;
     type Error = DesktopError;
@@ -1964,7 +1985,8 @@ impl ApplicationState for LiliaDesktopApp {
     fn window_closed(&mut self, id: WindowId) {
         self.windows.remove(&id);
         self.pending_window_initial_selection.remove(&id);
-        self.dedicated_task_windows.retain(|_, win_id| *win_id != id);
+        self.dedicated_task_windows
+            .retain(|_, win_id| *win_id != id);
         self.media.host_textures.remove(&id);
         self.forget_browser_texture_window(id);
         #[cfg(debug_assertions)]
@@ -2199,24 +2221,7 @@ impl ApplicationState for LiliaDesktopApp {
                 };
                 let shell_store = session.store.shell();
                 let conv = session.store.conversation();
-                let modal_blocking = shell_store.confirm_open().get_untracked()
-                    || shell_store.workspace_settings_open().get_untracked()
-                    || shell_store.command_palette_open().get_untracked()
-                    || session
-                        .store
-                        .tools()
-                        .browser()
-                        .browser_image_preview_open()
-                        .get_untracked()
-                    || conv.overlays().markdown_lightbox_open().get_untracked()
-                    || conv.overlays().artifact_preview_open().get_untracked()
-                    || conv.overlays().checkpoint_restore_open().get_untracked()
-                    || session
-                        .store
-                        .tools()
-                        .subagents()
-                        .subagent_worktree_diff_open()
-                        .get_untracked();
+                let modal_blocking = has_blocking_modal_open(session.store);
                 if shell_store.active_tab().get_untracked().is_full_page() || modal_blocking {
                     if conv.composer().file_drag_hovering().get_untracked() {
                         conv.composer().file_drag_hovering().set(false);
@@ -2330,38 +2335,7 @@ impl ApplicationState for LiliaDesktopApp {
                     let active_tab = shell.active_tab().get_untracked();
                     let terminal_visible = !active_tab.is_full_page()
                         && is_dock_pane_open_untracked(session.store, WorkbenchTab::Terminal);
-                    let modal_blocking = shell.confirm_open().get_untracked()
-                        || shell.command_palette_open().get_untracked()
-                        || session
-                            .store
-                            .tools()
-                            .browser()
-                            .browser_image_preview_open()
-                            .get_untracked()
-                        || session
-                            .store
-                            .conversation()
-                            .overlays()
-                            .markdown_lightbox_open()
-                            .get_untracked()
-                        || session
-                            .store
-                            .conversation()
-                            .overlays()
-                            .artifact_preview_open()
-                            .get_untracked()
-                        || session
-                            .store
-                            .conversation()
-                            .overlays()
-                            .checkpoint_restore_open()
-                            .get_untracked()
-                        || session
-                            .store
-                            .tools()
-                            .subagents()
-                            .subagent_worktree_diff_open()
-                            .get_untracked();
+                    let modal_blocking = has_blocking_modal_open(session.store);
                     terminal_visible
                         && !modal_blocking
                         && input.pointer_hit.is_some_and(|hit| {
@@ -2579,7 +2553,10 @@ impl ApplicationState for LiliaDesktopApp {
         match redrawn_windows.len() {
             0 => RuntimeProgramUpdate::default(),
             1 => {
-                let id = redrawn_windows.into_iter().next().expect("single redrawn window");
+                let id = redrawn_windows
+                    .into_iter()
+                    .next()
+                    .expect("single redrawn window");
                 RuntimeProgramUpdate::redraw(id)
             }
             _ => RuntimeProgramUpdate::redraw_all(),
@@ -2694,7 +2671,9 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
     match action {
         PendingConfirmAction::DeleteProject(_) => (
             String::from("删除工作区"),
-            String::from("确定移除该工作区吗？其中的对话将移入默认工作区，本地磁盘文件不会被删除。"),
+            String::from(
+                "确定移除该工作区吗？其中的对话将移入默认工作区，本地磁盘文件不会被删除。",
+            ),
             String::from("删除工作区"),
         ),
         PendingConfirmAction::ArchiveAllProjectTasks(_) => (

@@ -2,10 +2,11 @@ use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::SemanticColorRole;
 use nana_ui::settings::AppearanceSettings;
 use nana_ui::theme::{
-    AccentRamp, ButtonVariantDraft, CompiledTheme, ElevationRole, InputRecipe, RadiusTier,
-    ScrollbarMetrics, ScrollbarRecipe, SemanticColor, SemanticColorMix, SemanticPalette,
-    ShadowToken, ShapeRecipe, ThemeAppearance, ThemeDefinition, ThemeId, ThemeMetrics, ThemeTokens,
-    ToastGlyphs, ToastIndicator, ToastRecipe, builtin_theme_arc,
+    AccentRamp, ButtonVariantDraft, CompiledTheme, ElevationRole, FieldChromeDraft,
+    InputRecipeDraft, RadiusTier, ScrollbarMetrics, ScrollbarRecipeDraft, SemanticColor,
+    SemanticColorMix, SemanticPalette, ShadowToken, ShapeRecipe, ThemeAppearance, ThemeDefinition,
+    ThemeId, ThemeMetrics, ThemeTokens, ToastGlyphs, ToastIndicator, ToastRecipeDraft,
+    builtin_theme_arc,
 };
 
 pub(crate) const CAPSULE_SHAPE: ShapeRecipe = ShapeRecipe {
@@ -219,14 +220,13 @@ pub(crate) fn build_lilia_theme_definition(
                 pressed_background: Some(SemanticColorRole::AccentSoftPressed),
             },
         );
-    definition.components.input = Some(InputRecipe {
-        focus_border: SemanticColorRole::BorderStrong,
-        ..definition.components.input.unwrap_or(InputRecipe::DEFAULT)
+    definition = definition.with_recipe_fields(InputRecipeDraft {
+        field: FieldChromeDraft {
+            focus_border: Some(SemanticColorRole::BorderStrong),
+            ..Default::default()
+        },
+        ..Default::default()
     });
-    let base_scrollbar = definition
-        .components
-        .scrollbar
-        .unwrap_or(ScrollbarRecipe::DEFAULT);
     let (thumb, thumb_hot, thumb_active) = match appearance {
         ThemeAppearance::Light => (
             SemanticColorMix::alpha(SemanticColorRole::Muted, 0.40),
@@ -239,28 +239,28 @@ pub(crate) fn build_lilia_theme_definition(
             SemanticColorMix::role(SemanticColorRole::Accent),
         ),
     };
-    definition.components.scrollbar = Some(ScrollbarRecipe {
-        thumb,
-        thumb_hot,
-        thumb_active,
-        track: None,
-        track_hot: Some(SemanticColorMix::role(SemanticColorRole::Subtle)),
-        track_resident: Some(SemanticColorMix::role(SemanticColorRole::Subtle)),
-        track_border: None,
-        thumb_border: None,
-        thumb_border_hot: None,
-        ..base_scrollbar
+    definition = definition.with_recipe_fields(ScrollbarRecipeDraft {
+        thumb: Some(thumb),
+        thumb_hot: Some(thumb_hot),
+        thumb_active: Some(thumb_active),
+        track: Some(None),
+        track_hot: Some(Some(SemanticColorMix::role(SemanticColorRole::Subtle))),
+        track_resident: Some(Some(SemanticColorMix::role(SemanticColorRole::Subtle))),
+        track_border: Some(None),
+        thumb_border: Some(None),
+        thumb_border_hot: Some(None),
+        ..Default::default()
     });
-    let toast = ToastRecipe {
-        radius: RadiusTier::Xl,
-        control_radius: RadiusTier::Full,
-        background: SemanticColorRole::Raised,
-        border: Some(SemanticColorRole::BorderSoft),
-        elevation: Some(ElevationRole::Surface),
-        action_kind: nana_ui::ButtonKind::Subtle,
-        title_max_lines: 3,
-        description_max_lines: 6,
-        indicator: ToastIndicator::Glyph {
+    definition = definition.with_recipe_fields(ToastRecipeDraft {
+        radius: Some(RadiusTier::Xl),
+        control_radius: Some(RadiusTier::Full),
+        background: Some(SemanticColorRole::Raised),
+        border: Some(Some(SemanticColorRole::BorderSoft)),
+        elevation: Some(Some(ElevationRole::Surface)),
+        action_kind: Some(nana_ui::ButtonKind::Subtle),
+        title_max_lines: Some(3),
+        description_max_lines: Some(6),
+        indicator: Some(ToastIndicator::Glyph {
             size: 18.0,
             glyphs: ToastGlyphs {
                 info: tabler::INFO_CIRCLE,
@@ -268,10 +268,9 @@ pub(crate) fn build_lilia_theme_definition(
                 warning: tabler::ALERT_TRIANGLE,
                 danger: tabler::ALERT_CIRCLE,
             },
-        },
-        ..definition.components.toast.unwrap_or(ToastRecipe::DEFAULT)
-    };
-    definition = definition.with_toast(toast);
+        }),
+        ..Default::default()
+    });
     definition.effects.surface = match appearance {
         ThemeAppearance::Light => ShadowToken {
             color: SemanticColor::rgba8(28, 25, 21, 0.09),
@@ -362,6 +361,13 @@ mod tests {
             assert_eq!(selected.background, Some(SemanticColorRole::AccentSoft));
             assert_eq!(selected.border, None);
             assert_eq!(selected.foreground, SemanticColorRole::AccentOnSoft);
+            assert_eq!(
+                compiled.recipes().input().field.focus_border,
+                SemanticColorRole::BorderStrong
+            );
+            assert_eq!(compiled.recipes().toast().radius, RadiusTier::Xl);
+            assert_eq!(compiled.recipes().toast().control_radius, RadiusTier::Full);
+            assert_eq!(compiled.recipes().scrollbar().track, None);
 
             let (palette, _) = lilia_palette(appearance);
             assert!(

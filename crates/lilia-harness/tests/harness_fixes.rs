@@ -1895,7 +1895,7 @@ fn write_json_hook_command(
     }
     #[cfg(not(windows))]
     {
-        let _ = dir;
+        let _ = (dir, name);
         let escaped = json_body.replace('\'', "'\\''");
         (
             "sh".to_owned(),

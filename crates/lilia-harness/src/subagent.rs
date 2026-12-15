@@ -698,6 +698,31 @@ pub struct SubagentManager {
 
 type ActiveSessionSkillsMap = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
+struct ChildLoopParams<'a> {
+    subagent_id: &'a str,
+    child_session_id: &'a str,
+    parent_session_id: &'a str,
+    parent_turn_id: Option<&'a str>,
+    parent_call_id: Option<&'a str>,
+    defer_parent_persist: bool,
+    role: &'a str,
+    child_profile: &'a AgentRuntimeProfile,
+    child_system_instructions: &'a [String],
+    child_prompt: &'a str,
+    child_tools: &'a [AgentToolDescriptor],
+    child_tool_map: &'a BTreeMap<String, AgentToolDescriptor>,
+    child_permission_mode: AgentPermissionMode,
+    write_permitted: bool,
+    isolated_worktree: bool,
+    effective_budget: &'a DelegationBudget,
+    max_steps: u32,
+    model_name: &'a str,
+    provider_hint: Option<&'a str>,
+    reasoning_effort: ReasoningEffort,
+    cancel_flag: &'a Arc<AtomicBool>,
+    cancel_notify: &'a Arc<Notify>,
+}
+
 impl SubagentManager {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -800,10 +825,7 @@ impl SubagentManager {
         self
     }
 
-    pub fn with_permission_modes(
-        mut self,
-        permission_modes: Arc<PermissionModeRegistry>,
-    ) -> Self {
+    pub fn with_permission_modes(mut self, permission_modes: Arc<PermissionModeRegistry>) -> Self {
         self.permission_modes = Some(permission_modes);
         self
     }
@@ -1964,30 +1986,30 @@ impl SubagentManager {
 
         child_system_instructions.extend(self.parent_prefix_provider_injections(parent_session_id));
 
-        let (status, summary, mut output) = self.execute_child_loop(
-            &subagent_id,
-            &child_session_id,
+        let (status, summary, mut output) = self.execute_child_loop(ChildLoopParams {
+            subagent_id: &subagent_id,
+            child_session_id: &child_session_id,
             parent_session_id,
             parent_turn_id,
             parent_call_id,
             defer_parent_persist,
-            &role,
-            &child_profile,
-            &child_system_instructions,
-            &child_prompt,
-            &child_tools,
-            &child_tool_map,
+            role: &role,
+            child_profile: &child_profile,
+            child_system_instructions: &child_system_instructions,
+            child_prompt: &child_prompt,
+            child_tools: &child_tools,
+            child_tool_map: &child_tool_map,
             child_permission_mode,
             write_permitted,
             isolated_worktree,
-            &effective_budget,
+            effective_budget: &effective_budget,
             max_steps,
-            &model_name,
-            provider_hint.as_deref(),
-            parent_reasoning_effort,
-            &cancel_flag,
-            &cancel_notify,
-        );
+            model_name: &model_name,
+            provider_hint: provider_hint.as_deref(),
+            reasoning_effort: parent_reasoning_effort,
+            cancel_flag: &cancel_flag,
+            cancel_notify: &cancel_notify,
+        });
 
         let already_cancelled = cancel_flag.load(Ordering::SeqCst);
         let final_status = if already_cancelled {
@@ -2234,29 +2256,32 @@ impl SubagentManager {
 
     fn execute_child_loop(
         &self,
-        subagent_id: &str,
-        child_session_id: &str,
-        parent_session_id: &str,
-        parent_turn_id: Option<&str>,
-        parent_call_id: Option<&str>,
-        defer_parent_persist: bool,
-        role: &str,
-        child_profile: &AgentRuntimeProfile,
-        child_system_instructions: &[String],
-        child_prompt: &str,
-        child_tools: &[AgentToolDescriptor],
-        child_tool_map: &BTreeMap<String, AgentToolDescriptor>,
-        child_permission_mode: AgentPermissionMode,
-        write_permitted: bool,
-        isolated_worktree: bool,
-        effective_budget: &DelegationBudget,
-        max_steps: u32,
-        model_name: &str,
-        provider_hint: Option<&str>,
-        reasoning_effort: ReasoningEffort,
-        cancel_flag: &Arc<AtomicBool>,
-        cancel_notify: &Arc<Notify>,
+        params: ChildLoopParams<'_>,
     ) -> (SubAgentRunStatus, String, String) {
+        let ChildLoopParams {
+            subagent_id,
+            child_session_id,
+            parent_session_id,
+            parent_turn_id,
+            parent_call_id,
+            defer_parent_persist,
+            role,
+            child_profile,
+            child_system_instructions,
+            child_prompt,
+            child_tools,
+            child_tool_map,
+            child_permission_mode,
+            write_permitted,
+            isolated_worktree,
+            effective_budget,
+            max_steps,
+            model_name,
+            provider_hint,
+            reasoning_effort,
+            cancel_flag,
+            cancel_notify,
+        } = params;
         let turn_id = format!("turn-sub-{}", Uuid::new_v4());
         let mut messages: Vec<AgentMessage> = child_system_instructions
             .iter()

@@ -166,10 +166,8 @@ pub fn has_secret_in(service: &str, key: &str) -> PlatformResult<bool> {
         if let Err(err) = keyring::Entry::store_status() {
             return Err(PlatformError::transient("credential_read_failed", err));
         }
-        let spec = std::collections::HashMap::from([
-            ("service", trimmed_service),
-            ("user", trimmed_key),
-        ]);
+        let spec =
+            std::collections::HashMap::from([("service", trimmed_service), ("user", trimmed_key)]);
         match keyring_core::Entry::search(&spec) {
             Ok(entries) => Ok(!entries.is_empty()),
             Err(keyring::Error::NoEntry) => Ok(false),
@@ -298,16 +296,12 @@ mod tests {
         let _cleanup = SecretCleanupGuard(key.clone());
 
         assert!(!has_secret(&key));
-        assert_eq!(
-            has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &key).expect("has_secret_in"),
-            false
-        );
+        assert!(!has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &key).expect("has_secret_in"));
 
         store_secret(&key, "initial-secret").expect("store initial secret");
         assert!(has_secret(&key));
-        assert_eq!(
-            has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &key).expect("has_secret_in after store"),
-            true
+        assert!(
+            has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &key).expect("has_secret_in after store")
         );
 
         store_secret(&key, "updated-secret").expect("overwrite secret");
@@ -366,10 +360,7 @@ mod tests {
         );
 
         assert!(has_secret(&key));
-        assert_eq!(
-            has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &key).expect("metadata check"),
-            true
-        );
+        assert!(has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &key).expect("metadata check"));
 
         let err = store_secret(&key, "replaced-by-lilia")
             .expect_err("cross-binary overwrite must fail fast with owner mismatch");

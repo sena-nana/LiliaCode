@@ -1534,7 +1534,7 @@ pub fn local_timezone_offset_secs(unix_secs: i64) -> i32 {
         unsafe extern "C" {
             fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
         }
-        let Ok(time_val) = c_long::try_from(unix_secs) else {
+        let Some(time_val) = c_long::try_from(unix_secs).ok() else {
             return 0;
         };
         let mut tm = Tm {

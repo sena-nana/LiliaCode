@@ -1365,9 +1365,7 @@ mod platform {
                     let Ok(mut guard) = self.child.lock() else {
                         return None;
                     };
-                    let Some(child) = guard.as_mut() else {
-                        return None;
-                    };
+                    let child = guard.as_mut()?;
                     match child.try_wait() {
                         Ok(Some(status)) => {
                             let code = status.code();

@@ -29,8 +29,8 @@ use nana_ui::{ButtonKind, KeyInput, KeyState};
 
 use crate::messages::{DesktopMessage, ShellMsg, TerminalBrowserMsg};
 use crate::panels::{
-    PANEL_INSET_X, centered_empty_slot, horizontal_scroll_strip, nowrap_text, panel_toolbar,
-    single_line_segmented, surface_item_card,
+    PANEL_INSET_X, centered_empty_slot, compact_single_line_segmented, horizontal_scroll_strip,
+    nowrap_text, panel_toolbar, surface_item_card,
 };
 use crate::store::{
     PtyDetectedLinkRowStoreFields, PtyTabRowStoreFields, ShellStoreStoreFields,
@@ -292,7 +292,7 @@ pub fn build_terminal_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let theme = theme_signal();
     let selected_terminal_text = signal(String::new());
     let subtab_bar = widget(panel_toolbar("终端工具栏")).children((
-        single_line_segmented("终端视图").children((
+        compact_single_line_segmented("终端视图").children((
             bind_target(
                 segmented_option("交互终端")
                     .selected(move || tools.terminal().terminal_subtab().get() != "agent")

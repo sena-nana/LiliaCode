@@ -85,23 +85,31 @@ pub(super) fn build_workspace_content_search_pane(
         )
         .children((
             bind_target(
-                widget(Chip::new("Aa 区分大小写").size(ControlSize::Small))
-                    .selected(move || tools.files().workspace_search_case_sensitive().get())
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::from(
-                            CodingMsg::ToggleWorkspaceSearchCaseSensitive,
-                        ));
-                    }),
+                widget(
+                    Chip::new("Aa 区分大小写")
+                        .size(ControlSize::Small)
+                        .accessible_name("区分大小写"),
+                )
+                .selected(move || tools.files().workspace_search_case_sensitive().get())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        CodingMsg::ToggleWorkspaceSearchCaseSensitive,
+                    ));
+                }),
                 target_ids::FILES_SEARCH_CASE_TOGGLE,
             ),
             bind_target(
-                widget(Chip::new(".* 正则").size(ControlSize::Small))
-                    .selected(move || tools.files().workspace_search_use_regex().get())
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::from(
-                            CodingMsg::ToggleWorkspaceSearchUseRegex,
-                        ));
-                    }),
+                widget(
+                    Chip::new(".* 正则")
+                        .size(ControlSize::Small)
+                        .accessible_name("使用正则表达式"),
+                )
+                .selected(move || tools.files().workspace_search_use_regex().get())
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        CodingMsg::ToggleWorkspaceSearchUseRegex,
+                    ));
+                }),
                 target_ids::FILES_SEARCH_REGEX_TOGGLE,
             ),
             widget(

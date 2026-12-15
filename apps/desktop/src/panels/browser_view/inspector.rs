@@ -14,7 +14,7 @@ pub(super) fn build_active_details_section(store: Store<WorkbenchStore>) -> impl
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
-                single_line_segmented("浏览器检查器").children((
+                compact_single_line_segmented("浏览器检查器").children((
                     bind_target(
                         segmented_option("页面详情")
                             .selected(move || {

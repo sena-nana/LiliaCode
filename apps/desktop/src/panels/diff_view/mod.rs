@@ -23,7 +23,9 @@ use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken
 use nana_ui::{ButtonKind, SplitAxis};
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
-use crate::panels::{PANEL_INSET_X, panel_toolbar, single_line_segmented, surface_item_card};
+use crate::panels::{
+    PANEL_INSET_X, compact_single_line_segmented, panel_toolbar, surface_item_card,
+};
 use crate::store::{
     DiffFileRow, DiffHunkRow, GitBranchDetailRowStoreFields, GitConflictEntryRowStoreFields,
     GitLogEntryRowStoreFields, GitRemoteBranchRowStoreFields, GitStashEntryRowStoreFields,
@@ -161,7 +163,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 tab.is_empty() || tab == "changes"
             },
             move || {
-                single_line_segmented("代码变更视图").children((
+                compact_single_line_segmented("代码变更视图").children((
                     bind_target(
                         segmented_option("未暂存")
                             .selected(move || !tools.git().diff_view_staged().get())

@@ -2,14 +2,14 @@ use std::sync::Arc;
 
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    EntityRef, IntoView, Store, StorePath, button, callout, dynamic, segmented_option, when,
-    widget,
+    AnyView, EntityRef, IntoView, Store, StorePath, button, callout, dynamic, segmented_option,
+    when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, Checkbox, ControlSize, Dialog, DialogToggled, DiffHunk,
-    DiffLayout, DiffReviewActions, DiffView, IconButton, JustifySpec, LengthSpec, MarkdownBlock,
-    NativeMarkdown, NodeStyle, ScrollAxes, ScrollView, SegmentedOptionChosen, SemanticColorRole,
-    Spinner, Stack, StatusTone, Text, TextChanged, TextInput, ToggleChanged, WhiteSpaceSpec,
+    Activate, AlignSpec, Button, Checkbox, ControlSize, DiagramView, Dialog, DialogToggled,
+    DiffHunk, DiffLayout, DiffReviewActions, DiffView, IconButton, JustifySpec, LengthSpec,
+    NodeStyle, ScrollAxes, ScrollView, SegmentedOptionChosen, SemanticColorRole, Spinner, Stack,
+    StatusTone, Text, TextChanged, TextInput, ToggleChanged, WhiteSpaceSpec,
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TypeRole, type_scale};
 use nana_ui::{ButtonKind, DialogSize};
@@ -27,44 +27,65 @@ const CHECKPOINT_SUMMARY_MAX_HEIGHT_PX: f32 = 360.0;
 const DIAGRAM_DIALOG_MAX_HEIGHT_PX: f32 = 560.0;
 const DIAGRAM_DIALOG_MIN_HEIGHT_PX: f32 = 160.0;
 
+fn build_mermaid_diagram_content(source: &str, label: &'static str) -> AnyView {
+    if source.trim().is_empty() {
+        return ().into_any();
+    }
+    let mut diagram_style = NodeStyle::default();
+    {
+        let layout = diagram_style.layout_mut();
+        layout.width = Some(LengthSpec::Fill);
+        layout.min_width = Some(LengthSpec::Px(0.0));
+    }
+    match DiagramView::mermaid(source) {
+        Ok(diagram) => widget(diagram.label(label).style(diagram_style)).into_any(),
+        Err(err) => {
+            let mut raw_text = Text::new(source.to_owned())
+                .role(TypeRole::Meta)
+                .color(SemanticColorRole::Muted);
+            {
+                let layout = raw_text.style.layout_mut();
+                layout.width = Some(LengthSpec::Fill);
+                layout.white_space = WhiteSpaceSpec::PreWrap;
+            }
+            widget(
+                Stack::column(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .width(LengthSpec::Fill)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                callout(
+                    tabler::ALERT_TRIANGLE,
+                    StatusTone::Warning,
+                    format!("无法解析 Mermaid 图表：{err}"),
+                ),
+                widget(raw_text),
+            ))
+            .into_any()
+        }
+    }
+}
+
 pub(super) fn build_markdown_diagram_dialog(
     store: Store<WorkbenchStore>,
     dialog_ref: EntityRef<Dialog>,
 ) -> impl IntoView {
     let conv_store = store.conversation();
-    let markdown_diagram_body = {
-        let mut md_style = NodeStyle::default();
-        {
-            let layout = md_style.layout_mut();
-            layout.width = Some(LengthSpec::Fill);
-            layout.min_width = Some(LengthSpec::Px(0.0));
-        }
-        let mut last_mermaid = String::new();
-        widget(
-            ScrollView::new(ScrollAxes::Both)
-                .label("图表预览")
-                .with_layout(|layout| {
-                    layout.width = Some(LengthSpec::Fill);
-                    layout.max_height = Some(LengthSpec::Px(DIAGRAM_DIALOG_MAX_HEIGHT_PX));
-                    layout.min_width = Some(LengthSpec::Px(0.0));
-                    layout.min_height = Some(LengthSpec::Px(DIAGRAM_DIALOG_MIN_HEIGHT_PX));
-                }),
-        )
-        .children(
-            widget(NativeMarkdown::new().style(md_style)).bind(move |md| {
-                let next = conv_store.overlays().markdown_lightbox_mermaid().get();
-                if next != last_mermaid {
-                    *md = if next.trim().is_empty() {
-                        NativeMarkdown::new().style(md.style.clone())
-                    } else {
-                        NativeMarkdown::from_blocks([MarkdownBlock::Mermaid(next.clone())])
-                            .style(md.style.clone())
-                    };
-                    last_mermaid = next;
-                }
+    let markdown_diagram_body = widget(
+        ScrollView::new(ScrollAxes::Both)
+            .label("图表预览")
+            .with_layout(|layout| {
+                layout.width = Some(LengthSpec::Fill);
+                layout.max_height = Some(LengthSpec::Px(DIAGRAM_DIALOG_MAX_HEIGHT_PX));
+                layout.min_width = Some(LengthSpec::Px(0.0));
+                layout.min_height = Some(LengthSpec::Px(DIAGRAM_DIALOG_MIN_HEIGHT_PX));
             }),
-        )
-    };
+    )
+    .children(dynamic(
+        move || conv_store.overlays().markdown_lightbox_mermaid().get(),
+        |source| build_mermaid_diagram_content(source, "图表预览"),
+    ));
 
     target_ids::bind_target(
         widget(Dialog::new("图表预览").size(DialogSize::Wide))
@@ -515,13 +536,7 @@ pub(super) fn build_artifact_preview_dialog(
         },
         move |(kind, source)| {
             if kind == "mermaid" {
-                let mut md_style = NodeStyle::default();
-                md_style.layout_mut().width = Some(LengthSpec::Fill);
-                widget(
-                    NativeMarkdown::from_blocks([MarkdownBlock::Mermaid(source.clone())])
-                        .style(md_style),
-                )
-                .into_any()
+                build_mermaid_diagram_content(source, "产物预览内容")
             } else {
                 ().into_any()
             }
@@ -657,9 +672,9 @@ pub(super) fn build_workspace_settings_dialog(
             .on_cx(move |_, _: &Activate, cx| {
                 let pid = shell.workspace_settings_project_id().get_untracked();
                 if !pid.is_empty() {
-                    cx.dispatch_program_all(DesktopMessage::from(
-                        ShellMsg::OpenProjectDirectory(pid),
-                    ));
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::OpenProjectDirectory(
+                        pid,
+                    )));
                 }
             }),
             target_ids::WORKSPACE_SETTINGS_OPEN_DIR,
@@ -694,7 +709,9 @@ pub(super) fn build_workspace_settings_dialog(
                 let key_act = mode_key.to_owned();
                 seg.add(target_ids::bind_target(
                     segmented_option(label)
-                        .selected(move || shell.workspace_settings_permission_mode().get() == key_sel)
+                        .selected(move || {
+                            shell.workspace_settings_permission_mode().get() == key_sel
+                        })
                         .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
                             cx.dispatch_program_all(DesktopMessage::from(
                                 ShellMsg::SetWorkspaceSettingsPermissionMode(key_act.clone()),
@@ -720,7 +737,9 @@ pub(super) fn build_workspace_settings_dialog(
                 let key_act = effort_key.to_owned();
                 seg.add(target_ids::bind_target(
                     segmented_option(label)
-                        .selected(move || shell.workspace_settings_reasoning_effort().get() == key_sel)
+                        .selected(move || {
+                            shell.workspace_settings_reasoning_effort().get() == key_sel
+                        })
                         .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
                             cx.dispatch_program_all(DesktopMessage::from(
                                 ShellMsg::SetWorkspaceSettingsReasoningEffort(key_act.clone()),
@@ -736,9 +755,9 @@ pub(super) fn build_workspace_settings_dialog(
         widget(Checkbox::new("新对话默认开启计划模式", false))
             .checked(move || shell.workspace_settings_plan_mode().get())
             .on_cx(|_, ev: &ToggleChanged, cx| {
-                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::SetWorkspaceSettingsPlanMode(
-                    ev.checked,
-                )));
+                cx.dispatch_program_all(DesktopMessage::from(
+                    ShellMsg::SetWorkspaceSettingsPlanMode(ev.checked),
+                ));
             }),
         target_ids::WORKSPACE_SETTINGS_PLAN_MODE,
     );
@@ -801,23 +820,23 @@ pub(super) fn build_workspace_settings_dialog(
                 )
                 .children((
                     target_ids::bind_target(
-                        button("取消").kind(ButtonKind::Ghost).on_cx(
-                            |_, _: &Activate, cx| {
+                        button("取消")
+                            .kind(ButtonKind::Ghost)
+                            .on_cx(|_, _: &Activate, cx| {
                                 cx.dispatch_program_all(DesktopMessage::from(
                                     ShellMsg::CloseWorkspaceSettings,
                                 ));
-                            },
-                        ),
+                            }),
                         target_ids::WORKSPACE_SETTINGS_CANCEL,
                     ),
                     target_ids::bind_target(
-                        button("保存").kind(ButtonKind::Primary).on_cx(
-                            |_, _: &Activate, cx| {
+                        button("保存")
+                            .kind(ButtonKind::Primary)
+                            .on_cx(|_, _: &Activate, cx| {
                                 cx.dispatch_program_all(DesktopMessage::from(
                                     ShellMsg::SaveWorkspaceSettings,
                                 ));
-                            },
-                        ),
+                            }),
                         target_ids::WORKSPACE_SETTINGS_SAVE,
                     ),
                 )),

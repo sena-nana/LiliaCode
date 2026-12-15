@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -882,9 +884,7 @@ impl StreamableHttpTransport {
             .get(&endpoint)
             .headers(headers)
             .send()
-            .map_err(|err| {
-                McpError::Transport(format!("HTTP GET `{endpoint}` failed: {err}"))
-            })?;
+            .map_err(|err| McpError::Transport(format!("HTTP GET `{endpoint}` failed: {err}")))?;
         self.capture_session_header(response.headers());
         let status = response.status();
         if !status.is_success() {
@@ -1073,8 +1073,7 @@ impl StreamableHttpTransport {
                 map.remove(&id);
             }
             if content_type.contains("text/event-stream") {
-                let parsed =
-                    parse_sse_jsonrpc_response_with_events(&body, id, Some(&self.events))?;
+                let parsed = parse_sse_jsonrpc_response_with_events(&body, id, Some(&self.events))?;
                 return unwrap_jsonrpc_response(parsed);
             }
             let parsed: JsonRpcResponse = serde_json::from_str(&body).map_err(|err| {
@@ -1333,7 +1332,9 @@ impl McpTransport for StreamableHttpTransport {
             .json(&payload)
             .send()
             .map_err(|err| {
-                McpError::Transport(format!("HTTP response POST failed on `{target_url}`: {err}"))
+                McpError::Transport(format!(
+                    "HTTP response POST failed on `{target_url}`: {err}"
+                ))
             })?;
         let status = response.status();
         if !status.is_success() {
