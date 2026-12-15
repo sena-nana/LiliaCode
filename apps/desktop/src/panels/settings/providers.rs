@@ -616,13 +616,33 @@ fn build_provider_models_section(store: Store<WorkbenchStore>) -> AnyView {
                 target_ids::SETTINGS_PROVIDER_MODEL_DEFAULT_PREFIX,
                 model_id
             );
+            let default_limits = lilia_harness::resolve_model_limits(
+                Some(&model_id),
+                None,
+                None,
+                None,
+            );
+            let context_placeholder = if default_limits.context_source
+                == lilia_harness::ModelLimitSource::BuiltinSpec
+            {
+                format!(
+                    "内置 {}",
+                    crate::panels::status_bar::format_compact_tokens(default_limits.context_window)
+                )
+            } else {
+                String::from("默认 128k")
+            };
+            let output_placeholder = format!(
+                "默认 {}",
+                crate::panels::status_bar::format_compact_tokens(default_limits.max_output_tokens)
+            );
             let context_input = dynamic(
                 move || row.enabled().get(),
                 move |enabled| {
                     if *enabled {
                         bind_target_dynamic(
                             text_input()
-                                .placeholder("默认")
+                                .placeholder(context_placeholder.clone())
                                 .model(row.context_window())
                                 .bind(move |inp| {
                                     inp.invalid =
@@ -642,7 +662,7 @@ fn build_provider_models_section(store: Store<WorkbenchStore>) -> AnyView {
                     if *enabled {
                         bind_target_dynamic(
                             text_input()
-                                .placeholder("默认")
+                                .placeholder(output_placeholder.clone())
                                 .model(row.max_output())
                                 .bind(move |inp| {
                                     inp.invalid =

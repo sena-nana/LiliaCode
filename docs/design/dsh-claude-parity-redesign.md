@@ -68,3 +68,10 @@
 - **按模型的词元上限**：`LiliaProviderProfile.model_limits` 以模型 id 为键保存 `context_window` 与 `max_output_tokens`（对应 `dsh` 的 `contextWindow` / `maxTokens`）。只保留已启用模型且大于 0 的值；未设置时回落到内置模型表。
 - **解析优先级**：上下文窗口为「模型上限 → 服务级 `context_window_override`（旧字段，仅兼容读取）→ 内置模型表」；最大输出为「任务级覆盖 → 模型上限 → 适配器默认」，经请求元数据 `max_output_tokens` 下发。
 - **旧数据迁移**：编辑仍带服务级 `context_window_override` 的服务时，把该值填入各启用模型的上下文窗口，保存后服务级字段清空；未编辑的旧文件继续按回落规则生效，不做自动改写。
+- **`/models` 元数据发现与真实上下文锚点**：获取模型列表时同步解析 `context_window`/`context_length`/`max_model_len`/`inputTokenLimit` 与 `max_output_tokens`/`max_completion_tokens`/`outputTokenLimit` 并回填未手填项；适配器层在每个模型步骤完成时记录单步真实输入词元锚点（`StepContextAnchor`），避免多步工具调用累加 `Usage.input_tokens` 虚高上下文占用，并据此即时同步状态栏与 Mutsuki `ModelCapability`。
+
+## 5. 双层自动上下文压缩
+
+- **动态预算模型（`ContextBudgetPlan`）**：由 `resolve_model_limits` 解析出的 `(context_window, max_output_tokens)` 动态计算 `output_reserve`、`effective_input_budget`、`auto_compact_threshold`、`intra_turn_guard_threshold` 与 `tail_token_budget`，不再硬编码固定 `128k` 或单一比例。
+- **Layer 1（持久化换会话压缩）**：在回合启动前、`Stop` Hook 续跑前、以及溢出安全恢复路径统一经 `LiliaTaskBridge` 检查预测占用并触发 Durable 换会话压缩（生成 `sess-compact-*` 并迁移 checkpoint/skills，保留原始会话；已提交副作用的回合仅做总结续跑、不回滚重放）；尾部按 `tail_token_budget` 动态保留，支持单轮单条超大工具输出压缩，摘要输入预算随模型窗口自适应缩放。
+- **Layer 2（回合内非破坏微压缩）**：在 `DenialReasonRewritingAdapter` 请求发送前检查当前单步请求体积，仅当逼近 `intra_turn_guard_threshold` 时对更早步骤的大体积 `Tool` 正文做内存级紧凑裁剪（严格保留最近工具轮次、原始 `tool_call_id` 配对与完整持久历史），防止单回合多步工具执行中途溢出。

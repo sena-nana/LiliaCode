@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
@@ -47,7 +47,7 @@ use mutsuki_agent_contracts::{
     AGENT_RUN_PROTOCOL, AGENT_TOOL_EXECUTE_PROTOCOL, AgentContentPart, AgentError, AgentEvent,
     AgentEventEnvelope, AgentEventMeta, AgentMessage, AgentMessageContextInjection,
     AgentModelGenerateRequest, AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult,
-    AgentRuntimeProfile, AgentSession, AgentSessionAppendRequest, AgentSessionCreateRequest,
+    AgentRunStatus, AgentRuntimeProfile, AgentSession, AgentSessionAppendRequest, AgentSessionCreateRequest,
     AgentSessionForkRequest, AgentSessionGetRequest, AgentToolDescriptor, AgentToolExecuteRequest,
     AgentToolExecuteResult, AgentToolListRequest, AgentToolResultMetadata, AgentWireError,
     ApprovalDenialPolicy, CredentialRef, InteractionRequest, InteractionResolution,
@@ -77,6 +77,10 @@ use crate::checkpoint::{
     CheckpointRestorePreview, CheckpointRestoreResult, StagedFileSnapshot,
     WorkspaceCheckpointStore, WorkspaceCheckpointSummary, WorkspaceExecSnapshot,
 };
+use crate::compact::{
+    ContextBudgetPlan, estimate_messages_tokens, estimate_prompt_overhead_tokens,
+    micro_compact_request_messages,
+};
 use crate::context_cache::LiliaContextPrefixOrder;
 use crate::memory_service::{
     MEMORY_CONTEXT_PROVIDER_ID, MemoryService, memory_context_plugin_with_queries,
@@ -90,6 +94,9 @@ use crate::permission_mode::{
 use crate::plan_mode::{
     PLAN_PROFILE_SUFFIX, PlanModeRegistry, is_mutating_tool_blocked_in_plan_mode,
     submit_plan_tool_descriptor,
+};
+use crate::pricing::{
+    ResolvedModelLimits, input_tokens_exclude_cache_for_protocol, resolve_model_limits,
 };
 use crate::prompt_engine::{
     PromptAssemblyInspection, PromptAssemblyInspectionInput, ResolvedPromptTarget,
@@ -655,6 +662,7 @@ struct TaskSessionBindingSnapshot {
 pub struct TaskSessionTracker {
     state: RwLock<TaskSessionBindingSnapshot>,
     known_sessions: RwLock<BTreeSet<String>>,
+    status_notes: Mutex<VecDeque<String>>,
 }
 
 impl TaskSessionTracker {
@@ -668,7 +676,28 @@ impl TaskSessionTracker {
                 baseline_after_seq,
             }),
             known_sessions: RwLock::new(known),
+            status_notes: Mutex::new(VecDeque::new()),
         }
+    }
+
+    pub fn push_status_note(&self, note: impl Into<String>) {
+        let text = note.into();
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.status_notes.lock() {
+            if guard.len() >= 32 {
+                guard.pop_front();
+            }
+            guard.push_back(text);
+        }
+    }
+
+    pub fn drain_status_notes(&self) -> Vec<String> {
+        let Ok(mut guard) = self.status_notes.lock() else {
+            return Vec::new();
+        };
+        guard.drain(..).collect()
     }
 
     fn record_session(&self, session_id: &str, baseline_after_seq: u64) {
@@ -756,6 +785,25 @@ impl TaskLiveStreamHub {
             );
         }
     }
+
+    fn push_status_note(&self, task_id: &str, note: impl Into<String>) {
+        let tracker = self
+            .trackers
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(task_id).cloned());
+        if let Some(tracker) = tracker {
+            tracker.push_status_note(note);
+        }
+    }
+}
+
+/// Real per-request input token anchor captured from the latest completed model step in a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepContextAnchor {
+    pub input_tokens: u64,
+    pub model_message_count: usize,
+    pub session_message_count: Option<usize>,
 }
 
 pub struct TaskDurableStream {
@@ -1239,8 +1287,9 @@ pub struct LiliaAgentEngine {
     provider_remote_flags: Arc<Mutex<BTreeMap<String, bool>>>,
     provider_protocols: Arc<Mutex<BTreeMap<String, String>>>,
     prompt_resolver: Arc<PromptResolver>,
-    provider_context_windows: Mutex<BTreeMap<String, u64>>,
-    provider_model_limits: Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>,
+    provider_context_windows: Arc<Mutex<BTreeMap<String, u64>>>,
+    provider_model_limits: Arc<Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>>,
+    session_context_anchors: Arc<Mutex<HashMap<String, StepContextAnchor>>>,
     provider_proxies: Mutex<BTreeMap<String, String>>,
     provider_bridges: Mutex<BTreeMap<String, Arc<LocalProxyBridge>>>,
     retired_bridges: Mutex<Vec<Arc<LocalProxyBridge>>>,
@@ -1598,6 +1647,8 @@ impl LiliaAgentEngine {
         let mut initial_provider_bridges = BTreeMap::new();
         let pending_denial_reasons: Arc<Mutex<HashMap<(String, String), String>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let session_context_anchors: Arc<Mutex<HashMap<String, StepContextAnchor>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         for provider_cfg in &config.providers {
             let (pid, model_opt, _) = provider_meta(provider_cfg);
             initial_provider_remote_flags
@@ -1616,20 +1667,29 @@ impl LiliaAgentEngine {
             if let Some(proxy) = proxy_opt {
                 initial_provider_proxies.insert(pid.clone(), proxy);
             }
-            let (provider, bridge_opt) = build_model_provider(
-                provider_cfg,
-                &prompt_tools,
-                Arc::clone(&pending_denial_reasons),
-            )?;
-            if let Some(bridge) = bridge_opt {
-                initial_provider_bridges.insert(pid, bridge);
-            }
-            bundle.model.register(provider);
         }
 
         let provider_models = Arc::new(Mutex::new(initial_provider_models));
         let provider_remote_flags = Arc::new(Mutex::new(initial_provider_remote_flags));
         let provider_protocols = Arc::new(Mutex::new(initial_provider_protocols));
+        let provider_context_windows = Arc::new(Mutex::new(initial_provider_context_windows));
+        let provider_model_limits = Arc::new(Mutex::new(initial_provider_model_limits));
+        let adapter_middleware = AdapterMiddlewareContext {
+            denial_reasons: Arc::clone(&pending_denial_reasons),
+            session_context_anchors: Arc::clone(&session_context_anchors),
+            provider_protocols: Arc::clone(&provider_protocols),
+            provider_context_windows: Arc::clone(&provider_context_windows),
+            provider_model_limits: Arc::clone(&provider_model_limits),
+        };
+        for provider_cfg in &config.providers {
+            let (pid, _, _) = provider_meta(provider_cfg);
+            let (provider, bridge_opt) =
+                build_model_provider(provider_cfg, &prompt_tools, adapter_middleware.clone())?;
+            if let Some(bridge) = bridge_opt {
+                initial_provider_bridges.insert(pid, bridge);
+            }
+            bundle.model.register(provider);
+        }
         let prompt_resolver = Arc::new(PromptResolver {
             model: bundle.model.clone(),
             profile_prompt_meta: Arc::clone(&profile_prompt_meta),
@@ -2281,8 +2341,9 @@ impl LiliaAgentEngine {
             provider_remote_flags,
             provider_protocols,
             prompt_resolver,
-            provider_context_windows: Mutex::new(initial_provider_context_windows),
-            provider_model_limits: Mutex::new(initial_provider_model_limits),
+            provider_context_windows,
+            provider_model_limits,
+            session_context_anchors,
             provider_proxies: Mutex::new(initial_provider_proxies),
             provider_bridges: Mutex::new(initial_provider_bridges),
             retired_bridges: Mutex::new(Vec::new()),
@@ -2649,11 +2710,11 @@ impl LiliaAgentEngine {
         &self.task_overrides
     }
 
-    pub fn effective_context_window_for_provider(
+    pub fn resolve_model_limits_for_provider(
         &self,
         provider_id: Option<&str>,
         model_id: Option<&str>,
-    ) -> u64 {
+    ) -> ResolvedModelLimits {
         let resolved_provider = provider_id
             .map(str::trim)
             .filter(|id| !id.is_empty())
@@ -2672,33 +2733,67 @@ impl LiliaAgentEngine {
                 })
             })
             .or_else(|| self.active_default_model());
-        let override_tokens = self
-            .context_window_override_for(resolved_provider.as_deref(), resolved_model.as_deref());
-        crate::pricing::effective_context_window(resolved_model.as_deref(), override_tokens)
+        let (limits, _) = resolve_limits_and_protocol_from_maps(
+            &self.provider_protocols,
+            &self.provider_context_windows,
+            &self.provider_model_limits,
+            resolved_provider.as_deref(),
+            resolved_model.as_deref(),
+        );
+        limits
     }
 
-    fn model_limits_for(&self, provider_id: &str, model_id: &str) -> Option<LiliaModelLimits> {
-        self.provider_model_limits
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(provider_id.trim())?.get(model_id.trim()).copied())
-    }
-
-    fn context_window_override_for(
+    pub fn effective_context_window_for_provider(
         &self,
         provider_id: Option<&str>,
         model_id: Option<&str>,
-    ) -> Option<u64> {
-        let provider_id = provider_id?;
-        model_id
-            .and_then(|model| self.model_limits_for(provider_id, model))
-            .and_then(|limits| limits.context_window)
-            .or_else(|| {
-                self.provider_context_windows
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.get(provider_id.trim()).copied())
-            })
+    ) -> u64 {
+        self.resolve_model_limits_for_provider(provider_id, model_id)
+            .context_window
+    }
+
+    pub fn context_budget_plan_for_provider(
+        &self,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> ContextBudgetPlan {
+        let limits = self.resolve_model_limits_for_provider(provider_id, model_id);
+        ContextBudgetPlan::for_limits(limits.context_window, limits.max_output_tokens)
+    }
+
+    pub fn session_context_anchor(&self, session_id: &str) -> Option<StepContextAnchor> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.session_context_anchors
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(trimmed).copied())
+    }
+
+    pub fn record_session_context_anchor(&self, session_id: &str, anchor: StepContextAnchor) {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() || anchor.input_tokens == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.session_context_anchors.lock() {
+            guard.insert(trimmed.to_owned(), anchor);
+        }
+    }
+
+    pub fn clear_session_context_anchor(&self, session_id: &str) {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.session_context_anchors.lock() {
+            guard.remove(trimmed);
+        }
+    }
+
+    fn model_limits_for(&self, provider_id: &str, model_id: &str) -> Option<LiliaModelLimits> {
+        lookup_provider_model_limits(&self.provider_model_limits, provider_id, model_id)
     }
 
     pub fn model_max_output_tokens(
@@ -2976,8 +3071,15 @@ impl LiliaAgentEngine {
         let protocol_hint = provider_protocol_hint(&cfg);
         let (_, _, proxy_opt, _, cw_opt, limits) = unwrap_provider_options(&cfg);
         let tools = public_ordered_tools(&self.bundle.tools);
+        let adapter_middleware = AdapterMiddlewareContext {
+            denial_reasons: Arc::clone(&self.pending_denial_reasons),
+            session_context_anchors: Arc::clone(&self.session_context_anchors),
+            provider_protocols: Arc::clone(&self.provider_protocols),
+            provider_context_windows: Arc::clone(&self.provider_context_windows),
+            provider_model_limits: Arc::clone(&self.provider_model_limits),
+        };
         let (provider, bridge_opt) =
-            build_model_provider(&cfg, &tools, Arc::clone(&self.pending_denial_reasons))?;
+            build_model_provider(&cfg, &tools, adapter_middleware)?;
         self.bundle.model.register(provider);
         if let Ok(mut guard) = self.provider_protocols.lock() {
             guard.insert(provider_id.clone(), protocol_hint);
@@ -3159,6 +3261,14 @@ impl LiliaAgentEngine {
     ) {
         self.task_stream_hub
             .record_binding(task_id.as_str(), session_id, baseline_after_seq);
+    }
+
+    pub fn push_task_status_note(
+        &self,
+        task_id: &lilia_contracts::TaskId,
+        note: impl Into<String>,
+    ) {
+        self.task_stream_hub.push_status_note(task_id.as_str(), note);
     }
 
     pub fn subscribe_task_stream(
@@ -3438,11 +3548,11 @@ impl LiliaAgentEngine {
             return Err(HarnessError::Runtime("agent turn timed out".into()));
         };
 
-        match outcome {
+        let parsed = match outcome {
             TaskOutcome::Completed {
                 output: Some(output),
                 ..
-            } => Ok(serde_json::from_value(output)?),
+            } => serde_json::from_value::<AgentRunResult>(output).map_err(HarnessError::from),
             TaskOutcome::Completed { output: None, .. } => Err(HarnessError::Agent(
                 "agent turn completed without an output payload".into(),
             )),
@@ -3485,6 +3595,32 @@ impl LiliaAgentEngine {
             other => Err(HarnessError::Agent(format!(
                 "agent turn did not complete: {other:?}"
             ))),
+        };
+        if let Ok(ref result) = parsed
+            && let Some(sid) = session_id_for_cancel.as_deref()
+        {
+            self.finalize_turn_session_anchor(sid, &result.status);
+        }
+        parsed
+    }
+
+    fn finalize_turn_session_anchor(&self, session_id: &str, status: &AgentRunStatus) {
+        let Ok(session) = self.get_session(session_id) else {
+            return;
+        };
+        let mut covered = session.messages.len();
+        if *status == AgentRunStatus::Completed
+            && session
+                .messages
+                .last()
+                .is_some_and(|m| m.role == AgentRole::Assistant)
+        {
+            covered = covered.saturating_sub(1);
+        }
+        if let Ok(mut guard) = self.session_context_anchors.lock()
+            && let Some(anchor) = guard.get_mut(session_id)
+        {
+            anchor.session_message_count = Some(covered);
         }
     }
 
@@ -4251,30 +4387,57 @@ impl LiliaAgentEngine {
         session_id: &str,
         model_override: Option<&str>,
     ) -> Result<LiliaTrajectoryView, HarnessError> {
+        self.trajectory_for_task_target(session_id, None, model_override)
+    }
+
+    pub fn trajectory_for_task_target(
+        &self,
+        session_id: &str,
+        provider_override: Option<&str>,
+        model_override: Option<&str>,
+    ) -> Result<LiliaTrajectoryView, HarnessError> {
         let session = self.get_session(session_id)?;
-        let provider_id = self.effective_provider_for_profile(&session.profile_id);
-        let protocol_family = provider_id.as_ref().and_then(|pid| {
-            self.provider_protocols
-                .lock()
-                .ok()
-                .and_then(|guard| guard.get(pid).cloned())
-        });
-        let model_id = model_override
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| self.effective_model_for_profile(&session.profile_id));
-        let cw_override =
-            self.context_window_override_for(provider_id.as_deref(), model_id.as_deref());
+        let (provider_id, model_id) = self.prompt_resolver.resolve_effective_provider_and_model(
+            &session.profile_id,
+            None,
+            provider_override,
+            model_override,
+        );
+        let (limits, protocol_family) = resolve_limits_and_protocol_from_maps(
+            &self.provider_protocols,
+            &self.provider_context_windows,
+            &self.provider_model_limits,
+            provider_id.as_deref(),
+            model_id.as_deref(),
+        );
+        let anchor_tokens = self
+            .session_context_anchor(&session.session_id)
+            .map(|anchor| {
+                if let Some(covered) = anchor.session_message_count {
+                    if covered < session.messages.len() {
+                        anchor
+                            .input_tokens
+                            .saturating_add(estimate_messages_tokens(&session.messages[covered..]))
+                    } else {
+                        anchor.input_tokens
+                    }
+                } else {
+                    anchor.input_tokens
+                }
+            });
+        let transcript_est = (!session.messages.is_empty())
+            .then(|| estimate_messages_tokens(&session.messages));
 
         let (sub_usage, sub_cost) =
             self.aggregate_subagent_telemetry(&session, model_id.as_deref());
-        Ok(LiliaTrajectoryView::from_events_with_protocol_telemetry(
+        Ok(LiliaTrajectoryView::from_events_with_context_telemetry(
             &session.session_id,
             &session.events,
             model_id.as_deref(),
             protocol_family.as_deref(),
-            cw_override,
+            limits,
+            anchor_tokens,
+            transcript_est,
             sub_usage,
             sub_cost,
         ))
@@ -4580,18 +4743,37 @@ impl LiliaAgentEngine {
         prompt: &str,
         model_override: Option<&str>,
     ) -> Result<String, HarnessError> {
+        self.summarize_messages_with_target_for_session(
+            session_id,
+            profile_id,
+            prompt,
+            None,
+            model_override,
+            None,
+        )
+    }
+
+    pub fn summarize_messages_with_target_for_session(
+        &self,
+        session_id: Option<&str>,
+        profile_id: &str,
+        prompt: &str,
+        provider_override: Option<&str>,
+        model_override: Option<&str>,
+        max_output_tokens: Option<u64>,
+    ) -> Result<String, HarnessError> {
         let cancel_target = session_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|sid| (sid.to_owned(), self.session_cancel_generation(sid)));
-        let provider_hint = self.effective_provider_for_profile(profile_id);
-        let resolved_model = model_override
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| self.effective_model_for_profile(profile_id))
-            .or_else(|| self.active_default_model())
-            .unwrap_or_else(|| "deepseek-chat".to_owned());
+        let (provider_hint, resolved_model_opt) =
+            self.prompt_resolver.resolve_effective_provider_and_model(
+                profile_id,
+                None,
+                provider_override,
+                model_override,
+            );
+        let resolved_model = resolved_model_opt.unwrap_or_else(|| "deepseek-chat".to_owned());
         let mut gen_req = mutsuki_agent_contracts::AgentModelGenerateRequest::new(
             resolved_model,
             vec![
@@ -4600,6 +4782,7 @@ impl LiliaAgentEngine {
             ],
         );
         gen_req.provider_hint = provider_hint;
+        gen_req.max_output_tokens = max_output_tokens.filter(|&n| n > 0);
         gen_req.tools = Vec::new();
         gen_req.tools_explicit = true;
 
@@ -5322,21 +5505,90 @@ fn provider_meta(config: &LiliaProviderConfig) -> (String, Option<String>, bool)
     }
 }
 
+#[derive(Clone)]
+struct AdapterMiddlewareContext {
+    denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
+    session_context_anchors: Arc<Mutex<HashMap<String, StepContextAnchor>>>,
+    provider_protocols: Arc<Mutex<BTreeMap<String, String>>>,
+    provider_context_windows: Arc<Mutex<BTreeMap<String, u64>>>,
+    provider_model_limits: Arc<Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>>,
+}
+
+fn lookup_provider_model_limits(
+    provider_model_limits: &Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<LiliaModelLimits> {
+    let pid = provider_id.trim();
+    let mid = model_id.trim();
+    if pid.is_empty() || mid.is_empty() {
+        return None;
+    }
+    let guard = provider_model_limits.lock().ok()?;
+    let map = guard.get(pid)?;
+    if let Some(exact) = map.get(mid) {
+        return Some(*exact);
+    }
+    fn strip_vendor(raw: &str) -> &str {
+        raw.rsplit_once('/').map_or(raw, |(_, tail)| tail)
+    }
+    let mid_tail = strip_vendor(mid);
+    map.iter()
+        .find(|(key, _)| {
+            let k = key.trim();
+            k.eq_ignore_ascii_case(mid) || strip_vendor(k).eq_ignore_ascii_case(mid_tail)
+        })
+        .map(|(_, limits)| *limits)
+}
+
+fn resolve_limits_and_protocol_from_maps(
+    provider_protocols: &Mutex<BTreeMap<String, String>>,
+    provider_context_windows: &Mutex<BTreeMap<String, u64>>,
+    provider_model_limits: &Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+) -> (ResolvedModelLimits, Option<String>) {
+    let clean_provider = provider_id.map(str::trim).filter(|p| !p.is_empty());
+    let clean_model = model_id.map(str::trim).filter(|m| !m.is_empty());
+    let protocol_family = clean_provider.and_then(|pid| {
+        provider_protocols
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(pid).cloned())
+    });
+    let model_limits = clean_provider
+        .zip(clean_model)
+        .and_then(|(pid, mid)| lookup_provider_model_limits(provider_model_limits, pid, mid));
+    let provider_cw = clean_provider.and_then(|pid| {
+        provider_context_windows
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(pid).copied())
+    });
+    let resolved = resolve_model_limits(
+        clean_model,
+        model_limits.and_then(|l| l.context_window),
+        provider_cw,
+        model_limits.and_then(|l| l.max_output_tokens),
+    );
+    (resolved, protocol_family)
+}
+
 struct DenialReasonRewritingAdapter {
     inner: Arc<dyn ModelProtocolAdapter>,
-    denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
+    middleware: AdapterMiddlewareContext,
     inject_opencode_session: bool,
 }
 
 impl DenialReasonRewritingAdapter {
     fn wrap(
         inner: Arc<dyn ModelProtocolAdapter>,
-        denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
+        middleware: AdapterMiddlewareContext,
         inject_opencode_session: bool,
     ) -> Arc<dyn ModelProtocolAdapter> {
         Arc::new(Self {
             inner,
-            denial_reasons,
+            middleware,
             inject_opencode_session,
         })
     }
@@ -5361,47 +5613,140 @@ impl DenialReasonRewritingAdapter {
         provider
     }
 
-    fn rewrite_request(&self, mut request: ModelGenerateRequest) -> ModelGenerateRequest {
-        let Some(session_id) = request.request.session_id.as_deref() else {
-            return request;
-        };
-        let Ok(guard) = self.denial_reasons.lock() else {
-            return request;
-        };
-        if guard.is_empty() {
-            return request;
+    fn rewrite_request(
+        &self,
+        provider_id: &str,
+        mut request: ModelGenerateRequest,
+    ) -> ModelGenerateRequest {
+        if let Some(session_id) = request.request.session_id.as_deref()
+            && let Ok(guard) = self.middleware.denial_reasons.lock()
+            && !guard.is_empty()
+        {
+            for msg in &mut request.request.messages {
+                if msg.role != AgentRole::Tool {
+                    continue;
+                }
+                let call_id = msg
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("call_id").or_else(|| meta.get("tool_call_id")))
+                    .and_then(Value::as_str);
+                let Some(cid) = call_id else {
+                    continue;
+                };
+                let Some(reason) = guard.get(&(session_id.to_owned(), cid.to_owned())) else {
+                    continue;
+                };
+                let trimmed = reason.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let tool_label = msg.name.as_deref().unwrap_or("tool");
+                let enriched_msg =
+                    format!("tool execution denied by user for `{tool_label}`: {trimmed}");
+                let enriched_err = AgentError::new("agent.approval.denied", enriched_msg.clone());
+                msg.content = serde_json::to_string(&enriched_err).unwrap_or(enriched_msg.clone());
+                if let Some(meta) = msg.metadata.as_mut()
+                    && let Some(err_obj) = meta.get_mut("error").and_then(Value::as_object_mut)
+                {
+                    err_obj.insert("message".into(), Value::String(enriched_msg));
+                }
+            }
         }
-        for msg in &mut request.request.messages {
-            if msg.role != AgentRole::Tool {
-                continue;
-            }
-            let call_id = msg
-                .metadata
-                .as_ref()
-                .and_then(|meta| meta.get("call_id").or_else(|| meta.get("tool_call_id")))
-                .and_then(Value::as_str);
-            let Some(cid) = call_id else {
-                continue;
-            };
-            let Some(reason) = guard.get(&(session_id.to_owned(), cid.to_owned())) else {
-                continue;
-            };
-            let trimmed = reason.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let tool_label = msg.name.as_deref().unwrap_or("tool");
-            let enriched_msg =
-                format!("tool execution denied by user for `{tool_label}`: {trimmed}");
-            let enriched_err = AgentError::new("agent.approval.denied", enriched_msg.clone());
-            msg.content = serde_json::to_string(&enriched_err).unwrap_or(enriched_msg.clone());
-            if let Some(meta) = msg.metadata.as_mut()
-                && let Some(err_obj) = meta.get_mut("error").and_then(Value::as_object_mut)
+
+        let is_compaction = request
+            .request
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get("context_compaction"))
+            .is_some();
+        if let Some(session_id) = request
+            .request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !is_compaction
+        {
+            let (limits, _) = resolve_limits_and_protocol_from_maps(
+                &self.middleware.provider_protocols,
+                &self.middleware.provider_context_windows,
+                &self.middleware.provider_model_limits,
+                Some(provider_id),
+                Some(&request.request.model),
+            );
+            let plan = ContextBudgetPlan::for_limits(limits.context_window, limits.max_output_tokens);
+            let msg_tokens = estimate_messages_tokens(&request.request.messages);
+            let tool_tokens = estimate_prompt_overhead_tokens(&[], &request.request.tools);
+            let mut current_est = msg_tokens.saturating_add(tool_tokens);
+            let anchor = self
+                .middleware
+                .session_context_anchors
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(session_id).copied());
+            if let Some(anchor) = anchor
+                && anchor.session_message_count.is_none()
+                && anchor.model_message_count <= request.request.messages.len()
             {
-                err_obj.insert("message".into(), Value::String(enriched_msg));
+                let delta = estimate_messages_tokens(
+                    &request.request.messages[anchor.model_message_count..],
+                );
+                current_est = current_est.max(anchor.input_tokens.saturating_add(delta));
+            }
+            if current_est > plan.intra_turn_guard_threshold {
+                micro_compact_request_messages(
+                    &mut request.request.messages,
+                    current_est,
+                    plan.intra_turn_guard_threshold,
+                    2,
+                );
             }
         }
         request
+    }
+
+    fn record_step_anchor_from_usage(
+        anchors: &Mutex<HashMap<String, StepContextAnchor>>,
+        provider_protocols: &Mutex<BTreeMap<String, String>>,
+        provider_id: &str,
+        session_id: Option<&str>,
+        model_id: &str,
+        sent_msg_count: usize,
+        usage: &mutsuki_agent_contracts::AgentUsage,
+    ) {
+        let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let protocol = provider_protocols
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(provider_id.trim()).cloned());
+        let total_input = if input_tokens_exclude_cache_for_protocol(
+            protocol.as_deref(),
+            Some(model_id),
+            usage,
+        ) {
+            usage
+                .input_tokens
+                .saturating_add(usage.cache_read_tokens)
+                .saturating_add(usage.cache_creation_tokens)
+        } else {
+            usage.input_tokens
+        };
+        if total_input == 0 {
+            return;
+        }
+        if let Ok(mut guard) = anchors.lock() {
+            guard.insert(
+                sid.to_owned(),
+                StepContextAnchor {
+                    input_tokens: total_input,
+                    model_message_count: sent_msg_count,
+                    session_message_count: None,
+                },
+            );
+        }
     }
 }
 
@@ -5415,9 +5760,38 @@ impl ModelProtocolAdapter for DenialReasonRewritingAdapter {
         provider: ProviderInstanceDescriptor,
         request: ModelGenerateRequest,
     ) -> ModelAdapterFuture {
-        let rewritten = self.rewrite_request(request);
+        let rewritten = self.rewrite_request(&provider.provider_id, request);
         let provider = self.rewrite_provider(provider, &rewritten);
-        self.inner.generate(provider, rewritten)
+        let is_compaction = rewritten
+            .request
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("context_compaction"))
+            .is_some();
+        let session_id = (!is_compaction)
+            .then(|| rewritten.request.session_id.clone())
+            .flatten();
+        let model_id = rewritten.request.model.clone();
+        let provider_id = provider.provider_id.clone();
+        let sent_msg_count = rewritten.request.messages.len();
+        let anchors = Arc::clone(&self.middleware.session_context_anchors);
+        let protocols = Arc::clone(&self.middleware.provider_protocols);
+        let fut = self.inner.generate(provider, rewritten);
+        Box::pin(async move {
+            let res = fut.await;
+            if let Ok(ref out) = res {
+                Self::record_step_anchor_from_usage(
+                    &anchors,
+                    &protocols,
+                    &provider_id,
+                    session_id.as_deref(),
+                    &model_id,
+                    sent_msg_count,
+                    &out.usage,
+                );
+            }
+            res
+        })
     }
 
     fn stream(
@@ -5425,9 +5799,44 @@ impl ModelProtocolAdapter for DenialReasonRewritingAdapter {
         provider: ProviderInstanceDescriptor,
         request: ModelGenerateRequest,
     ) -> ModelStreamFuture {
-        let rewritten = self.rewrite_request(request);
+        let rewritten = self.rewrite_request(&provider.provider_id, request);
         let provider = self.rewrite_provider(provider, &rewritten);
-        self.inner.stream(provider, rewritten)
+        let is_compaction = rewritten
+            .request
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("context_compaction"))
+            .is_some();
+        let session_id = (!is_compaction)
+            .then(|| rewritten.request.session_id.clone())
+            .flatten();
+        let model_id = rewritten.request.model.clone();
+        let provider_id = provider.provider_id.clone();
+        let sent_msg_count = rewritten.request.messages.len();
+        let anchors = Arc::clone(&self.middleware.session_context_anchors);
+        let protocols = Arc::clone(&self.middleware.provider_protocols);
+        let fut = self.inner.stream(provider, rewritten);
+        Box::pin(async move {
+            let res = fut.await;
+            if let Ok(ref events) = res
+                && let Some(usage) = events.iter().rev().find_map(|ev| match ev {
+                    ModelStreamEvent::Completed { result, .. } => Some(&result.usage),
+                    ModelStreamEvent::Usage { value, .. } => Some(value),
+                    _ => None,
+                })
+            {
+                Self::record_step_anchor_from_usage(
+                    &anchors,
+                    &protocols,
+                    &provider_id,
+                    session_id.as_deref(),
+                    &model_id,
+                    sent_msg_count,
+                    usage,
+                );
+            }
+            res
+        })
     }
 
     fn stream_with_sink(
@@ -5436,9 +5845,38 @@ impl ModelProtocolAdapter for DenialReasonRewritingAdapter {
         request: ModelGenerateRequest,
         sink: ModelStreamSink,
     ) -> ModelAdapterFuture {
-        let rewritten = self.rewrite_request(request);
+        let rewritten = self.rewrite_request(&provider.provider_id, request);
         let provider = self.rewrite_provider(provider, &rewritten);
-        self.inner.stream_with_sink(provider, rewritten, sink)
+        let is_compaction = rewritten
+            .request
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("context_compaction"))
+            .is_some();
+        let session_id = (!is_compaction)
+            .then(|| rewritten.request.session_id.clone())
+            .flatten();
+        let model_id = rewritten.request.model.clone();
+        let provider_id = provider.provider_id.clone();
+        let sent_msg_count = rewritten.request.messages.len();
+        let anchors = Arc::clone(&self.middleware.session_context_anchors);
+        let protocols = Arc::clone(&self.middleware.provider_protocols);
+        let fut = self.inner.stream_with_sink(provider, rewritten, sink);
+        Box::pin(async move {
+            let res = fut.await;
+            if let Ok(ref out) = res {
+                Self::record_step_anchor_from_usage(
+                    &anchors,
+                    &protocols,
+                    &provider_id,
+                    session_id.as_deref(),
+                    &model_id,
+                    sent_msg_count,
+                    &out.usage,
+                );
+            }
+            res
+        })
     }
 }
 
@@ -5462,18 +5900,15 @@ fn apply_context_window_override(
     model_limits: &BTreeMap<String, LiliaModelLimits>,
 ) {
     if let Some(cw) = cw_override.filter(|&w| w > 0) {
-        for cap in models.values_mut() {
-            cap.context_window = cw;
-        }
         compatibility.insert("context_window_override".into(), json!(cw));
     }
-    for (model, limits) in model_limits {
-        if let (Some(cap), Some(cw)) = (
-            models.get_mut(model),
-            limits.context_window.filter(|&w| w > 0),
-        ) {
-            cap.context_window = cw;
-        }
+    for (model, cap) in models.iter_mut() {
+        let per_model = model_limits
+            .get(model)
+            .and_then(|l| l.context_window)
+            .filter(|&w| w > 0);
+        cap.context_window = resolve_model_limits(Some(model), per_model, cw_override, None)
+            .context_window;
     }
 }
 
@@ -5586,7 +6021,7 @@ fn runtime_error_is_retryable(error: &RuntimeError) -> bool {
 fn build_model_provider(
     config: &LiliaProviderConfig,
     tools: &[mutsuki_agent_contracts::AgentToolDescriptor],
-    pending_denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
+    middleware: AdapterMiddlewareContext,
 ) -> Result<
     (
         Arc<AdapterBackedModelProvider>,
@@ -5644,7 +6079,7 @@ fn build_model_provider(
             };
             let wrapped_adapter = DenialReasonRewritingAdapter::wrap(
                 Arc::clone(adapter),
-                pending_denial_reasons,
+                middleware,
                 inject_opencode_session,
             );
             let provider =
@@ -5670,7 +6105,7 @@ fn build_model_provider(
             );
             let adapter = DenialReasonRewritingAdapter::wrap(
                 raw_adapter,
-                pending_denial_reasons,
+                middleware,
                 endpoint_requires_opencode_session(endpoint),
             );
             let mut models = BTreeMap::from([(model.clone(), adapter_desc.capability.clone())]);
@@ -5723,7 +6158,7 @@ fn build_model_provider(
             );
             let adapter = DenialReasonRewritingAdapter::wrap(
                 raw_adapter,
-                pending_denial_reasons,
+                middleware,
                 endpoint_requires_opencode_session(endpoint),
             );
             let mut descriptor = mutsuki_agent_adapter_anthropic::provider_descriptor(

@@ -418,6 +418,19 @@ fn build_context_ring_popover(store: Store<WorkbenchStore>) -> impl IntoView {
                 }
             });
 
+            let auto_compact_row = telemetry_detail_row("自动压缩", move || {
+                let threshold = conv.timeline().telemetry_auto_compact_threshold().get();
+                let window = conv.timeline().telemetry_context_window().get();
+                if threshold > 0 && window > 0 {
+                    let pct = ((threshold as f64 / window as f64) * 100.0)
+                        .round()
+                        .clamp(1.0, 99.0) as u64;
+                    format!("{} ({pct}%)", format_compact_tokens(threshold))
+                } else {
+                    String::from("--")
+                }
+            });
+
             let cache_row =
                 telemetry_detail_row("提示缓存", move || settings.cache_hit_label().get());
 
@@ -454,6 +467,7 @@ fn build_context_ring_popover(store: Store<WorkbenchStore>) -> impl IntoView {
             .children((
                 header,
                 tokens_row,
+                auto_compact_row,
                 cache_row,
                 cost_row,
                 divider(),

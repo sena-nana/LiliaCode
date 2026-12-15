@@ -73,6 +73,14 @@ pub struct LiliaModelLimits {
     pub max_output_tokens: Option<u64>,
 }
 
+/// Model entry discovered from a provider's `/models` endpoint along with optional limits metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredProviderModel {
+    pub id: String,
+    #[serde(default)]
+    pub limits: LiliaModelLimits,
+}
+
 impl LiliaModelLimits {
     fn normalized(self) -> Option<Self> {
         let limits = Self {
@@ -944,10 +952,74 @@ pub fn test_provider_connection(
     }
 }
 
-/// Parses model IDs from standard OpenAI (`{ data: [{ id }] }`), Anthropic (`{ data: [{ id }] }`),
-/// or Ollama (`{ models: [{ name | model }] }`) JSON responses.
-pub fn parse_models_response_json(body: &serde_json::Value) -> Vec<String> {
-    let mut ids = std::collections::BTreeSet::new();
+fn positive_u64_field(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| {
+            value
+                .as_i64()
+                .and_then(|v| (v > 0).then_some(v as u64))
+        })
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        .filter(|&v| v > 0)
+}
+
+fn extract_discovered_model_limits(item: &serde_json::Value) -> LiliaModelLimits {
+    let context_window = [
+        item.get("context_window"),
+        item.get("context_length"),
+        item.get("max_context_length"),
+        item.get("max_model_len"),
+        item.get("input_token_limit"),
+        item.get("inputTokenLimit"),
+        item.get("top_provider").and_then(|p| p.get("context_length")),
+        item.get("limits").and_then(|l| l.get("context_window")),
+        item.get("limit").and_then(|l| l.get("context")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(positive_u64_field);
+
+    let max_output_tokens = [
+        item.get("max_output_tokens"),
+        item.get("max_completion_tokens"),
+        item.get("output_token_limit"),
+        item.get("outputTokenLimit"),
+        item.get("top_provider")
+            .and_then(|p| p.get("max_completion_tokens")),
+        item.get("limits").and_then(|l| l.get("max_output_tokens")),
+        item.get("limit").and_then(|l| l.get("output")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(positive_u64_field);
+
+    LiliaModelLimits {
+        context_window,
+        max_output_tokens,
+    }
+}
+
+fn merge_discovered_model(
+    discovered: &mut BTreeMap<String, LiliaModelLimits>,
+    id: String,
+    limits: LiliaModelLimits,
+) {
+    let entry = discovered.entry(id).or_default();
+    if entry.context_window.is_none() {
+        entry.context_window = limits.context_window;
+    }
+    if entry.max_output_tokens.is_none() {
+        entry.max_output_tokens = limits.max_output_tokens;
+    }
+}
+
+/// Parses model IDs and optional token limits metadata from standard OpenAI (`{ data: [{ id }] }`),
+/// Anthropic (`{ data: [{ id }] }`), OpenRouter, Gemini, or Ollama (`{ models: [{ name | model }] }`) JSON responses.
+pub fn parse_discovered_models_response_json(
+    body: &serde_json::Value,
+) -> Vec<DiscoveredProviderModel> {
+    let mut discovered: BTreeMap<String, LiliaModelLimits> = BTreeMap::new();
 
     if let Some(items) = body.get("data").and_then(serde_json::Value::as_array) {
         for item in items {
@@ -958,9 +1030,13 @@ pub fn parse_models_response_json(body: &serde_json::Value) -> Vec<String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                ids.insert(id.to_owned());
+                merge_discovered_model(
+                    &mut discovered,
+                    id.to_owned(),
+                    extract_discovered_model_limits(item),
+                );
             } else if let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                ids.insert(raw.to_owned());
+                merge_discovered_model(&mut discovered, raw.to_owned(), LiliaModelLimits::default());
             }
         }
     }
@@ -975,33 +1051,57 @@ pub fn parse_models_response_json(body: &serde_json::Value) -> Vec<String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                ids.insert(name.to_owned());
+                merge_discovered_model(
+                    &mut discovered,
+                    name.to_owned(),
+                    extract_discovered_model_limits(item),
+                );
             } else if let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                ids.insert(raw.to_owned());
+                merge_discovered_model(&mut discovered, raw.to_owned(), LiliaModelLimits::default());
             }
         }
     }
 
-    if ids.is_empty()
+    if discovered.is_empty()
         && let Some(items) = body.as_array()
     {
         for item in items {
             if let Some(name) = item
                 .as_str()
-                .or_else(|| {
-                    item.get("id")
-                        .or_else(|| item.get("name"))
-                        .and_then(serde_json::Value::as_str)
-                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            {
+                merge_discovered_model(&mut discovered, name, LiliaModelLimits::default());
+            } else if let Some(name) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                ids.insert(name.to_owned());
+                merge_discovered_model(
+                    &mut discovered,
+                    name.to_owned(),
+                    extract_discovered_model_limits(item),
+                );
             }
         }
     }
 
-    ids.into_iter().collect()
+    discovered
+        .into_iter()
+        .map(|(id, limits)| DiscoveredProviderModel { id, limits })
+        .collect()
+}
+
+/// Parses model IDs from standard OpenAI (`{ data: [{ id }] }`), Anthropic (`{ data: [{ id }] }`),
+/// or Ollama (`{ models: [{ name | model }] }`) JSON responses.
+pub fn parse_models_response_json(body: &serde_json::Value) -> Vec<String> {
+    parse_discovered_models_response_json(body)
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect()
 }
 
 fn ollama_tags_fallback_url(endpoint: &str) -> Option<String> {
@@ -1017,12 +1117,12 @@ fn ollama_tags_fallback_url(endpoint: &str) -> Option<String> {
     }
 }
 
-/// Discovers available model IDs from `GET {endpoint}/models` (or `/v1/models` for Anthropic,
-/// with automatic `/api/tags` fallback for local Ollama endpoints).
-pub fn list_provider_models(
+/// Discovers available models and optional token limits metadata from `GET {endpoint}/models`
+/// (or `/v1/models` for Anthropic, with automatic `/api/tags` fallback for local Ollama endpoints).
+pub fn list_provider_models_with_metadata(
     profile: &LiliaProviderProfile,
     secret_override: Option<&str>,
-) -> Result<Vec<String>, HarnessError> {
+) -> Result<Vec<DiscoveredProviderModel>, HarnessError> {
     let resolved_override = secret_override
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1055,7 +1155,7 @@ pub fn list_provider_models(
         format!("{endpoint}/models")
     };
 
-    let fetch_models = |url: &str| -> Result<Vec<String>, HarnessError> {
+    let fetch_models = |url: &str| -> Result<Vec<DiscoveredProviderModel>, HarnessError> {
         let mut req = client.get(url);
         if is_anthropic {
             if let Some(key) = secret.as_deref() {
@@ -1079,7 +1179,7 @@ pub fn list_provider_models(
         let body: serde_json::Value = response
             .json()
             .map_err(|err| HarnessError::Agent(format!("解析模型列表响应失败: {err}")))?;
-        Ok(parse_models_response_json(&body))
+        Ok(parse_discovered_models_response_json(&body))
     };
 
     match fetch_models(&probe_url) {
@@ -1095,6 +1195,16 @@ pub fn list_provider_models(
             primary_result
         }
     }
+}
+
+/// Discovers available model IDs from `GET {endpoint}/models` (or `/v1/models` for Anthropic,
+/// with automatic `/api/tags` fallback for local Ollama endpoints).
+pub fn list_provider_models(
+    profile: &LiliaProviderProfile,
+    secret_override: Option<&str>,
+) -> Result<Vec<String>, HarnessError> {
+    list_provider_models_with_metadata(profile, secret_override)
+        .map(|models| models.into_iter().map(|entry| entry.id).collect())
 }
 
 /// Converts a persisted [`LiliaProviderProfile`] into a live [`LiliaProviderConfig`] when
@@ -1444,5 +1554,53 @@ mod tests {
         assert_eq!(models, vec!["deepseek-r1:8b", "qwen2.5-coder:7b"]);
         let _ = server.join();
         assert!(*seen_custom_header.lock().unwrap());
+    }
+
+    #[test]
+    fn parse_discovered_models_extracts_context_and_output_limits() {
+        let openrouter_and_compat = serde_json::json!({
+            "data": [
+                {
+                    "id": "anthropic/claude-sonnet-4",
+                    "context_length": 200000,
+                    "top_provider": { "context_length": 200000, "max_completion_tokens": 64000 }
+                },
+                {
+                    "id": "vllm-qwen",
+                    "max_model_len": 131072,
+                    "max_output_tokens": 16384
+                },
+                {
+                    "id": "custom-oai",
+                    "context_window": 256000,
+                    "max_completion_tokens": 32768
+                }
+            ]
+        });
+        let parsed = parse_discovered_models_response_json(&openrouter_and_compat);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].id, "anthropic/claude-sonnet-4");
+        assert_eq!(parsed[0].limits.context_window, Some(200_000));
+        assert_eq!(parsed[0].limits.max_output_tokens, Some(64_000));
+        assert_eq!(parsed[1].id, "custom-oai");
+        assert_eq!(parsed[1].limits.context_window, Some(256_000));
+        assert_eq!(parsed[1].limits.max_output_tokens, Some(32_768));
+        assert_eq!(parsed[2].id, "vllm-qwen");
+        assert_eq!(parsed[2].limits.context_window, Some(131_072));
+        assert_eq!(parsed[2].limits.max_output_tokens, Some(16_384));
+
+        let gemini_like = serde_json::json!({
+            "models": [
+                {
+                    "name": "gemini-2.5-pro",
+                    "inputTokenLimit": 1048576,
+                    "outputTokenLimit": 65536
+                }
+            ]
+        });
+        let parsed_gemini = parse_discovered_models_response_json(&gemini_like);
+        assert_eq!(parsed_gemini.len(), 1);
+        assert_eq!(parsed_gemini[0].limits.context_window, Some(1_048_576));
+        assert_eq!(parsed_gemini[0].limits.max_output_tokens, Some(65_536));
     }
 }

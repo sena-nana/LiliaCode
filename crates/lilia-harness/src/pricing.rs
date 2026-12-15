@@ -1,6 +1,23 @@
 use mutsuki_agent_contracts::AgentUsage;
+use serde::{Deserialize, Serialize};
 
-const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8_192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelLimitSource {
+    ModelOverride,
+    ProviderOverride,
+    BuiltinSpec,
+    Fallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedModelLimits {
+    pub context_window: u64,
+    pub max_output_tokens: u64,
+    pub context_source: ModelLimitSource,
+}
 
 /// Pricing and context window metadata for a known model ID.
 ///
@@ -8,6 +25,7 @@ const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModelPricingSpec {
     pub context_window: u64,
+    pub default_max_output_tokens: u64,
     pub input_usd_per_1m: f64,
     pub output_usd_per_1m: f64,
     pub cache_read_usd_per_1m: f64,
@@ -24,11 +42,17 @@ impl ModelPricingSpec {
     ) -> Self {
         Self {
             context_window,
+            default_max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             input_usd_per_1m,
             output_usd_per_1m,
             cache_read_usd_per_1m,
             cache_write_usd_per_1m,
         }
+    }
+
+    pub const fn with_max_output(mut self, default_max_output_tokens: u64) -> Self {
+        self.default_max_output_tokens = default_max_output_tokens;
+        self
     }
 }
 
@@ -53,14 +77,17 @@ pub fn lookup_model_spec(model_id: &str) -> Option<ModelPricingSpec> {
     }
 
     // DeepSeek
+    if normalized.starts_with("deepseek-v4") {
+        return Some(ModelPricingSpec::new(256_000, 0.27, 1.10, 0.07, 0.27).with_max_output(16_384));
+    }
     if normalized.starts_with("deepseek-reasoner") || normalized.starts_with("deepseek-r1") {
-        return Some(ModelPricingSpec::new(128_000, 0.55, 2.19, 0.14, 0.55));
+        return Some(ModelPricingSpec::new(128_000, 0.55, 2.19, 0.14, 0.55).with_max_output(16_384));
     }
     if normalized.starts_with("deepseek-chat") || normalized.starts_with("deepseek-v3") {
-        return Some(ModelPricingSpec::new(128_000, 0.27, 1.10, 0.07, 0.27));
+        return Some(ModelPricingSpec::new(128_000, 0.27, 1.10, 0.07, 0.27).with_max_output(8_192));
     }
     if normalized.starts_with("deepseek-") {
-        return Some(ModelPricingSpec::new(128_000, 0.27, 1.10, 0.07, 0.27));
+        return Some(ModelPricingSpec::new(128_000, 0.27, 1.10, 0.07, 0.27).with_max_output(8_192));
     }
 
     // Anthropic Claude (4.x / 4.5 / 4.6 and 3.x)
@@ -69,102 +96,246 @@ pub fn lookup_model_spec(model_id: &str) -> Option<ModelPricingSpec> {
         || normalized.starts_with("claude-opus-4-5")
         || normalized.starts_with("claude-opus-4.5")
     {
-        return Some(ModelPricingSpec::new(200_000, 5.0, 25.0, 0.50, 6.25));
+        return Some(ModelPricingSpec::new(200_000, 5.0, 25.0, 0.50, 6.25).with_max_output(32_000));
+    }
+    if normalized.starts_with("claude-sonnet-4-6")
+        || normalized.starts_with("claude-sonnet-4.6")
+        || normalized.starts_with("claude-sonnet-4-5")
+        || normalized.starts_with("claude-sonnet-4.5")
+    {
+        return Some(ModelPricingSpec::new(200_000, 3.0, 15.0, 0.30, 3.75).with_max_output(64_000));
     }
     if normalized.starts_with("claude-opus-4") {
-        return Some(ModelPricingSpec::new(200_000, 15.0, 75.0, 1.50, 18.75));
+        return Some(ModelPricingSpec::new(200_000, 15.0, 75.0, 1.50, 18.75).with_max_output(32_000));
     }
     if normalized.starts_with("claude-sonnet-4")
         || normalized.starts_with("claude-3-7-sonnet")
         || normalized.starts_with("claude-3.7-sonnet")
-        || normalized.starts_with("claude-3-5-sonnet")
-        || normalized.starts_with("claude-3.5-sonnet")
     {
-        return Some(ModelPricingSpec::new(200_000, 3.0, 15.0, 0.30, 3.75));
+        return Some(ModelPricingSpec::new(200_000, 3.0, 15.0, 0.30, 3.75).with_max_output(64_000));
+    }
+    if normalized.starts_with("claude-3-5-sonnet") || normalized.starts_with("claude-3.5-sonnet") {
+        return Some(ModelPricingSpec::new(200_000, 3.0, 15.0, 0.30, 3.75).with_max_output(8_192));
     }
     if normalized.starts_with("claude-haiku-4-5")
         || normalized.starts_with("claude-haiku-4.5")
         || normalized.starts_with("claude-4-5-haiku")
         || normalized.starts_with("claude-4.5-haiku")
     {
-        return Some(ModelPricingSpec::new(200_000, 1.0, 5.0, 0.10, 1.25));
+        return Some(ModelPricingSpec::new(200_000, 1.0, 5.0, 0.10, 1.25).with_max_output(64_000));
     }
     if normalized.starts_with("claude-3-5-haiku") || normalized.starts_with("claude-3.5-haiku") {
-        return Some(ModelPricingSpec::new(200_000, 0.80, 4.0, 0.08, 1.0));
+        return Some(ModelPricingSpec::new(200_000, 0.80, 4.0, 0.08, 1.0).with_max_output(8_192));
     }
     if normalized.starts_with("claude-3-haiku") {
-        return Some(ModelPricingSpec::new(200_000, 0.25, 1.25, 0.03, 0.30));
+        return Some(ModelPricingSpec::new(200_000, 0.25, 1.25, 0.03, 0.30).with_max_output(4_096));
     }
     if normalized.starts_with("claude-") {
-        return Some(ModelPricingSpec::new(200_000, 3.0, 15.0, 0.30, 3.75));
+        return Some(ModelPricingSpec::new(200_000, 3.0, 15.0, 0.30, 3.75).with_max_output(32_000));
     }
 
-    // Google Gemini (2.5 / 3.x)
-    if normalized.starts_with("gemini-3") && normalized.contains("pro") {
-        return Some(ModelPricingSpec::new(1_048_576, 2.0, 12.0, 0.20, 2.0));
+    // Google Gemini (2.5 / 3.x / 4.x)
+    if (normalized.starts_with("gemini-3") || normalized.starts_with("gemini-4"))
+        && normalized.contains("pro")
+    {
+        return Some(
+            ModelPricingSpec::new(1_048_576, 2.0, 12.0, 0.20, 2.0).with_max_output(65_536),
+        );
     }
-    if normalized.starts_with("gemini-3") && normalized.contains("flash-lite") {
-        return Some(ModelPricingSpec::new(1_048_576, 0.25, 1.50, 0.025, 0.25));
+    if (normalized.starts_with("gemini-3") || normalized.starts_with("gemini-4"))
+        && normalized.contains("flash-lite")
+    {
+        return Some(
+            ModelPricingSpec::new(1_048_576, 0.25, 1.50, 0.025, 0.25).with_max_output(65_536),
+        );
     }
-    if normalized.starts_with("gemini-3") && normalized.contains("flash") {
-        return Some(ModelPricingSpec::new(1_048_576, 0.50, 3.0, 0.05, 0.50));
+    if (normalized.starts_with("gemini-3") || normalized.starts_with("gemini-4"))
+        && normalized.contains("flash")
+    {
+        return Some(
+            ModelPricingSpec::new(1_048_576, 0.50, 3.0, 0.05, 0.50).with_max_output(65_536),
+        );
     }
     if normalized.starts_with("gemini-2.5-pro") || normalized.starts_with("gemini-1.5-pro") {
-        return Some(ModelPricingSpec::new(1_048_576, 1.25, 10.0, 0.3125, 1.25));
+        return Some(
+            ModelPricingSpec::new(1_048_576, 1.25, 10.0, 0.3125, 1.25).with_max_output(65_536),
+        );
     }
     if normalized.starts_with("gemini-2.5-flash-lite") {
-        return Some(ModelPricingSpec::new(1_048_576, 0.10, 0.40, 0.025, 0.10));
+        return Some(
+            ModelPricingSpec::new(1_048_576, 0.10, 0.40, 0.025, 0.10).with_max_output(65_536),
+        );
     }
-    if normalized.starts_with("gemini-2.5-flash") || normalized.starts_with("gemini-2.0-flash") {
-        return Some(ModelPricingSpec::new(1_048_576, 0.15, 0.60, 0.0375, 0.15));
+    if normalized.starts_with("gemini-2.5-flash") {
+        return Some(
+            ModelPricingSpec::new(1_048_576, 0.15, 0.60, 0.0375, 0.15).with_max_output(65_536),
+        );
+    }
+    if normalized.starts_with("gemini-2.0-flash") {
+        return Some(
+            ModelPricingSpec::new(1_048_576, 0.15, 0.60, 0.0375, 0.15).with_max_output(8_192),
+        );
     }
     if normalized.starts_with("gemini-") {
-        return Some(ModelPricingSpec::new(1_048_576, 0.50, 1.50, 0.125, 0.50));
+        return Some(
+            ModelPricingSpec::new(1_048_576, 0.50, 1.50, 0.125, 0.50).with_max_output(65_536),
+        );
     }
 
-    // OpenAI (GPT-4o / GPT-4.1 / GPT-5 / o-series)
+    // OpenAI (GPT-4o / GPT-4.1 / GPT-5 / o-series / Codex)
     if normalized.starts_with("gpt-4o-mini") {
-        return Some(ModelPricingSpec::new(128_000, 0.15, 0.60, 0.075, 0.15));
+        return Some(ModelPricingSpec::new(128_000, 0.15, 0.60, 0.075, 0.15).with_max_output(16_384));
     }
     if normalized.starts_with("gpt-4o") {
-        return Some(ModelPricingSpec::new(128_000, 2.50, 10.0, 1.25, 2.50));
+        return Some(ModelPricingSpec::new(128_000, 2.50, 10.0, 1.25, 2.50).with_max_output(16_384));
     }
     if normalized.starts_with("gpt-4.1-mini") {
-        return Some(ModelPricingSpec::new(1_047_576, 0.40, 1.60, 0.10, 0.40));
+        return Some(
+            ModelPricingSpec::new(1_047_576, 0.40, 1.60, 0.10, 0.40).with_max_output(32_768),
+        );
     }
     if normalized.starts_with("gpt-4.1-nano") {
-        return Some(ModelPricingSpec::new(1_047_576, 0.10, 0.40, 0.025, 0.10));
+        return Some(
+            ModelPricingSpec::new(1_047_576, 0.10, 0.40, 0.025, 0.10).with_max_output(32_768),
+        );
     }
     if normalized.starts_with("gpt-4.1") {
-        return Some(ModelPricingSpec::new(1_047_576, 2.0, 8.0, 0.50, 2.0));
+        return Some(
+            ModelPricingSpec::new(1_047_576, 2.0, 8.0, 0.50, 2.0).with_max_output(32_768),
+        );
     }
     if normalized.starts_with("gpt-5-mini") {
-        return Some(ModelPricingSpec::new(400_000, 0.25, 2.0, 0.025, 0.25));
+        return Some(
+            ModelPricingSpec::new(400_000, 0.25, 2.0, 0.025, 0.25).with_max_output(128_000),
+        );
     }
     if normalized.starts_with("gpt-5-nano") {
-        return Some(ModelPricingSpec::new(400_000, 0.05, 0.40, 0.005, 0.05));
+        return Some(
+            ModelPricingSpec::new(400_000, 0.05, 0.40, 0.005, 0.05).with_max_output(128_000),
+        );
     }
-    if normalized.starts_with("gpt-5.4")
-        || normalized.starts_with("gpt-5.3")
+    if normalized.starts_with("gpt-5.4") {
+        return Some(
+            ModelPricingSpec::new(1_050_000, 2.50, 15.0, 0.25, 2.50).with_max_output(128_000),
+        );
+    }
+    if normalized.starts_with("gpt-5.3")
         || normalized.starts_with("gpt-5.2")
         || normalized.starts_with("gpt-5.1")
     {
-        return Some(ModelPricingSpec::new(400_000, 1.75, 14.0, 0.175, 1.75));
+        return Some(
+            ModelPricingSpec::new(400_000, 1.75, 14.0, 0.175, 1.75).with_max_output(128_000),
+        );
     }
     if normalized.starts_with("gpt-5") {
-        return Some(ModelPricingSpec::new(400_000, 1.25, 10.0, 0.125, 1.25));
+        return Some(
+            ModelPricingSpec::new(400_000, 1.25, 10.0, 0.125, 1.25).with_max_output(128_000),
+        );
+    }
+    if normalized.starts_with("codex-mini") {
+        return Some(
+            ModelPricingSpec::new(200_000, 1.50, 6.0, 0.375, 1.50).with_max_output(64_000),
+        );
     }
     if normalized.starts_with("o3-pro") || normalized.starts_with("o1-pro") {
-        return Some(ModelPricingSpec::new(200_000, 20.0, 80.0, 5.0, 20.0));
+        return Some(
+            ModelPricingSpec::new(200_000, 20.0, 80.0, 5.0, 20.0).with_max_output(100_000),
+        );
     }
     if normalized.starts_with("o3-mini") || normalized.starts_with("o4-mini") {
-        return Some(ModelPricingSpec::new(200_000, 1.10, 4.40, 0.275, 1.10));
+        return Some(
+            ModelPricingSpec::new(200_000, 1.10, 4.40, 0.275, 1.10).with_max_output(100_000),
+        );
     }
     if normalized.starts_with("o1-mini") {
-        return Some(ModelPricingSpec::new(128_000, 1.10, 4.40, 0.55, 1.10));
+        return Some(
+            ModelPricingSpec::new(128_000, 1.10, 4.40, 0.55, 1.10).with_max_output(65_536),
+        );
     }
     if normalized.starts_with("o1") || normalized.starts_with("o3") {
-        return Some(ModelPricingSpec::new(200_000, 10.0, 40.0, 2.50, 10.0));
+        return Some(
+            ModelPricingSpec::new(200_000, 10.0, 40.0, 2.50, 10.0).with_max_output(100_000),
+        );
+    }
+
+    // Moonshot Kimi
+    if normalized.starts_with("kimi-k3")
+        || normalized.starts_with("kimi-k2.5")
+        || normalized.starts_with("kimi-k2")
+    {
+        return Some(
+            ModelPricingSpec::new(262_144, 0.60, 2.50, 0.15, 0.60).with_max_output(32_768),
+        );
+    }
+    if normalized.starts_with("moonshot-v1-128k") {
+        return Some(ModelPricingSpec::new(128_000, 0.0, 0.0, 0.0, 0.0).with_max_output(8_192));
+    }
+    if normalized.starts_with("moonshot-v1-32k") {
+        return Some(ModelPricingSpec::new(32_768, 0.0, 0.0, 0.0, 0.0).with_max_output(8_192));
+    }
+    if normalized.starts_with("moonshot-v1-8k") {
+        return Some(ModelPricingSpec::new(8_192, 0.0, 0.0, 0.0, 0.0).with_max_output(4_096));
+    }
+
+    // Zhipu GLM
+    if normalized.starts_with("glm-5")
+        || normalized.starts_with("glm-4.7")
+        || normalized.starts_with("glm-4.6")
+        || normalized.starts_with("glm-4.5")
+    {
+        return Some(ModelPricingSpec::new(200_000, 0.50, 2.0, 0.10, 0.50).with_max_output(32_768));
+    }
+
+    // MiniMax
+    if normalized.starts_with("minimax-m3")
+        || normalized.starts_with("minimax-m2.5")
+        || normalized.starts_with("minimax-m2")
+    {
+        return Some(ModelPricingSpec::new(204_800, 0.30, 1.20, 0.03, 0.30).with_max_output(32_768));
+    }
+    if normalized.starts_with("minimax-m1") {
+        return Some(
+            ModelPricingSpec::new(1_000_000, 0.40, 2.20, 0.10, 0.40).with_max_output(32_768),
+        );
+    }
+
+    // xAI Grok
+    if normalized.starts_with("grok-4") {
+        return Some(ModelPricingSpec::new(256_000, 3.0, 15.0, 0.75, 3.0).with_max_output(32_768));
+    }
+    if normalized.starts_with("grok-3") {
+        return Some(ModelPricingSpec::new(131_072, 3.0, 15.0, 0.75, 3.0).with_max_output(16_384));
+    }
+
+    // Qwen 3.5+ / Coder / Max
+    if normalized.starts_with("qwen3.8")
+        || normalized.starts_with("qwen3.5")
+        || normalized.starts_with("qwen3-coder")
+        || normalized.starts_with("qwen3-max")
+        || normalized.starts_with("qwen-max")
+    {
+        return Some(
+            ModelPricingSpec::new(262_144, 0.40, 1.60, 0.10, 0.40).with_max_output(32_768),
+        );
+    }
+    if normalized.starts_with("qwq") {
+        return Some(ModelPricingSpec::new(131_072, 0.0, 0.0, 0.0, 0.0).with_max_output(16_384));
+    }
+
+    // ByteDance Doubao
+    if normalized.starts_with("doubao-seed") || normalized.starts_with("doubao-1.6") {
+        return Some(ModelPricingSpec::new(256_000, 0.30, 1.20, 0.06, 0.30).with_max_output(32_768));
+    }
+    if normalized.starts_with("doubao-1.5") {
+        return Some(ModelPricingSpec::new(128_000, 0.20, 0.80, 0.04, 0.20).with_max_output(16_384));
+    }
+
+    // Mistral / Codestral
+    if normalized.starts_with("codestral") {
+        return Some(ModelPricingSpec::new(256_000, 0.30, 0.90, 0.0, 0.0).with_max_output(32_768));
+    }
+    if normalized.starts_with("mistral-large") || normalized.starts_with("devstral") {
+        return Some(ModelPricingSpec::new(128_000, 2.0, 6.0, 0.0, 0.0).with_max_output(16_384));
     }
 
     // Local models (Ollama / llama.cpp / vLLM / LM Studio) — zero API cost
@@ -177,11 +348,13 @@ pub fn lookup_model_spec(model_id: &str) -> Option<ModelPricingSpec> {
         || normalized.starts_with("llama-3.1")
         || normalized.starts_with("llama-3.2")
         || normalized.starts_with("llama-3.3")
+        || normalized.starts_with("llama4")
+        || normalized.starts_with("llama-4")
         || normalized.starts_with("gemma3")
         || normalized.starts_with("gemma-3")
         || normalized.starts_with("glm-4")
     {
-        return Some(ModelPricingSpec::new(128_000, 0.0, 0.0, 0.0, 0.0));
+        return Some(ModelPricingSpec::new(128_000, 0.0, 0.0, 0.0, 0.0).with_max_output(8_192));
     }
     if normalized.starts_with("llama3")
         || normalized.starts_with("llama-3")
@@ -195,7 +368,7 @@ pub fn lookup_model_spec(model_id: &str) -> Option<ModelPricingSpec> {
         || normalized.starts_with("phi-3")
         || normalized.starts_with("phi3")
     {
-        return Some(ModelPricingSpec::new(32_768, 0.0, 0.0, 0.0, 0.0));
+        return Some(ModelPricingSpec::new(32_768, 0.0, 0.0, 0.0, 0.0).with_max_output(8_192));
     }
 
     None
@@ -254,15 +427,40 @@ pub fn input_tokens_exclude_cache(model_id: Option<&str>, usage: &AgentUsage) ->
     input_tokens_exclude_cache_for_protocol(None, model_id, usage)
 }
 
+/// Resolves the effective context window and max output tokens for `model_id`, honoring
+/// per-model overrides, legacy provider overrides, and the built-in model catalog.
+pub fn resolve_model_limits(
+    model_id: Option<&str>,
+    model_context_override: Option<u64>,
+    provider_context_override: Option<u64>,
+    model_max_output_override: Option<u64>,
+) -> ResolvedModelLimits {
+    let spec = model_id.and_then(lookup_model_spec);
+    let (context_window, context_source) = if let Some(ov) = model_context_override.filter(|&w| w > 0)
+    {
+        (ov, ModelLimitSource::ModelOverride)
+    } else if let Some(ov) = provider_context_override.filter(|&w| w > 0) {
+        (ov, ModelLimitSource::ProviderOverride)
+    } else if let Some(spec) = spec {
+        (spec.context_window, ModelLimitSource::BuiltinSpec)
+    } else {
+        (DEFAULT_CONTEXT_WINDOW, ModelLimitSource::Fallback)
+    };
+    let max_output_tokens = model_max_output_override
+        .filter(|&w| w > 0)
+        .or_else(|| spec.map(|s| s.default_max_output_tokens))
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    ResolvedModelLimits {
+        context_window,
+        max_output_tokens,
+        context_source,
+    }
+}
+
 /// Resolves the effective context window (in tokens) for `model_id`, honoring `override_window`
 /// when explicitly configured and falling back to [`DEFAULT_CONTEXT_WINDOW`] (128,000).
 pub fn effective_context_window(model_id: Option<&str>, override_window: Option<u64>) -> u64 {
-    if let Some(ov) = override_window.filter(|&w| w > 0) {
-        return ov;
-    }
-    model_id
-        .and_then(lookup_model_spec)
-        .map_or(DEFAULT_CONTEXT_WINDOW, |spec| spec.context_window)
+    resolve_model_limits(model_id, override_window, None, None).context_window
 }
 
 /// Estimates USD cost from `usage`, an optional `model_id`, and an optional `protocol_family`.
@@ -384,5 +582,51 @@ mod tests {
             (cost_as_anthropic - 8.125).abs() < 1e-6,
             "expected Anthropic-exclusive cost on anthropic_messages protocol, got {cost_as_anthropic}"
         );
+    }
+
+    #[test]
+    fn resolve_model_limits_honors_priority_and_modern_models() {
+        // Built-in modern presets no longer fall back to 128k.
+        let kimi = resolve_model_limits(Some("kimi-k3"), None, None, None);
+        assert_eq!(kimi.context_window, 262_144);
+        assert_eq!(kimi.max_output_tokens, 32_768);
+        assert_eq!(kimi.context_source, ModelLimitSource::BuiltinSpec);
+
+        let glm5 = resolve_model_limits(Some("glm-5.3"), None, None, None);
+        assert_eq!(glm5.context_window, 200_000);
+        assert_eq!(glm5.context_source, ModelLimitSource::BuiltinSpec);
+
+        let minimax = resolve_model_limits(Some("minimax-m3"), None, None, None);
+        assert_eq!(minimax.context_window, 204_800);
+        assert_eq!(minimax.context_source, ModelLimitSource::BuiltinSpec);
+
+        let qwen_coder = resolve_model_limits(Some("qwen3-coder"), None, None, None);
+        assert_eq!(qwen_coder.context_window, 262_144);
+        assert_eq!(qwen_coder.context_source, ModelLimitSource::BuiltinSpec);
+
+        let gpt54 = resolve_model_limits(Some("gpt-5.4"), None, None, None);
+        assert_eq!(gpt54.context_window, 1_050_000);
+        assert_eq!(gpt54.max_output_tokens, 128_000);
+
+        // Priority: model_override > provider_override > builtin > fallback
+        let model_override =
+            resolve_model_limits(Some("claude-sonnet-4-6"), Some(500_000), Some(300_000), Some(16_384));
+        assert_eq!(model_override.context_window, 500_000);
+        assert_eq!(model_override.max_output_tokens, 16_384);
+        assert_eq!(model_override.context_source, ModelLimitSource::ModelOverride);
+
+        let provider_override =
+            resolve_model_limits(Some("claude-sonnet-4-6"), None, Some(300_000), None);
+        assert_eq!(provider_override.context_window, 300_000);
+        assert_eq!(provider_override.max_output_tokens, 64_000);
+        assert_eq!(
+            provider_override.context_source,
+            ModelLimitSource::ProviderOverride
+        );
+
+        let unknown = resolve_model_limits(Some("custom-unknown-v1"), None, None, None);
+        assert_eq!(unknown.context_window, DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(unknown.max_output_tokens, DEFAULT_MAX_OUTPUT_TOKENS);
+        assert_eq!(unknown.context_source, ModelLimitSource::Fallback);
     }
 }

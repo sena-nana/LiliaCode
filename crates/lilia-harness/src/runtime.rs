@@ -100,12 +100,14 @@ use crate::profile_store::{
 };
 use crate::prompt_engine::PromptAssemblyInspection;
 use crate::provider_config::{
-    DetectedEnvProvider, LiliaProviderPreset, LiliaProviderProfile, ProviderConnectionTestResult,
-    builtin_provider_presets as catalog_provider_presets,
+    DetectedEnvProvider, DiscoveredProviderModel, LiliaProviderPreset, LiliaProviderProfile,
+    ProviderConnectionTestResult, builtin_provider_presets as catalog_provider_presets,
     delete_provider_profile as remove_provider_profile, delete_provider_secret,
     detect_env_providers as scan_env_providers, env_provider_template,
-    list_provider_models as fetch_provider_models, load_provider_profiles,
-    profile_to_provider_config, rename_provider_profile as rename_saved_provider_profile,
+    list_provider_models as fetch_provider_models,
+    list_provider_models_with_metadata as fetch_provider_models_with_metadata,
+    load_provider_profiles, profile_to_provider_config,
+    rename_provider_profile as rename_saved_provider_profile,
     save_provider_profile as persist_provider_profile,
     set_default_provider_profile as update_default_provider_profile,
     set_default_provider_profile_and_model as update_default_provider_profile_and_model,
@@ -2046,6 +2048,14 @@ impl LiliaHarnessRuntime {
         fetch_provider_models(profile, secret_override)
     }
 
+    pub fn list_provider_models_with_metadata(
+        &self,
+        profile: &LiliaProviderProfile,
+        secret_override: Option<&str>,
+    ) -> Result<Vec<DiscoveredProviderModel>, HarnessError> {
+        fetch_provider_models_with_metadata(profile, secret_override)
+    }
+
     fn sync_provider_into_engine(
         &self,
         profile: &LiliaProviderProfile,
@@ -3755,6 +3765,14 @@ impl LiliaTurnExecutor {
         secret_override: Option<&str>,
     ) -> Result<Vec<String>, HarnessError> {
         fetch_provider_models(profile, secret_override)
+    }
+
+    pub fn list_provider_models_with_metadata(
+        &self,
+        profile: &LiliaProviderProfile,
+        secret_override: Option<&str>,
+    ) -> Result<Vec<DiscoveredProviderModel>, HarnessError> {
+        fetch_provider_models_with_metadata(profile, secret_override)
     }
 
     pub fn interrupt_task(&self, task_id: &TaskId) -> Result<bool, HarnessError> {

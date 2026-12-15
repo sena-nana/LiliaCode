@@ -7,9 +7,10 @@ use mutsuki_agent_contracts::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::compact::ContextBudgetPlan;
 use crate::pricing::{
-    effective_context_window, estimate_usage_cost_usd_for_protocol,
-    input_tokens_exclude_cache_for_protocol,
+    ResolvedModelLimits, estimate_usage_cost_usd_for_protocol,
+    input_tokens_exclude_cache_for_protocol, resolve_model_limits,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -36,6 +37,8 @@ pub struct LiliaTrajectoryView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_threshold: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_utilization: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_usage: Option<AgentUsage>,
@@ -61,6 +64,7 @@ impl LiliaTrajectoryView {
             model_id: None,
             estimated_cost_usd: None,
             context_window: None,
+            auto_compact_threshold: None,
             context_utilization: None,
             subagent_usage: None,
             subagent_cost_usd: None,
@@ -86,6 +90,7 @@ impl LiliaTrajectoryView {
             model_id: None,
             estimated_cost_usd: None,
             context_window: None,
+            auto_compact_threshold: None,
             context_utilization: None,
             subagent_usage: None,
             subagent_cost_usd: None,
@@ -123,38 +128,98 @@ impl LiliaTrajectoryView {
         subagent_usage: Option<AgentUsage>,
         subagent_cost_usd: Option<f64>,
     ) -> Self {
+        let clean_model = model_id
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        let limits = resolve_model_limits(clean_model, context_window_override, None, None);
+        Self::from_events_with_context_telemetry(
+            session_id,
+            events,
+            clean_model,
+            protocol_family,
+            limits,
+            None,
+            None,
+            subagent_usage,
+            subagent_cost_usd,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_events_with_context_telemetry(
+        session_id: &str,
+        events: &[AgentEventEnvelope],
+        model_id: Option<&str>,
+        protocol_family: Option<&str>,
+        limits: ResolvedModelLimits,
+        last_step_input_tokens: Option<u64>,
+        transcript_estimated_tokens: Option<u64>,
+        subagent_usage: Option<AgentUsage>,
+        subagent_cost_usd: Option<f64>,
+    ) -> Self {
         let mut view = Self::from_events(session_id, events);
         let clean_model = model_id
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(ToOwned::to_owned);
-        let cw = effective_context_window(clean_model.as_deref(), context_window_override);
+        let cw = limits.context_window;
+        let budget_plan = ContextBudgetPlan::for_limits(cw, limits.max_output_tokens);
         view.model_id = clean_model.clone();
         view.context_window = Some(cw);
+        view.auto_compact_threshold = Some(budget_plan.auto_compact_threshold);
 
-        let latest_turn_context_tokens = events
-            .iter()
-            .rev()
-            .find_map(|env| match &env.event {
-                AgentEvent::Usage { usage, .. } => {
-                    if input_tokens_exclude_cache_for_protocol(
-                        protocol_family,
-                        clean_model.as_deref(),
-                        usage,
-                    ) {
-                        Some(
+        let latest_turn_context_tokens = if let Some(anchor_tokens) =
+            last_step_input_tokens.filter(|&t| t > 0)
+        {
+            anchor_tokens
+        } else {
+            events
+                .iter()
+                .rev()
+                .find_map(|env| match &env.event {
+                    AgentEvent::Usage { turn_id, usage } => {
+                        let raw_input = if input_tokens_exclude_cache_for_protocol(
+                            protocol_family,
+                            clean_model.as_deref(),
+                            usage,
+                        ) {
                             usage
                                 .input_tokens
                                 .saturating_add(usage.cache_read_tokens)
-                                .saturating_add(usage.cache_creation_tokens),
-                        )
-                    } else {
-                        Some(usage.input_tokens)
+                                .saturating_add(usage.cache_creation_tokens)
+                        } else {
+                            usage.input_tokens
+                        };
+                        let completed_steps = events
+                            .iter()
+                            .filter(|step_env| {
+                                matches!(
+                                    &step_env.event,
+                                    AgentEvent::StepState {
+                                        turn_id: step_turn,
+                                        status,
+                                        ..
+                                    } if step_turn == turn_id && status == "model_completed"
+                                )
+                            })
+                            .count();
+                        if completed_steps > 1 {
+                            Some(
+                                transcript_estimated_tokens
+                                    .filter(|&est| est > 0)
+                                    .map_or_else(
+                                        || (raw_input / completed_steps as u64).max(1),
+                                        |est| est.min(raw_input),
+                                    ),
+                            )
+                        } else {
+                            Some(raw_input)
+                        }
                     }
-                }
-                _ => None,
-            })
-            .unwrap_or(0);
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
         if cw > 0 {
             view.context_utilization =
                 Some((latest_turn_context_tokens as f64 / cw as f64).clamp(0.0, 2.0));

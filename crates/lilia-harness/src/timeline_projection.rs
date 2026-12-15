@@ -663,6 +663,7 @@ fn project_process_group(
 
         let (detail, mut markdown) = build_step_detail_and_markdown(
             kind,
+            source_kind,
             source_id,
             first,
             second,
@@ -777,6 +778,7 @@ fn infer_step_status(
 
 fn build_step_detail_and_markdown(
     kind: TimelineStepKind,
+    source_kind: &str,
     source_id: Option<&str>,
     first: &TrajItemView<'_>,
     second: Option<&TrajItemView<'_>>,
@@ -788,7 +790,9 @@ fn build_step_detail_and_markdown(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| first.summary.trim());
 
-    let detail_raw = if let Some(src) =
+    let detail_raw = if source_kind == "compaction" {
+        String::from("已压缩早期对话上下文")
+    } else if let Some(src) =
         source_id.filter(|s| !s.is_empty() && kind == TimelineStepKind::Context)
     {
         if primary.is_empty() {

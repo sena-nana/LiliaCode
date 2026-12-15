@@ -3164,12 +3164,20 @@ fn desktop_provider_editor_enables_fetched_models_as_multi_select() {
         String::from("model-b"),
         String::from("model-c"),
     ];
+    let discovered: Vec<lilia_harness::DiscoveredProviderModel> = fetched
+        .iter()
+        .cloned()
+        .map(|id| lilia_harness::DiscoveredProviderModel {
+            id,
+            limits: Default::default(),
+        })
+        .collect();
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
         SettingsMsg::ProviderModelsLoaded {
-            result: Ok(fetched.clone()),
+            result: Ok(discovered),
         }
         .into(),
     )

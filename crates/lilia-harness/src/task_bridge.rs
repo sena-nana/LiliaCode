@@ -30,12 +30,13 @@ use crate::checkpoint::{
     CheckpointRestorePreview, CheckpointRestoreResult, WorkspaceCheckpointSummary,
 };
 use crate::compact::{
-    ContextCompactionOptions, ContextCompactionReport, build_compacted_events,
-    build_compaction_summary_message, build_deterministic_summary, build_model_compaction_prompt,
-    estimate_messages_tokens, estimate_prompt_overhead_tokens,
-    partition_session_for_compaction_with_force,
+    ContextBudgetPlan, ContextCompactionOptions, ContextCompactionReport, build_compacted_events,
+    build_compaction_summary_message, build_deterministic_summary,
+    build_model_compaction_prompt_bounded, estimate_messages_tokens,
+    estimate_prompt_overhead_tokens, partition_session_for_compaction_with_budget,
 };
 use crate::engine::{LiliaAgentEngine, ReasoningEffort, TaskStreamHandle};
+use crate::prompt_engine::ResolvedPromptTarget;
 use crate::permission_mode::{
     LiliaPermissionMode, PermissionRuleAction, extract_command_and_paths_from_args,
     is_safe_bypass_command,
@@ -929,67 +930,28 @@ impl<'a> LiliaTaskBridge<'a> {
         if !effective_prompt.trim().is_empty() {
             let _ = self.auto_title_task_if_default(task_id, &effective_prompt);
         }
-        let prompt_target =
-            self.engine
-                .resolve_prompt_target(&session.profile_id, Some(task_id), None, None);
-        let effective_provider = prompt_target.provider_id.clone();
-        let effective_model = Some(prompt_target.model_id.clone());
-        let context_window = self.engine.effective_context_window_for_provider(
-            effective_provider.as_deref(),
-            effective_model.as_deref(),
-        );
-        let dynamic_compact_threshold = ((context_window as f64) * 0.78)
-            .round()
-            .min(context_window.saturating_sub(2048) as f64)
-            .max(1024.0) as u64;
-
-        let profile_tools = self.engine.tools_for_profile(&session.profile_id);
-        let base_prefix_injections = self.engine.profile_system_injections_for_model(
-            &session.profile_id,
-            Some(&prompt_target.model_id),
-            Some(&prompt_target.protocol_family),
-        );
-        let profile_instructions: Vec<String> = base_prefix_injections
-            .iter()
-            .map(|inj| inj.text.clone())
-            .collect();
         let incoming_message = AgentMessage::user(&effective_prompt).with_parts(parts.clone());
-        let estimated_context_tokens = estimate_messages_tokens(&session.messages)
-            .saturating_add(estimate_messages_tokens(std::slice::from_ref(
-                &incoming_message,
-            )))
-            .saturating_add(estimate_prompt_overhead_tokens(
-                &profile_instructions,
-                &profile_tools,
-            ));
-
-        if estimated_context_tokens >= dynamic_compact_threshold
-            && let Ok(report) = self.compact_task_session_with_force(
-                task_id,
-                ContextCompactionOptions {
-                    keep_recent_turns: 2,
-                    max_summary_chars: 4_000,
-                    use_model_summary: true,
-                },
-                true,
-            )
-            && report.compacted
-        {
-            session = self.ensure_task_session(task_id)?;
-        }
-
         let mut effective_parts = parts;
         let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
         let reasoning_effort = self.task_reasoning_effort(task_id);
-        let mut auto_compacted_on_overflow = false;
+        let mut overflow_compaction_attempts = 0usize;
+        const MAX_OVERFLOW_COMPACTION_ATTEMPTS: usize = 2;
         let mut stop_continuations = 0usize;
         let mut inject_plan_exit_reminder = !self.is_task_plan_mode(task_id)
             && self.engine.plan_modes().take_pending_exit_reminder(task_id);
 
+        let _ = self.maybe_auto_compact_before_turn(
+            task_id,
+            &mut session,
+            Some(&incoming_message),
+        )?;
+
         loop {
+            let base_prefix_injections = self
+                .base_prefix_injections_for_task(&session, task_id);
             let mut user_message =
                 AgentMessage::user(&effective_prompt).with_parts(effective_parts.clone());
-            let mut prefix_injections = base_prefix_injections.clone();
+            let mut prefix_injections = base_prefix_injections;
             if self.is_task_plan_mode(task_id) {
                 self.engine.plan_modes().mark_active_turn(task_id);
                 prefix_injections.push(AgentMessageContextInjection {
@@ -1026,44 +988,47 @@ impl<'a> LiliaTaskBridge<'a> {
             let mut active_session_id = pre_turn_session_id.clone();
             let mut turn_id = format!("turn-{}", Uuid::new_v4());
 
-            let run_outcome = self.execute_turn_with_retry(
-                task_id,
-                &pre_turn_session_id,
-                pre_turn_seq,
-                &profile_id,
-                &mut active_session_id,
-                &mut turn_id,
-                |sid, tid| {
-                    let mut request =
-                        AgentRunRequest::new(profile_id.clone(), vec![user_message.clone()]);
-                    request.session_id = Some(sid.to_owned());
-                    request.turn_id = Some(tid.to_owned());
-                    request.max_steps = self
-                        .engine
-                        .effective_max_steps_for_profile(&profile_id)
-                        .unwrap_or(DEFAULT_CODING_MAX_STEPS);
-                    request.permission_mode = permission_mode;
-                    request.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
-                    request.stream = true;
-                    self.apply_task_request_overrides(
-                        task_id,
-                        &profile_id,
-                        reasoning_effort,
-                        &mut request,
-                    );
-                    request
-                },
-            );
-
-            match run_outcome {
-                Ok(result) => {
-                    let mut result = self.auto_resolve_session_allowed_approvals(
+            let run_outcome = self
+                .execute_turn_with_retry(
+                    task_id,
+                    &pre_turn_session_id,
+                    pre_turn_seq,
+                    &profile_id,
+                    &mut active_session_id,
+                    &mut turn_id,
+                    |sid, tid| {
+                        let mut request =
+                            AgentRunRequest::new(profile_id.clone(), vec![user_message.clone()]);
+                        request.session_id = Some(sid.to_owned());
+                        request.turn_id = Some(tid.to_owned());
+                        request.max_steps = self
+                            .engine
+                            .effective_max_steps_for_profile(&profile_id)
+                            .unwrap_or(DEFAULT_CODING_MAX_STEPS);
+                        request.permission_mode = permission_mode;
+                        request.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
+                        request.stream = true;
+                        self.apply_task_request_overrides(
+                            task_id,
+                            &profile_id,
+                            reasoning_effort,
+                            &mut request,
+                        );
+                        request
+                    },
+                )
+                .and_then(|result| {
+                    self.auto_resolve_session_allowed_approvals(
                         task_id,
                         &active_session_id,
                         &profile_id,
                         permission_mode,
                         result,
-                    )?;
+                    )
+                });
+
+            match run_outcome {
+                Ok(mut result) => {
                     self.sync_task_status_from_run(task_id, &result.status)?;
                     if result.status == AgentRunStatus::Completed {
                         self.maybe_auto_extract_memories(task_id, &effective_prompt, &result);
@@ -1087,6 +1052,12 @@ impl<'a> LiliaTaskBridge<'a> {
                                 );
                                 effective_parts.clear();
                                 session = self.ensure_task_session(task_id)?;
+                                let followup_msg = AgentMessage::user(&effective_prompt);
+                                let _ = self.maybe_auto_compact_before_turn(
+                                    task_id,
+                                    &mut session,
+                                    Some(&followup_msg),
+                                )?;
                                 continue;
                             }
                             return Err(HarnessError::Agent(feedback));
@@ -1110,29 +1081,61 @@ impl<'a> LiliaTaskBridge<'a> {
                     return Err(err);
                 }
                 Err(err) => {
-                    if !auto_compacted_on_overflow && is_context_overflow_error(&err) {
-                        // Rewind the failed attempt's emitted UserMessage/TurnState events before
-                        // compacting so neither session.events nor session.messages contains a
-                        // duplicate trailing user turn when we retry on the compacted session.
-                        let _ = self.rewind_task_session_if_advanced(
+                    if overflow_compaction_attempts < MAX_OVERFLOW_COMPACTION_ATTEMPTS
+                        && is_context_overflow_error(&err)
+                    {
+                        let committed_side_effects =
+                            self.turn_committed_side_effects(&active_session_id, pre_turn_seq, &turn_id);
+                        if !committed_side_effects {
+                            let _ = self.rewind_task_session_if_advanced(
+                                task_id,
+                                &pre_turn_session_id,
+                                pre_turn_seq,
+                                &profile_id,
+                            );
+                        }
+                        let completed_tools = if committed_side_effects {
+                            self.collect_completed_turn_tool_actions(&active_session_id, pre_turn_seq)
+                        } else {
+                            Vec::new()
+                        };
+                        let plan = self.budget_plan_for_task(task_id, &profile_id);
+                        let prefer_keep_one =
+                            overflow_compaction_attempts == 0 && !committed_side_effects;
+                        let tail_budget = if overflow_compaction_attempts == 0 {
+                            Some(plan.tail_token_budget)
+                        } else {
+                            Some((plan.tail_token_budget / 2).max(1_024))
+                        };
+                        self.engine
+                            .push_task_status_note(task_id, "上下文超出上限，正在自动压缩...");
+                        match self.compact_for_overflow_recovery(
                             task_id,
-                            &pre_turn_session_id,
-                            pre_turn_seq,
-                            &profile_id,
-                        );
-                        if let Ok(report) = self.compact_task_session_with_force(
-                            task_id,
-                            ContextCompactionOptions {
-                                keep_recent_turns: 1,
-                                max_summary_chars: 4_000,
-                                use_model_summary: true,
-                            },
-                            true,
-                        ) && report.compacted
-                        {
-                            auto_compacted_on_overflow = true;
-                            session = self.ensure_task_session(task_id)?;
-                            continue;
+                            &plan,
+                            prefer_keep_one,
+                            tail_budget,
+                        ) {
+                            Ok(report) if report.compacted => {
+                                overflow_compaction_attempts += 1;
+                                session = self.ensure_task_session(task_id)?;
+                                if committed_side_effects {
+                                    effective_prompt = format_overflow_continuation_prompt(
+                                        "Context was automatically compacted mid-turn to free space.",
+                                        &completed_tools,
+                                        "without repeating already-finished file edits or commands.",
+                                    );
+                                    effective_parts.clear();
+                                }
+                                self.engine.push_task_status_note(
+                                    task_id,
+                                    "上下文已自动压缩，正在继续...",
+                                );
+                                continue;
+                            }
+                            Err(cancel_err @ HarnessError::Cancelled { .. }) => {
+                                return Err(cancel_err);
+                            }
+                            _ => {}
                         }
                     }
                     self.fire_notification_hook(
@@ -1147,6 +1150,124 @@ impl<'a> LiliaTaskBridge<'a> {
                     return Err(err);
                 }
             }
+        }
+    }
+
+    fn budget_plan_for_task(&self, task_id: &TaskId, profile_id: &str) -> ContextBudgetPlan {
+        let prompt_target =
+            self.engine
+                .resolve_prompt_target(profile_id, Some(task_id), None, None);
+        self.engine.context_budget_plan_for_provider(
+            prompt_target.provider_id.as_deref(),
+            Some(&prompt_target.model_id),
+        )
+    }
+
+    fn base_prefix_injections_for_task(
+        &self,
+        session: &AgentSession,
+        task_id: &TaskId,
+    ) -> Vec<AgentMessageContextInjection> {
+        let prompt_target =
+            self.engine
+                .resolve_prompt_target(&session.profile_id, Some(task_id), None, None);
+        self.engine.profile_system_injections_for_model(
+            &session.profile_id,
+            Some(&prompt_target.model_id),
+            Some(&prompt_target.protocol_family),
+        )
+    }
+
+    fn projected_context_tokens_for_session(
+        &self,
+        session: &AgentSession,
+        prompt_target: &ResolvedPromptTarget,
+        incoming: Option<&AgentMessage>,
+    ) -> u64 {
+        let incoming_tokens = incoming.map_or(0, |msg| {
+            estimate_messages_tokens(std::slice::from_ref(msg))
+        });
+        let profile_tools = self.engine.tools_for_profile(&session.profile_id);
+        let base_prefix_injections = self.engine.profile_system_injections_for_model(
+            &session.profile_id,
+            Some(&prompt_target.model_id),
+            Some(&prompt_target.protocol_family),
+        );
+        let profile_instructions: Vec<String> = base_prefix_injections
+            .iter()
+            .map(|inj| inj.text.clone())
+            .collect();
+        let dynamic_context_reserve = if profile_instructions.is_empty() {
+            0
+        } else {
+            2_048
+        };
+        let estimated_floor = estimate_messages_tokens(&session.messages)
+            .saturating_add(incoming_tokens)
+            .saturating_add(estimate_prompt_overhead_tokens(
+                &profile_instructions,
+                &profile_tools,
+            ))
+            .saturating_add(dynamic_context_reserve);
+
+        if let Some(anchor) = self.engine.session_context_anchor(&session.session_id)
+            && let Some(covered) = anchor.session_message_count
+            && covered <= session.messages.len()
+        {
+            let delta = estimate_messages_tokens(&session.messages[covered..]);
+            let anchor_est = anchor
+                .input_tokens
+                .saturating_add(delta)
+                .saturating_add(incoming_tokens);
+            return anchor_est.max(estimated_floor);
+        }
+        estimated_floor
+    }
+
+    fn maybe_auto_compact_before_turn(
+        &self,
+        task_id: &TaskId,
+        session: &mut AgentSession,
+        incoming: Option<&AgentMessage>,
+    ) -> Result<Option<ContextCompactionReport>, HarnessError> {
+        let prompt_target =
+            self.engine
+                .resolve_prompt_target(&session.profile_id, Some(task_id), None, None);
+        let plan = self.engine.context_budget_plan_for_provider(
+            prompt_target.provider_id.as_deref(),
+            Some(&prompt_target.model_id),
+        );
+        let projected =
+            self.projected_context_tokens_for_session(session, &prompt_target, incoming);
+        if projected < plan.auto_compact_threshold {
+            return Ok(None);
+        }
+        self.engine
+            .push_task_status_note(task_id, "上下文接近上限，正在自动压缩...");
+        let options = ContextCompactionOptions {
+            keep_recent_turns: 2,
+            max_summary_chars: plan.max_summary_chars(),
+            use_model_summary: true,
+        };
+        match self.compact_task_session_internal(
+            task_id,
+            options,
+            Some(plan.tail_token_budget),
+            Some(plan),
+            true,
+        ) {
+            Ok(report)
+                if report.compacted
+                    && report.compacted_estimated_tokens < report.original_estimated_tokens =>
+            {
+                *session = self.ensure_task_session(task_id)?;
+                self.engine
+                    .push_task_status_note(task_id, "上下文已自动压缩，正在继续...");
+                Ok(Some(report))
+            }
+            Ok(_) => Ok(None),
+            Err(err @ HarnessError::Cancelled { .. }) => Err(err),
+            Err(_) => Ok(None),
         }
     }
 
@@ -1532,6 +1653,76 @@ impl<'a> LiliaTaskBridge<'a> {
             }
         }
         false
+    }
+
+    fn collect_completed_turn_tool_actions(&self, session_id: &str, after_seq: u64) -> Vec<String> {
+        let Ok(session) = self.engine.get_session(session_id) else {
+            return Vec::new();
+        };
+        let completed_ids: std::collections::BTreeSet<&str> = session
+            .events
+            .iter()
+            .filter(|env| env.sequence > after_seq)
+            .filter_map(|env| match &env.event {
+                AgentEvent::ToolCallCompleted { call_id, .. }
+                | AgentEvent::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut seen_calls = std::collections::BTreeSet::new();
+        let mut actions = Vec::new();
+        for env in &session.events {
+            if env.sequence <= after_seq {
+                continue;
+            }
+            if let AgentEvent::ToolCallStarted { call_id, name, .. } = &env.event
+                && completed_ids.contains(call_id.as_str())
+                && seen_calls.insert(call_id.as_str())
+            {
+                actions.push(name.clone());
+                if actions.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        actions
+    }
+
+    fn compact_for_overflow_recovery(
+        &self,
+        task_id: &TaskId,
+        plan: &ContextBudgetPlan,
+        prefer_keep_one_turn: bool,
+        tail_budget: Option<u64>,
+    ) -> Result<ContextCompactionReport, HarnessError> {
+        let max_summary_chars = plan.max_summary_chars();
+        if prefer_keep_one_turn {
+            let report = self.compact_task_session_internal(
+                task_id,
+                ContextCompactionOptions {
+                    keep_recent_turns: 1,
+                    max_summary_chars,
+                    use_model_summary: true,
+                },
+                tail_budget,
+                Some(*plan),
+                true,
+            )?;
+            if report.compacted {
+                return Ok(report);
+            }
+        }
+        self.compact_task_session_internal(
+            task_id,
+            ContextCompactionOptions {
+                keep_recent_turns: 0,
+                max_summary_chars,
+                use_model_summary: true,
+            },
+            None,
+            Some(*plan),
+            true,
+        )
     }
 
     fn prepare_slash_skill_prompt(
@@ -1973,6 +2164,17 @@ impl<'a> LiliaTaskBridge<'a> {
         options: ContextCompactionOptions,
         force_intra_turn: bool,
     ) -> Result<ContextCompactionReport, HarnessError> {
+        self.compact_task_session_internal(task_id, options, None, None, force_intra_turn)
+    }
+
+    fn compact_task_session_internal(
+        &self,
+        task_id: &TaskId,
+        options: ContextCompactionOptions,
+        tail_token_budget: Option<u64>,
+        budget_plan: Option<ContextBudgetPlan>,
+        force_intra_turn: bool,
+    ) -> Result<ContextCompactionReport, HarnessError> {
         let task = self.require_mutable_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let binding = bindings.first().ok_or_else(|| {
@@ -2032,9 +2234,10 @@ impl<'a> LiliaTaskBridge<'a> {
             }
         }
 
-        let Some(split) = partition_session_for_compaction_with_force(
+        let Some(split) = partition_session_for_compaction_with_budget(
             &source,
             options.keep_recent_turns,
+            tail_token_budget,
             force_intra_turn,
         ) else {
             let turn_count = source
@@ -2058,18 +2261,24 @@ impl<'a> LiliaTaskBridge<'a> {
         };
 
         let target_profile_id = self.effective_profile_id_for_task(task_id);
+        let provider_override = self.task_provider_override(task_id);
         let model_override = self.task_model_override(task_id);
+        let plan = budget_plan
+            .unwrap_or_else(|| self.budget_plan_for_task(task_id, &target_profile_id));
         let summary = if options.use_model_summary && self.engine.has_registered_provider() {
-            let prompt =
-                build_model_compaction_prompt(&split.earlier_messages, options.max_summary_chars);
-            match self
-                .engine
-                .summarize_messages_with_model_override_for_session(
-                    Some(&source.session_id),
-                    &target_profile_id,
-                    &prompt,
-                    model_override.as_deref(),
-                ) {
+            let prompt = build_model_compaction_prompt_bounded(
+                &split.earlier_messages,
+                options.max_summary_chars,
+                plan.model_compaction_input_chars(),
+            );
+            match self.engine.summarize_messages_with_target_for_session(
+                Some(&source.session_id),
+                &target_profile_id,
+                &prompt,
+                provider_override.as_deref(),
+                model_override.as_deref(),
+                Some(plan.summary_max_output_tokens()),
+            ) {
                 Ok(text) if !text.trim().is_empty() => text,
                 Err(err @ HarnessError::Cancelled { .. }) => return Err(err),
                 _ => {
@@ -2125,6 +2334,7 @@ impl<'a> LiliaTaskBridge<'a> {
         let baseline = compacted_session.events.last().map_or(0, |e| e.sequence);
         self.engine
             .record_task_session_binding(&task.id, &compacted_session.session_id, baseline);
+        self.engine.clear_session_context_anchor(&source.session_id);
 
         Ok(ContextCompactionReport {
             task_id: task.id,
@@ -2168,6 +2378,7 @@ impl<'a> LiliaTaskBridge<'a> {
             .as_str()
             .to_owned();
         let session = self.ensure_task_session(task_id)?;
+        let pre_resolve_seq = session.next_event_sequence;
         if session.session_id != old_session_id {
             for decision in &mut decisions {
                 if decision.session_id == old_session_id {
@@ -2215,6 +2426,11 @@ impl<'a> LiliaTaskBridge<'a> {
                 Err(err)
             }
             Err(err) => {
+                if let Some(recovered) =
+                    self.recover_resume_overflow(task_id, &session, pre_resolve_seq, &err)?
+                {
+                    return Ok(recovered);
+                }
                 self.fire_notification_hook(
                     &session.session_id,
                     &format!("Agent turn failed: {err}"),
@@ -2342,6 +2558,11 @@ impl<'a> LiliaTaskBridge<'a> {
                 {
                     let _ = self.engine.plan_modes().restore_active(task_id);
                 }
+                if let Some(recovered) =
+                    self.recover_resume_overflow(task_id, &session, pre_resolve_seq, &err)?
+                {
+                    return Ok(recovered);
+                }
                 self.fire_notification_hook(
                     &session.session_id,
                     &format!("Agent turn failed: {err}"),
@@ -2351,6 +2572,48 @@ impl<'a> LiliaTaskBridge<'a> {
                 Err(err)
             }
         }
+    }
+
+    fn recover_resume_overflow(
+        &self,
+        task_id: &TaskId,
+        session: &AgentSession,
+        pre_resolve_seq: u64,
+        err: &HarnessError,
+    ) -> Result<Option<AgentRunResult>, HarnessError> {
+        if !is_context_overflow_error(err) {
+            return Ok(None);
+        }
+        let advanced = self
+            .engine
+            .get_session(&session.session_id)
+            .ok()
+            .is_some_and(|s| s.next_event_sequence > pre_resolve_seq);
+        if !advanced {
+            return Ok(None);
+        }
+        let completed_tools =
+            self.collect_completed_turn_tool_actions(&session.session_id, pre_resolve_seq);
+        let plan = self.budget_plan_for_task(task_id, &session.profile_id);
+        self.engine
+            .push_task_status_note(task_id, "上下文超出上限，正在自动压缩...");
+        let report = self.compact_for_overflow_recovery(
+            task_id,
+            &plan,
+            true,
+            Some(plan.tail_token_budget),
+        )?;
+        if !report.compacted {
+            return Ok(None);
+        }
+        self.engine
+            .push_task_status_note(task_id, "上下文已自动压缩，正在继续...");
+        let prompt = format_overflow_continuation_prompt(
+            "Context was automatically compacted after resolving the pending action.",
+            &completed_tools,
+            "without repeating already-finished actions.",
+        );
+        self.run_task_prompt(task_id, &prompt).map(Some)
     }
 
     pub fn has_registered_provider(&self) -> bool {
@@ -2373,14 +2636,23 @@ impl<'a> LiliaTaskBridge<'a> {
         let _ = self.product_store.get_task(task_id)?;
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let Some(binding) = bindings.first() else {
-            return Ok(LiliaTrajectoryView::empty(format!(
+            let mut empty = LiliaTrajectoryView::empty(format!(
                 "unbound:{}",
                 task_id.as_str()
-            )));
+            ));
+            let profile_id = self.effective_profile_id_for_task(task_id);
+            let plan = self.budget_plan_for_task(task_id, &profile_id);
+            empty.context_window = Some(plan.context_window);
+            empty.auto_compact_threshold = Some(plan.auto_compact_threshold);
+            return Ok(empty);
         };
+        let provider_override = self.task_provider_override(task_id);
         let model_override = self.task_model_override(task_id);
-        self.engine
-            .trajectory_for_model(binding.agent_session.as_str(), model_override.as_deref())
+        self.engine.trajectory_for_task_target(
+            binding.agent_session.as_str(),
+            provider_override.as_deref(),
+            model_override.as_deref(),
+        )
     }
 
     pub fn task_timeline_projection(
@@ -2779,9 +3051,36 @@ pub(crate) fn is_context_overflow_error(err: &HarnessError) -> bool {
         || msg.contains("input is too long")
         || msg.contains("too many tokens")
         || msg.contains("exceeds the context window")
+        || msg.contains("exceeds the maximum number of tokens")
+        || msg.contains("token count exceeds")
+        || msg.contains("input token count")
         || msg.contains("context window")
+        || msg.contains("context size")
+        || msg.contains("num_ctx")
         || msg.contains("token limit exceeded")
         || msg.contains("request too large")
+}
+
+fn format_overflow_continuation_prompt(
+    lead: &str,
+    completed_tools: &[String],
+    closing: &str,
+) -> String {
+    if completed_tools.is_empty() {
+        return format!(
+            "{lead} Continue from the compacted summary and complete any remaining work {closing}"
+        );
+    }
+    let mut prompt = format!(
+        "{lead} Completed actions in the interrupted turn:\n"
+    );
+    for tool in completed_tools {
+        prompt.push_str(&format!("- {tool}\n"));
+    }
+    prompt.push_str(&format!(
+        "Continue from the compacted summary and complete any remaining work {closing}"
+    ));
+    prompt
 }
 
 fn transient_retry_backoff(attempt: usize) -> Duration {

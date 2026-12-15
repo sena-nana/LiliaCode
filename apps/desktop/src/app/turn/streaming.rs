@@ -345,6 +345,17 @@ impl LiliaDesktopApp {
                         }
                     };
                     let drain_subagent_live = |rx: &mut lilia_harness::SubagentLiveSubscription| {
+                        if let Some(tracker) = subagent_tracker.as_ref() {
+                            for note in tracker.drain_status_notes() {
+                                durable_ctx.dispatch(
+                                    ConversationMsg::StreamStatusNote {
+                                        task_id: durable_task_id.clone(),
+                                        note,
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
                         while let Some(up) = rx.try_recv() {
                             let matches = subagent_tracker
                                 .as_ref()

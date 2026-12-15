@@ -1080,8 +1080,13 @@ impl LiliaDesktopApp {
         }
         let (used_tokens, context_window, context_percent, cost_label) =
             telemetry_conversation_metrics(trajectory_view.as_ref());
+        let auto_compact_threshold = trajectory_view
+            .as_ref()
+            .and_then(|v| v.auto_compact_threshold)
+            .unwrap_or(0);
         initial.conversation.timeline.telemetry_context_used_tokens = used_tokens;
         initial.conversation.timeline.telemetry_context_window = context_window;
+        initial.conversation.timeline.telemetry_auto_compact_threshold = auto_compact_threshold;
         initial.conversation.timeline.telemetry_context_percent = context_percent;
         initial.conversation.timeline.telemetry_cost_label = cost_label;
 
@@ -1821,60 +1826,7 @@ impl LiliaDesktopApp {
                 .cache_hit_label()
                 .set(telemetry.cache_hit_label);
         }
-        let (used_tokens, context_window, context_percent, cost_label) =
-            telemetry_conversation_metrics(trajectory_view);
-        if store
-            .conversation()
-            .timeline()
-            .telemetry_context_used_tokens()
-            .get_untracked()
-            != used_tokens
-        {
-            store
-                .conversation()
-                .timeline()
-                .telemetry_context_used_tokens()
-                .set(used_tokens);
-        }
-        if store
-            .conversation()
-            .timeline()
-            .telemetry_context_window()
-            .get_untracked()
-            != context_window
-        {
-            store
-                .conversation()
-                .timeline()
-                .telemetry_context_window()
-                .set(context_window);
-        }
-        if store
-            .conversation()
-            .timeline()
-            .telemetry_context_percent()
-            .get_untracked()
-            != context_percent
-        {
-            store
-                .conversation()
-                .timeline()
-                .telemetry_context_percent()
-                .set(context_percent);
-        }
-        if store
-            .conversation()
-            .timeline()
-            .telemetry_cost_label()
-            .get_untracked()
-            != cost_label
-        {
-            store
-                .conversation()
-                .timeline()
-                .telemetry_cost_label()
-                .set(cost_label);
-        }
+        apply_conversation_telemetry_to_store(store, trajectory_view);
 
         let project_rows: Vec<ProjectRow> = projects.iter().map(ProjectRow::from_project).collect();
         if store.shell().projects().get_untracked() != project_rows {
@@ -2653,6 +2605,35 @@ pub(in crate::app) fn provider_models_map(
         map.insert(profile.id.clone(), models);
     }
     map
+}
+
+pub(in crate::app) fn apply_conversation_telemetry_to_store(
+    store: Store<WorkbenchStore>,
+    view: Option<&LiliaTrajectoryView>,
+) {
+    let (used_tokens, context_window, context_percent, cost_label) =
+        telemetry_conversation_metrics(view);
+    let auto_compact_threshold = view
+        .and_then(|v| v.auto_compact_threshold)
+        .unwrap_or(0);
+    let timeline = store.conversation().timeline();
+    if timeline.telemetry_context_used_tokens().get_untracked() != used_tokens {
+        timeline.telemetry_context_used_tokens().set(used_tokens);
+    }
+    if timeline.telemetry_context_window().get_untracked() != context_window {
+        timeline.telemetry_context_window().set(context_window);
+    }
+    if timeline.telemetry_auto_compact_threshold().get_untracked() != auto_compact_threshold {
+        timeline
+            .telemetry_auto_compact_threshold()
+            .set(auto_compact_threshold);
+    }
+    if timeline.telemetry_context_percent().get_untracked() != context_percent {
+        timeline.telemetry_context_percent().set(context_percent);
+    }
+    if timeline.telemetry_cost_label().get_untracked() != cost_label {
+        timeline.telemetry_cost_label().set(cost_label);
+    }
 }
 
 pub(in crate::app) fn telemetry_conversation_metrics(

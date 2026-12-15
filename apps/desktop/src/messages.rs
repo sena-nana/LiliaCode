@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use lilia_harness::{BrowserScope, ProviderConnectionTestResult};
+use lilia_harness::{BrowserScope, DiscoveredProviderModel, ProviderConnectionTestResult};
 use nana_ui::runtime::{ActionId, StableNodeId};
 use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
@@ -1101,7 +1101,7 @@ pub enum SettingsMsg {
     ResetProviderForm,
     FetchProviderModels,
     ProviderModelsLoaded {
-        result: Result<Vec<String>, String>,
+        result: Result<Vec<DiscoveredProviderModel>, String>,
     },
     SetDraftMcpTransport(&'static str),
     SaveMcpServer,

@@ -404,6 +404,7 @@ impl LiliaDesktopApp {
                     apply_providers_sync_payload(store, *payload);
                     self.sync_permission_rules(store);
                     let _ = self.sync_runtime_introspection(store);
+                    self.sync_telemetry_extras(store);
                     let settings = store.settings();
                     let draft_clean = !settings.provider_draft_open().get_untracked()
                         || (!settings.editing_provider_id().get_untracked().is_empty()
@@ -1389,6 +1390,7 @@ impl LiliaDesktopApp {
         let view = active_task_id
             .as_ref()
             .and_then(|tid| self.harness_read().task_trajectory(tid).ok());
+        crate::app::workbench::apply_conversation_telemetry_to_store(store, view.as_ref());
         let snap = TelemetrySnapshot::from_view(view.as_ref());
         let prompt_inspection = self
             .harness_read()

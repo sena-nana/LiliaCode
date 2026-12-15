@@ -6245,3 +6245,382 @@ fn global_permission_model_and_effort_persist_and_bypass_allows_safe_shell_wrapp
         .expect("danger run should pause");
     assert_eq!(danger_res.status, AgentRunStatus::WaitingApproval);
 }
+
+#[test]
+fn non_default_task_provider_override_drives_trajectory_context_window_and_compaction_routing() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+
+    let default_adapter = Arc::new(ScriptedAdapter::new(vec![text_result("default reply")]));
+    let secondary_adapter = Arc::new(ScriptedAdapter::new(vec![
+        text_result("secondary turn 1"),
+        text_result("secondary turn 2"),
+        text_result("secondary turn 3"),
+        text_result("compacted summary from secondary"),
+    ]));
+
+    let default_cfg = LiliaProviderConfig::WithOptions {
+        base: Box::new(default_adapter.provider_config()),
+        models: vec!["scripted-model".into()],
+        proxy_url: None,
+        custom_headers: BTreeMap::new(),
+        context_window_override: Some(64_000),
+        model_limits: Default::default(),
+    };
+    let mut sec_models = BTreeMap::new();
+    sec_models.insert("sec-large-model".into(), ModelCapability::default());
+    let sec_base = LiliaProviderConfig::Adapter {
+        descriptor: ProviderInstanceDescriptor {
+            provider_id: "secondary".into(),
+            adapter_id: secondary_adapter.descriptor.adapter_id.clone(),
+            endpoint: "http://127.0.0.1:0".into(),
+            credential: CredentialRef {
+                credential_id: "k2".into(),
+                revision: 1,
+            },
+            models: sec_models,
+            headers: BTreeMap::new(),
+            compatibility: BTreeMap::new(),
+            remote_execution_allowed: false,
+        },
+        adapter: Arc::clone(&secondary_adapter) as Arc<dyn ModelProtocolAdapter>,
+        set_as_default: false,
+    };
+    let sec_cfg = LiliaProviderConfig::WithOptions {
+        base: Box::new(sec_base),
+        models: vec!["sec-large-model".into()],
+        proxy_url: None,
+        custom_headers: BTreeMap::new(),
+        context_window_override: None,
+        model_limits: BTreeMap::from([(
+            "sec-large-model".into(),
+            lilia_harness::LiliaModelLimits {
+                context_window: Some(512_000),
+                max_output_tokens: Some(32_000),
+            },
+        )]),
+    };
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![default_cfg, sec_cfg],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let task = runtime.create_task(None, "Override Task").expect("task");
+    runtime
+        .set_task_provider_override(&task.id, Some("secondary"))
+        .expect("set provider override");
+    runtime
+        .set_task_model_override(&task.id, Some("sec-large-model"))
+        .expect("set model override");
+
+    runtime
+        .run_task_prompt(&task.id, "Turn 1")
+        .expect("turn 1");
+    runtime
+        .run_task_prompt(&task.id, "Turn 2")
+        .expect("turn 2");
+    runtime
+        .run_task_prompt(&task.id, "Turn 3")
+        .expect("turn 3");
+
+    let traj = runtime.task_trajectory(&task.id).expect("trajectory");
+    assert_eq!(traj.context_window, Some(512_000));
+    assert!(traj.auto_compact_threshold.is_some_and(|t| t > 350_000));
+
+    let report = runtime
+        .compact_task_session(&task.id)
+        .expect("compact on overridden provider");
+    assert!(report.compacted);
+    assert!(
+        report.summary.contains("compacted summary from secondary"),
+        "expected compaction summary call to route to secondary provider, got: {}",
+        report.summary
+    );
+    assert_eq!(default_adapter.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn multi_step_tool_turn_reports_single_step_context_and_triggers_layer2_micro_compaction() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+    // Write 3 large files in workspace so workspace.read_file returns huge tool outputs.
+    for idx in 1..=3 {
+        std::fs::write(
+            ws.path().join(format!("big_{idx}.txt")),
+            format!("LINE_{idx} {}", "x".repeat(7_500)),
+        )
+        .expect("write big file");
+    }
+
+    let make_step_tool = |cid: &str, file: &str, input_tokens: u64| {
+        Ok(AgentModelGenerateResult {
+            message: AgentMessage::assistant(""),
+            reasoning: None,
+            stop_reason: AgentModelStopReason::ToolCalls,
+            tool_calls: vec![AgentToolCall {
+                call_id: cid.into(),
+                name: "workspace.read_file".into(),
+                input: json!({ "path": file }),
+            }],
+            usage: AgentUsage::new(input_tokens, 50),
+            cost_microunits: 0,
+            raw: None,
+            output_resource: None,
+        })
+    };
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        make_step_tool("c1", "big_1.txt", 1_500),
+        make_step_tool("c2", "big_2.txt", 3_000),
+        make_step_tool("c3", "big_3.txt", 4_500),
+        Ok(AgentModelGenerateResult {
+            message: AgentMessage::assistant("Read all 3 files cleanly."),
+            reasoning: None,
+            stop_reason: AgentModelStopReason::Stop,
+            tool_calls: Vec::new(),
+            usage: AgentUsage::new(4_800, 80),
+            cost_microunits: 0,
+            raw: None,
+            output_resource: None,
+        }),
+    ]));
+
+    // Small 8_192 context window so step 4 triggers Layer 2 intra-turn micro-compaction!
+    let cfg = LiliaProviderConfig::WithOptions {
+        base: Box::new(adapter.provider_config()),
+        models: vec!["scripted-model".into()],
+        proxy_url: None,
+        custom_headers: BTreeMap::new(),
+        context_window_override: None,
+        model_limits: BTreeMap::from([(
+            "scripted-model".into(),
+            lilia_harness::LiliaModelLimits {
+                context_window: Some(8_192),
+                max_output_tokens: Some(1_024),
+            },
+        )]),
+    };
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![cfg],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let task = runtime.create_task(None, "Multi-Step Guard").expect("task");
+    let res = runtime
+        .run_task_prompt(&task.id, "Read big_1, big_2, big_3")
+        .expect("run multi-step");
+    assert_eq!(res.status, AgentRunStatus::Completed);
+
+    // Trajectory must reflect single-step occupancy (~4_800 / 8_192 ~= 0.59), NOT summed 13_800 (>1.6)!
+    let traj = runtime.task_trajectory(&task.id).expect("trajectory");
+    assert_eq!(traj.context_window, Some(8_192));
+    let util = traj.context_utilization.expect("context utilization");
+    assert!(
+        util < 0.85,
+        "expected single-step context utilization < 0.85 (not multi-step sum), got {util}"
+    );
+
+    // Durable session history keeps the original full tool output untouched.
+    let durable_msgs = runtime.task_messages(&task.id).expect("durable messages");
+    assert!(
+        durable_msgs
+            .iter()
+            .any(|m| m.role == AgentRole::Tool && m.content.contains("LINE_1")),
+        "durable session history must preserve full tool output"
+    );
+
+    // Meanwhile, the last outgoing request to the model had earlier tool output micro-compacted!
+    let reqs = adapter.seen_requests.lock().unwrap();
+    let last_req = reqs.last().expect("final model request");
+    let compacted_seen = last_req
+        .request
+        .messages
+        .iter()
+        .any(|m| m.role == AgentRole::Tool && m.content.contains("micro-compacted"));
+    assert!(
+        compacted_seen,
+        "expected Layer 2 micro-compaction to trim earlier tool output in final request"
+    );
+}
+
+#[test]
+fn layer1_auto_compaction_triggers_pre_turn_and_recovers_overflow_without_replaying_writes() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+    let log_file = ws.path().join("writes.log");
+
+    // Turn 1 writes a marker once via workspace.write_file.
+    // Turn 2 runs with a context_length_exceeded error AFTER committing a side-effect write,
+    // verifying overflow recovery compacts and continues WITHOUT re-executing Turn 2's initial write!
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        // Turn 1
+        text_result("Initial turn completed cleanly."),
+        // Turn 2 step 1: commits a real file write
+        tool_call_result(
+            "w1",
+            "workspace.write_file",
+            json!({ "path": "writes.log", "content": "written-once\n" }),
+        ),
+        // Turn 2 step 2: fails with context_length_exceeded AFTER side effect committed
+        Err(ProtocolError {
+            code: "context_length_exceeded".into(),
+            class: ProtocolErrorClass::NonRetryable,
+            message: "context_length_exceeded: input exceeds maximum context length".into(),
+            retry_after_ms: None,
+        }),
+        // Compaction summary call triggered by overflow recovery
+        text_result("Compacted summary: writes.log was already written once."),
+        // Continuation step on compacted session completes without calling write_file again
+        text_result("Continued from summary and finished safely."),
+    ]));
+
+    let cfg = LiliaProviderConfig::WithOptions {
+        base: Box::new(adapter.provider_config()),
+        models: vec!["scripted-model".into()],
+        proxy_url: None,
+        custom_headers: BTreeMap::new(),
+        context_window_override: None,
+        model_limits: BTreeMap::from([(
+            "scripted-model".into(),
+            lilia_harness::LiliaModelLimits {
+                context_window: Some(32_000),
+                max_output_tokens: Some(4_096),
+            },
+        )]),
+    };
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Code,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![cfg],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let task = runtime.create_task(None, "Safe Overflow").expect("task");
+    runtime
+        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+        .expect("bypass mode for write test");
+    runtime
+        .run_task_prompt(&task.id, "First message")
+        .expect("turn 1");
+
+    let res = runtime
+        .run_task_prompt(&task.id, "Write writes.log once and finish")
+        .expect("turn 2 should recover from overflow cleanly");
+    assert_eq!(res.status, AgentRunStatus::Completed);
+    assert_eq!(
+        std::fs::read_to_string(&log_file).expect("writes.log exists"),
+        "written-once\n"
+    );
+
+    // Verify the continuation prompt did not replay the original user prompt verbatim as a new turn
+    let reqs = adapter.seen_requests.lock().unwrap();
+    let final_req = reqs.last().expect("final continuation request");
+    assert!(
+        final_req
+            .request
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Compacted summary: writes.log was already written once.")),
+        "continuation must carry compacted summary"
+    );
+    assert!(
+        final_req
+            .request
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Context was automatically compacted mid-turn")),
+        "side-effect-safe recovery must continue via internal continuation prompt"
+    );
+}
+
+#[test]
+fn layer1_pre_turn_auto_compaction_triggers_before_overflow_at_dynamic_threshold() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+
+    let big_reply = "summary-worthy-detail ".repeat(500);
+    let adapter = Arc::new(ScriptedAdapter::new(vec![
+        // Turn 1 (~2_750 tokens) + Turn 2 (~2_750 tokens => total ~5_500+ > 5_222 threshold)
+        text_result(&big_reply),
+        text_result(&big_reply),
+        // Pre-turn compaction summary before Turn 3
+        text_result("Auto-compacted prior 2 turns cleanly."),
+        // Turn 3 reply
+        text_result("Turn 3 answered after pre-turn auto-compaction."),
+    ]));
+
+    let cfg = LiliaProviderConfig::WithOptions {
+        base: Box::new(adapter.provider_config()),
+        models: vec!["scripted-model".into()],
+        proxy_url: None,
+        custom_headers: BTreeMap::new(),
+        context_window_override: None,
+        model_limits: BTreeMap::from([(
+            "scripted-model".into(),
+            lilia_harness::LiliaModelLimits {
+                context_window: Some(8_192),
+                max_output_tokens: Some(1_024),
+            },
+        )]),
+    };
+
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        LiliaDataPaths::from_home(home.path()),
+        LiliaMode::Minimal,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![cfg],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+
+    let task = runtime.create_task(None, "Pre-Turn Auto Compact").expect("task");
+    let initial_session_id = runtime
+        .ensure_task_session(&task.id)
+        .expect("ensure session")
+        .session_id;
+
+    runtime.run_task_prompt(&task.id, "Turn 1").expect("t1");
+    runtime.run_task_prompt(&task.id, "Turn 2").expect("t2");
+
+    let t3 = runtime
+        .run_task_prompt(&task.id, "Turn 3 should auto-compact first")
+        .expect("t3");
+    assert_eq!(t3.status, AgentRunStatus::Completed);
+
+    let after_session = runtime.ensure_task_session(&task.id).expect("session after");
+    assert_ne!(
+        after_session.session_id, initial_session_id,
+        "pre-turn auto-compaction must rebind task to a new compacted session"
+    );
+    assert!(
+        after_session
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Auto-compacted prior 2 turns cleanly.")),
+        "compacted session must start with the semantic summary"
+    );
+}

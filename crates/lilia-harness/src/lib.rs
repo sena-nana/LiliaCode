@@ -48,10 +48,11 @@ pub use checkpoint::{
     WorkspaceCheckpointSummary,
 };
 pub use compact::{
-    COMPACTION_MESSAGE_NAME, COMPACTION_PROVIDER_ID, ContextCompactionOptions,
-    ContextCompactionReport, DEFAULT_MODEL_COMPACTION_INPUT_CHARS, build_deterministic_summary,
-    build_model_compaction_prompt, build_model_compaction_prompt_bounded, estimate_messages_tokens,
-    estimate_prompt_overhead_tokens, estimate_text_tokens,
+    COMPACTION_MESSAGE_NAME, COMPACTION_PROVIDER_ID, ContextBudgetPlan, ContextCompactionOptions,
+    ContextCompactionReport, DEFAULT_MODEL_COMPACTION_INPUT_CHARS, MicroCompactionOutcome,
+    build_deterministic_summary, build_model_compaction_prompt,
+    build_model_compaction_prompt_bounded, estimate_messages_tokens,
+    estimate_prompt_overhead_tokens, estimate_text_tokens, micro_compact_request_messages,
 };
 pub use context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
 pub use domain_views::{
@@ -60,8 +61,9 @@ pub use domain_views::{
 pub use engine::{
     DEFAULT_MAX_WORKSPACE_READ_BYTES, DEFAULT_TURN_TIMEOUT_SECS, LiliaAgentEngine,
     LiliaAgentEngineConfig, LiliaProviderConfig, LiveTerminalChunk, ReasoningEffort,
-    SessionStreamHandle, TaskDurableStream, TaskLiveStream, TaskModelOverridesState,
-    TaskModelSettingsRegistry, TaskSessionTracker, TaskStreamHandle, TerminalStreamSubscription,
+    SessionStreamHandle, StepContextAnchor, TaskDurableStream, TaskLiveStream,
+    TaskModelOverridesState, TaskModelSettingsRegistry, TaskSessionTracker, TaskStreamHandle,
+    TerminalStreamSubscription,
 };
 pub use lilia_contracts::{
     BrowserControl, BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind,
@@ -175,7 +177,8 @@ pub use plan_mode::{
     resolution_approves_plan, submit_plan_tool_descriptor,
 };
 pub use pricing::{
-    ModelPricingSpec, effective_context_window, estimate_usage_cost_usd, lookup_model_spec,
+    ModelLimitSource, ModelPricingSpec, ResolvedModelLimits, effective_context_window,
+    estimate_usage_cost_usd, lookup_model_spec, resolve_model_limits,
 };
 pub use profile_store::{
     NamedCustomProfile, custom_profile_path, delete_custom_profile, list_custom_profiles,
@@ -188,15 +191,15 @@ pub use prompt_engine::{
     is_legacy_default_system_instruction,
 };
 pub use provider_config::{
-    CREDENTIAL_SERVICE, DetectedEnvProvider, KeychainCredentialBroker, LiliaModelLimits,
-    LiliaProviderPreset, LiliaProviderProfile, PROVIDERS_FILE_NAME, ProviderConnectionTestResult,
-    builtin_provider_presets, default_credential_key_for_provider, delete_provider_profile,
-    delete_provider_secret, detect_env_providers, has_provider_credential,
-    is_local_keyless_endpoint, list_provider_models, load_provider_profiles,
-    parse_models_response_json, profile_to_provider_config, providers_file_path,
-    rename_provider_profile, resolve_provider_credential, save_provider_profile,
-    set_default_provider_profile, store_provider_secret, store_provider_secret_with_rotation,
-    test_provider_connection,
+    CREDENTIAL_SERVICE, DetectedEnvProvider, DiscoveredProviderModel, KeychainCredentialBroker,
+    LiliaModelLimits, LiliaProviderPreset, LiliaProviderProfile, PROVIDERS_FILE_NAME,
+    ProviderConnectionTestResult, builtin_provider_presets, default_credential_key_for_provider,
+    delete_provider_profile, delete_provider_secret, detect_env_providers, has_provider_credential,
+    is_local_keyless_endpoint, list_provider_models, list_provider_models_with_metadata,
+    load_provider_profiles, parse_discovered_models_response_json, parse_models_response_json,
+    profile_to_provider_config, providers_file_path, rename_provider_profile,
+    resolve_provider_credential, save_provider_profile, set_default_provider_profile,
+    store_provider_secret, store_provider_secret_with_rotation, test_provider_connection,
 };
 pub use remote_bridge::{
     AttachedServiceInfo, HarnessRemoteCommandHandler, RemoteBridgeServer,

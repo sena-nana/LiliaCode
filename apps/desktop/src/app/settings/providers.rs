@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use lilia_harness::{
-    HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaModelLimits, LiliaPermissionMode,
-    LiliaProfileSpec, LiliaProviderProfile, NamedCustomProfile, PermissionRule,
-    PermissionRuleAction, ProviderConnectionTestResult, WebSearchConfig, WebSearchProviderKind,
-    default_credential_key_for_provider, delete_search_api_key, list_provider_models,
-    test_provider_connection,
+    DiscoveredProviderModel, HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaModelLimits,
+    LiliaPermissionMode, LiliaProfileSpec, LiliaProviderProfile, NamedCustomProfile,
+    PermissionRule, PermissionRuleAction, ProviderConnectionTestResult, WebSearchConfig,
+    WebSearchProviderKind, default_credential_key_for_provider, delete_search_api_key,
+    list_provider_models_with_metadata, test_provider_connection,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -197,6 +197,7 @@ impl LiliaDesktopApp {
         self.sync_providers(store)?;
         self.reload_provider_selection(store)?;
         let _ = self.sync_runtime_introspection(store);
+        self.sync_telemetry_extras(store);
 
         self.show_toast(store, "success", format!("已保存模型服务 `{trimmed_id}`"));
         cx.flush_reactive()?;
@@ -741,22 +742,22 @@ impl LiliaDesktopApp {
 
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
-                let result = list_provider_models(&profile, secret_override.as_deref())
+                let result = list_provider_models_with_metadata(&profile, secret_override.as_deref())
                     .map_err(|err| err.to_string());
                 dispatch_ctx.dispatch(SettingsMsg::ProviderModelsLoaded { result }.into());
             });
             return Ok(());
         }
-        let result = list_provider_models(&profile, secret_override.as_deref())
+        let result = list_provider_models_with_metadata(&profile, secret_override.as_deref())
             .map_err(|err| err.to_string());
         self.handle_provider_models_loaded(window_id, cx, result)
     }
 
-    pub(in crate::app) fn handle_provider_models_loaded(
+    pub fn handle_provider_models_loaded(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        result: Result<Vec<String>, String>,
+        result: Result<Vec<DiscoveredProviderModel>, String>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -775,18 +776,29 @@ impl LiliaDesktopApp {
                 let count = models.len();
                 settings.draft_provider_model_rows().update(|rows| {
                     let enable_fetched = !rows.iter().any(|row| row.enabled);
-                    for model in &models {
-                        if !rows.iter().any(|row| &row.id == model) {
+                    for discovered in &models {
+                        if let Some(existing) = rows.iter_mut().find(|row| row.id == discovered.id) {
+                            if existing.context_window.trim().is_empty()
+                                && let Some(cw) = discovered.limits.context_window
+                            {
+                                existing.context_window = cw.to_string();
+                            }
+                            if existing.max_output.trim().is_empty()
+                                && let Some(max_out) = discovered.limits.max_output_tokens
+                            {
+                                existing.max_output = max_out.to_string();
+                            }
+                        } else {
                             rows.push(DraftProviderModelRow::new(
-                                model.clone(),
+                                discovered.id.clone(),
                                 false,
-                                LiliaModelLimits::default(),
+                                discovered.limits,
                             ));
                         }
                     }
                     if enable_fetched {
                         for row in rows.iter_mut() {
-                            row.enabled = models.contains(&row.id);
+                            row.enabled = models.iter().any(|m| m.id == row.id);
                         }
                     }
                 });
