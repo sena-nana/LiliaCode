@@ -1,0 +1,129 @@
+use std::sync::Arc;
+
+use lilia_contracts::ConversationWorkspace;
+use lilia_harness::MergeOverview;
+use nana_ui::runtime::view::Store;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Workplace {
+    #[default]
+    ProjectDirectory,
+    PlannedWorktree,
+    Worktree,
+}
+
+/// Another conversation is at work in the project directory a message was about to go to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParallelWork {
+    pub task_id: String,
+    pub title: String,
+}
+
+/// Where the shown conversation works.
+#[derive(Clone, Debug, PartialEq, Eq, Store)]
+pub struct WorkplaceStore {
+    pub kind: Workplace,
+    /// The branch of the worktree. For a planned one, the name the user typed, if any.
+    pub branch: String,
+    /// What the worktree starts from. Empty for a planned one that starts from the branch the project
+    /// has checked out by then.
+    pub base_branch: String,
+    /// The place can no longer be chosen.
+    pub started: bool,
+    pub parallel: Option<ParallelWork>,
+    pub merge: MergeStore,
+}
+
+impl WorkplaceStore {
+    pub fn new(workspace: &ConversationWorkspace, started: bool) -> Self {
+        let (kind, branch, base_branch) = match workspace {
+            ConversationWorkspace::ProjectDirectory => {
+                (Workplace::ProjectDirectory, String::new(), String::new())
+            }
+            ConversationWorkspace::PlannedWorktree { branch, from } => (
+                Workplace::PlannedWorktree,
+                branch.clone().unwrap_or_default(),
+                from.clone().unwrap_or_default(),
+            ),
+            ConversationWorkspace::Worktree(worktree) => (
+                Workplace::Worktree,
+                worktree.branch.clone(),
+                worktree.base_branch.clone(),
+            ),
+        };
+        Self {
+            kind,
+            branch,
+            base_branch,
+            started,
+            parallel: None,
+            merge: MergeStore::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeTarget {
+    #[default]
+    BaseBranch,
+    PullRequest,
+    Push,
+}
+
+/// The dialog that takes the work of a conversation out of its worktree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Store)]
+pub struct MergeStore {
+    pub open: bool,
+    pub task_id: String,
+    pub title: String,
+    pub overview: Option<Arc<MergeOverview>>,
+    pub target: MergeTarget,
+    pub remove_worktree: bool,
+    pub pull_request_title: String,
+    pub busy: bool,
+    pub error: String,
+}
+
+impl MergeStore {
+    /// Whether the chosen way out is open right now.
+    pub fn can_confirm(&self) -> bool {
+        !self.busy
+            && self.overview.as_ref().is_some_and(|overview| {
+                overview.uncommitted_files.is_empty()
+                    && match self.target {
+                        MergeTarget::BaseBranch => overview
+                            .preflight
+                            .as_ref()
+                            .is_ok_and(|preflight| preflight.can_merge()),
+                        MergeTarget::PullRequest => {
+                            overview.pull_request && !self.pull_request_title.trim().is_empty()
+                        }
+                        MergeTarget::Push => overview.remote.is_some(),
+                    }
+            })
+    }
+}
+
+/// A worktree on disk, as listed for cleaning up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeRow {
+    pub task_id: String,
+    pub title: String,
+    pub branch: String,
+    pub bytes: u64,
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}

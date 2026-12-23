@@ -1,4 +1,5 @@
 mod branches;
+mod conversation;
 mod detail;
 mod files_list;
 mod history;
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
+    AnyView, IntoView, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
     segmented_option, status_badge, text_input, when, widget,
 };
 use nana_ui::runtime::{
@@ -27,11 +28,11 @@ use crate::panels::{
     PANEL_INSET_X, compact_single_line_segmented, panel_toolbar, surface_item_card,
 };
 use crate::store::{
-    DiffFileRow, DiffHunkRow, GitBranchDetailRowStoreFields, GitConflictEntryRowStoreFields,
-    GitLogEntryRowStoreFields, GitRemoteBranchRowStoreFields, GitStashEntryRowStoreFields,
-    GitStatusEntryRowStoreFields, GitStoreStoreFields, GitWorktreeRowStoreFields,
-    ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    WorkbenchTab,
+    ChangeView, ChangesStoreStoreFields, DiffFileRow, DiffHunkRow, GitBranchDetailRowStoreFields,
+    GitConflictEntryRowStoreFields, GitLogEntryRowStoreFields, GitRemoteBranchRowStoreFields,
+    GitStashEntryRowStoreFields, GitStatusEntryRowStoreFields, GitStoreStoreFields,
+    GitWorktreeRowStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab, shown_change_view,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -41,6 +42,10 @@ pub(super) const COMPACT_DIFF_LIST_HEIGHT_PX: f32 = 176.0;
 pub(super) const BRANCH_SELECT_MAX_WIDTH_PX: f32 = 148.0;
 
 use branches::{build_git_branches_view, build_git_worktrees_view};
+use conversation::{
+    build_conversation_changes_detail, build_conversation_changes_footer,
+    build_conversation_changes_list,
+};
 use detail::build_diff_detail_pane;
 pub(crate) use detail::map_diff_hunks;
 use files_list::build_diff_files_list;
@@ -48,166 +53,44 @@ use history::{build_git_log_view, build_git_stashes_view};
 
 pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let tools = store.tools();
-    let branch_control = dynamic(
-        move || {
-            (
-                tools.git().git_is_repo().get(),
-                tools.git().git_branch().get(),
-                tools.git().git_branches().get(),
-            )
-        },
-        move |(is_repo, current_branch, branches)| {
-            if !*is_repo {
-                return status_badge(Arc::<str>::from("未关联代码仓库"))
-                    .tone(StatusTone::Neutral)
-                    .compact(true)
-                    .into_any();
-            }
-
-            let mut branch_names = branches.clone();
-            if !current_branch.is_empty() && !branch_names.iter().any(|b| b == current_branch) {
-                branch_names.insert(0, current_branch.clone());
-            }
-            let options: Vec<SelectOption> = branch_names
-                .iter()
-                .map(|name| SelectOption::new(name.clone(), name.clone()))
-                .collect();
-            let active_branch = current_branch.clone();
-            let selected_opt =
-                (!current_branch.is_empty()).then(|| Arc::from(current_branch.as_str()));
-
-            let branch_select = if options.is_empty() {
-                status_badge(Arc::<str>::from("游离指针"))
-                    .tone(StatusTone::Info)
-                    .compact(true)
-                    .into_any()
-            } else {
-                let mut select_widget = Select::new(selected_opt)
-                    .label("切换分支")
-                    .placeholder("游离指针")
-                    .size(ControlSize::Small)
-                    .fit_options(true)
-                    .options(options);
-                {
-                    let layout = select_widget.style.layout_mut();
-                    layout.width = Some(LengthSpec::Shrink);
-                    layout.min_width = Some(LengthSpec::Px(0.0));
-                    layout.max_width = Some(LengthSpec::Px(BRANCH_SELECT_MAX_WIDTH_PX));
-                    layout.flex_shrink = Some(1.0);
-                    layout.allow_shrink = true;
-                }
-                bind_target(
-                    widget(select_widget).on_cx(move |_, ev: &SelectChanged, cx| {
-                        let target = ev.value.to_string();
-                        if !target.trim().is_empty() && target != active_branch {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                CodingMsg::GitCheckoutBranch(target),
-                            ));
-                        }
-                    }),
-                    target_ids::DIFF_BRANCH_SELECT,
-                )
-                .into_any()
-            };
-
-            let ahead_behind_pill = when(
-                move || tools.git().git_is_repo().get(),
-                move || {
-                    bind_target(
-                        status_badge(move || {
-                            let upstream = tools.git().git_upstream().get();
-                            let ahead = tools.git().git_ahead().get();
-                            let behind = tools.git().git_behind().get();
-                            if upstream.is_empty() {
-                                Arc::<str>::from("无上游")
-                            } else if ahead == 0 && behind == 0 {
-                                Arc::<str>::from("已同步")
-                            } else {
-                                Arc::<str>::from(format!("↑{ahead} ↓{behind}"))
-                            }
-                        })
-                        .tone(move || {
-                            if tools.git().git_upstream().get().is_empty() {
-                                StatusTone::Neutral
-                            } else if tools.git().git_ahead().get() > 0
-                                || tools.git().git_behind().get() > 0
-                            {
-                                StatusTone::Info
-                            } else {
-                                StatusTone::Success
-                            }
-                        })
-                        .compact(true),
-                        target_ids::DIFF_AHEAD_BEHIND_PILL,
-                    )
-                },
-            );
-
-            let branch_row = Stack::row(0.0)
-                .gap_step(SpacingStep::Xs)
-                .align(AlignSpec::Center)
-                .shrink(1.0)
-                .min_width(LengthSpec::Px(0.0));
-            widget(branch_row)
-                .children((branch_select, ahead_behind_pill))
-                .into_any()
-        },
-    );
-
+    let on_changes_tab = move || {
+        let tab = tools.git().diff_subtab().get();
+        tab.is_empty() || tab == "changes"
+    };
+    let scope_option = move |label: &'static str, view: ChangeView, target| {
+        bind_target(
+            segmented_option(label)
+                .selected(move || shown_change_view(store) == view)
+                .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(CodingMsg::SetChangeView(view)));
+                }),
+            target,
+        )
+    };
     let toolbar = widget(panel_toolbar("代码变更工具栏")).children((
-        branch_control,
-        widget(Stack::spacer()),
         when(
+            move || on_changes_tab() && !store.shell().active_task_id().get().is_empty(),
             move || {
-                let tab = tools.git().diff_subtab().get();
-                tab.is_empty() || tab == "changes"
-            },
-            move || {
-                compact_single_line_segmented("代码变更视图").children((
-                    bind_target(
-                        segmented_option("未暂存")
-                            .selected(move || !tools.git().diff_view_staged().get())
-                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    CodingMsg::SetDiffViewStaged(false),
-                                ));
-                            }),
-                        target_ids::DIFF_VIEW_UNSTAGED,
+                compact_single_line_segmented("变更范围").children((
+                    scope_option(
+                        "本会话",
+                        ChangeView::Conversation,
+                        target_ids::DIFF_SCOPE_CONVERSATION,
                     ),
-                    bind_target(
-                        segmented_option("已暂存")
-                            .selected(move || tools.git().diff_view_staged().get())
-                            .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    CodingMsg::SetDiffViewStaged(true),
-                                ));
-                            }),
-                        target_ids::DIFF_VIEW_STAGED,
+                    scope_option(
+                        "上一轮",
+                        ChangeView::LastTurn,
+                        target_ids::DIFF_SCOPE_LAST_TURN,
+                    ),
+                    scope_option(
+                        "整个仓库",
+                        ChangeView::Repository,
+                        target_ids::DIFF_SCOPE_REPOSITORY,
                     ),
                 ))
             },
         ),
-        when(
-            move || {
-                let tab = tools.git().diff_subtab().get();
-                !tab.is_empty() && tab != "changes"
-            },
-            move || {
-                bind_target(
-                    widget(
-                        Button::new("← 代码变更")
-                            .kind(ButtonKind::Ghost)
-                            .size(ControlSize::Small),
-                    )
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            CodingMsg::SetDiffSubtab("changes"),
-                        ));
-                    }),
-                    target_ids::DIFF_SUBTAB_CHANGES,
-                )
-            },
-        ),
+        widget(Stack::spacer()),
         when(
             move || tools.git().git_is_repo().get(),
             move || {
@@ -357,6 +240,186 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
         ),
     ));
 
+    let repository_bar = when(
+        move || !on_changes_tab() || shown_change_view(store) == ChangeView::Repository,
+        move || {
+            let branch_control = dynamic(
+                move || {
+                    (
+                        tools.git().git_is_repo().get(),
+                        tools.git().git_branch().get(),
+                        tools.git().git_branches().get(),
+                    )
+                },
+                move |(is_repo, current_branch, branches)| {
+                    if !*is_repo {
+                        return status_badge(Arc::<str>::from("未关联代码仓库"))
+                            .tone(StatusTone::Neutral)
+                            .compact(true)
+                            .into_any();
+                    }
+
+                    let mut branch_names = branches.clone();
+                    if !current_branch.is_empty()
+                        && !branch_names.iter().any(|b| b == current_branch)
+                    {
+                        branch_names.insert(0, current_branch.clone());
+                    }
+                    let options: Vec<SelectOption> = branch_names
+                        .iter()
+                        .map(|name| SelectOption::new(name.clone(), name.clone()))
+                        .collect();
+                    let active_branch = current_branch.clone();
+                    let selected_opt =
+                        (!current_branch.is_empty()).then(|| Arc::from(current_branch.as_str()));
+
+                    let branch_select = if options.is_empty() {
+                        status_badge(Arc::<str>::from("游离指针"))
+                            .tone(StatusTone::Info)
+                            .compact(true)
+                            .into_any()
+                    } else {
+                        let mut select_widget = Select::new(selected_opt)
+                            .label("切换分支")
+                            .placeholder("游离指针")
+                            .size(ControlSize::Small)
+                            .fit_options(true)
+                            .options(options);
+                        {
+                            let layout = select_widget.style.layout_mut();
+                            layout.width = Some(LengthSpec::Shrink);
+                            layout.min_width = Some(LengthSpec::Px(0.0));
+                            layout.max_width = Some(LengthSpec::Px(BRANCH_SELECT_MAX_WIDTH_PX));
+                            layout.flex_shrink = Some(1.0);
+                            layout.allow_shrink = true;
+                        }
+                        bind_target(
+                            widget(select_widget).on_cx(move |_, ev: &SelectChanged, cx| {
+                                let target = ev.value.to_string();
+                                if !target.trim().is_empty() && target != active_branch {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        CodingMsg::GitCheckoutBranch(target),
+                                    ));
+                                }
+                            }),
+                            target_ids::DIFF_BRANCH_SELECT,
+                        )
+                        .into_any()
+                    };
+
+                    let ahead_behind_pill = when(
+                        move || tools.git().git_is_repo().get(),
+                        move || {
+                            bind_target(
+                                status_badge(move || {
+                                    let upstream = tools.git().git_upstream().get();
+                                    let ahead = tools.git().git_ahead().get();
+                                    let behind = tools.git().git_behind().get();
+                                    if upstream.is_empty() {
+                                        Arc::<str>::from("无上游")
+                                    } else if ahead == 0 && behind == 0 {
+                                        Arc::<str>::from("已同步")
+                                    } else {
+                                        Arc::<str>::from(format!("↑{ahead} ↓{behind}"))
+                                    }
+                                })
+                                .tone(move || {
+                                    if tools.git().git_upstream().get().is_empty() {
+                                        StatusTone::Neutral
+                                    } else if tools.git().git_ahead().get() > 0
+                                        || tools.git().git_behind().get() > 0
+                                    {
+                                        StatusTone::Info
+                                    } else {
+                                        StatusTone::Success
+                                    }
+                                })
+                                .compact(true),
+                                target_ids::DIFF_AHEAD_BEHIND_PILL,
+                            )
+                        },
+                    );
+
+                    let branch_row = Stack::row(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .align(AlignSpec::Center)
+                        .shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0));
+                    widget(branch_row)
+                        .children((branch_select, ahead_behind_pill))
+                        .into_any()
+                },
+            );
+
+            widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .align(AlignSpec::Center)
+                    .padding_step(PANEL_INSET_X, SpacingStep::Xs)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                branch_control,
+                widget(Stack::spacer()),
+                when(
+                    move || {
+                        let tab = tools.git().diff_subtab().get();
+                        tab.is_empty() || tab == "changes"
+                    },
+                    move || {
+                        compact_single_line_segmented("代码变更视图").children((
+                            bind_target(
+                                segmented_option("未暂存")
+                                    .selected(move || !tools.git().diff_view_staged().get())
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                CodingMsg::SetDiffViewStaged(false),
+                                            ),
+                                        );
+                                    }),
+                                target_ids::DIFF_VIEW_UNSTAGED,
+                            ),
+                            bind_target(
+                                segmented_option("已暂存")
+                                    .selected(move || tools.git().diff_view_staged().get())
+                                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                CodingMsg::SetDiffViewStaged(true),
+                                            ),
+                                        );
+                                    }),
+                                target_ids::DIFF_VIEW_STAGED,
+                            ),
+                        ))
+                    },
+                ),
+                when(
+                    move || {
+                        let tab = tools.git().diff_subtab().get();
+                        !tab.is_empty() && tab != "changes"
+                    },
+                    move || {
+                        bind_target(
+                            widget(
+                                Button::new("← 代码变更")
+                                    .kind(ButtonKind::Ghost)
+                                    .size(ControlSize::Small),
+                            )
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    CodingMsg::SetDiffSubtab("changes"),
+                                ));
+                            }),
+                            target_ids::DIFF_SUBTAB_CHANGES,
+                        )
+                    },
+                ),
+            ))
+        },
+    );
+
     let new_branch_bar = when(
         move || tools.git().git_is_repo().get() && tools.git().new_branch_form_open().get(),
         move || {
@@ -444,8 +507,9 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
 
     let commit_bar = when(
         move || {
-            let tab = tools.git().diff_subtab().get();
-            tools.git().git_is_repo().get() && (tab.is_empty() || tab == "changes")
+            tools.git().git_is_repo().get()
+                && on_changes_tab()
+                && shown_change_view(store) == ChangeView::Repository
         },
         move || {
             dynamic(
@@ -727,35 +791,63 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
     );
 
     let body_area = dynamic(
-        move || tools.git().diff_subtab().get(),
-        move |subtab| match subtab.as_str() {
+        move || {
+            (
+                tools.git().diff_subtab().get(),
+                shown_change_view(store) == ChangeView::Repository,
+            )
+        },
+        move |(subtab, repository)| match subtab.as_str() {
             "branches" => build_git_branches_view(store).into_any(),
             "log" => build_git_log_view(store).into_any(),
             "stashes" => build_git_stashes_view(store).into_any(),
             "worktrees" => build_git_worktrees_view(store).into_any(),
-            _ => build_diff_changes_split(store).into_any(),
+            _ if *repository => build_diff_changes_split(store).into_any(),
+            _ => build_changes_split(
+                store,
+                move || build_conversation_changes_list(store).into_any(),
+                move || build_conversation_changes_detail(store).into_any(),
+            )
+            .into_any(),
         },
     )
     .grow();
 
     widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0))).children((
         toolbar,
+        repository_bar,
         divider(),
         new_branch_bar,
         inline_confirm_banner,
         body_area,
         divider(),
         commit_bar,
+        when(
+            move || on_changes_tab() && shown_change_view(store) != ChangeView::Repository,
+            move || build_conversation_changes_footer(store),
+        ),
     ))
 }
 
 fn build_diff_changes_split(store: Store<WorkbenchStore>) -> impl IntoView {
+    build_changes_split(
+        store,
+        move || build_diff_files_list(store).into_any(),
+        move || build_diff_detail_pane(store).into_any(),
+    )
+}
+
+fn build_changes_split(
+    store: Store<WorkbenchStore>,
+    list: impl Fn() -> AnyView + Send + 'static,
+    detail: impl Fn() -> AnyView + Send + 'static,
+) -> impl IntoView {
     let shell = store.shell();
     dynamic(
         move || shell.inspector_width_px().get() >= WIDE_DIFF_THRESHOLD_PX,
         move |is_wide| {
-            let list_el = build_diff_files_list(store);
-            let detail_el = build_diff_detail_pane(store);
+            let list_el = list();
+            let detail_el = detail();
             if *is_wide {
                 let split_model = SplitPaneModel::new(
                     SplitAxis::Horizontal,

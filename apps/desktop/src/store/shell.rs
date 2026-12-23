@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lilia_harness::{
     ConversationRunState, ConversationRunStates, PairedDeviceSummary, ProductTask, Project,
-    RemoteControlStatus,
+    RemoteControlStatus, TaskId, WorkspaceRef,
 };
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
 use nana_ui::runtime::{DockAxis, DockNode};
@@ -138,6 +138,15 @@ fn is_front(root: &DockNode, hidden: &[String], tab: WorkbenchTab) -> bool {
 pub fn is_dock_pane_front(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> bool {
     let shell = store.shell();
     is_front(&shell.dock_root().get(), &shell.dock_hidden().get(), tab)
+}
+
+/// Names the directory the window shows; see [`lilia_harness::WorkspaceRef::parse`].
+pub fn active_workspace_id(store: Store<WorkbenchStore>) -> String {
+    let shell = store.shell();
+    match TaskId::new(shell.worktree_task_id().get_untracked()) {
+        Ok(conversation) => WorkspaceRef::Conversation(conversation).key(),
+        Err(_) => shell.active_project_id().get_untracked(),
+    }
 }
 
 pub fn is_dock_pane_front_untracked(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> bool {
@@ -425,6 +434,10 @@ pub struct ShellStore {
     pub activity_focus_id: String,
     pub active_project_id: String,
     pub active_task_id: String,
+    /// The active task when it works in its own worktree, otherwise empty.
+    pub worktree_task_id: String,
+    /// Every conversation that has a worktree of its own.
+    pub worktree_task_ids: BTreeSet<String>,
     pub projects: Vec<ProjectRow>,
     pub tasks: Vec<TaskRow>,
     pub renaming_project_id: String,
@@ -491,6 +504,8 @@ impl ShellStore {
             activity_focus_id: String::new(),
             active_project_id: String::new(),
             active_task_id: String::new(),
+            worktree_task_id: String::new(),
+            worktree_task_ids: BTreeSet::new(),
             projects: Vec::new(),
             tasks: Vec::new(),
             renaming_project_id: String::new(),

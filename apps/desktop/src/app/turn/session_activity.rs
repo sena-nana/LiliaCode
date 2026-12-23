@@ -17,7 +17,8 @@ use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::messages::{ConversationMsg, DesktopMessage, SubagentApprovalChoice};
 use crate::store::{
     AgentProcessRow, ConversationStoreStoreFields, SessionActivity, SessionStoreStoreFields,
-    ShellStoreStoreFields, SubagentApprovalRow, WorkbenchStore, WorkbenchStoreStoreFields,
+    ShellStoreStoreFields, SubagentApprovalRow, TurnResults, WorkbenchStore,
+    WorkbenchStoreStoreFields, load_turn_results,
 };
 
 const PROCESS_OUTPUT_TAIL_BYTES: usize = 4_000;
@@ -190,7 +191,7 @@ impl LiliaDesktopApp {
     pub(in crate::app) fn sync_session_state(&self, store: Store<WorkbenchStore>, task_id: &str) {
         let session = store.conversation().session();
         let parsed = TaskId::new(task_id).ok().filter(|_| !task_id.is_empty());
-        let (mode, cost_limit, activity) = match &parsed {
+        let (mode, cost_limit, activity, results) = match &parsed {
             Some(task) => {
                 let guard = self.harness_read();
                 (
@@ -199,9 +200,10 @@ impl LiliaDesktopApp {
                         .map(|mode| mode.as_str().to_owned()),
                     guard.task_cost_limit_usd(task),
                     collect_session_activity(&guard, task),
+                    load_turn_results(&guard, task),
                 )
             }
-            None => (None, None, SessionActivity::default()),
+            None => (None, None, SessionActivity::default(), TurnResults::new()),
         };
         let cents = cost_limit.map(|usd| (usd * 100.0).round() as u64);
         if session.mode_override().get_untracked() != mode {
@@ -209,6 +211,10 @@ impl LiliaDesktopApp {
         }
         if session.cost_limit_cents().get_untracked() != cents {
             session.cost_limit_cents().set(cents);
+        }
+        let turn_results = store.conversation().turn_results();
+        if turn_results.get_untracked() != results {
+            turn_results.set(results);
         }
         Self::apply_activity(store, activity);
     }

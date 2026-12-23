@@ -1,0 +1,544 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use lilia_harness::{LiliaPermissionMode, TaskId};
+use nana_ui::runtime::view::StorePath;
+use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
+use nana_ui_devtools::offscreen::{OffscreenSnapshots, gpu_probe};
+use nana_ui_platform::WindowId;
+use serde_json::json;
+
+use super::desk::{Desk, git, repository, snapshot};
+use super::support::{ScriptedAdapter, text, tool_call};
+use crate::messages::{
+    CodingMsg, ConversationMsg, ParallelChoice, PendingConfirmAction, SettingsMsg, ShellMsg,
+    TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
+};
+use crate::store::{
+    ComposerStoreStoreFields, ConversationStoreStoreFields, GitStoreStoreFields,
+    LiveStreamStoreStoreFields, MergeStoreStoreFields, MergeTarget, SettingsSection,
+    SettingsStoreStoreFields, ShellStoreStoreFields, TerminalStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab, Workplace,
+    WorkplaceStoreStoreFields,
+};
+use crate::target_ids;
+
+impl Desk {
+    fn start_new(&mut self) {
+        let project = self.store().shell().active_project_id().get_untracked();
+        self.send(ShellMsg::NewTaskInProject(project));
+    }
+
+    fn active(&self) -> String {
+        self.store().shell().active_task_id().get_untracked()
+    }
+
+    fn type_prompt(&mut self, prompt: &str) {
+        self.send(ConversationMsg::DraftPromptChanged(prompt.to_owned()));
+    }
+
+    fn submit(&mut self, prompt: &str) {
+        self.type_prompt(prompt);
+        self.send(ConversationMsg::SubmitPrompt);
+    }
+
+    fn click(&mut self, target: &str) {
+        let answer = crate::agent_debug::handle_sync_request(
+            &mut self.app,
+            WindowId::PRIMARY,
+            self.document.context_mut(),
+            &json!({ "command": "ui-click", "targetId": target }),
+        );
+        assert_eq!(answer["ok"], true, "{target}: {answer}");
+        self.layout();
+    }
+
+    fn allow_edits(&self, task: &str) {
+        self.app
+            .harness_arc()
+            .read()
+            .unwrap()
+            .set_task_lilia_permission_mode(
+                &TaskId::new(task).unwrap(),
+                LiliaPermissionMode::Bypass,
+            )
+            .unwrap();
+    }
+
+    /// Sends the first message of a new conversation in its own worktree, which writes `path`.
+    fn worktree_conversation(
+        &mut self,
+        adapter: &ScriptedAdapter,
+        branch: &str,
+        path: &str,
+        content: &str,
+    ) -> (String, PathBuf) {
+        self.start_new();
+        self.send(WorkplaceMsg::Choose { worktree: true });
+        self.send(WorkplaceMsg::SetBranch(branch.to_owned()));
+        let task = self.active();
+        self.allow_edits(&task);
+        write_next(adapter, path, content);
+        self.submit("改一个文件");
+        assert_eq!(self.kind(), Workplace::Worktree);
+        (task.clone(), self.worktree_of(&task))
+    }
+
+    fn worktree_of(&self, task: &str) -> PathBuf {
+        let harness = self.app.harness_arc();
+        let harness = harness.read().unwrap();
+        harness
+            .conversation_worktrees()
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| id.as_str() == task)
+            .map(|(_, worktree)| PathBuf::from(worktree.directory))
+            .expect("a worktree")
+    }
+
+    fn kind(&self) -> Workplace {
+        self.store()
+            .conversation()
+            .workplace()
+            .kind()
+            .get_untracked()
+    }
+
+    fn parallel(&self) -> Option<String> {
+        let place = self.store().conversation().workplace();
+        place.parallel().get_untracked().map(|work| work.title)
+    }
+
+    fn confirm_text(&self) -> String {
+        let shell = self.store().shell();
+        assert!(shell.confirm_open().get_untracked());
+        shell.confirm_message().get_untracked()
+    }
+
+    fn set_running(&mut self, tasks: &[&str]) {
+        self.store()
+            .conversation()
+            .live()
+            .generating_task_ids()
+            .set(tasks.iter().map(|id| (*id).to_owned()).collect());
+        self.layout();
+    }
+
+    fn commit_all(&mut self, message: &str) {
+        self.press(target_ids::DIFF_CHANGES_COMMIT_TOGGLE);
+        self.store()
+            .tools()
+            .git()
+            .draft_commit_message()
+            .set(message.to_owned());
+        self.layout();
+        self.press(target_ids::DIFF_COMMIT_SUBMIT);
+    }
+}
+
+fn write_next(adapter: &ScriptedAdapter, path: &str, content: &str) {
+    let mut call = Some(tool_call(
+        "write",
+        "workspace.write_file",
+        json!({ "path": path, "content": content }),
+    ));
+    adapter.set_script(move |_| call.take().unwrap_or_else(|| text("完成")));
+}
+
+fn open(home: &Path, root: &Path) -> (Desk, Arc<ScriptedAdapter>) {
+    let adapter = ScriptedAdapter::new(vec![text("完成")]);
+    let desk = Desk::open(home, root, &adapter);
+    (desk, adapter)
+}
+
+#[test]
+fn a_conversation_works_in_its_worktree_until_it_is_merged_from_the_dialog() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    let base = git(root, &["branch", "--show-current"]).trim().to_owned();
+    let (mut desk, adapter) = open(home.path(), root);
+
+    let (task, worktree) =
+        desk.worktree_conversation(&adapter, "git-entries", "src/a.rs", "changed\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/a.rs")).unwrap(),
+        "one\ntwo\nthree\nfour\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("src/a.rs")).unwrap(),
+        "changed\n"
+    );
+    let tools = desk.store().tools();
+    assert_eq!(tools.git().git_branch().get_untracked(), "git-entries");
+    assert!(
+        desk.store()
+            .shell()
+            .worktree_task_ids()
+            .get_untracked()
+            .contains(&task)
+    );
+
+    // Editing a file by hand stays in the worktree too.
+    desk.send(ShellMsg::SelectTab(WorkbenchTab::Files));
+    desk.send(CodingMsg::SelectWorkspaceFile("src/b.rs".into()));
+    desk.send(CodingMsg::ReplaceSelectedFileContent("edited\n".into()));
+    desk.send(CodingMsg::SaveWorkspaceFile);
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("src/b.rs")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/b.rs")).unwrap(),
+        "b\n"
+    );
+    git(&worktree, &["checkout", "-q", "--", "src/b.rs"]);
+
+    desk.send(WorkplaceMsg::OpenMerge);
+    let merge = desk.store().conversation().workplace().merge();
+    assert!(merge.open().get_untracked());
+    assert!(!merge.get_untracked().can_confirm());
+    desk.click(target_ids::MERGE_COMMIT_FIRST);
+    assert!(!merge.open().get_untracked());
+    desk.commit_all("新增 Git 入口");
+
+    desk.send(WorkplaceMsg::OpenMerge);
+    let overview = merge.overview().get_untracked().expect("overview");
+    assert_eq!(overview.base_branch, base);
+    assert_eq!(overview.files.len(), 1);
+    assert!(merge.get_untracked().can_confirm());
+    desk.click(target_ids::MERGE_CONFIRM);
+    assert!(!merge.open().get_untracked());
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/a.rs")).unwrap(),
+        "changed\n"
+    );
+    assert!(!worktree.exists());
+    assert_eq!(desk.active(), task);
+    assert_eq!(desk.kind(), Workplace::PlannedWorktree);
+    assert_eq!(tools.git().git_branch().get_untracked(), base);
+}
+
+#[test]
+fn a_conflict_becomes_a_message_for_the_conversation_and_push_needs_a_remote() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    let (mut desk, adapter) = open(home.path(), root);
+    let (_, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    git(&worktree, &["commit", "-qam", "work"]);
+    std::fs::write(root.join("src/a.rs"), "other\n").unwrap();
+    git(root, &["commit", "-qam", "other"]);
+
+    desk.send(WorkplaceMsg::OpenMerge);
+    let merge = desk.store().conversation().workplace().merge();
+    assert!(!merge.get_untracked().can_confirm());
+    desk.send(WorkplaceMsg::SetMergeTarget(MergeTarget::Push));
+    assert!(!merge.get_untracked().can_confirm());
+    desk.click(target_ids::MERGE_RESOLVE_CONFLICTS);
+    let draft = desk
+        .store()
+        .conversation()
+        .composer()
+        .draft_prompt()
+        .get_untracked();
+    assert!(draft.contains("src/a.rs"), "{draft}");
+
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare"]);
+    let address = remote.path().display().to_string();
+    git(root, &["remote", "add", "origin", &address]);
+    desk.send(WorkplaceMsg::OpenMerge);
+    desk.click(target_ids::MERGE_TARGET_PUSH);
+    desk.click(target_ids::MERGE_CONFIRM);
+    assert!(!merge.open().get_untracked());
+    assert_eq!(
+        git(remote.path(), &["log", "--format=%s", "-1", "work"]),
+        "work\n"
+    );
+    // Publishing leaves the worktree in place unless asked otherwise.
+    assert!(worktree.exists());
+}
+
+#[test]
+fn a_second_conversation_in_the_same_directory_is_asked_about_first() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    let (mut desk, adapter) = open(home.path(), root);
+    desk.start_new();
+    desk.submit("统一写入入口");
+    let first = desk.active();
+    let asked = adapter.requests().len();
+    desk.set_running(&[&first]);
+
+    desk.start_new();
+    desk.submit("补齐入口");
+    assert!(desk.parallel().is_some());
+    assert_eq!(adapter.requests().len(), asked, "nothing was sent");
+    desk.click(target_ids::PARALLEL_USE_DIRECTORY);
+    assert!(desk.parallel().is_none());
+    assert_eq!(adapter.requests().len(), asked + 1);
+    let second = desk.active();
+    assert_eq!(desk.kind(), Workplace::ProjectDirectory);
+
+    // The answer counts for that message only, and a started conversation cannot move.
+    desk.submit("继续");
+    assert!(desk.parallel().is_some());
+    desk.click(target_ids::PARALLEL_WAIT);
+    assert_eq!(desk.active(), second);
+    assert_eq!(adapter.requests().len(), asked + 1);
+    let composer = desk.store().conversation().composer();
+    assert_eq!(composer.queued_prompts().get_untracked().len(), 1);
+    assert!(composer.draft_prompt().get_untracked().is_empty());
+    desk.set_running(&[]);
+    desk.send(ConversationMsg::TurnFinished {
+        task_id: first.clone(),
+        status_note: None,
+        error: None,
+        cancelled: false,
+        completed_cleanly: true,
+    });
+    assert!(composer.queued_prompts().get_untracked().is_empty());
+    assert_eq!(adapter.requests().len(), asked + 2);
+
+    // A conversation that was put away no longer holds the directory.
+    desk.set_running(&[&first]);
+    desk.submit("归档后发送");
+    desk.click(target_ids::PARALLEL_WAIT);
+    assert_eq!(adapter.requests().len(), asked + 2);
+    desk.send(ShellMsg::ToggleArchiveTask(first.clone()));
+    desk.send(ShellMsg::ConfirmPendingAction);
+    assert_eq!(adapter.requests().len(), asked + 3);
+    desk.send(ShellMsg::ToggleArchiveTask(first.clone()));
+
+    desk.set_running(&[&first]);
+    desk.start_new();
+    desk.type_prompt("第三个");
+    desk.send(ConversationMsg::SubmitPrompt);
+    desk.click(target_ids::PARALLEL_USE_WORKTREE);
+    assert_eq!(desk.kind(), Workplace::Worktree);
+    assert_eq!(adapter.requests().len(), asked + 4);
+    // In its own directory it no longer meets the running one.
+    desk.submit("再来");
+    assert!(desk.parallel().is_none());
+    assert_eq!(adapter.requests().len(), asked + 5);
+}
+
+#[test]
+fn a_worktree_that_cannot_be_made_is_not_chosen() {
+    let home = tempfile::tempdir().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    git(empty.path(), &["init", "-q"]);
+    let (mut desk, adapter) = open(home.path(), empty.path());
+    desk.start_new();
+    desk.submit("第一个");
+    let first = desk.active();
+    let asked = adapter.requests().len();
+    desk.start_new();
+    desk.try_send(WorkplaceMsg::Choose { worktree: true })
+        .expect_err("refused");
+    assert_eq!(desk.kind(), Workplace::ProjectDirectory);
+
+    // The message stays in the composer when the answer to the question does not work out.
+    desk.set_running(&[&first]);
+    desk.submit("第二个");
+    desk.try_send(WorkplaceMsg::Parallel(ParallelChoice::Worktree))
+        .expect_err("refused");
+    assert_eq!(adapter.requests().len(), asked);
+    assert!(desk.parallel().is_some());
+    let composer = desk.store().conversation().composer();
+    assert_eq!(composer.draft_prompt().get_untracked(), "第二个");
+}
+
+#[test]
+fn unfinished_work_is_never_dropped_without_saying_so() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let (mut desk, adapter) = open(home.path(), repository.path());
+    let (task, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+
+    desk.send(ShellMsg::ToggleArchiveTask(task.clone()));
+    assert!(desk.confirm_text().contains("1 处未提交的改动"));
+    desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
+    let shell = desk.store().shell();
+    assert!(shell.archived_task_ids().get_untracked().contains(&task));
+    assert!(worktree.exists());
+
+    desk.send(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
+        task.clone(),
+    )));
+    assert!(desk.confirm_text().contains("1 处未提交的改动"));
+    desk.click(target_ids::CONFIRM_DIALOG_CANCEL);
+    assert!(worktree.exists());
+
+    desk.set_running(&[&task]);
+    desk.send(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
+        task.clone(),
+    )));
+    assert!(!shell.confirm_open().get_untracked());
+    desk.set_running(&[]);
+
+    // An edit made while the question is open was not part of it.
+    desk.send(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
+        task.clone(),
+    )));
+    std::fs::write(worktree.join("late.txt"), "late\n").unwrap();
+    desk.try_send(ShellMsg::ConfirmPendingAction)
+        .expect_err("refused");
+    assert!(worktree.join("late.txt").exists());
+
+    std::fs::write(repository.path().join(".git/info/exclude"), ".env\n").unwrap();
+    std::fs::write(worktree.join(".env"), "local\n").unwrap();
+    desk.send(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
+        task.clone(),
+    )));
+    assert!(desk.confirm_text().contains(".env"));
+    desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
+    assert!(!worktree.exists());
+    let tasks = shell.tasks().get_untracked();
+    assert!(tasks.iter().all(|row| row.id != task));
+}
+
+#[test]
+fn terminals_and_settings_follow_the_worktree_across_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path().canonicalize().unwrap();
+    let (mut desk, adapter) = open(home.path(), &root);
+    let plain = desk.conversation(&adapter, "plain", &[]);
+    let (task, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    let worktree = worktree.canonicalize().unwrap();
+
+    let cwd = |desk: &Desk| {
+        let terminal = desk.store().tools().terminal();
+        let active = terminal.active_pty_id().get_untracked();
+        let tabs = terminal.pty_tabs().get_untracked();
+        let tab = tabs.into_iter().find(|tab| tab.session_id == active);
+        PathBuf::from(tab.expect("a terminal").cwd)
+            .canonicalize()
+            .unwrap()
+    };
+    desk.app
+        .open_activity_detail(
+            WindowId::PRIMARY,
+            desk.document.context_mut(),
+            WorkbenchTab::Terminal,
+            None,
+        )
+        .unwrap();
+    assert_eq!(cwd(&desk), worktree);
+    desk.app
+        .select_task(WindowId::PRIMARY, desk.document.context_mut(), &plain)
+        .unwrap();
+    desk.send(TerminalBrowserMsg::PtyAutoSpawnIfNeeded);
+    assert_eq!(cwd(&desk), root);
+    desk.app
+        .select_task(WindowId::PRIMARY, desk.document.context_mut(), &task)
+        .unwrap();
+    desk.send(TerminalBrowserMsg::PtyAutoSpawnIfNeeded);
+    assert_eq!(cwd(&desk), worktree);
+    assert_eq!(
+        desk.store()
+            .tools()
+            .terminal()
+            .pty_tabs()
+            .get_untracked()
+            .len(),
+        2
+    );
+    drop(desk);
+
+    let (mut desk, _) = open(home.path(), &root);
+    desk.app
+        .select_task(WindowId::PRIMARY, desk.document.context_mut(), &task)
+        .unwrap();
+    desk.layout();
+    assert_eq!(desk.kind(), Workplace::Worktree);
+    assert_eq!(
+        desk.store().tools().git().git_branch().get_untracked(),
+        "work"
+    );
+    git(&worktree, &["checkout", "-q", "--", "."]);
+    desk.send(ShellMsg::SelectTab(WorkbenchTab::Settings));
+    desk.send(SettingsMsg::SelectSettingsSection(
+        SettingsSection::Advanced,
+    ));
+    desk.send(SettingsMsg::SetAdvancedSubtab("worktrees"));
+    let settings = desk.store().settings();
+    let rows = settings.worktrees().get_untracked().expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].bytes > 0);
+    desk.click(&format!(
+        "{}{task}",
+        target_ids::SETTINGS_WORKTREE_REMOVE_PREFIX
+    ));
+    desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
+    assert!(!worktree.exists());
+    assert_eq!(settings.worktrees().get_untracked(), Some(Vec::new()));
+}
+
+/// Set `LILIA_WORKPLACE_SNAPSHOT_DIR` to keep the images.
+#[test]
+fn places_and_the_merge_dialog_fit_in_both_themes() {
+    assert!(gpu_probe().available, "offscreen GPU adapter unavailable");
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    let (mut desk, adapter) = open(home.path(), root);
+    desk.start_new();
+    desk.submit("统一写入入口");
+    let first = desk.active();
+    let (task, worktree) =
+        desk.worktree_conversation(&adapter, "git-entries", "src/a.rs", "changed\n");
+    let mut snapshots = OffscreenSnapshots::new().unwrap();
+    for (name, theme) in [
+        ("dark", ThemeAppearance::Dark),
+        ("light", ThemeAppearance::Light),
+    ] {
+        desk.document
+            .context_mut()
+            .set_theme_tokens(builtin_theme_arc(theme))
+            .unwrap();
+        desk.set_running(&[&first]);
+        desk.start_new();
+        desk.send(WorkplaceMsg::Choose { worktree: false });
+        desk.submit("给变更面板补上删除分支和丢弃贮藏的入口");
+        assert!(desk.parallel().is_some());
+        let mut shot = |desk: &mut Desk, step: &str| {
+            desk.layout();
+            snapshot(
+                desk,
+                &mut snapshots,
+                "LILIA_WORKPLACE_SNAPSHOT_DIR",
+                &format!("{step}-{name}"),
+            );
+        };
+        shot(&mut desk, "parallel");
+        desk.set_running(&[]);
+        desk.start_new();
+        desk.send(WorkplaceMsg::Choose { worktree: true });
+        shot(&mut desk, "planned");
+        desk.click(target_ids::STATUS_WORKPLACE);
+        shot(&mut desk, "menu");
+        desk.click(target_ids::STATUS_WORKPLACE);
+        desk.app
+            .select_task(WindowId::PRIMARY, desk.document.context_mut(), &task)
+            .unwrap();
+        desk.send(WorkplaceMsg::OpenMerge);
+        shot(&mut desk, "merge-uncommitted");
+        desk.send(WorkplaceMsg::CloseMerge);
+        git(&worktree, &["add", "-A"]);
+        git(&worktree, &["commit", "-qm", "work", "--allow-empty"]);
+        desk.send(WorkplaceMsg::OpenMerge);
+        shot(&mut desk, "merge");
+        desk.send(WorkplaceMsg::CloseMerge);
+        git(&worktree, &["reset", "-q", "--soft", "HEAD~1"]);
+        desk.send(WorkplaceMsg::EndWorktree {
+            task_id: task.clone(),
+            end: WorktreeEnd::Remove,
+        });
+        shot(&mut desk, "remove");
+        desk.click(target_ids::CONFIRM_DIALOG_CANCEL);
+    }
+}

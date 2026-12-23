@@ -2507,6 +2507,8 @@ dependencies = [
  "lilia-harness",
  "lilia-platform",
  "lilia-storage",
+ "mutsuki-agent-adapter-api",
+ "mutsuki-agent-contracts",
  "nana-ui",
  "nana-ui-devtools",
  "nana-ui-platform",
@@ -2555,6 +2557,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "similar",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -5747,6 +5750,15 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "similar"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
+dependencies = [
+ "bstr",
+]
 
 [[package]]
 name = "simplecss"

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -17,6 +18,10 @@ pub const DEFAULT_MAX_DIFF_BYTES: usize = 256 * 1024;
 /// Default byte cap for structured git metadata commands (1 MiB).
 pub const DEFAULT_MAX_GIT_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Default execution timeout for local git commands (30s).
+/// Hooks may lint or test. Stopping git while one runs leaves `index.lock` behind.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Stopping git halfway leaves a worktree that can neither be used nor removed.
+const WORKTREE_TIMEOUT: Duration = Duration::from_secs(600);
 pub const DEFAULT_GIT_TIMEOUT_MS: u64 = 30_000;
 /// Default execution timeout for network git commands (`fetch`/`pull`/`push`, 60s).
 pub const DEFAULT_GIT_NETWORK_TIMEOUT_MS: u64 = 60_000;
@@ -155,11 +160,11 @@ pub struct GitLogEntry {
     pub subject: String,
 }
 
-struct BoundedProcessOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stdout_truncated: bool,
-    stderr: Vec<u8>,
+pub(crate) struct BoundedProcessOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr: Vec<u8>,
 }
 
 /// Inspects git status inside `sandbox.root()` using direct `Command::new("git")`.
@@ -233,6 +238,89 @@ pub fn git_status_detailed(
 /// on an unborn branch) inside `sandbox.root()`.
 pub fn git_diff(sandbox: &WorkspaceSandbox) -> Result<GitDiffResult, CodingError> {
     git_diff_bounded(sandbox, DEFAULT_MAX_DIFF_BYTES)
+}
+
+/// Paths under `sandbox.root()` that differ from the last commit, relative to it. Unlike the paths
+/// of [`git_status`], they do not depend on where the repository starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UncommittedPaths {
+    pub tracked: BTreeSet<String>,
+    pub untracked: BTreeSet<String>,
+}
+
+/// Empty outside a repository.
+pub fn git_uncommitted_paths(sandbox: &WorkspaceSandbox) -> Result<UncommittedPaths, CodingError> {
+    if !is_inside_work_tree(sandbox)? {
+        return Ok(UncommittedPaths::default());
+    }
+    let list = |args: &[&str]| -> Result<BTreeSet<String>, CodingError> {
+        let output = run_git_bounded(sandbox, args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+        if output.stdout_truncated {
+            return Err(CodingError::OutputTooLarge {
+                limit: DEFAULT_MAX_GIT_OUTPUT_BYTES,
+            });
+        }
+        check_git_success(&output, args.first().copied().unwrap_or("git"))?;
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    };
+    let head = run_git_bounded(sandbox, &["rev-parse", "--verify", "--quiet", "HEAD"], 4096)?;
+    Ok(UncommittedPaths {
+        tracked: if head.status.success() {
+            list(&[
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--relative",
+                "HEAD",
+                "--",
+            ])?
+        } else {
+            list(&["ls-files", "-z"])?
+        },
+        untracked: list(&["ls-files", "--others", "--exclude-standard", "-z"])?,
+    })
+}
+
+/// Tracked files that differ between `commit` and the current files under `sandbox.root()`, with
+/// paths relative to it. A rename shows as a deletion and an addition.
+pub fn git_diff_since(
+    sandbox: &WorkspaceSandbox,
+    commit: &str,
+    max_bytes: usize,
+) -> Result<GitDiffResult, CodingError> {
+    ensure_git_repo(sandbox)?;
+    if commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(CodingError::InvalidInput("not a commit id".into()));
+    }
+    let output = run_git_bounded(
+        sandbox,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            "--relative",
+            commit,
+            "--",
+        ],
+        max_bytes,
+    )?;
+    if !output.stdout_truncated {
+        check_git_success(&output, "git diff")?;
+    }
+    let raw_diff = String::from_utf8_lossy(&output.stdout).into_owned();
+    Ok(GitDiffResult {
+        is_git_repo: true,
+        files: parse_unified_diff(&raw_diff),
+        raw_diff,
+        truncated: output.stdout_truncated,
+    })
 }
 
 /// Collects a unified diff capped at `max_bytes` inside `sandbox.root()`.
@@ -433,7 +521,7 @@ fn git_worktree_add_internal(
         format!("git worktree add --detach {}", clean_path.display())
     };
 
-    let output = run_git_bounded_os(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    let output = run_git_on_worktree(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
     check_git_success(&output, &cmd_label)?;
 
     let wt_sandbox = WorkspaceSandbox::new(&clean_path)?;
@@ -496,7 +584,7 @@ fn git_worktree_remove_internal(
         format!("git worktree remove {}", clean_path.display())
     };
 
-    let output = run_git_bounded_os(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    let output = run_git_on_worktree(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
     check_git_success(&output, &cmd_label)?;
 
     // Prune any stale worktree administrative metadata without failing removal.
@@ -684,7 +772,8 @@ pub fn git_commit_with_options(
         args.push("-m");
         args.push(trimmed);
     }
-    let output = run_git_bounded(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    let output =
+        run_git_bounded_with_timeout(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES, COMMIT_TIMEOUT)?;
     check_git_success(
         &output,
         if amend {
@@ -705,6 +794,91 @@ pub fn git_commit_with_options(
     Ok(GitCommitResult {
         commit_hash,
         summary,
+    })
+}
+
+/// Commits the current content of `paths` only. Whatever else is staged stays staged and stays out
+/// of the commit, and a rejected commit leaves the index as it was.
+pub fn git_commit_paths(
+    sandbox: &WorkspaceSandbox,
+    paths: &[String],
+    message: &str,
+) -> Result<GitCommitResult, CodingError> {
+    ensure_git_repo(sandbox)?;
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(CodingError::InvalidInput(
+            "commit message must not be empty".into(),
+        ));
+    }
+    if paths.is_empty() {
+        return Err(CodingError::InvalidInput("no files to commit".into()));
+    }
+    let mut paths = paths
+        .iter()
+        .map(|path| normalize_git_entry_path(sandbox, path))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let run = |args: &[&str], paths: &BTreeSet<String>| {
+        // Reading the paths from stdin avoids command line length limits.
+        let mut args = args.to_vec();
+        args.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+        run_git_with_stdin_timeout(sandbox, &args, &input, COMMIT_TIMEOUT)
+    };
+
+    let listed = run_git_bounded(sandbox, &["ls-files", "-z"], 64 * 1024 * 1024)?;
+    check_git_success(&listed, "git ls-files")?;
+    let tracked: BTreeSet<&[u8]> = listed.stdout.split(|byte| *byte == 0).collect();
+    let on_disk = |path: &String| sandbox.root().join(path).symlink_metadata().is_ok();
+    let (new_files, removed): (BTreeSet<String>, BTreeSet<String>) = paths
+        .iter()
+        .filter(|path| !tracked.contains(path.as_bytes()))
+        .cloned()
+        .partition(on_disk);
+    // A deletion that is already staged is only known to the last commit.
+    if !removed.is_empty() {
+        let head = run_git_bounded(
+            sandbox,
+            &["ls-tree", "-r", "-z", "--name-only", "HEAD"],
+            64 * 1024 * 1024,
+        )?;
+        let committed: BTreeSet<&[u8]> = head.stdout.split(|byte| *byte == 0).collect();
+        paths.retain(|path| !removed.contains(path) || committed.contains(path.as_bytes()));
+    }
+    if paths.is_empty() {
+        return Err(CodingError::InvalidInput("no files to commit".into()));
+    }
+    // `commit --only` accepts new files only once the index knows them.
+    if !new_files.is_empty() {
+        let added = run(
+            &["--literal-pathspecs", "add", "--intent-to-add"],
+            &new_files,
+        )?;
+        check_git_success(&added, "git add")?;
+    }
+    let committed = run(
+        &["--literal-pathspecs", "commit", "--only", "-m", message],
+        &paths,
+    )
+    .and_then(|output| check_git_success(&output, "git commit").map(|()| output));
+    if committed.is_err() && !new_files.is_empty() {
+        let _ = run(&["--literal-pathspecs", "reset", "-q"], &new_files);
+    }
+    let committed = committed?;
+    let head = run_git_bounded(sandbox, &["rev-parse", "HEAD"], 1024)?;
+    check_git_success(&head, "git rev-parse HEAD")?;
+    Ok(GitCommitResult {
+        commit_hash: String::from_utf8_lossy(&head.stdout).trim().to_owned(),
+        summary: String::from_utf8_lossy(&committed.stdout)
+            .lines()
+            .next()
+            .unwrap_or(message)
+            .trim()
+            .to_owned(),
     })
 }
 
@@ -857,6 +1031,23 @@ pub fn git_branch_delete(
     git_list_branches(sandbox)
 }
 
+/// The remote to publish to: `origin`, or the only one there is.
+pub fn git_default_remote(sandbox: &WorkspaceSandbox) -> Result<Option<String>, CodingError> {
+    let output = run_git_bounded(sandbox, &["remote"], DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    check_git_success(&output, "git remote")?;
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let remotes: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    Ok(match remotes.as_slice() {
+        names if names.contains(&"origin") => Some("origin".to_owned()),
+        [only] => Some((*only).to_owned()),
+        _ => None,
+    })
+}
+
 /// Lists remote tracking branches (optionally filtered to `remote`) excluding `*/HEAD`.
 pub fn git_list_remote_branches(
     sandbox: &WorkspaceSandbox,
@@ -933,7 +1124,9 @@ pub fn git_resolve_conflict(
         DEFAULT_MAX_GIT_OUTPUT_BYTES,
     )?;
     if !checkout_out.status.success() {
-        let stderr = String::from_utf8_lossy(&checkout_out.stderr).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&checkout_out.stderr)
+            .trim()
+            .to_owned();
         let lower = stderr.to_ascii_lowercase();
         if lower.contains("does not have our version")
             || lower.contains("does not have their version")
@@ -962,7 +1155,9 @@ pub fn git_resolve_conflict(
 }
 
 /// Aborts an in-progress git merge (`git merge --abort`).
-pub fn git_merge_abort(sandbox: &WorkspaceSandbox) -> Result<GitDetailedStatusSnapshot, CodingError> {
+pub fn git_merge_abort(
+    sandbox: &WorkspaceSandbox,
+) -> Result<GitDetailedStatusSnapshot, CodingError> {
     ensure_git_repo(sandbox)?;
     let output = run_git_bounded(sandbox, &["merge", "--abort"], DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
     check_git_success(&output, "git merge --abort")?;
@@ -1127,7 +1322,9 @@ pub fn git_push(
         .success();
         if !has_upstream {
             let head_branch = run_git_bounded(sandbox, &["symbolic-ref", "--short", "HEAD"], 1024)?;
-            let current_branch = String::from_utf8_lossy(&head_branch.stdout).trim().to_owned();
+            let current_branch = String::from_utf8_lossy(&head_branch.stdout)
+                .trim()
+                .to_owned();
             if head_branch.status.success() && !current_branch.is_empty() {
                 let remotes_out = run_git_bounded(sandbox, &["remote"], 4096)?;
                 if remotes_out.status.success() {
@@ -1436,7 +1633,33 @@ pub fn git_show_commit(
     ))
 }
 
-fn validate_remote_name(remote: &str) -> Result<String, CodingError> {
+/// The subset of `paths` that `.gitignore` rules exclude. Empty outside a repository.
+pub fn git_ignored_paths<'a>(
+    sandbox: &WorkspaceSandbox,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeSet<String>, CodingError> {
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    if input.is_empty() || !is_inside_work_tree(sandbox)? {
+        return Ok(BTreeSet::new());
+    }
+    let output = run_git_with_stdin(sandbox, &["check-ignore", "-z", "--stdin"], &input)?;
+    // Exit code 1 means that no path is ignored.
+    if output.status.code() != Some(1) {
+        check_git_success(&output, "check-ignore")?;
+    }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
+pub(crate) fn validate_remote_name(remote: &str) -> Result<String, CodingError> {
     let trimmed = remote.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -1461,7 +1684,7 @@ fn summarize_git_output(output: &BoundedProcessOutput, fallback: &str) -> String
     }
 }
 
-fn validate_branch_name(branch: &str) -> Result<String, CodingError> {
+pub(crate) fn validate_branch_name(branch: &str) -> Result<String, CodingError> {
     let trimmed = branch.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -1706,7 +1929,7 @@ fn extract_file_hunk_patch(
         .ok_or(CodingError::HunkChanged)
 }
 
-fn ensure_git_repo(sandbox: &WorkspaceSandbox) -> Result<(), CodingError> {
+pub(crate) fn ensure_git_repo(sandbox: &WorkspaceSandbox) -> Result<(), CodingError> {
     if !is_inside_work_tree(sandbox)? {
         return Err(CodingError::GitFailed {
             command: "git rev-parse --is-inside-work-tree".to_owned(),
@@ -1717,7 +1940,10 @@ fn ensure_git_repo(sandbox: &WorkspaceSandbox) -> Result<(), CodingError> {
     Ok(())
 }
 
-fn check_git_success(output: &BoundedProcessOutput, command: &str) -> Result<(), CodingError> {
+pub(crate) fn check_git_success(
+    output: &BoundedProcessOutput,
+    command: &str,
+) -> Result<(), CodingError> {
     if !output.status.success() {
         return Err(CodingError::GitFailed {
             command: command.to_owned(),
@@ -1726,6 +1952,27 @@ fn check_git_success(output: &BoundedProcessOutput, command: &str) -> Result<(),
         });
     }
     Ok(())
+}
+
+/// Like [`normalize_sandbox_git_path`], but names a symbolic link itself and not its target.
+fn normalize_git_entry_path(sandbox: &WorkspaceSandbox, raw: &str) -> Result<String, CodingError> {
+    let path = Path::new(raw);
+    let is_link = path.is_relative()
+        && sandbox
+            .root()
+            .join(path)
+            .symlink_metadata()
+            .is_ok_and(|entry| entry.is_symlink());
+    let Some(name) = path.file_name().and_then(OsStr::to_str).filter(|_| is_link) else {
+        return normalize_sandbox_git_path(sandbox, raw);
+    };
+    match path.parent().and_then(Path::to_str) {
+        None | Some("" | ".") => Ok(name.to_owned()),
+        Some(parent) => Ok(format!(
+            "{}/{name}",
+            normalize_sandbox_git_path(sandbox, parent)?
+        )),
+    }
 }
 
 fn normalize_sandbox_git_path(
@@ -1777,6 +2024,15 @@ where
     let mut command = Command::new("git");
     command
         .current_dir(sandbox.root())
+        // Paths are read back from the output, whatever the user configured for display.
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+        ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         // Reads must not take `index.lock` from a write running next to them.
@@ -1789,7 +2045,7 @@ where
     command
 }
 
-fn run_git_with_stdin(
+pub(crate) fn run_git_with_stdin(
     sandbox: &WorkspaceSandbox,
     args: &[&str],
     stdin_bytes: &[u8],
@@ -1802,7 +2058,7 @@ fn run_git_with_stdin(
     )
 }
 
-fn run_git_with_stdin_timeout(
+pub(crate) fn run_git_with_stdin_timeout(
     sandbox: &WorkspaceSandbox,
     args: &[&str],
     stdin_bytes: &[u8],
@@ -1863,7 +2119,7 @@ fn run_git_with_stdin_timeout(
     })
 }
 
-fn is_inside_work_tree(sandbox: &WorkspaceSandbox) -> Result<bool, CodingError> {
+pub(crate) fn is_inside_work_tree(sandbox: &WorkspaceSandbox) -> Result<bool, CodingError> {
     let output = run_git_bounded(sandbox, &["rev-parse", "--is-inside-work-tree"], 1024)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -1879,7 +2135,7 @@ fn is_inside_work_tree(sandbox: &WorkspaceSandbox) -> Result<bool, CodingError> 
     Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
 }
 
-fn run_git_bounded(
+pub(crate) fn run_git_bounded(
     sandbox: &WorkspaceSandbox,
     args: &[&str],
     max_stdout_bytes: usize,
@@ -1907,7 +2163,7 @@ fn run_git_bounded_with_env(
     )
 }
 
-fn run_git_bounded_with_timeout<I, S>(
+pub(crate) fn run_git_bounded_with_timeout<I, S>(
     sandbox: &WorkspaceSandbox,
     args: I,
     max_stdout_bytes: usize,
@@ -2013,7 +2269,8 @@ where
     })
 }
 
-fn run_git_bounded_os<I, S>(
+/// Creates or removes worktrees, whose paths need not be valid UTF-8.
+fn run_git_on_worktree<I, S>(
     sandbox: &WorkspaceSandbox,
     args: I,
     max_stdout_bytes: usize,
@@ -2022,12 +2279,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_bounded_with_timeout(
-        sandbox,
-        args,
-        max_stdout_bytes,
-        Duration::from_millis(DEFAULT_GIT_TIMEOUT_MS),
-    )
+    run_git_bounded_with_timeout(sandbox, args, max_stdout_bytes, WORKTREE_TIMEOUT)
 }
 
 fn wait_child_with_timeout(
@@ -2063,7 +2315,10 @@ fn format_git_cmd_os(args: &[OsString]) -> String {
     format!("git {}", parts.join(" "))
 }
 
-fn read_bounded(mut reader: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
+pub(crate) fn read_bounded(
+    mut reader: impl Read,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::with_capacity(limit.min(8192));
     reader
         .by_ref()
@@ -2149,7 +2404,9 @@ pub fn parse_git_status_porcelain_z_detailed(raw: &[u8]) -> GitDetailedStatusSna
     snapshot.staged.sort();
     snapshot.unstaged.sort();
     snapshot.untracked.sort();
-    snapshot.unmerged.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.status.cmp(&b.status)));
+    snapshot
+        .unmerged
+        .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.status.cmp(&b.status)));
     snapshot
 }
 
@@ -2183,7 +2440,9 @@ pub fn parse_git_status_porcelain_v2_z(raw: &[u8]) -> GitDetailedStatusSnapshot 
                 for tok in ab.split_whitespace() {
                     if let Some(n) = tok.strip_prefix('+').and_then(|s| s.parse::<usize>().ok()) {
                         snapshot.ahead = n;
-                    } else if let Some(n) = tok.strip_prefix('-').and_then(|s| s.parse::<usize>().ok()) {
+                    } else if let Some(n) =
+                        tok.strip_prefix('-').and_then(|s| s.parse::<usize>().ok())
+                    {
                         snapshot.behind = n;
                     }
                 }
@@ -2260,7 +2519,9 @@ pub fn parse_git_status_porcelain_v2_z(raw: &[u8]) -> GitDetailedStatusSnapshot 
     snapshot.staged.sort();
     snapshot.unstaged.sort();
     snapshot.untracked.sort();
-    snapshot.unmerged.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.status.cmp(&b.status)));
+    snapshot
+        .unmerged
+        .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.status.cmp(&b.status)));
     snapshot
 }
 
@@ -2275,7 +2536,9 @@ fn parse_git_status_porcelain_z(raw: &[u8]) -> GitStatusSnapshot {
     }
 }
 
-fn parse_branch_header_detailed(header: &str) -> (Option<String>, Option<String>, usize, usize, bool) {
+fn parse_branch_header_detailed(
+    header: &str,
+) -> (Option<String>, Option<String>, usize, usize, bool) {
     let trimmed = header.trim();
     if trimmed.starts_with("HEAD (no branch)") || trimmed.is_empty() {
         return (None, None, 0, 0, false);

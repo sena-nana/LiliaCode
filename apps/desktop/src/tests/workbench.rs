@@ -3529,6 +3529,7 @@ fn stage1_diff_long_content_scrolls_inside_diff_view_without_nested_scroll() {
     let viewport = LayoutViewport::new(1280.0, 800.0);
 
     let mut initial = populated_sample_store();
+    initial.tools.changes.view = crate::store::ChangeView::Repository;
     initial.shell.active_tab = crate::store::WorkbenchTab::Diff;
     initial.shell.inspector_visible = true;
     initial.shell.inspector_width_px = 640;
@@ -7878,7 +7879,7 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
 }
 
 #[test]
-fn p2_status_bar_branch_click_opens_diff_panel() {
+fn the_workplace_menu_opens_the_diff_panel() {
     use crate::store::WorkbenchTab;
 
     let home = tempfile::tempdir().expect("temp home");
@@ -7920,16 +7921,20 @@ fn p2_status_bar_branch_click_opens_diff_panel() {
         assert!(!session.store.shell().inspector_visible().get_untracked());
     }
 
-    let click_res = crate::agent_debug::handle_sync_request(
-        &mut app,
-        WindowId::PRIMARY,
-        document.context_mut(),
-        &serde_json::json!({
-            "command": "ui-click",
-            "targetId": crate::target_ids::STATUS_BRANCH_BUTTON,
-        }),
-    );
-    assert_eq!(click_res["ok"], true, "branch click failed: {click_res}");
+    for target in [
+        crate::target_ids::STATUS_WORKPLACE,
+        crate::target_ids::WORKPLACE_SHOW_CHANGES,
+    ] {
+        let clicked = crate::agent_debug::handle_sync_request(
+            &mut app,
+            WindowId::PRIMARY,
+            document.context_mut(),
+            &serde_json::json!({ "command": "ui-click", "targetId": target }),
+        );
+        assert_eq!(clicked["ok"], true, "{target}: {clicked}");
+        document.context_mut().flush_reactive().expect("flush");
+        document.flush(viewport, &mut shaper).expect("layout");
+    }
 
     let session = app.window_session(WindowId::PRIMARY).expect("session");
     assert!(session.store.shell().inspector_visible().get_untracked());

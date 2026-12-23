@@ -4,6 +4,8 @@ pub mod automation_service;
 pub mod checkpoint;
 pub mod compact;
 pub mod context_cache;
+mod conversation_changes;
+mod conversation_workspace;
 pub mod domain_views;
 pub mod engine;
 mod gemini;
@@ -33,6 +35,7 @@ pub mod terminal;
 pub mod timeline_projection;
 pub mod todo;
 pub mod trajectory;
+mod turn_summary;
 pub mod usage_stats;
 
 pub use ask_user::{
@@ -65,6 +68,12 @@ pub use compact::{
     estimate_prompt_overhead_tokens, estimate_text_tokens, micro_compact_request_messages,
 };
 pub use context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
+pub use conversation_changes::{
+    ChangeKind, ChangeScope, ConversationChange, ConversationChanges, LineAnchor,
+};
+pub use conversation_workspace::{
+    ConversationWorkspaces, MergeFile, MergeOverview, PreparedWorkspace, WorkspaceRef, WorktreeRemoval, directory_size,
+};
 pub use domain_views::{
     DomainItemSummary, DomainSummary, read_domain_summary, read_domain_summary_with_memories,
 };
@@ -97,7 +106,7 @@ pub use lilia_plugin_coding::{
     GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspCompletionItem,
     LspDiagnostic, LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition,
     LspRange, LspServerConfig, SymbolEntry, SymbolKind, ShownHunk, WorktreeInfo,
-    extract_file_outline, git_show_commit,
+    MergePreflight, PullRequest, WorktreeUnfinished, extract_file_outline, git_show_commit,
 };
 pub use lilia_plugin_creator::{
     CreatorPluginRuntime, LoadedPluginSnapshot, PluginDeleteReceipt, PluginReloadReceipt,
@@ -251,6 +260,7 @@ pub use timeline_projection::{
 };
 pub use todo::{TODO_WRITE_TOOL_NAME, TodoItem, TodoStatus};
 pub use trajectory::{LiliaTrajectoryView, RecalledMemoryRef, pending_approvals_from_events};
+pub use turn_summary::{CheckKind, CheckOutcome, TestCount, TurnCheck, TurnSummary};
 pub use usage_stats::{
     DEFAULT_USAGE_HEATMAP_WEEKS, GlobalUsageStats, ModelUsageStats, UsageHeatmapDay,
     UsageRangeStats,

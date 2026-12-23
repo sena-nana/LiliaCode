@@ -73,6 +73,7 @@
       "migratedFrom",
       "legacySource",
       "timelineCursor",
+      "workspace",
       "createdAt",
       "updatedAt",
       "revision"

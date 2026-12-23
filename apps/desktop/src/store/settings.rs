@@ -7,7 +7,7 @@ use lilia_harness::{
 };
 use nana_ui::runtime::view::{Store, StorePath};
 
-use super::{SettingsSection, WorkbenchStore, WorkbenchStoreStoreFields};
+use super::{SettingsSection, WorkbenchStore, WorkbenchStoreStoreFields, WorktreeRow};
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct McpServerRow {
@@ -513,6 +513,8 @@ pub struct SettingsStore {
     pub capabilities_subtab: String,
     pub memory_auto_subtab: String,
     pub advanced_subtab: String,
+    /// `None` until the list was opened.
+    pub worktrees: Option<Vec<WorktreeRow>>,
     pub global_usage: super::GlobalUsageOverview,
     pub provider_ready: bool,
     pub providers: Vec<ProviderProfileRow>,
@@ -714,6 +716,7 @@ impl SettingsStore {
             capabilities_subtab: String::from("mcp"),
             memory_auto_subtab: String::from("memories"),
             advanced_subtab: String::from("profiles"),
+            worktrees: None,
             global_usage: super::GlobalUsageOverview::empty_grid_now(),
             provider_ready: false,
             providers: Vec::new(),

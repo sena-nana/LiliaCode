@@ -28,6 +28,42 @@ pub enum ProductConversationStatus {
     Closed,
 }
 
+/// Where a conversation reads and writes files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ConversationWorkspace {
+    #[default]
+    ProjectDirectory,
+    /// The worktree is created when the next message is sent. Nothing may run before that.
+    PlannedWorktree {
+        /// A branch name the user typed; otherwise one is derived from the title.
+        branch: Option<String>,
+        /// The branch of the conversation this one was forked from, whose commits it builds on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    Worktree(ConversationWorktree),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationWorktree {
+    /// Root of the repository checkout.
+    pub path: String,
+    /// The project directory inside `path`; the same as `path` unless the project is a
+    /// subdirectory of its repository.
+    pub directory: String,
+    /// The project directory the worktree was made from, which its branch is merged back into.
+    pub project_directory: String,
+    pub branch: String,
+    pub base_branch: String,
+    pub base_commit: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProductConversation {
@@ -47,6 +83,8 @@ pub struct ProductConversation {
     pub migrated_from: Option<ConversationId>,
     pub legacy_source: Option<String>,
     pub timeline_cursor: u64,
+    #[serde(default)]
+    pub workspace: ConversationWorkspace,
     /// Unix epoch milliseconds. Hosts set this through their clock port.
     #[serde(default)]
     pub created_at: i64,
@@ -83,6 +121,7 @@ impl ProductConversation {
             migrated_from: None,
             legacy_source: None,
             timeline_cursor: 0,
+            workspace: ConversationWorkspace::default(),
             created_at: 0,
             updated_at: 0,
             revision: ProductRevision::INITIAL,

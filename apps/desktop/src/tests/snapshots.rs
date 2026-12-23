@@ -3095,6 +3095,8 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         );
         assert!(!session.store.shell().diff_split_layout().get_untracked());
     }
+    click_registered_target(&mut host, target_ids::DIFF_SCOPE_REPOSITORY);
+    settle_host(&mut host, 12);
     let (_, pixels_08, _) = capture_step(&mut host, &out_dir, "08-inspector-diff.png");
     host.validate_accessibility(WindowId::PRIMARY)
         .expect("accessibility tree on Diff inspector must satisfy NanaUI contract");

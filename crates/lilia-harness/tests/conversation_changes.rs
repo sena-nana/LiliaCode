@@ -1,0 +1,337 @@
+mod support;
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use lilia_harness::{
+    ChangeKind, ChangeScope, ConversationChange, LiliaHarnessOptions, LiliaHarnessRuntime,
+    LiliaMode, LiliaPermissionMode, LineAnchor, ProductTask,
+};
+use serde_json::json;
+use support::{Reply, ScriptedAdapter, text, tool_call};
+
+struct Fixture {
+    _home: tempfile::TempDir,
+    workspace: tempfile::TempDir,
+    adapter: Arc<ScriptedAdapter>,
+    runtime: LiliaHarnessRuntime,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        git(workspace.path(), &["init", "-q"]);
+        write(workspace.path(), ".gitignore", "build/\n");
+        write(workspace.path(), "a.txt", "one\ntwo\nthree\n");
+        write(workspace.path(), "b.txt", "keep\n");
+        let adapter = ScriptedAdapter::new(vec![text("ok")]);
+        let runtime = LiliaHarnessRuntime::open_with_options(
+            support::writer(home.path()),
+            LiliaMode::Standard,
+            LiliaHarnessOptions {
+                workspace_root: Some(workspace.path().to_path_buf()),
+                providers: vec![adapter.config("scripted", "scripted-model")],
+                default_provider_id: Some("scripted".into()),
+                ..Default::default()
+            },
+        )
+        .expect("open harness");
+        Self {
+            _home: home,
+            workspace,
+            adapter,
+            runtime,
+        }
+    }
+
+    fn conversation(&self, title: &str) -> ProductTask {
+        let task = self.runtime.create_task(None, title).unwrap();
+        self.runtime
+            .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+            .unwrap();
+        task
+    }
+
+    /// Runs one turn that makes `calls` and then answers.
+    fn turn(&self, conversation: &ProductTask, calls: Vec<Reply>) {
+        let mut replies = calls.into_iter();
+        self.adapter
+            .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
+        self.runtime
+            .run_task_prompt(&conversation.id, "go")
+            .expect("run turn");
+    }
+
+    fn changes(&self, conversation: &ProductTask, scope: ChangeScope) -> Vec<ConversationChange> {
+        self.runtime
+            .conversation_changes(&conversation.id, scope)
+            .expect("changes")
+            .files
+    }
+}
+
+fn write(root: &Path, path: &str, content: &str) {
+    std::fs::write(root.join(path), content).unwrap();
+}
+
+fn git(root: &Path, args: &[&str]) {
+    assert!(
+        Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn write_call(path: &str, content: &str) -> Reply {
+    tool_call(
+        &format!("write-{path}"),
+        "workspace.write_file",
+        json!({ "path": path, "content": content }),
+    )
+}
+
+fn paths(changes: &[ConversationChange]) -> Vec<&str> {
+    changes.iter().map(|file| file.diff.path.as_str()).collect()
+}
+
+#[test]
+fn changes_cover_the_conversation_or_only_its_newest_turn() {
+    let fixture = Fixture::new();
+    let conversation = fixture.conversation("changes");
+    fixture.turn(
+        &conversation,
+        vec![
+            write_call("a.txt", "one\nTWO\nthree\n"),
+            write_call("b.txt", "changed\n"),
+        ],
+    );
+    fixture.turn(
+        &conversation,
+        vec![
+            write_call("a.txt", "one\nTWO\nthree\nfour\n"),
+            write_call("b.txt", "keep\n"),
+            write_call("new.txt", "hello\n"),
+        ],
+    );
+
+    let all = fixture.changes(&conversation, ChangeScope::Conversation);
+    assert_eq!(
+        paths(&all),
+        ["a.txt", "new.txt"],
+        "b.txt is back to its original"
+    );
+    assert_eq!((all[0].added_lines, all[0].removed_lines), (2, 1));
+    assert_eq!(all[0].kind, ChangeKind::Modified);
+    assert_eq!(all[1].kind, ChangeKind::Added);
+
+    let last = fixture.changes(&conversation, ChangeScope::LastTurn);
+    assert_eq!(paths(&last), ["a.txt", "b.txt", "new.txt"]);
+    assert_eq!((last[0].added_lines, last[0].removed_lines), (1, 0));
+
+    fixture.turn(&conversation, Vec::new());
+    assert!(
+        fixture
+            .changes(&conversation, ChangeScope::LastTurn)
+            .is_empty(),
+        "a turn that only answered changed nothing"
+    );
+}
+
+#[test]
+fn files_two_conversations_changed_are_marked_in_both() {
+    let fixture = Fixture::new();
+    let first = fixture.conversation("first");
+    let second = fixture.conversation("second");
+    fixture.turn(&first, vec![write_call("a.txt", "from first\n")]);
+    fixture.turn(
+        &second,
+        vec![
+            write_call("a.txt", "from second\n"),
+            write_call("b.txt", "only second\n"),
+        ],
+    );
+
+    let shared = |conversation| {
+        fixture
+            .changes(conversation, ChangeScope::Conversation)
+            .into_iter()
+            .map(|file| (file.diff.path, file.shared))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shared(&first), [("a.txt".to_owned(), true)]);
+    assert_eq!(
+        shared(&second),
+        [("a.txt".to_owned(), false), ("b.txt".to_owned(), false)],
+        "the first conversation was done before the second one started"
+    );
+}
+
+#[test]
+fn subagent_changes_belong_to_the_parent_and_ignored_output_is_left_out() {
+    let fixture = Fixture::new();
+    let conversation = fixture.conversation("delegate");
+    let mut parent = vec![
+        tool_call(
+            "spawn",
+            "subagent.spawn",
+            json!({ "tasks": [{ "prompt": "write the file" }] }),
+        ),
+        tool_call(
+            "exec",
+            "terminal.exec",
+            json!({ "program": "git", "args": ["init", "-q", "--bare", "build/repo"] }),
+        ),
+    ]
+    .into_iter();
+    let mut child = vec![write_call("child.txt", "from child\n")].into_iter();
+    fixture.adapter.set_script(move |request| {
+        let messages = serde_json::to_string(&request.request.messages).unwrap();
+        let next = if messages.contains("child subagent") {
+            child.next()
+        } else {
+            parent.next()
+        };
+        next.unwrap_or_else(|| text("done"))
+    });
+    fixture
+        .runtime
+        .run_task_prompt(&conversation.id, "go")
+        .expect("run turn");
+
+    for scope in [ChangeScope::Conversation, ChangeScope::LastTurn] {
+        assert_eq!(paths(&fixture.changes(&conversation, scope)), ["child.txt"]);
+    }
+
+    let checkpoints = fixture
+        .runtime
+        .list_task_checkpoints(&conversation.id)
+        .unwrap();
+    fixture
+        .runtime
+        .restore_task_checkpoint(&conversation.id, &checkpoints[0].turn_id)
+        .unwrap();
+    assert!(
+        !fixture.workspace.path().join("child.txt").exists(),
+        "undoing the turn covers its subagents"
+    );
+}
+
+#[test]
+fn committing_conversation_files_leaves_other_staged_work_alone() {
+    let fixture = Fixture::new();
+    let root = fixture.workspace.path();
+    git(root, &["config", "user.name", "Test"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    write(root, "gone.txt", "gone\n");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    let conversation = fixture.conversation("commit");
+    fixture.turn(
+        &conversation,
+        vec![
+            write_call("a.txt", "changed\n"),
+            write_call("new [1].txt", "new\n"),
+            tool_call(
+                "remove",
+                "terminal.exec",
+                json!({ "program": "git", "args": ["rm", "-q", "gone.txt"] }),
+            ),
+        ],
+    );
+    write(root, "b.txt", "mine\n");
+    git(root, &["add", "b.txt"]);
+
+    let changes = fixture.changes(&conversation, ChangeScope::Conversation);
+    assert!(changes.iter().all(|file| file.uncommitted));
+    let files: Vec<String> = changes.into_iter().map(|file| file.diff.path).collect();
+    let commit = |message: &str| {
+        fixture
+            .runtime
+            .commit_conversation_files(&conversation.id, &files, message)
+    };
+
+    let hook = root.join(".git/hooks/commit-msg");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let before = output(root, &["status", "--porcelain"]);
+    commit("rejected").expect_err("the hook rejects the commit");
+    assert_eq!(output(root, &["status", "--porcelain"]), before);
+
+    std::fs::remove_file(hook).unwrap();
+    commit("- accepted").unwrap();
+    assert_eq!(
+        output(root, &["show", "--name-only", "--format=%s", "HEAD"]),
+        "- accepted\n\na.txt\ngone.txt\nnew [1].txt\n"
+    );
+    assert_eq!(output(root, &["status", "--porcelain"]), "M  b.txt\n");
+    assert!(
+        fixture
+            .changes(&conversation, ChangeScope::Conversation)
+            .iter()
+            .all(|file| !file.uncommitted),
+        "committed files stay listed as results of the conversation"
+    );
+}
+
+fn output(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn commented_lines_are_followed_or_reported_as_gone_but_never_guessed() {
+    let fixture = Fixture::new();
+    let conversation = fixture.conversation("anchors");
+    fixture.turn(
+        &conversation,
+        vec![write_call("a.txt", "one\nTWO\nsame\nsame\n")],
+    );
+    let anchor = |line, removed, text: &str| LineAnchor {
+        path: "a.txt".to_owned(),
+        line,
+        removed,
+        text: text.to_owned(),
+        before: None,
+        after: None,
+    };
+    let anchors = [
+        anchor(2, false, "TWO"),
+        LineAnchor {
+            before: Some("same".to_owned()),
+            ..anchor(4, false, "same")
+        },
+        anchor(2, true, "two"),
+        LineAnchor {
+            before: Some("TWO".to_owned()),
+            ..anchor(3, false, "same")
+        },
+    ];
+    let locate = || {
+        fixture
+            .runtime
+            .locate_lines(&conversation.id, &anchors)
+            .unwrap()
+    };
+    assert_eq!(locate(), [Some(2), Some(4), Some(2), Some(3)]);
+
+    write(
+        fixture.workspace.path(),
+        "a.txt",
+        "zero\none\nTWO\nsame\nsame\nsame\n",
+    );
+    // Line 4 has the text of the second comment, but is not the line it was written on.
+    assert_eq!(locate(), [Some(3), None, Some(2), Some(4)]);
+
+    write(fixture.workspace.path(), "a.txt", "one\ntwo\nsame\nsame\n");
+    assert_eq!(locate(), [None, Some(4), None, None]);
+}

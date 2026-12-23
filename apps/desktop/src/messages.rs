@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 
-use lilia_harness::{BrowserScope, DiscoveredProviderModel, ProviderConnectionTestResult};
+use lilia_harness::{
+    BrowserScope, ConversationChanges, DiscoveredProviderModel, ProviderConnectionTestResult,
+};
 use nana_ui::runtime::{ActionId, StableNodeId};
 use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
 
-use crate::store::{SettingsSection, WorkbenchTab};
+use crate::store::{ChangeView, ReviewComment, SettingsSection, WorkbenchTab};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingConfirmAction {
@@ -47,6 +49,84 @@ pub enum PendingConfirmAction {
     MergeSubagentWorktree(String),
     CleanupSubagentWorktree(String),
     DeleteUserPlugin(String),
+    EndWorktree {
+        task_id: String,
+        end: WorktreeEnd,
+        /// What would be left behind or lost.
+        unfinished: Option<Box<lilia_harness::WorktreeUnfinished>>,
+    },
+}
+
+/// Why a worktree is looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeEnd {
+    /// The conversation is put away; its worktree stays.
+    Archive,
+    /// The conversation is deleted together with its worktree.
+    Delete,
+    /// Only the worktree goes.
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParallelChoice {
+    Worktree,
+    ProjectDirectory,
+    Wait,
+}
+
+#[derive(Debug)]
+pub struct MergeDone {
+    pub message: String,
+    pub pull_request: Option<String>,
+    /// The work left the worktree, but the worktree could not be removed.
+    pub removal_error: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum WorkplaceMsg {
+    Choose {
+        worktree: bool,
+    },
+    /// The project cannot have worktrees, so the choice is taken back.
+    WorktreeUnavailable(String),
+    /// Another window changed where this conversation works.
+    PlaceChanged(String),
+    SetBranch(String),
+    WorktreeCreated(String),
+    Parallel(ParallelChoice),
+    ParallelReady(String),
+    OpenMerge,
+    CloseMerge,
+    MergeLoaded {
+        task_id: String,
+        result: Result<Box<lilia_harness::MergeOverview>, String>,
+    },
+    SetMergeTarget(crate::store::MergeTarget),
+    SetMergeRemovesWorktree(bool),
+    SetPullRequestTitle(String),
+    ConfirmMerge,
+    MergeDone {
+        task_id: String,
+        result: Result<MergeDone, String>,
+    },
+    CommitBeforeMerge,
+    DraftConflictPrompt,
+    EndWorktree {
+        task_id: String,
+        end: WorktreeEnd,
+    },
+    WorktreeChecked {
+        task_id: String,
+        end: WorktreeEnd,
+        unfinished: Option<Box<lilia_harness::WorktreeUnfinished>>,
+    },
+    WorktreeRemoved {
+        task_id: String,
+        end: WorktreeEnd,
+    },
+    LoadWorktrees,
+    WorktreesLoaded(Vec<crate::store::WorktreeRow>),
 }
 
 #[derive(Debug)]
@@ -599,6 +679,28 @@ pub enum CodingMsg {
         hunk_index: usize,
     },
     GitCommitChanges,
+    SetChangeView(ChangeView),
+    OpenTurnChanges {
+        turn_id: String,
+    },
+    RefreshConversationChanges,
+    ConversationChangesLoaded {
+        task_id: String,
+        view: ChangeView,
+        result: Result<ConversationChanges, String>,
+        /// Current line of each comment by id; `None` when the line is gone.
+        located: Vec<(String, Option<u32>)>,
+    },
+    ShowFullChange(String),
+    /// Opens the editor for a new comment or a saved one.
+    EditReviewComment(ReviewComment),
+    CancelReviewComment,
+    SaveReviewComment,
+    DeleteReviewComment(String),
+    SendReviewComments,
+    ToggleConversationCommit,
+    ToggleCommitFile(String),
+    CommitConversationFiles,
     GitStageAll,
     GitUnstageAll,
     GitCheckoutBranch(String),
@@ -1364,6 +1466,7 @@ pub enum DesktopMessage {
     Shell(ShellMsg),
     Conversation(ConversationMsg),
     Coding(CodingMsg),
+    Workplace(WorkplaceMsg),
     TerminalBrowser(TerminalBrowserMsg),
     Settings(SettingsMsg),
     BackgroundTasksFinished,
@@ -1380,6 +1483,12 @@ impl From<ShellMsg> for DesktopMessage {
 impl From<ConversationMsg> for DesktopMessage {
     fn from(msg: ConversationMsg) -> Self {
         Self::Conversation(msg)
+    }
+}
+
+impl From<WorkplaceMsg> for DesktopMessage {
+    fn from(msg: WorkplaceMsg) -> Self {
+        Self::Workplace(msg)
     }
 }
 

@@ -168,7 +168,9 @@ impl LiliaDesktopApp {
         self.harness_read().delete_task(&tid)?;
         self.persistence.remove_task_draft(task_id);
         self.composer.pre_edit_drafts.remove(task_id);
+        self.composer.waiting_for_directory.remove(task_id);
         self.persistence.queued_prompts_mut().remove(task_id);
+        self.persistence.set_review_comments(task_id, Vec::new());
         let mut pinned = store.shell().pinned_task_ids().get_untracked();
         if pinned.iter().any(|id| id == task_id) {
             pinned.retain(|id| id != task_id);
@@ -220,7 +222,7 @@ impl LiliaDesktopApp {
         self.show_toast(store, "info", "已删除会话");
         cx.flush_reactive()?;
         self.sync_window_toast(window_id, cx)?;
-        Ok(())
+        self.directory_may_be_free(window_id, cx)
     }
 
     pub fn select_project(
@@ -652,6 +654,17 @@ impl LiliaDesktopApp {
                     PendingConfirmAction::ArchiveRunningTask(task_id.to_owned()),
                 );
             }
+            if self.worktree_needs_check(task_id) {
+                return self.handle_workplace_message(
+                    window_id,
+                    cx,
+                    None,
+                    WorkplaceMsg::EndWorktree {
+                        task_id: task_id.to_owned(),
+                        end: WorktreeEnd::Archive,
+                    },
+                );
+            }
             return self.archive_task_immediately(window_id, cx, task_id);
         }
 
@@ -694,7 +707,7 @@ impl LiliaDesktopApp {
         );
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;
-        Ok(())
+        self.directory_may_be_free(window_id, cx)
     }
 
     pub fn undo_archive_tasks(
@@ -882,9 +895,7 @@ impl LiliaDesktopApp {
         let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
         let parsed_pid = ProjectId::new(target_project_id.trim()).map_err(HarnessError::from)?;
         self.harness_read()
-            .product_store()
-            .move_task_project(&parsed_task, &parsed_pid)
-            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+            .move_conversation(&parsed_task, &parsed_pid)?;
         let active_task = store.shell().active_task_id().get_untracked();
         let next_pref_proj = if active_task == task_id {
             Some(parsed_pid.as_str().to_owned())
@@ -902,7 +913,7 @@ impl LiliaDesktopApp {
         self.sync_breadcrumb(window_id, cx)?;
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;
-        Ok(())
+        self.directory_may_be_free(window_id, cx)
     }
 
     pub(in crate::app) fn apply_pending_cli_prompt(
@@ -1596,12 +1607,22 @@ impl LiliaDesktopApp {
         self.show_toast_with_action(
             store,
             "info",
-            format!("已归档 {} 条对话", undo_items.len()),
+            match target_ids
+                .iter()
+                .filter(|id| self.worktree_needs_check(id))
+                .count()
+            {
+                0 => format!("已归档 {} 条对话", undo_items.len()),
+                kept => format!(
+                    "已归档 {} 条对话，其中 {kept} 条的工作树仍保留",
+                    undo_items.len()
+                ),
+            },
             Some(PendingToastAction::UndoArchiveTasks(undo_items)),
         );
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;
-        Ok(())
+        self.directory_may_be_free(window_id, cx)
     }
 
     pub fn copy_task_id(
@@ -1642,9 +1663,7 @@ impl LiliaDesktopApp {
             .get_project(&parsed_pid)
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
         self.harness_read()
-            .product_store()
-            .move_task_project(&parsed_task, &parsed_pid)
-            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
+            .move_conversation(&parsed_task, &parsed_pid)?;
         if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
@@ -1666,7 +1685,7 @@ impl LiliaDesktopApp {
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;
         self.focus_composer(window_id, cx);
-        Ok(())
+        self.directory_may_be_free(window_id, cx)
     }
 
     pub fn open_task_in_new_window(

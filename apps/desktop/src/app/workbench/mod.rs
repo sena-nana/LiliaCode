@@ -46,6 +46,7 @@ use crate::composer::{
 use crate::messages::{
     ArchivedTaskUndoItem, CodingMsg, ConversationMsg, DesktopMessage, PendingConfirmAction,
     SettingsMsg, ShellMsg, TaskCheckpointInfo, TaskSelectionPayload, TerminalBrowserMsg,
+    WorkplaceMsg, WorktreeEnd,
 };
 use crate::store::{
     ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields,
@@ -73,7 +74,7 @@ use crate::view::{
     compute_breadcrumb_items,
 };
 
-use super::coding::{collect_workspace_files, project_workspace_root};
+use super::coding::{collect_workspace_files, project_workspace_root, workspace_root};
 use super::file_dialog::FileDialogPurpose;
 use super::settings::{
     automation_row_from_spec, automation_run_row_from_record, custom_profile_row_from_named,
@@ -82,9 +83,13 @@ use super::settings::{
 use super::terminal_browser::pty_tab_rows_from_sessions;
 use super::{
     DesktopError, LiliaDesktopApp, PendingToastAction, ResolvedSelection, ThemePreference,
-    appearance_name, has_bound_workspace, interaction_rows_from_requests,
-    write_appearance_settings_to_home, write_theme_preference_to_home,
+    appearance_name, interaction_rows_from_requests, write_appearance_settings_to_home,
+    write_theme_preference_to_home,
 };
+use crate::store::WorkplaceStore;
+use crate::store::active_workspace_id;
+use lilia_contracts::ConversationWorkspace;
+use lilia_harness::WorkspaceRef;
 
 impl LiliaDesktopApp {
     pub(crate) fn handle_shell_message(
@@ -1093,6 +1098,8 @@ impl LiliaDesktopApp {
                 .task_cost_limit_usd(&parsed_task)
                 .map(|usd| (usd * 100.0).round() as u64);
             initial.conversation.session.todos = guard.task_todos(&parsed_task);
+            initial.conversation.turn_results =
+                crate::store::load_turn_results(&guard, &parsed_task);
             initial.conversation.composer.task_provider_override =
                 guard.task_provider_override(&parsed_task);
             initial.conversation.composer.task_model_override =
@@ -1220,6 +1227,29 @@ impl LiliaDesktopApp {
         initial.tools.terminal.pty_tabs =
             pty_tab_rows_from_sessions(&guard.terminal_service().list_sessions());
 
+        let workspace = TaskId::new(&initial.shell.active_task_id)
+            .ok()
+            .and_then(|task| guard.conversation_workspace(&task).ok())
+            .unwrap_or_default();
+        initial.conversation.workplace = WorkplaceStore::new(
+            &workspace,
+            match TaskId::new(&initial.shell.active_task_id) {
+                Ok(task) => guard.conversation_started(&task)?,
+                Err(_) => false,
+            },
+        );
+        initial.shell.worktree_task_ids = guard
+            .conversation_worktrees()?
+            .into_iter()
+            .map(|(task, _)| task.as_str().to_owned())
+            .collect();
+        let workspace_id = match (workspace, TaskId::new(&initial.shell.active_task_id)) {
+            (ConversationWorkspace::Worktree(_), Ok(task)) => {
+                initial.shell.worktree_task_id = task.as_str().to_owned();
+                WorkspaceRef::Conversation(task).key()
+            }
+            _ => active_project_id.clone(),
+        };
         let active_workspace = projects
             .iter()
             .find(|project| project.id.as_str() == active_project_id)
@@ -1253,20 +1283,18 @@ impl LiliaDesktopApp {
                 })
                 .unwrap_or_default();
 
-            if let Some(project) = projects
-                .iter()
-                .find(|project| project.id.as_str() == active_project_id)
-                && has_bound_workspace(project)
+            if let Ok(workspace) = WorkspaceRef::parse(&workspace_id)
+                && let Some(root) = workspace_root(&guard, &workspace_id)?
             {
-                if let Some(root) = project_workspace_root(project).filter(|dir| dir.is_dir()) {
+                if root.is_dir() {
                     initial.tools.files.workspace_tree = Arc::new(
-                        super::coding::build_root_tree_snapshot_sync(&active_project_id, &root),
+                        super::coding::build_root_tree_snapshot_sync(&workspace_id, &root),
                     );
                     initial.tools.files.workspace_files = collect_workspace_files(&root);
                 }
                 if let (Ok(snapshot), Ok(diff)) = (
-                    guard.workspace_git_status(&project.id),
-                    guard.workspace_git_diff_unstaged(&project.id),
+                    guard.workspace_git_status(&workspace),
+                    guard.workspace_git_diff_unstaged(&workspace),
                 ) {
                     initial.tools.git.git_is_repo = snapshot.is_git_repo;
                     initial.tools.git.git_branch = snapshot.branch.clone().unwrap_or_default();
@@ -1274,7 +1302,7 @@ impl LiliaDesktopApp {
                     initial.tools.git.git_diff_truncated = diff.truncated;
                     initial.tools.git.git_entries = git_status_entries_from_snapshot(&snapshot);
                     initial.tools.git.diff_files = diff_file_rows_from_result(&diff);
-                    if let Ok(staged) = guard.workspace_git_diff_staged(&project.id) {
+                    if let Ok(staged) = guard.workspace_git_diff_staged(&workspace) {
                         initial.tools.git.staged_diff_files = diff_file_rows_from_result(&staged);
                     }
                 }
@@ -1425,7 +1453,7 @@ impl LiliaDesktopApp {
         self.latest_selection_req_seq
             .store(sync_seq, Ordering::Release);
 
-        let project_switched = self.apply_task_selection_to_store(
+        let workspace_switched = self.apply_task_selection_to_store(
             store,
             &projects,
             &tasks,
@@ -1457,17 +1485,16 @@ impl LiliaDesktopApp {
         self.sync_runtime_introspection(store)?;
         self.sync_browser_viewport(store, None);
         self.sync_remote(store)?;
-        self.sync_git_with_projects(store, &projects, &active_project_id);
-        Self::sync_open_files_project_tabs(store, &active_project_id);
-        if project_switched {
-            let next_tree = projects
-                .iter()
-                .find(|project| project.id.as_str() == active_project_id)
-                .and_then(project_workspace_root)
+        self.sync_git_passive(store)?;
+        let workspace_id = active_workspace_id(store);
+        Self::sync_open_files_project_tabs(store, &workspace_id);
+        if workspace_switched {
+            let next_tree = self
+                .active_workspace_root(store)?
                 .filter(|dir| dir.is_dir())
-                .map(|dir| super::coding::build_root_tree_snapshot_sync(&active_project_id, &dir))
+                .map(|dir| super::coding::build_root_tree_snapshot_sync(&workspace_id, &dir))
                 .unwrap_or_else(|| crate::store::WorkspaceTreeSnapshot {
-                    project_id: active_project_id.clone(),
+                    project_id: workspace_id.clone(),
                     ..Default::default()
                 });
             store
@@ -1499,10 +1526,26 @@ impl LiliaDesktopApp {
         subagents: &[lilia_harness::SubagentNode],
         checkpoints: &[TaskCheckpointInfo],
     ) -> bool {
+        let workspace = TaskId::new(active_task_id)
+            .ok()
+            .and_then(|task| self.harness_read().conversation_workspace(&task).ok())
+            .unwrap_or_default();
+        self.sync_workplace(
+            store,
+            &workspace,
+            !messages.is_empty(),
+            store.shell().active_task_id().get_untracked() != active_task_id,
+        );
+        let worktree_task_id = match workspace {
+            ConversationWorkspace::Worktree(_) => active_task_id,
+            _ => "",
+        };
         let project_switched =
             store.shell().active_project_id().get_untracked() != active_project_id;
-        if project_switched {
-            self.show_project(store, active_project_id);
+        let workspace_switched = project_switched
+            || store.shell().worktree_task_id().get_untracked() != worktree_task_id;
+        if workspace_switched {
+            self.show_workspace(store, active_project_id, worktree_task_id);
             if !store
                 .tools()
                 .files()
@@ -1657,6 +1700,7 @@ impl LiliaDesktopApp {
             if !store.shell().activity_focus_id().get_untracked().is_empty() {
                 store.shell().activity_focus_id().set(String::new());
             }
+            self.reload_visible_changes(store);
         }
         if !active_task_id.is_empty() {
             let mut unread = store
@@ -2048,7 +2092,7 @@ impl LiliaDesktopApp {
         }
         self.sync_subagents_live_state(store, subagents);
 
-        project_switched
+        workspace_switched
     }
 
     pub(in crate::app) fn sync_active_task_projection(
@@ -2120,7 +2164,7 @@ impl LiliaDesktopApp {
         let sync_seq = self.next_selection_req_seq.fetch_add(1, Ordering::AcqRel);
         self.latest_selection_req_seq
             .store(sync_seq, Ordering::Release);
-        let project_switched = self.apply_task_selection_to_store(
+        let workspace_switched = self.apply_task_selection_to_store(
             store,
             &projects,
             &tasks,
@@ -2137,7 +2181,7 @@ impl LiliaDesktopApp {
             &subagents,
             &checkpoints,
         );
-        Ok(project_switched)
+        Ok(workspace_switched)
     }
 
     pub(in crate::app) fn activate_created_task(
@@ -2151,19 +2195,19 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let project_switched = self.sync_active_task_projection(
+        let workspace_switched = self.sync_active_task_projection(
             window_id,
             store,
             (!project_id.is_empty()).then_some(project_id),
             Some(task_id),
         )?;
         self.sync_browser_viewport(store, None);
-        if project_switched {
-            let active_project_id = store.shell().active_project_id().get_untracked();
-            Self::sync_open_files_project_tabs(store, &active_project_id);
+        if workspace_switched {
+            Self::sync_open_files_project_tabs(store, &active_workspace_id(store));
             self.sync_skills_from_report(store);
             self.sync_workspace_tree_for_project(window_id, None, true)?;
             let _ = self.refresh_diff_with_ctx(window_id, cx, None);
+            self.terminal_follows_workspace(window_id, cx, None)?;
         }
         Ok(())
     }
@@ -2335,7 +2379,7 @@ impl LiliaDesktopApp {
         if store.shell().active_tab().get_untracked().is_full_page() {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
-        let project_switched = self.apply_task_selection_to_store(
+        let workspace_switched = self.apply_task_selection_to_store(
             store,
             &payload.projects,
             &payload.tasks,
@@ -2384,13 +2428,14 @@ impl LiliaDesktopApp {
             self.schedule_attachment_thumbnails(window_id, context, &attachments);
         }
         self.sync_browser_viewport(store, None);
-        if project_switched {
+        if workspace_switched {
             self.sync_workspace_tree_for_project(window_id, context, true)?;
         } else if store.shell().active_tab().get_untracked() == WorkbenchTab::Files {
             self.sync_workspace_tree_for_project(window_id, context, false)?;
         }
-        if project_switched {
+        if workspace_switched {
             self.refresh_diff_with_ctx(window_id, cx, context)?;
+            self.terminal_follows_workspace(window_id, cx, context)?;
         }
         self.refresh_global_pending_interactions(window_id, None);
         self.persist_workspace_layout_prefs(window_id);
@@ -2433,17 +2478,18 @@ impl LiliaDesktopApp {
 
     // === M9 Git Diff Review & Commit ===
 
-    pub(in crate::app) fn active_project_id_parsed(
+    /// The directory the window shows.
+    pub(in crate::app) fn active_workspace_ref(
         &self,
         store: Store<WorkbenchStore>,
-    ) -> Result<ProjectId, DesktopError> {
-        let pid = store.shell().active_project_id().get_untracked();
-        if pid.trim().is_empty() {
+    ) -> Result<WorkspaceRef, DesktopError> {
+        let id = active_workspace_id(store);
+        if id.trim().is_empty() {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                 "请先选择一个已绑定工作区的项目",
             ))));
         }
-        ProjectId::new(pid).map_err(|err| DesktopError::Harness(HarnessError::from(err)))
+        Ok(WorkspaceRef::parse(&id)?)
     }
 
     // === M10 Subagent Abort, Memories, Automations, Legacy Import, System Tray ===
@@ -2484,7 +2530,7 @@ impl LiliaDesktopApp {
             }
         }
         self.refresh_global_pending_interactions(window_id, None);
-        Ok(())
+        self.send_waiting_prompt(window_id, cx, None)
     }
 
     pub(in crate::app) fn refresh_global_pending_interactions(

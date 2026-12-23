@@ -1,6 +1,7 @@
 pub mod diff;
 pub mod git;
 pub mod index;
+pub mod integration;
 pub mod lsp;
 pub mod tools;
 
@@ -21,22 +22,28 @@ pub use git::{
     DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, DEFAULT_MAX_DIFF_BYTES,
     DEFAULT_MAX_GIT_OUTPUT_BYTES, GitBranchDetail, GitBranchInfo, GitCommitResult, GitConflictSide,
     GitDetailedStatusSnapshot, GitDiffResult, GitLogEntry, GitRemoteBranchInfo, GitStashEntry,
-    GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, WorktreeInfo,
-    git_branch_delete, git_checkout_branch, git_commit, git_commit_with_options, git_diff,
-    git_diff_bounded, git_diff_staged, git_diff_unstaged, git_discard_file, git_fetch,
-    git_list_branch_details, git_list_branches, git_list_remote_branches, git_log, git_merge_abort,
-    git_pull, git_push, git_rebase_continue, git_resolve_conflict, git_revert_hunk, git_show_commit,
-    git_stage_all,
-    git_stage_file, git_stage_hunk, git_stash_apply, git_stash_drop, git_stash_list,
-    git_stash_pop, git_stash_push, git_stash_show, git_status, git_status_detailed,
-    git_unstage_all, git_unstage_file, git_unstage_hunk, git_worktree_add, git_worktree_add_under,
-    git_worktree_list, git_worktree_remove, git_worktree_remove_under,
-    parse_git_status_porcelain_v2_z, parse_git_status_porcelain_z_detailed,
+    GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, UncommittedPaths, WorktreeInfo,
+    git_branch_delete, git_checkout_branch, git_commit, git_commit_paths, git_commit_with_options,
+    git_diff, git_diff_bounded, git_diff_since, git_diff_staged, git_diff_unstaged, git_discard_file, git_fetch,
+    git_ignored_paths, git_list_branch_details, git_list_branches, git_list_remote_branches,
+    git_log, git_merge_abort, git_pull, git_push, git_rebase_continue, git_resolve_conflict,
+    git_revert_hunk, git_show_commit, git_stage_all, git_stage_file, git_stage_hunk,
+    git_stash_apply, git_stash_drop, git_stash_list, git_stash_pop, git_stash_push, git_stash_show,
+    git_status, git_status_detailed, git_default_remote, git_uncommitted_paths, git_unstage_all, git_unstage_file, git_unstage_hunk,
+    git_worktree_add, git_worktree_add_under, git_worktree_list, git_worktree_remove,
+    git_worktree_remove_under, parse_git_status_porcelain_v2_z,
+    parse_git_status_porcelain_z_detailed,
 };
 pub use index::{
     CodeIndexResult, DEFAULT_MAX_INDEX_FILE_BYTES, DEFAULT_MAX_INDEX_RESULTS, IndexCacheStats,
     SymbolEntry, SymbolIndexCache, SymbolKind, extract_file_outline, global_index_cache_stats,
     index_symbols, index_symbols_bounded, index_symbols_with_cache,
+};
+pub use integration::{
+    GhCli, MergeKind, MergeOutcome, MergePreflight, MergeRejection, MergeRequest, PullRequest, PullRequestDraft,
+    PullRequestSupport, SessionWorktree, SessionWorktreeBase, WorktreeUnavailable,
+    WorktreeUnfinished, create_session_worktree, merge_execute, merge_preflight,
+    session_worktree_base, suggest_branch_name, worktree_unfinished,
 };
 pub use lsp::{
     DEFAULT_LSP_TIMEOUT_MS, DiagnosticsCallback, LSP_CONFIG_FILE_NAME, LspClient,
@@ -70,6 +77,20 @@ pub enum CodingError {
     OutputTooLarge { limit: usize },
     #[error("invalid patch for `{path}`: {reason}")]
     InvalidPatch { path: String, reason: String },
+    #[error(transparent)]
+    WorktreeUnavailable(#[from] WorktreeUnavailable),
+    #[error(transparent)]
+    MergeRejected(#[from] MergeRejection),
+    /// A merge failed part-way and the listed files could not be put back.
+    #[error("合入中断，部分文件未能恢复：{}（{reason}）", files.join("、"))]
+    MergeRollbackIncomplete { files: Vec<String>, reason: String },
+    /// `code` is `None` when `gh` was stopped by the timeout; the request may have reached GitHub.
+    #[error("gh command `{command}` failed (exit {code:?}): {stderr}")]
+    GhFailed {
+        command: String,
+        code: Option<i32>,
+        stderr: String,
+    },
     #[error("LSP error: {0}")]
     Lsp(String),
     #[error("invalid input: {0}")]
@@ -86,6 +107,10 @@ impl CodingError {
             Self::GitFailed { .. } => "coding.git_failed",
             Self::OutputTooLarge { .. } => "coding.output_too_large",
             Self::InvalidPatch { .. } | Self::HunkChanged => "coding.invalid_patch",
+            Self::WorktreeUnavailable(reason) => reason.code(),
+            Self::MergeRejected(reason) => reason.code(),
+            Self::MergeRollbackIncomplete { .. } => "coding.merge_rollback_incomplete",
+            Self::GhFailed { .. } => "coding.gh_failed",
             Self::Lsp(_) => "coding.lsp_error",
             Self::InvalidInput(_) => "agent.invalid_input",
             Self::Io(_) => "coding.io",
@@ -1421,7 +1446,8 @@ pub async fn start_engine() {}
         );
 
         // 6. Cold-start workDoneProgress / $/progress delays diagnostics past 1200ms without returning empty
-        let pushed_diags = std::sync::Arc::new(std::sync::Mutex::new(Vec::<LspFileDiagnostics>::new()));
+        let pushed_diags =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<LspFileDiagnostics>::new()));
         let pushed_ref = std::sync::Arc::clone(&pushed_diags);
         lsp_manager.set_diagnostics_callback(Some(std::sync::Arc::new(move |diag| {
             if let Ok(mut guard) = pushed_ref.lock() {
@@ -1855,7 +1881,10 @@ fn main() {
                 .expect("clone")
                 .success()
         );
-        run_git(remote_clone.path(), &["config", "user.email", "peer@example.com"]);
+        run_git(
+            remote_clone.path(),
+            &["config", "user.email", "peer@example.com"],
+        );
         run_git(remote_clone.path(), &["config", "user.name", "Peer"]);
         fs::write(remote_clone.path().join("peer.txt"), "peer\n").unwrap();
         run_git(remote_clone.path(), &["add", "peer.txt"]);
@@ -1909,22 +1938,34 @@ fn main() {
         git_checkout_branch(&sandbox, "feature/existing-wt", true).expect("create feature branch");
         git_checkout_branch(&sandbox, &base_branch, false).expect("switch back");
         let wt_path = repo.path().join(".wt-existing");
-        let created_wt =
-            git_worktree_add(&sandbox, &wt_path, Some("feature/existing-wt")).expect("worktree add existing branch");
+        let created_wt = git_worktree_add(&sandbox, &wt_path, Some("feature/existing-wt"))
+            .expect("worktree add existing branch");
         assert_eq!(created_wt.branch.as_deref(), Some("feature/existing-wt"));
         git_worktree_remove(&sandbox, &wt_path, true).expect("worktree remove");
         let branches_after_del =
             git_branch_delete(&sandbox, "feature/existing-wt", false).expect("branch delete");
-        assert!(!branches_after_del.iter().any(|b| b.name == "feature/existing-wt"));
+        assert!(
+            !branches_after_del
+                .iter()
+                .any(|b| b.name == "feature/existing-wt")
+        );
 
         // Merge conflict -> unmerged entry -> merge abort -> merge again -> resolve conflict -> rebase continue.
         git_checkout_branch(&sandbox, "conflict-side", true).expect("create conflict-side");
-        fs::write(repo.path().join("src/lib.rs"), "pub fn val() -> i32 { 2 }\n").unwrap();
+        fs::write(
+            repo.path().join("src/lib.rs"),
+            "pub fn val() -> i32 { 2 }\n",
+        )
+        .unwrap();
         git_stage_file(&sandbox, "src/lib.rs").unwrap();
         git_commit(&sandbox, "side change").unwrap();
 
         git_checkout_branch(&sandbox, &base_branch, false).unwrap();
-        fs::write(repo.path().join("src/lib.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+        fs::write(
+            repo.path().join("src/lib.rs"),
+            "pub fn val() -> i32 { 1 }\n",
+        )
+        .unwrap();
         git_stage_file(&sandbox, "src/lib.rs").unwrap();
         git_commit(&sandbox, "base change").unwrap();
 
@@ -1958,8 +1999,8 @@ fn main() {
             .expect("git rebase");
         assert!(!rebase_fail.status.success());
 
-        let resolved =
-            git_resolve_conflict(&sandbox, "src/lib.rs", GitConflictSide::Theirs).expect("resolve theirs");
+        let resolved = git_resolve_conflict(&sandbox, "src/lib.rs", GitConflictSide::Theirs)
+            .expect("resolve theirs");
         assert!(resolved.unmerged.is_empty());
         let after_rebase = git_rebase_continue(&sandbox).expect("rebase continue");
         assert!(after_rebase.unmerged.is_empty());

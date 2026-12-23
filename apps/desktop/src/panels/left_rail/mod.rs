@@ -15,10 +15,10 @@ use nana_ui::runtime::view::{
     watch_effect, when, widget,
 };
 use nana_ui::runtime::{
-    ActionId, Activate, AlignSpec, ControlSize, Entity, IconButton, LengthSpec, RowToolsRest,
-    SecondaryPress, SemanticColorRole, SettingsBack, SettingsSidebar, SettingsTabSelected,
-    SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, SidebarRowTone, StableNodeId, Stack,
-    Text, sidebar_row_depth_inset, sidebar_row_tool_button,
+    ActionId, Activate, AlignSpec, ControlSize, Entity, IconButton, IconGlyph, LengthSpec,
+    RowToolsRest, SecondaryPress, SemanticColorRole, SettingsBack, SettingsSidebar,
+    SettingsTabSelected, SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, SidebarRowTone,
+    StableNodeId, Stack, Text, sidebar_row_depth_inset, sidebar_row_tool_button,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TypeRole, space};
 

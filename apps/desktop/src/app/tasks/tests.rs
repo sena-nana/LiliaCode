@@ -4,13 +4,14 @@ use std::time::Duration;
 use lilia_harness::LiliaMode;
 use nana_ui::runtime::DocumentId;
 use nana_ui::runtime::host::RuntimeDocument;
-use nana_ui::runtime::view::Store;
+use nana_ui::runtime::view::{Store, StorePath};
 
 use super::*;
 use crate::app::coding::Lanes;
 use crate::messages::{CodingMsg, PendingConfirmAction, ShellMsg};
 use crate::store::{
-    FilesStoreStoreFields, GitStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchTab,
+    FilesStoreStoreFields, GitStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 
 const SECOND: WindowId = WindowId(2);

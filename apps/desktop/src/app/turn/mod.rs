@@ -33,13 +33,14 @@ use crate::store::{
     GitStoreStoreFields, InteractionsStoreStoreFields, LiveStreamStoreStoreFields,
     LiveTaskStreamState, PlanReviewCardRow, PlanStepRow, SettingsStoreStoreFields,
     ShellStoreStoreFields, TerminalStoreStoreFields, TimelineStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab,
+    ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab, WorkplaceStoreStoreFields,
     has_blocking_interaction_untracked, lilia_permission_mode_key, parse_lilia_permission_mode,
     permission_mode_label_zh,
 };
 use crate::timeline::{StepKind, TimelineRole};
 
 use super::file_dialog::FileDialogPurpose;
+use super::workplace::prepare_directory;
 use super::{ApprovalResolution, DesktopError, LiliaDesktopApp};
 
 #[cfg(test)]
@@ -762,6 +763,11 @@ impl LiliaDesktopApp {
             ))));
         }
 
+        if self.hold_for_parallel_work(window_id, cx, store, &active_task, None) {
+            cx.flush_reactive()?;
+            return Ok(());
+        }
+
         let current_project = store.shell().active_project_id().get_untracked();
         let current_task = store.shell().active_task_id().get_untracked();
         if self.guard_task_writable(window_id, cx, &current_task)? {
@@ -774,9 +780,11 @@ impl LiliaDesktopApp {
             (current_project, current_task)
         };
 
-        let workspace_root = self.active_workspace_root(store)?;
         let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
         let guard = self.harness_read();
+        let workspace_root = guard
+            .prepare_conversation_workspace(&parsed_task, &prompt)?
+            .directory;
         let expanded_prompt =
             expand_prompt_mentions_with_mcp(&prompt, workspace_root.as_deref(), |server, uri| {
                 guard
@@ -876,28 +884,39 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        let seq = self
-            .composer
-            .next_queued_prompt_seq
-            .fetch_add(1, Ordering::Relaxed);
-        let item = crate::store::QueuedPromptItem {
-            id: format!("queue-{seq}"),
-            prompt: raw_prompt,
-            attachments,
-        };
-        self.persistence
-            .queued_prompts_mut()
-            .entry(active_task.clone())
-            .or_default()
-            .push(item);
         self.clear_active_draft(window_id, cx);
         self.persistence.remove_task_draft(&active_task);
-        self.persist_drafts_sync();
-        self.sync_active_queued_prompts_to_store(store, &active_task);
+        self.enqueue_prompt(store, &active_task, raw_prompt, attachments);
         self.show_toast(store, "info", "已加入待发送队列，当前回复完成后将自动发送");
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;
         Ok(())
+    }
+
+    pub(in crate::app) fn enqueue_prompt(
+        &mut self,
+        store: nana_ui::runtime::view::Store<crate::store::WorkbenchStore>,
+        task_id: &str,
+        prompt: String,
+        attachments: Vec<crate::store::ComposerAttachmentRow>,
+    ) -> String {
+        let seq = self
+            .composer
+            .next_queued_prompt_seq
+            .fetch_add(1, Ordering::Relaxed);
+        let id = format!("queue-{seq}");
+        self.persistence
+            .queued_prompts_mut()
+            .entry(task_id.to_owned())
+            .or_default()
+            .push(crate::store::QueuedPromptItem {
+                id: id.clone(),
+                prompt,
+                attachments,
+            });
+        self.persist_drafts_sync();
+        self.sync_active_queued_prompts_to_store(store, task_id);
+        id
     }
 
     pub fn edit_queued_prompt(
@@ -1062,22 +1081,7 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        let next_item = self
-            .persistence
-            .queued_prompts_mut()
-            .get_mut(&active_task)
-            .and_then(|queue| (!queue.is_empty()).then(|| queue.remove(0)));
-        if self
-            .persistence
-            .queued_prompts()
-            .get(&active_task)
-            .is_some_and(Vec::is_empty)
-        {
-            self.persistence.queued_prompts_mut().remove(&active_task);
-        }
-        self.persist_drafts_sync();
-        self.sync_active_queued_prompts_to_store(store, &active_task);
-        if let Some(item) = next_item {
+        if let Some(item) = self.take_next_queued_prompt(store, &active_task) {
             if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
                 self.dispatch_queued_prompt_async(
                     window_id,
@@ -1093,18 +1097,45 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    pub(super) fn workspace_root_for_task(&self, task_id: &str) -> Option<std::path::PathBuf> {
-        let guard = self.harness_read();
-        let tasks = guard.list_tasks().ok()?;
-        let project_id = tasks
-            .iter()
-            .find(|t| t.id.as_str() == task_id)
-            .map(|t| &t.project_id)?;
-        let projects = guard.list_projects().ok()?;
-        projects
-            .iter()
-            .find(|p| &p.id == project_id)
-            .and_then(super::coding::project_workspace_root)
+    /// Takes the next message off the queue of `task_id`.
+    pub(in crate::app) fn take_next_queued_prompt(
+        &mut self,
+        store: nana_ui::runtime::view::Store<crate::store::WorkbenchStore>,
+        task_id: &str,
+    ) -> Option<crate::store::QueuedPromptItem> {
+        let queue = self.persistence.queued_prompts_mut().get_mut(task_id)?;
+        let item = (!queue.is_empty()).then(|| queue.remove(0));
+        if queue.is_empty() {
+            self.persistence.queued_prompts_mut().remove(task_id);
+        }
+        self.persist_drafts_sync();
+        if store.shell().active_task_id().get_untracked() == task_id {
+            self.sync_active_queued_prompts_to_store(store, task_id);
+        }
+        item
+    }
+
+    fn latest_turn(&self, task_id: &str) -> Option<String> {
+        let task = TaskId::new(task_id).ok()?;
+        self.harness_read().latest_conversation_turn(&task).ok()?
+    }
+
+    pub(in crate::app) fn put_back_queued_prompt(
+        &mut self,
+        window_id: WindowId,
+        task_id: &str,
+        item: crate::store::QueuedPromptItem,
+    ) {
+        self.persistence
+            .queued_prompts_mut()
+            .entry(task_id.to_owned())
+            .or_default()
+            .insert(0, item);
+        self.persist_drafts_sync();
+        if let Some(session) = self.windows.get(&window_id) {
+            let active_task = session.store.shell().active_task_id().get_untracked();
+            self.sync_active_queued_prompts_to_store(session.store, &active_task);
+        }
     }
 
     pub(super) fn dispatch_queued_prompt_async(
@@ -1146,7 +1177,6 @@ impl LiliaDesktopApp {
                 return Ok(());
             }
         }
-        let workspace_root = self.workspace_root_for_task(task_id);
         let parts = attachments_to_content_parts(&attachments);
         let optimistic_prompt = {
             let formatted = format_prompt_with_attachments(&trimmed_raw, &attachments);
@@ -1156,6 +1186,8 @@ impl LiliaDesktopApp {
                 formatted
             }
         };
+        let notify = context.clone();
+        let latest_turn = self.latest_turn(task_id);
         let spawn_res = self.spawn_turn_worker_with_prompt(
             window_id,
             cx,
@@ -1164,6 +1196,7 @@ impl LiliaDesktopApp {
             "正在发送排队消息...",
             Some(optimistic_prompt),
             move |exec, tid| {
+                let workspace_root = prepare_directory(exec, tid, &trimmed_raw, &notify)?;
                 let expanded_raw = expand_prompt_mentions_with_mcp(
                     &trimmed_raw,
                     workspace_root.as_deref(),
@@ -1178,19 +1211,13 @@ impl LiliaDesktopApp {
             },
         );
         if spawn_res.is_err() {
-            self.persistence
-                .queued_prompts_mut()
-                .entry(task_id.to_owned())
-                .or_default()
-                .insert(0, item);
-            self.persist_drafts_sync();
-            if let Some(session) = self.windows.get(&window_id) {
-                let active_task = session.store.shell().active_task_id().get_untracked();
-                self.sync_active_queued_prompts_to_store(session.store, &active_task);
-            }
+            self.put_back_queued_prompt(window_id, task_id, item);
         } else {
             self.record_prompt_history(&item.prompt);
             self.persist_drafts_sync();
+            self.composer
+                .sent_from_queue
+                .insert(task_id.to_owned(), (item, latest_turn));
         }
         spawn_res
     }
@@ -1232,35 +1259,30 @@ impl LiliaDesktopApp {
                 return Ok(());
             }
         }
-        let workspace_root = self.workspace_root_for_task(task_id);
         let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
         let run_res = {
             let guard = self.harness_read();
-            let expanded_raw = expand_prompt_mentions_with_mcp(
-                &trimmed_raw,
-                workspace_root.as_deref(),
-                |server, uri| {
-                    guard
-                        .read_mcp_resource(server, uri)
-                        .map(|val| format_mcp_resource_value(&val))
-                        .map_err(|e| e.to_string())
-                },
-            );
-            let effective_prompt = format_prompt_with_attachments(&expanded_raw, &item.attachments);
-            let parts = attachments_to_content_parts(&item.attachments);
-            guard.run_task_prompt_with_parts(&parsed_task, &effective_prompt, parts)
+            guard
+                .prepare_conversation_workspace(&parsed_task, &trimmed_raw)
+                .and_then(|prepared| {
+                    let expanded_raw = expand_prompt_mentions_with_mcp(
+                        &trimmed_raw,
+                        prepared.directory.as_deref(),
+                        |server, uri| {
+                            guard
+                                .read_mcp_resource(server, uri)
+                                .map(|val| format_mcp_resource_value(&val))
+                                .map_err(|e| e.to_string())
+                        },
+                    );
+                    let effective_prompt =
+                        format_prompt_with_attachments(&expanded_raw, &item.attachments);
+                    let parts = attachments_to_content_parts(&item.attachments);
+                    guard.run_task_prompt_with_parts(&parsed_task, &effective_prompt, parts)
+                })
         };
         if let Err(err) = run_res {
-            self.persistence
-                .queued_prompts_mut()
-                .entry(task_id.to_owned())
-                .or_default()
-                .insert(0, item);
-            self.persist_drafts_sync();
-            if let Some(session) = self.windows.get(&window_id) {
-                let active_task = session.store.shell().active_task_id().get_untracked();
-                self.sync_active_queued_prompts_to_store(session.store, &active_task);
-            }
+            self.put_back_queued_prompt(window_id, task_id, item);
             return Err(DesktopError::Harness(err));
         }
         self.record_prompt_history(&item.prompt);

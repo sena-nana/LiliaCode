@@ -435,6 +435,16 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             target_ids::SETTINGS_ADVANCED_SUBTAB_TELEMETRY,
                         ),
                         bind_target(
+                            segmented_option("工作树")
+                                .selected(move || settings.advanced_subtab().get() == "worktrees")
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetAdvancedSubtab("worktrees"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_ADVANCED_SUBTAB_WORKTREES,
+                        ),
+                        bind_target(
                             segmented_option("旧数据导入")
                                 .selected(move || settings.advanced_subtab().get() == "data_import")
                                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
@@ -461,6 +471,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 capabilities::build_extensions_management_view(store).into_any()
                             }
                             "telemetry" => system::build_telemetry_card(store).into_any(),
+                            "worktrees" => system::build_worktrees_card(store).into_any(),
                             "data_import" => system::build_legacy_import_card(store).into_any(),
                             _ => providers::build_custom_profiles_card(store).into_any(),
                         },

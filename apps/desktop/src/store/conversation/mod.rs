@@ -4,7 +4,9 @@ pub mod live;
 pub mod overlays;
 pub mod session;
 pub mod timeline;
+pub mod turn_results;
 pub mod usage;
+pub mod workplace;
 
 use lilia_harness::LiliaMode;
 use nana_ui::runtime::view::Store;
@@ -15,16 +17,20 @@ pub use live::*;
 pub use overlays::*;
 pub use session::*;
 pub use timeline::*;
+pub use turn_results::*;
 pub use usage::*;
+pub use workplace::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct ConversationStore {
     pub composer: ComposerStore,
     pub timeline: TimelineStore,
+    pub turn_results: TurnResults,
     pub live: LiveStreamStore,
     pub interactions: InteractionsStore,
     pub overlays: ConversationOverlaysStore,
     pub session: SessionStore,
+    pub workplace: WorkplaceStore,
 }
 
 impl ConversationStore {
@@ -32,10 +38,12 @@ impl ConversationStore {
         Self {
             composer: ComposerStore::initial(mode),
             timeline: TimelineStore::initial(),
+            turn_results: TurnResults::new(),
             live: LiveStreamStore::initial(),
             interactions: InteractionsStore::initial(),
             overlays: ConversationOverlaysStore::initial(),
             session: SessionStore::initial(),
+            workplace: WorkplaceStore::new(&Default::default(), false),
         }
     }
 }

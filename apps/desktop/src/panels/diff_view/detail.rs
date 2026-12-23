@@ -108,14 +108,8 @@ pub(super) fn build_diff_detail_pane(store: Store<WorkbenchStore>) -> impl IntoV
     ))
 }
 
-fn build_diff_detail_header(
-    file_path: &str,
-    view_staged: bool,
-    badge_text: Arc<str>,
-) -> impl IntoView {
+pub(super) fn open_file_item(file_path: &str) -> impl IntoView {
     let open_path = file_path.to_owned();
-    let file_action_path = file_path.to_owned();
-    let file_discard_path = file_path.to_owned();
     let display = display_path(file_path, false);
     let mut path_style = NodeStyle::default();
     path_style.layout_mut().pointer_events = Some(PointerEventsSpec::None);
@@ -132,6 +126,37 @@ fn build_diff_detail_header(
         layout.allow_shrink = true;
     }
 
+    bind_target(
+        widget(path_item)
+            .flex_shrink(1.0)
+            .min_width(LengthSpec::Px(0.0))
+            .content(
+                widget(PathText::new(display).style(path_style))
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .on_cx(move |_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ShellMsg::OpenActivityDetail {
+                        tab: WorkbenchTab::Files,
+                        focus_id: None,
+                    },
+                ));
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    CodingMsg::SelectWorkspaceFile(open_path.clone()),
+                ));
+            }),
+        target_ids::DIFF_DETAIL_OPEN_FILE,
+    )
+}
+
+fn build_diff_detail_header(
+    file_path: &str,
+    view_staged: bool,
+    badge_text: Arc<str>,
+) -> impl IntoView {
+    let file_action_path = file_path.to_owned();
+    let file_discard_path = file_path.to_owned();
     widget(
         Stack::bar(0.0)
             .gap_step(SpacingStep::Xs)
@@ -156,28 +181,7 @@ fn build_diff_detail_header(
                 }),
         )
         .children((
-            bind_target(
-                widget(path_item)
-                    .flex_shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0))
-                    .content(
-                        widget(PathText::new(display).style(path_style))
-                            .flex_shrink(1.0)
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .on_cx(move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            ShellMsg::OpenActivityDetail {
-                                tab: WorkbenchTab::Files,
-                                focus_id: None,
-                            },
-                        ));
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            CodingMsg::SelectWorkspaceFile(open_path.clone()),
-                        ));
-                    }),
-                target_ids::DIFF_DETAIL_OPEN_FILE,
-            ),
+            open_file_item(file_path),
             widget(
                 Text::new(badge_text.as_ref())
                     .role(TypeRole::Hint)

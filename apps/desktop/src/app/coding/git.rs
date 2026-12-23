@@ -24,16 +24,17 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let project_id = store.shell().active_project_id().get_untracked();
+        let project_id = active_workspace_id(store);
         if project_id.is_empty() {
             Self::clear_git_state(store, String::from("请选择包含工作区的项目以查看差异"));
             cx.flush_reactive()?;
             return Ok(());
         }
 
-        let parsed_project = ProjectId::new(&project_id).map_err(HarnessError::from)?;
+        let parsed_project = WorkspaceRef::parse(&project_id)?;
         let task = self.git_read(window_id, &parsed_project, GIT_REFRESH, git_state_outcome);
-        self.run_task(cx, context, task)
+        self.run_task(cx, context, task)?;
+        self.refresh_conversation_changes(window_id, cx, context)
     }
 
     pub fn toggle_diff_layout(
@@ -61,33 +62,21 @@ impl LiliaDesktopApp {
     pub(in crate::app) fn sync_git_passive(
         &self,
         store: Store<WorkbenchStore>,
-        active_project_id: &str,
     ) -> Result<(), DesktopError> {
-        let projects = self.harness_read().list_projects()?;
-        self.sync_git_with_projects(store, &projects, active_project_id);
-        Ok(())
-    }
-
-    pub(in crate::app) fn sync_git_with_projects(
-        &self,
-        store: Store<WorkbenchStore>,
-        projects: &[Project],
-        active_project_id: &str,
-    ) {
-        let Some(project) = projects
-            .iter()
-            .find(|project| project.id.as_str() == active_project_id)
-        else {
+        let workspace_id = active_workspace_id(store);
+        if workspace_id.is_empty() {
             Self::clear_git_state(store, String::from("请选择包含工作区的项目以查看 Git 状态"));
-            return;
-        };
-        if !has_bound_workspace(project) {
-            Self::clear_git_state(store, String::from("当前项目未绑定工作区路径"));
-            return;
+            return Ok(());
         }
-        let payload = {
+        let workspace = WorkspaceRef::parse(&workspace_id)?;
+        let (root, payload) = {
             let guard = self.harness_read();
-            compute_git_refresh_payload(&guard, &project.id, &CancelToken::default())
+            let Some(root) = workspace_root(&guard, &workspace_id)? else {
+                Self::clear_git_state(store, String::from("当前项目未绑定工作区路径"));
+                return Ok(());
+            };
+            let payload = compute_git_refresh_payload(&guard, &workspace, &CancelToken::default());
+            (root, payload)
         };
         match payload {
             Ok(data) => {
@@ -103,7 +92,6 @@ impl LiliaDesktopApp {
                             .get_untracked()
                             .iter()
                             .any(|e| e.bucket == "Untracked" && e.path == focus)
-                        && let Some(root) = project_workspace_root(project)
                     {
                         let (lines, is_binary, truncated) =
                             read_untracked_preview_lines(&root, &focus);
@@ -124,6 +112,7 @@ impl LiliaDesktopApp {
             }
             Err(err) => Self::clear_git_state(store, err),
         }
+        Ok(())
     }
 
     pub(super) fn apply_git_payload(store: Store<WorkbenchStore>, payload: GitRefreshPayload) {
@@ -379,9 +368,9 @@ impl LiliaDesktopApp {
     fn git_read(
         &self,
         window_id: WindowId,
-        project_id: &ProjectId,
+        project_id: &WorkspaceRef,
         operation: &'static str,
-        work: impl FnOnce(&LiliaHarnessRuntime, &ProjectId, &CancelToken) -> TaskOutcome
+        work: impl FnOnce(&LiliaHarnessRuntime, &WorkspaceRef, &CancelToken) -> TaskOutcome
         + Send
         + 'static,
     ) -> Task {
@@ -389,7 +378,7 @@ impl LiliaDesktopApp {
         let project_id = project_id.clone();
         Task::new(
             window_id,
-            TaskKey::window(window_id, operation).viewing(project_id.as_str()),
+            TaskKey::window(window_id, operation).viewing(project_id.key()),
             Policy::ReplacePrevious,
             move |cancel| {
                 let guard = harness.read().expect("harness lock poisoned");
@@ -405,7 +394,7 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         write: GitWrite,
-        action: impl FnOnce(&LiliaHarnessRuntime, &ProjectId) -> Result<String, HarnessError>
+        action: impl FnOnce(&LiliaHarnessRuntime, &WorkspaceRef) -> Result<String, HarnessError>
         + Send
         + 'static,
     ) -> Result<(), DesktopError> {
@@ -413,8 +402,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let project_id = self.active_project_id_parsed(store)?;
-        let mut key = write.lanes.key(project_id.as_str());
+        let project_id = self.active_workspace_ref(store)?;
+        let mut key = write.lanes.key(&project_id.key());
         if let Some(root) = self.active_workspace_root(store)? {
             key = key.exclusive_on(repository_dir(&root));
         }
@@ -422,7 +411,7 @@ impl LiliaDesktopApp {
             return Err(git_error("仓库正在执行其他 Git 操作，请稍后重试").into());
         }
         let harness = self.harness_arc();
-        let project = project_id.as_str().to_owned();
+        let project = project_id.key();
         let (change, slow) = (write.change, write.slow);
         let work = move |_: &CancelToken| {
             let result = {
@@ -448,7 +437,7 @@ impl LiliaDesktopApp {
         origin_updated: bool,
     ) {
         for (&window_id, session) in &self.windows {
-            if session.store.shell().active_project_id().get_untracked() != project_id {
+            if active_workspace_id(session.store) != project_id {
                 continue;
             }
             // The origin already shows the state after the write. It only needs a new refresh when
@@ -461,6 +450,7 @@ impl LiliaDesktopApp {
                     .tasks
                     .supersede(&TaskKey::window(window_id, GIT_REFRESH))
             {
+                self.reload_visible_changes(session.store);
                 continue;
             }
             self.tasks.dispatch(window_id, CodingMsg::RefreshDiff);
@@ -482,7 +472,7 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         write: GitWrite,
         toast_msg: String,
-        action: impl FnOnce(&LiliaHarnessRuntime, &ProjectId) -> Result<(), HarnessError>
+        action: impl FnOnce(&LiliaHarnessRuntime, &WorkspaceRef) -> Result<(), HarnessError>
         + Send
         + 'static,
     ) -> Result<(), DesktopError> {
@@ -674,7 +664,7 @@ impl LiliaDesktopApp {
             _ => None,
         };
         Ok(target.map(|shown| GitTarget {
-            project_id: store.shell().active_project_id().get_untracked(),
+            project_id: active_workspace_id(store),
             shown,
         }))
     }
@@ -688,7 +678,7 @@ impl LiliaDesktopApp {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
-        if session.store.shell().active_project_id().get_untracked() != target.project_id {
+        if active_workspace_id(session.store) != target.project_id {
             return Err(git_error("当前项目已切换，请重新操作").into());
         }
         match target.shown {
@@ -782,7 +772,7 @@ impl LiliaDesktopApp {
         if trimmed.is_empty() {
             return Ok(());
         }
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let Some(root) = self.active_workspace_root(store)? else {
             return Ok(());
         };
@@ -841,6 +831,18 @@ impl LiliaDesktopApp {
             };
             Ok(format!("{verb} ({short_hash})：{}", committed.summary))
         })
+    }
+
+    pub(super) fn commit_with_lanes(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        message: &str,
+        commit: impl FnOnce(&LiliaHarnessRuntime) -> Result<String, HarnessError> + Send + 'static,
+    ) -> Result<(), DesktopError> {
+        let write = GitWrite::new("success").commits(message).slow();
+        self.run_git_write(window_id, cx, context, write, move |h, _| commit(h))
     }
 
     pub(super) fn auto_load_focused_untracked_preview(
@@ -1004,9 +1006,19 @@ impl LiliaDesktopApp {
         })
     }
 
-    /// Every change of the shown project goes through here, so that no stashes of the old one stay.
-    pub(in crate::app) fn show_project(&self, store: Store<WorkbenchStore>, project_id: &str) {
+    /// Every change of the shown directory goes through here, so that no stashes of the old one
+    /// stay.
+    pub(in crate::app) fn show_workspace(
+        &self,
+        store: Store<WorkbenchStore>,
+        project_id: &str,
+        worktree_task_id: &str,
+    ) {
         store.shell().active_project_id().set(project_id.to_owned());
+        store
+            .shell()
+            .worktree_task_id()
+            .set(worktree_task_id.to_owned());
         store.tools().git().git_stashes().set(Vec::new());
         self.reload_visible_stashes(store);
     }
@@ -1036,7 +1048,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let Ok(project_id) = self.active_project_id_parsed(store) else {
+        let Ok(project_id) = self.active_workspace_ref(store) else {
             store.tools().git().git_stashes().set(Vec::new());
             cx.flush_reactive()?;
             return Ok(());
@@ -1047,7 +1059,7 @@ impl LiliaDesktopApp {
             "git.stashes",
             |harness, project_id, _| match load_git_stash_rows(harness, project_id) {
                 Ok(rows) => TaskOutcome::done(CodingMsg::GitStashesLoaded {
-                    project_id: project_id.as_str().to_owned(),
+                    project_id: project_id.key(),
                     result: Ok(rows),
                 }),
                 Err(err) => TaskOutcome::failed(err),
@@ -1066,7 +1078,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let Ok(project_id) = self.active_project_id_parsed(store) else {
+        let Ok(project_id) = self.active_workspace_ref(store) else {
             store.tools().git().git_log_entries().set(Vec::new());
             cx.flush_reactive()?;
             return Ok(());
@@ -1077,7 +1089,7 @@ impl LiliaDesktopApp {
             "git.log",
             |harness, project_id, _| match load_git_log_rows(harness, project_id) {
                 Ok(rows) => TaskOutcome::done(CodingMsg::GitLogLoaded {
-                    project_id: project_id.as_str().to_owned(),
+                    project_id: project_id.key(),
                     result: Ok(rows),
                 }),
                 Err(err) => TaskOutcome::failed(err),
@@ -1096,7 +1108,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let Ok(project_id) = self.active_project_id_parsed(store) else {
+        let Ok(project_id) = self.active_workspace_ref(store) else {
             store.tools().git().git_worktrees().set(Vec::new());
             cx.flush_reactive()?;
             return Ok(());
@@ -1107,7 +1119,7 @@ impl LiliaDesktopApp {
             "git.worktrees",
             |harness, project_id, _| match load_git_worktree_rows(harness, project_id) {
                 Ok(rows) => TaskOutcome::done(CodingMsg::GitWorktreesLoaded {
-                    project_id: project_id.as_str().to_owned(),
+                    project_id: project_id.key(),
                     result: Ok(rows),
                 }),
                 Err(err) => TaskOutcome::failed(err),
@@ -1205,11 +1217,11 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let project_id = store.shell().active_project_id().get_untracked();
+        let project_id = active_workspace_id(store);
         if project_id.is_empty() {
             return Ok(());
         }
-        let parsed_project = ProjectId::new(&project_id).map_err(HarnessError::from)?;
+        let parsed_project = WorkspaceRef::parse(&project_id)?;
         let task = self.git_read(
             window_id,
             &parsed_project,
@@ -1252,11 +1264,11 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let project_id = store.shell().active_project_id().get_untracked();
+        let project_id = active_workspace_id(store);
         if project_id.is_empty() || hash.trim().is_empty() {
             return Ok(());
         }
-        let parsed_project = ProjectId::new(&project_id).map_err(HarnessError::from)?;
+        let parsed_project = WorkspaceRef::parse(&project_id)?;
         let hash_owned = hash.trim().to_owned();
         let task = self.git_read(
             window_id,
@@ -1295,12 +1307,13 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let project_id = self.active_project_id_parsed(store)?;
+        let project_id = self.active_workspace_ref(store)?;
         let active_task = store.shell().active_task_id().get_untracked();
+        let chosen = self.files_being_committed(store);
         store.tools().git().git_commit_generating().set(true);
         cx.flush_reactive()?;
         let harness = self.harness_arc();
-        let key = TaskKey::window(window_id, "git.commit_message").viewing(project_id.as_str());
+        let key = TaskKey::window(window_id, "git.commit_message").viewing(project_id.key());
         let task = Task::new(window_id, key, Policy::IgnoreNew, move |cancel| {
             let prepared = {
                 let guard = harness.read().expect("harness lock poisoned");
@@ -1308,6 +1321,7 @@ impl LiliaDesktopApp {
                     &guard,
                     &project_id,
                     (!active_task.is_empty()).then_some(active_task.as_str()),
+                    chosen,
                 )
             };
             if cancel.is_cancelled() {
@@ -1322,7 +1336,7 @@ impl LiliaDesktopApp {
                 )
             });
             TaskOutcome::done(CodingMsg::GitCommitMessageGenerated {
-                project_id: project_id.as_str().to_owned(),
+                project_id: project_id.key(),
                 result,
             })
         })
@@ -1492,7 +1506,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let project_id = self.active_project_id_parsed(store)?;
+        let project_id = self.active_workspace_ref(store)?;
         let stash_ref = index
             .map(|i| format!("stash@{{{i}}}"))
             .unwrap_or_else(|| String::from("stash@{0}"));
@@ -1504,7 +1518,7 @@ impl LiliaDesktopApp {
                 Ok(diff) => {
                     let (files, capped) = diff_file_rows_from_result_with_truncated(&diff);
                     TaskOutcome::done(CodingMsg::GitStashPreviewLoaded {
-                        project_id: pid.as_str().to_owned(),
+                        project_id: pid.key(),
                         stash_ref,
                         files,
                         truncated: diff.truncated || capped,
@@ -1761,7 +1775,7 @@ fn stash_write(toast_tone: &'static str, index: Option<usize>) -> GitWrite {
 
 fn find_stash(
     harness: &LiliaHarnessRuntime,
-    project_id: &ProjectId,
+    project_id: &WorkspaceRef,
     commit: Option<&str>,
 ) -> Result<Option<usize>, HarnessError> {
     let Some(commit) = commit else {
@@ -1776,7 +1790,7 @@ fn find_stash(
 
 fn git_state_outcome(
     harness: &LiliaHarnessRuntime,
-    project_id: &ProjectId,
+    project_id: &WorkspaceRef,
     cancel: &CancelToken,
 ) -> TaskOutcome {
     let result = compute_git_refresh_payload(harness, project_id, cancel).map(Box::new);
@@ -1785,7 +1799,7 @@ fn git_state_outcome(
         Err(err) => TaskOutcome::failed(HarnessError::Agent(err.clone())).shown_by_messages(),
     };
     outcome.with(CodingMsg::GitStateRefreshed {
-        project_id: project_id.as_str().to_owned(),
+        project_id: project_id.key(),
         result,
     })
 }
@@ -1793,11 +1807,11 @@ fn git_state_outcome(
 /// A failed write can still have changed the repository, so the state is reloaded either way.
 fn write_outcome(
     harness: &LiliaHarnessRuntime,
-    project_id: &ProjectId,
+    project_id: &WorkspaceRef,
     write: GitWrite,
     result: Result<String, HarnessError>,
 ) -> TaskOutcome {
-    let project = project_id.as_str().to_owned();
+    let project = project_id.key();
     let git =
         compute_git_refresh_payload(harness, project_id, &CancelToken::default()).map(Box::new);
     let toast_msg = match result {
@@ -1877,7 +1891,7 @@ fn write_outcome(
 }
 
 /// The git directory shared by every worktree of the repository containing `root`.
-fn repository_dir(root: &Path) -> PathBuf {
+pub(in crate::app) fn repository_dir(root: &Path) -> PathBuf {
     let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let read = |path: PathBuf| std::fs::read_to_string(path).ok();
     let found = root.ancestors().find_map(|dir| {
@@ -1897,7 +1911,7 @@ fn repository_dir(root: &Path) -> PathBuf {
 
 fn load_git_stash_rows(
     harness: &LiliaHarnessRuntime,
-    project_id: &ProjectId,
+    project_id: &WorkspaceRef,
 ) -> Result<Vec<GitStashEntryRow>, HarnessError> {
     harness.workspace_git_stash_list(project_id).map(|items| {
         items
@@ -1915,7 +1929,7 @@ fn load_git_stash_rows(
 
 fn load_git_worktree_rows(
     harness: &LiliaHarnessRuntime,
-    project_id: &ProjectId,
+    project_id: &WorkspaceRef,
 ) -> Result<Vec<GitWorktreeRow>, HarnessError> {
     harness
         .workspace_git_worktree_list(project_id)
@@ -1937,7 +1951,7 @@ fn load_git_worktree_rows(
 
 fn load_git_log_rows(
     harness: &LiliaHarnessRuntime,
-    project_id: &ProjectId,
+    project_id: &WorkspaceRef,
 ) -> Result<Vec<GitLogEntryRow>, HarnessError> {
     harness
         .workspace_git_log(project_id, 50, None)
@@ -1957,8 +1971,9 @@ fn load_git_log_rows(
 
 pub(super) fn prepare_commit_message_request(
     harness: &LiliaHarnessRuntime,
-    project_id: &ProjectId,
+    project_id: &WorkspaceRef,
     task_id: Option<&str>,
+    chosen: Option<GitDiffResult>,
 ) -> Result<
     (
         lilia_harness::LiliaTurnExecutor,
@@ -1968,15 +1983,20 @@ pub(super) fn prepare_commit_message_request(
     ),
     String,
 > {
-    let staged = harness
-        .workspace_git_diff_staged(project_id)
-        .map_err(|e| e.to_string())?;
-    let diff = if !staged.files.is_empty() {
-        staged
-    } else {
-        harness
-            .workspace_git_diff_unstaged(project_id)
-            .map_err(|e| e.to_string())?
+    let diff = match chosen {
+        Some(chosen) => chosen,
+        None => {
+            let staged = harness
+                .workspace_git_diff_staged(project_id)
+                .map_err(|e| e.to_string())?;
+            if staged.files.is_empty() {
+                harness
+                    .workspace_git_diff_unstaged(project_id)
+                    .map_err(|e| e.to_string())?
+            } else {
+                staged
+            }
+        }
     };
     if diff.files.is_empty() {
         return Err(String::from("当前没有可用于生成提交说明的改动差异"));
@@ -2060,7 +2080,7 @@ fn check_running(cancel: &CancelToken) -> Result<(), String> {
 
 pub(in crate::app) fn compute_git_refresh_payload(
     harness: &LiliaHarnessRuntime,
-    project_id: &ProjectId,
+    project_id: &WorkspaceRef,
     cancel: &CancelToken,
 ) -> Result<GitRefreshPayload, String> {
     let snapshot = harness
@@ -2263,8 +2283,9 @@ mod tests {
             )
             .expect("create project");
 
-        let before = compute_git_refresh_payload(&runtime, &project.id, &CancelToken::default())
-            .expect("initial refresh");
+        let before =
+            compute_git_refresh_payload(&runtime, &(&project.id).into(), &CancelToken::default())
+                .expect("initial refresh");
         assert!(before.is_repo);
         assert!(!before.branch.is_empty());
         assert!(before.branches.contains(&before.branch));
@@ -2272,8 +2293,9 @@ mod tests {
         runtime
             .workspace_git_checkout_branch(&project.id, "feat/p2-branch-switcher", true)
             .expect("create and checkout branch");
-        let after = compute_git_refresh_payload(&runtime, &project.id, &CancelToken::default())
-            .expect("after checkout");
+        let after =
+            compute_git_refresh_payload(&runtime, &(&project.id).into(), &CancelToken::default())
+                .expect("after checkout");
         assert_eq!(after.branch, "feat/p2-branch-switcher");
         assert!(
             after

@@ -53,6 +53,7 @@ pub(super) fn build_task_row(
                 let active_id = active_id.clone();
                 let attention_id = task_id.clone();
                 let stop_id = task_id.clone();
+                let worktree_id = task_id.clone();
                 let stop_check_id = task_id.clone();
 
                 let row_target = target_ids::task_target_id(&task_id);
@@ -98,6 +99,18 @@ pub(super) fn build_task_row(
                     },
                 );
 
+                let worktree_mark = when(
+                    move || shell.worktree_task_ids().get().contains(&worktree_id),
+                    || {
+                        widget(
+                            IconGlyph::new(tabler::GIT_BRANCH)
+                                .size_role(TypeRole::Hint)
+                                .role(SemanticColorRole::Faint)
+                                .decorative(),
+                        )
+                    },
+                );
+
                 let mut time_text = Text::new("")
                     .role(TypeRole::Hint)
                     .color(SemanticColorRole::Faint)
@@ -118,7 +131,12 @@ pub(super) fn build_task_row(
                         .align(AlignSpec::Center)
                         .shrink(0.0),
                 )
-                .children((running_spinner, unread_dot, trailing_time));
+                .children((
+                    worktree_mark,
+                    running_spinner,
+                    unread_dot,
+                    trailing_time,
+                ));
 
                 let stop_btn = bind_target(
                     widget(sidebar_row_tool_button(tabler::PLAYER_STOP, "停止该会话"))

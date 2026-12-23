@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::workplace::prepare_directory;
 
 impl LiliaDesktopApp {
     pub(super) fn spawn_turn_worker<F>(
@@ -606,7 +607,6 @@ impl LiliaDesktopApp {
             }
         }
 
-        let workspace_root = self.active_workspace_root(store)?;
         if trimmed_raw.is_empty() && attachments.is_empty() {
             self.show_toast(store, "warning", "请先输入任务指令后再发送");
             self.sync_window_toast(window_id, cx)?;
@@ -632,6 +632,17 @@ impl LiliaDesktopApp {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                 "尚未配置模型服务，请先在设置中添加模型服务",
             ))));
+        }
+
+        if self.hold_for_parallel_work(
+            window_id,
+            cx,
+            store,
+            &active_task,
+            override_prompt.as_deref(),
+        ) {
+            cx.flush_reactive()?;
+            return Ok(());
         }
 
         let current_project = store.shell().active_project_id().get_untracked();
@@ -707,6 +718,7 @@ impl LiliaDesktopApp {
                 formatted
             }
         };
+        let notify = context.clone();
         let spawn_result = if let Some(user_turn_index) = editing_turn {
             let mut entries = store
                 .conversation()
@@ -732,6 +744,7 @@ impl LiliaDesktopApp {
                 "正在重新生成...",
                 Some(optimistic_prompt),
                 move |exec, tid| {
+                    let workspace_root = prepare_directory(exec, tid, &trimmed_raw, &notify)?;
                     let expanded_raw = expand_prompt_mentions_with_mcp(
                         &trimmed_raw,
                         workspace_root.as_deref(),
@@ -762,6 +775,7 @@ impl LiliaDesktopApp {
                 "正在连接模型...",
                 Some(optimistic_prompt),
                 move |exec, tid| {
+                    let workspace_root = prepare_directory(exec, tid, &trimmed_raw, &notify)?;
                     let expanded_raw = expand_prompt_mentions_with_mcp(
                         &trimmed_raw,
                         workspace_root.as_deref(),
@@ -784,7 +798,12 @@ impl LiliaDesktopApp {
                 let _ = cx.flush_reactive();
             }
         } else {
-            self.composer.last_submitted_draft = saved_for_recovery;
+            if let Some((task_id, prompt, attachments)) = saved_for_recovery {
+                self.composer
+                    .submitted_drafts
+                    .insert(task_id, (prompt, attachments));
+            }
+            store.conversation().workplace().started().set(true);
         }
         spawn_result
     }
@@ -1046,37 +1065,31 @@ impl LiliaDesktopApp {
             .map(|s| (!s.reply_text.trim().is_empty(), s.has_live_content()))
             .unwrap_or((false, false));
 
+        if let Some((item, latest_turn)) = self.composer.sent_from_queue.remove(task_id)
+            && !completed_cleanly
+            && self.latest_turn(task_id) == latest_turn
+        {
+            // No turn began, so the message is not part of the conversation.
+            self.put_back_queued_prompt(window_id, task_id, item);
+        }
+        let submitted = self.composer.submitted_drafts.remove(task_id);
         if error.is_some()
             && !had_streamed_reply
-            && !is_background_task
-            && let Some((submitted_task, prev_prompt, prev_attachments)) =
-                self.composer.last_submitted_draft.take()
+            && let Some((prompt, attachments)) = submitted
         {
-            if submitted_task == task_id
-                && store
-                    .conversation()
-                    .composer()
-                    .draft_prompt()
-                    .get_untracked()
-                    .trim()
-                    .is_empty()
-                && store
-                    .conversation()
-                    .composer()
-                    .composer_attachments()
-                    .get_untracked()
-                    .is_empty()
+            let composer = store.conversation().composer();
+            if is_background_task {
+                if !self.persistence.has_task_draft(task_id) {
+                    self.persistence
+                        .set_task_draft(task_id, prompt, attachments);
+                    self.persist_drafts_sync();
+                }
+            } else if composer.draft_prompt().get_untracked().trim().is_empty()
+                && composer.composer_attachments().get_untracked().is_empty()
             {
-                self.set_active_draft_prompt(window_id, cx, prev_prompt);
-                self.set_active_draft_attachments(window_id, cx, prev_attachments);
+                self.set_active_draft_prompt(window_id, cx, prompt);
+                self.set_active_draft_attachments(window_id, cx, attachments);
             }
-        } else if self
-            .composer
-            .last_submitted_draft
-            .as_ref()
-            .is_some_and(|(submitted_task, _, _)| submitted_task == task_id)
-        {
-            self.composer.last_submitted_draft = None;
         }
 
         let mut gen_ids = store
@@ -1361,6 +1374,7 @@ impl LiliaDesktopApp {
                 let _ = self.apply_pending_cli_prompt(window_id, cx, None, &next_cli);
             }
         }
+        self.directory_may_be_free(window_id, cx)?;
         self.sync_breadcrumb(window_id, cx)?;
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;

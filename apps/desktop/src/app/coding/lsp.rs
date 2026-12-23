@@ -12,7 +12,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if store.shell().active_project_id().get_untracked() == project_id
+        if active_workspace_id(store) == project_id
             && store.tools().files().lsp_diagnostics().get_untracked() != diagnostics
         {
             store.tools().files().lsp_diagnostics().set(diagnostics);
@@ -93,7 +93,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let trimmed = path.trim().replace('\\', "/");
         if trimmed.is_empty() {
             return Ok(());
@@ -157,7 +157,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if store.shell().active_project_id().get_untracked() != project_id {
+        if active_workspace_id(store) != project_id {
             return Ok(());
         }
         if let Some(err) = error {
@@ -206,7 +206,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let trimmed = path.trim().replace('\\', "/");
         if trimmed.is_empty() {
             return Ok(());
@@ -293,7 +293,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if store.shell().active_project_id().get_untracked() != project_id {
+        if active_workspace_id(store) != project_id {
             return Ok(());
         }
         if let Some(err) = error {
@@ -331,7 +331,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let trimmed = path.trim().replace('\\', "/");
         if trimmed.is_empty() {
             return Ok(());
@@ -404,7 +404,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if store.shell().active_project_id().get_untracked() != project_id {
+        if active_workspace_id(store) != project_id {
             return Ok(());
         }
         if let Some(err) = error {
@@ -440,7 +440,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let trimmed = path.trim().replace('\\', "/");
         if trimmed.is_empty() {
             return Ok(());
@@ -563,7 +563,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let trimmed = path.trim().replace('\\', "/");
         if trimmed.is_empty() {
             return Ok(());

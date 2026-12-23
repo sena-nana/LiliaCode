@@ -2850,9 +2850,8 @@ impl LiliaAgentEngine {
     }
 
     pub(crate) fn resolve_effective_workspace(&self, session_id: Option<&str>) -> Option<PathBuf> {
-        if let Some(resolver) = &self.workspace_resolver
-            && let Ok(sandbox) = resolver.resolve_workspace(session_id)
-        {
+        if let Some(resolver) = &self.workspace_resolver {
+            let sandbox = resolver.resolve_workspace(session_id).ok()?;
             return Some(sandbox.root().to_path_buf());
         }
         self.workspace_root.clone()
@@ -3582,6 +3581,13 @@ impl LiliaAgentEngine {
         {
             request.turn_id = Some(format!("turn-{}", uuid::Uuid::new_v4()));
         }
+        let started_at = Instant::now();
+        let result = self.run_locked_turn(&request);
+        self.settle_turn_summary(&request, started_at.elapsed(), &result);
+        result
+    }
+
+    fn run_locked_turn(&self, request: &AgentRunRequest) -> Result<AgentRunResult, HarnessError> {
         let turn_id_for_cancel = request.turn_id.clone().unwrap_or_default();
         let session_id_for_cancel = request.session_id.clone();
         let latest_user_prompt = request
@@ -6308,6 +6314,29 @@ fn resolve_ptc_profile_id(
         .unwrap_or_else(|| fallback_profile.to_owned())
 }
 
+/// The conversation turn that file changes of `session_id` belong to. Subagents have no turn of
+/// their own: working in the parent's directory they change the parent's files, so undoing the
+/// parent's turn has to cover them. One with its own worktree has no owner.
+fn checkpoint_owner(
+    active_turn_ids: &Mutex<BTreeMap<String, String>>,
+    subagent_parent_sessions: Option<&Arc<RwLock<HashMap<String, String>>>>,
+    session_id: Option<&str>,
+    workspace_of: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<(String, String)> {
+    let session_id = session_id?;
+    let mut owner = session_id.to_owned();
+    for _ in 0..8 {
+        let turn = active_turn_ids.lock().ok()?.get(&owner).cloned();
+        if let Some(turn) = turn {
+            let shares_directory =
+                owner == session_id || workspace_of(&owner) == workspace_of(session_id);
+            return shares_directory.then_some((owner, turn));
+        }
+        owner = subagent_parent_sessions?.read().ok()?.get(&owner)?.clone();
+    }
+    None
+}
+
 pub(crate) fn resolve_task_id_for_session(
     product_store: Option<&SqliteProductStore>,
     subagent_parent_sessions: Option<&Arc<RwLock<HashMap<String, String>>>>,
@@ -6383,12 +6412,16 @@ fn checkpoint_batch_key(tool_name: &str, input: &Value) -> Option<String> {
     }
 }
 
+/// Bridged calls carry no id of their own.
+fn bridged_call(session_id: Option<&str>, input: &Value) -> String {
+    format!("{}:{input}", session_id.unwrap_or_default())
+}
+
 impl HarnessPtcHookBridge {
     fn resolve_workspace_sandbox(&self, session_id: Option<&str>) -> Option<WorkspaceSandbox> {
-        if let Some(resolver) = &self.workspace_resolver
-            && let Ok(sandbox) = resolver.resolve_workspace(session_id)
-        {
-            return Some(sandbox);
+        // An unavailable directory must not turn into another one.
+        if let Some(resolver) = &self.workspace_resolver {
+            return resolver.resolve_workspace(session_id).ok();
         }
         self.workspace_root
             .as_deref()
@@ -6398,6 +6431,15 @@ impl HarnessPtcHookBridge {
     fn resolve_workspace(&self, session_id: Option<&str>) -> Option<PathBuf> {
         self.resolve_workspace_sandbox(session_id)
             .map(|sandbox| sandbox.root().to_path_buf())
+    }
+
+    fn checkpoint_owner(&self, session_id: Option<&str>) -> Option<(String, String)> {
+        checkpoint_owner(
+            &self.active_turn_ids,
+            self.subagent_parent_sessions.as_ref(),
+            session_id,
+            |session| self.resolve_workspace(Some(session)),
+        )
     }
 
     fn active_turn_id(&self, session_id: Option<&str>) -> Option<String> {
@@ -6572,30 +6614,39 @@ impl HarnessPtcHookBridge {
                     }
                 }
                 if let Some(batch_key) = checkpoint_batch_key(tool_name, effective)
-                    && let (Some(sid), Some(tid)) = (session_id, turn_id.as_deref())
+                    && let Some((sid, tid)) = self.checkpoint_owner(session_id)
                 {
                     let staged = self
-                        .resolve_workspace_sandbox(Some(sid))
+                        .resolve_workspace_sandbox(Some(&sid))
                         .map(|sandbox| {
                             capture_checkpoints_for_tool_if_first_touch(
                                 &self.checkpoint_store,
                                 &sandbox,
-                                sid,
-                                tid,
+                                &sid,
+                                &tid,
                                 tool_name,
                                 effective,
                             )
                         })
                         .unwrap_or_default();
                     if let Ok(mut guard) = self.pending_checkpoints.lock() {
-                        guard.retain(|(s, t, _), _| s != sid || t == tid);
-                        let key = (sid.to_owned(), tid.to_owned(), batch_key);
+                        guard.retain(|(s, t, _), _| *s != sid || *t == tid);
+                        let key = (sid, tid, batch_key);
                         if staged.is_empty() {
                             guard.remove(&key);
                         } else {
                             guard.insert(key, staged);
                         }
                     }
+                }
+                if let Some((sid, tid)) = self.checkpoint_owner(session_id) {
+                    self.checkpoint_store.record_command_start(
+                        &sid,
+                        &tid,
+                        &bridged_call(session_id, effective),
+                        tool_name,
+                        effective,
+                    );
                 }
                 if let Some(modified) = outcome.modified_input {
                     Ok(PtcHookDecision::ModifyInput { input: modified })
@@ -6616,15 +6667,24 @@ impl HarnessPtcHookBridge {
     ) -> Result<(), PtcError> {
         let turn_id = self.active_turn_id(session_id);
         if let Some(batch_key) = checkpoint_batch_key(tool_name, input)
-            && let (Some(sid), Some(tid)) = (session_id, turn_id.as_deref())
+            && let Some((sid, tid)) = self.checkpoint_owner(session_id)
             && let Ok(mut guard) = self.pending_checkpoints.lock()
-            && let Some(staged_list) = guard.remove(&(sid.to_owned(), tid.to_owned(), batch_key))
+            && let Some(staged_list) = guard.remove(&(sid.clone(), tid.clone(), batch_key))
         {
             for staged in staged_list {
                 let _ = self
                     .checkpoint_store
-                    .record_staged_snapshot(sid, tid, staged);
+                    .record_staged_snapshot(&sid, &tid, staged);
             }
+        }
+        if let Some((sid, tid)) = self.checkpoint_owner(session_id) {
+            self.checkpoint_store.record_command_end(
+                &sid,
+                &tid,
+                &bridged_call(session_id, input),
+                tool_name,
+                Some(output),
+            );
         }
         if let Ok(engine) = self
             .extensions
@@ -6653,10 +6713,19 @@ impl HarnessPtcHookBridge {
     ) {
         let turn_id = self.active_turn_id(session_id);
         if let Some(batch_key) = checkpoint_batch_key(tool_name, input)
-            && let (Some(sid), Some(tid)) = (session_id, turn_id.as_deref())
+            && let Some((sid, tid)) = self.checkpoint_owner(session_id)
             && let Ok(mut guard) = self.pending_checkpoints.lock()
         {
-            guard.remove(&(sid.to_owned(), tid.to_owned(), batch_key));
+            guard.remove(&(sid, tid, batch_key));
+        }
+        if let Some((sid, tid)) = self.checkpoint_owner(session_id) {
+            self.checkpoint_store.record_command_end(
+                &sid,
+                &tid,
+                &bridged_call(session_id, input),
+                tool_name,
+                None,
+            );
         }
         if let Ok(engine) = self
             .extensions
@@ -6752,6 +6821,7 @@ struct PendingToolHookContext {
     tool_name: String,
     effective_input: serde_json::Value,
     pre_injected_messages: Vec<String>,
+    checkpoint_owner: Option<(String, String)>,
     staged_checkpoints: Vec<StagedFileSnapshot>,
     exec_snapshot: Option<WorkspaceExecSnapshot>,
 }
@@ -6883,14 +6953,22 @@ impl HookInterceptingToolRunner {
     }
 
     fn resolve_workspace_sandbox(&self, session_id: Option<&str>) -> Option<WorkspaceSandbox> {
-        if let Some(resolver) = &self.workspace_resolver
-            && let Ok(sandbox) = resolver.resolve_workspace(session_id)
-        {
-            return Some(sandbox);
+        // An unavailable directory must not turn into another one.
+        if let Some(resolver) = &self.workspace_resolver {
+            return resolver.resolve_workspace(session_id).ok();
         }
         self.workspace_root
             .as_deref()
             .and_then(|root| WorkspaceSandbox::new(root).ok())
+    }
+
+    fn checkpoint_owner(&self, session_id: Option<&str>) -> Option<(String, String)> {
+        checkpoint_owner(
+            &self.active_turn_ids,
+            self.subagent_parent_sessions.as_ref(),
+            session_id,
+            |session| self.resolve_workspace(Some(session)),
+        )
     }
 
     fn active_turn_id(&self, session_id: Option<&str>) -> Option<String> {
@@ -6902,9 +6980,8 @@ impl HookInterceptingToolRunner {
     }
 
     fn resolve_workspace(&self, session_id: Option<&str>) -> Option<PathBuf> {
-        if let Some(resolver) = &self.workspace_resolver
-            && let Ok(sandbox) = resolver.resolve_workspace(session_id)
-        {
+        if let Some(resolver) = &self.workspace_resolver {
+            let sandbox = resolver.resolve_workspace(session_id).ok()?;
             return Some(sandbox.root().to_path_buf());
         }
         self.workspace_root.clone()
@@ -7167,8 +7244,8 @@ impl Runner for HookInterceptingToolRunner {
                     }
                 }
 
-                let staged_checkpoints = if let (Some(sid), Some(tid)) =
-                    (req.session_id.as_deref(), active_turn_id.as_deref())
+                let checkpoint_owner = self.checkpoint_owner(req.session_id.as_deref());
+                let staged_checkpoints = if let Some((sid, tid)) = &checkpoint_owner
                     && !extract_checkpoint_target_paths(&req.name, &req.input).is_empty()
                     && let Some(sandbox) = self.resolve_workspace_sandbox(Some(sid))
                 {
@@ -7184,8 +7261,7 @@ impl Runner for HookInterceptingToolRunner {
                     Vec::new()
                 };
                 let exec_snapshot = if req.name == "terminal.exec"
-                    && req.session_id.is_some()
-                    && active_turn_id.is_some()
+                    && checkpoint_owner.is_some()
                     && let Some(sandbox) = self.resolve_workspace_sandbox(req.session_id.as_deref())
                 {
                     Some(WorkspaceCheckpointStore::capture_workspace_exec_snapshot(
@@ -7194,6 +7270,16 @@ impl Runner for HookInterceptingToolRunner {
                 } else {
                     None
                 };
+
+                if let Some((sid, tid)) = &checkpoint_owner {
+                    self.checkpoint_store.record_command_start(
+                        sid,
+                        tid,
+                        task.task_id.as_str(),
+                        &req.name,
+                        &req.input,
+                    );
+                }
 
                 if !ctx.invocation_id.is_empty() {
                     self.invocation_tasks
@@ -7207,6 +7293,7 @@ impl Runner for HookInterceptingToolRunner {
                         tool_name: req.name.clone(),
                         effective_input: req.input.clone(),
                         pre_injected_messages,
+                        checkpoint_owner,
                         staged_checkpoints,
                         exec_snapshot,
                     },
@@ -7261,6 +7348,18 @@ impl Runner for HookInterceptingToolRunner {
                         && let Ok(mut exec_res) =
                             serde_json::from_value::<AgentToolExecuteResult>(output_val.clone())
                     {
+                        if let Some((sid, tid)) = &hook_ctx.checkpoint_owner {
+                            self.checkpoint_store.record_command_end(
+                                sid,
+                                tid,
+                                entry_completion.task_id.as_str(),
+                                &hook_ctx.tool_name,
+                                exec_res
+                                    .output
+                                    .as_ref()
+                                    .filter(|_| exec_res.error.is_none()),
+                            );
+                        }
                         if let Some(ref mut tool_err) = exec_res.error {
                             if let Some(ref engine) = hook_engine
                                 && let Ok(fail_outcome) = engine.run_post_tool_use_failure(
@@ -7290,9 +7389,7 @@ impl Runner for HookInterceptingToolRunner {
                                 }
                             }
                         } else {
-                            if let (Some(sid), Some(tid)) =
-                                (hook_ctx.session_id.as_deref(), hook_ctx.turn_id.as_deref())
-                            {
+                            if let Some((sid, tid)) = &hook_ctx.checkpoint_owner {
                                 for staged in hook_ctx.staged_checkpoints {
                                     let _ = self
                                         .checkpoint_store

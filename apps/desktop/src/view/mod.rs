@@ -1,4 +1,5 @@
 mod dialogs;
+mod merge_dialog;
 mod overlays;
 mod titlebar;
 
@@ -17,13 +18,14 @@ use nana_ui::{RegionId, RegionRole, RegionState, WorkspaceLayout};
 
 pub use crate::messages::{
     CodingMsg, ConversationMsg, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg,
-    TerminalBrowserMsg,
+    TerminalBrowserMsg, WorkplaceMsg,
 };
 use crate::panels::{build_center_stage, build_left_rail, left_rail::build_sidebar_context_menu};
 use crate::store::{
     BrowserStoreStoreFields, ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields,
     SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    MergeStoreStoreFields, WorkplaceStoreStoreFields,
     activate_dock_tab, dock_id_for_tab, normalize_right_panel,
 };
 
@@ -104,6 +106,7 @@ pub struct MountedWorkbenchHandles {
     pub subagent_worktree_diff_dialog: Entity<Dialog>,
     pub artifact_preview_dialog: Entity<Dialog>,
     pub workspace_settings_dialog: Entity<Dialog>,
+    pub merge_dialog: Entity<Dialog>,
     pub sidebar_context_menu: Entity<AnchoredActionMenu>,
     pub targets: crate::target_ids::TargetRegistry,
     pub dispatcher: DesktopDispatcher,
@@ -279,7 +282,7 @@ pub fn mount_workbench_view_with_handles(
                     subagent_worktree_diff_dialog,
                     artifact_preview_dialog,
                     settings_editor_drawer,
-                    (workspace_settings_dialog, sidebar_context_menu),
+                    (workspace_settings_dialog, merge_dialog, sidebar_context_menu),
                 ),
             ),
         ),
@@ -304,6 +307,7 @@ pub fn mount_workbench_view_with_handles(
         let artifact_preview_dialog_ref = entity_ref::<Dialog>();
         let settings_editor_drawer_ref = entity_ref::<Drawer>();
         let workspace_settings_dialog_ref = entity_ref::<Dialog>();
+        let merge_dialog_ref = entity_ref::<Dialog>();
         let sidebar_context_menu_ref = entity_ref::<AnchoredActionMenu>();
 
         let title_leading = titlebar::build_title_leading(store, breadcrumb_ref);
@@ -333,6 +337,7 @@ pub fn mount_workbench_view_with_handles(
             overlays::build_settings_editor_drawer(store, settings_editor_drawer_ref);
         let workspace_settings_dialog =
             dialogs::build_workspace_settings_dialog(store, workspace_settings_dialog_ref);
+        let merge_dialog = merge_dialog::build_merge_dialog(store, merge_dialog_ref);
         let sidebar_context_menu =
             build_sidebar_context_menu(store, sidebar_context_menu_ref);
 
@@ -385,6 +390,7 @@ pub fn mount_workbench_view_with_handles(
         .overlay(artifact_preview_dialog)
         .overlay(settings_editor_drawer)
         .overlay(workspace_settings_dialog)
+        .overlay(merge_dialog)
         .overlay(sidebar_context_menu);
 
         let root = widget(Stack::fill_column(0.0).with_layout(|layout| {
@@ -411,7 +417,11 @@ pub fn mount_workbench_view_with_handles(
                         subagent_worktree_diff_dialog_ref,
                         artifact_preview_dialog_ref,
                         settings_editor_drawer_ref,
-                        (workspace_settings_dialog_ref, sidebar_context_menu_ref),
+                        (
+                            workspace_settings_dialog_ref,
+                            merge_dialog_ref,
+                            sidebar_context_menu_ref,
+                        ),
                     ),
                 ),
             ),
@@ -431,6 +441,7 @@ pub fn mount_workbench_view_with_handles(
         let artifact_preview_dialog_id = artifact_preview_dialog.stable_id();
         let settings_editor_drawer_id = settings_editor_drawer.stable_id();
         let workspace_settings_dialog_id = workspace_settings_dialog.stable_id();
+        let merge_dialog_id = merge_dialog.stable_id();
         let sidebar_context_menu_id = sidebar_context_menu.stable_id();
         cx.on(overlay_host, move |_, closing: &OverlayClosing, view_cx| {
             if closing.root == sidebar_context_menu_id
@@ -440,6 +451,16 @@ pub fn mount_workbench_view_with_handles(
                 view_cx.dispatch_program_all(DesktopMessage::from(
                     ShellMsg::MarkSidebarContextMenuClosed,
                 ));
+            }
+            if closing.root == merge_dialog_id
+                && store
+                    .conversation()
+                    .workplace()
+                    .merge()
+                    .open()
+                    .get_untracked()
+            {
+                view_cx.dispatch_program_all(DesktopMessage::from(WorkplaceMsg::CloseMerge));
             }
             if closing.root == workspace_settings_dialog_id
                 && store.shell().workspace_settings_open().get_untracked()
@@ -593,6 +614,7 @@ pub fn mount_workbench_view_with_handles(
         subagent_worktree_diff_dialog,
         artifact_preview_dialog,
         workspace_settings_dialog,
+        merge_dialog,
         sidebar_context_menu,
         targets,
         dispatcher,

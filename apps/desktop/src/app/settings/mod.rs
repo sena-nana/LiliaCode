@@ -147,6 +147,14 @@ impl LiliaDesktopApp {
                         let _ = self.sync_system_diagnostics(window_id, cx);
                     }
                     let _ = cx.flush_reactive();
+                    if subtab == "worktrees" {
+                        return self.handle_workplace_message(
+                            window_id,
+                            cx,
+                            context,
+                            crate::messages::WorkplaceMsg::LoadWorktrees,
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -1052,7 +1060,7 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<(), DesktopError> {
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let guard = self.harness_read();
         guard.set_active_workspace_root(workspace);
         drop(guard);
@@ -1078,7 +1086,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
-            let workspace = self.active_workspace_root(store)?;
+            let workspace = self.active_project_root(store)?;
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
@@ -1164,7 +1172,7 @@ impl LiliaDesktopApp {
                 section,
                 SettingsSection::Capabilities | SettingsSection::Advanced
             );
-            let workspace = self.active_workspace_root(store)?;
+            let workspace = self.active_project_root(store)?;
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());

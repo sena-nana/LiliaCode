@@ -7,15 +7,16 @@ mod terminal_browser;
 pub mod tray;
 pub(crate) mod turn;
 pub(crate) mod workbench;
+mod workplace;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use lilia_harness::{
-    AgentMessage, HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaTrajectoryView, Project,
+    AgentMessage, HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaTrajectoryView,
     RemoteBridgeServer, SubagentNode, TaskId,
 };
 use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
@@ -40,13 +41,14 @@ use thiserror::Error;
 use crate::actions::{build_action_keymap, build_action_registry};
 use crate::messages::{
     CodingMsg, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg, TerminalBrowserMsg,
+    WorkplaceMsg, WorktreeEnd,
 };
 use crate::store::{
     BrowserStoreStoreFields, ComposerAttachmentRow, ComposerStoreStoreFields,
     ConversationStoreStoreFields, FilesStoreStoreFields, LiveStreamStoreStoreFields,
     QueuedPromptItem, ShellStoreStoreFields, TerminalStoreStoreFields, ToolsStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceLayoutPrefs, current_unix_ms,
-    is_dock_pane_open_untracked,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceLayoutPrefs,
+    active_workspace_id, current_unix_ms, is_dock_pane_open_untracked,
 };
 use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_tone_from_str};
 
@@ -58,6 +60,7 @@ pub(crate) use terminal_browser::{
 #[cfg(test)]
 pub(crate) use turn::build_ask_user_answers;
 pub(crate) use turn::interaction_rows_from_requests;
+pub(crate) use workplace::ignored_files_note;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalResolution {
@@ -232,6 +235,8 @@ pub(crate) struct PersistedDraftsState {
     pub task_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     #[serde(default)]
     pub queued_prompts: HashMap<String, Vec<QueuedPromptItem>>,
+    #[serde(default)]
+    pub review_comments: HashMap<String, Vec<crate::store::ReviewComment>>,
 }
 
 pub(super) fn compute_next_automation_wakeup_from_specs(
@@ -305,13 +310,19 @@ pub(in crate::app) struct WindowUiState {
 pub(in crate::app) struct ComposerRuntimeState {
     pub(super) expanded_timeline_ids: HashSet<String>,
     pub(super) steer_queued_task_ids: HashSet<String>,
+    /// Windows whose user just allowed the message next to another conversation.
+    pub(super) parallel_accepted: BTreeSet<WindowId>,
+    /// Conversations whose queue starts once nothing else works in the project directory.
+    pub(super) waiting_for_directory: BTreeMap<String, WindowId>,
     pub(super) next_queued_prompt_seq: AtomicU64,
     pub(super) prompt_history: Vec<String>,
     pub(super) prompt_history_cursor: Option<usize>,
     pub(super) prompt_history_stash: String,
     pub(super) active_task_checkpoints: Vec<crate::messages::TaskCheckpointInfo>,
     pub(super) pre_edit_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
-    pub(super) last_submitted_draft: Option<(String, String, Vec<ComposerAttachmentRow>)>,
+    /// Queued messages on their way to the agent, with the latest turn before them.
+    pub(super) sent_from_queue: BTreeMap<String, (crate::store::QueuedPromptItem, Option<String>)>,
+    pub(super) submitted_drafts: BTreeMap<String, (String, Vec<ComposerAttachmentRow>)>,
     pub(super) pending_cli_prompts: VecDeque<String>,
     pub(super) interrupted_banner_dismissed: bool,
 }
@@ -532,13 +543,16 @@ impl LiliaDesktopApp {
             composer: ComposerRuntimeState {
                 expanded_timeline_ids: HashSet::new(),
                 steer_queued_task_ids: HashSet::new(),
+                parallel_accepted: BTreeSet::new(),
+                waiting_for_directory: BTreeMap::new(),
                 next_queued_prompt_seq: AtomicU64::new(max_queue_seq + 1),
                 prompt_history: Vec::new(),
                 prompt_history_cursor: None,
                 prompt_history_stash: String::new(),
                 active_task_checkpoints: Vec::new(),
                 pre_edit_drafts: HashMap::new(),
-                last_submitted_draft: None,
+                sent_from_queue: BTreeMap::new(),
+                submitted_drafts: BTreeMap::new(),
                 pending_cli_prompts: VecDeque::new(),
                 interrupted_banner_dismissed: false,
             },
@@ -696,14 +710,14 @@ impl LiliaDesktopApp {
             return;
         };
         let store = session.store;
-        let active_project = store.shell().active_project_id().get_untracked();
+        let workspace_id = active_workspace_id(store);
         let active_task = store.shell().active_task_id().get_untracked();
         let _ = self.sync_workspace_tree_for_project(window_id, Some(context), true);
         let dispatch_ctx = context.clone();
         let harness = self.harness_arc();
         std::thread::spawn(move || {
-            if !active_project.is_empty()
-                && let Ok(pid) = lilia_harness::ProjectId::new(&active_project)
+            if !workspace_id.is_empty()
+                && let Ok(pid) = lilia_harness::WorkspaceRef::parse(&workspace_id)
             {
                 let git = {
                     let guard = harness.read().expect("harness lock poisoned");
@@ -712,7 +726,7 @@ impl LiliaDesktopApp {
                 };
                 dispatch_ctx.dispatch(
                     crate::messages::CodingMsg::GitStateRefreshed {
-                        project_id: active_project.clone(),
+                        project_id: workspace_id,
                         result: git,
                     }
                     .into(),
@@ -1221,6 +1235,20 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         action: PendingConfirmAction,
     ) -> Result<(), DesktopError> {
+        if let PendingConfirmAction::DeleteTask(task_id) = &action
+            && self.worktree_needs_check(task_id)
+        {
+            let _ = self.close_sidebar_context_menu(window_id, cx);
+            return self.handle_workplace_message(
+                window_id,
+                cx,
+                None,
+                WorkplaceMsg::EndWorktree {
+                    task_id: task_id.clone(),
+                    end: WorktreeEnd::Delete,
+                },
+            );
+        }
         let git_target = self.shown_git_target(window_id, &action)?;
         let _ = self.close_sidebar_context_menu(window_id, cx);
         let palette_open = self
@@ -1235,12 +1263,19 @@ impl LiliaDesktopApp {
         };
         let shell = session.store.shell();
         let (title, message, action_label) = confirm_copy_for_action(&action);
+        let danger = !matches!(
+            action,
+            PendingConfirmAction::EndWorktree {
+                end: WorktreeEnd::Archive,
+                ..
+            }
+        );
         self.ui.pending_confirm_action = Some(action);
         self.ui.pending_git_target = git_target;
         shell.confirm_title().set(title);
         shell.confirm_message().set(message);
         shell.confirm_action_label().set(action_label);
-        shell.confirm_danger().set(true);
+        shell.confirm_danger().set(danger);
         shell.confirm_open().set(true);
         cx.flush_reactive()?;
         Ok(())
@@ -1369,6 +1404,11 @@ impl LiliaDesktopApp {
                     CodingMsg::CleanupSubagentWorktree(id),
                 )?;
             }
+            PendingConfirmAction::EndWorktree {
+                task_id,
+                end,
+                unfinished,
+            } => self.end_worktree(window_id, cx, &task_id, end, unfinished)?,
             PendingConfirmAction::DeleteUserPlugin(id) => {
                 let ctx = self.dispatch_context_for(window_id, None);
                 self.handle_settings_message(
@@ -1800,6 +1840,11 @@ pub(crate) fn prune_orphaned_drafts_state(
             false
         }
     });
+    let comments = state.review_comments.len();
+    state
+        .review_comments
+        .retain(|task_id, _| valid_task_ids.contains(task_id));
+    mutated |= state.review_comments.len() != comments;
     (mutated, removed_paths)
 }
 
@@ -1956,18 +2001,6 @@ pub(crate) fn write_theme_preference_to_home(
     pref: ThemePreference,
 ) -> std::io::Result<()> {
     write_home_file_atomically(home, "appearance.theme", pref.as_str())
-}
-
-fn has_bound_workspace(project: &Project) -> bool {
-    project
-        .workspace_path
-        .as_deref()
-        .is_some_and(|path| !path.trim().is_empty())
-        || project
-            .git_workspace
-            .as_ref()
-            .and_then(|git| git.worktree_path.as_deref().or(git.repository.as_deref()))
-            .is_some_and(|path| !path.trim().is_empty())
 }
 
 impl ApplicationState for LiliaDesktopApp {
@@ -2648,6 +2681,9 @@ impl LiliaDesktopApp {
             DesktopMessage::Coding(msg) => {
                 self.handle_coding_message(window_id, cx, context, msg)?;
             }
+            DesktopMessage::Workplace(msg) => {
+                self.handle_workplace_message(window_id, cx, context, msg)?;
+            }
             DesktopMessage::TerminalBrowser(msg) => {
                 self.handle_terminal_browser_message(window_id, cx, context, msg)?;
             }
@@ -2689,6 +2725,50 @@ impl LiliaDesktopApp {
     }
 }
 
+fn end_worktree_copy(
+    end: WorktreeEnd,
+    unfinished: Option<&lilia_harness::WorktreeUnfinished>,
+) -> (String, String, String) {
+    let left = unfinished.and_then(workplace::unfinished_summary);
+    let (title, mut message, action) = match (end, left) {
+        (WorktreeEnd::Archive, left) => (
+            "归档会话",
+            format!(
+                "工作树中的内容还没有全部合入：{}。归档后工作树会保留，取消归档即可继续。",
+                left.unwrap_or_default()
+            ),
+            "归档",
+        ),
+        (WorktreeEnd::Delete, None) => (
+            "删除会话",
+            String::from("确定删除该会话、历史轨迹和它的工作树吗？此操作不可撤销。"),
+            "删除会话",
+        ),
+        (WorktreeEnd::Delete, Some(left)) => (
+            "删除会话并丢弃改动",
+            format!("工作树中的内容还没有全部合入：{left}。删除后无法恢复。"),
+            "丢弃并删除",
+        ),
+        (WorktreeEnd::Remove, None) => (
+            "删除工作树",
+            String::from("工作树中的内容都已合入。会话记录会保留。"),
+            "删除工作树",
+        ),
+        (WorktreeEnd::Remove, Some(left)) => (
+            "删除工作树并丢弃改动",
+            format!("工作树中的内容还没有全部合入：{left}。删除后无法恢复。会话记录会保留。"),
+            "丢弃并删除",
+        ),
+    };
+    if end != WorktreeEnd::Archive
+        && let Some(note) =
+            unfinished.and_then(|left| workplace::ignored_files_note(&left.ignored_files))
+    {
+        message.push_str(&note);
+    }
+    (String::from(title), message, String::from(action))
+}
+
 fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, String) {
     match action {
         PendingConfirmAction::DeleteProject(_) => (
@@ -2713,6 +2793,9 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("确定删除该会话及历史轨迹吗？此操作不可撤销。"),
             String::from("删除会话"),
         ),
+        PendingConfirmAction::EndWorktree {
+            end, unfinished, ..
+        } => end_worktree_copy(*end, unfinished.as_deref()),
         PendingConfirmAction::GitDiscardFile(path) => (
             String::from("放弃文件更改"),
             format!("确定放弃 `{path}` 的未暂存修改吗？该文件中的未提交改动将永久丢失。"),

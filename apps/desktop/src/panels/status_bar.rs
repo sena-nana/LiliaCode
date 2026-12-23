@@ -15,10 +15,10 @@ use nana_ui::runtime::{
 use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, TypeRole};
 
 use crate::messages::{ConversationMsg, ShellMsg};
+use crate::panels::conversation::build_workplace_menu;
 use crate::store::{
-    ConversationStoreStoreFields, GitStoreStoreFields, LiveStreamStoreStoreFields,
-    SettingsStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    ConversationStoreStoreFields, LiveStreamStoreStoreFields, SettingsStoreStoreFields,
+    ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -27,7 +27,6 @@ pub fn build_composer_footer_bar(
     trailing_pickers: AnyView,
 ) -> impl IntoView {
     let shell = store.shell();
-    let tools = store.tools();
     let project_control = dynamic(
         move || shell.projects().get(),
         move |projects| {
@@ -177,36 +176,6 @@ pub fn build_composer_footer_bar(
         },
     );
 
-    let branch_button = when(
-        move || {
-            !shell.active_project_id().get().is_empty()
-                && tools.git().git_is_repo().get()
-                && !tools.git().git_branch().get().trim().is_empty()
-        },
-        move || {
-            bind_target(
-                widget({
-                    let mut btn = Button::new("")
-                        .kind(ButtonKind::Ghost)
-                        .size(ControlSize::Small)
-                        .icon(tabler::GIT_BRANCH);
-                    btn.style.foreground = Some(SemanticColorRole::Muted);
-                    btn.style.layout_mut().text_overflow_ellipsis = true;
-                    btn
-                })
-                .flex_shrink(1.0)
-                .min_width(LengthSpec::Px(0.0))
-                .label(move || tools.git().git_branch().get().trim().to_owned())
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                        ShellMsg::SelectTab(WorkbenchTab::Diff),
-                    ));
-                }),
-                target_ids::STATUS_BRANCH_BUTTON,
-            )
-        },
-    );
-
     let left_group = widget(
         Stack::row(0.0)
             .gap_step(SpacingStep::Xs)
@@ -214,7 +183,11 @@ pub fn build_composer_footer_bar(
             .shrink(1.0)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((project_control, branch_button, remote_indicator));
+    .children((
+        project_control,
+        build_workplace_menu(store),
+        remote_indicator,
+    ));
 
     let context_ring = build_context_ring_popover(store);
 
