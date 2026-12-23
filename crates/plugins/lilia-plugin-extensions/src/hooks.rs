@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::ExtensionsError;
+use crate::hook_remote::{
+    DEFAULT_PROMPT_HOOK_TIMEOUT_MS, HookHandler, HookPromptEvaluator, execute_http_hook,
+    execute_prompt_hook,
+};
 
 pub const HOOKS_CONFIG_FILE_NAME: &str = "hooks.json";
 pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 10_000;
@@ -132,27 +136,183 @@ pub enum HookMatcherKind {
 }
 
 /// A single configured lifecycle hook rule loaded from `hooks.json`.
+///
+/// `command` and `args` drive [`HookHandler::Command`]. For other handlers [`HookRule::normalized`]
+/// fills `command` with the URL or prompt for display, and it is not persisted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "HookRuleWire", into = "HookRuleWire")]
 pub struct HookRule {
     pub id: String,
     pub event: HookEvent,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matcher: Option<String>,
-    #[serde(default)]
     pub matcher_kind: HookMatcherKind,
     pub command: String,
-    #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default = "default_hook_timeout_ms")]
     pub timeout_ms: u64,
-    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
-    #[serde(default = "default_global_scope", skip_serializing)]
     pub scope: HookScope,
+    pub handler: HookHandler,
+}
+
+impl Default for HookRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            event: HookEvent::PreToolUse,
+            matcher: None,
+            matcher_kind: HookMatcherKind::default(),
+            command: String::new(),
+            args: Vec::new(),
+            timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
+            enabled: true,
+            env: BTreeMap::new(),
+            cwd: None,
+            scope: HookScope::Global,
+            handler: HookHandler::Command,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HookHandlerKind {
+    #[default]
+    Command,
+    Http,
+    Prompt,
+}
+
+impl HookHandlerKind {
+    fn is_command(&self) -> bool {
+        *self == Self::Command
+    }
+
+    const fn default_timeout_ms(self) -> u64 {
+        match self {
+            Self::Command | Self::Http => DEFAULT_HOOK_TIMEOUT_MS,
+            Self::Prompt => DEFAULT_PROMPT_HOOK_TIMEOUT_MS,
+        }
+    }
+}
+
+/// Flat `hooks.json` form of [`HookRule`], with Claude Code's `type` and handler field names.
+#[derive(Serialize, Deserialize)]
+struct HookRuleWire {
+    id: String,
+    event: HookEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    matcher: Option<String>,
+    #[serde(default)]
+    matcher_kind: HookMatcherKind,
+    #[serde(rename = "type", default, skip_serializing_if = "HookHandlerKind::is_command")]
+    kind: HookHandlerKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    headers: BTreeMap<String, String>,
+    #[serde(
+        rename = "allowedEnvVars",
+        alias = "allowed_env_vars",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    allowed_env_vars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd: Option<PathBuf>,
+    #[serde(default = "default_global_scope", skip_serializing)]
+    scope: HookScope,
+}
+
+impl From<HookRuleWire> for HookRule {
+    fn from(wire: HookRuleWire) -> Self {
+        let handler = match wire.kind {
+            HookHandlerKind::Command => HookHandler::Command,
+            HookHandlerKind::Http => HookHandler::Http {
+                url: wire.url.unwrap_or_default(),
+                headers: wire.headers,
+                allowed_env_vars: wire.allowed_env_vars,
+            },
+            HookHandlerKind::Prompt => HookHandler::Prompt {
+                prompt: wire.prompt.unwrap_or_default(),
+                model: wire.model,
+            },
+        };
+        Self {
+            id: wire.id,
+            event: wire.event,
+            matcher: wire.matcher,
+            matcher_kind: wire.matcher_kind,
+            command: wire.command,
+            args: wire.args,
+            timeout_ms: wire
+                .timeout_ms
+                .unwrap_or_else(|| wire.kind.default_timeout_ms()),
+            enabled: wire.enabled,
+            env: wire.env,
+            cwd: wire.cwd,
+            scope: wire.scope,
+            handler,
+        }
+    }
+}
+
+impl From<HookRule> for HookRuleWire {
+    fn from(rule: HookRule) -> Self {
+        let mut wire = Self {
+            id: rule.id,
+            event: rule.event,
+            matcher: rule.matcher,
+            matcher_kind: rule.matcher_kind,
+            kind: HookHandlerKind::Command,
+            command: String::new(),
+            args: rule.args,
+            url: None,
+            headers: BTreeMap::new(),
+            allowed_env_vars: Vec::new(),
+            prompt: None,
+            model: None,
+            timeout_ms: Some(rule.timeout_ms),
+            enabled: rule.enabled,
+            env: rule.env,
+            cwd: rule.cwd,
+            scope: rule.scope,
+        };
+        match rule.handler {
+            HookHandler::Command => wire.command = rule.command,
+            HookHandler::Http {
+                url,
+                headers,
+                allowed_env_vars,
+            } => {
+                wire.kind = HookHandlerKind::Http;
+                wire.url = Some(url);
+                wire.headers = headers;
+                wire.allowed_env_vars = allowed_env_vars;
+            }
+            HookHandler::Prompt { prompt, model } => {
+                wire.kind = HookHandlerKind::Prompt;
+                wire.prompt = Some(prompt);
+                wire.model = model;
+            }
+        }
+        wire
+    }
 }
 
 impl HookRule {
@@ -162,6 +322,11 @@ impl HookRule {
             return Err(ExtensionsError::InvalidHookConfig(
                 "hook `id` must not be empty".into(),
             ));
+        }
+        self.handler = self.handler.normalized(&self.id)?;
+        if let Some(summary) = self.handler.summary() {
+            self.command = summary.to_owned();
+            self.args.clear();
         }
         self.command = self.command.trim().to_owned();
         if self.command.is_empty() || self.command.contains('\0') {
@@ -202,7 +367,15 @@ enum CompiledMatcher {
 }
 
 impl CompiledMatcher {
+    /// Rules written for `terminal.exec` also cover the tools that run commands as a long-lived
+    /// process; otherwise those would slip past them.
     fn is_match(&self, target: Option<&str>) -> bool {
+        self.is_literal_match(target)
+            || (matches!(target, Some("terminal.start" | "terminal.write"))
+                && self.is_literal_match(Some("terminal.exec")))
+    }
+
+    fn is_literal_match(&self, target: Option<&str>) -> bool {
         match self {
             Self::Any => true,
             Self::Exact(expected) => target.is_some_and(|t| t == expected),
@@ -556,7 +729,9 @@ pub struct HookPayload {
 #[serde(rename_all = "snake_case")]
 pub enum HookDecisionKind {
     #[default]
+    #[serde(alias = "approve")]
     Allow,
+    #[serde(alias = "block")]
     Deny,
     Ask,
 }
@@ -633,6 +808,17 @@ pub fn test_hook_dry_run(
     workspace_root: Option<&Path>,
     execute: bool,
 ) -> Result<HookDryRunResult, ExtensionsError> {
+    test_hook_dry_run_with_evaluator(rule, payload, workspace_root, execute, None)
+}
+
+/// [`test_hook_dry_run`] with the evaluator needed to execute `prompt` hooks.
+pub fn test_hook_dry_run_with_evaluator(
+    rule: &HookRule,
+    payload: &HookPayload,
+    workspace_root: Option<&Path>,
+    execute: bool,
+    evaluator: Option<&HookPromptEvaluator>,
+) -> Result<HookDryRunResult, ExtensionsError> {
     let normalized = rule.clone().normalized()?;
     let matched =
         normalized.event == payload.event && normalized.matches(payload.tool_name.as_deref())?;
@@ -664,7 +850,7 @@ pub fn test_hook_dry_run(
             stderr: String::new(),
         });
     }
-    let single = execute_hook_command(&normalized, payload, workspace_root)?;
+    let single = execute_hook(&normalized, payload, workspace_root, evaluator)?;
     Ok(HookDryRunResult {
         hook_id: single.hook_id,
         valid: true,
@@ -734,16 +920,57 @@ pub fn import_claude_settings_hooks(
                     .get("type")
                     .and_then(Value::as_str)
                     .unwrap_or("command");
-                if kind != "command" {
-                    continue;
-                }
-                let Some(raw_cmd) = entry
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
+                let text = |key: &str| {
+                    entry
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+                let mut default_timeout_ms = DEFAULT_HOOK_TIMEOUT_MS;
+                let (handler, command, args) = match kind {
+                    "command" => {
+                        let Some(raw_cmd) = text("command") else {
+                            continue;
+                        };
+                        let (command, args) = split_claude_hook_command(raw_cmd);
+                        (HookHandler::Command, command, args)
+                    }
+                    "http" => {
+                        let Some(url) = text("url") else {
+                            continue;
+                        };
+                        let handler = HookHandler::Http {
+                            url: url.to_owned(),
+                            headers: entry
+                                .get("headers")
+                                .and_then(Value::as_object)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                                .collect(),
+                            allowed_env_vars: entry
+                                .get("allowedEnvVars")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect(),
+                        };
+                        (handler, String::new(), Vec::new())
+                    }
+                    "prompt" => {
+                        let Some(prompt) = text("prompt") else {
+                            continue;
+                        };
+                        default_timeout_ms = DEFAULT_PROMPT_HOOK_TIMEOUT_MS;
+                        let handler = HookHandler::Prompt {
+                            prompt: prompt.to_owned(),
+                            model: text("model").map(str::to_owned),
+                        };
+                        (handler, String::new(), Vec::new())
+                    }
+                    _ => continue,
                 };
                 let timeout_ms = entry
                     .get("timeout_ms")
@@ -754,9 +981,8 @@ pub fn import_claude_settings_hooks(
                             .and_then(Value::as_u64)
                             .map(|secs| secs.saturating_mul(1_000))
                     })
-                    .unwrap_or(DEFAULT_HOOK_TIMEOUT_MS)
+                    .unwrap_or(default_timeout_ms)
                     .max(1);
-                let (command, args) = split_claude_hook_command(raw_cmd);
                 let id = entry
                     .get("id")
                     .and_then(Value::as_str)
@@ -783,6 +1009,7 @@ pub fn import_claude_settings_hooks(
                     env: BTreeMap::new(),
                     cwd: None,
                     scope,
+                    handler,
                 };
                 if let Ok(normalized) = rule.normalized() {
                     rules.push(normalized);
@@ -942,12 +1169,23 @@ impl ScopedHookMessageBuffer {
     }
 }
 
-/// Executes matching lifecycle hook commands with JSON stdin payloads, timeout enforcement,
-/// and structured JSON decision parsing.
-#[derive(Clone, Debug)]
+/// Executes matching lifecycle hooks (commands, HTTP endpoints or model prompts) with JSON event
+/// payloads, timeout enforcement, and structured JSON decision parsing.
+#[derive(Clone)]
 pub struct HookEngine {
     rules: Vec<HookRule>,
     workspace_root: Option<PathBuf>,
+    prompt_evaluator: Option<HookPromptEvaluator>,
+}
+
+impl std::fmt::Debug for HookEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookEngine")
+            .field("rules", &self.rules)
+            .field("workspace_root", &self.workspace_root)
+            .field("has_prompt_evaluator", &self.prompt_evaluator.is_some())
+            .finish()
+    }
 }
 
 impl HookEngine {
@@ -956,6 +1194,7 @@ impl HookEngine {
         Ok(Self {
             rules,
             workspace_root: store.workspace_root.clone(),
+            prompt_evaluator: None,
         })
     }
 
@@ -970,7 +1209,15 @@ impl HookEngine {
         Ok(Self {
             rules: normalized,
             workspace_root,
+            prompt_evaluator: None,
         })
+    }
+
+    /// Supplies the model callback for `prompt` hooks; without it they fail like a command that
+    /// could not run.
+    pub fn with_prompt_evaluator(mut self, evaluator: HookPromptEvaluator) -> Self {
+        self.prompt_evaluator = Some(evaluator);
+        self
     }
 
     pub fn rules(&self) -> &[HookRule] {
@@ -1248,7 +1495,12 @@ impl HookEngine {
                 continue;
             }
 
-            let single = execute_hook_command(rule, &payload, self.workspace_root.as_deref())?;
+            let single = execute_hook(
+                rule,
+                &payload,
+                self.workspace_root.as_deref(),
+                self.prompt_evaluator.as_ref(),
+            )?;
             if let Some(msg) = single
                 .injected_message
                 .as_ref()
@@ -1326,6 +1578,19 @@ fn claude_settings_paths_for_scope(
             lilia_home.join(".claude").join("settings.json"),
             lilia_home.join(".claude").join("settings.local.json"),
         ],
+    }
+}
+
+fn execute_hook(
+    rule: &HookRule,
+    payload: &HookPayload,
+    workspace_root: Option<&Path>,
+    evaluator: Option<&HookPromptEvaluator>,
+) -> Result<SingleHookResult, ExtensionsError> {
+    match rule.handler {
+        HookHandler::Command => execute_hook_command(rule, payload, workspace_root),
+        HookHandler::Http { .. } => execute_http_hook(rule, payload),
+        HookHandler::Prompt { .. } => execute_prompt_hook(rule, payload, evaluator),
     }
 }
 
@@ -1493,7 +1758,9 @@ fn execute_hook_command(
     })
 }
 
-fn parse_hook_stdout_decision(stdout_text: &str) -> Result<(HookCommandDecision, bool), serde_json::Error> {
+pub(crate) fn parse_hook_stdout_decision(
+    stdout_text: &str,
+) -> Result<(HookCommandDecision, bool), serde_json::Error> {
     let val: Value = serde_json::from_str(stdout_text)?;
     let mut decision_struct: HookCommandDecision = serde_json::from_value(val.clone())?;
     let mut explicit = val.get("decision").is_some()
@@ -1942,10 +2209,6 @@ fn write_hooks_file(path: &Path, file: &HooksConfigFile) -> Result<(), Extension
     Ok(())
 }
 
-const fn default_hook_timeout_ms() -> u64 {
-    DEFAULT_HOOK_TIMEOUT_MS
-}
-
 const fn default_true() -> bool {
     true
 }
@@ -1983,6 +2246,7 @@ mod tests {
             timeout_ms: 5_000,
             enabled: true,
             scope: HookScope::Global,
+            ..HookRule::default()
         };
         let payload = HookPayload {
             event: HookEvent::PostToolUse,

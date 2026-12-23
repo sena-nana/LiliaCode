@@ -135,8 +135,13 @@ class RemoteRepository internal constructor(
             bridgeUrl = ticket.bridgeUrl,
             lastActiveAt = System.currentTimeMillis(),
             authToken = authToken,
+            certificateFingerprint = ticket.certificateFingerprint,
         )
-        val updatedSavedPcs = upsertSavedPc(savedPcs(), pc)
+        // Pairing replaces the credentials, so entries for the same PC at another address are dead.
+        val otherPcs = savedPcs().filterNot {
+            pc.certificateFingerprint.isNotBlank() && it.endpointId == pc.endpointId
+        }
+        val updatedSavedPcs = upsertSavedPc(otherPcs, pc)
         prefs.edit {
             putSavedPcList(updatedSavedPcs, tokenCipher)
             putActivePc(pc, tokenCipher)
@@ -167,6 +172,23 @@ class RemoteRepository internal constructor(
             putActivePc(updated, tokenCipher)
         }
         return updated
+    }
+
+    /** Points a paired PC at the address it now uses and makes it the active one. */
+    fun relocatePc(
+        pc: SavedPc,
+        bridgeUrl: String,
+        now: Long = System.currentTimeMillis(),
+    ): SavedPc? {
+        val saved = savedPcs()
+        val current = saved.firstOrNull { activePcConnectionMatches(it, pc) } ?: return null
+        val moved = current.copy(bridgeUrl = bridgeUrl, lastActiveAt = now)
+        val remaining = saved.filterNot { activePcConnectionMatches(it, current) }
+        prefs.edit {
+            putSavedPcList(upsertSavedPc(remaining, moved), tokenCipher)
+            putActivePc(moved, tokenCipher)
+        }
+        return moved
     }
 
     fun clearActivePc() {
@@ -210,6 +232,7 @@ class RemoteRepository internal constructor(
             bridgeUrl = bridgeUrl,
             lastActiveAt = lastActiveAt,
             authToken = authToken,
+            certificateFingerprint = prefs.getString("active.certificateFingerprint", null).orEmpty(),
         )
     }
 
@@ -231,6 +254,7 @@ class RemoteRepository internal constructor(
                             bridgeUrl = bridgeUrl,
                             lastActiveAt = item.optLong("lastActiveAt", 0L),
                             authToken = tokenCipher.decrypt(item.optString("authToken", "")),
+                            certificateFingerprint = item.optString("certificateFingerprint", ""),
                         ),
                     )
                 }
@@ -254,6 +278,7 @@ private fun RemotePreferencesEditor.putActivePc(pc: SavedPc, tokenCipher: TokenC
     putInt("active.protocolVersion", pc.protocolVersion)
     putLong("active.lastActiveAt", pc.lastActiveAt)
     putString("active.authToken", tokenCipher.encrypt(pc.authToken))
+    putString("active.certificateFingerprint", pc.certificateFingerprint)
 }
 
 private fun RemotePreferencesEditor.clearActivePcFields() {
@@ -264,6 +289,7 @@ private fun RemotePreferencesEditor.clearActivePcFields() {
     remove("active.protocolVersion")
     remove("active.lastActiveAt")
     remove("active.authToken")
+    remove("active.certificateFingerprint")
 }
 
 private fun RemotePreferencesEditor.putSavedPcList(
@@ -280,7 +306,8 @@ private fun RemotePreferencesEditor.putSavedPcList(
                 .put("pairingUri", pc.pairingUri)
                 .put("bridgeUrl", pc.bridgeUrl)
                 .put("lastActiveAt", pc.lastActiveAt)
-                .put("authToken", tokenCipher.encrypt(pc.authToken)),
+                .put("authToken", tokenCipher.encrypt(pc.authToken))
+                .put("certificateFingerprint", pc.certificateFingerprint),
         )
     }
     putString("saved.pcs", array.toString())

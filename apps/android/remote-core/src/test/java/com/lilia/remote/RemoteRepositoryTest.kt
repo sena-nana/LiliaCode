@@ -85,6 +85,38 @@ class RemoteRepositoryTest {
     }
 
     @Test
+    fun pairingWithEncryptionReplacesTheUnencryptedEntry() {
+        val repository = RemoteRepository(InMemoryRemotePreferences())
+        repository.savePairing(ticket())
+
+        val encrypted = repository.savePairing(
+            ticket(bridgeUrl = "https://192.168.1.12:41478").copy(certificateFingerprint = "ab".repeat(32)),
+        )
+
+        assertEquals(listOf(encrypted), repository.savedPcs())
+    }
+
+    @Test
+    fun relocatedPcKeepsItsIdentityAndCredentialsAtTheNewAddress() {
+        val preferences = InMemoryRemotePreferences()
+        val repository = RemoteRepository(preferences)
+        val fingerprint = "ab".repeat(32)
+        val saved = repository.savePairing(
+            ticket(bridgeUrl = "https://192.168.1.12:41478").copy(certificateFingerprint = fingerprint),
+            authToken = "tok-abc",
+        )
+
+        repository.relocatePc(saved, "https://192.168.1.99:41478")
+        val restored = RemoteRepository(preferences)
+
+        listOf(restored.activePc(), restored.savedPcs().single()).forEach { pc ->
+            assertEquals("https://192.168.1.99:41478", pc?.bridgeUrl)
+            assertEquals("tok-abc", pc?.authToken)
+            assertEquals(fingerprint, pc?.certificateFingerprint)
+        }
+    }
+
+    @Test
     fun switchActivePcPersistsSelectedSavedPcByConnectionAndUpdatesSeenAt() {
         val preferences = InMemoryRemotePreferences()
         val repository = RemoteRepository(preferences)

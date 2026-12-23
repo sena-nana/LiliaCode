@@ -105,6 +105,14 @@ LiliaRemote 与 LiliaVoice 共用同一个配对协议：PC 端只生成 `lilia-
 - 若 trust record 被 PC 撤销，Android 必须清除该 PC 的 active 状态并提示重新配对。
 - v1 不引入单独 session token 续期。后续如需要更强安全边界，可在长期 trust record 之上增加短期 session token。
 
+### 传输安全与局域网发现
+
+- PC 首次启动 bridge 时生成自签证书，与私钥同存于 `$LILIA_HOME/remote/bridge-identity.pem`（仅所有者可读）。监听非回环地址时配对链接使用 `https`，并以 `fp` 参数携带证书 DER 的 SHA-256；Android 只按该指纹校验证书，不信任其他证书，也不校验主机名，因为 PC 的局域网地址会变化。
+- 身份文件丢失或损坏时生成新证书，已配对手机会拒绝连接并要求重新配对，不降级为明文。
+- 同一端口按首字节区分 TLS 与明文 HTTP。明文只服务于引入 TLS 之前配对的设备：旧状态中存在已配对设备时继续放行，新状态一律拒绝；经由局域网明文的 `/pair` 始终拒绝，避免再以明文签发凭据。回环地址保留明文，供本机工具使用。
+- 新建状态默认要求请求签名；已有状态保持原值，用户可在设置中调整。
+- 远程访问启用且监听非回环地址时，PC 以 `_lilia-remote._tcp` 广播名称、端口和证书指纹。广播未经认证，只能用于为已从配对链接获知指纹的 PC 更新地址，不能据此建立信任。
+
 ## Remote Protocol
 
 远控协议采用 typed request / response。canonical JSON contract 位于 `crates/lilia-contracts/contracts/remote-control-command-contract.json`，Rust 类型与校验由 `lilia-contracts` 暴露。
@@ -219,7 +227,7 @@ Android beta 位于 `apps/android`，通过 Compose 实现独立移动端界面�
 
 当前仍不应承诺为稳定完整远控产品：
 
-- HTTP bridge 仍是 beta 传输层。
+- HTTP(S) bridge 仍是 beta 传输层。
 - timeline subscribe 当前以快照 / 轮询更新为主，push-style event stream 仍需稳定化。
 - Android companion 发布前必须有当前 revision 的 `cargo xtask android test` 与 `cargo xtask android build` 记录；设备能力另附 `cargo xtask android smoke` 记录。
 - Android 不提供本地 agent runner、离线操作队列、多 PC 聚合、PC-PC 路由或完整桌面设置面。

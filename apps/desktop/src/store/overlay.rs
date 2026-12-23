@@ -1,0 +1,77 @@
+use nana_ui::runtime::view::{Store, StorePath};
+
+use super::{
+    BrowserStoreStoreFields, ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields,
+    SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+};
+
+/// Every surface that takes the workbench out of keyboard and pointer reach while open.
+/// Shortcut gating, `Escape` handling and input routing all read this one list, so a new
+/// overlay only has to be added here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModalSurface {
+    CommandPalette,
+    WorkspaceSettings,
+    MarkdownLightbox,
+    BrowserImagePreview,
+    ArtifactPreview,
+    CheckpointRestore,
+    SubagentWorktreeDiff,
+    Confirm,
+    SettingsEditor,
+}
+
+impl ModalSurface {
+    /// Front-most first: `Escape` closes the first open entry.
+    pub const ALL: [Self; 9] = [
+        Self::CommandPalette,
+        Self::WorkspaceSettings,
+        Self::MarkdownLightbox,
+        Self::BrowserImagePreview,
+        Self::ArtifactPreview,
+        Self::CheckpointRestore,
+        Self::SubagentWorktreeDiff,
+        Self::Confirm,
+        Self::SettingsEditor,
+    ];
+
+    pub fn is_open_untracked(self, store: Store<WorkbenchStore>) -> bool {
+        let shell = store.shell();
+        let overlays = store.conversation().overlays();
+        let tools = store.tools();
+        match self {
+            Self::CommandPalette => shell.command_palette_open().get_untracked(),
+            Self::WorkspaceSettings => shell.workspace_settings_open().get_untracked(),
+            Self::MarkdownLightbox => overlays.markdown_lightbox_open().get_untracked(),
+            Self::BrowserImagePreview => {
+                tools.browser().browser_image_preview_open().get_untracked()
+            }
+            Self::ArtifactPreview => overlays.artifact_preview_open().get_untracked(),
+            Self::CheckpointRestore => overlays.checkpoint_restore_open().get_untracked(),
+            Self::SubagentWorktreeDiff => tools
+                .subagents()
+                .subagent_worktree_diff_open()
+                .get_untracked(),
+            Self::Confirm => shell.confirm_open().get_untracked(),
+            Self::SettingsEditor => {
+                store.settings().active_editor().get_untracked() != SettingsEditor::None
+            }
+        }
+    }
+}
+
+pub fn active_modal_untracked(store: Store<WorkbenchStore>) -> Option<ModalSurface> {
+    ModalSurface::ALL
+        .into_iter()
+        .find(|surface| surface.is_open_untracked(store))
+}
+
+/// Same as [`active_modal_untracked`], ignoring the command palette, which must keep the
+/// workbench actions it lists searchable.
+pub fn active_modal_below_palette_untracked(store: Store<WorkbenchStore>) -> Option<ModalSurface> {
+    ModalSurface::ALL
+        .into_iter()
+        .filter(|surface| *surface != ModalSurface::CommandPalette)
+        .find(|surface| surface.is_open_untracked(store))
+}

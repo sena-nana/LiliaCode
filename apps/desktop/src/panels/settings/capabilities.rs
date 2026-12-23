@@ -21,7 +21,7 @@ use crate::store::{
     HookRuleRowStoreFields, McpElicitationRowStoreFields, McpServerRowStoreFields, SettingsEditor,
     SettingsStoreStoreFields, ShellStoreStoreFields, SkillDetailRowStoreFields,
     SkillParseWarningRowStoreFields, UserPluginRowStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields,
+    WorkbenchStoreStoreFields, draft_hook_action_missing,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -86,6 +86,7 @@ fn validate_hook_regex_error(matcher: &str, matcher_kind: &str) -> Option<String
         env: std::collections::BTreeMap::new(),
         cwd: None,
         scope: lilia_harness::HookScope::Global,
+        ..Default::default()
     };
     probe
         .normalized()
@@ -1954,6 +1955,23 @@ pub(super) fn build_hook_editor_body(store: Store<WorkbenchStore>) -> AnyView {
         )),
         target_ids::SETTINGS_HOOK_MATCHER_KIND,
     );
+    let kind_option = move |label: &'static str, kind: &'static str| {
+        segmented_option(label)
+            .selected(move || settings.draft_hook_kind().get() == kind)
+            .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    SettingsMsg::SetDraftHookKind(kind),
+                ));
+            })
+    };
+    let kind_pills = bind_target(
+        single_line_segmented("触发后").children((
+            kind_option("运行命令", "command"),
+            kind_option("请求网址", "http"),
+            kind_option("模型判断", "prompt"),
+        )),
+        target_ids::SETTINGS_HOOK_KIND,
+    );
     let event_select = bind_target(
         select()
             .label("触发事件")
@@ -2029,40 +2047,36 @@ pub(super) fn build_hook_editor_body(store: Store<WorkbenchStore>) -> AnyView {
                     target_ids::SETTINGS_HOOK_MATCHER,
                 ))
                 .into_any(),
-            settings_row("执行命令")
-                .stacked(true)
-                .control(bind_target(
-                    text_input()
-                        .placeholder("如 python 或脚本路径")
-                        .model(settings.draft_hook_command()),
-                    target_ids::SETTINGS_HOOK_COMMAND,
-                ))
-                .into_any(),
-            settings_row("命令参数（可选）")
-                .stacked(true)
-                .control(bind_target(
-                    text_input()
-                        .placeholder("空格分隔参数（可选）")
-                        .model(settings.draft_hook_args()),
-                    target_ids::SETTINGS_HOOK_ARGS,
-                ))
-                .into_any(),
-            settings_row("工作目录（可选）")
-                .stacked(true)
-                .control(
-                    text_input()
-                        .placeholder("默认使用当前工作区根目录")
-                        .model(settings.draft_hook_cwd()),
-                )
-                .into_any(),
-            settings_row("环境变量（可选，每行 KEY=VALUE）")
-                .stacked(true)
-                .control(
-                    widget(TextArea::new("").auto_grow(2, 4))
-                        .placeholder("每行一条，例如：NODE_ENV=production")
-                        .model(settings.draft_hook_env()),
-                )
-                .into_any(),
+            settings_row("触发后").control(kind_pills).into_any(),
+            when(
+                move || settings.draft_hook_kind().get() == "http",
+                move || {
+                    settings_row("请求地址").stacked(true).control(bind_target(
+                        text_input()
+                            .placeholder("如 https://hooks.example.com/check")
+                            .model(settings.draft_hook_url()),
+                        target_ids::SETTINGS_HOOK_URL,
+                    ))
+                },
+            )
+            .into_any(),
+            when(
+                move || settings.draft_hook_kind().get() == "prompt",
+                move || {
+                    settings_row("判断要求").stacked(true).control(bind_target(
+                        widget(TextArea::new("").auto_grow(3, 8))
+                            .placeholder("如：只允许修改 docs 目录下的文件")
+                            .model(settings.draft_hook_prompt()),
+                        target_ids::SETTINGS_HOOK_PROMPT,
+                    ))
+                },
+            )
+            .into_any(),
+            when(
+                move || !matches!(settings.draft_hook_kind().get().as_str(), "http" | "prompt"),
+                move || command_fields(store),
+            )
+            .into_any(),
             settings_row("超时时间（毫秒）")
                 .stacked(true)
                 .error(move || {
@@ -2134,7 +2148,7 @@ pub(super) fn build_hook_editor_body(store: Store<WorkbenchStore>) -> AnyView {
                                 target_ids::SETTINGS_HOOK_DRY_RUN,
                             )
                             .disabled(move || {
-                                settings.draft_hook_command().get().trim().is_empty()
+                                draft_hook_action_missing(store)
                                     || validate_hook_regex_error(
                                         &settings.draft_hook_matcher().get(),
                                         &settings.draft_hook_matcher_kind().get(),
@@ -2205,7 +2219,7 @@ pub(super) fn build_hook_editor_footer(store: Store<WorkbenchStore>) -> AnyView 
                 let timeout_invalid = !timeout_trimmed.is_empty()
                     && !timeout_trimmed.parse::<u64>().is_ok_and(|v| v > 0);
                 settings.draft_hook_id().get().trim().is_empty()
-                    || settings.draft_hook_command().get().trim().is_empty()
+                    || draft_hook_action_missing(store)
                     || timeout_invalid
                     || validate_hook_regex_error(
                         &settings.draft_hook_matcher().get(),
@@ -2399,4 +2413,36 @@ pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> 
     ));
 
     widget(settings_section_column()).children((scaffold_card, list_section))
+}
+
+fn command_fields(store: Store<WorkbenchStore>) -> impl IntoView {
+    let settings = store.settings();
+    widget(super::settings_section_column()).children((
+        settings_row("执行命令").stacked(true).control(bind_target(
+            text_input()
+                .placeholder("如 python 或脚本路径")
+                .model(settings.draft_hook_command()),
+            target_ids::SETTINGS_HOOK_COMMAND,
+        )),
+        settings_row("命令参数（可选）")
+            .stacked(true)
+            .control(bind_target(
+                text_input()
+                    .placeholder("空格分隔参数（可选）")
+                    .model(settings.draft_hook_args()),
+                target_ids::SETTINGS_HOOK_ARGS,
+            )),
+        settings_row("工作目录（可选）").stacked(true).control(
+            text_input()
+                .placeholder("默认使用当前工作区根目录")
+                .model(settings.draft_hook_cwd()),
+        ),
+        settings_row("环境变量（可选，每行 KEY=VALUE）")
+            .stacked(true)
+            .control(
+                widget(TextArea::new("").auto_grow(2, 4))
+                    .placeholder("每行一条，例如：NODE_ENV=production")
+                    .model(settings.draft_hook_env()),
+            ),
+    ))
 }

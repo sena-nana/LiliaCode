@@ -29,7 +29,7 @@ impl LiliaDesktopApp {
         }
 
         if let Some(mode) = mode_for_action_id(action) {
-            self.harness_write().switch_mode(mode)?;
+            self.switch_session_mode(&current_task, mode)?;
             self.sync_store_from_harness(
                 store,
                 (!current_project.is_empty()).then_some(current_project.as_str()),
@@ -120,6 +120,14 @@ impl LiliaDesktopApp {
             return self.toggle_plan_mode(window_id, cx);
         }
 
+        if action.as_str() == ACTION_CYCLE_EXECUTION {
+            return self.cycle_composer_mode_or_plan(window_id, cx);
+        }
+
+        if action.as_str() == ACTION_RESET_LAYOUT {
+            return self.reset_dock_layout(window_id, cx);
+        }
+
         if action.as_str() == ACTION_FORK_SESSION {
             return self.fork_task_at_turn(window_id, cx, None);
         }
@@ -129,12 +137,7 @@ impl LiliaDesktopApp {
         }
 
         if action.as_str() == ACTION_NEW_TASK {
-            let (project_id, task_id, _title) = self.create_bound_task(&current_project)?;
-            self.activate_created_task(window_id, cx, &project_id, &task_id)?;
-            self.persist_workspace_layout_prefs(window_id);
-            self.sync_breadcrumb(window_id, cx)?;
-            cx.flush_reactive()?;
-            self.focus_composer(window_id, cx);
+            return self.new_task_in_project(window_id, cx, &current_project);
         }
 
         Ok(())
@@ -234,12 +237,8 @@ impl LiliaDesktopApp {
         let store = session.store;
         let panel = normalize_right_panel(panel);
         let active_tab = store.shell().active_tab().get_untracked();
-        let active_right =
-            normalize_right_panel(store.shell().active_right_panel().get_untracked());
-        let currently_open = !active_tab.is_full_page()
-            && is_dock_pane_open_untracked(store, panel)
-            && (panel == WorkbenchTab::Terminal || active_right == panel);
-        if currently_open {
+        let on_screen = !active_tab.is_full_page() && is_dock_pane_front_untracked(store, panel);
+        if on_screen {
             hide_dock_pane_in_store(store, panel);
         } else {
             open_dock_pane_in_store(store, panel);

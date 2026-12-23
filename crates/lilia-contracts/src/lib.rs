@@ -24,6 +24,7 @@ mod memory;
 mod milestone;
 mod project;
 mod projection;
+mod remote;
 mod revision;
 mod secret;
 mod sidebar;
@@ -111,6 +112,10 @@ pub use projection::{
     TodoProjection, is_running_timeline_status, is_terminal_timeline_status, is_tool_window_kind,
     normalize_timeline_status, sanitize_timeline_payload, timeline_action_kind_for_event,
     timeline_contract, truncate_timeline_text,
+};
+pub use remote::{
+    REMOTE_CONTROL_CONTRACT_JSON, REMOTE_DISCOVERY_FINGERPRINT_KEY, REMOTE_DISCOVERY_SERVICE_TYPE,
+    REMOTE_PAIRING_FINGERPRINT_PARAM,
 };
 pub use revision::{ExpectedRevision, ProductRevision};
 pub use secret::Secret;

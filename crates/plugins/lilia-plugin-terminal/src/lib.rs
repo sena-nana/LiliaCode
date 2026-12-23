@@ -1,4 +1,6 @@
 pub mod env;
+pub mod isolation;
+pub mod processes;
 pub mod pty;
 pub mod runner;
 pub mod tools;
@@ -13,6 +15,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use env::{SAFE_ENV_VARS, filter_environment, filtered_environment, is_secret_env_key};
+pub use isolation::{
+    CommandIsolation, CommandIsolationResolver, CommandIsolationSettings, IsolationMechanism,
+    IsolationSupport, IsolationUnavailableReason, isolation_support,
+};
+pub use processes::{
+    AgentProcessManager, DEFAULT_MAX_LIVE_PROCESSES, DEFAULT_PROCESS_BUFFER_BYTES,
+    DEFAULT_START_WAIT_MS, MAX_PROCESS_WAIT_MS, ProcessInfo, ProcessOutput, ProcessWriteResult,
+    TerminalReadRequest, TerminalStartRequest, TerminalStopRequest, TerminalWriteRequest,
+};
 pub use pty::{
     DEFAULT_PTY_SCROLLBACK_BYTES, PtyOutputChunk, PtyOutputSubscription, PtySessionInfo,
     PtySessionManager, ShellPreset, list_available_shells,
@@ -22,10 +33,11 @@ pub use runner::{
     run_sandboxed_command_streaming,
 };
 pub use tools::{
-    ActiveExecutionGuard, PLUGIN_ID, TERMINAL_EXEC_TOOL_NAME, TERMINAL_TOOL_PROTOCOL,
-    TOOLS_RUNNER_ID, TerminalExecutionTracker, TerminalStreamListener, TerminalToolProtocol,
-    TerminalToolRunner, execute_tool_request, execute_tool_request_with_cancel, tool_descriptors,
-    tools_plugin,
+    ActiveExecutionGuard, PLUGIN_ID, TERMINAL_EXEC_TOOL_NAME, TERMINAL_LIST_TOOL_NAME,
+    TERMINAL_READ_TOOL_NAME, TERMINAL_START_TOOL_NAME, TERMINAL_STOP_TOOL_NAME,
+    TERMINAL_TOOL_PROTOCOL, TERMINAL_WRITE_TOOL_NAME, TOOLS_RUNNER_ID, TerminalExecutionTracker,
+    TerminalStreamListener, TerminalToolProtocol, TerminalToolRunner, execute_tool_request,
+    execute_tool_request_with_cancel, tool_descriptors, tools_plugin,
 };
 
 /// Default per-command wall-clock timeout ceiling (10 minutes).
@@ -50,6 +62,14 @@ pub enum TerminalError {
     },
     #[error("PTY session `{0}` not found")]
     SessionNotFound(String),
+    #[error("process `{0}` not found in this session")]
+    ProcessNotFound(String),
+    #[error("this session already has {0} running processes; stop one with terminal.stop first")]
+    ProcessLimit(usize),
+    #[error("process `{0}` no longer accepts input")]
+    ProcessInputClosed(String),
+    #[error("command isolation is required but unavailable on this machine ({0:?}); the command was not run")]
+    IsolationUnavailable(IsolationUnavailableReason),
     #[error("PTY error: {0}")]
     Pty(String),
     #[error("terminal I/O error: {0}")]
@@ -63,11 +83,19 @@ impl TerminalError {
             Self::Workspace(err) => err.code(),
             Self::Spawn { .. } => "terminal.spawn_failed",
             Self::SessionNotFound(_) => "terminal.session_not_found",
+            Self::ProcessNotFound(_) => "terminal.process_not_found",
+            Self::ProcessLimit(_) => "terminal.process_limit",
+            Self::ProcessInputClosed(_) => "terminal.process_input_closed",
+            Self::IsolationUnavailable(_) => "terminal.isolation_unavailable",
             Self::Pty(_) => "terminal.pty_error",
             Self::Io(_) => "terminal.io",
         }
     }
 }
+
+/// Maps a session to the identity that owns its long-running processes, so they stay reachable
+/// when a host continues the same work in another session.
+pub type ProcessOwnerResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 /// Configuration for the LiliaCode sandboxed terminal plugin.
 #[derive(Clone, Serialize, Deserialize)]
@@ -75,6 +103,15 @@ pub struct TerminalPluginConfig {
     pub workspace_root: PathBuf,
     pub max_timeout_ms: u64,
     pub max_output_bytes: usize,
+    /// Isolation applied to every command unless an isolation resolver is set.
+    #[serde(default)]
+    pub isolation: CommandIsolation,
+    #[serde(skip)]
+    isolation_resolver: Option<CommandIsolationResolver>,
+    #[serde(skip)]
+    process_manager: AgentProcessManager,
+    #[serde(skip)]
+    process_owner_resolver: Option<ProcessOwnerResolver>,
     #[serde(skip)]
     resolver: Option<Arc<dyn WorkspaceResolver>>,
     #[serde(skip)]
@@ -89,6 +126,8 @@ impl std::fmt::Debug for TerminalPluginConfig {
             .field("workspace_root", &self.workspace_root)
             .field("max_timeout_ms", &self.max_timeout_ms)
             .field("max_output_bytes", &self.max_output_bytes)
+            .field("isolation", &self.isolation)
+            .field("has_isolation_resolver", &self.isolation_resolver.is_some())
             .field("has_custom_resolver", &self.resolver.is_some())
             .field("has_stream_listener", &self.stream_listener.is_some())
             .finish()
@@ -100,6 +139,7 @@ impl PartialEq for TerminalPluginConfig {
         self.workspace_root == other.workspace_root
             && self.max_timeout_ms == other.max_timeout_ms
             && self.max_output_bytes == other.max_output_bytes
+            && self.isolation == other.isolation
     }
 }
 
@@ -112,6 +152,10 @@ impl TerminalPluginConfig {
             workspace_root: workspace_root.into(),
             max_timeout_ms: DEFAULT_MAX_TIMEOUT_MS,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            isolation: CommandIsolation::Off,
+            isolation_resolver: None,
+            process_owner_resolver: None,
+            process_manager: AgentProcessManager::new(),
             resolver: None,
             execution_tracker: TerminalExecutionTracker::new(),
             stream_listener: None,
@@ -140,6 +184,46 @@ impl TerminalPluginConfig {
     pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
         self.max_output_bytes = max_output_bytes;
         self
+    }
+
+    pub fn with_isolation(mut self, isolation: CommandIsolation) -> Self {
+        self.isolation = isolation;
+        self
+    }
+
+    /// Decides the isolation of each command from the session issuing it, taking precedence over
+    /// [`Self::with_isolation`].
+    pub fn with_isolation_resolver(mut self, resolver: CommandIsolationResolver) -> Self {
+        self.isolation_resolver = Some(resolver);
+        self
+    }
+
+    pub fn isolation_for(&self, session_id: Option<&str>) -> CommandIsolation {
+        self.isolation_resolver
+            .as_ref()
+            .map_or_else(|| self.isolation.clone(), |resolve| resolve(session_id))
+    }
+
+    /// Shares `manager` with the host so it can list and stop the agent's processes.
+    pub fn with_process_manager(mut self, manager: AgentProcessManager) -> Self {
+        self.process_manager = manager;
+        self
+    }
+
+    pub fn with_process_owner_resolver(mut self, resolver: ProcessOwnerResolver) -> Self {
+        self.process_owner_resolver = Some(resolver);
+        self
+    }
+
+    pub(crate) fn process_owner(&self, session_id: Option<&str>) -> Option<String> {
+        session_id.map(|id| match &self.process_owner_resolver {
+            Some(resolve) => resolve(id),
+            None => id.to_owned(),
+        })
+    }
+
+    pub fn process_manager(&self) -> &AgentProcessManager {
+        &self.process_manager
     }
 
     pub fn with_execution_tracker(mut self, tracker: TerminalExecutionTracker) -> Self {
@@ -456,19 +540,38 @@ mod tests {
     }
 
     #[test]
-    fn tool_descriptor_declares_external_write_approval_and_process_permission() {
-        let descriptors = tool_descriptors();
-        assert_eq!(descriptors.len(), 1);
-        let tool = &descriptors[0];
-        assert_eq!(tool.name, TERMINAL_EXEC_TOOL_NAME);
-        assert_eq!(tool.side_effect, ToolSideEffect::ExternalWrite);
-        assert!(tool.requires_approval);
-        assert_eq!(tool.permissions, vec!["process".to_owned()]);
+    fn only_command_running_tools_are_external_writes_that_need_approval() {
+        let (gated, free): (Vec<_>, Vec<_>) = tool_descriptors()
+            .into_iter()
+            .partition(|tool| tool.requires_approval);
+        let names = |tools: &[mutsuki_agent_contracts::AgentToolDescriptor]| {
+            tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            tool.target_payload_mode,
-            ToolTargetPayloadMode::ExecutionRequest
+            names(&gated),
+            ["terminal.exec", "terminal.start", "terminal.write"]
         );
-        assert_eq!(tool.target_protocol_id, TERMINAL_TOOL_PROTOCOL);
+        assert_eq!(
+            names(&free),
+            ["terminal.read", "terminal.stop", "terminal.list"]
+        );
+        for tool in &gated {
+            assert_eq!(tool.side_effect, ToolSideEffect::ExternalWrite);
+            assert_eq!(tool.permissions, vec!["process".to_owned()]);
+        }
+        for tool in &free {
+            assert!(tool.side_effect.is_read_only());
+        }
+        for tool in gated.iter().chain(&free) {
+            assert_eq!(
+                tool.target_payload_mode,
+                ToolTargetPayloadMode::ExecutionRequest
+            );
+            assert_eq!(tool.target_protocol_id, TERMINAL_TOOL_PROTOCOL);
+        }
     }
 
     #[test]

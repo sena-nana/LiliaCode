@@ -144,10 +144,12 @@ pub(super) fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl In
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
+        build_agent_processes(store),
         live_stream_card,
         when(
             move || {
                 !has_visible_records()
+                    && store.conversation().session().processes().is_empty()
                     && !tools.terminal().agent_terminal_running().get()
                     && tools.terminal().live_terminal_stdout().get().is_empty()
                     && tools.terminal().live_terminal_stderr().get().is_empty()
@@ -305,6 +307,93 @@ pub(super) fn build_agent_records_track(store: Store<WorkbenchStore>) -> impl In
 
     widget(Stack::fill_column(0.0).min_width(LengthSpec::Px(0.0)))
         .children((focus_banner, scroll_stage))
+}
+
+/// Processes the agent left running in the open session, such as a dev server.
+fn build_agent_processes(store: Store<WorkbenchStore>) -> impl IntoView {
+    store
+        .conversation()
+        .session()
+        .processes()
+        .keyed(|row| row.process_id.clone())
+        .each(|row| {
+            let process_id = row.process_id().get_untracked();
+            let stop_id = process_id.clone();
+            widget(surface_item_card(SpacingStep::Sm)).children((
+                widget(
+                    Stack::bar(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget(
+                        Text::new("")
+                            .weight(TextWeight::Medium)
+                            .color(SemanticColorRole::Text)
+                            .truncating(),
+                    )
+                    .flex_shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .value(row.title()),
+                    widget(Stack::spacer()),
+                    status_badge(move || {
+                        Arc::<str>::from(if row.running().get() {
+                            String::from("后台运行中")
+                        } else if row.stopped().get() {
+                            String::from("已停止")
+                        } else {
+                            match row.exit_code().get() {
+                                Some(code) => format!("退出码 {code}"),
+                                None => String::from("已结束"),
+                            }
+                        })
+                    })
+                    .tone(move || {
+                        if row.running().get() {
+                            StatusTone::Info
+                        } else if row.stopped().get() || row.exit_code().get() == Some(0) {
+                            StatusTone::Neutral
+                        } else {
+                            StatusTone::Danger
+                        }
+                    })
+                    .compact(true),
+                    when(
+                        move || row.running().get(),
+                        move || {
+                            let stop_id = stop_id.clone();
+                            bind_target(
+                                widget(
+                                    Button::new("停止")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                ConversationMsg::StopAgentProcess(stop_id.clone()),
+                                            ),
+                                        );
+                                    },
+                                ),
+                                target_ids::agent_process_stop_target_id(&process_id),
+                            )
+                        },
+                    ),
+                )),
+                when(
+                    move || !row.output().get().is_empty(),
+                    move || widget(terminal_log_area(SemanticColorRole::Text)).value(row.output()),
+                ),
+            ))
+        })
+        .container(widget(
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Md)
+                .min_width(LengthSpec::Px(0.0)),
+        ))
 }
 
 fn localize_command_summary(summary: &str) -> String {

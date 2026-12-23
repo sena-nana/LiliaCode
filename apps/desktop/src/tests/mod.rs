@@ -1,4 +1,5 @@
 mod m8_m10;
+mod session;
 mod snapshots;
 mod workbench;
 

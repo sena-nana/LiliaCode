@@ -1,5 +1,6 @@
 mod checkpoints_and_media;
 mod interactions;
+pub(in crate::app) mod session_activity;
 mod streaming;
 
 use std::collections::{BTreeMap, HashMap};
@@ -33,8 +34,8 @@ use crate::store::{
     LiveTaskStreamState, PlanReviewCardRow, PlanStepRow, SettingsStoreStoreFields,
     ShellStoreStoreFields, TerminalStoreStoreFields, TimelineStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab,
-    has_blocking_interaction_untracked,
-    lilia_permission_mode_key, parse_lilia_permission_mode, permission_mode_label_zh,
+    has_blocking_interaction_untracked, lilia_permission_mode_key, parse_lilia_permission_mode,
+    permission_mode_label_zh,
 };
 use crate::timeline::{StepKind, TimelineRole};
 
@@ -492,20 +493,9 @@ impl LiliaDesktopApp {
             }
             ConversationMsg::GlobalUsageLoaded(overview) => {
                 if let Some(session) = self.windows.get(&window_id)
-                    && session
-                        .store
-                        .conversation()
-                        .timeline()
-                        .global_usage()
-                        .get_untracked()
-                        != *overview
+                    && session.store.settings().global_usage().get_untracked() != *overview
                 {
-                    session
-                        .store
-                        .conversation()
-                        .timeline()
-                        .global_usage()
-                        .set(*overview);
+                    session.store.settings().global_usage().set(*overview);
                     cx.flush_reactive()?;
                 }
                 Ok(())
@@ -557,6 +547,21 @@ impl LiliaDesktopApp {
                 self.remove_durable_permission_rule(window_id, cx, &rule_id)
             }
             ConversationMsg::ApproveAllPending => self.approve_all_pending(window_id, cx, context),
+            ConversationMsg::SessionActivitySynced(activity) => {
+                self.apply_session_activity(window_id, cx, *activity)
+            }
+            ConversationMsg::SubagentApprovalsSynced(rows) => {
+                self.apply_subagent_approvals(window_id, cx, rows)
+            }
+            ConversationMsg::DecideSubagentApproval { id, choice } => {
+                self.decide_subagent_approval(window_id, cx, id, choice)
+            }
+            ConversationMsg::StopAgentProcess(process_id) => {
+                self.stop_agent_process(window_id, cx, &process_id)
+            }
+            ConversationMsg::SetSessionCostLimit(cents) => {
+                self.set_session_cost_limit(window_id, cx, cents)
+            }
             ConversationMsg::SetTaskPermissionMode(mode_key) => {
                 self.set_task_permission_mode(window_id, cx, &mode_key)
             }
@@ -763,7 +768,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let (project_id, task_id) = if current_task.is_empty() {
-            let (pid, tid, _) = self.create_bound_task(&current_project)?;
+            let (pid, tid) = self.create_bound_task(&current_project)?;
             (pid, tid)
         } else {
             (current_project, current_task)
@@ -1111,9 +1116,7 @@ impl LiliaDesktopApp {
         item: crate::store::QueuedPromptItem,
     ) -> Result<(), DesktopError> {
         if let Some(session) = self.windows.get(&window_id)
-            && self
-                .task_read_only_reason(session.store, task_id)
-                .is_some()
+            && self.task_read_only_reason(session.store, task_id).is_some()
         {
             return Ok(());
         }
@@ -1200,9 +1203,7 @@ impl LiliaDesktopApp {
         item: crate::store::QueuedPromptItem,
     ) -> Result<(), DesktopError> {
         if let Some(session) = self.windows.get(&window_id)
-            && self
-                .task_read_only_reason(session.store, task_id)
-                .is_some()
+            && self.task_read_only_reason(session.store, task_id).is_some()
         {
             return Ok(());
         }
@@ -1299,7 +1300,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let (project_id, task_id) = if current_task.is_empty() {
-            let (pid, tid, _) = self.create_bound_task(&current_project)?;
+            let (pid, tid) = self.create_bound_task(&current_project)?;
             (pid, tid)
         } else {
             (current_project, current_task)

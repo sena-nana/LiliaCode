@@ -1,0 +1,24 @@
+{
+  "id": "fix-failing-test",
+  "prompt": "cargo test 失败了，找出原因并修好实现，不要改测试。",
+  "files": {
+    "Cargo.toml": "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    "src/lib.rs": "/// Sum of the numbers from 1 to `n`, inclusive.\npub fn sum_to(n: u32) -> u32 {\n    (1..n).sum()\n}\n",
+    "tests/sum.rs": "#[test]\nfn includes_the_last_number() {\n    assert_eq!(sample::sum_to(4), 10);\n    assert_eq!(sample::sum_to(0), 0);\n}\n"
+  },
+  "checks": [
+    {
+      "command": {
+        "program": "cargo",
+        "args": [
+          "test",
+          "--offline",
+          "--quiet"
+        ]
+      }
+    },
+    {
+      "unchanged": "tests/sum.rs"
+    }
+  ]
+}

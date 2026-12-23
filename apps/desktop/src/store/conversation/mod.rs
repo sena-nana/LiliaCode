@@ -2,6 +2,7 @@ pub mod composer;
 pub mod interactions;
 pub mod live;
 pub mod overlays;
+pub mod session;
 pub mod timeline;
 pub mod usage;
 
@@ -12,6 +13,7 @@ pub use composer::*;
 pub use interactions::*;
 pub use live::*;
 pub use overlays::*;
+pub use session::*;
 pub use timeline::*;
 pub use usage::*;
 
@@ -22,6 +24,7 @@ pub struct ConversationStore {
     pub live: LiveStreamStore,
     pub interactions: InteractionsStore,
     pub overlays: ConversationOverlaysStore,
+    pub session: SessionStore,
 }
 
 impl ConversationStore {
@@ -32,6 +35,7 @@ impl ConversationStore {
             live: LiveStreamStore::initial(),
             interactions: InteractionsStore::initial(),
             overlays: ConversationOverlaysStore::initial(),
+            session: SessionStore::initial(),
         }
     }
 }

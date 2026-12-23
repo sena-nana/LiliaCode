@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use lilia_contracts::ProductError;
+use lilia_contracts::{ProductError, REMOTE_PAIRING_FINGERPRINT_PARAM};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -98,6 +98,11 @@ impl RemoteError {
         Self::new("rateLimited", message, true)
     }
 
+    /// Creates an `upgradeRequired` error (HTTP 426, plaintext request where TLS is mandatory).
+    pub fn upgrade_required(message: impl Into<String>) -> Self {
+        Self::new("upgradeRequired", message, false)
+    }
+
     /// Creates a `notFound` error.
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new("notFound", message, false)
@@ -132,7 +137,7 @@ impl From<RemoteError> for ProductError {
                 field: "remote".to_string(),
                 message: err.message,
             },
-            "unauthorized" | "forbidden" => Self::PermissionDenied {
+            "unauthorized" | "forbidden" | "upgradeRequired" => Self::PermissionDenied {
                 message: err.message,
             },
             "notFound" => Self::NotFound {
@@ -313,6 +318,10 @@ pub struct PairingTicket {
     pub endpoint_id: String,
     pub pc_name: String,
     pub bridge_url: String,
+    /// SHA-256 of the bridge certificate the client must pin; absent for plaintext URLs and for
+    /// TLS terminated by an external proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_fingerprint: Option<String>,
     pub pairing_uri: String,
     pub expires_at_unix_ms: u64,
 }
@@ -325,6 +334,7 @@ impl fmt::Debug for PairingTicket {
             .field("endpoint_id", &self.endpoint_id)
             .field("pc_name", &self.pc_name)
             .field("bridge_url", &self.bridge_url)
+            .field("certificate_fingerprint", &self.certificate_fingerprint)
             .field("pairing_uri", &"<redacted>")
             .field("expires_at_unix_ms", &self.expires_at_unix_ms)
             .finish()
@@ -503,12 +513,15 @@ pub fn validate_bridge_url(bridge_url: &str) -> Result<String, RemoteError> {
 }
 
 /// Builds a `lilia-remote://pair?v=1&...` URI matching `PairingUriParser.kt`.
+///
+/// `certificate_fingerprint` is only meaningful for `https` bridge URLs.
 pub fn build_pairing_uri(
     ticket_id: &str,
     challenge: &str,
     endpoint_id: &str,
     pc_name: &str,
     bridge_url: &str,
+    certificate_fingerprint: Option<&str>,
 ) -> Result<String, RemoteError> {
     let ticket = ticket_id.trim();
     let challenge = challenge.trim();
@@ -539,6 +552,10 @@ pub fn build_pairing_uri(
         .append_pair("endpoint", endpoint)
         .append_pair("name", display_name)
         .append_pair("bridge", &normalized_bridge);
+    if let Some(fingerprint) = certificate_fingerprint {
+        uri.query_pairs_mut()
+            .append_pair(REMOTE_PAIRING_FINGERPRINT_PARAM, fingerprint);
+    }
 
     Ok(uri.to_string())
 }

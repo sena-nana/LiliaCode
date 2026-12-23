@@ -31,11 +31,11 @@ use nana_ui_platform::host::WindowCommand;
 use nana_ui_platform::{KeyInput, KeyState, WindowId};
 
 use crate::actions::{
-    ACTION_COMPACT_SESSION, ACTION_FIND_IN_CONVERSATION, ACTION_FORK_SESSION, ACTION_NEW_TASK,
-    ACTION_OPEN_PROJECT, ACTION_REFRESH_DIFF, ACTION_REFRESH_FILES, ACTION_REFRESH_RUNTIME,
-    ACTION_STOP_GENERATION, ACTION_TOGGLE_INSPECTOR, ACTION_TOGGLE_PLAN_MODE,
-    ACTION_TOGGLE_SIDEBAR, ACTION_TOGGLE_TERMINAL, ACTION_TOGGLE_THEME, mode_for_action_id,
-    tab_for_action_id,
+    ACTION_COMPACT_SESSION, ACTION_CYCLE_EXECUTION, ACTION_FIND_IN_CONVERSATION,
+    ACTION_FORK_SESSION, ACTION_NEW_TASK, ACTION_OPEN_PROJECT, ACTION_REFRESH_DIFF,
+    ACTION_REFRESH_FILES, ACTION_REFRESH_RUNTIME, ACTION_RESET_LAYOUT, ACTION_STOP_GENERATION,
+    ACTION_TOGGLE_INSPECTOR, ACTION_TOGGLE_PLAN_MODE, ACTION_TOGGLE_SIDEBAR,
+    ACTION_TOGGLE_TERMINAL, ACTION_TOGGLE_THEME, mode_for_action_id, tab_for_action_id,
 };
 use crate::clipboard::ClipboardAttachments;
 use crate::composer::{
@@ -45,22 +45,22 @@ use crate::composer::{
 };
 use crate::messages::{
     ArchivedTaskUndoItem, CodingMsg, ConversationMsg, DesktopMessage, PendingConfirmAction,
-    ShellMsg, TaskCheckpointInfo, TaskSelectionPayload, TerminalBrowserMsg,
+    SettingsMsg, ShellMsg, TaskCheckpointInfo, TaskSelectionPayload, TerminalBrowserMsg,
 };
 use crate::store::{
     ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields,
     ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, FilesStoreStoreFields,
-    GitStoreStoreFields, InteractionsStoreStoreFields, LiveStreamStoreStoreFields, ProjectRow,
-    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentRow,
-    SubagentsStoreStoreFields, TaskRow, TelemetrySnapshot, TerminalRecordRow,
-    TerminalStoreStoreFields, TimelineStoreStoreFields, ToolsStoreStoreFields, TrajectoryRow,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, activate_dock_tab,
-    approval_rows_from_view, browser_host_request_rows_from_requests, browser_tab_rows_from_states,
-    context_provider_rows_from_introspection, default_dock_hidden, default_dock_root,
-    detected_env_rows_from_harness, diff_file_rows_from_result, dock_id_for_tab,
+    GitStoreStoreFields, InteractionsStoreStoreFields, LiveStreamStoreStoreFields, ModalSurface,
+    ProjectRow, SessionStoreStoreFields, SettingsSection, SettingsStoreStoreFields,
+    ShellStoreStoreFields, SubagentRow, SubagentsStoreStoreFields, TaskRow, TelemetrySnapshot,
+    TerminalRecordRow, TerminalStoreStoreFields, TimelineStoreStoreFields, ToolsStoreStoreFields,
+    TrajectoryRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, activate_dock_tab,
+    active_modal_untracked, approval_rows_from_view, browser_host_request_rows_from_requests,
+    browser_tab_rows_from_states, context_provider_rows_from_introspection, default_dock_hidden,
+    default_dock_root, detected_env_rows_from_harness, diff_file_rows_from_result, dock_id_for_tab,
     git_status_entries_from_snapshot, git_status_summary_text, has_blocking_interaction_untracked,
-    is_dock_pane_open_untracked, lilia_permission_mode_key, normalize_right_panel,
-    provider_rows_from_profiles, remote_device_rows_from_status,
+    is_dock_pane_front_untracked, is_dock_pane_open_untracked, lilia_permission_mode_key,
+    normalize_right_panel, provider_rows_from_profiles, remote_device_rows_from_status,
     runtime_scope_rows_from_introspection, runtime_tool_rows_from_introspection,
     subagent_rows_from_nodes, tab_for_dock_id, terminal_rows_from_task, trajectory_rows_from_view,
     user_plugin_rows_from_summaries,
@@ -202,6 +202,9 @@ impl LiliaDesktopApp {
             ShellMsg::UndoArchiveTasks { toast_id, items } => {
                 self.undo_archive_tasks(window_id, cx, toast_id, items)?;
             }
+            ShellMsg::ToggleCommandPalette => {
+                self.toggle_command_palette(window_id, cx)?;
+            }
             ShellMsg::ToggleTaskSortMode => {
                 self.toggle_task_sort_mode(window_id, cx)?;
             }
@@ -334,15 +337,6 @@ impl LiliaDesktopApp {
                 self.set_viewport_size(width, height);
                 self.sync_browser_viewport_to_panel_size(window_id, cx, context);
                 self.sync_window_toast(window_id, cx)?;
-            }
-            ShellMsg::RefreshRelativeTimestamps => {
-                if let Some(store) = self.live_store(window_id, cx) {
-                    store
-                        .shell()
-                        .now_unix_ms()
-                        .set(crate::store::current_unix_ms());
-                    cx.flush_reactive()?;
-                }
             }
             ShellMsg::WindowFocusChanged(focused) => {
                 if focused && let Some(store) = self.live_store(window_id, cx) {
@@ -570,21 +564,10 @@ impl LiliaDesktopApp {
             KeyContext::new(["workbench"])
         };
         if let Some(session) = self.windows.get(&window_id) {
-            let shell = session.store.shell();
-            let conv = session.store.conversation();
-            let tools = session.store.tools();
-            let other_modal = shell.confirm_open().get_untracked()
-                || shell.workspace_settings_open().get_untracked()
-                || tools.browser().browser_image_preview_open().get_untracked()
-                || conv.overlays().markdown_lightbox_open().get_untracked()
-                || conv.overlays().artifact_preview_open().get_untracked()
-                || conv.overlays().checkpoint_restore_open().get_untracked()
-                || tools
-                    .subagents()
-                    .subagent_worktree_diff_open()
-                    .get_untracked();
+            let other_modal =
+                crate::store::active_modal_below_palette_untracked(session.store).is_some();
             if include_palette_modal {
-                let palette_open = shell.command_palette_open().get_untracked()
+                let palette_open = session.store.shell().command_palette_open().get_untracked()
                     || self
                         .is_command_palette_active(window_id, cx)
                         .unwrap_or(false);
@@ -723,8 +706,26 @@ impl LiliaDesktopApp {
                 _ => None,
             };
             if let Some(mode) = mode {
-                let action_id = ActionId::new(crate::actions::action_id_for_mode(mode));
-                self.dispatch_window_action(window_id, cx, &action_id)?;
+                // A launch that opens something else must not change the session shown now.
+                if request.project_path.is_some() || request.new_task_title.is_some() {
+                    self.harness_write().switch_mode(mode)?;
+                    self.persistence.update_layout_prefs(
+                        |prefs| prefs.active_mode = mode.as_str().to_owned(),
+                        false,
+                        false,
+                    );
+                    if let Some(store) = self.windows.get(&window_id).map(|window| window.store) {
+                        store
+                            .conversation()
+                            .composer()
+                            .active_mode()
+                            .set(mode.as_str().to_owned());
+                        self.sync_custom_profiles(store);
+                    }
+                } else {
+                    let action_id = ActionId::new(crate::actions::action_id_for_mode(mode));
+                    self.dispatch_window_action(window_id, cx, &action_id)?;
+                }
             }
         }
         let request_prompt = request.prompt.take();
@@ -801,24 +802,63 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
+    /// A session of `project` nobody has written in, if there is one: starting a new
+    /// conversation goes back to it instead of leaving another empty entry behind.
+    fn reusable_blank_task(&self, project_id: &ProjectId) -> Option<TaskId> {
+        let guard = self.harness_read();
+        let tasks = guard.list_tasks().ok()?;
+        tasks
+            .into_iter()
+            .filter(|task| {
+                task.project_id == *project_id
+                    && task.status == lilia_harness::ProductTaskStatus::Draft
+                    && !task.archived
+                    && !task.pinned
+                    && lilia_harness::is_default_task_title(&task.title)
+                    && self.persistence.task_draft(task.id.as_str()).is_none()
+                    && !self
+                        .persistence
+                        .queued_prompts()
+                        .contains_key(task.id.as_str())
+                    && !self.has_unsent_composer_input(task.id.as_str())
+            })
+            .find(|task| {
+                guard
+                    .task_messages(&task.id)
+                    .is_ok_and(|messages| messages.is_empty())
+            })
+            .map(|task| task.id)
+    }
+
+    fn has_unsent_composer_input(&self, task_id: &str) -> bool {
+        self.windows.values().any(|session| {
+            let composer = session.store.conversation().composer();
+            session.store.shell().active_task_id().get_untracked() == task_id
+                && (!composer.draft_prompt().get_untracked().trim().is_empty()
+                    || !composer.composer_attachments().get_untracked().is_empty())
+        })
+    }
+
+    /// The project's blank session, or a new one bound to it.
     pub(in crate::app) fn create_bound_task(
         &self,
         preferred_project_id: &str,
-    ) -> Result<(String, String, String), DesktopError> {
+    ) -> Result<(String, String), DesktopError> {
         let project = match self.resolve_existing_project(preferred_project_id)? {
             Some(project) if project.archive == ProjectArchiveState::Active => project,
             _ => self.harness_read().ensure_default_workspace_project()?,
         };
-        let seq = self.next_task_seq.fetch_add(1, Ordering::Relaxed);
-        let title = format!("Task #{seq}");
-        let created_task = self.harness_read().create_task(Some(&project.id), &title)?;
-        let _ = self.harness_read().ensure_task_session(&created_task.id)?;
-        self.apply_project_defaults_to_task(&project, &created_task.id);
-        Ok((
-            project.id.as_str().to_owned(),
-            created_task.id.as_str().to_owned(),
-            title,
-        ))
+        let task_id = match self.reusable_blank_task(&project.id) {
+            Some(task_id) => task_id,
+            None => {
+                self.harness_read()
+                    .create_task(Some(&project.id), lilia_harness::DEFAULT_TASK_TITLE)?
+                    .id
+            }
+        };
+        let _ = self.harness_read().ensure_task_session(&task_id)?;
+        self.apply_project_defaults_to_task(&project, &task_id);
+        Ok((project.id.as_str().to_owned(), task_id.as_str().to_owned()))
     }
 
     pub(in crate::app) fn apply_project_defaults_to_task(
@@ -834,8 +874,10 @@ impl LiliaDesktopApp {
             .map(String::as_str)
             .filter(|s| !s.trim().is_empty())
         {
-            let _ = guard
-                .set_task_lilia_permission_mode(task_id, crate::store::parse_lilia_permission_mode(mode_key));
+            let _ = guard.set_task_lilia_permission_mode(
+                task_id,
+                crate::store::parse_lilia_permission_mode(mode_key),
+            );
         }
         if let Some(effort_key) = project
             .settings
@@ -1040,6 +1082,13 @@ impl LiliaDesktopApp {
             initial.conversation.composer.permission_mode =
                 lilia_permission_mode_key(guard.task_lilia_permission_mode(&parsed_task))
                     .to_owned();
+            initial.conversation.session.mode_override = guard
+                .task_mode_override(&parsed_task)
+                .map(|mode| mode.as_str().to_owned());
+            initial.conversation.session.cost_limit_cents = guard
+                .task_cost_limit_usd(&parsed_task)
+                .map(|usd| (usd * 100.0).round() as u64);
+            initial.conversation.session.todos = guard.task_todos(&parsed_task);
             initial.conversation.composer.task_provider_override =
                 guard.task_provider_override(&parsed_task);
             initial.conversation.composer.task_model_override =
@@ -1086,7 +1135,10 @@ impl LiliaDesktopApp {
             .unwrap_or(0);
         initial.conversation.timeline.telemetry_context_used_tokens = used_tokens;
         initial.conversation.timeline.telemetry_context_window = context_window;
-        initial.conversation.timeline.telemetry_auto_compact_threshold = auto_compact_threshold;
+        initial
+            .conversation
+            .timeline
+            .telemetry_auto_compact_threshold = auto_compact_threshold;
         initial.conversation.timeline.telemetry_context_percent = context_percent;
         initial.conversation.timeline.telemetry_cost_label = cost_label;
 
@@ -1099,7 +1151,7 @@ impl LiliaDesktopApp {
             initial.settings.detected_env_providers =
                 detected_env_rows_from_harness(&guard.detect_env_providers());
             if let Ok(stats) = guard.global_usage_stats() {
-                initial.conversation.timeline.global_usage =
+                initial.settings.global_usage =
                     crate::store::GlobalUsageOverview::from_harness(&stats);
             }
         }
@@ -1697,6 +1749,7 @@ impl LiliaDesktopApp {
                 .permission_mode()
                 .set(permission_mode.to_owned());
         }
+        self.sync_session_state(store, active_task_id);
         let next_provider_override = task_provider_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -2451,19 +2504,14 @@ pub(super) fn select_default_active_task_id(
     {
         return Some(keep.to_owned());
     }
-    match preferred_project_id {
-        Some(project_id) => tasks
-            .iter()
-            .find(|task| {
-                task.project_id.as_str() == project_id
-                    && is_task_actively_selectable(task, projects)
-            })
-            .map(|task| task.id.as_str().to_owned()),
-        None => tasks
-            .iter()
-            .find(|task| is_task_actively_selectable(task, projects))
-            .map(|task| task.id.as_str().to_owned()),
-    }
+    tasks
+        .iter()
+        .filter(|task| {
+            preferred_project_id.is_none_or(|id| task.project_id.as_str() == id)
+                && is_task_actively_selectable(task, projects)
+        })
+        .max_by_key(|task| task.updated_at)
+        .map(|task| task.id.as_str().to_owned())
 }
 
 pub(super) fn resolve_selection_with_harness(
@@ -2490,7 +2538,9 @@ pub(super) fn resolve_selection_with_harness(
         .or_else(|| selected_task.map(|task| task.project_id.as_str().to_owned()))
         .or_else(|| {
             projects
-                .first()
+                .iter()
+                .find(|project| project.id.as_str() != lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID)
+                .or_else(|| projects.first())
                 .map(|project| project.id.as_str().to_owned())
         })
         .unwrap_or_default();
@@ -2613,9 +2663,7 @@ pub(in crate::app) fn apply_conversation_telemetry_to_store(
 ) {
     let (used_tokens, context_window, context_percent, cost_label) =
         telemetry_conversation_metrics(view);
-    let auto_compact_threshold = view
-        .and_then(|v| v.auto_compact_threshold)
-        .unwrap_or(0);
+    let auto_compact_threshold = view.and_then(|v| v.auto_compact_threshold).unwrap_or(0);
     let timeline = store.conversation().timeline();
     if timeline.telemetry_context_used_tokens().get_untracked() != used_tokens {
         timeline.telemetry_context_used_tokens().set(used_tokens);
@@ -2741,7 +2789,8 @@ pub(crate) fn collect_global_pending_interactions(
         if !is_task_actively_selectable(task, projects)
             || matches!(
                 task.status,
-                lilia_harness::ProductTaskStatus::Done | lilia_harness::ProductTaskStatus::Cancelled
+                lilia_harness::ProductTaskStatus::Done
+                    | lilia_harness::ProductTaskStatus::Cancelled
             )
         {
             continue;

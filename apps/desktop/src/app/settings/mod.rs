@@ -945,6 +945,47 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
+            SettingsMsg::SetDraftHookKind(kind) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .settings()
+                        .draft_hook_kind()
+                        .set(kind.to_owned());
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ToggleCommandIsolation(enabled) => {
+                self.update_command_isolation(window_id, cx, |prefs| prefs.enabled = enabled)
+            }
+            SettingsMsg::ToggleCommandIsolationNetwork(allowed) => {
+                self.update_command_isolation(window_id, cx, |prefs| {
+                    prefs.network_allowed = allowed
+                })
+            }
+            SettingsMsg::SaveCommandIsolationPaths => {
+                let Some(session) = self.windows.get(&window_id) else {
+                    return Ok(());
+                };
+                let store = session.store;
+                let raw = store
+                    .settings()
+                    .draft_isolation_writable_paths()
+                    .get_untracked();
+                self.update_command_isolation(window_id, cx, |prefs| {
+                    prefs.writable_paths = raw
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .collect();
+                })?;
+                self.show_toast(store, "success", "已保存可写目录");
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                Ok(())
+            }
             SettingsMsg::ToggleDraftHookTestExecute(execute) => {
                 if let Some(session) = self.windows.get(&window_id) {
                     session

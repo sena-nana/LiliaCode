@@ -16,10 +16,11 @@ use mutsuki_runtime_contracts::{
 use mutsuki_runtime_sdk::{
     PluginBuilder, ProtocolSpec, Runner, RuntimeResult, SdkProtocol, map_work_batch_entries,
 };
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::runner::{TerminalCancelToken, TerminalStreamChunk, run_sandboxed_command_streaming};
-use crate::{TerminalError, TerminalExecRequest, TerminalPluginConfig};
+use crate::runner::{TerminalCancelToken, TerminalStreamChunk, run_isolated_command_streaming};
+use crate::{MAX_PROCESS_WAIT_MS, TerminalError, TerminalPluginConfig};
 
 /// Mutsuki plugin ID for LiliaCode terminal execution tools.
 pub const PLUGIN_ID: &str = "lilia.plugin.terminal";
@@ -27,8 +28,18 @@ pub const PLUGIN_ID: &str = "lilia.plugin.terminal";
 pub const TOOLS_RUNNER_ID: &str = "lilia.plugin.terminal.tools.runner";
 /// Mutsuki task protocol handled by the terminal tools runner.
 pub const TERMINAL_TOOL_PROTOCOL: &str = "lilia.terminal.tool/execute@1";
-/// Tool name exposed by `lilia-plugin-terminal`.
+/// Runs a command to completion.
 pub const TERMINAL_EXEC_TOOL_NAME: &str = "terminal.exec";
+/// Starts a long-running process.
+pub const TERMINAL_START_TOOL_NAME: &str = "terminal.start";
+/// Reads new output of a started process.
+pub const TERMINAL_READ_TOOL_NAME: &str = "terminal.read";
+/// Sends input to a started process.
+pub const TERMINAL_WRITE_TOOL_NAME: &str = "terminal.write";
+/// Kills a started process tree.
+pub const TERMINAL_STOP_TOOL_NAME: &str = "terminal.stop";
+/// Lists the session's started processes.
+pub const TERMINAL_LIST_TOOL_NAME: &str = "terminal.list";
 
 /// Callback invoked for each incremental stdout/stderr chunk emitted by an executing
 /// `terminal.exec` call: `(session_id, call_id, chunk)`.
@@ -171,31 +182,142 @@ impl ProtocolSpec for TerminalToolProtocol {}
 
 /// Returns the Mutsuki tool descriptors exposed by `lilia-plugin-terminal`.
 pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
-    let mut descriptor = ToolBuilder::for_protocol::<TerminalToolProtocol>(
-        TERMINAL_EXEC_TOOL_NAME,
-        "Run build, test, git, or verification commands inside the workspace sandbox with process-tree isolation and timeout (requires approval; prefer dedicated workspace.* and coding.* tools for reading, searching, and editing files).",
-    )
-    .input_schema(json!({
-        "type": "object",
-        "required": ["program"],
-        "properties": {
-            "program": { "type": "string" },
-            "args": {
-                "type": "array",
-                "items": { "type": "string" }
-            },
-            "cwd": { "type": "string" },
-            "timeout_ms": { "type": "integer", "minimum": 1 },
-            "max_output_bytes": { "type": "integer", "minimum": 1 }
-        },
-        "additionalProperties": false
-    }))
-    .side_effect(ToolSideEffect::ExternalWrite)
-    .requires_approval(true)
-    .permission("process")
+    vec![
+        descriptor(
+            TERMINAL_EXEC_TOOL_NAME,
+            "Run build, test, git, or verification commands inside the workspace sandbox with process-tree isolation and timeout (requires approval; prefer dedicated workspace.* and coding.* tools for reading, searching, and editing files).",
+            json!({
+                "type": "object",
+                "required": ["program"],
+                "properties": {
+                    "program": { "type": "string" },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "cwd": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "minimum": 1 },
+                    "max_output_bytes": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        descriptor(
+            TERMINAL_START_TOOL_NAME,
+            "Start a long-running process such as a dev server, watcher, or interactive shell and keep it running across turns (requires approval). Returns a process_id with the first output; follow up with terminal.read, terminal.write, and terminal.stop. For a reusable shell, start `bash` or `sh` and send commands with terminal.write. Use terminal.exec for commands that finish on their own.",
+            json!({
+                "type": "object",
+                "required": ["program"],
+                "properties": {
+                    "program": { "type": "string" },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "cwd": { "type": "string" },
+                    "label": {
+                        "type": "string",
+                        "description": "Short name shown when processes are listed."
+                    },
+                    "wait_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": MAX_PROCESS_WAIT_MS,
+                        "description": "How long to wait for first output or exit. Default 1000."
+                    },
+                    "max_output_bytes": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        descriptor(
+            TERMINAL_READ_TOOL_NAME,
+            "Read output a started process produced since the previous read, and whether it is still running. With wait_ms the call returns as soon as new output or the exit arrives.",
+            json!({
+                "type": "object",
+                "required": ["process_id"],
+                "properties": {
+                    "process_id": { "type": "string" },
+                    "wait_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": MAX_PROCESS_WAIT_MS,
+                        "description": "How long to wait for new output or exit. Default 0."
+                    },
+                    "cursor": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Output position to read again from; 0 is the beginning. Omit to continue after the previous read."
+                    },
+                    "max_output_bytes": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        descriptor(
+            TERMINAL_WRITE_TOOL_NAME,
+            "Send text to the standard input of a started process (requires approval). End a command with a newline to submit it, then use terminal.read for the response.",
+            json!({
+                "type": "object",
+                "required": ["process_id"],
+                "properties": {
+                    "process_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "close_stdin": {
+                        "type": "boolean",
+                        "description": "Close standard input after sending the text."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        descriptor(
+            TERMINAL_STOP_TOOL_NAME,
+            "Stop a process started with terminal.start together with everything it spawned, and return its remaining output.",
+            json!({
+                "type": "object",
+                "required": ["process_id"],
+                "properties": { "process_id": { "type": "string" } },
+                "additionalProperties": false
+            }),
+        ),
+        descriptor(
+            TERMINAL_LIST_TOOL_NAME,
+            "List the processes started with terminal.start in this session.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+fn descriptor(name: &str, description: &str, input_schema: Value) -> AgentToolDescriptor {
+    let builder = ToolBuilder::for_protocol::<TerminalToolProtocol>(name, description)
+        .input_schema(input_schema);
+    let mut descriptor = if runs_commands(name) {
+        builder
+            .side_effect(ToolSideEffect::ExternalWrite)
+            .requires_approval(true)
+            .permission("process")
+    } else {
+        builder
+            .side_effect(ToolSideEffect::None)
+            .requires_approval(false)
+    }
     .build();
     descriptor.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
-    vec![descriptor]
+    descriptor
+}
+
+/// Tools that make the machine execute something the agent chose, as opposed to observing or
+/// ending processes the session already owns.
+fn runs_commands(tool: &str) -> bool {
+    matches!(
+        tool,
+        TERMINAL_EXEC_TOOL_NAME | TERMINAL_START_TOOL_NAME | TERMINAL_WRITE_TOOL_NAME
+    )
 }
 
 /// Builds the Mutsuki `PluginBuilder` hosting the terminal tools runner.
@@ -205,7 +327,7 @@ pub fn tools_plugin(config: TerminalPluginConfig) -> PluginBuilder {
         .runner(Box::new(TerminalToolRunner::new(config)))
 }
 
-/// Mutsuki [`Runner`] executing `terminal.exec` requests inside a [`WorkspaceSandbox`].
+/// Mutsuki [`Runner`] executing terminal tool requests inside a [`WorkspaceSandbox`].
 pub struct TerminalToolRunner {
     descriptor: RunnerDescriptor,
     config: TerminalPluginConfig,
@@ -323,34 +445,68 @@ pub fn execute_tool_request_with_cancel<F>(
 where
     F: FnMut(TerminalStreamChunk) + Send + 'static,
 {
-    if request.name != TERMINAL_EXEC_TOOL_NAME {
-        return Err(AgentError::not_found(format!(
-            "unknown terminal tool `{}`",
-            request.name
-        )));
+    let tool = request.name.as_str();
+    if runs_commands(tool) {
+        validate_command_approval(request)?;
     }
-    validate_exec_approval(request)?;
-
     if !request.input.is_object() {
         return Err(AgentError::invalid_input(
             "tool input must be a JSON object",
         ));
     }
-    let exec_request: TerminalExecRequest = serde_json::from_value(request.input.clone())
-        .map_err(|err| AgentError::invalid_input(format!("invalid terminal.exec input: {err}")))?;
 
-    let _guard = config.execution_tracker().register(
-        request.session_id.as_deref(),
-        request.call_id.as_deref(),
-        cancel.clone(),
-    );
+    let session_id = request.session_id.as_deref();
+    let _guard =
+        config
+            .execution_tracker()
+            .register(session_id, request.call_id.as_deref(), cancel.clone());
+    let processes = config.process_manager();
+    let owner = config.process_owner(session_id);
+    let owner = owner.as_deref();
+    match tool {
+        TERMINAL_EXEC_TOOL_NAME => to_tool_output(run_isolated_command_streaming(
+            sandbox,
+            config,
+            &parse_input(request)?,
+            &config.isolation_for(session_id),
+            cancel,
+            on_chunk,
+        )),
+        TERMINAL_START_TOOL_NAME => to_tool_output(processes.start(
+            sandbox,
+            config,
+            &config.isolation_for(session_id),
+            owner,
+            parse_input(request)?,
+            cancel,
+        )),
+        TERMINAL_READ_TOOL_NAME => {
+            to_tool_output(processes.read(config, owner, &parse_input(request)?, cancel))
+        }
+        TERMINAL_WRITE_TOOL_NAME => {
+            to_tool_output(processes.write(owner, &parse_input(request)?, cancel))
+        }
+        TERMINAL_STOP_TOOL_NAME => {
+            to_tool_output(processes.stop(config, owner, &parse_input(request)?))
+        }
+        TERMINAL_LIST_TOOL_NAME => Ok(json!({ "processes": processes.list(owner) })),
+        _ => Err(AgentError::not_found(format!(
+            "unknown terminal tool `{tool}`"
+        ))),
+    }
+}
 
-    let output = run_sandboxed_command_streaming(sandbox, config, &exec_request, cancel, on_chunk)
-        .map_err(terminal_to_agent_error)?;
+fn parse_input<T: DeserializeOwned>(request: &AgentToolExecuteRequest) -> AgentResult<T> {
+    serde_json::from_value(request.input.clone())
+        .map_err(|err| AgentError::invalid_input(format!("invalid {} input: {err}", request.name)))
+}
+
+fn to_tool_output(result: Result<impl Serialize, TerminalError>) -> AgentResult<Value> {
+    let output = result.map_err(terminal_to_agent_error)?;
     serde_json::to_value(output).map_err(|err| AgentError::invalid_input(err.to_string()))
 }
 
-fn validate_exec_approval(execution: &AgentToolExecuteRequest) -> AgentResult<()> {
+fn validate_command_approval(execution: &AgentToolExecuteRequest) -> AgentResult<()> {
     if execution.permission_mode == AgentPermissionMode::ReadOnly {
         return Err(AgentError::new(
             "agent.permission.read_only",
@@ -383,13 +539,16 @@ fn validate_exec_approval(execution: &AgentToolExecuteRequest) -> AgentResult<()
     if req.tool != execution.name || req.side_effect != ToolSideEffect::ExternalWrite {
         return Err(AgentError::new(
             "agent.approval.invalid_binding",
-            "approval request does not match terminal.exec",
+            format!("approval request does not match {}", execution.name),
         ));
     }
     let call_id = execution.call_id.as_deref().ok_or_else(|| {
         AgentError::new(
             "agent.approval.invalid_binding",
-            "terminal.exec requires a non-empty call_id bound to approval",
+            format!(
+                "{} requires a non-empty call_id bound to approval",
+                execution.name
+            ),
         )
     })?;
     if call_id.trim().is_empty() || req.action_id != call_id {

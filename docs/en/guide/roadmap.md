@@ -4,11 +4,12 @@ LiliaCode's roadmap is organized around one goal: turning agent sessions in soft
 
 ## Delivered Capabilities
 
-- Project management: local projects and GitHub-cloned projects can show task state, activity, progress, session / task statistics, and support archiving / ordering.
+- Project management: open local projects, rename, pin, archive, and delete.
 - Task-based conversations: conversations are persisted as Tasks, with draft promotion, project assignment, pinning, priority, and lifecycle management.
-- Task tree basics: parent-child relationships, dependencies, tree drag-and-drop, and blocker hints are available.
-- Milestones: milestone persistence and task-milestone links are connected to the project roadmap page.
+- Task relationship storage: parent-child links and dependencies are persisted; the desktop UI is still to come.
+- Milestone storage: milestones and task links are persisted; the desktop roadmap page is still to come.
 - Plugin and toolchain integration: MCP, Skill, Plugin, and Hook management plus runtime injection are available.
+- Agent execution: long-running processes, command isolation, background subagents, todo lists, fallback providers, and cost limits.
 - Memory baseline: user-level and project-level memories can be saved manually and injected at session startup as the Layer 1 baseline.
 - Android remote beta: the current experimental path includes the PC HTTP bridge, pairing QR code, active PC, task inbox, task detail, timeline, composer, and key remote actions.
 

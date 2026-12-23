@@ -69,6 +69,20 @@ fn normalize_model_id(raw: &str) -> String {
         .to_owned()
 }
 
+/// Whether a model is known to take image input; unknown models are treated as text-only.
+pub fn model_accepts_images(model_id: &str) -> bool {
+    let model = normalize_model_id(model_id);
+    const TEXT_ONLY: [&str; 4] = ["gpt-3.5", "o1-mini", "o3-mini", "claude-2"];
+    const PREFIXES: [&str; 12] = [
+        "claude", "gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-5", "chatgpt-4o", "o1", "o3", "o4",
+        "gemini", "gemma-3", "llama-4",
+    ];
+    const MARKERS: [&str; 5] = ["-vl", "vision", "llava", "pixtral", "-omni"];
+    !TEXT_ONLY.iter().any(|prefix| model.starts_with(prefix))
+        && (PREFIXES.iter().any(|prefix| model.starts_with(prefix))
+            || MARKERS.iter().any(|marker| model.contains(marker)))
+}
+
 /// Looks up approximate pricing and context-window capacity for common model families.
 pub fn lookup_model_spec(model_id: &str) -> Option<ModelPricingSpec> {
     let normalized = normalize_model_id(model_id);

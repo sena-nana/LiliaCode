@@ -13,6 +13,8 @@ data class RemotePairingTicket(
     val pcName: String,
     val bridgeUrl: String,
     val rawUri: String,
+    /** SHA-256 of the PC's certificate; blank for links to an unencrypted bridge. */
+    val certificateFingerprint: String = "",
 )
 
 data class SavedPc(
@@ -23,6 +25,7 @@ data class SavedPc(
     val bridgeUrl: String,
     val lastActiveAt: Long,
     val authToken: String = "",
+    val certificateFingerprint: String = "",
 )
 
 data class RemoteSseEvent(

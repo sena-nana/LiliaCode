@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use lilia_contracts::TaskId;
 use lilia_harness::{
     DiscoveredProviderModel, HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaModelLimits,
     LiliaPermissionMode, LiliaProfileSpec, LiliaProviderProfile, NamedCustomProfile,
@@ -17,9 +18,9 @@ use crate::messages::{DesktopMessage, ProvidersSyncPayload, SettingsMsg};
 use crate::store::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, CustomProfileExtra, CustomProfileRow,
     DraftProviderModelRow, PermissionRuleRow, ProviderDraftSnapshot, ProviderTestStatus,
-    SettingsEditor, SettingsStoreStoreFields, WebSearchSettingsState, WorkbenchStore,
-    WorkbenchStoreStoreFields, detected_env_rows_from_harness, permission_mode_label_zh,
-    provider_draft_snapshot, provider_rows_from_profiles,
+    SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, WebSearchSettingsState,
+    WorkbenchStore, WorkbenchStoreStoreFields, detected_env_rows_from_harness,
+    permission_mode_label_zh, provider_draft_snapshot, provider_rows_from_profiles,
 };
 
 impl LiliaDesktopApp {
@@ -74,6 +75,9 @@ impl LiliaDesktopApp {
         let custom_headers =
             parse_custom_headers(&settings.draft_provider_custom_headers().get_untracked());
 
+        let fallback_raw = settings.draft_provider_fallback_id().get_untracked();
+        let fallback_provider_id =
+            (!fallback_raw.trim().is_empty()).then(|| fallback_raw.trim().to_owned());
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
@@ -108,6 +112,7 @@ impl LiliaDesktopApp {
                     custom_headers,
                     context_window_override: None,
                     model_limits,
+                    fallback_provider_id,
                 };
                 let res = if !editing_trimmed.is_empty() && editing_trimmed != trimmed_id {
                     guard.rename_provider_profile(
@@ -180,6 +185,7 @@ impl LiliaDesktopApp {
             custom_headers,
             context_window_override: None,
             model_limits,
+            fallback_provider_id,
         };
         let _saved = if !editing_trimmed.is_empty() && editing_trimmed != trimmed_id {
             self.harness_read().rename_provider_profile(
@@ -225,6 +231,7 @@ impl LiliaDesktopApp {
         settings.provider_models_loading().set(false);
         settings.provider_models_error().set(String::new());
         settings.provider_draft_open().set(false);
+        settings.draft_provider_fallback_id().set(String::new());
         settings
             .draft_provider_baseline()
             .set(ProviderDraftSnapshot::default());
@@ -235,7 +242,9 @@ impl LiliaDesktopApp {
         settings.editing_provider_id().set(profile.id.clone());
         settings.draft_provider_id().set(profile.id);
         settings.draft_provider_label().set(profile.label);
-        let has_adv = profile.proxy_url.is_some() || !profile.custom_headers.is_empty();
+        let has_adv = profile.proxy_url.is_some()
+            || !profile.custom_headers.is_empty()
+            || profile.fallback_provider_id.is_some();
         settings.provider_advanced_open().set(has_adv);
         settings
             .draft_protocol_family()
@@ -262,6 +271,9 @@ impl LiliaDesktopApp {
         settings
             .draft_provider_custom_headers()
             .set(format_custom_headers(&profile.custom_headers));
+        settings
+            .draft_provider_fallback_id()
+            .set(profile.fallback_provider_id.unwrap_or_default());
         settings.draft_api_key().set(String::new());
         settings.draft_provider_is_default().set(profile.is_default);
         settings.provider_test_state().set(ProviderTestStatus::Idle);
@@ -560,6 +572,7 @@ impl LiliaDesktopApp {
         settings.draft_provider_model_input().set(String::new());
         settings.draft_provider_proxy_url().set(String::new());
         settings.draft_provider_custom_headers().set(String::new());
+        settings.draft_provider_fallback_id().set(String::new());
         settings.draft_api_key().set(String::new());
         settings.draft_provider_is_default().set(default_if_first);
         settings.provider_test_state().set(ProviderTestStatus::Idle);
@@ -742,8 +755,9 @@ impl LiliaDesktopApp {
 
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
-                let result = list_provider_models_with_metadata(&profile, secret_override.as_deref())
-                    .map_err(|err| err.to_string());
+                let result =
+                    list_provider_models_with_metadata(&profile, secret_override.as_deref())
+                        .map_err(|err| err.to_string());
                 dispatch_ctx.dispatch(SettingsMsg::ProviderModelsLoaded { result }.into());
             });
             return Ok(());
@@ -777,7 +791,8 @@ impl LiliaDesktopApp {
                 settings.draft_provider_model_rows().update(|rows| {
                     let enable_fetched = !rows.iter().any(|row| row.enabled);
                     for discovered in &models {
-                        if let Some(existing) = rows.iter_mut().find(|row| row.id == discovered.id) {
+                        if let Some(existing) = rows.iter_mut().find(|row| row.id == discovered.id)
+                        {
                             if existing.context_window.trim().is_empty()
                                 && let Some(cw) = discovered.limits.context_window
                             {
@@ -1108,7 +1123,48 @@ impl LiliaDesktopApp {
         self.sync_permission_rules(store);
     }
 
+    fn sync_command_isolation(&self, store: Store<WorkbenchStore>) {
+        let prefs = self.harness_read().command_isolation();
+        let settings = store.settings();
+        settings.isolation_enabled().set(prefs.enabled);
+        settings
+            .isolation_network_allowed()
+            .set(prefs.network_allowed);
+        settings.draft_isolation_writable_paths().set(
+            prefs
+                .writable_paths
+                .iter()
+                .map(|path| path.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        settings
+            .isolation_support()
+            .set(Some(lilia_harness::isolation_support()));
+    }
+
+    pub(in crate::app) fn update_command_isolation(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        change: impl FnOnce(&mut lilia_harness::CommandIsolationPrefs),
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let mut prefs = self.harness_read().command_isolation();
+        change(&mut prefs);
+        let saved = self.harness_read().set_command_isolation(prefs);
+        if saved.is_ok() {
+            self.sync_command_isolation(store);
+        }
+        cx.flush_reactive()?;
+        Ok(saved?)
+    }
+
     pub(in crate::app) fn sync_permission_rules(&self, store: Store<WorkbenchStore>) {
+        self.sync_command_isolation(store);
         let rows: Vec<PermissionRuleRow> = self
             .harness_read()
             .list_permission_rules()
@@ -1668,6 +1724,11 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let spec = self.harness_write().activate_custom_profile(name)?;
+        let task_id = store.shell().active_task_id().get_untracked();
+        if let Ok(task) = TaskId::new(&task_id) {
+            self.harness_read().set_task_mode_override(&task, None)?;
+            self.sync_session_state(store, &task_id);
+        }
         store
             .conversation()
             .composer()

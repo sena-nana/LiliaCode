@@ -1,4 +1,6 @@
+pub mod attention;
 pub mod conversation;
+pub mod overlay;
 pub mod settings;
 pub mod shell;
 pub mod tools;
@@ -12,7 +14,9 @@ use nana_ui::runtime::view::{Store, StorePath};
 
 use crate::timeline::timeline_entries_from_harness;
 
+pub use attention::*;
 pub use conversation::*;
+pub use overlay::*;
 pub use settings::*;
 pub use shell::*;
 pub use tools::*;
@@ -265,6 +269,16 @@ pub fn has_blocking_interaction(store: Store<WorkbenchStore>) -> bool {
         || !interactions.pending_plan_reviews().get().is_empty()
         || !interactions.pending_ask_users().get().is_empty()
         || !store.settings().mcp_elicitations().get().is_empty()
+        || {
+            let active = store.shell().active_task_id().get();
+            store
+                .conversation()
+                .session()
+                .subagent_approvals()
+                .get()
+                .iter()
+                .any(|row| row.task_id == active)
+        }
 }
 
 pub fn has_blocking_interaction_untracked(store: Store<WorkbenchStore>) -> bool {
@@ -280,4 +294,14 @@ pub fn has_blocking_interaction_untracked(store: Store<WorkbenchStore>) -> bool 
             .mcp_elicitations()
             .get_untracked()
             .is_empty()
+        || {
+            let active = store.shell().active_task_id().get_untracked();
+            store
+                .conversation()
+                .session()
+                .subagent_approvals()
+                .get_untracked()
+                .iter()
+                .any(|row| row.task_id == active)
+        }
 }

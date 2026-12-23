@@ -10,15 +10,16 @@ use lilia_plugin_workspace::{WorkspaceError, WorkspaceSandbox};
 use serde::{Deserialize, Serialize};
 
 use crate::env::filtered_environment;
+use crate::isolation::isolated_command;
 use crate::{
-    DEFAULT_TIMEOUT_MS, TerminalError, TerminalExecOutput, TerminalExecRequest,
+    CommandIsolation, DEFAULT_TIMEOUT_MS, TerminalError, TerminalExecOutput, TerminalExecRequest,
     TerminalPluginConfig,
 };
 
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TERMINATED_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
-const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(1_000);
-const PIPE_READ_CHUNK_BYTES: usize = 4 * 1024;
+pub(crate) const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(1_000);
+pub(crate) const PIPE_READ_CHUNK_BYTES: usize = 4 * 1024;
 
 /// Output stream identifier for incremental terminal chunks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,9 +72,57 @@ pub fn run_sandboxed_command(
     run_sandboxed_command_streaming(sandbox, config, request, &cancel, |_| {})
 }
 
+/// A command spawned as the root of its own OS process tree, with piped output.
+pub(crate) struct SpawnedCommand {
+    pub(crate) child: Child,
+    pub(crate) process_tree: ProcessTreeGuard,
+    pub(crate) cwd: PathBuf,
+}
+
+pub(crate) fn spawn_sandboxed_command(
+    sandbox: &WorkspaceSandbox,
+    config: &TerminalPluginConfig,
+    request: &TerminalExecRequest,
+    isolation: &CommandIsolation,
+    stdin: Stdio,
+) -> Result<SpawnedCommand, TerminalError> {
+    validate_exec_inputs(sandbox, config, request)?;
+    let cwd = resolve_working_directory(sandbox, request.cwd.as_deref())?;
+    let env = filtered_environment();
+    let mut command = match isolation {
+        CommandIsolation::Off => build_exec_command(&request.program, &request.args, &cwd, &env)?,
+        CommandIsolation::On(settings) => isolated_command(
+            sandbox.root(),
+            &cwd,
+            &request.program,
+            &request.args,
+            settings,
+        )?,
+    };
+    command
+        .current_dir(&cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_process_tree_spawn(&mut command);
+    let child = command.spawn().map_err(|source| TerminalError::Spawn {
+        program: request.program.clone(),
+        source,
+    })?;
+    let process_tree = ProcessTreeGuard::attach(&child)?;
+    Ok(SpawnedCommand {
+        child,
+        process_tree,
+        cwd,
+    })
+}
+
 /// Executes a direct program + args command inside `sandbox`, streaming incremental UTF-8
 /// [`TerminalStreamChunk`]s to `on_chunk` as bytes arrive, isolating the process tree via a
 /// Win32 JobObject (or Unix process group), and supporting immediate cancellation via `cancel`.
+/// The isolation policy is the one `config` resolves for a command without a session.
 pub fn run_sandboxed_command_streaming<F>(
     sandbox: &WorkspaceSandbox,
     config: &TerminalPluginConfig,
@@ -84,9 +133,21 @@ pub fn run_sandboxed_command_streaming<F>(
 where
     F: FnMut(TerminalStreamChunk) + Send + 'static,
 {
-    validate_exec_inputs(sandbox, config, request)?;
-    let resolved_cwd = resolve_working_directory(sandbox, request.cwd.as_deref())?;
+    let isolation = config.isolation_for(None);
+    run_isolated_command_streaming(sandbox, config, request, &isolation, cancel, on_chunk)
+}
 
+pub(crate) fn run_isolated_command_streaming<F>(
+    sandbox: &WorkspaceSandbox,
+    config: &TerminalPluginConfig,
+    request: &TerminalExecRequest,
+    isolation: &CommandIsolation,
+    cancel: &TerminalCancelToken,
+    on_chunk: F,
+) -> Result<TerminalExecOutput, TerminalError>
+where
+    F: FnMut(TerminalStreamChunk) + Send + 'static,
+{
     let timeout_ms = request
         .timeout_ms
         .unwrap_or_else(|| DEFAULT_TIMEOUT_MS.min(config.max_timeout_ms))
@@ -109,26 +170,12 @@ where
         });
     }
 
-    let env = filtered_environment();
     let deadline = start + Duration::from_millis(timeout_ms);
-
-    let mut command = build_exec_command(&request.program, &request.args, &resolved_cwd, &env)?;
-    command
-        .current_dir(&resolved_cwd)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    configure_process_tree_spawn(&mut command);
-
-    let mut child = command.spawn().map_err(|source| TerminalError::Spawn {
-        program: request.program.clone(),
-        source,
-    })?;
-
-    let mut process_tree = ProcessTreeGuard::attach(&child)?;
+    let SpawnedCommand {
+        mut child,
+        mut process_tree,
+        ..
+    } = spawn_sandboxed_command(sandbox, config, request, isolation, Stdio::null())?;
 
     let remaining_stream_budget = Arc::new(AtomicUsize::new(max_output_bytes));
     let truncated = Arc::new(AtomicBool::new(false));
@@ -337,7 +384,10 @@ impl StreamCapture {
                 self.push_tail(&overflow, tail_cap);
             }
         }
-        self.push_tail(bytes, tail_cap);
+        let room = head_cap.saturating_sub(self.head.len()).min(bytes.len());
+        let (head_part, tail_part) = bytes.split_at(room);
+        self.head.extend_from_slice(head_part);
+        self.push_tail(tail_part, tail_cap);
     }
 
     fn push_tail(&mut self, bytes: &[u8], tail_cap: usize) {

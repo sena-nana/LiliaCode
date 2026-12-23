@@ -191,6 +191,36 @@ impl ActiveSkillToolPolicy {
     }
 }
 
+/// Directories searched for skills, from lowest to highest precedence for equal names.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SkillRoots<'a> {
+    /// User profile directory holding `.claude/skills`; only read, never written.
+    pub user_home: Option<&'a Path>,
+    pub lilia_home: Option<&'a Path>,
+    pub workspace_root: Option<&'a Path>,
+}
+
+impl SkillRoots<'_> {
+    fn user_dir(&self) -> Option<PathBuf> {
+        self.user_home
+            .map(|home| home.join(".claude").join("skills"))
+    }
+
+    fn global_dir(&self) -> Option<PathBuf> {
+        self.lilia_home.map(|home| home.join("skills"))
+    }
+
+    fn workspace_dirs(&self) -> Vec<PathBuf> {
+        self.workspace_root
+            .map(|root| {
+                [".claude", ".lilia", ".agents"]
+                    .map(|dir| root.join(dir).join("skills"))
+                    .to_vec()
+            })
+            .unwrap_or_default()
+    }
+}
+
 /// Combined skill discovery output including active registry, full list (including disabled), and parse warnings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SkillDiscoveryReport {
@@ -288,7 +318,17 @@ impl SkillRegistry {
         lilia_home: Option<&Path>,
         workspace_root: Option<&Path>,
     ) -> Result<SkillDiscoveryReport, ExtensionsError> {
-        let disabled: std::collections::BTreeSet<String> = match lilia_home {
+        Self::discover_in(&SkillRoots {
+            lilia_home,
+            workspace_root,
+            ..SkillRoots::default()
+        })
+    }
+
+    /// [`Self::discover_with_report`] over explicit [`SkillRoots`], which may include the user's
+    /// `~/.claude/skills`. Skills found there report [`SkillScope::Global`].
+    pub fn discover_in(roots: &SkillRoots<'_>) -> Result<SkillDiscoveryReport, ExtensionsError> {
+        let disabled: std::collections::BTreeSet<String> = match roots.lilia_home {
             Some(home) => load_skills_config(home)?
                 .disabled_skills
                 .into_iter()
@@ -300,26 +340,37 @@ impl SkillRegistry {
         let mut by_name: BTreeMap<String, SkillDescriptor> = BTreeMap::new();
         let mut warnings = Vec::new();
 
-        if let Some(home) = lilia_home {
-            let global_root = home.join("skills");
-            let (found, mut root_warnings) = discover_under_root(&global_root, SkillScope::Global)?;
+        if let Some(user_root) = roots.user_dir() {
+            // Not managed by Lilia, so an unreadable directory must not hide the other skills.
+            match discover_under_root(&user_root, SkillScope::Global) {
+                Ok((found, mut root_warnings)) => {
+                    warnings.append(&mut root_warnings);
+                    for skill in found {
+                        by_name.insert(skill.name.to_ascii_lowercase(), skill);
+                    }
+                }
+                Err(err) => warnings.push(SkillParseWarning {
+                    path: user_root,
+                    scope: SkillScope::Global,
+                    reason: format!("failed to read skills directory: {err}"),
+                }),
+            }
+        }
+        let managed_roots = roots
+            .global_dir()
+            .map(|dir| (dir, SkillScope::Global))
+            .into_iter()
+            .chain(
+                roots
+                    .workspace_dirs()
+                    .into_iter()
+                    .map(|dir| (dir, SkillScope::Workspace)),
+            );
+        for (root, scope) in managed_roots {
+            let (found, mut root_warnings) = discover_under_root(&root, scope)?;
             warnings.append(&mut root_warnings);
             for skill in found {
                 by_name.insert(skill.name.to_ascii_lowercase(), skill);
-            }
-        }
-        if let Some(workspace) = workspace_root {
-            for rel_dir in [
-                workspace.join(".claude").join("skills"),
-                workspace.join(".lilia").join("skills"),
-                workspace.join(".agents").join("skills"),
-            ] {
-                let (found, mut root_warnings) =
-                    discover_under_root(&rel_dir, SkillScope::Workspace)?;
-                warnings.append(&mut root_warnings);
-                for skill in found {
-                    by_name.insert(skill.name.to_ascii_lowercase(), skill);
-                }
             }
         }
 
@@ -1394,6 +1445,20 @@ impl SkillDirectoryWatcher {
     where
         F: Fn() + Send + Sync + 'static,
     {
+        Self::watch_roots(
+            &SkillRoots {
+                lilia_home,
+                workspace_root,
+                ..SkillRoots::default()
+            },
+            on_change,
+        )
+    }
+
+    pub fn watch_roots<F>(roots: &SkillRoots<'_>, on_change: F) -> Result<Self, ExtensionsError>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res
                 && matches!(
@@ -1408,16 +1473,12 @@ impl SkillDirectoryWatcher {
             path: PathBuf::from("skills"),
             reason: format!("failed initializing skill watcher: {err}"),
         })?;
-        let mut roots = Vec::new();
-        if let Some(home) = lilia_home {
-            roots.push(home.join("skills"));
-        }
-        if let Some(ws) = workspace_root {
-            roots.push(ws.join(".claude").join("skills"));
-            roots.push(ws.join(".lilia").join("skills"));
-            roots.push(ws.join(".agents").join("skills"));
-        }
-        for root in roots {
+        let directories = roots
+            .user_dir()
+            .into_iter()
+            .chain(roots.global_dir())
+            .chain(roots.workspace_dirs());
+        for root in directories {
             if root.exists() {
                 let _ = watcher.watch(&root, RecursiveMode::Recursive);
             }
@@ -1431,6 +1492,8 @@ impl SkillDirectoryWatcher {
 pub struct SkillsContextConfig {
     pub lilia_home: Option<PathBuf>,
     pub workspace_root: Option<PathBuf>,
+    /// User profile directory whose `.claude/skills` joins discovery; unset means it is not read.
+    pub user_home: Option<PathBuf>,
     pub max_summary_bytes: usize,
     resolver: Option<Arc<dyn WorkspaceResolver>>,
     on_skill_loaded: Option<SkillLoadedCallback>,
@@ -1442,6 +1505,7 @@ impl std::fmt::Debug for SkillsContextConfig {
         f.debug_struct("SkillsContextConfig")
             .field("lilia_home", &self.lilia_home)
             .field("workspace_root", &self.workspace_root)
+            .field("user_home", &self.user_home)
             .field("max_summary_bytes", &self.max_summary_bytes)
             .field("has_resolver", &self.resolver.is_some())
             .field("has_active_skills_resolver", &self.active_skills_resolver.is_some())
@@ -1454,11 +1518,17 @@ impl SkillsContextConfig {
         Self {
             lilia_home,
             workspace_root,
+            user_home: None,
             max_summary_bytes: DEFAULT_MAX_SKILLS_SUMMARY_BYTES,
             resolver: None,
             on_skill_loaded: None,
             active_skills_resolver: None,
         }
+    }
+
+    pub fn with_user_home(mut self, user_home: impl Into<PathBuf>) -> Self {
+        self.user_home = Some(user_home.into());
+        self
     }
 
     pub fn with_resolver(mut self, resolver: Arc<dyn WorkspaceResolver>) -> Self {
@@ -1479,6 +1549,16 @@ impl SkillsContextConfig {
     pub fn with_max_summary_bytes(mut self, max_summary_bytes: usize) -> Self {
         self.max_summary_bytes = max_summary_bytes;
         self
+    }
+
+    fn discover(&self, session_id: Option<&str>) -> Result<SkillRegistry, ExtensionsError> {
+        let workspace_root = self.resolve_workspace_root(session_id);
+        let report = SkillRegistry::discover_in(&SkillRoots {
+            user_home: self.user_home.as_deref(),
+            lilia_home: self.lilia_home.as_deref(),
+            workspace_root: workspace_root.as_deref(),
+        })?;
+        Ok(report.registry)
     }
 
     fn resolve_workspace_root(&self, session_id: Option<&str>) -> Option<PathBuf> {
@@ -1583,12 +1663,10 @@ impl SkillsToolRunner {
                 )
             })?;
         let lookup_name = raw_name.strip_prefix('/').unwrap_or(raw_name);
-        let workspace_root = self
+        let registry = self
             .config
-            .resolve_workspace_root(request.session_id.as_deref());
-        let registry =
-            SkillRegistry::discover(self.config.lilia_home.as_deref(), workspace_root.as_deref())
-                .map_err(|err| {
+            .discover(request.session_id.as_deref())
+            .map_err(|err| {
                 runtime_failure(
                     SKILLS_PLUGIN_ID,
                     &task.task_id,
@@ -1795,8 +1873,8 @@ fn run_skills_context_task(
         ));
     }
 
-    let workspace_root = config.resolve_workspace_root(Some(&request.session_id));
-    let registry = SkillRegistry::discover(config.lilia_home.as_deref(), workspace_root.as_deref())
+    let registry = config
+        .discover(Some(&request.session_id))
         .map_err(|err| {
             runtime_failure(
                 plugin_id,
@@ -2069,5 +2147,55 @@ mod tests {
             .expect("discovery should tolerate bad skill");
         assert_eq!(reg.skills.len(), 1);
         assert_eq!(reg.skills[0].name, "good-skill");
+    }
+
+    #[test]
+    fn user_claude_skills_are_discovered_with_lowest_precedence_and_watched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (user, lilia, workspace) = (
+            dir.path().join("user"),
+            dir.path().join("lilia"),
+            dir.path().join("workspace"),
+        );
+        let write = |root: &Path, name: &str, origin: &str| {
+            let skill = root.join("skills").join(name);
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(
+                skill.join(SKILL_FILE_NAME),
+                format!("---\nname: {name}\ndescription: {origin}\n---\nBody.\n"),
+            )
+            .unwrap();
+        };
+        for name in ["only-user", "in-lilia", "in-workspace"] {
+            write(&user.join(".claude"), name, "user");
+        }
+        write(&lilia, "in-lilia", "lilia");
+        write(&workspace.join(".claude"), "in-workspace", "workspace");
+
+        let roots = SkillRoots {
+            user_home: Some(&user),
+            lilia_home: Some(&lilia),
+            workspace_root: Some(&workspace),
+        };
+        let registry = SkillRegistry::discover_in(&roots).unwrap().registry;
+        let origin = |name: &str| registry.get(name).unwrap().description.clone();
+        assert_eq!(origin("only-user"), "user");
+        assert_eq!(origin("in-lilia"), "lilia");
+        assert_eq!(origin("in-workspace"), "workspace");
+        assert!(
+            SkillRegistry::discover(Some(&lilia), Some(&workspace))
+                .unwrap()
+                .get("only-user")
+                .is_none()
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _watcher = SkillDirectoryWatcher::watch_roots(&roots, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        write(&user.join(".claude"), "added-later", "user");
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("change under the user skills directory is reported");
     }
 }

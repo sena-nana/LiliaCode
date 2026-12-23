@@ -6,8 +6,13 @@ pub mod compact;
 pub mod context_cache;
 pub mod domain_views;
 pub mod engine;
+mod gemini;
 pub mod memory_service;
+mod command_isolation;
+pub mod eval;
+mod extension_sources;
 pub mod mode;
+mod model_middleware;
 pub mod permission_mode;
 pub mod plan_mode;
 pub mod pricing;
@@ -19,9 +24,11 @@ pub mod remote_bridge;
 pub mod runtime;
 pub mod session_store;
 pub mod subagent;
+mod subagent_approval;
 pub mod task_bridge;
 pub mod terminal;
 pub mod timeline_projection;
+pub mod todo;
 pub mod trajectory;
 pub mod usage_stats;
 
@@ -98,7 +105,7 @@ pub use lilia_plugin_creator::{
 };
 pub use lilia_plugin_extensions::{
     DEFAULT_HOOK_TIMEOUT_MS, ExtensionsError, HookCommandDecision, HookConfigStore,
-    HookDecisionKind, HookDryRunResult, HookEngine, HookEvent, HookExecutionOutcome,
+    HookDecisionKind, HookDryRunResult, HookEngine, HookEvent, HookExecutionOutcome, HookHandler,
     HookMatcherKind, HookPayload, HookRule, HookScope, SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
     SKILLS_CONTEXT_PROVIDER_ID, SkillDescriptor, SkillDiscoveryReport, SkillParseWarning,
     SkillRegistry, SkillScope, SkillsConfig, SlashSkillInvocation, create_global_skill,
@@ -194,7 +201,8 @@ pub use provider_config::{
     CREDENTIAL_SERVICE, DetectedEnvProvider, DiscoveredProviderModel, KeychainCredentialBroker,
     LiliaModelLimits, LiliaProviderPreset, LiliaProviderProfile, PROVIDERS_FILE_NAME,
     ProviderConnectionTestResult, builtin_provider_presets, default_credential_key_for_provider,
-    delete_provider_profile, delete_provider_secret, detect_env_providers, has_provider_credential,
+    delete_provider_profile, delete_provider_secret, detect_env_providers, env_provider_config,
+    has_provider_credential,
     is_local_keyless_endpoint, list_provider_models, list_provider_models_with_metadata,
     load_provider_profiles, parse_discovered_models_response_json, parse_models_response_json,
     profile_to_provider_config, providers_file_path, rename_provider_profile,
@@ -219,8 +227,15 @@ pub use subagent::{
     SubagentWorktreeDiff, SubagentWorktreeMergeResult, discover_custom_agents,
     intersect_delegation_policy, project_subagent_tree,
 };
+pub use command_isolation::CommandIsolationPrefs;
+pub use lilia_plugin_terminal::{
+    AgentProcessManager, IsolationSupport, IsolationUnavailableReason, ProcessInfo,
+    isolation_support,
+};
+pub use subagent_approval::{PendingSubagentApproval, SubagentApprovalQueue};
 pub use task_bridge::{
-    LiliaTaskBridge, PreparedTaskTurn, TaskAccessState, TaskReadOnlyReason,
+    DEFAULT_TASK_TITLE, LiliaTaskBridge, PreparedTaskTurn, TaskAccessState, TaskReadOnlyReason,
+    is_default_task_title,
 };
 pub use terminal::{
     DEFAULT_TERMINAL_SCROLLBACK_ROWS, LiliaPtyTerminalService, TerminalEmulator,
@@ -231,6 +246,7 @@ pub use timeline_projection::{
     TimelineDisplayPayload, TimelineRecalledMemory, TimelineRole, TimelineStepKind, TimelineTone,
     project_trajectory_to_timeline_events,
 };
+pub use todo::{TODO_WRITE_TOOL_NAME, TodoItem, TodoStatus};
 pub use trajectory::{LiliaTrajectoryView, RecalledMemoryRef, pending_approvals_from_events};
 pub use usage_stats::{
     DEFAULT_USAGE_HEATMAP_WEEKS, GlobalUsageStats, ModelUsageStats, UsageHeatmapDay,

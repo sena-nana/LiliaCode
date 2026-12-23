@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use nana_ui::runtime::view::Store;
 
-use super::usage::GlobalUsageOverview;
 use crate::timeline::TimelineEntryRow;
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -19,7 +18,6 @@ pub struct TimelineStore {
     pub telemetry_auto_compact_threshold: u64,
     pub telemetry_context_percent: Option<u16>,
     pub telemetry_cost_label: String,
-    pub global_usage: GlobalUsageOverview,
 }
 
 impl TimelineStore {
@@ -37,7 +35,6 @@ impl TimelineStore {
             telemetry_auto_compact_threshold: 0,
             telemetry_context_percent: None,
             telemetry_cost_label: String::from("$0.00"),
-            global_usage: GlobalUsageOverview::empty_grid_now(),
         }
     }
 }

@@ -1,25 +1,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use nana_ui::icons_tabler as tabler;
+use nana_ui::CardKind;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, Store, StoreList, StorePath, dynamic, segmented_option, signal, when, widget,
+    AnyView, IntoView, Store, StorePath, dynamic, segmented_option, signal, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, CalendarHeatmap, CalendarHeatmapDatum, CalendarHeatmapOptions,
+    AlignSpec, CalendarHeatmap, CalendarHeatmapDatum, CalendarHeatmapOptions,
     CalendarLevelStrategy, Card, ControlSize, EmptyState, FlexDirection, JustifySpec, LengthSpec,
     Progress, SegmentedControl, SelectionChrome, SemanticColorRole, Stack, Text,
 };
 use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, TypeRole};
-use nana_ui::{ButtonKind, CardKind};
 
-use crate::messages::{DesktopMessage, SettingsMsg};
-use crate::panels::horizontal_scroll_strip;
 use crate::panels::status_bar::format_compact_tokens;
 use crate::store::{
-    ConversationStoreStoreFields, DetectedEnvProviderRowStoreFields, GlobalUsageOverview,
-    ModelUsageRow, SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields,
-    TimelineStoreStoreFields, UsageRangeOverview, WorkbenchStore, WorkbenchStoreStoreFields,
+    GlobalUsageOverview, ModelUsageRow, SettingsStoreStoreFields, UsageRangeOverview,
+    WorkbenchStore, WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -318,8 +314,8 @@ fn build_models_body(range: &UsageRangeOverview) -> AnyView {
     .into_any()
 }
 
-fn build_usage_card(store: Store<WorkbenchStore>) -> impl IntoView {
-    let conv = store.conversation();
+pub(super) fn build_usage_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let settings = store.settings();
     let active_tab = signal("overview");
     let active_range = signal(0u32);
 
@@ -386,7 +382,7 @@ fn build_usage_card(store: Store<WorkbenchStore>) -> impl IntoView {
     let body = dynamic(
         move || {
             (
-                conv.timeline().global_usage().get(),
+                settings.global_usage().get(),
                 active_tab.get(),
                 active_range.get(),
             )
@@ -423,98 +419,4 @@ fn build_usage_card(store: Store<WorkbenchStore>) -> impl IntoView {
         widget(card).children((header_bar, body)),
         target_ids::USAGE_OVERVIEW_CARD,
     )
-}
-
-pub(super) fn build_welcome_header(store: Store<WorkbenchStore>) -> impl IntoView {
-    let shell = store.shell();
-    let settings = store.settings();
-
-    let init_hint = when(
-        move || !shell.providers_initialized().get(),
-        move || {
-            widget(
-                Text::new("正在初始化模型服务...")
-                    .role(TypeRole::Meta)
-                    .color(SemanticColorRole::Muted)
-                    .nowrap(true),
-            )
-        },
-    );
-
-    let onboarding_strip = when(
-        move || shell.providers_initialized().get() && !settings.provider_ready().get(),
-        move || {
-            let configure_btn = bind_target(
-                widget(
-                    Button::new("配置模型服务")
-                        .kind(ButtonKind::Subtle)
-                        .size(ControlSize::Small)
-                        .icon(tabler::KEY),
-                )
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(DesktopMessage::from(
-                        SettingsMsg::SelectSettingsSection(SettingsSection::Providers),
-                    ));
-                }),
-                target_ids::WELCOME_CONFIGURE_PROVIDER,
-            );
-
-            let env_chips = when(
-                move || !settings.detected_env_providers().is_empty(),
-                move || {
-                    settings
-                        .detected_env_providers()
-                        .keyed(|row| row.env_var.clone())
-                        .each(|row| {
-                            let env_var = row.env_var().get_untracked();
-                            let label = row.label().get_untracked();
-                            let target = target_ids::welcome_env_import_target_id(&env_var);
-                            bind_target(
-                                widget(
-                                    Button::new(format!("一键导入 {label} ({env_var})"))
-                                        .kind(ButtonKind::Subtle)
-                                        .size(ControlSize::Small)
-                                        .icon(tabler::SPARKLES),
-                                )
-                                .on_cx(
-                                    move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            SettingsMsg::ImportEnvProvider(env_var.clone()),
-                                        ));
-                                    },
-                                ),
-                                target,
-                            )
-                        })
-                        .container(widget(
-                            Stack::row(0.0)
-                                .gap_step(SpacingStep::Xs)
-                                .justify(JustifySpec::Start),
-                        ))
-                },
-            );
-
-            widget(horizontal_scroll_strip("快速配置操作")).children(
-                widget(
-                    Stack::row(0.0)
-                        .gap_step(SpacingStep::Xs)
-                        .align(AlignSpec::Center)
-                        .justify(JustifySpec::Start),
-                )
-                .children((configure_btn, env_chips)),
-            )
-        },
-    );
-
-    bind_target(
-        widget(
-            Stack::column(0.0)
-                .gap_step(SpacingStep::Md)
-                .align(AlignSpec::Start)
-                .width(LengthSpec::Percent(100.0))
-                .min_width(LengthSpec::Px(0.0)),
-        ),
-        target_ids::TIMELINE,
-    )
-    .children((build_usage_card(store), init_hint, onboarding_strip))
 }

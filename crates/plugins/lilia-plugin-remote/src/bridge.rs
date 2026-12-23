@@ -5,12 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::TlsAcceptor;
 use url::form_urlencoded;
 
+use crate::discovery::LanAnnouncer;
 use crate::manager::RemoteControlManager;
 use crate::protocol::{
     BridgePublicStatus, DEFAULT_SSE_HEARTBEAT_MS, HEADER_AUTHORIZATION, HEADER_DEVICE_ID,
@@ -32,8 +34,10 @@ pub const DEFAULT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 /// Default grace window for draining active connections on `RemoteBridgeHandle::shutdown`.
 pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// First byte of every TLS connection (`ContentType::handshake`); never valid in an HTTP method.
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 
-/// Configuration options for the local remote-control HTTP/SSE bridge.
+/// Configuration options for the local remote-control HTTP(S)/SSE bridge.
 #[derive(Clone, Debug)]
 pub struct RemoteBridgeConfig {
     pub sse_heartbeat_interval: Duration,
@@ -41,10 +45,11 @@ pub struct RemoteBridgeConfig {
     pub dispatch_rate_limit_per_window: usize,
     pub rate_limit_window: Duration,
     pub shutdown_drain_timeout: Duration,
-    /// When `true`, refuses non-loopback HTTP binds unless `behind_tls_proxy` is enabled.
-    pub require_tls_for_lan: bool,
-    /// Explicitly indicates TLS is terminated by a reverse proxy/tunnel in front of the bridge.
+    /// Indicates TLS is terminated by a reverse proxy/tunnel in front of the bridge, so the
+    /// bridge itself serves plaintext only.
     pub behind_tls_proxy: bool,
+    /// Announces the bridge over mDNS while it is bound to a non-loopback address.
+    pub announce_on_lan: bool,
 }
 
 impl Default for RemoteBridgeConfig {
@@ -55,8 +60,8 @@ impl Default for RemoteBridgeConfig {
             dispatch_rate_limit_per_window: DEFAULT_DISPATCH_RATE_LIMIT_PER_MIN,
             rate_limit_window: DEFAULT_RATE_LIMIT_WINDOW,
             shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-            require_tls_for_lan: false,
             behind_tls_proxy: false,
+            announce_on_lan: true,
         }
     }
 }
@@ -122,6 +127,22 @@ pub fn detect_lan_ipv4() -> Option<std::net::Ipv4Addr> {
         IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
         _ => None,
     }
+}
+
+/// Returns the base URL a bridge bound to `addr` hands to clients: `https` once it is reachable
+/// from the LAN, with an unspecified address resolved via [`detect_lan_ipv4`].
+pub fn advertised_bridge_url(addr: SocketAddr) -> String {
+    let scheme = if addr.ip().is_loopback() {
+        "http"
+    } else {
+        "https"
+    };
+    let ip = if addr.ip().is_unspecified() {
+        IpAddr::V4(detect_lan_ipv4().unwrap_or(std::net::Ipv4Addr::LOCALHOST))
+    } else {
+        addr.ip()
+    };
+    format!("{scheme}://{}", SocketAddr::new(ip, addr.port()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -216,9 +237,11 @@ impl SlidingWindowRateLimiter {
 /// Running local HTTP/1.1 JSON + SSE bridge handle.
 pub struct RemoteBridgeHandle {
     local_addr: SocketAddr,
+    behind_tls_proxy: bool,
     shutdown_tx: watch::Sender<bool>,
     active_connections: Arc<AtomicUsize>,
     task: Option<JoinHandle<()>>,
+    announcer: Option<JoinHandle<()>>,
 }
 
 impl RemoteBridgeHandle {
@@ -227,18 +250,13 @@ impl RemoteBridgeHandle {
         self.local_addr
     }
 
-    /// Returns the canonical HTTP base URL (`http://<ip>:<port>`) for pairing.
+    /// Returns the base URL for pairing, see [`advertised_bridge_url`].
     pub fn bridge_url(&self) -> String {
-        format!("http://{}", self.local_addr)
-    }
-
-    /// Returns a LAN-routable HTTP base URL (resolving `0.0.0.0` via [`detect_lan_ipv4`]).
-    pub fn lan_bridge_url(&self) -> String {
-        if self.local_addr.ip().is_unspecified() {
-            let ip = detect_lan_ipv4().unwrap_or(std::net::Ipv4Addr::LOCALHOST);
-            format!("http://{ip}:{}", self.local_addr.port())
+        let url = advertised_bridge_url(self.local_addr);
+        if self.behind_tls_proxy {
+            url.replacen("https://", "http://", 1)
         } else {
-            self.bridge_url()
+            url
         }
     }
 
@@ -250,6 +268,9 @@ impl RemoteBridgeHandle {
     /// Signals the accept loop and active SSE streams to stop and drains in-flight connections.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
+        if let Some(announcer) = self.announcer.take() {
+            let _ = announcer.await;
+        }
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
@@ -281,11 +302,11 @@ pub async fn start_bridge_with_config(
     handler: Arc<dyn RemoteCommandHandler>,
     config: RemoteBridgeConfig,
 ) -> Result<RemoteBridgeHandle, RemoteError> {
-    if config.require_tls_for_lan && !config.behind_tls_proxy && !addr.ip().is_loopback() {
-        return Err(RemoteError::invalid_request(format!(
-            "refusing unencrypted LAN remote bridge on `{addr}` when `require_tls_for_lan` is set without `behind_tls_proxy`"
-        )));
-    }
+    let tls = if config.behind_tls_proxy {
+        None
+    } else {
+        Some(manager.tls_identity()?)
+    };
     handler.on_bridge_attached(&manager);
 
     let listener = TcpListener::bind(addr)
@@ -295,6 +316,20 @@ pub async fn start_bridge_with_config(
         .local_addr()
         .map_err(|err| RemoteError::internal(format!("failed to read bridge local_addr: {err}")))?;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let announcer = match &tls {
+        Some(identity) if config.announce_on_lan && !local_addr.ip().is_loopback() => {
+            LanAnnouncer::new(local_addr.ip(), local_addr.port(), identity.fingerprint())
+                .ok()
+                .map(|announcer| {
+                    tokio::spawn(
+                        announcer.run(manager.subscribe_announced_name(), shutdown_rx.clone()),
+                    )
+                })
+        }
+        _ => None,
+    };
+    let tls_acceptor = tls.map(|identity| TlsAcceptor::from(identity.server_config()));
+    let behind_tls_proxy = config.behind_tls_proxy;
     let rate_limiter = Arc::new(SlidingWindowRateLimiter::new(&config));
     let active_connections = Arc::new(AtomicUsize::new(0));
     let task_active = Arc::clone(&active_connections);
@@ -318,6 +353,7 @@ pub async fn start_bridge_with_config(
                             let conn_shutdown = shutdown_rx.clone();
                             let conn_config = config.clone();
                             let conn_limiter = Arc::clone(&rate_limiter);
+                            let conn_tls = tls_acceptor.clone();
                             let conn_counter = Arc::clone(&task_active);
                             conn_counter.fetch_add(1, Ordering::AcqRel);
                             conns.spawn(async move {
@@ -328,14 +364,17 @@ pub async fn start_bridge_with_config(
                                     }
                                 }
                                 let _guard = ConnCounterGuard(conn_counter);
-                                handle_connection(
+                                accept_connection(
                                     stream,
-                                    peer.ip(),
-                                    mgr,
-                                    cmd_handler,
-                                    conn_config,
-                                    conn_limiter,
-                                    conn_shutdown,
+                                    conn_tls,
+                                    ConnectionContext {
+                                        peer_ip: peer.ip().to_canonical(),
+                                        manager: mgr,
+                                        handler: cmd_handler,
+                                        config: conn_config,
+                                        rate_limiter: conn_limiter,
+                                        shutdown_rx: conn_shutdown,
+                                    },
                                 )
                                 .await;
                             });
@@ -360,21 +399,78 @@ pub async fn start_bridge_with_config(
 
     Ok(RemoteBridgeHandle {
         local_addr,
+        behind_tls_proxy,
         shutdown_tx,
         active_connections,
         task: Some(task),
+        announcer,
     })
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
+struct ConnectionContext {
     peer_ip: IpAddr,
     manager: Arc<RemoteControlManager>,
     handler: Arc<dyn RemoteCommandHandler>,
     config: RemoteBridgeConfig,
     rate_limiter: Arc<SlidingWindowRateLimiter>,
     shutdown_rx: watch::Receiver<bool>,
+}
+
+/// Serves TLS and plaintext HTTP on the same port, so devices paired before TLS existed reach the
+/// bridge at the address they saved.
+async fn accept_connection(
+    mut stream: TcpStream,
+    tls: Option<TlsAcceptor>,
+    context: ConnectionContext,
 ) {
+    let mut first = [0u8; 1];
+    let peeked = tokio::time::timeout(DEFAULT_REQUEST_READ_TIMEOUT, stream.peek(&mut first)).await;
+    if !matches!(peeked, Ok(Ok(1..))) {
+        return;
+    }
+    if first[0] == TLS_HANDSHAKE_RECORD {
+        let Some(acceptor) = tls else { return };
+        if let Ok(Ok(stream)) =
+            tokio::time::timeout(DEFAULT_REQUEST_READ_TIMEOUT, acceptor.accept(stream)).await
+        {
+            handle_connection(stream, false, context).await;
+        }
+        return;
+    }
+
+    let exposed = !context.peer_ip.is_loopback() && !context.config.behind_tls_proxy;
+    if exposed && !context.manager.allows_plaintext_lan() {
+        // Read the request first: closing with unread data would reset the connection and lose
+        // the response.
+        let _ = read_http_request(&mut stream).await;
+        let (status, reason, body) = plaintext_refused();
+        let _ = write_json_response(&mut stream, status, reason, &body).await;
+        return;
+    }
+    handle_connection(stream, exposed, context).await;
+}
+
+fn plaintext_refused() -> (u16, &'static str, serde_json::Value) {
+    error_response(RemoteError::upgrade_required(
+        "这台电脑仅接受加密连接，请重新配对。",
+    ))
+}
+
+/// `exposed` marks plaintext traffic from the LAN, which may serve devices that are already
+/// paired but must never hand out new credentials.
+async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    exposed: bool,
+    context: ConnectionContext,
+) {
+    let ConnectionContext {
+        peer_ip,
+        manager,
+        handler,
+        config,
+        rate_limiter,
+        shutdown_rx,
+    } = context;
     let req = match read_http_request(&mut stream).await {
         Ok(req) => req,
         Err((status, reason, err)) => {
@@ -388,7 +484,11 @@ async fn handle_connection(
         return;
     }
 
-    let (status, reason, body) = route_request(req, peer_ip, manager, handler, rate_limiter).await;
+    let (status, reason, body) = if exposed && req.path == "/pair" {
+        plaintext_refused()
+    } else {
+        route_request(req, peer_ip, manager, handler, rate_limiter).await
+    };
     let _ = write_json_response(&mut stream, status, reason, &body).await;
 }
 
@@ -439,14 +539,14 @@ fn parse_bearer_token(header_value: &str) -> Option<String> {
     }
 }
 
-async fn read_http_request(
-    stream: &mut TcpStream,
+async fn read_http_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
 ) -> Result<ParsedHttpRequest, (u16, &'static str, RemoteError)> {
     read_http_request_with_timeout(stream, DEFAULT_REQUEST_READ_TIMEOUT).await
 }
 
-async fn read_http_request_with_timeout(
-    stream: &mut TcpStream,
+async fn read_http_request_with_timeout<S: AsyncRead + Unpin>(
+    stream: &mut S,
     timeout: Duration,
 ) -> Result<ParsedHttpRequest, (u16, &'static str, RemoteError)> {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -626,8 +726,8 @@ async fn read_http_request_with_timeout(
     })
 }
 
-async fn handle_sse_events(
-    mut stream: TcpStream,
+async fn handle_sse_events<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     req: ParsedHttpRequest,
     manager: Arc<RemoteControlManager>,
     config: RemoteBridgeConfig,
@@ -709,7 +809,7 @@ async fn handle_sse_events(
         return;
     }
 
-    let (mut read_half, mut write_half) = stream.into_split();
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
     let mut read_buf = [0u8; 64];
     let mut heartbeat =
         tokio::time::interval(config.sse_heartbeat_interval.max(Duration::from_millis(20)));
@@ -938,6 +1038,7 @@ fn error_response(err: RemoteError) -> (u16, &'static str, serde_json::Value) {
         "unauthorized" => (401, "Unauthorized"),
         "forbidden" => (403, "Forbidden"),
         "notFound" => (404, "Not Found"),
+        "upgradeRequired" => (426, "Upgrade Required"),
         "rateLimited" => (429, "Too Many Requests"),
         "unavailable" => (503, "Service Unavailable"),
         _ => (500, "Internal Server Error"),
@@ -945,8 +1046,8 @@ fn error_response(err: RemoteError) -> (u16, &'static str, serde_json::Value) {
     (status, reason, err.to_error_json())
 }
 
-async fn write_json_response(
-    stream: &mut TcpStream,
+async fn write_json_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     reason: &str,
     body: &serde_json::Value,
@@ -960,7 +1061,7 @@ async fn write_json_response(
     );
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(&payload).await?;
-    stream.flush().await
+    stream.shutdown().await
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -970,6 +1071,13 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unix_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
 
     #[tokio::test]
     async fn slowloris_stalled_request_times_out_with_408() {
@@ -1064,8 +1172,10 @@ mod tests {
             "request": { "type": "ping" }
         }))
         .unwrap();
+        let timestamp = unix_ms();
+        let signature = crate::sign_remote_request(&bearer, timestamp, &body);
         let req_bytes = format!(
-            "POST /dispatch HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST /dispatch HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\nX-Lilia-Timestamp: {timestamp}\r\nX-Lilia-Signature: {signature}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
 
@@ -1096,7 +1206,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tls_guard_blocks_unencrypted_lan_and_sse_parser_handles_events_and_reconnect() {
+    async fn sse_parser_handles_events_and_reconnect() {
         struct NoopHandler;
         impl RemoteCommandHandler for NoopHandler {
             fn handle(
@@ -1111,36 +1221,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let manager = Arc::new(RemoteControlManager::open_in_dir(dir.path()).unwrap());
         manager.set_host_enabled(true).unwrap();
-
-        let err = start_bridge_with_config(
-            SocketAddr::from(([0, 0, 0, 0], 0)),
-            Arc::clone(&manager),
-            Arc::new(NoopHandler),
-            RemoteBridgeConfig {
-                require_tls_for_lan: true,
-                behind_tls_proxy: false,
-                ..RemoteBridgeConfig::default()
-            },
-        )
-        .await
-        .err()
-        .expect("unencrypted 0.0.0.0 must be rejected when require_tls_for_lan is set");
-        assert!(err.to_string().contains("refusing unencrypted LAN remote bridge"));
-
-        let lan_handle = start_bridge_with_config(
-            SocketAddr::from(([0, 0, 0, 0], 0)),
-            Arc::clone(&manager),
-            Arc::new(NoopHandler),
-            RemoteBridgeConfig {
-                require_tls_for_lan: true,
-                behind_tls_proxy: true,
-                ..RemoteBridgeConfig::default()
-            },
-        )
-        .await
-        .expect("behind_tls_proxy allows 0.0.0.0 bind");
-        assert!(!lan_handle.lan_bridge_url().contains("0.0.0.0"));
-        lan_handle.shutdown().await;
 
         let handle = start_bridge(
             SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -1174,8 +1254,10 @@ mod tests {
         let _ev2 = manager.publish_event("turn.completed", Some("t1".into()), None, serde_json::json!({ "seq": 2 }));
 
         let mut stream = TcpStream::connect(addr).await.unwrap();
+        let timestamp = unix_ms();
+        let signature = crate::sign_remote_request(&bearer, timestamp, b"");
         let req = format!(
-            "GET /events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\nLast-Event-ID: {}\r\nConnection: keep-alive\r\n\r\n",
+            "GET /events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\nX-Lilia-Timestamp: {timestamp}\r\nX-Lilia-Signature: {signature}\r\nLast-Event-ID: {}\r\nConnection: keep-alive\r\n\r\n",
             ev1.id
         );
         stream.write_all(req.as_bytes()).await.unwrap();

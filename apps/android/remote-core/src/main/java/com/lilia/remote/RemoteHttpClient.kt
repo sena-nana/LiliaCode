@@ -7,7 +7,6 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
@@ -25,7 +24,7 @@ class RemoteHttpClient(
 
     suspend fun bridgeStatus(pc: SavedPc): Result<RemoteBridgeStatus> = withContext(Dispatchers.IO) {
         runCatching {
-            RemotePayloadParser.parseBridgeStatus(getJson("${bridgeUrl(pc)}/status"))
+            RemotePayloadParser.parseBridgeStatus(getJson("${bridgeUrl(pc)}/status", pc.certificateFingerprint))
         }
     }
 
@@ -43,7 +42,7 @@ class RemoteHttpClient(
                         .put("relayUrl", JSONObject.NULL)
                         .put("directAddresses", JSONArray()),
                 )
-            val response = postJson("${bridgeUrl(ticket)}/pair", body)
+            val response = postJson("${bridgeUrl(ticket)}/pair", body, ticket.certificateFingerprint)
             RemoteEnvelopeAdapter.throwIfError(response, "配对失败")
             val authToken = response.optString("authToken")
                 .ifBlank { response.optJSONObject("auth")?.optString("token").orEmpty() }
@@ -222,7 +221,7 @@ class RemoteHttpClient(
             } else {
                 "${bridgeUrl(pc)}/events?$query"
             }
-            val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+            val connection = PinnedBridgeTls.open(url, pc.certificateFingerprint).apply {
                 requestMethod = "GET"
                 connectTimeout = 5_000
                 readTimeout = readTimeoutMs
@@ -233,7 +232,7 @@ class RemoteHttpClient(
                 applyAuthHeaders(this, pc, "")
             }
             try {
-                val statusCode = connection.responseCode
+                val statusCode = PinnedBridgeTls.verifyingIdentity { connection.responseCode }
                 if (statusCode !in 200..299) {
                     val errorText = connection.errorStream?.let {
                         BufferedReader(it.reader(Charsets.UTF_8)).use { reader -> reader.readText() }
@@ -282,7 +281,7 @@ class RemoteHttpClient(
 
     private fun dispatch(pc: SavedPc, request: JSONObject): JSONObject {
         val envelope = RemoteEnvelopeAdapter.requestEnvelope(pc, repository.deviceEndpointId(), request)
-        val response = postJson("${bridgeUrl(pc)}/dispatch", envelope, pc)
+        val response = postJson("${bridgeUrl(pc)}/dispatch", envelope, pc.certificateFingerprint, pc)
         val payload = RemoteEnvelopeAdapter.payloadOrThrow(response)
         if (shouldMarkActivePcSeen(request, payload)) {
             repository.markActivePcSeen(pc)
@@ -398,9 +397,14 @@ class RemoteHttpClient(
         return payload.optBoolean("accepted")
     }
 
-    private fun postJson(url: String, body: JSONObject, authPc: SavedPc? = null): JSONObject {
+    private fun postJson(
+        url: String,
+        body: JSONObject,
+        certificateFingerprint: String,
+        authPc: SavedPc? = null,
+    ): JSONObject {
         val bodyText = body.toString()
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+        val connection = PinnedBridgeTls.open(url, certificateFingerprint).apply {
             requestMethod = "POST"
             connectTimeout = 5_000
             readTimeout = 30_000
@@ -410,11 +414,13 @@ class RemoteHttpClient(
                 applyAuthHeaders(this, authPc, bodyText)
             }
         }
-        OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
-            writer.write(bodyText)
-        }
         return try {
-            readJsonResponse(connection)
+            PinnedBridgeTls.verifyingIdentity {
+                OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
+                    writer.write(bodyText)
+                }
+                readJsonResponse(connection)
+            }
         } finally {
             connection.disconnect()
         }
@@ -449,14 +455,14 @@ class RemoteHttpClient(
         return "sha256=$hex"
     }
 
-    private fun getJson(url: String): JSONObject {
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+    private fun getJson(url: String, certificateFingerprint: String): JSONObject {
+        val connection = PinnedBridgeTls.open(url, certificateFingerprint).apply {
             requestMethod = "GET"
             connectTimeout = 5_000
             readTimeout = 10_000
         }
         return try {
-            readJsonResponse(connection)
+            PinnedBridgeTls.verifyingIdentity { readJsonResponse(connection) }
         } finally {
             connection.disconnect()
         }

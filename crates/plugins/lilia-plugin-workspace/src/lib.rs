@@ -1,4 +1,5 @@
 pub mod context;
+mod rule_imports;
 pub mod sandbox;
 pub mod tools;
 
@@ -38,6 +39,10 @@ pub struct WorkspacePluginConfig {
     pub max_agents_excerpt_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lilia_home: Option<PathBuf>,
+    /// User profile directory whose `.claude/CLAUDE.md` is added to the rules context.
+    /// Nothing under the user profile is read while this is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_home: Option<PathBuf>,
     #[serde(skip)]
     resolver: Option<Arc<dyn WorkspaceResolver>>,
 }
@@ -53,6 +58,7 @@ impl std::fmt::Debug for WorkspacePluginConfig {
             .field("max_context_entries", &self.max_context_entries)
             .field("max_agents_excerpt_bytes", &self.max_agents_excerpt_bytes)
             .field("lilia_home", &self.lilia_home)
+            .field("user_home", &self.user_home)
             .field("has_custom_resolver", &self.resolver.is_some())
             .finish()
     }
@@ -68,6 +74,7 @@ impl PartialEq for WorkspacePluginConfig {
             && self.max_context_entries == other.max_context_entries
             && self.max_agents_excerpt_bytes == other.max_agents_excerpt_bytes
             && self.lilia_home == other.lilia_home
+            && self.user_home == other.user_home
     }
 }
 
@@ -85,12 +92,18 @@ impl WorkspacePluginConfig {
             max_context_entries: 64,
             max_agents_excerpt_bytes: 12 * 1024,
             lilia_home: None,
+            user_home: None,
             resolver: None,
         }
     }
 
     pub fn with_lilia_home(mut self, lilia_home: impl Into<PathBuf>) -> Self {
         self.lilia_home = Some(lilia_home.into());
+        self
+    }
+
+    pub fn with_user_home(mut self, user_home: impl Into<PathBuf>) -> Self {
+        self.user_home = Some(user_home.into());
         self
     }
 
@@ -892,6 +905,67 @@ mod tests {
                 "workspace:lilia_rules_md"
             ]
         );
+    }
+
+    #[test]
+    fn user_claude_md_local_rules_and_imports_join_static_rules_in_precedence_order() {
+        let root = tempdir().expect("workspace");
+        let home = tempdir().expect("user home");
+        let lilia_home = tempdir().expect("lilia home");
+        fs::create_dir_all(home.path().join(".claude")).expect("user .claude");
+        fs::create_dir_all(root.path().join("docs")).expect("docs");
+        for (path, content) in [
+            (
+                home.path().join(".claude/CLAUDE.md"),
+                "user-rule\n@style.md @~/notes.md",
+            ),
+            (home.path().join(".claude/style.md"), "user-style"),
+            (home.path().join("notes.md"), "user-notes"),
+            (lilia_home.path().join("rules.md"), "lilia-rule"),
+            (root.path().join("AGENTS.md"), "agents-rule"),
+            (
+                root.path().join("CLAUDE.md"),
+                "@AGENTS.md\nclaude-rule @docs/build.md",
+            ),
+            (root.path().join("CLAUDE.local.md"), "local-rule"),
+            (root.path().join("docs/build.md"), "build-guide"),
+        ] {
+            fs::write(path, content).expect("write rule file");
+        }
+        let sandbox = WorkspaceSandbox::new(root.path()).expect("sandbox");
+        let config = WorkspacePluginConfig::new(root.path())
+            .with_lilia_home(lilia_home.path())
+            .with_user_home(home.path());
+        let items =
+            collect_static_rules_context_items(&sandbox, &config, "1").expect("collect rules");
+        let ids: Vec<&str> = items.iter().map(|item| item.item_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "workspace:user_claude_md",
+                "workspace:global_rules_md",
+                "workspace:agents_md",
+                "workspace:claude_md",
+                "workspace:claude_local_md",
+            ]
+        );
+        for expected in ["user-rule", "user-style", "user-notes"] {
+            assert!(items[0].summary.contains(expected), "missing {expected}");
+        }
+        assert_eq!(
+            items[0].priority,
+            mutsuki_agent_contracts::ContextPriority::Normal
+        );
+        assert!(items[3].summary.contains("build-guide"));
+        assert!(!items[3].summary.contains("agents-rule"));
+
+        let without_user = collect_static_rules_context_items(
+            &sandbox,
+            &WorkspacePluginConfig::new(root.path()).with_lilia_home(lilia_home.path()),
+            "1",
+        )
+        .expect("collect without user home");
+        assert_eq!(without_user.len(), items.len() - 1);
     }
 
     #[test]

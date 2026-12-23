@@ -18,11 +18,15 @@ pub const LEGACY_DESKTOP_DB_FILE: &str = "lilia.db";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiliaDataPaths {
     home: PathBuf,
+    user_home: Option<PathBuf>,
 }
 
 impl LiliaDataPaths {
     pub fn from_home(home: impl Into<PathBuf>) -> Self {
-        Self { home: home.into() }
+        Self {
+            home: home.into(),
+            user_home: None,
+        }
     }
 
     /// Resolve home from `LILIA_HOME`, else `~/.lilia`, else `./.lilia`.
@@ -31,16 +35,19 @@ impl LiliaDataPaths {
     }
 
     fn resolve_with_env(env_override: Option<&str>, user_home: Option<PathBuf>) -> Self {
-        if let Some(env_val) = env_override {
-            let trimmed = env_val.trim();
-            if !trimmed.is_empty() {
-                return Self::from_home(PathBuf::from(trimmed));
-            }
-        }
-        let home = user_home
-            .map(|d| d.join(".lilia"))
+        let home = env_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| user_home.as_ref().map(|dir| dir.join(".lilia")))
             .unwrap_or_else(|| PathBuf::from(".lilia"));
-        Self::from_home(home)
+        Self { home, user_home }
+    }
+
+    /// The user's profile directory, known only for paths from [`Self::resolve`]. An explicit
+    /// home stays self-contained.
+    pub fn user_home(&self) -> Option<&Path> {
+        self.user_home.as_deref()
     }
 
     pub fn home(&self) -> &Path {

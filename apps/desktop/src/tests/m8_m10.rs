@@ -628,7 +628,14 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
         )
         .expect("slash mode code");
     assert!(handled);
-    assert_eq!(app.harness().active_mode(), LiliaMode::Code);
+    assert!(
+        crate::store::effective_mode(
+            app.window_session(WindowId::PRIMARY)
+                .expect("session")
+                .store
+        )
+        .is_builtin(LiliaMode::Code)
+    );
 
     let cleared = app
         .execute_slash_command(WindowId::PRIMARY, document.context_mut(), None, "/clear")

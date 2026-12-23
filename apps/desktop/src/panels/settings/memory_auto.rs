@@ -17,7 +17,7 @@ use crate::panels::{nowrap_text, single_line_segmented, surface_item_card, trunc
 use crate::store::{
     AutomationItemRowStoreFields, AutomationRunRowStoreFields, MemoryItemRowStoreFields,
     SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields,
+    WorkbenchStoreStoreFields, parse_cost_limit_cents,
 };
 use crate::target_ids::{self, TargetRegistry, bind_target, bind_target_dynamic};
 
@@ -754,6 +754,26 @@ pub(super) fn build_automation_editor_body(store: Store<WorkbenchStore>) -> AnyV
             .into_any(),
             settings_row("目标项目").control(project_select).into_any(),
             settings_row("权限模式").control(permission_select).into_any(),
+            settings_row("单次运行费用上限（美元，可选）")
+                .stacked(true)
+                .error(move || {
+                    parse_cost_limit_cents(&settings.draft_automation_cost_limit().get())
+                        .is_err()
+                        .then(|| Arc::from("请输入大于 0 的金额"))
+                })
+                .control(bind_target(
+                    text_input()
+                        .placeholder("留空表示不限制，如 2.50")
+                        .model(settings.draft_automation_cost_limit())
+                        .bind(move |inp| {
+                            inp.invalid = parse_cost_limit_cents(
+                                &settings.draft_automation_cost_limit().get(),
+                            )
+                            .is_err();
+                        }),
+                    target_ids::SETTINGS_AUTOMATION_COST_LIMIT,
+                ))
+                .into_any(),
         ],
     )
 }

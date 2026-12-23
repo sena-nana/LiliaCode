@@ -365,6 +365,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
                 read_only: true,
                 inherit_conversation: false,
                 isolate_worktree: false,
+                ..Default::default()
             },
         )
         .expect("parallel spawn");
@@ -406,6 +407,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
                 read_only: true,
                 inherit_conversation: false,
                 isolate_worktree: false,
+                ..Default::default()
             },
         )
     });

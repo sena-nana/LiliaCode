@@ -173,16 +173,13 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
     )
     .expect("switch mode action");
     document.flush(viewport, &mut shaper).expect("layout flush");
-    assert_eq!(app.harness().active_mode(), LiliaMode::Code);
-    assert_eq!(
-        app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .conversation()
-            .composer()
-            .active_mode()
-            .get_untracked(),
-        "code"
+    assert!(
+        crate::store::effective_mode(
+            app.window_session(WindowId::PRIMARY)
+                .expect("session")
+                .store
+        )
+        .is_builtin(LiliaMode::Code)
     );
 
     drop(app);
@@ -2671,6 +2668,24 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
         .get_untracked();
     assert!(!first_task_id.is_empty());
 
+    // A session nobody has written in is reused instead of leaving another empty one behind.
+    app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &project_id)
+        .expect("new conversation while the current one is blank");
+    {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        assert_eq!(
+            session.store.shell().active_task_id().get_untracked(),
+            first_task_id
+        );
+        assert_eq!(session.store.shell().tasks().len(), 1);
+        session
+            .store
+            .conversation()
+            .composer()
+            .draft_prompt()
+            .set(String::from("还没发送的草稿"));
+    }
+
     app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &project_id)
         .expect("create second task in project");
     document.flush(viewport, &mut shaper).expect("layout flush");
@@ -2690,7 +2705,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
             .store
             .shell()
             .sidebar_search()
-            .set(String::from("任务"));
+            .set(String::from("新会话"));
     }
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
@@ -4919,15 +4934,13 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
         !app.is_command_palette_active(WindowId::PRIMARY, document.context())
             .expect("palette closed after execution")
     );
-    assert_eq!(
-        app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .conversation()
-            .composer()
-            .active_mode()
-            .get_untracked(),
-        "code"
+    assert!(
+        crate::store::effective_mode(
+            app.window_session(WindowId::PRIMARY)
+                .expect("session")
+                .store
+        )
+        .is_builtin(LiliaMode::Code)
     );
     assert_eq!(
         document.context().world().focused(doc_id),
@@ -6213,6 +6226,7 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
         cron_expr: None,
         timezone: None,
         permission_mode: None,
+        cost_limit_cents: None,
         project_id: None,
         task_id: None,
         enabled: false,
@@ -6235,6 +6249,7 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
         cron_expr: None,
         timezone: None,
         permission_mode: None,
+        cost_limit_cents: None,
         project_id: None,
         task_id: None,
         enabled: true,
@@ -7063,6 +7078,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         custom_headers: std::collections::BTreeMap::new(),
         context_window_override: None,
         model_limits: Default::default(),
+        ..Default::default()
     };
     runtime
         .save_provider_profile_with_secret(profile, None)
@@ -7600,15 +7616,15 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
     assert_eq!(format_relative_time_compact(10_000, 35_000), "刚刚");
     assert_eq!(
         format_relative_time_compact(10_000, 10_000 + 5 * 60_000),
-        "5m"
+        "5 分钟"
     );
     assert_eq!(
         format_relative_time_compact(10_000, 10_000 + 3 * 3_600_000),
-        "3h"
+        "3 小时"
     );
     assert_eq!(
         format_relative_time_compact(10_000, 10_000 + 4 * 86_400_000),
-        "4d"
+        "4 天"
     );
 
     // 2) Full persistence through workspace-layout.json across restart.
@@ -7712,6 +7728,7 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
                 model_limits: Default::default(),
+                ..Default::default()
             },
             None,
         )
@@ -7731,6 +7748,7 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
                 model_limits: Default::default(),
+                ..Default::default()
             },
             None,
         )
@@ -9189,6 +9207,9 @@ fn wave2_task_pin_archive_move_project_and_project_pin_archive_persist() {
             .shell()
             .active_task_id()
             .get_untracked();
+        app.harness_read()
+            .rename_task(&TaskId::new(&tid_pinned).expect("task id"), "Pinned task")
+            .expect("name task 1");
         app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &pa)
             .expect("task 2 in a");
         let tid_archived = app
@@ -9344,6 +9365,7 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
         custom_headers: std::collections::BTreeMap::new(),
         context_window_override: None,
         model_limits: Default::default(),
+        ..Default::default()
     };
     runtime
         .save_provider_profile_with_secret(profile, None)
@@ -10507,6 +10529,7 @@ fn p0_1_attachment_created_via_prepare_file_attachment_survives_restart() {
                     custom_headers: std::collections::BTreeMap::new(),
                     context_window_override: None,
                     model_limits: Default::default(),
+                    ..Default::default()
                 },
                 None,
             )
@@ -10765,6 +10788,7 @@ fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
                 model_limits: Default::default(),
+                ..Default::default()
             },
             None,
         )
@@ -10846,6 +10870,7 @@ fn p1_5_apply_launch_request_drains_all_queued_cli_prompts_sequentially() {
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
                 model_limits: Default::default(),
+                ..Default::default()
             },
             None,
         )
@@ -11019,6 +11044,7 @@ fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
                 model_limits: Default::default(),
+                ..Default::default()
             },
             None,
         )
@@ -11818,7 +11844,7 @@ fn batch1_empty_conversation_centered_and_transitions_to_bottom() {
 }
 
 #[test]
-fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
+fn empty_canvas_shows_usage_overview() {
     use nana_ui::runtime::{CalendarHeatmap, Card, Progress, SegmentedOption, Text};
 
     let home = tempfile::tempdir().expect("temp home");
@@ -11834,37 +11860,10 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
-    let (timeline_node, store) = {
-        let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let timeline = session
-            .targets
-            .mounted_node_id(document.context().world(), crate::target_ids::TIMELINE)
-            .expect("TIMELINE mounted");
-        let initial_overview = session
-            .targets
-            .mounted_node_id(
-                document.context().world(),
-                crate::target_ids::USAGE_OVERVIEW_CARD,
-            )
-            .expect("initial USAGE_OVERVIEW_CARD mounted");
-        let timeline_box = document
-            .context()
-            .world()
-            .layout_box(timeline)
-            .expect("TIMELINE layout box");
-        let usage_card_box = document
-            .context()
-            .world()
-            .layout_box(initial_overview)
-            .expect("initial USAGE_OVERVIEW_CARD layout box");
-        assert!(
-            (usage_card_box.x - timeline_box.x).abs() < 0.5,
-            "usage overview card must left-align with timeline column (card_x={}, timeline_x={})",
-            usage_card_box.x,
-            timeline_box.x
-        );
-        (timeline, session.store)
-    };
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
 
     // Populate representative 3-range + multi-model usage stats and re-flush.
     let days_all: Vec<lilia_harness::UsageHeatmapDay> =
@@ -11986,11 +11985,7 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
         "--"
     );
 
-    store
-        .conversation()
-        .timeline()
-        .global_usage()
-        .set(overview_state);
+    store.settings().global_usage().set(overview_state);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
@@ -12013,19 +12008,13 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
         (overview, heatmap)
     };
 
-    let tile_texts = find_entities::<Text>(document.context(), &[timeline_node]);
+    let tile_texts = find_entities::<Text>(document.context(), &[overview_node]);
     let texts: Vec<String> = tile_texts
         .iter()
         .filter_map(|(_, ent)| document.context().read(*ent, |t| t.value.to_string()).ok())
         .collect();
-    assert!(
-        texts
-            .iter()
-            .all(|t| !t.contains("今天想推进什么任务") && !t.contains("开始新任务")),
-        "old welcome text must be removed, got {texts:?}"
-    );
     let option_labels: Vec<String> =
-        find_entities::<SegmentedOption>(document.context(), &[timeline_node])
+        find_entities::<SegmentedOption>(document.context(), &[overview_node])
             .into_iter()
             .filter_map(|(_, ent)| {
                 document
@@ -12040,7 +12029,7 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
             "missing expected usage segmented option `{expected}` in {option_labels:?}"
         );
     }
-    let card_count = find_entities::<Card>(document.context(), &[timeline_node]).len();
+    let card_count = find_entities::<Card>(document.context(), &[overview_node]).len();
     assert!(
         card_count >= 7,
         "expected outer Card + 6 stat tile Cards, got {card_count}"
@@ -12099,11 +12088,6 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
     );
     assert!(r2[0] > r1[0] + 20.0, "row 2 must sit below row 1");
 
-    let timeline_rect = document
-        .context()
-        .world()
-        .layout_box(timeline_node)
-        .expect("timeline rect");
     let overview_rect = document
         .context()
         .world()
@@ -12113,17 +12097,8 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
         (overview_rect.width - 524.0).abs() <= 4.0
             && overview_rect.height >= 220.0
             && overview_rect.height <= 360.0,
-        "Claude Desktop card geometry out of expected bounds: {overview_rect:?}"
+        "usage card geometry out of expected bounds: {overview_rect:?}"
     );
-    assert!(
-        (overview_rect.x - timeline_rect.x).abs() <= 0.5,
-        "usage card must be left-aligned in conversation column: overview={overview_rect:?}, timeline={timeline_rect:?}"
-    );
-    assert!(
-        overview_rect.y > 100.0 && overview_rect.y < 180.0,
-        "usage card must sit in optical upper-third inside conversation column: overview={overview_rect:?}"
-    );
-
     let heatmap_rect = document
         .context()
         .world()
@@ -12167,7 +12142,7 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
     assert_eq!(click_7d["ok"], true, "click 7d failed: {click_7d:?}");
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("flush 7d");
-    let texts_7d: Vec<String> = find_entities::<Text>(document.context(), &[timeline_node])
+    let texts_7d: Vec<String> = find_entities::<Text>(document.context(), &[overview_node])
         .into_iter()
         .filter_map(|(_, ent)| document.context().read(ent, |t| t.value.to_string()).ok())
         .collect();
@@ -12192,7 +12167,7 @@ fn empty_canvas_shows_claude_style_usage_overview_without_welcome_text() {
     );
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("flush models");
-    let texts_models: Vec<String> = find_entities::<Text>(document.context(), &[timeline_node])
+    let texts_models: Vec<String> = find_entities::<Text>(document.context(), &[overview_node])
         .into_iter()
         .filter_map(|(_, ent)| document.context().read(ent, |t| t.value.to_string()).ok())
         .collect();
@@ -15145,6 +15120,7 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
                 model_limits: Default::default(),
+                ..Default::default()
             },
             None,
         )
@@ -15164,6 +15140,7 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
                 custom_headers: std::collections::BTreeMap::new(),
                 context_window_override: None,
                 model_limits: Default::default(),
+                ..Default::default()
             },
             None,
         )
@@ -15908,7 +15885,12 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
         assert!(archived.contains(&task_a_id));
         assert!(archived.contains(&task_b_id));
         assert!(
-            session.store.shell().active_task_id().get_untracked().is_empty(),
+            session
+                .store
+                .shell()
+                .active_task_id()
+                .get_untracked()
+                .is_empty(),
             "archiving all tasks in a project must not fall back to an archived task"
         );
     }
@@ -15919,8 +15901,244 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(
-            session.store.shell().active_task_id().get_untracked().is_empty(),
+            session
+                .store
+                .shell()
+                .active_task_id()
+                .get_untracked()
+                .is_empty(),
             "selecting a project with only archived tasks must keep active_task_id empty"
         );
+    }
+}
+
+#[test]
+fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
+    use nana_ui_platform::{InputModifiers, KeyInput, KeyState, LogicalKey, PhysicalKey};
+
+    use crate::messages::SettingsMsg;
+    use crate::store::{
+        SettingsEditor, SettingsSection, WorkbenchTab, is_dock_pane_open_untracked,
+    };
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(9401).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    for message in [
+        SettingsMsg::SelectSettingsSection(SettingsSection::MemoryAutomations),
+        SettingsMsg::OpenEditor(SettingsEditor::Memory),
+    ] {
+        app.process_desktop_message(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            message.into(),
+        )
+        .expect("open memory editor");
+    }
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
+    assert_eq!(
+        store.settings().active_editor().get_untracked(),
+        SettingsEditor::Memory
+    );
+
+    let mut press = |key: &str, primary: bool| {
+        app.handle_key_shortcut(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            &KeyInput {
+                logical: LogicalKey(key.to_owned().into()),
+                physical: PhysicalKey(key.to_owned().into()),
+                state: KeyState::Pressed,
+                repeat: false,
+                modifiers: InputModifiers {
+                    control: primary,
+                    ..InputModifiers::default()
+                },
+            },
+            false,
+        )
+        .expect("shortcut")
+    };
+    press("k", true);
+    press("1", true);
+    assert!(!store.shell().command_palette_open().get_untracked());
+    assert!(!is_dock_pane_open_untracked(store, WorkbenchTab::Diff));
+    assert_eq!(
+        store.settings().active_editor().get_untracked(),
+        SettingsEditor::Memory
+    );
+
+    assert!(press("Escape", false));
+    assert_eq!(
+        store.settings().active_editor().get_untracked(),
+        SettingsEditor::None
+    );
+    assert_eq!(
+        store.shell().active_tab().get_untracked(),
+        WorkbenchTab::Settings,
+        "Escape closes the drawer, not the settings page under it"
+    );
+    assert!(
+        press("k", true),
+        "the palette opens again once it is closed"
+    );
+}
+
+fn session_row(id: &str, project: &str, title: &str, age: i64) -> crate::store::TaskRow {
+    crate::store::TaskRow {
+        id: id.to_owned(),
+        project_id: project.to_owned(),
+        title: title.to_owned(),
+        status: String::from("Done"),
+        updated_at_ms: 1_000_000 - age,
+    }
+}
+
+#[test]
+fn sidebar_folds_long_projects_and_lists_sessions_that_need_attention() {
+    use crate::store::TaskAttention;
+
+    let doc_id = DocumentId::new(9402).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    let mut shaper = NanaTextShaper::default();
+    let viewport = LayoutViewport::new(1280.0, 900.0);
+    let mut initial = WorkbenchStore::initial(LiliaMode::Standard);
+    initial.shell.projects = ["p1", "p2"]
+        .into_iter()
+        .map(|id| crate::store::ProjectRow {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            workspace_path: format!("/tmp/{id}"),
+        })
+        .collect();
+    initial.shell.tasks = (0..10)
+        .map(|i| session_row(&format!("t{i}"), "p1", &format!("会话 {i}"), i))
+        .chain([session_row("other", "p2", "另一个项目的会话", 20)])
+        .collect();
+    initial.shell.active_project_id = String::from("p1");
+    initial.shell.active_task_id = String::from("t9");
+    initial.shell.global_pending_interactions = vec![crate::store::GlobalPendingInteractionRow {
+        task_id: String::from("other"),
+        task_title: String::from("另一个项目的会话"),
+        kind_label: String::from("待审批 1"),
+        count: 1,
+    }];
+    initial.conversation.live.generating_task_ids = vec![String::from("t7"), String::from("t9")];
+    initial.conversation.live.unread_task_ids = vec![String::from("t0")];
+    let handles =
+        crate::view::mount_workbench_view_with_handles(document.context_mut(), doc_id, initial)
+            .expect("mount workbench");
+    let store = handles.store;
+    let mut mounted = |document: &mut RuntimeDocument| {
+        for _ in 0..3 {
+            document.context_mut().flush_reactive().expect("flush");
+            document.flush(viewport, &mut shaper).expect("layout");
+        }
+        handles.targets.mounted_targets(document.context().world())
+    };
+
+    let targets = mounted(&mut document);
+    let shown = |targets: &std::collections::HashSet<String>| -> Vec<usize> {
+        (0..10)
+            .filter(|i| targets.contains(&crate::target_ids::task_target_id(&format!("t{i}"))))
+            .collect()
+    };
+    assert_eq!(
+        shown(&targets),
+        vec![0, 1, 2, 3, 4, 5, 7, 9],
+        "six newest, plus the running one and the open one"
+    );
+    assert!(targets.contains(&crate::target_ids::project_show_more_target_id("p1")));
+    assert!(!targets.contains(&crate::target_ids::project_show_more_target_id("p2")));
+
+    let activity: Vec<(String, TaskAttention)> = crate::store::background_attention_rows(store)
+        .into_iter()
+        .map(|row| (row.task_id, row.attention))
+        .collect();
+    assert_eq!(
+        activity,
+        vec![
+            (String::from("other"), TaskAttention::NeedsYou),
+            (String::from("t7"), TaskAttention::Running),
+            (String::from("t0"), TaskAttention::Unread),
+        ],
+        "the open session is left out and the most urgent comes first"
+    );
+    for id in ["other", "t7", "t0"] {
+        assert!(targets.contains(&crate::target_ids::sidebar_activity_target_id(id)));
+    }
+
+    let show_more = handles
+        .targets
+        .mounted_node_id(
+            document.context().world(),
+            &crate::target_ids::project_show_more_target_id("p1"),
+        )
+        .expect("show-more row");
+    document
+        .context_mut()
+        .activate_node(show_more)
+        .expect("unfold the project");
+    let targets = mounted(&mut document);
+    assert_eq!(shown(&targets).len(), 10);
+
+    store.shell().global_pending_interactions().set(Vec::new());
+    store
+        .conversation()
+        .live()
+        .generating_task_ids()
+        .set(Vec::new());
+    store
+        .conversation()
+        .live()
+        .unread_task_ids()
+        .set(Vec::new());
+    let targets = mounted(&mut document);
+    assert!(!targets.contains(crate::target_ids::SIDEBAR_ACTIVITY));
+}
+
+#[test]
+fn panel_toggle_brings_a_covered_panel_forward_before_closing_it() {
+    use crate::store::{WorkbenchTab, is_dock_pane_front_untracked, is_dock_pane_open_untracked};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
+    let doc_id = DocumentId::new(9403).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount window");
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
+    let mut toggle = |tab| {
+        app.toggle_right_panel(WindowId::PRIMARY, document.context_mut(), tab)
+            .expect("toggle panel");
+    };
+
+    for covered in [WorkbenchTab::Terminal, WorkbenchTab::Files] {
+        toggle(covered);
+        toggle(WorkbenchTab::Diff);
+        assert!(is_dock_pane_open_untracked(store, covered));
+        assert!(!is_dock_pane_front_untracked(store, covered));
+
+        toggle(covered);
+        assert!(is_dock_pane_front_untracked(store, covered));
+        assert!(is_dock_pane_open_untracked(store, WorkbenchTab::Diff));
+
+        toggle(covered);
+        assert!(!is_dock_pane_open_untracked(store, covered));
+        assert!(is_dock_pane_front_untracked(store, WorkbenchTab::Diff));
+        toggle(WorkbenchTab::Diff);
     }
 }

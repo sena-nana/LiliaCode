@@ -53,6 +53,15 @@ Agent Debug 只连接 Native/WGPU 开发态结构化 TCP 协议，执行 observe
 
 性能门禁使用固定 Native corpus，分别检查 Composer、resize、千条时间线、冷启动、空闲 CPU 与 RSS 的绝对阈值和历史基线。Issue82 的入口矩阵见 [`docs/design/issue82-acceptance-matrix.md`](../design/issue82-acceptance-matrix.md)；每份报告必须明确历史基线是否与当前平台、测量契约和 NanaUI 依赖可比。
 
+## 代理效果评测
+
+```bash
+cargo xtask eval
+cargo xtask eval --case fix-failing-test --model <模型名称> --repeat 3
+```
+
+评测让真实模型完成 `evals/cases` 中的小任务，再检查工作区结果。运行前设置任一模型服务的密钥环境变量（如 `ANTHROPIC_API_KEY`，可用 `--provider-env` 指定）；每次运行默认最多花费 1 美元，用 `--cost-limit` 调整。修改提示词或工具后运行，结果写入 `target/agent-eval/latest.json`。
+
 ## Android
 
 ```bash

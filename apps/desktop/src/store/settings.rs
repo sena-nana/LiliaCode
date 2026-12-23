@@ -117,6 +117,9 @@ pub struct HookRuleExtra {
     pub timeout_ms: u64,
     pub cwd: String,
     pub env_text: String,
+    pub kind: String,
+    pub url: String,
+    pub prompt: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Store)]
@@ -239,6 +242,7 @@ pub struct ProviderDraftSnapshot {
     pub models: Vec<DraftProviderModelRow>,
     pub proxy_url: String,
     pub custom_headers: String,
+    pub fallback_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -509,6 +513,7 @@ pub struct SettingsStore {
     pub capabilities_subtab: String,
     pub memory_auto_subtab: String,
     pub advanced_subtab: String,
+    pub global_usage: super::GlobalUsageOverview,
     pub provider_ready: bool,
     pub providers: Vec<ProviderProfileRow>,
     pub detected_env_providers: Vec<DetectedEnvProviderRow>,
@@ -527,6 +532,7 @@ pub struct SettingsStore {
     pub draft_provider_model_input: String,
     pub draft_provider_proxy_url: String,
     pub draft_provider_custom_headers: String,
+    pub draft_provider_fallback_id: String,
     pub provider_draft_open: bool,
     pub provider_catalog_open: bool,
     pub draft_provider_baseline: ProviderDraftSnapshot,
@@ -592,6 +598,9 @@ pub struct SettingsStore {
     pub draft_hook_event: String,
     pub draft_hook_matcher: String,
     pub draft_hook_matcher_kind: String,
+    pub draft_hook_kind: String,
+    pub draft_hook_url: String,
+    pub draft_hook_prompt: String,
     pub draft_hook_command: String,
     pub draft_hook_args: String,
     pub draft_hook_cwd: String,
@@ -635,6 +644,10 @@ pub struct SettingsStore {
     pub draft_memory_title: String,
     pub draft_memory_content: String,
     pub draft_memory_tags: String,
+    pub isolation_support: Option<lilia_harness::IsolationSupport>,
+    pub isolation_enabled: bool,
+    pub isolation_network_allowed: bool,
+    pub draft_isolation_writable_paths: String,
     pub automations: Vec<AutomationItemRow>,
     pub automation_runs: Vec<AutomationRunRow>,
     pub automation_schedules: BTreeMap<String, String>,
@@ -649,6 +662,7 @@ pub struct SettingsStore {
     pub draft_automation_timezone: String,
     pub draft_automation_permission_mode: String,
     pub draft_automation_project_id: String,
+    pub draft_automation_cost_limit: String,
     pub draft_legacy_db_path: String,
     pub legacy_preview_ready: bool,
     pub legacy_preview_summary: String,
@@ -700,6 +714,7 @@ impl SettingsStore {
             capabilities_subtab: String::from("mcp"),
             memory_auto_subtab: String::from("memories"),
             advanced_subtab: String::from("profiles"),
+            global_usage: super::GlobalUsageOverview::empty_grid_now(),
             provider_ready: false,
             providers: Vec::new(),
             detected_env_providers: Vec::new(),
@@ -718,6 +733,7 @@ impl SettingsStore {
             draft_provider_model_input: String::new(),
             draft_provider_proxy_url: String::new(),
             draft_provider_custom_headers: String::new(),
+            draft_provider_fallback_id: String::new(),
             provider_draft_open: false,
             provider_catalog_open: false,
             draft_provider_baseline: ProviderDraftSnapshot::default(),
@@ -783,6 +799,9 @@ impl SettingsStore {
             draft_hook_event: String::from("PreToolUse"),
             draft_hook_matcher: String::from("*"),
             draft_hook_matcher_kind: String::from("glob"),
+            draft_hook_kind: String::from("command"),
+            draft_hook_url: String::new(),
+            draft_hook_prompt: String::new(),
             draft_hook_command: String::new(),
             draft_hook_args: String::new(),
             draft_hook_cwd: String::new(),
@@ -826,6 +845,10 @@ impl SettingsStore {
             draft_memory_title: String::new(),
             draft_memory_content: String::new(),
             draft_memory_tags: String::new(),
+            isolation_support: None,
+            isolation_enabled: false,
+            isolation_network_allowed: false,
+            draft_isolation_writable_paths: String::new(),
             automations: Vec::new(),
             automation_runs: Vec::new(),
             automation_schedules: BTreeMap::new(),
@@ -840,6 +863,7 @@ impl SettingsStore {
             draft_automation_timezone: String::new(),
             draft_automation_permission_mode: String::from("ask"),
             draft_automation_project_id: String::new(),
+            draft_automation_cost_limit: String::new(),
             draft_legacy_db_path: String::new(),
             legacy_preview_ready: false,
             legacy_preview_summary: String::new(),
@@ -929,5 +953,31 @@ pub fn provider_draft_snapshot(store: Store<WorkbenchStore>) -> ProviderDraftSna
         models: settings.draft_provider_model_rows().get(),
         proxy_url: settings.draft_provider_proxy_url().get(),
         custom_headers: settings.draft_provider_custom_headers().get(),
+        fallback_id: settings.draft_provider_fallback_id().get(),
     }
+}
+
+/// Tracked: whether the hook form lacks what its kind of hook has to run.
+pub fn draft_hook_action_missing(store: Store<WorkbenchStore>) -> bool {
+    let settings = store.settings();
+    match settings.draft_hook_kind().get().as_str() {
+        "http" => settings.draft_hook_url().get().trim().is_empty(),
+        "prompt" => settings.draft_hook_prompt().get().trim().is_empty(),
+        _ => settings.draft_hook_command().get().trim().is_empty(),
+    }
+}
+
+/// Parses an optional amount in US dollars into cents.
+pub fn parse_cost_limit_cents(raw: &str) -> Result<Option<u64>, InvalidTokenLimit> {
+    let trimmed = raw.trim().trim_start_matches('$').trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .map(|usd| usd * 100.0)
+        .filter(|cents| (1.0..=100_000_000.0).contains(cents))
+        .map(|cents| Some(cents.round() as u64))
+        .ok_or(InvalidTokenLimit)
 }

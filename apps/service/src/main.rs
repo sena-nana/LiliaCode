@@ -1480,9 +1480,14 @@ mod tests {
         {
             let mut tcp = TcpStream::connect(daemon.local_addr).expect("connect /events auth");
             tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_millis() as u64;
+            let signature = lilia_plugin_remote::sign_remote_request(&auth_token, timestamp, b"");
             let req = format!(
-                "GET /events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n",
-                daemon.local_addr, auth_token
+                "GET /events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {auth_token}\r\nX-Lilia-Timestamp: {timestamp}\r\nX-Lilia-Signature: {signature}\r\nAccept: text/event-stream\r\n\r\n",
+                daemon.local_addr
             );
             tcp.write_all(req.as_bytes()).unwrap();
             let mut reader = BufReader::new(tcp);

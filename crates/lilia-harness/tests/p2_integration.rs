@@ -558,6 +558,7 @@ fn p2_parallel_writing_subagents_isolate_in_git_worktrees_without_racing_main_wo
                 read_only: false,
                 inherit_conversation: false,
                 isolate_worktree: false,
+                ..Default::default()
             },
         )
         .expect("parallel worktree spawn");
@@ -893,21 +894,21 @@ fn p2_workspace_file_ops_mcp_allowlist_browser_and_remote_hmac() {
     assert!(!executor.browser_is_visible_window());
 
     // 4. Remote HMAC requirement toggles cleanly and persists across runtime reopen
-    assert!(!runtime.remote_require_hmac());
-    runtime
-        .remote_set_require_hmac(true)
-        .expect("enable require_hmac");
     assert!(runtime.remote_require_hmac());
-    assert!(runtime.remote_status().expect("remote status").require_hmac);
+    runtime
+        .remote_set_require_hmac(false)
+        .expect("disable require_hmac");
+    assert!(!runtime.remote_require_hmac());
+    assert!(!runtime.remote_status().expect("remote status").require_hmac);
     drop(runtime);
 
     let reopened =
         LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("reopen runtime");
-    assert!(reopened.remote_require_hmac());
-    reopened
-        .remote_set_require_hmac(false)
-        .expect("disable require_hmac");
     assert!(!reopened.remote_require_hmac());
+    reopened
+        .remote_set_require_hmac(true)
+        .expect("enable require_hmac");
+    assert!(reopened.remote_require_hmac());
 }
 
 #[test]

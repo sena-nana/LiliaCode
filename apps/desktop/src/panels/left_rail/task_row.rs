@@ -1,5 +1,8 @@
 use super::*;
 
+use crate::panels::attention_mark;
+use crate::store::{TaskAttention, task_attention};
+
 pub(super) fn build_task_row(
     store: Store<WorkbenchStore>,
     task: TaskRow,
@@ -7,7 +10,6 @@ pub(super) fn build_task_row(
 ) -> impl IntoView {
     let shell = store.shell();
     let conv = store.conversation();
-    let settings = store.settings();
     let task_item = shell.tasks().keyed(|t| t.id.clone()).at(&task.id);
     let task_id = task.id.clone();
     let rename_check_id = task.id.clone();
@@ -49,12 +51,9 @@ pub(super) fn build_task_row(
             } else {
                 let select_id = task_id.clone();
                 let active_id = active_id.clone();
-                let running_id = task_id.clone();
-                let tone_attention_id = task_id.clone();
+                let attention_id = task_id.clone();
                 let stop_id = task_id.clone();
                 let stop_check_id = task_id.clone();
-                let unread_running_id = task_id.clone();
-                let unread_check_id = task_id.clone();
 
                 let row_target = target_ids::task_target_id(&task_id);
                 let stop_target = target_ids::task_stop_target_id(&task_id);
@@ -81,50 +80,22 @@ pub(super) fn build_task_row(
                     menu_target,
                 );
 
+                let attention = computed(move || {
+                    task_attention(store, &attention_id, &task_item.status().get())
+                });
                 let running_spinner = when(
+                    move || attention.get() == TaskAttention::Running,
+                    || attention_mark(TaskAttention::Running, ""),
+                );
+                let unread_dot = when(
+                    move || attention.get() == TaskAttention::Unread,
                     move || {
-                        conv.live()
-                            .generating_task_ids()
-                            .get()
-                            .iter()
-                            .any(|id| id == &running_id)
-                            || task_item.status().get() == "Running"
-                    },
-                    || {
-                        widget(
-                            Spinner::new("正在运行")
-                                .label_visible(false)
-                                .size(type_scale::META),
+                        bind_target(
+                            widget(Stack::row(0.0).align(AlignSpec::Center).shrink(0.0))
+                                .children(attention_mark(TaskAttention::Unread, "")),
+                            unread_target.clone(),
                         )
                     },
-                );
-
-                let dot_base = Stack::row(0.0)
-                    .shrink(0.0)
-                    .surface(SemanticColorRole::Accent)
-                    .with_layout(|layout| {
-                        layout.width = Some(LengthSpec::Px(space::SM));
-                        layout.height = Some(LengthSpec::Px(space::SM));
-                    });
-                let dot_style = dot_base.node_style().radius(RadiusTier::Full);
-                let unread_dot = bind_target(
-                    widget(dot_base.style(dot_style)).visible(move || {
-                        let is_running = conv
-                            .live()
-                            .generating_task_ids()
-                            .get()
-                            .iter()
-                            .any(|id| id == &unread_running_id)
-                            || task_item.status().get() == "Running";
-                        !is_running
-                            && conv
-                                .live()
-                                .unread_task_ids()
-                                .get()
-                                .iter()
-                                .any(|id| id == &unread_check_id)
-                    }),
-                    unread_target,
                 );
 
                 let mut time_text = Text::new("")
@@ -245,26 +216,10 @@ pub(super) fn build_task_row(
                         if !next_title.is_empty() && row.label.as_ref() != next_title {
                             row.label = Arc::from(next_title);
                         }
-                        let elicitations = settings.mcp_elicitations().get();
-                        let needs_attention = (shell.active_task_id().get() == tone_attention_id
-                            && (!conv.interactions().approvals().is_empty()
-                                || !conv.interactions().pending_ask_users().is_empty()
-                                || !conv.interactions().pending_plan_reviews().is_empty()
-                                || elicitations.iter().any(|row| {
-                                    row.target_task_id.is_empty()
-                                        || row.target_task_id == tone_attention_id
-                                })))
-                            || elicitations.iter().any(|row| {
-                                !row.target_task_id.is_empty()
-                                    && row.target_task_id == tone_attention_id
-                            })
-                            || shell
-                                .global_pending_interactions()
-                                .get()
-                                .iter()
-                                .any(|row| row.task_id == tone_attention_id)
-                            || matches!(task_item.status().get().as_str(), "Waiting" | "Blocked");
-                        row.tone = if needs_attention {
+                        row.tone = if matches!(
+                            attention.get(),
+                            TaskAttention::NeedsYou | TaskAttention::Stalled
+                        ) {
                             SidebarRowTone::Warning
                         } else {
                             SidebarRowTone::Default

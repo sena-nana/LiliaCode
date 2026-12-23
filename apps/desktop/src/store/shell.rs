@@ -9,8 +9,8 @@ use nana_ui::settings::AppearanceSettings;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ConversationStoreStoreFields, SettingsStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab,
+    ConversationStoreStoreFields, SettingsStoreStoreFields, TimelineStoreStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 
 pub fn dock_id_for_tab(tab: WorkbenchTab) -> Option<&'static str> {
@@ -105,6 +105,47 @@ pub fn is_dock_pane_open_untracked(store: Store<WorkbenchStore>, tab: WorkbenchT
         .get_untracked()
         .iter()
         .any(|hidden| hidden == id)
+}
+
+/// Tab a group shows: its active one, or the first that is not hidden.
+fn front_tab<'a>(node: &'a DockNode, target: &str, hidden: &[String]) -> Option<&'a str> {
+    match node {
+        DockNode::Item { id, .. } => (id.as_ref() == target).then_some(id.as_ref()),
+        DockNode::Tabs { tabs, active, .. } => {
+            if !tabs.iter().any(|id| id.as_ref() == target) {
+                return None;
+            }
+            let shown = |id: &str| !hidden.iter().any(|hidden| hidden == id);
+            if shown(active) {
+                return Some(active);
+            }
+            tabs.iter().map(AsRef::as_ref).find(|id| shown(id))
+        }
+        DockNode::Split { first, second, .. } => {
+            front_tab(first, target, hidden).or_else(|| front_tab(second, target, hidden))
+        }
+    }
+}
+
+fn is_front(root: &DockNode, hidden: &[String], tab: WorkbenchTab) -> bool {
+    dock_id_for_tab(tab).is_some_and(|id| {
+        !hidden.iter().any(|hidden| hidden == id) && front_tab(root, id, hidden) == Some(id)
+    })
+}
+
+/// Whether the panel is on screen, rather than open behind another tab of its group.
+pub fn is_dock_pane_front(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> bool {
+    let shell = store.shell();
+    is_front(&shell.dock_root().get(), &shell.dock_hidden().get(), tab)
+}
+
+pub fn is_dock_pane_front_untracked(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> bool {
+    let shell = store.shell();
+    is_front(
+        &shell.dock_root().get_untracked(),
+        &shell.dock_hidden().get_untracked(),
+        tab,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

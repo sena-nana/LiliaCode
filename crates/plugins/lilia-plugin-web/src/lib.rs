@@ -1,6 +1,7 @@
 pub mod error;
 pub mod fetch;
 pub mod html;
+pub mod pdf;
 pub mod search;
 pub mod ssrf;
 pub mod tools;
@@ -9,12 +10,14 @@ use std::sync::{Arc, RwLock};
 
 pub use error::WebError;
 pub use fetch::{
-    BrowserRenderFallback, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_MAX_FETCH_BYTES, WebCitation,
-    WebFetchLimits, WebFetchRequest, WebFetchResult, fetch_url, fetch_url_with_browser_fallback,
+    BrowserRenderFallback, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_MAX_FETCH_BYTES,
+    MAX_PDF_DOWNLOAD_BYTES, WebCitation, WebFetchLimits, WebFetchRequest, WebFetchResult, fetch_url,
+    fetch_url_with_browser_fallback,
 };
 pub use html::{
     ExtractedHtml, decode_html_entities, html_fragment_to_plain_text, html_to_markdown,
 };
+pub use pdf::extract_pdf_text;
 pub use search::{
     CREDENTIAL_SERVICE, DEFAULT_SEARCH_MAX_RESULTS, DEFAULT_SEARCH_TIMEOUT_MS,
     InMemoryWebCredentialResolver, KeyringWebCredentialResolver, MAX_SEARCH_RESULTS,

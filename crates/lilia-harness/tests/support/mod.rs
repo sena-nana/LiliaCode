@@ -1,0 +1,149 @@
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use lilia_harness::LiliaProviderConfig;
+use mutsuki_agent_adapter_api::{
+    ModelAdapterFuture, ModelProtocolAdapter, ModelStreamFuture, ModelStreamSink,
+};
+use mutsuki_agent_contracts::{
+    AgentMessage, AgentModelGenerateResult, AgentModelStopReason, AgentToolCall, AgentUsage,
+    CredentialRef, ModelCapability, ModelGenerateRequest, ModelProtocolAdapterDescriptor,
+    ProtocolError, ProviderInstanceDescriptor,
+};
+use serde_json::Value;
+
+pub type Reply = Result<AgentModelGenerateResult, ProtocolError>;
+
+type Script = dyn FnMut(&ModelGenerateRequest) -> Reply + Send;
+
+/// Answers model requests from a script and records them.
+pub struct ScriptedAdapter {
+    descriptor: ModelProtocolAdapterDescriptor,
+    script: Mutex<Box<Script>>,
+    requests: Mutex<Vec<ModelGenerateRequest>>,
+}
+
+impl ScriptedAdapter {
+    /// Replays `replies` in order; the last one repeats.
+    pub fn new(mut replies: Vec<Reply>) -> Arc<Self> {
+        Self::with_script(move |_| {
+            if replies.len() > 1 {
+                replies.remove(0)
+            } else {
+                replies[0].clone()
+            }
+        })
+    }
+
+    pub fn with_script(
+        script: impl FnMut(&ModelGenerateRequest) -> Reply + Send + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            descriptor: ModelProtocolAdapterDescriptor {
+                adapter_id: "scripted-test".into(),
+                protocol: "scripted.test".into(),
+                version: "1".into(),
+                runner_id: "scripted.test.runner".into(),
+                capability: ModelCapability::default(),
+            },
+            script: Mutex::new(Box::new(script)),
+            requests: Mutex::default(),
+        })
+    }
+
+    pub fn config(self: &Arc<Self>, provider_id: &str, model: &str) -> LiliaProviderConfig {
+        LiliaProviderConfig::Adapter {
+            descriptor: ProviderInstanceDescriptor {
+                provider_id: provider_id.into(),
+                adapter_id: self.descriptor.adapter_id.clone(),
+                endpoint: "http://127.0.0.1:0".into(),
+                credential: CredentialRef {
+                    credential_id: "k".into(),
+                    revision: 1,
+                },
+                models: BTreeMap::from([(model.into(), ModelCapability::default())]),
+                headers: BTreeMap::new(),
+                compatibility: BTreeMap::new(),
+                remote_execution_allowed: false,
+            },
+            adapter: Arc::clone(self) as Arc<dyn ModelProtocolAdapter>,
+            set_as_default: false,
+        }
+    }
+
+    pub fn set_script(&self, script: impl FnMut(&ModelGenerateRequest) -> Reply + Send + 'static) {
+        *self.script.lock().unwrap() = Box::new(script);
+    }
+
+    pub fn requests(&self) -> Vec<ModelGenerateRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl ModelProtocolAdapter for ScriptedAdapter {
+    fn descriptor(&self) -> &ModelProtocolAdapterDescriptor {
+        &self.descriptor
+    }
+
+    fn generate(
+        &self,
+        _provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+    ) -> ModelAdapterFuture {
+        let reply = (self.script.lock().unwrap())(&request);
+        self.requests.lock().unwrap().push(request);
+        Box::pin(async move { reply })
+    }
+
+    fn stream(
+        &self,
+        _provider: ProviderInstanceDescriptor,
+        _request: ModelGenerateRequest,
+    ) -> ModelStreamFuture {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn stream_with_sink(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+        _sink: ModelStreamSink,
+    ) -> ModelAdapterFuture {
+        self.generate(provider, request)
+    }
+}
+
+pub fn reply(text: &str, tool_calls: Vec<AgentToolCall>, usage: AgentUsage) -> Reply {
+    Ok(AgentModelGenerateResult {
+        message: AgentMessage::assistant(text),
+        reasoning: None,
+        stop_reason: if tool_calls.is_empty() {
+            AgentModelStopReason::Stop
+        } else {
+            AgentModelStopReason::ToolCalls
+        },
+        tool_calls,
+        usage,
+        cost_microunits: 0,
+        raw: None,
+        output_resource: None,
+    })
+}
+
+pub fn text(text: &str) -> Reply {
+    reply(text, Vec::new(), AgentUsage::new(10, 5))
+}
+
+pub fn tool_call(call_id: &str, name: &str, input: Value) -> Reply {
+    reply(
+        "",
+        vec![AgentToolCall {
+            call_id: call_id.into(),
+            name: name.into(),
+            input,
+        }],
+        AgentUsage::new(12, 6),
+    )
+}

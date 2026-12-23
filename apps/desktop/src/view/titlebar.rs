@@ -17,12 +17,14 @@ use nana_ui::theme::{
 use nana_ui::{ButtonKind, Icon as BuiltinIcon};
 
 use super::{SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX};
-use crate::actions::ACTION_NEW_TASK;
+use crate::actions::{
+    ACTION_NEW_TASK, ACTION_TAB_SETTINGS, action_id_for_tab, label_with_shortcut,
+};
 use crate::messages::{DesktopMessage, ShellMsg};
 use crate::store::{
     BrowserStoreStoreFields, GitStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
-    active_conversation_capabilities, is_dock_pane_open,
+    active_conversation_capabilities, is_dock_pane_front, is_dock_pane_open,
 };
 use crate::target_ids;
 
@@ -94,7 +96,7 @@ pub(super) fn build_title_leading(
                     IconButton::new(BuiltinIcon::MessageSquarePlus, "新建会话")
                         .kind(ButtonKind::Ghost)
                         .size(ControlSize::Small)
-                        .with_tooltip("新建会话 (Ctrl+N)"),
+                        .with_tooltip(label_with_shortcut("新建会话", ACTION_NEW_TASK)),
                 )
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(DesktopMessage::from(ShellMsg::DispatchAction(
@@ -117,7 +119,7 @@ pub(super) fn build_title_leading(
                     IconButton::new(tabler::SETTINGS, "设置")
                         .kind(ButtonKind::Ghost)
                         .size(ControlSize::Small)
-                        .with_tooltip("设置 (Ctrl+,)"),
+                        .with_tooltip(label_with_shortcut("设置", ACTION_TAB_SETTINGS)),
                 )
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(DesktopMessage::from(ShellMsg::SelectTab(
@@ -214,6 +216,36 @@ pub(super) fn build_title_leading(
         .children((left_zone, breadcrumb))
 }
 
+/// Titlebar switch of one panel, with its shortcut in the tooltip.
+fn panel_toggle(
+    store: Store<WorkbenchStore>,
+    tab: WorkbenchTab,
+    icon: nana_ui::Icon,
+    label: &'static str,
+    target: &'static str,
+) -> impl IntoView {
+    target_ids::bind_target(
+        widget(
+            IconButton::tool(icon, label)
+                .kind(ButtonKind::Ghost)
+                .with_tooltip(label_with_shortcut(label, action_id_for_tab(tab))),
+        )
+        .bind(move |btn| {
+            let open = is_dock_pane_front(store, tab);
+            btn.selected = open;
+            btn.kind = if open {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Ghost
+            };
+        })
+        .on_cx(move |_, _: &Activate, cx| {
+            cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleRightPanel(tab)));
+        }),
+        target,
+    )
+}
+
 pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell_store = store.shell();
     let tools_store = store.tools();
@@ -236,7 +268,11 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
     );
 
     let global_pending_badge = when(
-        move || !shell_store.global_pending_interactions().is_empty(),
+        move || {
+            // The sidebar lists the same sessions while it is open.
+            !shell_store.sidebar_visible().get()
+                && !shell_store.global_pending_interactions().is_empty()
+        },
         move || {
             dynamic(
                 move || shell_store.global_pending_interactions().get(),
@@ -292,7 +328,7 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
         move || {
             let diff_toggle = dynamic(
                 move || {
-                    let open = is_dock_pane_open(store, WorkbenchTab::Diff);
+                    let open = is_dock_pane_front(store, WorkbenchTab::Diff);
                     let files = tools_store.git().diff_files().get();
                     let entries = tools_store.git().git_entries().get();
                     let mut add = 0usize;
@@ -316,28 +352,11 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                     let del = *del;
                     let entry_count = *entry_count;
                     if add == 0 && del == 0 && entry_count == 0 {
-                        target_ids::bind_target(
-                            widget(
-                                IconButton::tool(tabler::FILE_DIFF, "代码变更").kind(if open {
-                                    ButtonKind::Selected
-                                } else {
-                                    ButtonKind::Ghost
-                                }),
-                            )
-                            .bind(move |btn| {
-                                let open = is_dock_pane_open(store, WorkbenchTab::Diff);
-                                btn.selected = open;
-                                btn.kind = if open {
-                                    ButtonKind::Selected
-                                } else {
-                                    ButtonKind::Ghost
-                                };
-                            })
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    ShellMsg::ToggleRightPanel(WorkbenchTab::Diff),
-                                ));
-                            }),
+                        panel_toggle(
+                            store,
+                            WorkbenchTab::Diff,
+                            tabler::FILE_DIFF,
+                            "代码变更",
                             target_ids::TAB_DIFF,
                         )
                         .into_any()
@@ -420,7 +439,7 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                             widget(pill)
                                 .content(content_view)
                                 .bind(move |item| {
-                                    let open = is_dock_pane_open(store, WorkbenchTab::Diff);
+                                    let open = is_dock_pane_front(store, WorkbenchTab::Diff);
                                     item.selected = open;
                                 })
                                 .on_cx(|_, _: &Activate, cx| {
@@ -435,44 +454,20 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                 },
             );
 
-            let files_toggle = target_ids::bind_target(
-                widget(IconButton::tool(tabler::FILES, "工作区文件").kind(ButtonKind::Ghost))
-                    .bind(move |btn| {
-                        let open = is_dock_pane_open(store, WorkbenchTab::Files);
-                        btn.selected = open;
-                        btn.kind = if open {
-                            ButtonKind::Selected
-                        } else {
-                            ButtonKind::Ghost
-                        };
-                    })
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleRightPanel(
-                            WorkbenchTab::Files,
-                        )));
-                    }),
+            let files_toggle = panel_toggle(
+                store,
+                WorkbenchTab::Files,
+                tabler::FILES,
+                "工作区文件",
                 target_ids::TAB_FILES,
             );
-
-            let terminal_toggle = target_ids::bind_target(
-                widget(IconButton::tool(tabler::TERMINAL_2, "终端").kind(ButtonKind::Ghost))
-                    .bind(move |btn| {
-                        let open = is_dock_pane_open(store, WorkbenchTab::Terminal);
-                        btn.selected = open;
-                        btn.kind = if open {
-                            ButtonKind::Selected
-                        } else {
-                            ButtonKind::Ghost
-                        };
-                    })
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleRightPanel(
-                            WorkbenchTab::Terminal,
-                        )));
-                    }),
+            let terminal_toggle = panel_toggle(
+                store,
+                WorkbenchTab::Terminal,
+                tabler::TERMINAL_2,
+                "终端",
                 target_ids::TAB_TERMINAL,
             );
-
             let subagents_pill = when(
                 move || {
                     is_dock_pane_open(store, WorkbenchTab::Subagents)
@@ -491,7 +486,7 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                                 .size(ControlSize::Small),
                         )
                         .bind(move |btn| {
-                            btn.kind = if is_dock_pane_open(store, WorkbenchTab::Subagents) {
+                            btn.kind = if is_dock_pane_front(store, WorkbenchTab::Subagents) {
                                 ButtonKind::Selected
                             } else {
                                 ButtonKind::Ghost
@@ -520,7 +515,7 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                                 .size(ControlSize::Small),
                         )
                         .bind(move |btn| {
-                            btn.kind = if is_dock_pane_open(store, WorkbenchTab::Browser) {
+                            btn.kind = if is_dock_pane_front(store, WorkbenchTab::Browser) {
                                 ButtonKind::Selected
                             } else {
                                 ButtonKind::Ghost
@@ -590,6 +585,18 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                 target_ids::TITLEBAR_MORE_PANELS,
             );
 
+            let palette = target_ids::bind_target(
+                widget(
+                    IconButton::tool(tabler::COMMAND, "命令与快速跳转")
+                        .kind(ButtonKind::Ghost)
+                        .with_tooltip("命令与快速跳转 (Ctrl+K)"),
+                )
+                .on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleCommandPalette));
+                }),
+                target_ids::TITLEBAR_COMMAND_PALETTE,
+            );
+
             widget(
                 Stack::row(0.0)
                     .gap_step(SpacingRole::IconTools)
@@ -598,6 +605,7 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
             .children((
                 subagents_pill,
                 browser_pill,
+                palette,
                 diff_toggle,
                 files_toggle,
                 terminal_toggle,

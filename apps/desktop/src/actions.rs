@@ -1,7 +1,7 @@
 use lilia_harness::LiliaMode;
 use nana_ui::runtime::{
-    ActionDescriptor, ActionId, ActionRegistry, CONTEXT_MODAL, CapturedStroke, ContextPredicate,
-    KeyBinding, KeyModifiers, Keymap,
+    ActionDescriptor, ActionId, ActionRegistry, CONTEXT_MODAL, CONTEXT_SURFACE_INPUT,
+    CapturedStroke, ContextPredicate, KeyBinding, KeyModifiers, Keymap,
 };
 
 use crate::store::WorkbenchTab;
@@ -12,13 +12,14 @@ pub const ACTION_MODE_MINIMAL: &str = "mode.minimal";
 pub const ACTION_MODE_CREATOR: &str = "mode.creator";
 pub const ACTION_NEW_TASK: &str = "task.new";
 pub const ACTION_OPEN_PROJECT: &str = "project.open";
-pub const ACTION_QUICK_OPEN: &str = "file.quick_open";
 pub const ACTION_TOGGLE_SIDEBAR: &str = "view.toggle_sidebar";
 pub const ACTION_TOGGLE_INSPECTOR: &str = "view.toggle_inspector";
 pub const ACTION_TOGGLE_TERMINAL: &str = "view.toggle_terminal";
 pub const ACTION_TOGGLE_THEME: &str = "view.toggle_theme";
 pub const ACTION_STOP_GENERATION: &str = "task.stop";
 pub const ACTION_TOGGLE_PLAN_MODE: &str = "task.plan_mode";
+pub const ACTION_CYCLE_EXECUTION: &str = "task.cycle_execution";
+pub const ACTION_RESET_LAYOUT: &str = "view.reset_layout";
 pub const ACTION_FORK_SESSION: &str = "task.fork";
 pub const ACTION_COMPACT_SESSION: &str = "task.compact";
 pub const ACTION_FIND_IN_CONVERSATION: &str = "conversation.find";
@@ -77,24 +78,110 @@ pub fn tab_for_action_id(action: &ActionId) -> Option<WorkbenchTab> {
     }
 }
 
+/// Right-side panels in the order the titlebar lists them, `Ctrl+1` first.
+pub const PANEL_TABS: [WorkbenchTab; 5] = [
+    WorkbenchTab::Diff,
+    WorkbenchTab::Files,
+    WorkbenchTab::Terminal,
+    WorkbenchTab::Subagents,
+    WorkbenchTab::Browser,
+];
+
+fn action_key_bindings() -> Vec<KeyBinding> {
+    let primary = |key: &str| CapturedStroke::new(key, KeyModifiers::primary());
+    let mut bindings = vec![
+        KeyBinding::new(ACTION_NEW_TASK, primary("n")),
+        KeyBinding::new(ACTION_OPEN_PROJECT, primary("o")),
+        KeyBinding::new(ACTION_FIND_IN_CONVERSATION, primary("f")),
+        KeyBinding::new(
+            ACTION_CYCLE_EXECUTION,
+            CapturedStroke::new(
+                "Tab",
+                KeyModifiers {
+                    shift: true,
+                    ..KeyModifiers::empty()
+                },
+            ),
+        ),
+        KeyBinding::new(ACTION_TOGGLE_SIDEBAR, primary("b")),
+        KeyBinding::new(ACTION_TOGGLE_INSPECTOR, primary("\\")),
+        KeyBinding::new(ACTION_TOGGLE_TERMINAL, primary("j")),
+    ];
+    for (index, tab) in PANEL_TABS.into_iter().enumerate() {
+        bindings.push(KeyBinding::new(
+            action_id_for_tab(tab),
+            primary(&(index + 1).to_string()),
+        ));
+    }
+    bindings.push(KeyBinding::new(ACTION_TAB_SETTINGS, primary(",")));
+    bindings.push(KeyBinding::new(
+        ACTION_STOP_GENERATION,
+        CapturedStroke::new("Escape", KeyModifiers::empty()),
+    ));
+    bindings
+}
+
 pub fn build_action_keymap() -> Keymap {
-    let primary = KeyModifiers::primary();
-    Keymap::new([
-        KeyBinding::new(ACTION_NEW_TASK, CapturedStroke::new("n", primary)),
-        KeyBinding::new(ACTION_OPEN_PROJECT, CapturedStroke::new("o", primary)),
-        KeyBinding::new(ACTION_TOGGLE_SIDEBAR, CapturedStroke::new("b", primary)),
-        KeyBinding::new(ACTION_TOGGLE_INSPECTOR, CapturedStroke::new("\\", primary)),
-        KeyBinding::new(ACTION_TOGGLE_TERMINAL, CapturedStroke::new("j", primary)),
-        KeyBinding::new(ACTION_TAB_SETTINGS, CapturedStroke::new(",", primary)),
-        KeyBinding::new(
-            ACTION_FIND_IN_CONVERSATION,
-            CapturedStroke::new("f", primary),
+    Keymap::new(action_key_bindings())
+}
+
+/// `label` followed by the shortcut bound to `action`, for tooltips.
+pub fn label_with_shortcut(label: &str, action: &str) -> String {
+    action_key_bindings()
+        .iter()
+        .find(|binding| binding.action.as_str() == action)
+        .map_or_else(
+            || label.to_owned(),
+            |binding| format!("{label} ({})", binding.display()),
+        )
+}
+
+/// Rows of the shortcut list in settings: every bound action, then the keys that belong to
+/// one control or one moment and so have no action of their own.
+pub fn shortcut_reference() -> Vec<(String, String)> {
+    let primary = |key: &str| CapturedStroke::new(key, KeyModifiers::primary()).display();
+    let primary_shift = |key: &str| {
+        CapturedStroke::new(
+            key,
+            KeyModifiers {
+                shift: true,
+                ..KeyModifiers::primary()
+            },
+        )
+        .display()
+    };
+    let registry = build_action_registry();
+    let mut rows = vec![(
+        String::from("打开命令 / 文件快速跳转面板"),
+        [primary("k"), primary("p"), primary_shift("p")].join(" / "),
+    )];
+    rows.extend(
+        action_key_bindings()
+            .iter()
+            .filter(|binding| binding.action.as_str() != ACTION_STOP_GENERATION)
+            .filter_map(|binding| {
+                let action = registry.get(&binding.action)?;
+                Some((action.label.clone(), binding.display()))
+            }),
+    );
+    rows.extend([
+        (String::from("保存当前编辑的文件"), primary("s")),
+        (
+            String::from("终端复制 / 粘贴"),
+            [primary_shift("c"), primary_shift("v")].join(" / "),
         ),
-        KeyBinding::new(
-            ACTION_STOP_GENERATION,
-            CapturedStroke::new("Escape", KeyModifiers::empty()),
+        (String::from("粘贴剪贴板图片附件"), primary("v")),
+        (
+            String::from("发送消息 / 换行"),
+            String::from("Enter / Shift+Enter"),
         ),
-    ])
+        (String::from("批准待确认审批或提交交互"), primary("Enter")),
+        (
+            String::from("关闭浮层 / 退出设置 / 拒绝待确认 / 停止生成"),
+            String::from("Escape"),
+        ),
+    ]);
+    rows
 }
 
 fn tab_label_zh(tab: WorkbenchTab) -> &'static str {
@@ -242,6 +329,26 @@ pub fn build_action_registry() -> ActionRegistry {
                 .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
         )
         .expect("unique plan mode action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(
+                ACTION_CYCLE_EXECUTION,
+                "切换执行模式（询问 / 自动编辑 / 计划）",
+            )
+            .category("会话")
+            .keywords(["permission", "ask", "plan", "权限", "计划", "执行"])
+            // A focused terminal or page keeps Shift+Tab for itself.
+            .when(ContextPredicate::always().none_of([CONTEXT_MODAL, CONTEXT_SURFACE_INPUT])),
+        )
+        .expect("unique execution mode action id");
+    registry
+        .register(
+            ActionDescriptor::labeled(ACTION_RESET_LAYOUT, "重置面板布局")
+                .category("视图")
+                .keywords(["layout", "reset", "dock", "布局", "重置", "面板"])
+                .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),
+        )
+        .expect("unique layout reset action id");
     registry
         .register(
             ActionDescriptor::labeled(ACTION_FORK_SESSION, "分叉当前会话")

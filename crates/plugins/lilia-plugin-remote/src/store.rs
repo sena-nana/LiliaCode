@@ -1,6 +1,6 @@
 use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -42,8 +42,13 @@ pub struct PersistedRemoteState {
     pub host_enabled: bool,
     pub pc_name: String,
     pub keep_awake_enabled: bool,
+    /// Fresh installs require signed requests; states written before the field existed keep `false`.
     #[serde(default)]
     pub require_hmac: bool,
+    /// Whether LAN clients may still use plaintext HTTP. `None` marks a state written before TLS
+    /// existed; [`RemoteStore::load_or_init`] resolves it so already paired devices keep working.
+    #[serde(default)]
+    pub allow_plaintext_lan: Option<bool>,
     #[serde(default = "default_remote_port")]
     pub configured_port: u16,
     pub endpoint_id: String,
@@ -60,7 +65,8 @@ impl PersistedRemoteState {
             host_enabled: false,
             pc_name: default_pc_name(),
             keep_awake_enabled: false,
-            require_hmac: false,
+            require_hmac: true,
+            allow_plaintext_lan: Some(false),
             configured_port: DEFAULT_REMOTE_PORT,
             endpoint_id: format!("pc-{}", Uuid::new_v4()),
             paired_devices: Vec::new(),
@@ -92,6 +98,11 @@ impl RemoteStore {
         &self.state_path
     }
 
+    /// Returns the directory holding `state.json` and the bridge TLS identity.
+    pub fn remote_dir(&self) -> &Path {
+        &self.remote_dir
+    }
+
     /// Loads `state.json` from disk, or initializes and saves a fresh default state if absent.
     pub fn load_or_init(&self) -> Result<PersistedRemoteState, RemoteError> {
         fs::create_dir_all(&self.remote_dir).map_err(|err| {
@@ -121,6 +132,10 @@ impl RemoteStore {
                 }
                 if state.configured_port == 0 {
                     state.configured_port = DEFAULT_REMOTE_PORT;
+                    needs_save = true;
+                }
+                if state.allow_plaintext_lan.is_none() {
+                    state.allow_plaintext_lan = Some(!state.paired_devices.is_empty());
                     needs_save = true;
                 }
                 if needs_save {
@@ -156,7 +171,8 @@ impl RemoteStore {
         let temp_path = self
             .remote_dir
             .join(format!("{STATE_FILE_NAME}.tmp.{}", Uuid::new_v4()));
-        fs::write(&temp_path, serialized.as_bytes()).map_err(|err| {
+        // The state holds per-device signing keys.
+        write_private_file(&temp_path, serialized.as_bytes()).map_err(|err| {
             RemoteError::internal(format!(
                 "failed to write temporary remote state `{}`: {err}",
                 temp_path.display()
@@ -178,6 +194,20 @@ impl RemoteStore {
 
         Ok(())
     }
+}
+
+/// Creates `path` readable by its owner only.
+pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
 }
 
 /// Computes lowercase hex-encoded SHA-256 of a secret/challenge string.
@@ -242,7 +272,7 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
         out.push(hex_nibble(byte >> 4));
@@ -341,6 +371,9 @@ mod tests {
         let reloaded = store.load_or_init().expect("reload persisted state");
         assert_eq!(reloaded.configured_port, 42123);
 
+        assert!(initial.require_hmac);
+        assert_eq!(initial.allow_plaintext_lan, Some(false));
+
         // Legacy JSON without configured_port should fall back cleanly to DEFAULT_REMOTE_PORT.
         fs::write(
             store.state_path(),
@@ -355,5 +388,11 @@ mod tests {
         .expect("write legacy state");
         let migrated = store.load_or_init().expect("load legacy state");
         assert_eq!(migrated.configured_port, DEFAULT_REMOTE_PORT);
+        assert!(!migrated.require_hmac, "legacy value must not be changed");
+        assert_eq!(
+            migrated.allow_plaintext_lan,
+            Some(false),
+            "no paired device depends on plaintext"
+        );
     }
 }

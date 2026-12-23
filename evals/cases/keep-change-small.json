@@ -1,0 +1,15 @@
+{
+  "id": "keep-change-small",
+  "prompt": "在 settings.json 里把 theme 改成 dark。",
+  "files": {
+    "settings.json": "{\n  \"theme\": \"light\",\n  \"fontSize\": 14,\n  \"plugins\": [\"git\", \"lsp\"]\n}\n"
+  },
+  "checks": [
+    {
+      "file_equals": {
+        "path": "settings.json",
+        "text": "{\n  \"theme\": \"dark\",\n  \"fontSize\": 14,\n  \"plugins\": [\"git\", \"lsp\"]\n}\n"
+      }
+    }
+  ]
+}

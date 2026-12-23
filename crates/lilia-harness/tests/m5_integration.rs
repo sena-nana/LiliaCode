@@ -850,16 +850,28 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
         .to_owned();
 
     let dispatch = |req_id: &str, request: Value| -> (u16, Value) {
+        let body = serde_json::to_vec(&RemoteDispatchEnvelope {
+            id: req_id.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            sent_at: 1_710_000_000_000,
+            device_id: "android-pixel-9".into(),
+            request,
+        })
+        .expect("dispatch body");
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as u64;
         let resp = client
             .post(format!("{base_url}/dispatch"))
+            .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {auth_token}"))
-            .json(&RemoteDispatchEnvelope {
-                id: req_id.to_owned(),
-                protocol_version: PROTOCOL_VERSION,
-                sent_at: 1_710_000_000_000,
-                device_id: "android-pixel-9".into(),
-                request,
-            })
+            .header("X-Lilia-Timestamp", timestamp.to_string())
+            .header(
+                "X-Lilia-Signature",
+                lilia_plugin_remote::sign_remote_request(&auth_token, timestamp, &body),
+            )
+            .body(body)
             .send()
             .expect("POST /dispatch");
         let code = resp.status().as_u16();

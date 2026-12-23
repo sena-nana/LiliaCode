@@ -9,5 +9,23 @@
     "revokeDevice": "remote_control_revoke_device",
     "pairDevice": "remote_control_pair_device",
     "dispatchRequest": "remote_control_dispatch_request"
+  },
+  "pairingUri": {
+    "scheme": "lilia-remote",
+    "host": "pair",
+    "version": 1,
+    "parameters": {
+      "version": "v",
+      "ticket": "ticket",
+      "challenge": "challenge",
+      "endpoint": "endpoint",
+      "name": "name",
+      "bridge": "bridge",
+      "certificateFingerprint": "fp"
+    }
+  },
+  "discovery": {
+    "serviceType": "_lilia-remote._tcp",
+    "certificateFingerprintKey": "fp"
   }
 }

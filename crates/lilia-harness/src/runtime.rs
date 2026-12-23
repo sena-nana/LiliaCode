@@ -38,7 +38,7 @@ use lilia_plugin_extensions::{
     create_global_skill as write_global_skill, delete_global_skill as remove_global_skill,
     import_claude_settings_hooks as parse_claude_settings_hooks,
     is_skill_enabled as check_skill_enabled, set_skill_enabled as write_skill_enabled,
-    test_hook_dry_run as run_hook_dry_run,
+    test_hook_dry_run_with_evaluator as run_hook_dry_run,
 };
 use lilia_plugin_mcp::{
     KeyringCredentialResolver, McpConfigScope, McpElicitationRequest, McpError, McpManager,
@@ -431,6 +431,7 @@ impl LiliaHarnessRuntime {
         let mut engine_cfg =
             LiliaAgentEngineConfig::new(SqliteSessionPersistence::default_path(&paths));
         engine_cfg.lilia_home = Some(paths.home().to_path_buf());
+        engine_cfg.user_home = paths.user_home().map(Path::to_path_buf);
         engine_cfg.workspace_root = options.workspace_root;
         engine_cfg.workspace_resolver = Some(workspace_resolver);
         engine_cfg.plugins_root = Some(plugins_dir);
@@ -461,6 +462,9 @@ impl LiliaHarnessRuntime {
         engine_cfg.default_provider_id = options.default_provider_id;
         engine_cfg.turn_timeout = Duration::from_secs(DEFAULT_TURN_TIMEOUT_SECS);
         let engine = Arc::new(LiliaAgentEngine::boot(engine_cfg)?);
+        for profile in load_provider_profiles(&paths)? {
+            engine.set_provider_fallback(&profile.id, profile.fallback_provider_id.as_deref());
+        }
         for spec in &all_specs {
             engine.set_profile_spec_settings(spec);
         }
@@ -1242,8 +1246,7 @@ impl LiliaHarnessRuntime {
     // --- Skills ---
 
     pub fn discover_skills(&self) -> Result<SkillRegistry, HarnessError> {
-        self.engine
-            .discover_skills(self.active_workspace_dir().as_deref())
+        Ok(self.discover_skills_with_report()?.registry)
     }
 
     pub fn list_skills(&self) -> Result<Vec<SkillDescriptor>, HarnessError> {
@@ -1304,10 +1307,8 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn discover_skills_with_report(&self) -> Result<SkillDiscoveryReport, HarnessError> {
-        Ok(SkillRegistry::discover_with_report(
-            Some(self.paths.home()),
-            self.active_workspace_dir().as_deref(),
-        )?)
+        self.engine
+            .discover_skills(self.active_workspace_dir().as_deref())
     }
 
     pub fn set_skill_enabled(
@@ -1386,6 +1387,7 @@ impl LiliaHarnessRuntime {
             payload,
             self.active_workspace_dir().as_deref(),
             execute,
+            self.engine.hook_prompt_evaluator(),
         )?)
     }
 
@@ -1631,6 +1633,30 @@ impl LiliaHarnessRuntime {
         model: Option<&str>,
     ) -> Result<(), HarnessError> {
         self.task_bridge().set_task_model_override(task_id, model)
+    }
+
+    pub fn task_mode_override(&self, task_id: &TaskId) -> Option<LiliaMode> {
+        self.task_bridge().task_mode_override(task_id)
+    }
+
+    pub fn set_task_mode_override(
+        &self,
+        task_id: &TaskId,
+        mode: Option<LiliaMode>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge().set_task_mode_override(task_id, mode)
+    }
+
+    pub fn task_cost_limit_usd(&self, task_id: &TaskId) -> Option<f64> {
+        self.task_bridge().task_cost_limit_usd(task_id)
+    }
+
+    pub fn set_task_cost_limit_usd(
+        &self,
+        task_id: &TaskId,
+        limit: Option<f64>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge().set_task_cost_limit_usd(task_id, limit)
     }
 
     pub fn task_reasoning_effort(&self, task_id: &TaskId) -> ReasoningEffort {
@@ -2062,6 +2088,8 @@ impl LiliaHarnessRuntime {
     ) -> Result<(), HarnessError> {
         if let Some(cfg) = profile_to_provider_config(profile)? {
             self.engine.upsert_provider(cfg)?;
+            self.engine
+                .set_provider_fallback(&profile.id, profile.fallback_provider_id.as_deref());
             if profile.is_default {
                 let _ = self.engine.set_default_provider(&profile.id);
             }
@@ -2583,6 +2611,25 @@ impl LiliaHarnessRuntime {
         self.engine.lsp_manager()
     }
 
+    pub fn task_id_for_session(&self, session_id: &str) -> Option<TaskId> {
+        self.engine.task_id_for_session(session_id)
+    }
+
+    pub fn agent_processes(&self) -> &crate::AgentProcessManager {
+        self.engine.agent_processes()
+    }
+
+    pub fn command_isolation(&self) -> crate::CommandIsolationPrefs {
+        self.engine.command_isolation()
+    }
+
+    pub fn set_command_isolation(
+        &self,
+        prefs: crate::CommandIsolationPrefs,
+    ) -> Result<(), HarnessError> {
+        self.engine.set_command_isolation(prefs)
+    }
+
     pub fn terminal_execution_tracker(&self) -> Arc<TerminalExecutionTracker> {
         self.engine.terminal_execution_tracker()
     }
@@ -2593,6 +2640,10 @@ impl LiliaHarnessRuntime {
 
     pub fn subscribe_subagent_live(&self) -> SubagentLiveSubscription {
         self.engine.subscribe_subagent_live()
+    }
+
+    pub fn task_todos(&self, task_id: &TaskId) -> Vec<crate::TodoItem> {
+        self.engine.todos().list(task_id)
     }
 
     pub fn set_subagent_approval_broker(&self, broker: Option<Arc<dyn SubagentApprovalBroker>>) {
@@ -3416,7 +3467,11 @@ fn execute_automation_spec_with_bridge(
     if let Some(perm_mode) = spec.permission_mode {
         bridge.set_task_lilia_permission_mode(&task_id, perm_mode)?;
     }
-    let run = bridge.run_task_prompt(&task_id, &spec.prompt)?;
+    let run = bridge.run_unattended_prompt(
+        &task_id,
+        &spec.prompt,
+        spec.cost_limit_cents.map(|cents| cents as f64 / 100.0),
+    )?;
     let session_id = product_store
         .list_bindings_for_task(&task_id)?
         .first()
@@ -3690,6 +3745,30 @@ impl LiliaTurnExecutor {
         self.task_bridge().set_task_model_override(task_id, model)
     }
 
+    pub fn task_mode_override(&self, task_id: &TaskId) -> Option<LiliaMode> {
+        self.task_bridge().task_mode_override(task_id)
+    }
+
+    pub fn set_task_mode_override(
+        &self,
+        task_id: &TaskId,
+        mode: Option<LiliaMode>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge().set_task_mode_override(task_id, mode)
+    }
+
+    pub fn task_cost_limit_usd(&self, task_id: &TaskId) -> Option<f64> {
+        self.task_bridge().task_cost_limit_usd(task_id)
+    }
+
+    pub fn set_task_cost_limit_usd(
+        &self,
+        task_id: &TaskId,
+        limit: Option<f64>,
+    ) -> Result<(), HarnessError> {
+        self.task_bridge().set_task_cost_limit_usd(task_id, limit)
+    }
+
     pub fn task_reasoning_effort(&self, task_id: &TaskId) -> ReasoningEffort {
         self.task_bridge().task_reasoning_effort(task_id)
     }
@@ -3885,6 +3964,10 @@ impl LiliaTurnExecutor {
 
     pub fn subscribe_subagent_live(&self) -> SubagentLiveSubscription {
         self.engine.subscribe_subagent_live()
+    }
+
+    pub fn task_todos(&self, task_id: &TaskId) -> Vec<crate::TodoItem> {
+        self.engine.todos().list(task_id)
     }
 
     pub fn set_subagent_approval_broker(&self, broker: Option<Arc<dyn SubagentApprovalBroker>>) {

@@ -114,4 +114,21 @@ class PairingUriParserTest {
         assertTrue(result.isFailure)
         assertEquals("配对桥接地址不能包含查询参数或片段", result.exceptionOrNull()?.message)
     }
+
+    @Test
+    fun readsTheCertificateFingerprintOfEncryptedBridges() {
+        val link = "lilia-remote://pair?v=1&ticket=ticket-1&challenge=challenge-1&endpoint=pc-1"
+        val fingerprint = "ab".repeat(32)
+
+        val ticket = PairingUriParser.parse(
+            "$link&bridge=https%3A%2F%2F192.168.1.5%3A41478&fp=$fingerprint",
+        ).getOrThrow()
+        assertEquals(fingerprint, ticket.certificateFingerprint)
+
+        // A fingerprint that cannot be enforced must not be dropped silently.
+        assertTrue(PairingUriParser.parse("$link&bridge=https%3A%2F%2F192.168.1.5%3A41478&fp=abc").isFailure)
+        assertTrue(
+            PairingUriParser.parse("$link&bridge=http%3A%2F%2F192.168.1.5%3A41478&fp=$fingerprint").isFailure,
+        )
+    }
 }

@@ -389,9 +389,9 @@ impl LiliaDesktopApp {
                         toast: Some((
                             "info",
                             String::from(if actual {
-                                "已开启远控 HMAC 防重放签名强制校验"
+                                "已开启设备请求验证"
                             } else {
-                                "已关闭远控 HMAC 防重放签名强制校验"
+                                "已关闭设备请求验证"
                             }),
                         )),
                         error: None,
@@ -414,9 +414,9 @@ impl LiliaDesktopApp {
             store,
             "info",
             if actual {
-                "已开启远控 HMAC 防重放签名强制校验"
+                "已开启设备请求验证"
             } else {
-                "已关闭远控 HMAC 防重放签名强制校验"
+                "已关闭设备请求验证"
             },
         );
         cx.flush_reactive()?;

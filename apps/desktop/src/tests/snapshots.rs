@@ -1167,12 +1167,115 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     let mut empty_light = empty_base;
     empty_light.shell.theme_name = String::from("light");
 
+    let mut home_base = overview_base.clone();
+    home_base.conversation = empty_dark.conversation.clone();
+    home_base.shell.providers_initialized = true;
+    home_base.settings.provider_ready = true;
+    home_base.shell.dock_hidden = crate::store::default_dock_hidden();
+    home_base.shell.active_task_id = String::from("task-new");
+    let now = home_base.shell.now_unix_ms;
+    let row = |id: &str, project: &str, title: &str, minutes: i64| TaskRow {
+        id: id.to_owned(),
+        project_id: project.to_owned(),
+        title: title.to_owned(),
+        status: String::from("Done"),
+        updated_at_ms: now - minutes * 60_000,
+    };
+    home_base.shell.tasks = vec![
+        row(
+            "task-new",
+            "proj-lilia",
+            lilia_harness::DEFAULT_TASK_TITLE,
+            0,
+        ),
+        row("task-1", "proj-lilia", "全应用布局与信息架构重构", 4),
+        row("task-2", "proj-lilia", "接入原生 DiffView 分栏对比", 35),
+        row("task-3", "proj-lilia", "修复终端滚动后选区错位", 180),
+        row("task-4", "proj-lilia", "整理发布说明", 60 * 26),
+        row(
+            "task-5",
+            "proj-lilia",
+            "升级 NanaUI 依赖并核对控件变化",
+            60 * 50,
+        ),
+        row("task-6", "proj-lilia", "导入旧版会话", 60 * 24 * 9),
+        row("task-7", "proj-lilia", "调查启动变慢", 60 * 24 * 40),
+        row("task-8", "proj-nana", "优化 TreeView 折叠节点间距", 12),
+    ];
+    home_base.conversation.live.generating_task_ids = vec![String::from("task-1")];
+    home_base.conversation.live.unread_task_ids = vec![String::from("task-2")];
+    home_base.shell.global_pending_interactions = vec![crate::store::GlobalPendingInteractionRow {
+        task_id: String::from("task-8"),
+        task_title: String::from("优化 TreeView 折叠节点间距"),
+        kind_label: String::from("待审批 1"),
+        count: 1,
+    }];
+    let mut home_dark = home_base.clone();
+    home_dark.shell.theme_name = String::from("dark");
+    let mut home_light = home_base;
+    home_light.shell.theme_name = String::from("light");
+
     let mut overview_dark = overview_base.clone();
     overview_dark.shell.theme_name = String::from("dark");
     overview_dark.shell.active_right_panel = WorkbenchTab::Diff;
     let mut overview_light = overview_base;
     overview_light.shell.theme_name = String::from("light");
     overview_light.shell.active_right_panel = WorkbenchTab::Diff;
+
+    let mut session_dark = overview_dark.clone();
+    session_dark.conversation.interactions = crate::store::InteractionsStore::initial();
+    session_dark.shell.active_right_panel = WorkbenchTab::Terminal;
+    session_dark.tools.terminal.terminal_subtab = String::from("agent");
+    let todo = |content: &str, status| lilia_harness::TodoItem {
+        content: content.to_owned(),
+        status,
+    };
+    session_dark.conversation.session.todos = vec![
+        todo("梳理首屏布局", lilia_harness::TodoStatus::Completed),
+        todo("接入分栏对比", lilia_harness::TodoStatus::InProgress),
+        todo("补充键盘导航测试", lilia_harness::TodoStatus::Pending),
+    ];
+    session_dark.conversation.session.todos_expanded = true;
+    session_dark.conversation.session.subagent_approvals =
+        vec![crate::store::SubagentApprovalRow {
+            id: 1,
+            task_id: session_dark.shell.active_task_id.clone(),
+            tool: String::from("terminal.exec"),
+            detail: String::from("cargo test --workspace\ncwd: apps/desktop"),
+        }];
+    session_dark.conversation.session.processes = vec![
+        crate::store::AgentProcessRow {
+            process_id: String::from("proc-1"),
+            title: String::from("开发服务器"),
+            running: true,
+            stopped: false,
+            exit_code: None,
+            output: String::from("ready on http://localhost:3000\n"),
+        },
+        crate::store::AgentProcessRow {
+            process_id: String::from("proc-2"),
+            title: String::from("cargo watch -x check"),
+            running: false,
+            stopped: false,
+            exit_code: Some(101),
+            output: String::new(),
+        },
+    ];
+    let mut permissions_dark = settings_providers_dark.clone();
+    permissions_dark.settings.active_settings_section = SettingsSection::Permissions;
+    permissions_dark.settings.isolation_enabled = true;
+    permissions_dark.settings.draft_isolation_writable_paths = String::from("/home/me/.cargo");
+    let mut provider_advanced_dark = settings_providers_dark.clone();
+    provider_advanced_dark.settings.provider_advanced_open = true;
+    let mut hook_editor_dark = settings_providers_dark.clone();
+    hook_editor_dark.settings.active_settings_section = SettingsSection::Advanced;
+    hook_editor_dark.settings.advanced_subtab = String::from("hooks");
+    hook_editor_dark.settings.active_editor = crate::store::SettingsEditor::Hook;
+    hook_editor_dark.settings.draft_hook_kind = String::from("prompt");
+    let mut automation_editor_dark = settings_providers_dark.clone();
+    automation_editor_dark.settings.active_settings_section = SettingsSection::MemoryAutomations;
+    automation_editor_dark.settings.active_editor = crate::store::SettingsEditor::Automation;
+    automation_editor_dark.settings.draft_automation_cost_limit = String::from("2.50");
 
     let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
     let showcase_dir =
@@ -1185,6 +1288,12 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             "redesign-empty-light.png",
             ThemeAppearance::Light,
             empty_light,
+        ),
+        ("redesign-home-dark.png", ThemeAppearance::Dark, home_dark),
+        (
+            "redesign-home-light.png",
+            ThemeAppearance::Light,
+            home_light,
         ),
         (
             "redesign-overview-dark.png",
@@ -1230,6 +1339,31 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             "redesign-plugins-dark.png",
             ThemeAppearance::Dark,
             plugins_dark,
+        ),
+        (
+            "redesign-session-activity-dark.png",
+            ThemeAppearance::Dark,
+            session_dark,
+        ),
+        (
+            "redesign-settings-permissions-dark.png",
+            ThemeAppearance::Dark,
+            permissions_dark,
+        ),
+        (
+            "redesign-settings-provider-advanced-dark.png",
+            ThemeAppearance::Dark,
+            provider_advanced_dark,
+        ),
+        (
+            "redesign-settings-hook-editor-dark.png",
+            ThemeAppearance::Dark,
+            hook_editor_dark,
+        ),
+        (
+            "redesign-settings-automation-editor-dark.png",
+            ThemeAppearance::Dark,
+            automation_editor_dark,
         ),
     ];
 
@@ -2471,6 +2605,21 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
                 &project_id,
             )
             .expect("create initial task");
+        // Name the first session so the next one is a separate conversation, not a reuse.
+        let store = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store;
+        let first_task_id = store.shell().active_task_id().get_untracked();
+        store.shell().renaming_task_id().set(first_task_id);
+        store.shell().rename_draft().set(String::from("准备工作区"));
+        program
+            .state
+            .inner
+            .commit_rename(WindowId::PRIMARY, window.document.context_mut())
+            .expect("name initial task");
     }
     settle_host(&mut host, 8);
     click_registered_target(&mut host, target_ids::NEW_TASK);
@@ -2530,10 +2679,10 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
                         );
                         found_project_text = true;
                     }
-                    if a11y.label.as_deref() == Some("Task #2") {
+                    if a11y.label.as_deref() == Some("新会话") {
                         assert_eq!(
                             world.text(id),
-                            Some("Task #2"),
+                            Some("新会话"),
                             "sidebar task row must keep visible text label"
                         );
                         found_task_text = true;
@@ -2546,10 +2695,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             found_project_text,
             "expected sidebar project row text for {project_label}"
         );
-        assert!(
-            found_task_text,
-            "expected sidebar task row text for Task #2"
-        );
+        assert!(found_task_text, "expected sidebar task row text for 新会话");
     }
 
     // b. Composer `/` slash command & `@lib` mention via native TextArea::completions
@@ -4441,6 +4587,7 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
                     custom_headers: std::collections::BTreeMap::new(),
                     context_window_override: None,
                     model_limits: Default::default(),
+                    ..Default::default()
                 },
                 None,
             )
@@ -4682,7 +4829,7 @@ fn offscreen_snapshots_render_empty_usage_overview_in_light_and_dark_themes() {
             let mut initial = WorkbenchStore::initial(LiliaMode::Code);
             initial.shell.providers_initialized = true;
             initial.settings.provider_ready = true;
-            initial.conversation.timeline.global_usage = usage.clone();
+            initial.settings.global_usage = usage.clone();
 
             let (_mounted, _store) = mount_workbench_view(document.context_mut(), doc_id, initial)
                 .expect("mount empty usage workbench");
@@ -4909,7 +5056,8 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
 }
 
 #[test]
-fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_renders_light_and_dark() {
+fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_renders_light_and_dark()
+{
     use std::time::Duration;
 
     use nana_ui::RuntimeProgramUpdate;
@@ -4940,33 +5088,33 @@ fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_rende
     )
     .expect("create headless host");
 
-    let settle_host =
-        |host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>, steps: usize| {
-            host.apply_update(RuntimeProgramUpdate::redraw(WindowId::PRIMARY));
-            host.turn_until_quiescent(Duration::from_millis(16), steps);
-            host.present(WindowId::PRIMARY);
-        };
-    let target_for =
-        |host: &HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>, target_id: &str| {
-            let program = host.program();
-            let session = program
-                .state
-                .inner
-                .window_session(WindowId::PRIMARY)
-                .expect("primary session");
-            let window = program
-                .windows
-                .get(&WindowId::PRIMARY)
-                .expect("primary window");
-            let node = session
-                .targets
-                .mounted_node_id(window.document.context().world(), target_id)
-                .unwrap_or_else(|| panic!("target `{target_id}` must be mounted"));
-            Target {
-                node: Some(node.get()),
-                ..Default::default()
-            }
-        };
+    let settle_host = |host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+                       steps: usize| {
+        host.apply_update(RuntimeProgramUpdate::redraw(WindowId::PRIMARY));
+        host.turn_until_quiescent(Duration::from_millis(16), steps);
+        host.present(WindowId::PRIMARY);
+    };
+    let target_for = |host: &HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+                      target_id: &str| {
+        let program = host.program();
+        let session = program
+            .state
+            .inner
+            .window_session(WindowId::PRIMARY)
+            .expect("primary session");
+        let window = program
+            .windows
+            .get(&WindowId::PRIMARY)
+            .expect("primary window");
+        let node = session
+            .targets
+            .mounted_node_id(window.document.context().world(), target_id)
+            .unwrap_or_else(|| panic!("target `{target_id}` must be mounted"));
+        Target {
+            node: Some(node.get()),
+            ..Default::default()
+        }
+    };
 
     settle_host(&mut host, 12);
 
@@ -5052,7 +5200,11 @@ fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_rende
             SidebarMenuKind::Project
         );
         assert_eq!(
-            session.store.shell().sidebar_menu_target_id().get_untracked(),
+            session
+                .store
+                .shell()
+                .sidebar_menu_target_id()
+                .get_untracked(),
             project_id
         );
         let window = program

@@ -413,6 +413,7 @@ impl LiliaDesktopApp {
             .draft_automation_permission_mode()
             .set(String::from("ask"));
         settings.draft_automation_project_id().set(String::new());
+        settings.draft_automation_cost_limit().set(String::new());
         settings.active_editor().set(SettingsEditor::None);
     }
 
@@ -477,6 +478,14 @@ impl LiliaDesktopApp {
         let permission_mode = Some(parse_automation_permission_mode(
             &settings.draft_automation_permission_mode().get_untracked(),
         ));
+        let cost_limit_cents = crate::store::parse_cost_limit_cents(
+            &settings.draft_automation_cost_limit().get_untracked(),
+        )
+        .map_err(|_| {
+            DesktopError::Harness(HarnessError::Agent(String::from(
+                "费用上限必须是大于 0 的美元金额",
+            )))
+        })?;
         let draft_project = settings.draft_automation_project_id().get_untracked();
         let explicit_project_id =
             (!draft_project.trim().is_empty()).then(|| draft_project.trim().to_owned());
@@ -508,6 +517,7 @@ impl LiliaDesktopApp {
                         interval_secs,
                         cron_expr,
                         permission_mode,
+                        cost_limit_cents,
                         project_id: preserved_project_id,
                         task_id: preserved_task_id,
                         enabled: preserved_enabled,
@@ -574,6 +584,7 @@ impl LiliaDesktopApp {
                     interval_secs,
                     cron_expr,
                     permission_mode,
+                    cost_limit_cents,
                     project_id: preserved_project_id,
                     task_id: preserved_task_id,
                     enabled: preserved_enabled,
@@ -639,6 +650,11 @@ impl LiliaDesktopApp {
             settings
                 .draft_automation_project_id()
                 .set(spec.project_id.unwrap_or_default());
+            settings.draft_automation_cost_limit().set(
+                spec.cost_limit_cents
+                    .map(|cents| format!("{:.2}", cents as f64 / 100.0))
+                    .unwrap_or_default(),
+            );
             settings.active_editor().set(SettingsEditor::Automation);
             cx.flush_reactive()?;
             return Ok(());
@@ -664,6 +680,7 @@ impl LiliaDesktopApp {
                 .draft_automation_permission_mode()
                 .set(String::from("ask"));
             settings.draft_automation_project_id().set(String::new());
+            settings.draft_automation_cost_limit().set(String::new());
             settings.active_editor().set(SettingsEditor::Automation);
             cx.flush_reactive()?;
         }

@@ -354,6 +354,7 @@ fn lifecycle_hooks_real_os_scripts_allow_modify_ask_deny_and_timeout() {
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Global,
+                ..Default::default()
             },
         )
         .expect("upsert global hook");
@@ -374,6 +375,7 @@ fn lifecycle_hooks_real_os_scripts_allow_modify_ask_deny_and_timeout() {
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Project,
+                ..Default::default()
             },
         )
         .expect("upsert project ask hook");
@@ -394,6 +396,7 @@ fn lifecycle_hooks_real_os_scripts_allow_modify_ask_deny_and_timeout() {
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Project,
+                ..Default::default()
             },
         )
         .expect("upsert project deny hook");
@@ -414,6 +417,7 @@ fn lifecycle_hooks_real_os_scripts_allow_modify_ask_deny_and_timeout() {
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Project,
+                ..Default::default()
             },
         )
         .expect("upsert session start hook");
@@ -434,6 +438,7 @@ fn lifecycle_hooks_real_os_scripts_allow_modify_ask_deny_and_timeout() {
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Project,
+                ..Default::default()
             },
         )
         .expect("upsert slow turn end hook");
@@ -531,6 +536,7 @@ fn lifecycle_hooks_real_os_scripts_allow_modify_ask_deny_and_timeout() {
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Project,
+                ..Default::default()
             },
         )
         .expect("upsert post hook");
@@ -726,6 +732,7 @@ fn hooks_post_tool_use_failure_pre_tool_use_ask_and_scoped_message_buffer_work()
             env: BTreeMap::new(),
             cwd: None,
             scope: HookScope::Project,
+            ..Default::default()
         },
         HookRule {
             id: "allow-after-ask".into(),
@@ -739,6 +746,7 @@ fn hooks_post_tool_use_failure_pre_tool_use_ask_and_scoped_message_buffer_work()
             env: BTreeMap::new(),
             cwd: None,
             scope: HookScope::Project,
+            ..Default::default()
         },
         HookRule {
             id: "on-failure".into(),
@@ -752,6 +760,7 @@ fn hooks_post_tool_use_failure_pre_tool_use_ask_and_scoped_message_buffer_work()
             env: BTreeMap::new(),
             cwd: None,
             scope: HookScope::Project,
+            ..Default::default()
         },
     ];
     let engine = HookEngine::from_rules(rules, Some(dir.path().to_path_buf())).expect("engine");
@@ -1118,6 +1127,7 @@ fn hooks_extended_events_claude_settings_import_dry_run_and_scope_change_work() 
         env: BTreeMap::new(),
         cwd: None,
         scope: HookScope::Global,
+        ..Default::default()
     };
     store.upsert_hook(HookScope::Global, rule.clone()).unwrap();
     assert!(
@@ -1318,6 +1328,7 @@ fn hooks_dry_run_event_check_local_settings_ids_regex_and_decision_explicit_work
         env: BTreeMap::new(),
         cwd: None,
         scope: HookScope::Global,
+        ..Default::default()
     };
     store.upsert_hook(HookScope::Global, valid_rule.clone()).unwrap();
     let invalid_replacement = HookRule {
@@ -1440,6 +1451,7 @@ fn hooks_dry_run_event_check_local_settings_ids_regex_and_decision_explicit_work
         env: BTreeMap::new(),
         cwd: None,
         scope: HookScope::Project,
+        ..Default::default()
     };
     let pre_payload = HookPayload {
         event: HookEvent::PreToolUse,
@@ -1470,6 +1482,7 @@ fn hooks_dry_run_event_check_local_settings_ids_regex_and_decision_explicit_work
             env: BTreeMap::new(),
             cwd: None,
             scope: HookScope::Project,
+            ..Default::default()
         }],
         Some(ws.clone()),
     )
@@ -1494,6 +1507,7 @@ fn hooks_dry_run_event_check_local_settings_ids_regex_and_decision_explicit_work
             env: BTreeMap::new(),
             cwd: None,
             scope: HookScope::Project,
+            ..Default::default()
         }],
         Some(ws),
     )

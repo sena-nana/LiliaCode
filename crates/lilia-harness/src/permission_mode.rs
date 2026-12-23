@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use lilia_contracts::TaskId;
+use lilia_plugin_terminal::{
+    TERMINAL_EXEC_TOOL_NAME, TERMINAL_START_TOOL_NAME, TERMINAL_WRITE_TOOL_NAME,
+};
 use mutsuki_agent_contracts::AgentPermissionMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -296,7 +299,26 @@ impl PermissionModeRegistry {
         Ok(removed)
     }
 
+    /// Deny and ask rules for `terminal.exec` also bind the tools that run commands as a
+    /// long-lived process.
     pub fn evaluate_rule(
+        &self,
+        tool_name: &str,
+        command: Option<&str>,
+        path: Option<&str>,
+    ) -> Option<PermissionRuleAction> {
+        let own = self.evaluate_named_rule(tool_name, command, path);
+        if tool_name == TERMINAL_EXEC_TOOL_NAME || !runs_shell_command(tool_name) {
+            return own;
+        }
+        let inherited = self.evaluate_named_rule(TERMINAL_EXEC_TOOL_NAME, command, path);
+        [PermissionRuleAction::Deny, PermissionRuleAction::Ask]
+            .into_iter()
+            .find(|action| own == Some(*action) || inherited == Some(*action))
+            .or(own)
+    }
+
+    fn evaluate_named_rule(
         &self,
         tool_name: &str,
         command: Option<&str>,
@@ -452,10 +474,19 @@ fn parse_persisted_permission_modes(raw: &str) -> PersistedPermissionModes {
     }
 }
 
+/// Tools whose input is a command line the agent wants executed.
+pub(crate) fn runs_shell_command(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        TERMINAL_EXEC_TOOL_NAME | TERMINAL_START_TOOL_NAME | TERMINAL_WRITE_TOOL_NAME
+    )
+}
+
 pub fn extract_command_and_paths_from_args(args: &Value) -> (Option<String>, Vec<String>) {
     let command = args
         .get("command")
         .or_else(|| args.get("cmd"))
+        .or_else(|| args.get("process_id").and_then(|_| args.get("text")))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|v| !v.is_empty())

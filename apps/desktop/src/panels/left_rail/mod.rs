@@ -1,3 +1,4 @@
+mod activity;
 mod context_menu;
 mod task_row;
 mod workspace_tree;
@@ -16,19 +17,18 @@ use nana_ui::runtime::view::{
 use nana_ui::runtime::{
     ActionId, Activate, AlignSpec, ControlSize, Entity, IconButton, LengthSpec, RowToolsRest,
     SecondaryPress, SemanticColorRole, SettingsBack, SettingsSidebar, SettingsTabSelected,
-    SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, SidebarRowTone, Spinner,
-    StableNodeId, Stack, Text, sidebar_row_depth_inset, sidebar_row_tool_button,
+    SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, SidebarRowTone, StableNodeId, Stack,
+    Text, sidebar_row_depth_inset, sidebar_row_tool_button,
 };
-use nana_ui::theme::{RadiusTier, SpacingRole, SpacingStep, TypeRole, space, type_scale};
+use nana_ui::theme::{SpacingRole, SpacingStep, TypeRole, space};
 
 use crate::actions::ACTION_NEW_TASK;
 use crate::messages::{ConversationMsg, SettingsMsg, ShellMsg};
 use crate::panels::settings::{settings_model, settings_section_from_tab_id, settings_state_for};
 use crate::store::{
-    ConversationStoreStoreFields, InteractionsStoreStoreFields, LiveStreamStoreStoreFields,
-    ProjectRow, ProjectRowStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
-    SidebarMenuKind, TaskRow, TaskRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    WorkbenchTab,
+    ConversationStoreStoreFields, LiveStreamStoreStoreFields, ProjectRow, ProjectRowStoreFields,
+    SettingsStoreStoreFields, ShellStoreStoreFields, SidebarMenuKind, TaskRow, TaskRowStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
 };
 use crate::target_ids::{self, TargetRegistry, bind_target};
 use crate::view::DesktopDispatcher;
@@ -51,13 +51,13 @@ pub(crate) fn format_relative_time_compact(updated_at_ms: i64, now_ms: i64) -> S
     if elapsed_secs < 60 {
         String::from("刚刚")
     } else if elapsed_secs < 3600 {
-        format!("{}m", elapsed_secs / 60)
+        format!("{} 分钟", elapsed_secs / 60)
     } else if elapsed_secs < 86_400 {
-        format!("{}h", elapsed_secs / 3600)
+        format!("{} 小时", elapsed_secs / 3600)
     } else if elapsed_secs < 86_400 * 30 {
-        format!("{}d", elapsed_secs / 86_400)
+        format!("{} 天", elapsed_secs / 86_400)
     } else {
-        format!("{}mo", elapsed_secs / (86_400 * 30))
+        format!("{} 个月", elapsed_secs / (86_400 * 30))
     }
 }
 
