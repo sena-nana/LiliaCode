@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use lilia_contracts::{
-    AgentSessionRef, ProjectionEventId, TaskId, TimelineProjectionEvent, normalize_timeline_status,
-    sanitize_timeline_payload, timeline_action_kind_for_event, timeline_contract,
-    truncate_timeline_text,
+    AgentSessionRef, ConversationId, ProjectionEventId, TimelineProjectionEvent,
+    normalize_timeline_status, sanitize_timeline_payload, timeline_action_kind_for_event,
+    timeline_contract, truncate_timeline_text,
 };
 pub use lilia_contracts::{
     TimelineDisplayPayload, TimelineRecalledMemory, TimelineRole, TimelineStepKind, TimelineTone,
@@ -25,7 +25,7 @@ struct TrajItemView<'a> {
 /// Projects harness [`AgentMessage`] transcript + [`LiliaTrajectoryView`] into canonical
 /// [`TimelineProjectionEvent`] rows matching `timeline-contract.json`.
 pub fn project_trajectory_to_timeline_events(
-    task_id: &TaskId,
+    task_id: &ConversationId,
     agent_session: &AgentSessionRef,
     messages: &[AgentMessage],
     trajectory: Option<&LiliaTrajectoryView>,
@@ -370,7 +370,7 @@ fn stable_item_id(
 
 fn build_user_projection(
     id: String,
-    task_id: &TaskId,
+    task_id: &ConversationId,
     agent_session: &AgentSessionRef,
     sequence: u64,
     turn_id: Option<String>,
@@ -412,7 +412,7 @@ fn build_user_projection(
 
 struct ReplyProjectionArgs<'a> {
     id: String,
-    task_id: &'a TaskId,
+    task_id: &'a ConversationId,
     agent_session: &'a AgentSessionRef,
     sequence: u64,
     turn_id: Option<String>,
@@ -473,7 +473,7 @@ fn build_reply_projection(args: ReplyProjectionArgs<'_>) -> TimelineProjectionEv
 
 struct StepProjectionArgs<'a> {
     id: String,
-    task_id: &'a TaskId,
+    task_id: &'a ConversationId,
     agent_session: &'a AgentSessionRef,
     sequence: u64,
     turn_id: Option<String>,
@@ -538,7 +538,7 @@ fn build_step_projection(args: StepProjectionArgs<'_>) -> TimelineProjectionEven
 }
 
 fn project_assistant_group(
-    task_id: &TaskId,
+    task_id: &ConversationId,
     agent_session: &AgentSessionRef,
     group_idx: usize,
     items: &[TrajItemView<'_>],
@@ -614,7 +614,7 @@ fn project_assistant_group(
 
 #[allow(clippy::too_many_arguments)]
 fn project_process_group(
-    task_id: &TaskId,
+    task_id: &ConversationId,
     agent_session: &AgentSessionRef,
     group_idx: usize,
     source_kind: &str,
@@ -938,7 +938,7 @@ mod tests {
 
     #[test]
     fn projects_trajectory_and_merges_tool_calls_to_contract_events() {
-        let task_id = TaskId::new("task-1").unwrap();
+        let task_id = ConversationId::new("task-1").unwrap();
         let session = AgentSessionRef::new("sess-1").unwrap();
         let events = vec![
             AgentEventEnvelope {
@@ -1018,7 +1018,7 @@ mod tests {
 
     #[test]
     fn projects_fallback_messages_when_trajectory_is_absent() {
-        let task_id = TaskId::new("task-2").unwrap();
+        let task_id = ConversationId::new("task-2").unwrap();
         let session = AgentSessionRef::new("sess-2").unwrap();
         let messages = vec![
             AgentMessage::user("Hello"),
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[test]
     fn projects_recalled_memories_from_memory_context_injection() {
-        let task_id = TaskId::new("task-mem").unwrap();
+        let task_id = ConversationId::new("task-mem").unwrap();
         let session = AgentSessionRef::new("sess-mem").unwrap();
         let events = vec![
             AgentEventEnvelope {
@@ -1095,7 +1095,7 @@ mod tests {
 
     #[test]
     fn filters_internal_context_assembly_and_keeps_chronological_thinking_order() {
-        let task_id = TaskId::new("task-chrono").unwrap();
+        let task_id = ConversationId::new("task-chrono").unwrap();
         let session = AgentSessionRef::new("sess-chrono").unwrap();
         let events = vec![
             AgentEventEnvelope {
@@ -1228,7 +1228,7 @@ mod tests {
 
     #[test]
     fn keeps_attachment_only_user_message_before_thinking_and_reply() {
-        let task_id = TaskId::new("task-attach").unwrap();
+        let task_id = ConversationId::new("task-attach").unwrap();
         let session = AgentSessionRef::new("sess-attach").unwrap();
         let events = vec![
             AgentEventEnvelope {
@@ -1276,7 +1276,7 @@ mod tests {
 
     #[test]
     fn hoists_same_turn_user_message_before_pre_turn_visible_context_without_moving_compaction() {
-        let task_id = TaskId::new("task-hoist").unwrap();
+        let task_id = ConversationId::new("task-hoist").unwrap();
         let session = AgentSessionRef::new("sess-hoist").unwrap();
         let events = vec![
             AgentEventEnvelope {

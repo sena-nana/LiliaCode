@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use lilia_contracts::{ConversationWorkspace, ConversationWorktree, TaskId};
+use lilia_contracts::{ConversationId, ConversationWorkspace, ConversationWorktree};
 use lilia_plugin_coding::{
     DiffFile, DiffLine, GitCommitResult, UncommittedPaths, git_commit_paths, git_diff_since,
     git_ignored_paths, git_uncommitted_paths, parse_unified_diff,
@@ -68,7 +68,7 @@ pub struct LineAnchor {
 impl LiliaHarnessRuntime {
     pub fn conversation_changes(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         scope: ChangeScope,
     ) -> Result<ConversationChanges, HarnessError> {
         let Some(session_id) = self.bound_session(conversation)? else {
@@ -139,7 +139,7 @@ impl LiliaHarnessRuntime {
 
     fn worktree_changes(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         worktree: &ConversationWorktree,
     ) -> Result<ConversationChanges, HarnessError> {
         let sandbox = self.workspace_sandbox(WorkspaceRef::Conversation(conversation.clone()))?;
@@ -176,7 +176,7 @@ impl LiliaHarnessRuntime {
     /// The turn [`ChangeScope::LastTurn`] covers.
     pub fn latest_conversation_turn(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
     ) -> Result<Option<String>, HarnessError> {
         let Some(session_id) = self.bound_session(conversation)? else {
             return Ok(None);
@@ -188,7 +188,7 @@ impl LiliaHarnessRuntime {
     /// Every turn of the conversation, oldest first.
     pub(crate) fn conversation_turns(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
     ) -> Result<Vec<String>, HarnessError> {
         let Some(session_id) = self.bound_session(conversation)? else {
             return Ok(Vec::new());
@@ -207,7 +207,7 @@ impl LiliaHarnessRuntime {
     /// out one line, the answer is `None` rather than a guess.
     pub fn locate_lines(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         anchors: &[LineAnchor],
     ) -> Result<Vec<Option<u32>>, HarnessError> {
         let session_id = self.bound_session(conversation)?;
@@ -248,7 +248,7 @@ impl LiliaHarnessRuntime {
     /// Commits `paths` in the directory `conversation` works in and leaves other changes alone.
     pub fn commit_conversation_files(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         paths: &[String],
         message: &str,
     ) -> Result<GitCommitResult, HarnessError> {
@@ -260,10 +260,10 @@ impl LiliaHarnessRuntime {
             .map_err(|error| HarnessError::Agent(error.to_string()))
     }
 
-    fn bound_session(&self, conversation: &TaskId) -> Result<Option<String>, HarnessError> {
+    fn bound_session(&self, conversation: &ConversationId) -> Result<Option<String>, HarnessError> {
         Ok(self
             .product_store()
-            .list_bindings_for_task(conversation)?
+            .list_bindings_for_conversation(conversation)?
             .first()
             .map(|binding| binding.agent_session.as_str().to_owned()))
     }
@@ -271,7 +271,7 @@ impl LiliaHarnessRuntime {
     /// Paths of `first_touch_at` that another conversation in `sandbox` recorded since then.
     fn changed_elsewhere(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         own_session: &str,
         sandbox: &WorkspaceSandbox,
         first_touch_at: &BTreeMap<String, u64>,
@@ -284,7 +284,7 @@ impl LiliaHarnessRuntime {
         let store = engine.checkpoint_store();
         // A forked conversation starts with copies of these turns.
         let own_turns = store.touched_since(own_session, 0)?;
-        for other in self.product_store().list_tasks()? {
+        for other in self.product_store().list_conversations()? {
             if other.id == *conversation {
                 continue;
             }

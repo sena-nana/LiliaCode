@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use lilia_contracts::{
-    BrowserOperation, BrowserRequest, BrowserScope, BrowserState, ProjectId, TaskId,
+    BrowserOperation, BrowserRequest, BrowserScope, BrowserState, ConversationId, ProjectId,
 };
 use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentKitPluginDescriptor,
@@ -52,10 +52,10 @@ impl ProtocolSpec for BrowserToolProtocol {}
 fn scope_schema_properties() -> Value {
     json!({
         "type": "object",
-        "required": ["projectId", "taskId", "tabId"],
+        "required": ["projectId", "conversationId", "tabId"],
         "properties": {
             "projectId": { "type": "string" },
-            "taskId": { "type": "string" },
+            "conversationId": { "type": "string" },
             "tabId": { "type": "string" }
         },
         "additionalProperties": false
@@ -75,7 +75,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                 "properties": {
                     "scope": scope_schema_properties(),
                     "projectId": { "type": "string" },
-                    "taskId": { "type": "string" },
+                    "conversationId": { "type": "string" },
                     "tabId": { "type": "string" },
                     "lifecycle": { "type": "integer", "minimum": 1 },
                     "pageVersion": { "type": "integer", "minimum": 1 }
@@ -94,7 +94,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                 "properties": {
                     "scope": scope_schema_properties(),
                     "projectId": { "type": "string" },
-                    "taskId": { "type": "string" },
+                    "conversationId": { "type": "string" },
                     "tabId": { "type": "string" },
                     "lifecycle": { "type": "integer", "minimum": 1 },
                     "pageVersion": { "type": "integer", "minimum": 1 },
@@ -114,7 +114,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                 "properties": {
                     "scope": scope_schema_properties(),
                     "projectId": { "type": "string" },
-                    "taskId": { "type": "string" },
+                    "conversationId": { "type": "string" },
                     "tabId": { "type": "string" },
                     "lifecycle": { "type": "integer", "minimum": 1 },
                     "pageVersion": { "type": "integer", "minimum": 1 },
@@ -141,7 +141,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                 "properties": {
                     "scope": scope_schema_properties(),
                     "projectId": { "type": "string" },
-                    "taskId": { "type": "string" },
+                    "conversationId": { "type": "string" },
                     "tabId": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 },
@@ -158,7 +158,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                 "properties": {
                     "scope": scope_schema_properties(),
                     "projectId": { "type": "string" },
-                    "taskId": { "type": "string" },
+                    "conversationId": { "type": "string" },
                     "tabId": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 },
@@ -646,6 +646,14 @@ fn validate_external_write_approval(execution: &AgentToolExecuteRequest) -> Agen
     Ok(())
 }
 
+/// Older sessions and hosts call it `taskId`.
+fn optional_conversation_id(scope: &Map<String, Value>) -> AgentResult<Option<String>> {
+    match optional_alias_non_empty_string(scope, "conversationId", "conversation_id")? {
+        Some(id) => Ok(Some(id)),
+        None => optional_alias_non_empty_string(scope, "taskId", "task_id"),
+    }
+}
+
 fn parse_scope_and_versions(
     input: &Map<String, Value>,
     context: Option<&Value>,
@@ -661,7 +669,7 @@ fn parse_scope_and_versions(
     };
 
     let mut project_id = optional_alias_non_empty_string(scope_map, "projectId", "project_id")?;
-    let mut task_id = optional_alias_non_empty_string(scope_map, "taskId", "task_id")?;
+    let mut task_id = optional_conversation_id(scope_map)?;
     let mut tab_id = optional_alias_non_empty_string(scope_map, "tabId", "tab_id")?;
 
     if let Some(ctx_val) = context
@@ -685,12 +693,12 @@ fn parse_scope_and_versions(
                 _ => {}
             }
         }
-        if let Some(bound_task) = optional_alias_non_empty_string(ctx_scope, "taskId", "task_id")? {
+        if let Some(bound_task) = optional_conversation_id(ctx_scope)? {
             match &task_id {
                 Some(input_task) if input_task != &bound_task => {
                     return Err(AgentError::new(
                         "browser.scope_authority_mismatch",
-                        "model input cannot override host-bound taskId",
+                        "model input cannot override host-bound conversationId",
                     ));
                 }
                 None => task_id = Some(bound_task),
@@ -713,15 +721,16 @@ fn parse_scope_and_versions(
 
     let project_raw = project_id
         .ok_or_else(|| AgentError::invalid_input("tool input requires `scope.projectId`"))?;
-    let task_raw =
-        task_id.ok_or_else(|| AgentError::invalid_input("tool input requires `scope.taskId`"))?;
+    let task_raw = task_id
+        .ok_or_else(|| AgentError::invalid_input("tool input requires `scope.conversationId`"))?;
     let tab_raw =
         tab_id.ok_or_else(|| AgentError::invalid_input("tool input requires `scope.tabId`"))?;
 
     let scope = BrowserScope {
         project_id: ProjectId::new(project_raw)
             .map_err(|err| AgentError::invalid_input(err.to_string()))?,
-        task_id: TaskId::new(task_raw).map_err(|err| AgentError::invalid_input(err.to_string()))?,
+        task_id: ConversationId::new(task_raw)
+            .map_err(|err| AgentError::invalid_input(err.to_string()))?,
         tab_id: tab_raw,
     };
 

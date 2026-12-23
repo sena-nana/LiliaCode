@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use lilia_contracts::TaskId;
+use lilia_contracts::ConversationId;
 use lilia_harness::{CheckKind, CheckOutcome, LiliaHarnessRuntime, TurnCheck, TurnSummary};
 
 use crate::timeline::{TimelineEntryRow, TimelineRole};
@@ -40,7 +40,10 @@ pub enum ResultState {
 /// By turn id. A result does not change once its turn has ended.
 pub type TurnResults = BTreeMap<String, TurnResult>;
 
-pub fn load_turn_results(harness: &LiliaHarnessRuntime, conversation: &TaskId) -> TurnResults {
+pub fn load_turn_results(
+    harness: &LiliaHarnessRuntime,
+    conversation: &ConversationId,
+) -> TurnResults {
     harness
         .turn_summaries(conversation)
         .unwrap_or_default()

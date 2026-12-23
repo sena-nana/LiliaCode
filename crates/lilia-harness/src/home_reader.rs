@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use lilia_contracts::{ProductTask, Project, ProjectId, TaskId};
+use lilia_contracts::{ConversationId, ProductConversation, Project, ProjectId};
 use lilia_plugin_browser::BrowserSessionManager;
 use lilia_plugin_coding::GitStatusSnapshot;
 use lilia_plugin_creator::{
@@ -34,6 +34,13 @@ pub struct LiliaHomeStatus {
     pub profile_id: String,
     pub project_count: usize,
     pub task_count: usize,
+}
+
+/// A stored conversation and the status phones show for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedConversation {
+    pub conversation: ProductConversation,
+    pub status: &'static str,
 }
 
 /// Stored state of a home, read without a [`lilia_storage::HomeWriter`].
@@ -68,7 +75,7 @@ impl LiliaHomeReader {
             active_mode: mode,
             profile_id: profile.profile_id,
             project_count: self.list_projects()?.len(),
-            task_count: self.product_store.list_tasks()?.len(),
+            task_count: self.product_store.list_conversations()?.len(),
         })
     }
 
@@ -78,12 +85,11 @@ impl LiliaHomeReader {
 
     /// Each `status` comes from the session log. A turn whose process died reads as running until a
     /// runtime opens the home.
-    pub fn list_tasks(&self) -> Result<Vec<ProductTask>, HarnessError> {
-        let mut tasks = self.product_store.list_tasks()?;
+    pub fn list_tasks(&self) -> Result<Vec<ReportedConversation>, HarnessError> {
         let mut sessions = HashMap::new();
         for binding in self.product_store.list_all_bindings()? {
             sessions
-                .entry(binding.task_id)
+                .entry(binding.conversation_id)
                 .or_insert(binding.agent_session);
         }
         let store = if sessions.is_empty() {
@@ -91,20 +97,25 @@ impl LiliaHomeReader {
         } else {
             Some(SqliteSessionPersistence::open_read_only(&self.paths)?)
         };
-        for task in &mut tasks {
-            if task.interrupted_at.is_some() {
-                task.status = reported_status(Some(ConversationRunState::Failed));
-                continue;
-            }
-            // One unreadable session does not hide the other conversations.
-            let logged = store
-                .as_ref()
-                .zip(sessions.get(&task.id))
-                .and_then(|(store, session)| store.load_session(session.as_str()).ok()?)
-                .and_then(|session| ConversationRunState::from_session(&session));
-            task.status = reported_status(logged.or_else(|| imported_state(task)));
+        let mut reported = Vec::new();
+        for conversation in self.product_store.list_conversations()? {
+            let state = if conversation.interrupted_at.is_some() {
+                Some(ConversationRunState::Failed)
+            } else {
+                // One unreadable session does not hide the other conversations.
+                store
+                    .as_ref()
+                    .zip(sessions.get(&conversation.id))
+                    .and_then(|(store, session)| store.load_session(session.as_str()).ok()?)
+                    .and_then(|session| ConversationRunState::from_session(&session))
+                    .or_else(|| imported_state(&conversation))
+            };
+            reported.push(ReportedConversation {
+                status: reported_status(state),
+                conversation,
+            });
         }
-        Ok(tasks)
+        Ok(reported)
     }
 
     pub fn list_migration_runs(&self) -> Result<Vec<MigrationRunRecord>, HarnessError> {
@@ -126,23 +137,29 @@ impl LiliaHomeReader {
 
     /// Events and metrics as persisted. Context-window telemetry needs a running engine and is
     /// left unset.
-    pub fn task_trajectory(&self, task_id: &TaskId) -> Result<LiliaTrajectoryView, HarnessError> {
+    pub fn task_trajectory(
+        &self,
+        task_id: &ConversationId,
+    ) -> Result<LiliaTrajectoryView, HarnessError> {
         Ok(match self.task_session(task_id)? {
             Some(session) => LiliaTrajectoryView::from_events(&session.session_id, &session.events),
             None => LiliaTrajectoryView::empty(format!("unbound:{}", task_id.as_str())),
         })
     }
 
-    pub fn task_subagents(&self, task_id: &TaskId) -> Result<Vec<SubagentNode>, HarnessError> {
+    pub fn task_subagents(
+        &self,
+        task_id: &ConversationId,
+    ) -> Result<Vec<SubagentNode>, HarnessError> {
         Ok(self
             .task_session(task_id)?
             .map(|session| project_subagent_tree(&session.events))
             .unwrap_or_default())
     }
 
-    fn task_session(&self, task_id: &TaskId) -> Result<Option<AgentSession>, HarnessError> {
-        let _ = self.product_store.get_task(task_id)?;
-        let bindings = self.product_store.list_bindings_for_task(task_id)?;
+    fn task_session(&self, task_id: &ConversationId) -> Result<Option<AgentSession>, HarnessError> {
+        let _ = self.product_store.get_conversation(task_id)?;
+        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
         let Some(binding) = bindings.first() else {
             return Ok(None);
         };

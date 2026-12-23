@@ -65,7 +65,7 @@ impl LiliaDesktopApp {
             let guard = self.harness_read();
             guard.set_global_lilia_permission_mode(mode)?;
             if !current_task.is_empty() {
-                let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+                let parsed_task = ConversationId::new(&current_task).map_err(HarnessError::from)?;
                 if was_plan {
                     let _ = guard.set_task_plan_mode(&parsed_task, false);
                 }
@@ -105,7 +105,7 @@ impl LiliaDesktopApp {
         let store = session.store;
         let current_task = store.shell().active_task_id().get_untracked();
         if !current_task.is_empty() && !tool.trim().is_empty() {
-            let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+            let parsed_task = ConversationId::new(&current_task).map_err(HarnessError::from)?;
             self.harness_read()
                 .allow_tool_for_session(&parsed_task, tool)?;
             self.show_toast(store, "success", format!("本会话将自动允许工具 `{tool}`"));
@@ -308,7 +308,7 @@ impl LiliaDesktopApp {
                 move |exec, tid| exec.submit_task_approval(tid, &turn_id, decisions),
             )
         } else {
-            let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+            let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
             self.harness_read()
                 .submit_task_approval(&parsed_task, &turn_id, decisions)?;
             let current_project = store.shell().active_project_id().get_untracked();
@@ -354,7 +354,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
 
-        let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(&current_task).map_err(HarnessError::from)?;
         let kind = if resolution.approved {
             PermissionDecisionKind::Approved
         } else {
@@ -432,7 +432,7 @@ impl LiliaDesktopApp {
         if task_id.is_empty() {
             return Ok(());
         }
-        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
         let pending = self
             .harness_read()
             .task_pending_interactions(&parsed_task)?;
@@ -524,7 +524,7 @@ impl LiliaDesktopApp {
         if task_id.is_empty() {
             return Ok(());
         }
-        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
         let pending = self
             .harness_read()
             .task_pending_interactions(&parsed_task)?;
@@ -605,7 +605,7 @@ impl LiliaDesktopApp {
         if task_id.is_empty() {
             return Ok(());
         }
-        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
         let pending = self
             .harness_read()
             .task_pending_interactions(&parsed_task)?;
@@ -666,7 +666,7 @@ impl LiliaDesktopApp {
         if task_id.is_empty() {
             return Ok(());
         }
-        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
         let pending = self
             .harness_read()
             .task_pending_interactions(&parsed_task)?;

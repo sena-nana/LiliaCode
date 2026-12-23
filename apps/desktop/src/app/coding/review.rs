@@ -99,7 +99,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task = TaskId::new(store.shell().active_task_id().get_untracked())
+        let task = ConversationId::new(store.shell().active_task_id().get_untracked())
             .map_err(HarnessError::from)?;
         let latest = self.harness_read().latest_conversation_turn(&task)?;
         let view = if latest.as_deref() == Some(turn_id) {
@@ -136,7 +136,7 @@ impl LiliaDesktopApp {
             ChangeView::Conversation | ChangeView::Repository => ChangeScope::Conversation,
         };
         let task_id = changes.task_id().get_untracked();
-        let task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
         let comments = changes.comments().get_untracked();
         let anchors: Vec<LineAnchor> = comments
             .iter()
@@ -374,7 +374,8 @@ impl LiliaDesktopApp {
         if message.is_empty() || files.is_empty() {
             return Ok(());
         }
-        let task = TaskId::new(changes.task_id().get_untracked()).map_err(HarnessError::from)?;
+        let task =
+            ConversationId::new(changes.task_id().get_untracked()).map_err(HarnessError::from)?;
         self.commit_with_lanes(window_id, cx, context, &message.clone(), move |harness| {
             let committed = harness.commit_conversation_files(&task, &files, &message)?;
             Ok(format!(

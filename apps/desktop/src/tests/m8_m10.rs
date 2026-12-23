@@ -710,7 +710,7 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
                 .plan_mode_enabled()
                 .get_untracked()
         );
-        let tid = lilia_contracts::TaskId::new(&initial_task_id).expect("task id");
+        let tid = lilia_contracts::ConversationId::new(&initial_task_id).expect("task id");
         assert!(app.harness().is_task_plan_mode(&tid));
     }
     app.toggle_plan_mode(WindowId::PRIMARY, document.context_mut())
@@ -725,7 +725,7 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
                 .plan_mode_enabled()
                 .get_untracked()
         );
-        let tid = lilia_contracts::TaskId::new(&initial_task_id).expect("task id");
+        let tid = lilia_contracts::ConversationId::new(&initial_task_id).expect("task id");
         assert!(!app.harness().is_task_plan_mode(&tid));
     }
 
@@ -2001,7 +2001,7 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
     );
     let scope = lilia_harness::BrowserScope {
         project_id: lilia_contracts::ProjectId::new("proj-test").expect("proj id"),
-        task_id: lilia_contracts::TaskId::new("task-test").expect("task id"),
+        task_id: lilia_contracts::ConversationId::new("task-test").expect("task id"),
         tab_id: String::from("tab-1"),
     };
     let _ = app.browser_host_navigate(WindowId::PRIMARY, document.context_mut(), None);
@@ -2442,7 +2442,9 @@ fn settings_wave2_permissions_and_custom_profile_extended_fields() {
 fn settings_wave2_memory_task_scope_and_project_filter() {
     use lilia_harness::{MemoryScope, MemorySource, SaveMemoryInput};
 
-    assert_eq!(crate::panels::settings::scope_label_zh("task"), "任务");
+    for stored in ["conversation", "task"] {
+        assert_eq!(crate::panels::settings::scope_label_zh(stored), "任务");
+    }
     assert_eq!(
         crate::panels::settings::scope_label_zh("project"),
         "当前项目"
@@ -2520,7 +2522,7 @@ fn settings_wave2_memory_task_scope_and_project_filter() {
         store
             .settings()
             .draft_memory_scope()
-            .set(String::from("task"));
+            .set(String::from("conversation"));
         store
             .settings()
             .draft_memory_title()
@@ -2547,8 +2549,35 @@ fn settings_wave2_memory_task_scope_and_project_filter() {
         assert!(
             memories
                 .iter()
-                .any(|m| m.title == "task note" && m.scope == "task")
+                .any(|m| m.title == "task note" && m.scope == "conversation")
         );
+        let shown = |scope: MemoryScope, project: Option<&[String]>, search: &str| {
+            let mut titles = memories
+                .iter()
+                .filter(|row| {
+                    crate::panels::settings::memory_matches_filter(
+                        row,
+                        scope.as_str(),
+                        project,
+                        search,
+                    )
+                })
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>();
+            titles.sort_unstable();
+            titles
+        };
+        let project = Some(&active_ids[..]);
+        assert_eq!(shown(MemoryScope::Conversation, project, ""), ["task note"]);
+        assert_eq!(shown(MemoryScope::Global, project, ""), ["global note"]);
+        assert!(shown(MemoryScope::Project, project, "").contains(&"proj a note"));
+        assert!(!shown(MemoryScope::Project, project, "").contains(&"proj b note"));
+        assert!(shown(MemoryScope::Project, None, "").is_empty());
+        assert_eq!(
+            shown(MemoryScope::Conversation, project, " CONSTRAINT "),
+            ["task note"]
+        );
+        assert!(shown(MemoryScope::Conversation, project, "body").is_empty());
     }
 }
 

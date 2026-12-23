@@ -146,9 +146,9 @@ const fn artifact_status_label(status: ArtifactMaterializationStatus) -> &'stati
 #[cfg(test)]
 mod tests {
     use lilia_contracts::{
-        AgentSessionRef, ArtifactId, MilestoneId, ProductArtifact, ProductMilestone,
-        ProductWorkflow, ProjectAsset, ProjectAssetId, ProjectAssetKind, ProjectId, TaskId,
-        WorkflowId,
+        AgentSessionRef, ArtifactId, ConversationId, MilestoneId, ProductArtifact,
+        ProductMilestone, ProductWorkflow, ProjectAsset, ProjectAssetId, ProjectAssetKind,
+        ProjectId, WorkflowId,
     };
     use lilia_storage::SqliteProductStore;
 
@@ -161,51 +161,57 @@ mod tests {
         assert_eq!(empty, DomainSummary::default());
 
         let project_id = ProjectId::new("proj-1").unwrap();
-        let task_id = TaskId::new("task-1").unwrap();
-        let project = lilia_contracts::Project::new(project_id.clone(), "Demo").unwrap();
-        store.create_project(project).unwrap();
-        let task =
-            lilia_contracts::ProductTask::new(task_id.clone(), project_id.clone(), "Task").unwrap();
-        store.create_task(task).unwrap();
-
-        let milestone =
-            ProductMilestone::new(MilestoneId::new("ms-1").unwrap(), project_id.clone(), "M3")
-                .unwrap();
         store
-            .create_entity(ProductEntity::Milestone(milestone))
+            .create_project(lilia_contracts::Project::new(project_id.clone(), "Demo").unwrap())
             .unwrap();
+        // Nothing in the program creates these three yet.
+        let insert = |entity: ProductEntity| {
+            store
+                .db()
+                .lock()
+                .execute(
+                    "INSERT INTO product_entities(kind, id, payload_json, revision)
+                     VALUES (?1, ?2, ?3, 1)",
+                    rusqlite::params![
+                        entity.kind().as_str(),
+                        entity.id(),
+                        serde_json::to_string(&entity).unwrap()
+                    ],
+                )
+                .unwrap();
+        };
+
+        insert(ProductEntity::Milestone(
+            ProductMilestone::new(MilestoneId::new("ms-1").unwrap(), project_id.clone(), "M3")
+                .unwrap(),
+        ));
 
         let mut workflow =
             ProductWorkflow::new(WorkflowId::new("wf-1").unwrap(), "Review").unwrap();
         workflow.publish();
-        store
-            .create_entity(ProductEntity::Workflow(workflow))
-            .unwrap();
+        store.create_workflow(workflow).unwrap();
 
-        let asset = ProjectAsset::new(
-            ProjectAssetId::new("asset-1").unwrap(),
-            project_id,
-            ProjectAssetKind::Architecture,
-            "Harness",
-            "docs/design/v2-harness-architecture.md",
-        )
-        .unwrap();
-        store
-            .create_entity(ProductEntity::ProjectAsset(asset))
-            .unwrap();
+        insert(ProductEntity::ProjectAsset(
+            ProjectAsset::new(
+                ProjectAssetId::new("asset-1").unwrap(),
+                project_id,
+                ProjectAssetKind::Architecture,
+                "Harness",
+                "docs/design/v2-harness-architecture.md",
+            )
+            .unwrap(),
+        ));
 
         let mut memory_artifact = ProductArtifact::new(
             ArtifactId::new("mem-1").unwrap(),
-            task_id,
+            ConversationId::new("conv-1").unwrap(),
             AgentSessionRef::new("sess-1").unwrap(),
             "memory:cargo-first",
             "text/plain",
         )
         .unwrap();
         memory_artifact.provenance = Some("memory".into());
-        store
-            .create_entity(ProductEntity::Artifact(memory_artifact))
-            .unwrap();
+        insert(ProductEntity::Artifact(memory_artifact));
 
         let summary = read_domain_summary(&store).expect("populated summary");
         assert_eq!(summary.milestone_count, 1);

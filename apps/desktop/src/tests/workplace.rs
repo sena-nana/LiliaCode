@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lilia_harness::{LiliaPermissionMode, TaskId};
+use lilia_harness::{ConversationId, LiliaPermissionMode};
 use nana_ui::runtime::view::StorePath;
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, gpu_probe};
@@ -59,7 +59,7 @@ impl Desk {
             .read()
             .unwrap()
             .set_task_lilia_permission_mode(
-                &TaskId::new(task).unwrap(),
+                &ConversationId::new(task).unwrap(),
                 LiliaPermissionMode::Bypass,
             )
             .unwrap();

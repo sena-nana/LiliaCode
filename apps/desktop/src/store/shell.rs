@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lilia_harness::{
-    ConversationRunState, ConversationRunStates, PairedDeviceSummary, ProductTask, Project,
-    RemoteControlStatus, TaskId, WorkspaceRef,
+    ConversationId, ConversationRunState, ConversationRunStates, PairedDeviceSummary,
+    ProductConversation, Project, RemoteControlStatus, WorkspaceRef,
 };
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
 use nana_ui::runtime::{DockAxis, DockNode};
@@ -143,7 +143,7 @@ pub fn is_dock_pane_front(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> bo
 /// Names the directory the window shows; see [`lilia_harness::WorkspaceRef::parse`].
 pub fn active_workspace_id(store: Store<WorkbenchStore>) -> String {
     let shell = store.shell();
-    match TaskId::new(shell.worktree_task_id().get_untracked()) {
+    match ConversationId::new(shell.worktree_task_id().get_untracked()) {
         Ok(conversation) => WorkspaceRef::Conversation(conversation).key(),
         Err(_) => shell.active_project_id().get_untracked(),
     }
@@ -364,7 +364,7 @@ pub struct TaskRow {
 }
 
 impl TaskRow {
-    pub fn from_task(task: &ProductTask, run_states: &ConversationRunStates) -> Self {
+    pub fn from_task(task: &ProductConversation, run_states: &ConversationRunStates) -> Self {
         Self {
             id: task.id.as_str().to_owned(),
             project_id: task.project_id.as_str().to_owned(),

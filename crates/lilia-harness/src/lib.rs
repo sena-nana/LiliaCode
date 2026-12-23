@@ -87,9 +87,9 @@ pub use engine::{
 pub use lilia_contracts::{
     BrowserControl, BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind,
     BrowserOperation, BrowserPage, BrowserRequest, BrowserScope, BrowserState,
-    BrowserTabRestoration, BrowserTarget, DEFAULT_WORKSPACE_PROJECT_ID,
-    DEFAULT_WORKSPACE_PROJECT_NAME, ProductTask, ProductTaskStatus, ProductWorkflowRunStatus,
-    Project, ProjectId, TaskId, default_workspace_project_id, is_default_workspace_project_id,
+    BrowserTabRestoration, BrowserTarget, ConversationId, DEFAULT_WORKSPACE_PROJECT_ID,
+    DEFAULT_WORKSPACE_PROJECT_NAME, ProductConversation, ProductWorkflowRunStatus, Project,
+    ProjectId, default_workspace_project_id, is_default_workspace_project_id,
     is_opaque_browser_resource_ref,
 };
 pub use lilia_plugin_browser::{
@@ -222,12 +222,13 @@ pub use provider_config::{
     store_provider_secret, store_provider_secret_with_rotation, test_provider_connection,
 };
 pub use home_editor::LiliaHomeEditor;
-pub use home_reader::{LiliaHomeReader, LiliaHomeStatus};
+pub use home_reader::{LiliaHomeReader, LiliaHomeStatus, ReportedConversation};
 pub use remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer};
 pub use run_state::{ConversationRunState, ConversationRunStates};
 pub use runtime::{
     ConversationRecoveryDiagnostic, HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime,
     LiliaHarnessStatus, LiliaTurnExecutor, UserPluginLoadDiagnostic, ensure_home_schema_supported,
+    upgrade_home,
 };
 pub use session_store::SqliteSessionPersistence;
 pub use subagent::{

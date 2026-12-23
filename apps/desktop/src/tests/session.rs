@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use lilia_contracts::TaskId;
+use lilia_contracts::ConversationId;
 use lilia_harness::{
     HookEvent, HookHandler, HookRule, HookScope, LiliaMode, PermissionDecisionKind,
     SubagentApprovalBroker, SubagentApprovalQueue,
@@ -75,7 +75,7 @@ impl Bench {
         let id = self.store().shell().active_task_id().get_untracked();
         self.app
             .harness()
-            .rename_task(&TaskId::new(&id).expect("id"), title)
+            .rename_task(&ConversationId::new(&id).expect("id"), title)
             .expect("rename");
         id
     }
@@ -132,7 +132,7 @@ fn cost_limit_is_saved_for_the_open_session_only() {
         bench
             .app
             .harness()
-            .task_cost_limit_usd(&TaskId::new(&limited).expect("id")),
+            .task_cost_limit_usd(&ConversationId::new(&limited).expect("id")),
         Some(5.0)
     );
 }
@@ -186,7 +186,7 @@ fn deciding_a_subagent_approval_releases_the_waiting_subagent() {
         bench
             .app
             .harness()
-            .session_allowed_tools(&TaskId::new(&task_id).expect("id"))
+            .session_allowed_tools(&ConversationId::new(&task_id).expect("id"))
             .contains(&"workspace.write_file".to_owned())
     );
 
@@ -299,7 +299,7 @@ fn editing_an_http_hook_keeps_its_headers() {
 #[test]
 fn the_pending_list_only_reads_conversations_that_wait_for_the_user() {
     let home = tempfile::tempdir().expect("home");
-    let ask = |runtime: &lilia_harness::LiliaHarnessRuntime, task_id: &TaskId| {
+    let ask = |runtime: &lilia_harness::LiliaHarnessRuntime, task_id: &ConversationId| {
         let session = runtime.ensure_task_session(task_id).expect("session");
         let mut request = super::sample_permission_request();
         request.session_id = session.session_id.clone();

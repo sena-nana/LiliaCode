@@ -1,46 +1,41 @@
 {
   "taskStatuses": [
-    "draft",
-    "waiting",
-    "running",
+    "todo",
+    "in_progress",
     "blocked",
     "done",
     "cancelled"
   ],
   "taskStatusLabels": {
-    "draft": "草稿",
-    "waiting": "等待",
-    "running": "运行",
-    "blocked": "阻塞",
-    "done": "完成",
-    "cancelled": "取消"
+    "todo": "待开始",
+    "in_progress": "进行中",
+    "blocked": "受阻",
+    "done": "已完成",
+    "cancelled": "已取消"
   },
   "taskStatusStateLabels": {
-    "draft": "草稿",
-    "waiting": "等待",
-    "running": "运行中",
-    "blocked": "阻塞",
+    "todo": "待开始",
+    "in_progress": "进行中",
+    "blocked": "受阻",
     "done": "已完成",
     "cancelled": "已取消"
   },
   "projectDashboardStatusOrder": [
     "blocked",
-    "running",
-    "waiting",
-    "draft",
+    "in_progress",
+    "todo",
     "done",
     "cancelled"
   ],
   "projectDashboardActiveStatuses": [
-    "waiting",
-    "running"
+    "in_progress"
   ],
   "projectDashboardBlockedStatuses": [
     "blocked"
   ],
   "projectRoadmapStatusOrder": [
-    "running",
-    "waiting",
+    "in_progress",
+    "todo",
     "blocked",
     "done",
     "cancelled"

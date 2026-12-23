@@ -66,7 +66,7 @@ fn conversation_scoped_records_keep_their_json() {
 
     let memory: MemoryRecord = load(json!({
         "id": "memory-1",
-        "scope": "task",
+        "scope": "conversation",
         "project_id": "project-1",
         "task_id": "task-1",
         "title": "Style",
@@ -78,13 +78,18 @@ fn conversation_scoped_records_keep_their_json() {
         "last_accessed_at": 3,
         "hit_count": 4
     }));
-    assert_eq!(memory.scope, MemoryScope::Task);
+    assert_eq!(memory.scope, MemoryScope::Conversation);
+    assert_eq!(
+        serde_json::from_value::<MemoryScope>(json!("task")).unwrap(),
+        MemoryScope::Conversation,
+        "homes and scripts from before the split"
+    );
     assert_eq!(memory.task_id.as_deref(), Some("task-1"));
     assert_eq!(memory.source, MemorySource::AutoExtracted);
 
     let input: SaveMemoryInput = load(json!({
         "id": "memory-1",
-        "scope": "task",
+        "scope": "conversation",
         "project_id": "project-1",
         "task_id": "task-1",
         "title": "Style",

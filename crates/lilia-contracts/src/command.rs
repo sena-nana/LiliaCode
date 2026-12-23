@@ -1,6 +1,20 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ExpectedRevision, ProductError};
+use crate::{AgentSessionRef, ExpectedRevision, ProductError, WorkflowRunId};
+
+/// Who caused a change. The host fills it in; no input from a model or a client may choose it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
+pub enum Actor {
+    User,
+    Agent { session: AgentSessionRef },
+    Workflow { run: WorkflowRunId },
+    Remote { device_id: String },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -29,6 +43,9 @@ pub struct ProductCommandMeta {
     pub command_id: String,
     pub idempotency_key: IdempotencyKey,
     pub expected_revision: Option<ExpectedRevision>,
+    /// Ignored when read from JSON, so that a caller outside the host cannot name an actor.
+    #[serde(skip_deserializing)]
+    pub actor: Option<Actor>,
 }
 
 impl ProductCommandMeta {
@@ -47,6 +64,7 @@ impl ProductCommandMeta {
             command_id,
             idempotency_key,
             expected_revision: None,
+            actor: None,
         })
     }
 
@@ -99,6 +117,15 @@ pub struct ProductEvent {
     pub entity_id: String,
     pub action: String,
     pub revision: Option<u64>,
+    /// `None` for events recorded before actors were.
+    #[serde(default)]
+    pub actor: Option<Actor>,
+    /// Unix epoch milliseconds. `None` for events recorded before times were.
+    #[serde(default)]
+    pub occurred_at: Option<i64>,
+    /// The workflow run whose step led to this event.
+    #[serde(default)]
+    pub caused_by_run: Option<WorkflowRunId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,4 +162,23 @@ impl PageRequest {
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next: Option<ProductEventSequence>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_read_from_json_never_carries_an_actor() {
+        let mut meta =
+            ProductCommandMeta::create("command-1", IdempotencyKey::new("key-1").unwrap()).unwrap();
+        meta.actor = Some(Actor::User);
+        let wire = serde_json::to_value(&meta).unwrap();
+        assert_eq!(wire["actor"], serde_json::json!({ "kind": "user" }));
+
+        let read: ProductCommandMeta = serde_json::from_value(wire).unwrap();
+
+        assert_eq!(read.command_id, "command-1");
+        assert_eq!(read.actor, None);
+    }
 }

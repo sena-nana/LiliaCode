@@ -32,6 +32,13 @@ pub enum DbError {
         message: String,
     },
 
+    /// The disk is full, or its files cannot be written or created.
+    #[error("cannot write the database during {operation}: {message}")]
+    Unwritable {
+        operation: &'static str,
+        message: String,
+    },
+
     #[error("database integrity check failed: {message}")]
     Integrity { message: String },
 
@@ -62,8 +69,22 @@ pub enum DbError {
 }
 
 impl DbError {
-    fn storage(operation: &'static str, error: impl std::fmt::Display) -> Self {
-        Self::Storage {
+    pub(crate) fn storage(operation: &'static str, error: rusqlite::Error) -> Self {
+        let message = error.to_string();
+        match error.sqlite_error_code() {
+            Some(
+                ErrorCode::DiskFull
+                | ErrorCode::ReadOnly
+                | ErrorCode::CannotOpen
+                | ErrorCode::PermissionDenied
+                | ErrorCode::SystemIoFailure,
+            ) => Self::Unwritable { operation, message },
+            _ => Self::Storage { operation, message },
+        }
+    }
+
+    pub(crate) fn unwritable(operation: &'static str, error: std::io::Error) -> Self {
+        Self::Unwritable {
             operation,
             message: error.to_string(),
         }
@@ -103,7 +124,7 @@ impl Db {
     pub(crate) fn open(path: &Path, writer: &HomeWriter) -> Result<Self, DbError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|error| DbError::storage("create database directory", error))?;
+                .map_err(|error| DbError::unwritable("create database directory", error))?;
         }
         let connection =
             Connection::open(path).map_err(|error| DbError::storage("open database", error))?;

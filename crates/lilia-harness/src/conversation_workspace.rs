@@ -4,10 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, TryLockError};
 
-use lilia_contracts::{
-    ConversationId, ConversationWorkspace, ConversationWorktree, ExpectedRevision,
-    ProductConversation, ProductEntity, ProductEntityKind, ProductError, ProjectId, TaskId,
-};
+use lilia_contracts::{ConversationId, ConversationWorkspace, ConversationWorktree, ProjectId};
 use lilia_plugin_coding::{
     CodingError, GhCli, MergeOutcome, MergePreflight, MergeRequest, PullRequest, PullRequestDraft,
     PullRequestSupport, SessionWorktreeBase, WorktreeUnfinished, create_session_worktree,
@@ -15,7 +12,7 @@ use lilia_plugin_coding::{
     merge_preflight, session_worktree_base, suggest_branch_name, worktree_unfinished,
 };
 use lilia_plugin_workspace::WorkspaceSandbox;
-use lilia_storage::{ProductRepository, SqliteProductStore};
+use lilia_storage::SqliteProductStore;
 
 use crate::runtime::project_workspace_sandbox_for_store;
 use crate::task_bridge::is_default_task_title;
@@ -30,7 +27,7 @@ const CONVERSATION_PREFIX: &str = "conversation:";
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WorkspaceRef {
     Project(ProjectId),
-    Conversation(TaskId),
+    Conversation(ConversationId),
 }
 
 impl WorkspaceRef {
@@ -44,7 +41,7 @@ impl WorkspaceRef {
 
     pub fn parse(key: &str) -> Result<Self, HarnessError> {
         Ok(match key.strip_prefix(CONVERSATION_PREFIX) {
-            Some(id) => Self::Conversation(TaskId::new(id)?),
+            Some(id) => Self::Conversation(ConversationId::new(id)?),
             None => Self::Project(ProjectId::new(key)?),
         })
     }
@@ -99,8 +96,9 @@ pub enum WorktreeRemoval {
 }
 
 /// One lock for each conversation, so that its directory is not removed while it is prepared.
-fn directory_lock(conversation: &TaskId) -> Arc<Mutex<()>> {
-    static LOCKS: LazyLock<Mutex<HashMap<TaskId, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+fn directory_lock(conversation: &ConversationId) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<ConversationId, Arc<Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
     let mut locks = LOCKS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -136,7 +134,7 @@ impl ConversationWorkspaces {
     /// What would be lost with the worktree of `conversation`; `None` when it has none on disk.
     pub fn unfinished(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
     ) -> Result<Option<WorktreeUnfinished>, HarnessError> {
         let ConversationWorkspace::Worktree(worktree) = load_workspace(&self.store, conversation)?
         else {
@@ -152,7 +150,7 @@ impl ConversationWorkspaces {
     /// project then has checked out.
     pub fn remove(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         removal: WorktreeRemoval,
     ) -> Result<(), HarnessError> {
         hold_directory!(conversation);
@@ -199,7 +197,10 @@ impl ConversationWorkspaces {
         )
     }
 
-    pub fn preflight_merge(&self, conversation: &TaskId) -> Result<MergePreflight, HarnessError> {
+    pub fn preflight_merge(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<MergePreflight, HarnessError> {
         let worktree = self.worktree_of(conversation)?;
         let target = open_project_directory(&worktree)?;
         Ok(merge_preflight(
@@ -212,7 +213,7 @@ impl ConversationWorkspaces {
     /// Merges the branch of `conversation` into its base branch, as `preflight` showed it.
     pub fn merge(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         preflight: &MergePreflight,
     ) -> Result<MergeOutcome, HarnessError> {
         let worktree = self.worktree_of(conversation)?;
@@ -229,7 +230,7 @@ impl ConversationWorkspaces {
         )?)
     }
 
-    pub fn push(&self, conversation: &TaskId, remote: &str) -> Result<(), HarnessError> {
+    pub fn push(&self, conversation: &ConversationId, remote: &str) -> Result<(), HarnessError> {
         let worktree = self.worktree_of(conversation)?;
         let sandbox = open_worktree(&worktree)?;
         git_push(&sandbox, Some(remote), Some(&worktree.branch), true)?;
@@ -237,7 +238,7 @@ impl ConversationWorkspaces {
     }
 
     /// Whether `gh` can open a pull request on `remote`. Starts a process, so it takes a moment.
-    pub fn supports_pull_request(&self, conversation: &TaskId, remote: &str) -> bool {
+    pub fn supports_pull_request(&self, conversation: &ConversationId, remote: &str) -> bool {
         let support = || -> Result<PullRequestSupport, HarnessError> {
             let sandbox = open_worktree(&self.worktree_of(conversation)?)?;
             Ok(GhCli::discover().support(&sandbox, remote)?)
@@ -248,7 +249,7 @@ impl ConversationWorkspaces {
     /// Opens a pull request for the pushed branch, unless it already has one.
     pub fn create_pull_request(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         remote: &str,
         title: &str,
         body: &str,
@@ -267,7 +268,10 @@ impl ConversationWorkspaces {
         )?)
     }
 
-    fn worktree_of(&self, conversation: &TaskId) -> Result<ConversationWorktree, HarnessError> {
+    fn worktree_of(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<ConversationWorktree, HarnessError> {
         match load_workspace(&self.store, conversation)? {
             ConversationWorkspace::Worktree(worktree) => Ok(worktree),
             _ => Err(HarnessError::NoWorktree),
@@ -276,7 +280,7 @@ impl ConversationWorkspaces {
 
     fn save_workspace(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         workspace: ConversationWorkspace,
     ) -> Result<(), HarnessError> {
         save_workspace(&self.store, conversation, workspace)
@@ -293,7 +297,7 @@ impl LiliaHarnessRuntime {
 
     pub fn conversation_workspace(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
     ) -> Result<ConversationWorkspace, HarnessError> {
         load_workspace(self.product_store(), conversation)
     }
@@ -301,11 +305,15 @@ impl LiliaHarnessRuntime {
     /// The directory whose files belong to `conversation`: its worktree, or its project's.
     pub fn conversation_workspace_ref(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
     ) -> Result<WorkspaceRef, HarnessError> {
         Ok(match self.conversation_workspace(conversation)? {
             ConversationWorkspace::Worktree(_) => WorkspaceRef::Conversation(conversation.clone()),
-            _ => WorkspaceRef::Project(self.product_store().get_task(conversation)?.project_id),
+            _ => WorkspaceRef::Project(
+                self.product_store()
+                    .get_conversation(conversation)?
+                    .project_id,
+            ),
         })
     }
 
@@ -335,7 +343,7 @@ impl LiliaHarnessRuntime {
     /// project can have worktrees shows in [`Self::worktree_base`] or when a message is sent.
     pub fn choose_conversation_workspace(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         worktree: bool,
     ) -> Result<(), HarnessError> {
         hold_directory!(conversation, or HarnessError::ConversationRunning);
@@ -347,36 +355,49 @@ impl LiliaHarnessRuntime {
         if !planned && self.conversation_started(conversation)? {
             return Err(HarnessError::WorkspaceFixed);
         }
-        self.save_workspace(
-            conversation,
-            if worktree {
-                ConversationWorkspace::PlannedWorktree {
-                    branch: None,
-                    from: None,
-                }
-            } else {
-                ConversationWorkspace::ProjectDirectory
-            },
-        )
+        let workspace = if worktree {
+            ConversationWorkspace::PlannedWorktree {
+                branch: None,
+                from: None,
+            }
+        } else {
+            ConversationWorkspace::ProjectDirectory
+        };
+        if planned {
+            // Started or not, nothing has worked in a directory that does not exist yet.
+            return self.save_workspace(conversation, workspace);
+        }
+        let expected = self
+            .product_store()
+            .get_conversation(conversation)?
+            .revision;
+        self.set_conversation_workspace(conversation, workspace, expected.into())?;
+        Ok(())
     }
 
     /// Moves `conversation` to another project. Its worktree belongs to the repository of the
     /// current one, so it has to go first.
     pub fn move_conversation(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         project: &ProjectId,
     ) -> Result<(), HarnessError> {
         hold_directory!(conversation, or HarnessError::ConversationRunning);
-        if self.product_store().get_task(conversation)?.project_id == *project {
+        if self
+            .product_store()
+            .get_conversation(conversation)?
+            .project_id
+            == *project
+        {
             return Ok(());
         }
+        let workspace = self.conversation_workspace(conversation)?;
         if has_worktree_on_disk(self.product_store(), conversation)? {
             return Err(HarnessError::WorktreeInUse);
         }
         self.product_store()
-            .move_task_project(conversation, project)?;
-        match self.conversation_workspace(conversation)? {
+            .move_conversation(conversation, project)?;
+        match workspace {
             ConversationWorkspace::ProjectDirectory => Ok(()),
             _ => self.save_workspace(
                 conversation,
@@ -388,7 +409,10 @@ impl LiliaHarnessRuntime {
         }
     }
 
-    pub fn conversation_started(&self, conversation: &TaskId) -> Result<bool, HarnessError> {
+    pub fn conversation_started(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<bool, HarnessError> {
         Ok(!self.task_messages(conversation)?.is_empty())
     }
 
@@ -396,7 +420,7 @@ impl LiliaHarnessRuntime {
     /// disappeared.
     pub fn prepare_conversation_workspace(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         prompt: &str,
     ) -> Result<PreparedWorkspace, HarnessError> {
         prepare_workspace(
@@ -409,7 +433,7 @@ impl LiliaHarnessRuntime {
 
     fn save_workspace(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         workspace: ConversationWorkspace,
     ) -> Result<(), HarnessError> {
         save_workspace(self.product_store(), conversation, workspace)
@@ -418,17 +442,13 @@ impl LiliaHarnessRuntime {
     /// Every conversation that has a worktree of its own.
     pub fn conversation_worktrees(
         &self,
-    ) -> Result<Vec<(TaskId, ConversationWorktree)>, HarnessError> {
+    ) -> Result<Vec<(ConversationId, ConversationWorktree)>, HarnessError> {
         Ok(self
             .product_store()
-            .list_entities(ProductEntityKind::Conversation)?
+            .list_conversations()?
             .into_iter()
-            .filter_map(|entity| match entity {
-                ProductEntity::Conversation(ProductConversation {
-                    task_id: Some(task),
-                    workspace: ConversationWorkspace::Worktree(worktree),
-                    ..
-                }) => Some((task, worktree)),
+            .filter_map(|conversation| match conversation.workspace {
+                ConversationWorkspace::Worktree(worktree) => Some((conversation.id, worktree)),
                 _ => None,
             })
             .collect())
@@ -437,7 +457,7 @@ impl LiliaHarnessRuntime {
     /// Replaces the branch name of a worktree that does not exist yet; empty leaves it to the title.
     pub fn name_planned_branch(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
         branch: &str,
     ) -> Result<(), HarnessError> {
         match self.conversation_workspace(conversation)? {
@@ -455,7 +475,7 @@ impl LiliaHarnessRuntime {
     /// Everything to decide on before the work of `conversation` leaves its worktree.
     pub fn conversation_merge_overview(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
     ) -> Result<MergeOverview, HarnessError> {
         let worktree = self.workspaces().worktree_of(conversation)?;
         let sandbox = open_worktree(&worktree)?;
@@ -489,7 +509,7 @@ impl LiliaHarnessRuntime {
     /// The outcome of the tests run last, unless files were changed in a later turn.
     fn latest_test_outcome(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
     ) -> Result<Option<CheckOutcome>, HarnessError> {
         let summaries = self.turn_summaries(conversation)?;
         for turn in self.conversation_turns(conversation)?.iter().rev() {
@@ -537,11 +557,11 @@ pub struct PreparedWorkspace {
 pub(crate) fn prepare_workspace(
     store: &SqliteProductStore,
     home: &Path,
-    conversation: &TaskId,
+    conversation: &ConversationId,
     prompt: &str,
 ) -> Result<PreparedWorkspace, HarnessError> {
     hold_directory!(conversation);
-    let task = store.get_task(conversation)?;
+    let task = store.get_conversation(conversation)?;
     let (branch, from) = match load_workspace(store, conversation)? {
         ConversationWorkspace::ProjectDirectory => {
             return Ok(PreparedWorkspace {
@@ -558,6 +578,7 @@ pub(crate) fn prepare_workspace(
             });
         }
         ConversationWorkspace::PlannedWorktree { branch, from } => (branch, from),
+        ConversationWorkspace::Unreadable => return Err(HarnessError::WorkspaceUnreadable),
     };
     let sandbox = project_workspace_sandbox_for_store(store, &task.project_id)?;
     let branch = match branch {
@@ -597,57 +618,22 @@ pub(crate) fn worktrees_dir(home: &Path, project: &ProjectId) -> PathBuf {
 
 fn save_workspace(
     store: &SqliteProductStore,
-    conversation: &TaskId,
+    conversation: &ConversationId,
     workspace: ConversationWorkspace,
 ) -> Result<(), HarnessError> {
-    if let Some(mut record) = load_record(store, conversation)? {
-        if record.workspace != workspace {
-            let expected = ExpectedRevision::new(record.revision.get())?;
-            record.workspace = workspace;
-            store.update_entity(ProductEntity::Conversation(record), expected)?;
-        }
-    } else if workspace != ConversationWorkspace::default() {
-        let task = store.get_task(conversation)?;
-        let mut record = ProductConversation::new(
-            record_id(conversation)?,
-            task.project_id,
-            Some(task.id),
-            task.title,
-        )?;
-        record.workspace = workspace;
-        store.create_entity(ProductEntity::Conversation(record))?;
-    }
+    let expected = store.get_conversation(conversation)?.revision.into();
+    store.set_conversation_workspace(conversation, workspace, expected)?;
     Ok(())
 }
 
 pub(crate) fn load_workspace(
     store: &SqliteProductStore,
-    conversation: &TaskId,
+    conversation: &ConversationId,
 ) -> Result<ConversationWorkspace, HarnessError> {
-    Ok(load_record(store, conversation)?
-        .map(|record| record.workspace)
-        .unwrap_or_default())
-}
-
-fn load_record(
-    store: &SqliteProductStore,
-    conversation: &TaskId,
-) -> Result<Option<ProductConversation>, HarnessError> {
-    match store.get_entity(
-        ProductEntityKind::Conversation,
-        record_id(conversation)?.as_str(),
-    ) {
-        Ok(ProductEntity::Conversation(record)) => Ok(Some(record)),
-        Ok(_) | Err(ProductError::NotFound { .. }) => Ok(None),
-        Err(error) => Err(error.into()),
+    match store.get_conversation(conversation)?.workspace {
+        ConversationWorkspace::Unreadable => Err(HarnessError::WorkspaceUnreadable),
+        workspace => Ok(workspace),
     }
-}
-
-fn record_id(conversation: &TaskId) -> Result<ConversationId, HarnessError> {
-    Ok(ConversationId::new(format!(
-        "workspace-{}",
-        conversation.as_str()
-    ))?)
 }
 
 fn chosen_branch(branch: &str) -> Option<String> {
@@ -657,10 +643,10 @@ fn chosen_branch(branch: &str) -> Option<String> {
 
 pub(crate) fn has_worktree_on_disk(
     store: &SqliteProductStore,
-    conversation: &TaskId,
+    conversation: &ConversationId,
 ) -> Result<bool, HarnessError> {
     Ok(matches!(
-        load_workspace(store, conversation)?,
+        store.get_conversation(conversation)?.workspace,
         ConversationWorkspace::Worktree(worktree) if Path::new(&worktree.path).exists()
     ))
 }
@@ -668,13 +654,14 @@ pub(crate) fn has_worktree_on_disk(
 /// Gives `fork` a worktree of its own when `source` has one, starting from the same commits.
 pub(crate) fn inherit_workspace(
     store: &SqliteProductStore,
-    source: &TaskId,
-    fork: &TaskId,
+    source: &ConversationId,
+    fork: &ConversationId,
 ) -> Result<(), HarnessError> {
     let from = match load_workspace(store, source)? {
         ConversationWorkspace::ProjectDirectory => return Ok(()),
         ConversationWorkspace::PlannedWorktree { from, .. } => from,
         ConversationWorkspace::Worktree(worktree) => Some(worktree.branch),
+        ConversationWorkspace::Unreadable => return Err(HarnessError::WorkspaceUnreadable),
     };
     save_workspace(
         store,

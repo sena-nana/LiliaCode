@@ -3,14 +3,14 @@ mod support;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 
-use lilia_contracts::{ExpectedRevision, ProductEntity};
+use lilia_contracts::{ConversationWorkspace, ConversationWorktree, ExpectedRevision};
 use lilia_harness::{
-    AgentRunStatus, ConversationRunState, LiliaHarnessOptions, LiliaHarnessRuntime,
-    LiliaHomeReader, LiliaMode, PermissionDecision, PermissionDecisionKind, ProductTask,
-    ProductTaskStatus, TaskId,
+    AgentRunStatus, ConversationId, ConversationRunState, LiliaHarnessOptions, LiliaHarnessRuntime,
+    LiliaHomeReader, LiliaMode, PermissionDecision, PermissionDecisionKind, ProductConversation,
+    SubagentSpawnRequest,
 };
 use lilia_plugin_remote::RemoteCommandHandler;
-use lilia_storage::{LiliaDataPaths, ProductRepository};
+use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
 use serde_json::json;
 use support::{Reply, ScriptedAdapter, text, tool_call};
@@ -46,15 +46,15 @@ fn write_file() -> Reply {
     )
 }
 
-fn stored(runtime: &LiliaHarnessRuntime, id: &TaskId) -> ProductTask {
-    runtime.product_store().get_task(id).unwrap()
+fn stored(runtime: &LiliaHarnessRuntime, id: &ConversationId) -> ProductConversation {
+    runtime.product_store().get_conversation(id).unwrap()
 }
 
-fn state(runtime: &LiliaHarnessRuntime, id: &TaskId) -> ConversationRunState {
+fn state(runtime: &LiliaHarnessRuntime, id: &ConversationId) -> ConversationRunState {
     runtime.run_states().state(id)
 }
 
-fn phone_status(runtime: &LiliaHarnessRuntime, id: &TaskId) -> String {
+fn phone_status(runtime: &LiliaHarnessRuntime, id: &ConversationId) -> String {
     let answer = runtime
         .remote_handler()
         .handle(
@@ -65,7 +65,7 @@ fn phone_status(runtime: &LiliaHarnessRuntime, id: &TaskId) -> String {
     answer["task"]["status"].as_str().unwrap().to_owned()
 }
 
-fn start_turn_and_crash(runtime: &LiliaHarnessRuntime, id: &TaskId) {
+fn start_turn_and_crash(runtime: &LiliaHarnessRuntime, id: &ConversationId) {
     let session = runtime.ensure_task_session(id).unwrap();
     let event = serde_json::from_value(json!({
         "session_id": session.session_id,
@@ -80,7 +80,7 @@ fn start_turn_and_crash(runtime: &LiliaHarnessRuntime, id: &TaskId) {
 }
 
 #[test]
-fn a_finished_turn_reports_its_state_without_changing_the_stored_status() {
+fn a_finished_turn_reports_its_state_without_raising_the_revision() {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let adapter = ScriptedAdapter::new(vec![text("hello")]);
@@ -103,9 +103,7 @@ fn a_finished_turn_reports_its_state_without_changing_the_stored_status() {
         [ConversationRunState::Running, ConversationRunState::Idle]
     );
     assert_eq!(phone_status(&runtime, &task.id), "done");
-    let after = stored(&runtime, &task.id);
-    assert_eq!(after.status, ProductTaskStatus::Draft);
-    assert_eq!(after.revision, task.revision);
+    assert_eq!(stored(&runtime, &task.id).revision, task.revision);
 }
 
 #[test]
@@ -204,23 +202,23 @@ fn the_reader_derives_each_status_from_the_session_log() {
     let _ = runtime.run_task_prompt(&failed, "hi");
     runtime.run_task_prompt(&waiting, "hi").unwrap();
     runtime.run_task_prompt(&idle, "hi").unwrap();
-    // What an older build left behind for a conversation nobody used.
-    let mut stale = stored(&runtime, &create("Unused"));
-    stale.status = ProductTaskStatus::Running;
-    runtime.product_store().upsert_task(&stale).unwrap();
+    let unused = create("Unused");
 
     let reader = LiliaHomeReader::open(LiliaDataPaths::from_home(home.path())).unwrap();
     let tasks = reader.list_tasks().unwrap();
     for (id, status) in [
-        (&failed, ProductTaskStatus::Waiting),
-        (&waiting, ProductTaskStatus::Waiting),
-        (&idle, ProductTaskStatus::Done),
-        (&stale.id, ProductTaskStatus::Draft),
+        (&failed, "waiting"),
+        (&waiting, "waiting"),
+        (&idle, "done"),
+        (&unused, "draft"),
     ] {
-        let task = tasks.iter().find(|task| task.id == *id).unwrap();
-        assert_eq!(task.status, status, "{}", task.title);
+        let task = tasks
+            .iter()
+            .find(|task| task.conversation.id == *id)
+            .unwrap();
+        assert_eq!(task.status, status, "{}", task.conversation.title);
     }
-    assert_eq!(phone_status(&runtime, &stale.id), "draft");
+    assert_eq!(phone_status(&runtime, &unused), "draft");
 }
 
 #[test]
@@ -280,7 +278,7 @@ fn a_turn_counts_as_activity_without_conflicting_with_an_edit() {
     edit.title = "Edited meanwhile".into();
     runtime
         .product_store()
-        .update_entity(ProductEntity::Task(edit), expected)
+        .update_conversation(edit, expected)
         .unwrap();
 }
 
@@ -317,7 +315,7 @@ fn a_conversation_that_cannot_be_marked_does_not_keep_the_home_from_opening() {
     rusqlite::Connection::open(LiliaDataPaths::from_home(home.path()).product_db())
         .unwrap()
         .execute_batch(&format!(
-            "CREATE TRIGGER refuse_marker BEFORE UPDATE ON tasks
+            "CREATE TRIGGER refuse_marker BEFORE UPDATE ON conversations
              WHEN NEW.id = '{}' AND NEW.interrupted_at IS NOT NULL
              BEGIN SELECT RAISE(ABORT, 'refused'); END;",
             broken.as_str()
@@ -336,4 +334,150 @@ fn a_conversation_that_cannot_be_marked_does_not_keep_the_home_from_opening() {
     assert_eq!(state(&runtime, &broken), ConversationRunState::Failed);
     runtime.run_task_prompt(&broken, "go on").unwrap();
     assert_eq!(state(&runtime, &broken), ConversationRunState::Idle);
+}
+
+#[test]
+fn a_conversation_changes_its_workspace_only_before_the_first_message() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let adapter = ScriptedAdapter::new(vec![text("hello")]);
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    let tree = tempfile::tempdir().unwrap();
+    let directory = tree.path().display().to_string();
+    let worktree = |branch: &str| {
+        ConversationWorkspace::Worktree(ConversationWorktree {
+            path: directory.clone(),
+            directory: directory.clone(),
+            project_directory: "/project".into(),
+            branch: branch.into(),
+            base_branch: "main".into(),
+            base_commit: "0123abc".into(),
+        })
+    };
+    let created = runtime.create_task(None, "Chat").unwrap();
+    // Opening it creates a session, which is not a message.
+    runtime.ensure_task_session(&created.id).unwrap();
+
+    let chosen = runtime
+        .set_conversation_workspace(&created.id, worktree("one"), created.revision.into())
+        .unwrap();
+    assert_eq!(chosen.workspace, worktree("one"));
+    assert!(
+        runtime
+            .set_conversation_workspace(&created.id, worktree("two"), created.revision.into())
+            .is_err(),
+        "the revision is outdated"
+    );
+
+    runtime.run_task_prompt(&created.id, "hi").unwrap();
+    let refuse = |runtime: &LiliaHarnessRuntime| {
+        assert!(
+            runtime
+                .set_conversation_workspace(&created.id, worktree("two"), chosen.revision.into())
+                .is_err()
+        );
+        assert_eq!(stored(runtime, &created.id).workspace, worktree("one"));
+    };
+    refuse(&runtime);
+    drop(runtime);
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    refuse(&runtime);
+
+    let moved = runtime
+        .product_store()
+        .set_conversation_workspace(
+            &created.id,
+            ConversationWorkspace::ProjectDirectory,
+            chosen.revision.into(),
+        )
+        .unwrap();
+    assert_eq!(moved.workspace, ConversationWorkspace::ProjectDirectory);
+}
+
+#[test]
+fn a_fork_remembers_the_conversation_it_came_from() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let adapter = ScriptedAdapter::new(vec![text("hello")]);
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    let source = runtime.create_task(None, "Source").unwrap();
+    runtime.run_task_prompt(&source.id, "hi").unwrap();
+
+    let fork = runtime.fork_task(&source.id, None).unwrap();
+
+    assert_eq!(stored(&runtime, &fork.id).forked_from, Some(source.id));
+}
+
+#[test]
+fn a_conversation_with_an_unreadable_workspace_stays_listed_but_takes_no_turn() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let adapter = ScriptedAdapter::new(vec![text("hello"), text("never sent")]);
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    let create = |title| runtime.create_task(None, title).unwrap().id;
+    let (elsewhere, broken) = (create("Elsewhere"), create("Broken"));
+    let archived = create("Archived");
+    runtime.run_task_prompt(&elsewhere, "hi").unwrap();
+    runtime
+        .product_store()
+        .set_conversation_archived(&archived, true)
+        .unwrap();
+    drop(runtime);
+    rusqlite::Connection::open(LiliaDataPaths::from_home(home.path()).product_db())
+        .unwrap()
+        .execute_batch(&format!(
+            r#"UPDATE conversations SET workspace_json = '{{"kind":"elsewhere"}}' WHERE id = '{}';
+               UPDATE conversations SET revision = 0 WHERE id = '{}';"#,
+            elsewhere.as_str(),
+            broken.as_str()
+        ))
+        .unwrap();
+
+    let runtime = open(home.path(), workspace.path(), &adapter);
+
+    let listed = runtime.list_tasks().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|listed| listed.id == elsewhere));
+    assert_eq!(runtime.task_messages(&elsewhere).unwrap().len(), 2);
+    let refused = runtime.run_task_prompt(&elsewhere, "again").unwrap_err();
+    let refused = refused.to_string();
+    let fork = runtime.fork_task(&elsewhere, None).unwrap_err();
+    assert_eq!(fork.to_string(), refused);
+    let request = SubagentSpawnRequest {
+        prompt: Some("write".into()),
+        ..Default::default()
+    };
+    let subagent = runtime.spawn_subagent(&elsewhere, request).unwrap_err();
+    assert_eq!(subagent.to_string(), refused);
+    assert_eq!(runtime.list_tasks().unwrap().len(), 2);
+    runtime.fork_task(&archived, None).unwrap();
+    let failures = runtime.conversation_recovery_diagnostics();
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].error.contains(broken.as_str()));
+}
+
+#[test]
+fn renaming_and_other_changes_at_the_same_time_do_not_conflict() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let runtime = open(home.path(), workspace.path(), &ScriptedAdapter::new(vec![]));
+    let id = runtime.create_task(None, "First").unwrap().id;
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0..50 {
+                runtime.rename_task(&id, &format!("Title {round}")).unwrap();
+            }
+        });
+        for round in 0..50 {
+            runtime
+                .product_store()
+                .set_conversation_pinned(&id, round % 2 == 0)
+                .unwrap();
+        }
+    });
+
+    let changed = stored(&runtime, &id);
+    assert_eq!(changed.title, "Title 49");
+    assert_eq!(changed.revision.get(), 101);
 }

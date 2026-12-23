@@ -9,9 +9,9 @@ use std::thread;
 use lilia_harness::{
     AndroidEndpoint, BrowserBackend, BrowserBackendOutcome, BrowserControl, BrowserError,
     BrowserHostDecision, BrowserHostRequestKind, BrowserOperation, BrowserPage, BrowserScope,
-    BrowserState, BrowserTarget, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
-    LiliaProviderConfig, LiliaProviderProfile, PROTOCOL_VERSION, PairDeviceInput, ProjectId,
-    RemoteDispatchEnvelope, TaskId, is_opaque_browser_resource_ref, redact_url,
+    BrowserState, BrowserTarget, ConversationId, LiliaHarnessOptions, LiliaHarnessRuntime,
+    LiliaMode, LiliaProviderConfig, LiliaProviderProfile, PROTOCOL_VERSION, PairDeviceInput,
+    ProjectId, RemoteDispatchEnvelope, is_opaque_browser_resource_ref, redact_url,
 };
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
 use mutsuki_agent_contracts::{
@@ -339,7 +339,7 @@ fn m5_production_default_browser_backend_fails_loud_without_fake_pages() {
     let home = temp.path().join("home");
     let scope = BrowserScope {
         project_id: ProjectId::new("proj-unavail").expect("project id"),
-        task_id: TaskId::new("task-unavail").expect("task id"),
+        task_id: ConversationId::new("task-unavail").expect("task id"),
         tab_id: "tab-main".to_owned(),
     };
 
@@ -451,7 +451,7 @@ fn m5_browser_observe_navigate_takeover_resume_and_screenshot_materialization() 
 
     let scope = BrowserScope {
         project_id: ProjectId::new("proj-browser").expect("project id"),
-        task_id: TaskId::new("task-browser").expect("task id"),
+        task_id: ConversationId::new("task-browser").expect("task id"),
         tab_id: "tab-1".to_owned(),
     };
     let scope_payload = json!({

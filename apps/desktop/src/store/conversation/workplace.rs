@@ -37,7 +37,8 @@ pub struct WorkplaceStore {
 impl WorkplaceStore {
     pub fn new(workspace: &ConversationWorkspace, started: bool) -> Self {
         let (kind, branch, base_branch) = match workspace {
-            ConversationWorkspace::ProjectDirectory => {
+            // Sending to an unreadable one is refused with the reason.
+            ConversationWorkspace::ProjectDirectory | ConversationWorkspace::Unreadable => {
                 (Workplace::ProjectDirectory, String::new(), String::new())
             }
             ConversationWorkspace::PlannedWorktree { branch, from } => (

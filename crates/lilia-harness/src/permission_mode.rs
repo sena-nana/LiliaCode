@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use lilia_contracts::TaskId;
+use lilia_contracts::ConversationId;
 use lilia_plugin_terminal::{
     TERMINAL_EXEC_TOOL_NAME, TERMINAL_START_TOOL_NAME, TERMINAL_WRITE_TOOL_NAME,
 };
@@ -185,12 +185,12 @@ impl PermissionModeRegistry {
         self.persist(&snapshot)
     }
 
-    pub fn mode_for(&self, task_id: &TaskId) -> Option<AgentPermissionMode> {
+    pub fn mode_for(&self, task_id: &ConversationId) -> Option<AgentPermissionMode> {
         self.lilia_mode_for(task_id)
             .map(LiliaPermissionMode::as_agent_mode)
     }
 
-    pub fn lilia_mode_for(&self, task_id: &TaskId) -> Option<LiliaPermissionMode> {
+    pub fn lilia_mode_for(&self, task_id: &ConversationId) -> Option<LiliaPermissionMode> {
         self.state
             .lock()
             .ok()
@@ -199,7 +199,7 @@ impl PermissionModeRegistry {
 
     pub fn set_mode(
         &self,
-        task_id: &TaskId,
+        task_id: &ConversationId,
         mode: AgentPermissionMode,
     ) -> Result<(), HarnessError> {
         self.set_lilia_mode(task_id, LiliaPermissionMode::from_agent_mode(mode))
@@ -207,7 +207,7 @@ impl PermissionModeRegistry {
 
     pub fn set_lilia_mode(
         &self,
-        task_id: &TaskId,
+        task_id: &ConversationId,
         mode: LiliaPermissionMode,
     ) -> Result<(), HarnessError> {
         let snapshot = {
@@ -220,7 +220,7 @@ impl PermissionModeRegistry {
         self.persist(&snapshot)
     }
 
-    pub fn remove_task(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+    pub fn remove_task(&self, task_id: &ConversationId) -> Result<(), HarnessError> {
         let snapshot = {
             let mut guard = self.state.lock().map_err(|_| {
                 HarnessError::Runtime("permission mode registry mutex poisoned".into())
@@ -376,7 +376,7 @@ impl PermissionModeRegistry {
 
     pub fn allow_tool_for_session(
         &self,
-        task_id: &TaskId,
+        task_id: &ConversationId,
         tool_name: &str,
     ) -> Result<(), HarnessError> {
         let trimmed = tool_name.trim();
@@ -394,7 +394,7 @@ impl PermissionModeRegistry {
         Ok(())
     }
 
-    pub fn is_tool_allowed_for_session(&self, task_id: &TaskId, tool_name: &str) -> bool {
+    pub fn is_tool_allowed_for_session(&self, task_id: &ConversationId, tool_name: &str) -> bool {
         let trimmed = tool_name.trim();
         if trimmed.is_empty() {
             return false;
@@ -406,7 +406,7 @@ impl PermissionModeRegistry {
             .unwrap_or(false)
     }
 
-    pub fn session_allowed_tools(&self, task_id: &TaskId) -> Vec<String> {
+    pub fn session_allowed_tools(&self, task_id: &ConversationId) -> Vec<String> {
         self.session_allowed_tools
             .lock()
             .ok()
@@ -418,7 +418,10 @@ impl PermissionModeRegistry {
             .unwrap_or_default()
     }
 
-    pub fn clear_session_allowed_tools(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+    pub fn clear_session_allowed_tools(
+        &self,
+        task_id: &ConversationId,
+    ) -> Result<(), HarnessError> {
         let mut guard = self
             .session_allowed_tools
             .lock()
@@ -1501,7 +1504,7 @@ mod tests {
     fn permission_mode_registry_persists_modes_and_scopes_session_allowlist() {
         let temp = tempfile::tempdir().expect("temp dir");
         let path = temp.path().join("permission_modes.json");
-        let task_id = TaskId::new("task-perm-1").expect("task id");
+        let task_id = ConversationId::new("task-perm-1").expect("task id");
 
         let registry = PermissionModeRegistry::open(&path).expect("open registry");
         assert_eq!(registry.mode_for(&task_id), None);
@@ -1537,7 +1540,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let modes_path = temp.path().join("permission_modes.json");
         let rules_path = temp.path().join("permission_rules.json");
-        let task_id = TaskId::new("task-perm-4mode").expect("task id");
+        let task_id = ConversationId::new("task-perm-4mode").expect("task id");
 
         let registry =
             PermissionModeRegistry::open_with_rules(&modes_path, &rules_path).expect("open");
@@ -1764,8 +1767,8 @@ mod tests {
     fn permission_mode_registry_persists_global_default_and_reads_legacy_flat_format() {
         let temp = tempfile::tempdir().expect("temp dir");
         let path = temp.path().join("permission_modes.json");
-        let task_a = TaskId::new("task-legacy-1").expect("task a");
-        let task_b = TaskId::new("task-new-2").expect("task b");
+        let task_a = ConversationId::new("task-legacy-1").expect("task a");
+        let task_b = ConversationId::new("task-new-2").expect("task b");
 
         std::fs::write(&path, r#"{"task-legacy-1":"bypass"}"#).expect("write legacy flat json");
         let registry = PermissionModeRegistry::open(&path).expect("open legacy");

@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use lilia_contracts::{
-    AgentSessionBinding, AgentSessionRef, BindingId, ProductRevision, ProductTask, Project,
-    ProjectId, TaskId,
+    AgentSessionBinding, AgentSessionRef, BindingId, ConversationId, ProductConversation,
+    ProductRevision, Project, ProjectId,
 };
 use lilia_harness::{LiliaHarnessRuntime, LiliaMode};
 use lilia_storage::ProductRepository as _;
@@ -56,19 +56,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let project = Project::new(project_id.clone(), "Performance Project")?;
     runtime.product_store().create_project(project)?;
 
-    let task_id = TaskId::new(TASK_ID)?;
-    let mut task = ProductTask::new(task_id.clone(), project_id, "Performance Task")?;
+    let task_id = ConversationId::new(TASK_ID)?;
+    let mut task = ProductConversation::new(task_id.clone(), project_id, "Performance Task")?;
     task.created_at = 1_700_000_000_000;
     task.updated_at = 1_700_000_000_000;
-    runtime.product_store().create_task(task)?;
+    runtime.product_store().create_conversation(task)?;
 
     let profile_id = runtime.active_profile().profile_id.clone();
     runtime
         .product_store()
         .record_binding(AgentSessionBinding {
             binding_id: BindingId::new(BINDING_ID)?,
-            task_id: task_id.clone(),
-            conversation_id: None,
+            conversation_id: task_id.clone(),
             agent_session: AgentSessionRef::new(SESSION_ID)?,
             profile_id: Some(profile_id.clone()),
             revision: ProductRevision::INITIAL,

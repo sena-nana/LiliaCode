@@ -1,8 +1,6 @@
 {
   "version": 1,
   "commands": {
-    "createEntity": "product_create_entity",
-    "updateEntity": "product_update_entity",
     "getEntity": "product_get_entity",
     "listEntities": "product_list_entities",
     "listEvents": "product_list_events"
@@ -48,32 +46,27 @@
       "workflowId",
       "agentProfileId",
       "blockedReason",
-      "interruptedAt",
       "dependsOn",
-      "parentId",
-      "pinned",
       "sortOrder",
       "archived",
       "tags",
       "createdAt",
       "updatedAt",
-      "revision",
-      "legacySource"
+      "revision"
     ],
     "conversation": [
       "id",
       "projectId",
       "taskId",
       "title",
-      "status",
+      "pinned",
+      "sortOrder",
       "archived",
       "labels",
-      "bindingIds",
       "forkedFrom",
-      "migratedFrom",
-      "legacySource",
-      "timelineCursor",
       "workspace",
+      "interruptedAt",
+      "legacySource",
       "createdAt",
       "updatedAt",
       "revision"
@@ -91,7 +84,6 @@
     ],
     "binding": [
       "bindingId",
-      "taskId",
       "conversationId",
       "agentSession",
       "profileId",
@@ -109,7 +101,7 @@
       "id",
       "workflowId",
       "workflowVersion",
-      "taskId",
+      "conversationId",
       "status",
       "nodeProjectionRef",
       "agentSession",
@@ -126,7 +118,7 @@
     ],
     "artifact": [
       "id",
-      "taskId",
+      "conversationId",
       "agentSession",
       "sourceEventId",
       "artifactRef",

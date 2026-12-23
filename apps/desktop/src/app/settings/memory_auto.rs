@@ -4,9 +4,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lilia_harness::{
-    AutomationRunRecord, AutomationRunStatus, AutomationSpec, HarnessError, LiliaHarnessRuntime,
-    LiliaPermissionMode, MemoryRecord, MemoryScope, MemorySource, ProductWorkflowRunStatus,
-    SaveAutomationInput, SaveMemoryInput, TaskId,
+    AutomationRunRecord, AutomationRunStatus, AutomationSpec, ConversationId, HarnessError,
+    LiliaHarnessRuntime, LiliaPermissionMode, MemoryRecord, MemoryScope, MemorySource,
+    ProductWorkflowRunStatus, SaveAutomationInput, SaveMemoryInput,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -144,14 +144,14 @@ impl LiliaDesktopApp {
                         return;
                     }
                     resolved
-                } else if scope == MemoryScope::Task {
+                } else if scope == MemoryScope::Conversation {
                     (!active_project.is_empty())
                         .then_some(active_project)
                         .or_else(|| existing.as_ref().and_then(|rec| rec.project_id.clone()))
                 } else {
                     None
                 };
-                let task_id = if scope == MemoryScope::Task {
+                let task_id = if scope == MemoryScope::Conversation {
                     let resolved = (!active_task.is_empty())
                         .then_some(active_task)
                         .or_else(|| existing.as_ref().and_then(|rec| rec.task_id.clone()));
@@ -241,14 +241,14 @@ impl LiliaDesktopApp {
                 ))));
             }
             resolved
-        } else if scope == MemoryScope::Task {
+        } else if scope == MemoryScope::Conversation {
             (!active_project.is_empty())
                 .then_some(active_project)
                 .or_else(|| existing.as_ref().and_then(|rec| rec.project_id.clone()))
         } else {
             None
         };
-        let preserved_task_id = if scope == MemoryScope::Task {
+        let preserved_task_id = if scope == MemoryScope::Conversation {
             let resolved = (!active_task.is_empty())
                 .then_some(active_task)
                 .or_else(|| existing.as_ref().and_then(|rec| rec.task_id.clone()));
@@ -1028,7 +1028,7 @@ impl LiliaDesktopApp {
         if trimmed.is_empty() {
             return Ok(());
         }
-        let parsed_task = TaskId::new(trimmed).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(trimmed).map_err(HarnessError::from)?;
         let project_id = {
             let guard = self.harness_read();
             guard

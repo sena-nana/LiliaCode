@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use lilia_contracts::{AgentSessionRef, TaskId, TimelineDisplayPayload, TimelineProjectionEvent};
+use lilia_contracts::{
+    AgentSessionRef, ConversationId, TimelineDisplayPayload, TimelineProjectionEvent,
+};
 pub use lilia_contracts::{
     TimelineRecalledMemory as RecalledMemoryPill, TimelineRole, TimelineStepKind as StepKind,
     TimelineTone,
@@ -297,7 +299,7 @@ pub fn attach_checkpoints_to_timeline(
 }
 
 pub fn timeline_entries_for_task(
-    task_id: &TaskId,
+    task_id: &ConversationId,
     agent_session: &AgentSessionRef,
     messages: &[AgentMessage],
     trajectory: Option<&LiliaTrajectoryView>,
@@ -313,7 +315,7 @@ pub fn timeline_entries_from_harness(
     trajectory: Option<&LiliaTrajectoryView>,
     expanded_ids: &HashSet<String>,
 ) -> Vec<TimelineEntryRow> {
-    let task_id = TaskId::new("timeline-view").expect("static valid task id");
+    let task_id = ConversationId::new("timeline-view").expect("static valid task id");
     let session_ref = AgentSessionRef::new("timeline-session").expect("static valid session ref");
     timeline_entries_for_task(&task_id, &session_ref, messages, trajectory, expanded_ids)
 }

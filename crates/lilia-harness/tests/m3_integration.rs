@@ -586,6 +586,23 @@ fn m3_providers_json_persistence_and_domain_summary_over_product_db() {
 
     // Populate real product.db entities and verify domain_summary().
     use lilia_storage::ProductRepository as _;
+    let insert = |entity: ProductEntity| {
+        // Nothing in the program creates these yet.
+        runtime
+            .product_store()
+            .db()
+            .lock()
+            .execute(
+                "INSERT INTO product_entities(kind, id, payload_json, revision)
+                 VALUES (?1, ?2, ?3, 1)",
+                rusqlite::params![
+                    entity.kind().as_str(),
+                    entity.id(),
+                    serde_json::to_string(&entity).unwrap()
+                ],
+            )
+            .unwrap();
+    };
     let project = runtime.create_project("DomainProj", None).expect("project");
     let task = runtime
         .create_task(Some(&project.id), "DomainTask")
@@ -597,16 +614,13 @@ fn m3_providers_json_persistence_and_domain_summary_over_product_db() {
         "M3 Tools",
     )
     .unwrap();
-    runtime
-        .product_store()
-        .create_entity(ProductEntity::Milestone(milestone))
-        .expect("create milestone");
+    insert(ProductEntity::Milestone(milestone));
 
     let mut workflow = ProductWorkflow::new(WorkflowId::new("wf-m3").unwrap(), "Verify").unwrap();
     workflow.publish();
     runtime
         .product_store()
-        .create_entity(ProductEntity::Workflow(workflow))
+        .create_workflow(workflow)
         .expect("create workflow");
 
     let asset = ProjectAsset::new(
@@ -617,10 +631,7 @@ fn m3_providers_json_persistence_and_domain_summary_over_product_db() {
         "docs/design/v2-harness-architecture.md",
     )
     .unwrap();
-    runtime
-        .product_store()
-        .create_entity(ProductEntity::ProjectAsset(asset))
-        .expect("create project asset");
+    insert(ProductEntity::ProjectAsset(asset));
 
     let mut memory = ProductArtifact::new(
         ArtifactId::new("art-mem-1").unwrap(),
@@ -631,10 +642,7 @@ fn m3_providers_json_persistence_and_domain_summary_over_product_db() {
     )
     .unwrap();
     memory.provenance = Some("memory.rule".into());
-    runtime
-        .product_store()
-        .create_entity(ProductEntity::Artifact(memory))
-        .expect("create memory artifact");
+    insert(ProductEntity::Artifact(memory));
 
     let summary = runtime.domain_summary().expect("domain_summary");
     assert_eq!(summary.milestone_count, 1);

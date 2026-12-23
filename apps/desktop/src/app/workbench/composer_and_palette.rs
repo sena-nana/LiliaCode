@@ -358,8 +358,8 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        let parsed =
-            lilia_harness::TaskId::new(&task_id).map_err(lilia_harness::HarnessError::from)?;
+        let parsed = lilia_harness::ConversationId::new(&task_id)
+            .map_err(lilia_harness::HarnessError::from)?;
         let safe_task: String = task_id
             .chars()
             .map(|ch| {
@@ -1648,7 +1648,7 @@ impl LiliaDesktopApp {
             self.toggle_plan_mode(window_id, cx)?;
         } else {
             let current_task = store.shell().active_task_id().get_untracked();
-            if let Ok(parsed_task) = TaskId::new(&current_task) {
+            if let Ok(parsed_task) = ConversationId::new(&current_task) {
                 self.harness_read()
                     .set_task_plan_mode(&parsed_task, false)?;
             }

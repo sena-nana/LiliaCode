@@ -272,9 +272,9 @@ impl LiliaDesktopApp {
             ProjectId::new("browser-workspace").map_err(HarnessError::from)?
         };
         let task_id = if !tid_raw.is_empty() {
-            TaskId::new(tid_raw).map_err(HarnessError::from)?
+            ConversationId::new(tid_raw).map_err(HarnessError::from)?
         } else {
-            TaskId::new("browser-session").map_err(HarnessError::from)?
+            ConversationId::new("browser-session").map_err(HarnessError::from)?
         };
         let seq = self.next_browser_tab_seq.fetch_add(1, Ordering::Relaxed);
         Ok(BrowserScope {
@@ -524,8 +524,10 @@ impl LiliaDesktopApp {
                     .set(String::new());
                 store.tools().browser().browser_viewport_size().set(None);
             }
-            if let (Ok(pid), Ok(tid)) = (ProjectId::new(&tab.project_id), TaskId::new(&tab.task_id))
-            {
+            if let (Ok(pid), Ok(tid)) = (
+                ProjectId::new(&tab.project_id),
+                ConversationId::new(&tab.task_id),
+            ) {
                 let scope = BrowserScope {
                     project_id: pid,
                     task_id: tid,
@@ -783,8 +785,10 @@ impl LiliaDesktopApp {
             .iter()
             .find(|t| t.key == active_key)
             .or_else(|| tabs.first())
-            && let (Ok(project_id), Ok(task_id)) =
-                (ProjectId::new(&tab.project_id), TaskId::new(&tab.task_id))
+            && let (Ok(project_id), Ok(task_id)) = (
+                ProjectId::new(&tab.project_id),
+                ConversationId::new(&tab.task_id),
+            )
         {
             return Ok(BrowserScope {
                 project_id,
@@ -1083,7 +1087,7 @@ impl LiliaDesktopApp {
             .find(|t| t.key == active_key)
             .or_else(|| tabs.first())?;
         let project_id = ProjectId::new(&tab.project_id).ok()?;
-        let task_id = TaskId::new(&tab.task_id).ok()?;
+        let task_id = ConversationId::new(&tab.task_id).ok()?;
         Some(BrowserScope {
             project_id,
             task_id,
@@ -1730,7 +1734,10 @@ impl LiliaDesktopApp {
             .get_untracked();
         let tabs = store.tools().browser().browser_tabs().get_untracked();
         if let Some(tab) = tabs.iter().find(|t| t.key == active_key)
-            && let (Ok(pid), Ok(tid)) = (ProjectId::new(&tab.project_id), TaskId::new(&tab.task_id))
+            && let (Ok(pid), Ok(tid)) = (
+                ProjectId::new(&tab.project_id),
+                ConversationId::new(&tab.task_id),
+            )
         {
             let scope = BrowserScope {
                 project_id: pid,

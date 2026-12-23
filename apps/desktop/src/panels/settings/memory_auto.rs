@@ -15,17 +15,17 @@ use nana_ui::theme::SpacingStep;
 use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
 use crate::panels::{nowrap_text, single_line_segmented, surface_item_card, truncating_text};
 use crate::store::{
-    AutomationItemRowStoreFields, AutomationRunRowStoreFields, MemoryItemRowStoreFields,
-    SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, parse_cost_limit_cents,
+    AutomationItemRowStoreFields, AutomationRunRowStoreFields, MemoryItemRow,
+    MemoryItemRowStoreFields, SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, parse_cost_limit_cents,
 };
 use crate::target_ids::{self, TargetRegistry, bind_target, bind_target_dynamic};
 
 use super::{
     danger_small_button, drawer_form_section, ghost_small_button, list_section_column,
-    primary_small_button, reactive_tag, scope_label_zh, section_header_with_add, section_heading,
-    settings_empty_action_card, settings_item_header, settings_row_actions_bar,
-    settings_section_column, subtle_small_button,
+    memory_matches_filter, primary_small_button, reactive_tag, scope_label_zh,
+    section_header_with_add, section_heading, settings_empty_action_card, settings_item_header,
+    settings_row_actions_bar, settings_section_column, subtle_small_button,
 };
 
 fn automation_run_status_display(raw: &str) -> (&'static str, StatusTone) {
@@ -140,7 +140,7 @@ pub(super) fn build_memory_editor_body(store: Store<WorkbenchStore>) -> AnyView 
             segmented_option("全局")
                 .selected(move || {
                     let s = settings.draft_memory_scope().get();
-                    s != "project" && s != "task"
+                    s != "project" && s != "conversation"
                 })
                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -157,10 +157,10 @@ pub(super) fn build_memory_editor_body(store: Store<WorkbenchStore>) -> AnyView 
                 }),
             segmented_option("当前任务")
                 .disabled(move || shell.active_task_id().get().is_empty())
-                .selected(move || settings.draft_memory_scope().get() == "task")
+                .selected(move || settings.draft_memory_scope().get() == "conversation")
                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                        SettingsMsg::SetDraftMemoryScope("task"),
+                        SettingsMsg::SetDraftMemoryScope("conversation"),
                     ));
                 }),
         )),
@@ -317,10 +317,10 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                         ));
                     }),
                 segmented_option("任务")
-                    .selected(move || settings.memory_scope_filter().get() == "task")
+                    .selected(move || settings.memory_scope_filter().get() == "conversation")
                     .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                         cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            SettingsMsg::SetMemoryFilterScope("task"),
+                            SettingsMsg::SetMemoryFilterScope("conversation"),
                         ));
                     }),
             )),
@@ -328,6 +328,16 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
         ),
     ));
 
+    let is_shown = move |row: &MemoryItemRow| {
+        let project_memories = settings.active_project_memory_ids().get();
+        let project_open = !shell.active_project_id().get().trim().is_empty();
+        memory_matches_filter(
+            row,
+            &settings.memory_scope_filter().get(),
+            project_open.then_some(&project_memories[..]),
+            &settings.memory_search_query().get(),
+        )
+    };
     let list_section = widget(list_section_column()).children((
         section_header_with_add(
             "已保存的长期记忆",
@@ -345,32 +355,8 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
         ),
         when(
             move || {
-                if settings.memories().is_empty() {
-                    return false;
-                }
-                let scope_filter = settings.memory_scope_filter().get();
-                let active_project = shell.active_project_id().get();
-                let active_ids = settings.active_project_memory_ids().get();
-                let q = settings.memory_search_query().get();
-                let trimmed = q.trim().to_ascii_lowercase();
-                !settings.memories().get().iter().any(|row| {
-                    if scope_filter == "global" && row.scope != "global" {
-                        return false;
-                    }
-                    if scope_filter == "project"
-                        && (active_project.trim().is_empty()
-                            || !active_ids.iter().any(|id| id == &row.id))
-                    {
-                        return false;
-                    }
-                    if scope_filter == "task" && row.scope != "task" {
-                        return false;
-                    }
-                    trimmed.is_empty()
-                        || row.title.to_ascii_lowercase().contains(&trimmed)
-                        || row.content.to_ascii_lowercase().contains(&trimmed)
-                        || row.tags_text.to_ascii_lowercase().contains(&trimmed)
-                })
+                let memories = settings.memories().get();
+                !memories.is_empty() && !memories.iter().any(is_shown)
             },
             move || {
                 widget(surface_item_card(SpacingStep::Sm)).children((
@@ -401,7 +387,6 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
             .keyed(|row| row.id.clone())
             .each(move |row| {
                 let id_val = row.id().get_untracked();
-                let filter_id = id_val.clone();
                 let edit_id = id_val.clone();
                 let delete_id = id_val.clone();
                 let edit_target = format!("{}{}", target_ids::SETTINGS_MEMORY_EDIT_PREFIX, id_val);
@@ -409,38 +394,7 @@ pub(super) fn build_memories_card(store: Store<WorkbenchStore>) -> impl IntoView
                     format!("{}{}", target_ids::SETTINGS_MEMORY_DELETE_PREFIX, id_val);
 
                 widget(surface_item_card(SpacingStep::Xs))
-                    .visible(move || {
-                        let scope_filter = settings.memory_scope_filter().get();
-                        if scope_filter == "global" && row.scope().get() != "global" {
-                            return false;
-                        }
-                        if scope_filter == "project" {
-                            if shell.active_project_id().get().trim().is_empty() {
-                                return false;
-                            }
-                            let in_active_project = settings
-                                .active_project_memory_ids()
-                                .with(|ids| ids.iter().any(|id| id == &filter_id));
-                            if !in_active_project {
-                                return false;
-                            }
-                        }
-                        if scope_filter == "task" && row.scope().get() != "task" {
-                            return false;
-                        }
-                        let q = settings.memory_search_query().get();
-                        let trimmed = q.trim().to_ascii_lowercase();
-                        if trimmed.is_empty() {
-                            return true;
-                        }
-                        row.title().get().to_ascii_lowercase().contains(&trimmed)
-                            || row.content().get().to_ascii_lowercase().contains(&trimmed)
-                            || row
-                                .tags_text()
-                                .get()
-                                .to_ascii_lowercase()
-                                .contains(&trimmed)
-                    })
+                    .visible(move || is_shown(&row.get()))
                     .children((
                         widget(settings_item_header()).children((
                             truncating_text(row.title()).foreground(Some(SemanticColorRole::Text)),

@@ -4,7 +4,7 @@
 //! metadata (`status` / pin / expires_at). Deleting a product association must
 //! not delete artifacts still referenced by other rows.
 
-use lilia_contracts::{ArtifactProjection, ProductError, ProductResult, TaskId};
+use lilia_contracts::{ArtifactProjection, ConversationId, ProductError, ProductResult};
 
 use crate::timeline::TimelineProjectionRepository;
 
@@ -103,7 +103,7 @@ pub fn evaluate_artifact(
 /// Apply pin / expire decisions for one task against a projection repository.
 pub fn apply_retention_for_task(
     store: &dyn TimelineProjectionRepository,
-    task_id: &TaskId,
+    task_id: &ConversationId,
     now_ms: u64,
     policy: &ArtifactRetentionPolicy,
 ) -> ProductResult<Vec<ArtifactPolicyDecision>> {
@@ -140,7 +140,7 @@ mod tests {
     fn sample(status: &str) -> ArtifactProjection {
         ArtifactProjection {
             id: "sess:art".into(),
-            task_id: TaskId::new("task-art").unwrap(),
+            task_id: ConversationId::new("task-art").unwrap(),
             agent_session: AgentSessionRef::new("sess").unwrap(),
             sequence: 1,
             turn_id: None,
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn ttl_expires_unpinned() {
         let store = InMemoryTimelineProjectionStore::new();
-        let task = TaskId::new("task-art").unwrap();
+        let task = ConversationId::new("task-art").unwrap();
         store
             .apply(TimelineProjectionCommand::UpsertArtifact {
                 artifact: sample(ARTIFACT_STATUS_AVAILABLE),

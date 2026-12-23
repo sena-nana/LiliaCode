@@ -48,10 +48,11 @@ pub enum ConversationWorkspace {
     ProjectDirectory,
     PlannedWorktree { branch: Option<String>, from: Option<String> },
     Worktree(ConversationWorktree),
+    Unreadable,
 }
 ```
 
-`PlannedWorktree` 在发送下一条消息时变成 `Worktree`。`ConversationWorktree` 单独记录仓库目录，删除项目后仍可合入。
+`PlannedWorktree` 在发送下一条消息时变成 `Worktree`。`ConversationWorktree` 单独记录仓库目录，删除项目后仍可合入。`Unreadable` 表示当前版本读不懂已存内容，此时可以查看会话，但不能继续发送或分叉。
 
 - 默认 `ProjectDirectory`。用户可在发送第一条消息前改为独立工作树，运行后不能更改。
 - 发送时若同一目录已有会话在运行，询问使用独立工作树、仍用当前目录，还是等待对方结束。选择只对本次有效。

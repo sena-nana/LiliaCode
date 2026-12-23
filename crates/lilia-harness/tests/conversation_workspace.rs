@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use lilia_contracts::{ConversationWorkspace, ProductTask};
+use lilia_contracts::{ConversationWorkspace, ProductConversation};
 use lilia_harness::{
     ChangeScope, CheckOutcome, HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
     LiliaPermissionMode, WorkspaceRef, WorktreeRemoval,
@@ -64,7 +64,7 @@ impl Fixture {
         self.repository.path().join("app")
     }
 
-    fn conversation(&self, title: &str, worktree: bool) -> ProductTask {
+    fn conversation(&self, title: &str, worktree: bool) -> ProductConversation {
         let project = self.runtime.list_projects().unwrap().remove(0);
         let project = self
             .runtime
@@ -85,7 +85,7 @@ impl Fixture {
         task
     }
 
-    fn write(&self, conversation: &ProductTask, path: &str, content: &str) {
+    fn write(&self, conversation: &ProductConversation, path: &str, content: &str) {
         self.turn(
             conversation,
             vec![tool_call(
@@ -96,7 +96,7 @@ impl Fixture {
         );
     }
 
-    fn turn(&self, conversation: &ProductTask, calls: Vec<Reply>) {
+    fn turn(&self, conversation: &ProductConversation, calls: Vec<Reply>) {
         let mut replies = calls.into_iter();
         self.adapter
             .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
@@ -105,7 +105,7 @@ impl Fixture {
             .expect("run turn");
     }
 
-    fn directory(&self, conversation: &ProductTask) -> PathBuf {
+    fn directory(&self, conversation: &ProductConversation) -> PathBuf {
         match self
             .runtime
             .conversation_workspace(&conversation.id)
@@ -116,7 +116,7 @@ impl Fixture {
         }
     }
 
-    fn changed_paths(&self, conversation: &ProductTask) -> Vec<String> {
+    fn changed_paths(&self, conversation: &ProductConversation) -> Vec<String> {
         self.runtime
             .conversation_changes(&conversation.id, ChangeScope::Conversation)
             .unwrap()
@@ -157,7 +157,7 @@ fn two_worktrees_and_the_project_directory_do_not_see_each_other() {
     assert_eq!(fixture.changed_paths(&first), ["a.txt"]);
     assert_eq!(fixture.changed_paths(&second), ["a.txt", "新文件.txt"]);
     assert!(fixture.changed_paths(&plain).is_empty());
-    let status = |conversation: &ProductTask| {
+    let status = |conversation: &ProductConversation| {
         let workspace = fixture
             .runtime
             .conversation_workspace_ref(&conversation.id)

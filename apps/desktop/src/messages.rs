@@ -158,7 +158,7 @@ pub struct TaskCheckpointInfo {
 pub struct TaskSelectionPayload {
     pub request_seq: u64,
     pub projects: Vec<lilia_harness::Project>,
-    pub tasks: Vec<lilia_harness::ProductTask>,
+    pub tasks: Vec<lilia_harness::ProductConversation>,
     pub project_id: String,
     pub task_id: String,
     pub plan_mode: bool,

@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use lilia_contracts::ConversationWorkspace;
 use lilia_harness::{
-    GitConflictSide, GitDiffResult, HarnessError, LiliaHarnessRuntime, Project, ShownHunk,
-    SubagentNode, TaskId, WorkspaceRef, WorkspaceSandbox, WorkspaceSearchOptions,
+    ConversationId, GitConflictSide, GitDiffResult, HarnessError, LiliaHarnessRuntime, Project,
+    ShownHunk, SubagentNode, WorkspaceRef, WorkspaceSandbox, WorkspaceSearchOptions,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -1926,7 +1926,7 @@ impl LiliaDesktopApp {
                 let active_task = store.shell().active_task_id().get_untracked();
                 self.sync_subagents_and_domain(store, &active_task)?;
                 if !active_task.is_empty()
-                    && let Ok(parsed_task) = TaskId::new(&active_task)
+                    && let Ok(parsed_task) = ConversationId::new(&active_task)
                     && let Ok(view) = self.harness_read().task_trajectory(&parsed_task)
                 {
                     store

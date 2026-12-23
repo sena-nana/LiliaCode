@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use lilia_contracts::TaskId;
+use lilia_contracts::ConversationId;
 use lilia_storage::SqliteProductStore;
 use mutsuki_agent_contracts::{
     AgentError, AgentToolDescriptor, AgentToolExecuteRequest, ToolSideEffect, ToolTargetPayloadMode,
@@ -76,7 +76,7 @@ impl TodoStore {
         })
     }
 
-    pub fn list(&self, task_id: &TaskId) -> Vec<TodoItem> {
+    pub fn list(&self, task_id: &ConversationId) -> Vec<TodoItem> {
         self.lists
             .read()
             .ok()
@@ -84,7 +84,11 @@ impl TodoStore {
             .unwrap_or_default()
     }
 
-    pub fn replace(&self, task_id: &TaskId, items: Vec<TodoItem>) -> Result<(), HarnessError> {
+    pub fn replace(
+        &self,
+        task_id: &ConversationId,
+        items: Vec<TodoItem>,
+    ) -> Result<(), HarnessError> {
         let mut guard = self
             .lists
             .write()
@@ -102,7 +106,7 @@ impl TodoStore {
     }
 
     /// Reminder for the next turn while work on the list is unfinished.
-    pub(crate) fn unfinished_reminder(&self, task_id: &TaskId) -> Option<String> {
+    pub(crate) fn unfinished_reminder(&self, task_id: &ConversationId) -> Option<String> {
         let items = self.list(task_id);
         if items
             .iter()

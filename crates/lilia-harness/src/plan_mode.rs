@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use lilia_contracts::TaskId;
+use lilia_contracts::ConversationId;
 use mutsuki_agent_contracts::{
     AGENT_RUN_PROTOCOL, AgentToolDescriptor, AgentToolExecution, InteractionKind,
     InteractionRequest, InteractionResolution, ToolSideEffect,
@@ -383,7 +383,7 @@ impl PlanModeRegistry {
         })
     }
 
-    pub fn is_enabled(&self, task_id: &TaskId) -> bool {
+    pub fn is_enabled(&self, task_id: &ConversationId) -> bool {
         self.state
             .lock()
             .map(|guard| guard.active.contains(task_id.as_str()))
@@ -391,7 +391,7 @@ impl PlanModeRegistry {
     }
 
     /// Marks that `task_id` has executed at least one turn while Plan Mode is active.
-    pub fn mark_active_turn(&self, task_id: &TaskId) {
+    pub fn mark_active_turn(&self, task_id: &ConversationId) {
         if let Ok(mut guard) = self.state.lock()
             && guard.active.contains(task_id.as_str())
         {
@@ -399,7 +399,7 @@ impl PlanModeRegistry {
         }
     }
 
-    pub fn set_enabled(&self, task_id: &TaskId, enabled: bool) -> Result<(), HarnessError> {
+    pub fn set_enabled(&self, task_id: &ConversationId, enabled: bool) -> Result<(), HarnessError> {
         let key = task_id.as_str();
         let snapshot = {
             let mut guard = self
@@ -422,7 +422,7 @@ impl PlanModeRegistry {
     }
 
     /// Exits Plan Mode via explicit `submit_plan` approval without queuing a manual exit reminder.
-    pub fn approve_and_exit(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+    pub fn approve_and_exit(&self, task_id: &ConversationId) -> Result<(), HarnessError> {
         let key = task_id.as_str();
         let snapshot = {
             let mut guard = self
@@ -438,7 +438,7 @@ impl PlanModeRegistry {
     }
 
     /// Restores active Plan Mode state after an aborted/failed plan approval attempt.
-    pub fn restore_active(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+    pub fn restore_active(&self, task_id: &ConversationId) -> Result<(), HarnessError> {
         let key = task_id.as_str();
         let snapshot = {
             let mut guard = self
@@ -454,14 +454,14 @@ impl PlanModeRegistry {
     }
 
     /// Consumes a pending one-shot manual Plan Mode exit reminder for `task_id`.
-    pub fn take_pending_exit_reminder(&self, task_id: &TaskId) -> bool {
+    pub fn take_pending_exit_reminder(&self, task_id: &ConversationId) -> bool {
         self.state
             .lock()
             .map(|mut guard| guard.pending_exit_reminders.remove(task_id.as_str()))
             .unwrap_or(false)
     }
 
-    pub fn remove_task(&self, task_id: &TaskId) -> Result<(), HarnessError> {
+    pub fn remove_task(&self, task_id: &ConversationId) -> Result<(), HarnessError> {
         let key = task_id.as_str();
         let snapshot = {
             let mut guard = self
@@ -542,7 +542,7 @@ mod tests {
     #[test]
     fn plan_mode_state_machine_tracks_one_shot_manual_exit_only_after_active_turn() {
         let registry = PlanModeRegistry::in_memory();
-        let tid = TaskId::new("task-sm-1").unwrap();
+        let tid = ConversationId::new("task-sm-1").unwrap();
 
         // 1. Enable then disable before any turn runs -> no pending manual exit reminder.
         registry.set_enabled(&tid, true).unwrap();

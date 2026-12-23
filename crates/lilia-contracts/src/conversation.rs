@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{BindingId, ConversationId, ProductRevision, ProjectId, TaskId};
+use crate::{ConversationId, ProductRevision, ProjectId, TaskId};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,33 +20,32 @@ impl ChatConversationReference {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProductConversationStatus {
-    Active,
-    Waiting,
-    Closed,
-}
-
-/// Where a conversation reads and writes files.
+/// Where the agent of a conversation reads and changes files.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
 )]
 pub enum ConversationWorkspace {
+    /// The working directory of the project the conversation belongs to.
     #[default]
     ProjectDirectory,
     /// The worktree is created when the next message is sent. Nothing may run before that.
     PlannedWorktree {
         /// A branch name the user typed; otherwise one is derived from the title.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
         /// The branch of the conversation this one was forked from, whose commits it builds on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// A Git worktree of its own.
     Worktree(ConversationWorktree),
+    /// What is stored cannot be read by this version, so the agent must not work anywhere. Only
+    /// reading produces this; the stored text stays as it is.
+    #[serde(skip_deserializing)]
+    Unreadable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,32 +63,33 @@ pub struct ConversationWorktree {
     pub base_commit: String,
 }
 
+/// One conversation with an agent. Whether it is running, waiting or idle follows from its session
+/// log and is not stored here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProductConversation {
     pub id: ConversationId,
-    #[serde(
-        default = "crate::default_workspace_project_id",
-        deserialize_with = "crate::task::deserialize_project_id_or_default"
-    )]
     pub project_id: ProjectId,
+    /// The task this conversation works on.
     pub task_id: Option<TaskId>,
     pub title: String,
-    pub status: ProductConversationStatus,
+    pub pinned: bool,
+    pub sort_order: i64,
     pub archived: bool,
     pub labels: Vec<String>,
-    pub binding_ids: Vec<BindingId>,
     pub forked_from: Option<ConversationId>,
-    pub migrated_from: Option<ConversationId>,
-    pub legacy_source: Option<String>,
-    pub timeline_cursor: u64,
     #[serde(default)]
     pub workspace: ConversationWorkspace,
+    /// When the program was found to have exited in the middle of a turn, in Unix epoch
+    /// milliseconds. Cleared by the next turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_at: Option<i64>,
+    /// Provenance only — never a Claude/Codex brand field on the core model.
+    pub legacy_source: Option<String>,
     /// Unix epoch milliseconds. Hosts set this through their clock port.
-    #[serde(default)]
     pub created_at: i64,
-    /// Unix epoch milliseconds. Updated by the application command boundary.
-    #[serde(default)]
+    /// Last activity in Unix epoch milliseconds: an edit, or a turn that started or stopped. Turns
+    /// do not raise the revision.
     pub updated_at: i64,
     pub revision: ProductRevision,
 }
@@ -98,7 +98,6 @@ impl ProductConversation {
     pub fn new(
         id: ConversationId,
         project_id: ProjectId,
-        task_id: Option<TaskId>,
         title: impl Into<String>,
     ) -> Result<Self, crate::ProductError> {
         let title = title.into();
@@ -111,65 +110,20 @@ impl ProductConversation {
         Ok(Self {
             id,
             project_id,
-            task_id,
+            task_id: None,
             title,
-            status: ProductConversationStatus::Active,
+            pinned: false,
+            sort_order: 0,
             archived: false,
             labels: Vec::new(),
-            binding_ids: Vec::new(),
             forked_from: None,
-            migrated_from: None,
+            workspace: ConversationWorkspace::ProjectDirectory,
+            interrupted_at: None,
             legacy_source: None,
-            timeline_cursor: 0,
-            workspace: ConversationWorkspace::default(),
             created_at: 0,
             updated_at: 0,
             revision: ProductRevision::INITIAL,
         })
-    }
-
-    pub fn fork(
-        id: ConversationId,
-        source: &ProductConversation,
-        title: impl Into<String>,
-    ) -> Result<Self, crate::ProductError> {
-        let mut conversation =
-            Self::new(id, source.project_id.clone(), source.task_id.clone(), title)?;
-        conversation.forked_from = Some(source.id.clone());
-        Ok(conversation)
-    }
-
-    pub fn bind_session(&mut self, binding_id: BindingId) -> bool {
-        if self.binding_ids.contains(&binding_id) {
-            return false;
-        }
-        self.binding_ids.push(binding_id);
-        self.revision = self.revision.next();
-        true
-    }
-
-    pub fn unbind_session(&mut self, binding_id: &BindingId) -> bool {
-        let previous_len = self.binding_ids.len();
-        self.binding_ids.retain(|candidate| candidate != binding_id);
-        if self.binding_ids.len() == previous_len {
-            return false;
-        }
-        self.revision = self.revision.next();
-        true
-    }
-
-    pub fn advance_timeline_cursor(&mut self, cursor: u64) -> Result<bool, crate::ProductError> {
-        if cursor < self.timeline_cursor {
-            return Err(crate::ProductError::InvalidState {
-                message: "conversation timeline cursor must be monotonic".into(),
-            });
-        }
-        if cursor == self.timeline_cursor {
-            return Ok(false);
-        }
-        self.timeline_cursor = cursor;
-        self.revision = self.revision.next();
-        Ok(true)
     }
 }
 
@@ -178,44 +132,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn conversation_can_bind_multiple_sessions_and_fork_without_copying_bindings() {
-        let mut source = ProductConversation::new(
-            ConversationId::new("conversation-1").unwrap(),
-            ProjectId::new("project-1").unwrap(),
-            Some(TaskId::new("task-1").unwrap()),
-            "Source",
-        )
-        .unwrap();
-        assert!(source.bind_session(BindingId::new("binding-1").unwrap()));
-        assert!(source.bind_session(BindingId::new("binding-2").unwrap()));
-        assert!(!source.bind_session(BindingId::new("binding-2").unwrap()));
-
-        let fork = ProductConversation::fork(
-            ConversationId::new("conversation-2").unwrap(),
-            &source,
-            "Fork",
-        )
-        .unwrap();
-        assert_eq!(fork.forked_from, Some(source.id));
-        assert!(fork.binding_ids.is_empty());
-        assert_eq!(source.binding_ids.len(), 2);
-    }
-
-    #[test]
-    fn timeline_cursor_cannot_move_backwards() {
+    fn a_conversation_stored_without_a_workspace_uses_the_project_directory() {
         let mut conversation = ProductConversation::new(
             ConversationId::new("conversation-1").unwrap(),
-            crate::default_workspace_project_id(),
-            None,
+            ProjectId::new("project-1").unwrap(),
             "Conversation",
         )
         .unwrap();
-        assert!(conversation.advance_timeline_cursor(4).unwrap());
-        assert!(!conversation.advance_timeline_cursor(4).unwrap());
-        assert!(matches!(
-            conversation.advance_timeline_cursor(3),
-            Err(crate::ProductError::InvalidState { .. })
-        ));
+        let mut stored = serde_json::to_value(&conversation).unwrap();
+        stored.as_object_mut().unwrap().remove("workspace");
+        assert_eq!(
+            serde_json::from_value::<ProductConversation>(stored).unwrap(),
+            conversation
+        );
+
+        conversation.workspace = ConversationWorkspace::Worktree(ConversationWorktree {
+            path: "/work/feature".into(),
+            directory: "/work/feature".into(),
+            project_directory: "/project".into(),
+            branch: "feature".into(),
+            base_branch: "main".into(),
+            base_commit: "abc".into(),
+        });
+        let planned = ConversationWorkspace::PlannedWorktree {
+            branch: Some("typed".into()),
+            from: None,
+        };
+        let text = serde_json::to_string(&planned).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ConversationWorkspace>(&text).unwrap(),
+            planned
+        );
+        let stored = serde_json::to_value(&conversation).unwrap();
+        assert_eq!(
+            stored["workspace"],
+            serde_json::json!({
+                "kind": "worktree",
+                "path": "/work/feature",
+                "directory": "/work/feature",
+                "projectDirectory": "/project",
+                "branch": "feature",
+                "baseBranch": "main",
+                "baseCommit": "abc"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ProductConversation>(stored).unwrap(),
+            conversation
+        );
     }
 
     #[test]

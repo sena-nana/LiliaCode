@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use crate::{ProjectId, TaskId};
+use crate::{ConversationId, ProjectId};
 
 pub const BROWSER_CONTRACT_JSON: &str = include_str!("../contracts/browser-contract.json");
 
@@ -94,7 +94,8 @@ mod resource_ref_tests {
 #[serde(rename_all = "camelCase")]
 pub struct BrowserScope {
     pub project_id: ProjectId,
-    pub task_id: TaskId,
+    #[serde(alias = "conversationId")]
+    pub task_id: ConversationId,
     pub tab_id: String,
 }
 

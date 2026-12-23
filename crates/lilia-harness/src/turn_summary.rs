@@ -8,7 +8,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
-use lilia_contracts::TaskId;
+use lilia_contracts::ConversationId;
 use lilia_plugin_coding::{DiffLine, git_ignored_paths, parse_unified_diff};
 use lilia_plugin_terminal::{TerminalExecOutput, TerminalExecRequest};
 use mutsuki_agent_contracts::{
@@ -550,9 +550,11 @@ impl LiliaHarnessRuntime {
     /// Summaries of the turns of `conversation` that changed files or ran commands, by turn.
     pub fn turn_summaries(
         &self,
-        conversation: &TaskId,
+        conversation: &ConversationId,
     ) -> Result<BTreeMap<String, TurnSummary>, HarnessError> {
-        let bindings = self.product_store().list_bindings_for_task(conversation)?;
+        let bindings = self
+            .product_store()
+            .list_bindings_for_conversation(conversation)?;
         match bindings.first() {
             Some(binding) => self
                 .engine()

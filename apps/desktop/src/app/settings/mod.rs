@@ -3,7 +3,7 @@ mod memory_auto;
 mod providers;
 mod system;
 
-use lilia_harness::{RuntimeIntrospection, TaskId};
+use lilia_harness::{ConversationId, RuntimeIntrospection};
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
@@ -1252,9 +1252,10 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<(), DesktopError> {
-        let active_task =
-            lilia_harness::TaskId::new(store.shell().active_task_id().get_untracked().as_str())
-                .ok();
+        let active_task = lilia_harness::ConversationId::new(
+            store.shell().active_task_id().get_untracked().as_str(),
+        )
+        .ok();
         let (introspection, prompt_inspection) = {
             let guard = self.harness_read();
             let introspection = guard.inspect_runtime().map_err(DesktopError::from)?;
@@ -1434,7 +1435,7 @@ impl LiliaDesktopApp {
     pub(super) fn sync_telemetry_extras(&self, store: Store<WorkbenchStore>) {
         let task_id_str = store.shell().active_task_id().get_untracked();
         let active_task_id = (!task_id_str.trim().is_empty())
-            .then(|| TaskId::new(task_id_str).ok())
+            .then(|| ConversationId::new(task_id_str).ok())
             .flatten();
         let view = active_task_id
             .as_ref()

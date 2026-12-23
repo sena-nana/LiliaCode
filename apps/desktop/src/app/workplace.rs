@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use lilia_contracts::ConversationWorkspace;
 use lilia_harness::{
-    ConversationRunState, ConversationWorkspaces, HarnessError, LiliaTurnExecutor, MergeOverview,
-    TaskId, WorktreeRemoval, WorktreeUnfinished, directory_size,
+    ConversationId, ConversationRunState, ConversationWorkspaces, HarnessError, LiliaTurnExecutor,
+    MergeOverview, WorktreeRemoval, WorktreeUnfinished, directory_size,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -31,7 +31,7 @@ use crate::store::{
 /// Creates the planned worktree of a conversation, if any, and names the directory it works in.
 pub(super) fn prepare_directory(
     executor: &LiliaTurnExecutor,
-    task: &TaskId,
+    task: &ConversationId,
     prompt: &str,
     context: &RuntimeProgramContext<DesktopMessage>,
 ) -> Result<Option<PathBuf>, HarnessError> {
@@ -100,7 +100,7 @@ impl LiliaDesktopApp {
                 self.choose_workplace(window_id, cx, context, worktree)?
             }
             WorkplaceMsg::WorktreeUnavailable(task_id) => {
-                let task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+                let task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
                 // Nothing to take back once a message found the same reason.
                 let _ = self
                     .harness_read()
@@ -221,9 +221,14 @@ impl LiliaDesktopApp {
         self.sync_window_toast(window_id, cx)
     }
 
-    fn active_conversation(&self, store: Store<WorkbenchStore>) -> Result<TaskId, DesktopError> {
-        Ok(TaskId::new(store.shell().active_task_id().get_untracked())
-            .map_err(HarnessError::from)?)
+    fn active_conversation(
+        &self,
+        store: Store<WorkbenchStore>,
+    ) -> Result<ConversationId, DesktopError> {
+        Ok(
+            ConversationId::new(store.shell().active_task_id().get_untracked())
+                .map_err(HarnessError::from)?,
+        )
     }
 
     pub(super) fn sync_workplace(
@@ -262,7 +267,7 @@ impl LiliaDesktopApp {
         if store.shell().active_task_id().get_untracked() != task_id {
             return;
         }
-        if let Ok(task) = TaskId::new(task_id)
+        if let Ok(task) = ConversationId::new(task_id)
             && let Ok(workspace) = self.harness_read().conversation_workspace(&task)
         {
             let started = store.conversation().workplace().started().get_untracked();
@@ -317,7 +322,7 @@ impl LiliaDesktopApp {
         task_id: &str,
         worktree: bool,
     ) -> Result<(), DesktopError> {
-        let task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let task = ConversationId::new(task_id).map_err(HarnessError::from)?;
         self.harness_read()
             .choose_conversation_workspace(&task, worktree)?;
         self.show_workplace(window_id, task_id);
@@ -354,8 +359,8 @@ impl LiliaDesktopApp {
         task_id: String,
         ready: Option<WorkplaceMsg>,
     ) -> Result<(), DesktopError> {
-        let task = TaskId::new(&task_id).map_err(HarnessError::from)?;
-        let project = self.harness_read().product_store().get_task(&task);
+        let task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
+        let project = self.harness_read().product_store().get_conversation(&task);
         let project = project.map_err(HarnessError::from)?.project_id;
         let harness = self.harness_arc();
         let key = TaskKey::window(window_id, "workplace.choose");
@@ -414,7 +419,7 @@ impl LiliaDesktopApp {
     fn parallel_work(&self, store: Store<WorkbenchStore>, task_id: &str) -> Option<ParallelWork> {
         let guard = self.harness_read();
         let place = |id: &str| {
-            let task = TaskId::new(id).ok()?;
+            let task = ConversationId::new(id).ok()?;
             guard.conversation_workspace(&task).ok()
         };
         if !task_id.is_empty() && place(task_id)? != ConversationWorkspace::ProjectDirectory {
@@ -432,7 +437,7 @@ impl LiliaDesktopApp {
             self.windows
                 .values()
                 .any(|session| Self::is_task_generating(session.store, id))
-                || TaskId::new(id).is_ok_and(|task| {
+                || ConversationId::new(id).is_ok_and(|task| {
                     matches!(
                         guard.run_states().state(&task),
                         ConversationRunState::Running | ConversationRunState::WaitingUser
@@ -670,7 +675,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
-        task: TaskId,
+        task: ConversationId,
     ) -> Result<(), DesktopError> {
         let harness = self.harness_arc();
         let key = TaskKey::window(window_id, "workplace.merge.load");
@@ -697,7 +702,7 @@ impl LiliaDesktopApp {
     }
 
     /// Work that changes the repository of the project `task` belongs to.
-    fn repository_key(&self, task: &TaskId) -> Result<TaskKey, DesktopError> {
+    fn repository_key(&self, task: &ConversationId) -> Result<TaskKey, DesktopError> {
         let guard = self.harness_read();
         let workspace = guard.conversation_workspace_ref(task)?;
         let key = Lanes::IndexAndRefs.key(&workspace.key());
@@ -731,7 +736,7 @@ impl LiliaDesktopApp {
         }
         merge.busy().set(true);
         merge.error().set(String::new());
-        let task = TaskId::new(&request.task_id).map_err(HarnessError::from)?;
+        let task = ConversationId::new(&request.task_id).map_err(HarnessError::from)?;
         let key = self.repository_key(&task)?;
         let workspaces = self.harness_read().workspaces();
         if request.remove_worktree {
@@ -768,7 +773,7 @@ impl LiliaDesktopApp {
             Err(error) if shown => {
                 merge.busy().set(false);
                 // The branches may have moved, so what the dialog shows is read again.
-                let task = TaskId::new(task_id).map_err(HarnessError::from)?;
+                let task = ConversationId::new(task_id).map_err(HarnessError::from)?;
                 self.load_merge_overview(window_id, cx, context, task)?;
                 merge.error().set(error);
                 return Ok(());
@@ -796,7 +801,7 @@ impl LiliaDesktopApp {
     /// Whether ending `task_id` first needs a look at its worktree. That look then goes on with
     /// `end`, after asking if something would be left behind.
     pub(super) fn worktree_needs_check(&self, task_id: &str) -> bool {
-        TaskId::new(task_id).is_ok_and(|task| {
+        ConversationId::new(task_id).is_ok_and(|task| {
             matches!(
                 self.harness_read().conversation_workspace(&task),
                 Ok(ConversationWorkspace::Worktree(worktree)) if Path::new(&worktree.path).exists()
@@ -820,7 +825,7 @@ impl LiliaDesktopApp {
             self.show_toast(store, "warning", "会话正在运行，请先停止");
             return Ok(());
         }
-        let task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let task = ConversationId::new(task_id).map_err(HarnessError::from)?;
         let task_id = task_id.to_owned();
         let workspaces = self.harness_read().workspaces();
         let key = TaskKey::window(window_id, "workplace.check");
@@ -878,7 +883,7 @@ impl LiliaDesktopApp {
         if end == WorktreeEnd::Archive {
             return self.archive_task_immediately(window_id, cx, task_id);
         }
-        let task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let task = ConversationId::new(task_id).map_err(HarnessError::from)?;
         let removal = match unfinished {
             Some(unfinished) if !unfinished.is_finished() => WorktreeRemoval::Discard(*unfinished),
             _ => WorktreeRemoval::Finished,
@@ -902,7 +907,7 @@ impl LiliaDesktopApp {
 
     /// Ends the terminals and background processes in the worktree of `task`. Windows does not
     /// remove a directory that a process works in.
-    fn release_worktree(&self, task: &TaskId) -> Result<(), DesktopError> {
+    fn release_worktree(&self, task: &ConversationId) -> Result<(), DesktopError> {
         let guard = self.harness_read();
         let ConversationWorkspace::Worktree(worktree) = guard.conversation_workspace(task)? else {
             return Ok(());
@@ -987,7 +992,7 @@ fn show_overview(store: Store<WorkbenchStore>, result: Result<Box<MergeOverview>
 
 fn carry_out(
     workspaces: &ConversationWorkspaces,
-    task: &TaskId,
+    task: &ConversationId,
     request: &MergeStore,
     overview: &MergeOverview,
 ) -> Result<MergeDone, String> {

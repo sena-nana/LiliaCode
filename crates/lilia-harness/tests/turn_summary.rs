@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use lilia_harness::{
     CheckKind, CheckOutcome, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
-    LiliaPermissionMode, ProductTask, TestCount, TurnSummary,
+    LiliaPermissionMode, ProductConversation, TestCount, TurnSummary,
 };
 use mutsuki_agent_contracts::{
     PermissionDecision, PermissionDecisionKind, ProtocolError, ProtocolErrorClass,
@@ -85,7 +85,7 @@ impl Fixture {
         }
     }
 
-    fn conversation(&self, mode: LiliaPermissionMode) -> ProductTask {
+    fn conversation(&self, mode: LiliaPermissionMode) -> ProductConversation {
         let task = self.runtime.create_task(None, "summary").unwrap();
         self.runtime
             .set_task_lilia_permission_mode(&task.id, mode)
@@ -99,7 +99,7 @@ impl Fixture {
             .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
     }
 
-    fn turn(&self, conversation: &ProductTask, replies: Vec<Reply>) {
+    fn turn(&self, conversation: &ProductConversation, replies: Vec<Reply>) {
         self.script(replies);
         self.runtime
             .run_task_prompt(&conversation.id, "go")
@@ -113,7 +113,7 @@ impl Fixture {
         self.only_summary(&conversation)
     }
 
-    fn only_summary(&self, conversation: &ProductTask) -> TurnSummary {
+    fn only_summary(&self, conversation: &ProductConversation) -> TurnSummary {
         let mut summaries = self.runtime.turn_summaries(&conversation.id).unwrap();
         assert_eq!(summaries.len(), 1);
         summaries.pop_first().unwrap().1

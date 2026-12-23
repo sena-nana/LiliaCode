@@ -28,7 +28,7 @@ use crate::panels::{
     CHAT_CONTENT_MAX_WIDTH, horizontal_scroll_strip, single_line_segmented, surface_item_card,
 };
 use crate::store::{
-    SettingsEditor, SettingsSection, SettingsStoreStoreFields, WorkbenchStore,
+    MemoryItemRow, SettingsEditor, SettingsSection, SettingsStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target};
@@ -246,11 +246,35 @@ pub(super) fn is_valid_plugin_id(raw: &str) -> bool {
 pub(crate) fn scope_label_zh(scope: &str) -> &'static str {
     if scope.eq_ignore_ascii_case("project") {
         "当前项目"
-    } else if scope.eq_ignore_ascii_case("task") {
+    // Recorded turns hold the older word.
+    } else if ["conversation", "task"]
+        .iter()
+        .any(|word| scope.eq_ignore_ascii_case(word))
+    {
         "任务"
     } else {
         "全局"
     }
+}
+
+/// Whether the memory list shows `row`. `project_memories` are those of the open project, or `None`
+/// without one.
+pub(crate) fn memory_matches_filter(
+    row: &MemoryItemRow,
+    scope_filter: &str,
+    project_memories: Option<&[String]>,
+    search: &str,
+) -> bool {
+    let in_scope = match scope_filter {
+        "" | "all" => true,
+        "project" => project_memories.is_some_and(|ids| ids.contains(&row.id)),
+        scope => row.scope == scope,
+    };
+    let search = search.trim().to_ascii_lowercase();
+    in_scope
+        && [&row.title, &row.content, &row.tags_text]
+            .iter()
+            .any(|text| text.to_ascii_lowercase().contains(&search))
 }
 
 const PROVIDER_SETTINGS_MAX_WIDTH: f32 = 1080.0;

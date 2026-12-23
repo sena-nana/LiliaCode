@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use lilia_contracts::{ProductTask, ProductTaskStatus, TaskId};
+use lilia_contracts::{ConversationId, ProductConversation};
 use mutsuki_agent_contracts::{AgentEvent, AgentRunResult, AgentRunStatus, AgentSession};
 
 use crate::HarnessError;
@@ -57,16 +57,14 @@ impl ConversationRunState {
     }
 }
 
-/// The status phones and the service listing show. Released phones refuse to send to a "blocked"
-/// conversation, so a failed one is reported as waiting.
-pub(crate) fn reported_status(state: Option<ConversationRunState>) -> ProductTaskStatus {
+/// The status phones and the service listing show, in the words released phones know. They refuse to
+/// send to a "blocked" conversation, so a failed one is reported as waiting.
+pub(crate) fn reported_status(state: Option<ConversationRunState>) -> &'static str {
     match state {
-        None => ProductTaskStatus::Draft,
-        Some(ConversationRunState::Running) => ProductTaskStatus::Running,
-        Some(ConversationRunState::WaitingUser | ConversationRunState::Failed) => {
-            ProductTaskStatus::Waiting
-        }
-        Some(ConversationRunState::Idle) => ProductTaskStatus::Done,
+        None => "draft",
+        Some(ConversationRunState::Running) => "running",
+        Some(ConversationRunState::WaitingUser | ConversationRunState::Failed) => "waiting",
+        Some(ConversationRunState::Idle) => "done",
     }
 }
 
@@ -74,7 +72,7 @@ type Listener = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 pub struct ConversationRunStates {
-    entries: Mutex<HashMap<TaskId, Entry>>,
+    entries: Mutex<HashMap<ConversationId, Entry>>,
     listener: Mutex<Option<Listener>>,
 }
 
@@ -99,26 +97,38 @@ impl ConversationRunStates {
         *lock(&self.listener) = listener;
     }
 
-    pub fn state(&self, task_id: &TaskId) -> ConversationRunState {
+    pub fn state(&self, task_id: &ConversationId) -> ConversationRunState {
         self.known_state(task_id).unwrap_or_default()
     }
 
     /// Whether no turn of the conversation is known. An imported one is unknown until it is opened.
-    pub fn is_unused(&self, task_id: &TaskId) -> bool {
+    pub fn is_unused(&self, task_id: &ConversationId) -> bool {
         self.known_state(task_id).is_none()
     }
 
-    fn known_state(&self, task_id: &TaskId) -> Option<ConversationRunState> {
+    /// Runs `change` unless the conversation was used. No turn is marked as
+    /// running in the meantime, but one may already be preparing its prompt.
+    pub(crate) fn while_unused<T>(
+        &self,
+        task_id: &ConversationId,
+        change: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let entries = lock(&self.entries);
+        let unused = entries.get(task_id).and_then(Entry::state).is_none();
+        unused.then(change)
+    }
+
+    fn known_state(&self, task_id: &ConversationId) -> Option<ConversationRunState> {
         lock(&self.entries).get(task_id).and_then(Entry::state)
     }
 
-    pub(crate) fn reported_status(&self, task: &ProductTask) -> ProductTaskStatus {
+    pub(crate) fn reported_status(&self, task: &ProductConversation) -> &'static str {
         reported_status(self.known_state(&task.id).or_else(|| imported_state(task)))
     }
 
     /// Sets the state of a conversation no run is working on. A log that ends inside a turn is one
     /// that was cut off, so it settles as idle.
-    pub(crate) fn settle(&self, task_id: &TaskId, state: Option<ConversationRunState>) {
+    pub(crate) fn settle(&self, task_id: &ConversationId, state: Option<ConversationRunState>) {
         let state = state.map(|state| match state {
             ConversationRunState::Running => ConversationRunState::Idle,
             state => state,
@@ -126,13 +136,13 @@ impl ConversationRunStates {
         self.change(task_id, |entry| entry.settled = state);
     }
 
-    pub(crate) fn forget(&self, task_id: &TaskId) {
+    pub(crate) fn forget(&self, task_id: &ConversationId) {
         lock(&self.entries).remove(task_id);
     }
 
     /// Marks the conversation as running until the returned value is finished or dropped. Runs can
     /// nest: a resumed turn may start another one.
-    pub(crate) fn start(self: &Arc<Self>, task_id: &TaskId) -> ActiveRun {
+    pub(crate) fn start(self: &Arc<Self>, task_id: &ConversationId) -> ActiveRun {
         self.change(task_id, |entry| entry.active_runs += 1);
         ActiveRun {
             states: Arc::clone(self),
@@ -141,7 +151,7 @@ impl ConversationRunStates {
         }
     }
 
-    fn change(&self, task_id: &TaskId, change: impl FnOnce(&mut Entry)) {
+    fn change(&self, task_id: &ConversationId, change: impl FnOnce(&mut Entry)) {
         let changed = {
             let mut entries = lock(&self.entries);
             let entry = entries.entry(task_id.clone()).or_default();
@@ -157,7 +167,7 @@ impl ConversationRunStates {
 }
 
 /// Imported conversations have messages but no session until they are opened.
-pub(crate) fn imported_state(task: &ProductTask) -> Option<ConversationRunState> {
+pub(crate) fn imported_state(task: &ProductConversation) -> Option<ConversationRunState> {
     task.legacy_source
         .is_some()
         .then_some(ConversationRunState::Idle)
@@ -166,7 +176,7 @@ pub(crate) fn imported_state(task: &ProductTask) -> Option<ConversationRunState>
 /// Settles as failed when dropped unfinished, so a panicking turn does not look like a running one.
 pub(crate) struct ActiveRun {
     states: Arc<ConversationRunStates>,
-    task_id: TaskId,
+    task_id: ConversationId,
     outcome: ConversationRunState,
 }
 

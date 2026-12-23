@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use lilia_harness::{
     ChangeKind, ChangeScope, ConversationChange, LiliaHarnessOptions, LiliaHarnessRuntime,
-    LiliaMode, LiliaPermissionMode, LineAnchor, ProductTask,
+    LiliaMode, LiliaPermissionMode, LineAnchor, ProductConversation,
 };
 use serde_json::json;
 use support::{Reply, ScriptedAdapter, text, tool_call};
@@ -46,7 +46,7 @@ impl Fixture {
         }
     }
 
-    fn conversation(&self, title: &str) -> ProductTask {
+    fn conversation(&self, title: &str) -> ProductConversation {
         let task = self.runtime.create_task(None, title).unwrap();
         self.runtime
             .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
@@ -55,7 +55,7 @@ impl Fixture {
     }
 
     /// Runs one turn that makes `calls` and then answers.
-    fn turn(&self, conversation: &ProductTask, calls: Vec<Reply>) {
+    fn turn(&self, conversation: &ProductConversation, calls: Vec<Reply>) {
         let mut replies = calls.into_iter();
         self.adapter
             .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
@@ -64,7 +64,11 @@ impl Fixture {
             .expect("run turn");
     }
 
-    fn changes(&self, conversation: &ProductTask, scope: ChangeScope) -> Vec<ConversationChange> {
+    fn changes(
+        &self,
+        conversation: &ProductConversation,
+        scope: ChangeScope,
+    ) -> Vec<ConversationChange> {
         self.runtime
             .conversation_changes(&conversation.id, scope)
             .expect("changes")
