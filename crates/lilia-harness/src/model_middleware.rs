@@ -29,8 +29,9 @@ use crate::compact::{
     micro_compact_request_messages,
 };
 use crate::engine::{
-    StepContextAnchor, TaskLiveStreamHub, TaskModelSettingsRegistry, opencode_session_header_value,
-    resolve_limits_and_protocol_from_maps, resolve_task_id_for_session,
+    ConversationLiveStreamHub, ConversationModelSettingsRegistry, StepContextAnchor,
+    opencode_session_header_value, resolve_conversation_id_for_session,
+    resolve_limits_and_protocol_from_maps,
 };
 use crate::pricing::{
     estimate_usage_cost_usd_for_protocol, input_tokens_exclude_cache_for_protocol,
@@ -59,7 +60,7 @@ struct ProviderRoutes {
     fallbacks: BTreeMap<String, String>,
 }
 
-/// Accumulated spend per task, including subagents and failed-over requests.
+/// Accumulated spend per conversation, including subagents and failed-over requests.
 #[derive(Default)]
 pub(crate) struct CostLedger {
     spent_usd: Mutex<HashMap<String, f64>>,
@@ -75,47 +76,51 @@ struct RunLimit {
 /// Lifts the run limit it stands for when dropped.
 pub(crate) struct RunLimitGuard {
     ledger: Arc<CostLedger>,
-    task_id: String,
+    conversation_id: String,
 }
 
 impl Drop for RunLimitGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.ledger.run_limits.lock() {
-            guard.remove(&self.task_id);
+            guard.remove(&self.conversation_id);
         }
     }
 }
 
 impl CostLedger {
-    /// Loads the persisted total the first time a task is seen in this process.
-    pub(crate) fn seed(&self, task_id: &str, total_usd: impl FnOnce() -> f64) {
+    /// Loads the persisted total the first time a conversation is seen in this process.
+    pub(crate) fn seed(&self, conversation_id: &str, total_usd: impl FnOnce() -> f64) {
         if self
             .spent_usd
             .lock()
-            .is_ok_and(|guard| guard.contains_key(task_id))
+            .is_ok_and(|guard| guard.contains_key(conversation_id))
         {
             return;
         }
         let total = total_usd();
         if let Ok(mut guard) = self.spent_usd.lock() {
-            guard.entry(task_id.to_owned()).or_insert(total);
+            guard.entry(conversation_id.to_owned()).or_insert(total);
         }
     }
 
-    pub(crate) fn spent(&self, task_id: &str) -> f64 {
+    pub(crate) fn spent(&self, conversation_id: &str) -> f64 {
         self.spent_usd
             .lock()
             .ok()
-            .and_then(|guard| guard.get(task_id).copied())
+            .and_then(|guard| guard.get(conversation_id).copied())
             .unwrap_or(0.0)
     }
 
-    /// Caps what `task_id` may spend from now on, until the guard drops.
-    pub(crate) fn limit_run(self: &Arc<Self>, task_id: &str, limit_usd: f64) -> RunLimitGuard {
-        let ceiling_usd = self.spent(task_id) + limit_usd;
+    /// Caps what `conversation_id` may spend from now on, until the guard drops.
+    pub(crate) fn limit_run(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        limit_usd: f64,
+    ) -> RunLimitGuard {
+        let ceiling_usd = self.spent(conversation_id) + limit_usd;
         if let Ok(mut guard) = self.run_limits.lock() {
             guard.insert(
-                task_id.to_owned(),
+                conversation_id.to_owned(),
                 RunLimit {
                     limit_usd,
                     ceiling_usd,
@@ -124,18 +129,18 @@ impl CostLedger {
         }
         RunLimitGuard {
             ledger: Arc::clone(self),
-            task_id: task_id.to_owned(),
+            conversation_id: conversation_id.to_owned(),
         }
     }
 
-    fn reached_run_limit(&self, task_id: &str) -> Option<f64> {
-        let limit = *self.run_limits.lock().ok()?.get(task_id)?;
-        (self.spent(task_id) >= limit.ceiling_usd).then_some(limit.limit_usd)
+    fn reached_run_limit(&self, conversation_id: &str) -> Option<f64> {
+        let limit = *self.run_limits.lock().ok()?.get(conversation_id)?;
+        (self.spent(conversation_id) >= limit.ceiling_usd).then_some(limit.limit_usd)
     }
 
-    fn add(&self, task_id: &str, usd: f64) {
+    fn add(&self, conversation_id: &str, usd: f64) {
         if let Ok(mut guard) = self.spent_usd.lock() {
-            *guard.entry(task_id.to_owned()).or_insert(0.0) += usd;
+            *guard.entry(conversation_id.to_owned()).or_insert(0.0) += usd;
         }
     }
 }
@@ -354,10 +359,10 @@ pub(crate) struct AdapterMiddlewareContext {
     pub(crate) provider_context_windows: Arc<Mutex<BTreeMap<String, u64>>>,
     pub(crate) provider_model_limits:
         Arc<Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>>,
-    pub(crate) task_overrides: Arc<TaskModelSettingsRegistry>,
+    pub(crate) conversation_overrides: Arc<ConversationModelSettingsRegistry>,
     pub(crate) product_store: Option<Arc<SqliteProductStore>>,
     pub(crate) subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
-    pub(crate) stream_hub: Arc<TaskLiveStreamHub>,
+    pub(crate) stream_hub: Arc<ConversationLiveStreamHub>,
     pub(crate) cost_ledger: Arc<CostLedger>,
     pub(crate) tool_media: Arc<ToolMediaSources>,
     routes: Arc<RwLock<ProviderRoutes>>,
@@ -371,10 +376,10 @@ impl AdapterMiddlewareContext {
         provider_protocols: Arc<Mutex<BTreeMap<String, String>>>,
         provider_context_windows: Arc<Mutex<BTreeMap<String, u64>>>,
         provider_model_limits: Arc<Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>>,
-        task_overrides: Arc<TaskModelSettingsRegistry>,
+        conversation_overrides: Arc<ConversationModelSettingsRegistry>,
         product_store: Option<Arc<SqliteProductStore>>,
         subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
-        stream_hub: Arc<TaskLiveStreamHub>,
+        stream_hub: Arc<ConversationLiveStreamHub>,
         tool_media: ToolMediaSources,
     ) -> Self {
         Self {
@@ -383,7 +388,7 @@ impl AdapterMiddlewareContext {
             provider_protocols,
             provider_context_windows,
             provider_model_limits,
-            task_overrides,
+            conversation_overrides,
             product_store,
             subagent_parent_sessions,
             stream_hub,
@@ -451,8 +456,8 @@ impl AdapterMiddlewareContext {
             .and_then(|guard| guard.get(provider_id.trim()).cloned())
     }
 
-    fn task_for_session(&self, session_id: Option<&str>) -> Option<String> {
-        resolve_task_id_for_session(
+    fn conversation_for_session(&self, session_id: Option<&str>) -> Option<String> {
+        resolve_conversation_id_for_session(
             self.product_store.as_deref(),
             self.subagent_parent_sessions.as_ref(),
             session_id?,
@@ -460,16 +465,16 @@ impl AdapterMiddlewareContext {
         .map(|id| id.as_str().to_owned())
     }
 
-    fn check_cost_limit(&self, task_id: Option<&str>) -> Result<(), ProtocolError> {
-        let Some(task_id) = task_id else {
+    fn check_cost_limit(&self, conversation_id: Option<&str>) -> Result<(), ProtocolError> {
+        let Some(conversation_id) = conversation_id else {
             return Ok(());
         };
-        let message = if let Some(limit) = self.cost_ledger.reached_run_limit(task_id) {
+        let message = if let Some(limit) = self.cost_ledger.reached_run_limit(conversation_id) {
             format!("已达到本次运行的费用上限 ${limit:.2}")
         } else if let Some(limit) = self
-            .task_overrides
-            .cost_limit_usd(task_id)
-            .filter(|limit| self.cost_ledger.spent(task_id) >= *limit)
+            .conversation_overrides
+            .cost_limit_usd(conversation_id)
+            .filter(|limit| self.cost_ledger.spent(conversation_id) >= *limit)
         {
             format!("已达到本会话的费用上限 ${limit:.2}")
         } else {
@@ -566,7 +571,7 @@ impl AdapterMiddlewareContext {
         &self,
         route: &ProviderRoute,
         mut request: ModelGenerateRequest,
-        task_id: Option<&str>,
+        conversation_id: Option<&str>,
         sink: Option<ModelStreamSink>,
     ) -> (Result<ModelGenerateResult, ProtocolError>, bool) {
         let mut provider = route.descriptor.clone();
@@ -623,13 +628,13 @@ impl AdapterMiddlewareContext {
                     &out.usage,
                 );
             }
-            if let Some(task_id) = task_id {
+            if let Some(conversation_id) = conversation_id {
                 let cost = estimate_usage_cost_usd_for_protocol(
                     protocol.as_deref(),
                     Some(&model),
                     &out.usage,
                 );
-                self.cost_ledger.add(task_id, cost);
+                self.cost_ledger.add(conversation_id, cost);
             }
         }
         (result, emitted.load(Ordering::Relaxed))
@@ -673,12 +678,17 @@ impl AdapterMiddlewareContext {
         mut request: ModelGenerateRequest,
         sink: Option<ModelStreamSink>,
     ) -> Result<ModelGenerateResult, ProtocolError> {
-        let task_id = self.task_for_session(request.request.session_id.as_deref());
+        let conversation_id = self.conversation_for_session(request.request.session_id.as_deref());
         let mut tried = Vec::new();
         loop {
-            self.check_cost_limit(task_id.as_deref())?;
+            self.check_cost_limit(conversation_id.as_deref())?;
             let (result, emitted) = self
-                .attempt(&route, request.clone(), task_id.as_deref(), sink.clone())
+                .attempt(
+                    &route,
+                    request.clone(),
+                    conversation_id.as_deref(),
+                    sink.clone(),
+                )
                 .await;
             let error = match result {
                 Ok(out) => return Ok(out),
@@ -704,9 +714,11 @@ impl AdapterMiddlewareContext {
                 .request
                 .max_output_tokens
                 .map(|requested| requested.min(limits.max_output_tokens));
-            if let Some(task_id) = task_id.as_deref() {
-                self.stream_hub
-                    .push_status_note(task_id, format!("当前模型暂不可用，已改用 {}", next.model));
+            if let Some(conversation_id) = conversation_id.as_deref() {
+                self.stream_hub.push_status_note(
+                    conversation_id,
+                    format!("当前模型暂不可用，已改用 {}", next.model),
+                );
             }
             route = next;
         }

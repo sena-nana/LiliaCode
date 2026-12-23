@@ -188,7 +188,7 @@ pub enum LiliaProviderConfig {
     },
 }
 
-/// Per-task reasoning effort setting.
+/// Per-conversation reasoning effort setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -232,7 +232,7 @@ impl ReasoningEffort {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct TaskModelOverridesState {
+pub struct ConversationModelOverridesState {
     #[serde(default)]
     pub provider_overrides: BTreeMap<String, String>,
     #[serde(default)]
@@ -253,20 +253,20 @@ pub struct TaskModelOverridesState {
     pub default_reasoning_effort: Option<ReasoningEffort>,
 }
 
-/// Durable registry for per-task provider, model, generation parameters, reasoning effort, and mode overrides.
-pub struct TaskModelSettingsRegistry {
+/// Durable registry for per-conversation provider, model, generation parameters, reasoning effort, and mode overrides.
+pub struct ConversationModelSettingsRegistry {
     path: PathBuf,
-    state: RwLock<TaskModelOverridesState>,
+    state: RwLock<ConversationModelOverridesState>,
 }
 
-impl TaskModelSettingsRegistry {
+impl ConversationModelSettingsRegistry {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, HarnessError> {
         let path = path.into();
         let state = if path.exists() {
             let raw = std::fs::read_to_string(&path)?;
-            serde_json::from_str::<TaskModelOverridesState>(&raw).unwrap_or_default()
+            serde_json::from_str::<ConversationModelOverridesState>(&raw).unwrap_or_default()
         } else {
-            TaskModelOverridesState::default()
+            ConversationModelOverridesState::default()
         };
         Ok(Self {
             path,
@@ -274,8 +274,8 @@ impl TaskModelSettingsRegistry {
         })
     }
 
-    pub fn provider_override(&self, task_id: &str) -> Option<String> {
-        let key = task_id.trim();
+    pub fn provider_override(&self, conversation_id: &str) -> Option<String> {
+        let key = conversation_id.trim();
         self.state
             .read()
             .ok()
@@ -286,10 +286,10 @@ impl TaskModelSettingsRegistry {
 
     pub fn set_provider_override(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         provider_id: Option<&str>,
     ) -> Result<(), HarnessError> {
-        let key = task_id.trim().to_owned();
+        let key = conversation_id.trim().to_owned();
         if key.is_empty() {
             return Err(HarnessError::Runtime("task_id must not be empty".into()));
         }
@@ -310,8 +310,8 @@ impl TaskModelSettingsRegistry {
         self.persist(&cloned)
     }
 
-    pub fn model_override(&self, task_id: &str) -> Option<String> {
-        let key = task_id.trim();
+    pub fn model_override(&self, conversation_id: &str) -> Option<String> {
+        let key = conversation_id.trim();
         self.state
             .read()
             .ok()
@@ -322,10 +322,10 @@ impl TaskModelSettingsRegistry {
 
     pub fn set_model_override(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         model: Option<&str>,
     ) -> Result<(), HarnessError> {
-        let key = task_id.trim().to_owned();
+        let key = conversation_id.trim().to_owned();
         if key.is_empty() {
             return Err(HarnessError::Runtime("task_id must not be empty".into()));
         }
@@ -368,8 +368,8 @@ impl TaskModelSettingsRegistry {
         self.persist(&cloned)
     }
 
-    pub fn reasoning_effort(&self, task_id: &str) -> ReasoningEffort {
-        let key = task_id.trim();
+    pub fn reasoning_effort(&self, conversation_id: &str) -> ReasoningEffort {
+        let key = conversation_id.trim();
         self.state
             .read()
             .ok()
@@ -386,10 +386,10 @@ impl TaskModelSettingsRegistry {
 
     pub fn set_reasoning_effort(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         effort: ReasoningEffort,
     ) -> Result<(), HarnessError> {
-        let key = task_id.trim().to_owned();
+        let key = conversation_id.trim().to_owned();
         if key.is_empty() {
             return Err(HarnessError::Runtime("task_id must not be empty".into()));
         }
@@ -411,8 +411,8 @@ impl TaskModelSettingsRegistry {
         self.persist(&cloned)
     }
 
-    pub fn temperature_override(&self, task_id: &str) -> Option<f32> {
-        let key = task_id.trim();
+    pub fn temperature_override(&self, conversation_id: &str) -> Option<f32> {
+        let key = conversation_id.trim();
         self.state
             .read()
             .ok()
@@ -422,10 +422,10 @@ impl TaskModelSettingsRegistry {
 
     pub fn set_temperature_override(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         temperature: Option<f32>,
     ) -> Result<(), HarnessError> {
-        let key = task_id.trim().to_owned();
+        let key = conversation_id.trim().to_owned();
         if key.is_empty() {
             return Err(HarnessError::Runtime("task_id must not be empty".into()));
         }
@@ -446,8 +446,8 @@ impl TaskModelSettingsRegistry {
         self.persist(&cloned)
     }
 
-    pub fn max_output_tokens_override(&self, task_id: &str) -> Option<u32> {
-        let key = task_id.trim();
+    pub fn max_output_tokens_override(&self, conversation_id: &str) -> Option<u32> {
+        let key = conversation_id.trim();
         self.state
             .read()
             .ok()
@@ -457,10 +457,10 @@ impl TaskModelSettingsRegistry {
 
     pub fn set_max_output_tokens_override(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         max_tokens: Option<u32>,
     ) -> Result<(), HarnessError> {
-        let key = task_id.trim().to_owned();
+        let key = conversation_id.trim().to_owned();
         if key.is_empty() {
             return Err(HarnessError::Runtime("task_id must not be empty".into()));
         }
@@ -481,8 +481,8 @@ impl TaskModelSettingsRegistry {
         self.persist(&cloned)
     }
 
-    pub fn thinking_budget_override(&self, task_id: &str) -> Option<u64> {
-        let key = task_id.trim();
+    pub fn thinking_budget_override(&self, conversation_id: &str) -> Option<u64> {
+        let key = conversation_id.trim();
         self.state
             .read()
             .ok()
@@ -492,10 +492,10 @@ impl TaskModelSettingsRegistry {
 
     pub fn set_thinking_budget_override(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         budget: Option<u64>,
     ) -> Result<(), HarnessError> {
-        let key = task_id.trim().to_owned();
+        let key = conversation_id.trim().to_owned();
         if key.is_empty() {
             return Err(HarnessError::Runtime("task_id must not be empty".into()));
         }
@@ -516,8 +516,8 @@ impl TaskModelSettingsRegistry {
         self.persist(&cloned)
     }
 
-    pub fn mode_override(&self, task_id: &str) -> Option<LiliaMode> {
-        let key = task_id.trim();
+    pub fn mode_override(&self, conversation_id: &str) -> Option<LiliaMode> {
+        let key = conversation_id.trim();
         self.state
             .read()
             .ok()
@@ -526,10 +526,10 @@ impl TaskModelSettingsRegistry {
 
     pub fn set_mode_override(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         mode: Option<LiliaMode>,
     ) -> Result<(), HarnessError> {
-        let key = task_id.trim().to_owned();
+        let key = conversation_id.trim().to_owned();
         if key.is_empty() {
             return Err(HarnessError::Runtime("task_id must not be empty".into()));
         }
@@ -550,20 +550,20 @@ impl TaskModelSettingsRegistry {
         self.persist(&cloned)
     }
 
-    pub fn cost_limit_usd(&self, task_id: &str) -> Option<f64> {
+    pub fn cost_limit_usd(&self, conversation_id: &str) -> Option<f64> {
         self.state
             .read()
             .ok()
-            .and_then(|guard| guard.cost_limits_usd.get(task_id.trim()).copied())
+            .and_then(|guard| guard.cost_limits_usd.get(conversation_id.trim()).copied())
             .filter(|limit| limit.is_finite() && *limit > 0.0)
     }
 
     pub fn set_cost_limit_usd(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         limit: Option<f64>,
     ) -> Result<(), HarnessError> {
-        let key = task_id.trim().to_owned();
+        let key = conversation_id.trim().to_owned();
         if key.is_empty() {
             return Err(HarnessError::Runtime("task_id must not be empty".into()));
         }
@@ -591,8 +591,8 @@ impl TaskModelSettingsRegistry {
             .unwrap_or_default()
     }
 
-    pub fn remove_task(&self, task_id: &str) -> Result<(), HarnessError> {
-        let key = task_id.trim();
+    pub fn remove_conversation(&self, conversation_id: &str) -> Result<(), HarnessError> {
+        let key = conversation_id.trim();
         let mut guard = self
             .state
             .write()
@@ -621,7 +621,7 @@ impl TaskModelSettingsRegistry {
         self.persist(&cloned)
     }
 
-    fn persist(&self, state: &TaskModelOverridesState) -> Result<(), HarnessError> {
+    fn persist(&self, state: &ConversationModelOverridesState) -> Result<(), HarnessError> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -717,25 +717,25 @@ impl std::fmt::Debug for SessionStreamHandle {
 }
 
 #[derive(Debug)]
-struct TaskSessionBindingSnapshot {
+struct ConversationSessionBindingSnapshot {
     generation: u64,
     session_id: String,
     baseline_after_seq: u64,
 }
 
 #[derive(Debug)]
-pub struct TaskSessionTracker {
-    state: RwLock<TaskSessionBindingSnapshot>,
+pub struct ConversationSessionTracker {
+    state: RwLock<ConversationSessionBindingSnapshot>,
     known_sessions: RwLock<BTreeSet<String>>,
     status_notes: Mutex<VecDeque<String>>,
 }
 
-impl TaskSessionTracker {
+impl ConversationSessionTracker {
     fn new(initial_session_id: &str, baseline_after_seq: u64) -> Self {
         let mut known = BTreeSet::new();
         known.insert(initial_session_id.to_owned());
         Self {
-            state: RwLock::new(TaskSessionBindingSnapshot {
+            state: RwLock::new(ConversationSessionBindingSnapshot {
                 generation: 1,
                 session_id: initial_session_id.to_owned(),
                 baseline_after_seq,
@@ -808,26 +808,26 @@ impl TaskSessionTracker {
 }
 
 #[derive(Default)]
-pub(crate) struct TaskLiveStreamHub {
-    trackers: Mutex<HashMap<String, Arc<TaskSessionTracker>>>,
+pub(crate) struct ConversationLiveStreamHub {
+    trackers: Mutex<HashMap<String, Arc<ConversationSessionTracker>>>,
 }
 
-impl TaskLiveStreamHub {
+impl ConversationLiveStreamHub {
     fn new() -> Self {
         Self::default()
     }
 
-    fn tracker_for_task(
+    fn tracker_for_conversation(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         initial_session_id: &str,
         baseline_after_seq: u64,
-    ) -> Arc<TaskSessionTracker> {
+    ) -> Arc<ConversationSessionTracker> {
         let mut guard = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
         let tracker = guard
-            .entry(task_id.to_owned())
+            .entry(conversation_id.to_owned())
             .or_insert_with(|| {
-                Arc::new(TaskSessionTracker::new(
+                Arc::new(ConversationSessionTracker::new(
                     initial_session_id,
                     baseline_after_seq,
                 ))
@@ -839,24 +839,27 @@ impl TaskLiveStreamHub {
         tracker
     }
 
-    fn record_binding(&self, task_id: &str, session_id: &str, baseline_after_seq: u64) {
+    fn record_binding(&self, conversation_id: &str, session_id: &str, baseline_after_seq: u64) {
         let mut guard = self.trackers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tracker) = guard.get(task_id) {
+        if let Some(tracker) = guard.get(conversation_id) {
             tracker.record_session(session_id, baseline_after_seq);
         } else {
             guard.insert(
-                task_id.to_owned(),
-                Arc::new(TaskSessionTracker::new(session_id, baseline_after_seq)),
+                conversation_id.to_owned(),
+                Arc::new(ConversationSessionTracker::new(
+                    session_id,
+                    baseline_after_seq,
+                )),
             );
         }
     }
 
-    pub(crate) fn push_status_note(&self, task_id: &str, note: impl Into<String>) {
+    pub(crate) fn push_status_note(&self, conversation_id: &str, note: impl Into<String>) {
         let tracker = self
             .trackers
             .lock()
             .ok()
-            .and_then(|guard| guard.get(task_id).cloned());
+            .and_then(|guard| guard.get(conversation_id).cloned());
         if let Some(tracker) = tracker {
             tracker.push_status_note(note);
         }
@@ -871,15 +874,15 @@ pub struct StepContextAnchor {
     pub session_message_count: Option<usize>,
 }
 
-pub struct TaskDurableStream {
+pub struct ConversationDurableStream {
     bundle: AgentPluginBundle,
-    tracker: Arc<TaskSessionTracker>,
+    tracker: Arc<ConversationSessionTracker>,
     active_gen: u64,
     active_session_id: String,
     sub: SessionEventSubscription,
 }
 
-impl TaskDurableStream {
+impl ConversationDurableStream {
     fn maybe_rebind(&mut self) -> Result<Option<Vec<AgentEventEnvelope>>, HarnessError> {
         let (next_gen, next_sid, baseline_after_seq) = self.tracker.current_snapshot();
         if next_gen == self.active_gen && next_sid == self.active_session_id {
@@ -939,13 +942,13 @@ impl TaskDurableStream {
     }
 }
 
-pub struct TaskLiveStream {
+pub struct ConversationLiveStream {
     bundle: AgentPluginBundle,
-    tracker: Arc<TaskSessionTracker>,
+    tracker: Arc<ConversationSessionTracker>,
     inner: Mutex<(u64, String, ModelStreamSubscription)>,
 }
 
-impl TaskLiveStream {
+impl ConversationLiveStream {
     fn refresh_if_rebound(&self) -> Option<LiveModelStreamEvent> {
         let (next_gen, next_sid, _) = self.tracker.current_snapshot();
         let mut guard = self.inner.lock().ok()?;
@@ -998,13 +1001,13 @@ impl TaskLiveStream {
     }
 }
 
-pub struct TaskStreamHandle {
-    pub durable: TaskDurableStream,
-    pub live: TaskLiveStream,
-    pub tracker: Arc<TaskSessionTracker>,
+pub struct ConversationStreamHandle {
+    pub durable: ConversationDurableStream,
+    pub live: ConversationLiveStream,
+    pub tracker: Arc<ConversationSessionTracker>,
 }
 
-impl std::fmt::Debug for TaskStreamHandle {
+impl std::fmt::Debug for ConversationStreamHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskStreamHandle")
             .field("active_session_id", &self.tracker.current_session_id())
@@ -1104,13 +1107,16 @@ pub(crate) struct PromptResolver {
     profile_models: Arc<Mutex<BTreeMap<String, String>>>,
     provider_models: Arc<Mutex<BTreeMap<String, String>>>,
     provider_protocols: Arc<Mutex<BTreeMap<String, String>>>,
-    task_overrides: Arc<TaskModelSettingsRegistry>,
+    conversation_overrides: Arc<ConversationModelSettingsRegistry>,
     plan_modes: Arc<PlanModeRegistry>,
 }
 
 impl PromptResolver {
-    pub(crate) fn is_plan_mode_enabled(&self, task_id: &lilia_contracts::ConversationId) -> bool {
-        self.plan_modes.is_enabled(task_id)
+    pub(crate) fn is_plan_mode_enabled(
+        &self,
+        conversation_id: &lilia_contracts::ConversationId,
+    ) -> bool {
+        self.plan_modes.is_enabled(conversation_id)
     }
 
     fn default_provider_id(&self) -> Option<String> {
@@ -1204,7 +1210,7 @@ impl PromptResolver {
     pub(crate) fn resolve_effective_provider_and_model(
         &self,
         profile_id: &str,
-        task_id: Option<&lilia_contracts::ConversationId>,
+        conversation_id: Option<&lilia_contracts::ConversationId>,
         provider_override: Option<&str>,
         model_override: Option<&str>,
     ) -> (Option<String>, Option<String>) {
@@ -1214,7 +1220,8 @@ impl PromptResolver {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| {
-                task_id.and_then(|tid| self.task_overrides.provider_override(tid.as_str()))
+                conversation_id
+                    .and_then(|tid| self.conversation_overrides.provider_override(tid.as_str()))
             });
         let resolved_provider = explicit_provider
             .clone()
@@ -1223,7 +1230,10 @@ impl PromptResolver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| task_id.and_then(|tid| self.task_overrides.model_override(tid.as_str())))
+            .or_else(|| {
+                conversation_id
+                    .and_then(|tid| self.conversation_overrides.model_override(tid.as_str()))
+            })
             .or_else(|| {
                 explicit_provider.as_deref().and_then(|pid| {
                     self.provider_models
@@ -1239,7 +1249,7 @@ impl PromptResolver {
     pub(crate) fn resolve_prompt_target(
         &self,
         profile_id: &str,
-        task_id: Option<&lilia_contracts::ConversationId>,
+        conversation_id: Option<&lilia_contracts::ConversationId>,
         provider_override: Option<&str>,
         model_override: Option<&str>,
     ) -> ResolvedPromptTarget {
@@ -1262,7 +1272,7 @@ impl PromptResolver {
             });
         let (resolved_provider, resolved_model_opt) = self.resolve_effective_provider_and_model(
             profile_id,
-            task_id,
+            conversation_id,
             provider_override,
             model_override,
         );
@@ -1272,7 +1282,7 @@ impl PromptResolver {
             .and_then(|pid| self.protocol_for_provider(pid))
             .or_else(|| self.effective_protocol_for_profile(base_id))
             .unwrap_or_else(|| "openai.chat-completions".to_owned());
-        let plan_mode = task_id.is_some_and(|tid| self.plan_modes.is_enabled(tid));
+        let plan_mode = conversation_id.is_some_and(|tid| self.plan_modes.is_enabled(tid));
         ResolvedPromptTarget {
             mode,
             profile_id: base_id.to_owned(),
@@ -1374,11 +1384,11 @@ pub struct LiliaAgentEngine {
     pending_modified_inputs: PendingModifiedInputs,
     active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
     _skill_watcher: Option<SkillDirectoryWatcher>,
-    task_overrides: Arc<TaskModelSettingsRegistry>,
+    conversation_overrides: Arc<ConversationModelSettingsRegistry>,
     turn_timeout: Duration,
     next_task_seq: AtomicU64,
     session_turn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    task_stream_hub: Arc<TaskLiveStreamHub>,
+    conversation_stream_hub: Arc<ConversationLiveStreamHub>,
     adapter_middleware: AdapterMiddlewareContext,
     active_tasks: Mutex<BTreeMap<String, Vec<TaskHandle>>>,
     active_turn_ids: Arc<Mutex<BTreeMap<String, String>>>,
@@ -1534,11 +1544,14 @@ impl LiliaAgentEngine {
                 )?)
             }
         };
-        let task_overrides_path = default_task_overrides_path(&lilia_home, &sessions_db_path);
+        let conversation_overrides_path =
+            default_conversation_overrides_path(&lilia_home, &sessions_db_path);
         let todos = Arc::new(TodoStore::open(
-            task_overrides_path.with_file_name("task_todos.json"),
+            conversation_overrides_path.with_file_name("task_todos.json"),
         )?);
-        let task_overrides = Arc::new(TaskModelSettingsRegistry::open(task_overrides_path)?);
+        let conversation_overrides = Arc::new(ConversationModelSettingsRegistry::open(
+            conversation_overrides_path,
+        )?);
         let has_workspace = config.workspace_root.is_some() || config.workspace_resolver.is_some();
         let has_memory_context = config.memory_service.is_some() && config.product_store.is_some();
 
@@ -1770,17 +1783,17 @@ impl LiliaAgentEngine {
         let provider_protocols = Arc::new(Mutex::new(initial_provider_protocols));
         let provider_context_windows = Arc::new(Mutex::new(initial_provider_context_windows));
         let provider_model_limits = Arc::new(Mutex::new(initial_provider_model_limits));
-        let task_stream_hub = Arc::new(TaskLiveStreamHub::new());
+        let conversation_stream_hub = Arc::new(ConversationLiveStreamHub::new());
         let adapter_middleware = AdapterMiddlewareContext::new(
             Arc::clone(&pending_denial_reasons),
             Arc::clone(&session_context_anchors),
             Arc::clone(&provider_protocols),
             Arc::clone(&provider_context_windows),
             Arc::clone(&provider_model_limits),
-            Arc::clone(&task_overrides),
+            Arc::clone(&conversation_overrides),
             config.product_store.clone(),
             config.subagent_parent_sessions.clone(),
-            Arc::clone(&task_stream_hub),
+            Arc::clone(&conversation_stream_hub),
             ToolMediaSources::new(
                 Arc::clone(&browser_sessions),
                 effective_workspace_resolver.clone(),
@@ -1802,7 +1815,7 @@ impl LiliaAgentEngine {
             profile_models: Arc::clone(&profile_models),
             provider_models: Arc::clone(&provider_models),
             provider_protocols: Arc::clone(&provider_protocols),
-            task_overrides: Arc::clone(&task_overrides),
+            conversation_overrides: Arc::clone(&conversation_overrides),
             plan_modes: Arc::clone(&plan_modes),
         });
         let active_turn_ids: Arc<Mutex<BTreeMap<String, String>>> =
@@ -1853,7 +1866,10 @@ impl LiliaAgentEngine {
         )
         .with_tool_hook(Arc::clone(&hook_bridge) as Arc<dyn SubagentToolHook>)
         .with_extension_sources(extensions.clone())
-        .with_task_context(config.product_store.clone(), Arc::clone(&task_overrides))
+        .with_conversation_context(
+            config.product_store.clone(),
+            Arc::clone(&conversation_overrides),
+        )
         .with_permission_modes(Arc::clone(&permission_modes))
         .with_prompt_resolver(Arc::clone(&prompt_resolver))
         .with_workspace_isolation(
@@ -1960,7 +1976,7 @@ impl LiliaAgentEngine {
                     let product_store = config.product_store.clone();
                     let parent_sessions = config.subagent_parent_sessions.clone();
                     Arc::new(move |session_id| {
-                        resolve_task_id_for_session(
+                        resolve_conversation_id_for_session(
                             product_store.as_deref(),
                             parent_sessions.as_ref(),
                             session_id,
@@ -2252,7 +2268,7 @@ impl LiliaAgentEngine {
                     resolve_ptc_profile_id(&ptc_sessions, session_id, &ptc_fallback_profile);
                 let in_plan_mode = session_id
                     .and_then(|sid| {
-                        resolve_task_id_for_session(
+                        resolve_conversation_id_for_session(
                             ptc_allowed_product_store.as_deref(),
                             ptc_allowed_subagent_parents.as_ref(),
                             sid,
@@ -2282,7 +2298,7 @@ impl LiliaAgentEngine {
                 if profile_id.ends_with(PLAN_PROFILE_SUFFIX)
                     || session_id
                         .and_then(|sid| {
-                            resolve_task_id_for_session(
+                            resolve_conversation_id_for_session(
                                 ptc_product_store.as_deref(),
                                 ptc_subagent_parents.as_ref(),
                                 sid,
@@ -2314,15 +2330,15 @@ impl LiliaAgentEngine {
                     }
                 }
                 if let Some(sid) = session_id
-                    && let Some(task_id) = resolve_task_id_for_session(
+                    && let Some(conversation_id) = resolve_conversation_id_for_session(
                         ptc_product_store.as_deref(),
                         ptc_subagent_parents.as_ref(),
                         sid,
                     )
                 {
-                    allowed.extend(ptc_permission_modes.session_allowed_tools(&task_id));
+                    allowed.extend(ptc_permission_modes.session_allowed_tools(&conversation_id));
                     match ptc_permission_modes
-                        .lilia_mode_for(&task_id)
+                        .lilia_mode_for(&conversation_id)
                         .or_else(|| ptc_permission_modes.global_default())
                     {
                         Some(LiliaPermissionMode::AutoEdit) => {
@@ -2500,11 +2516,11 @@ impl LiliaAgentEngine {
             pending_modified_inputs,
             active_session_skills,
             _skill_watcher: skills_watcher_res,
-            task_overrides,
+            conversation_overrides,
             turn_timeout: config.turn_timeout,
             next_task_seq: AtomicU64::new(0),
             session_turn_locks: Mutex::new(HashMap::new()),
-            task_stream_hub,
+            conversation_stream_hub,
             adapter_middleware,
             active_tasks: Mutex::new(BTreeMap::new()),
             run_states: Arc::default(),
@@ -2723,16 +2739,19 @@ impl LiliaAgentEngine {
         }
     }
 
-    /// The task a session, or the subagent session of one, works on.
-    pub fn task_id_for_session(&self, session_id: &str) -> Option<lilia_contracts::ConversationId> {
-        resolve_task_id_for_session(
+    /// The conversation a session, or the subagent session of one, works on.
+    pub fn conversation_id_for_session(
+        &self,
+        session_id: &str,
+    ) -> Option<lilia_contracts::ConversationId> {
+        resolve_conversation_id_for_session(
             self.product_store.as_deref(),
             self.subagent_parent_sessions.as_ref(),
             session_id,
         )
     }
 
-    /// Long-running processes the agent started, owned by task id.
+    /// Long-running processes the agent started, owned by conversation id.
     pub fn agent_processes(&self) -> &AgentProcessManager {
         &self.agent_processes
     }
@@ -2879,11 +2898,13 @@ impl LiliaAgentEngine {
 
     pub fn effective_lilia_permission_mode(
         &self,
-        task_id: Option<&lilia_contracts::ConversationId>,
+        conversation_id: Option<&lilia_contracts::ConversationId>,
         profile_id: Option<&str>,
         fallback: LiliaPermissionMode,
     ) -> LiliaPermissionMode {
-        if let Some(explicit) = task_id.and_then(|tid| self.permission_modes.lilia_mode_for(tid)) {
+        if let Some(explicit) =
+            conversation_id.and_then(|tid| self.permission_modes.lilia_mode_for(tid))
+        {
             return explicit;
         }
         if let Some(global) = self.permission_modes.global_default() {
@@ -2897,8 +2918,8 @@ impl LiliaAgentEngine {
         fallback
     }
 
-    pub fn task_overrides(&self) -> &Arc<TaskModelSettingsRegistry> {
-        &self.task_overrides
+    pub fn conversation_overrides(&self) -> &Arc<ConversationModelSettingsRegistry> {
+        &self.conversation_overrides
     }
 
     pub fn resolve_model_limits_for_provider(
@@ -3148,13 +3169,13 @@ impl LiliaAgentEngine {
     pub fn resolve_effective_provider_and_model(
         &self,
         profile_id: &str,
-        task_id: Option<&lilia_contracts::ConversationId>,
+        conversation_id: Option<&lilia_contracts::ConversationId>,
         provider_override: Option<&str>,
         model_override: Option<&str>,
     ) -> (Option<String>, Option<String>) {
         self.prompt_resolver.resolve_effective_provider_and_model(
             profile_id,
-            task_id,
+            conversation_id,
             provider_override,
             model_override,
         )
@@ -3163,13 +3184,13 @@ impl LiliaAgentEngine {
     pub fn resolve_prompt_target(
         &self,
         profile_id: &str,
-        task_id: Option<&lilia_contracts::ConversationId>,
+        conversation_id: Option<&lilia_contracts::ConversationId>,
         provider_override: Option<&str>,
         model_override: Option<&str>,
     ) -> ResolvedPromptTarget {
         self.prompt_resolver.resolve_prompt_target(
             profile_id,
-            task_id,
+            conversation_id,
             provider_override,
             model_override,
         )
@@ -3204,14 +3225,14 @@ impl LiliaAgentEngine {
         source_session_id: &str,
         target_profile_id: &str,
     ) -> Vec<AgentMessageContextInjection> {
-        let task_id = resolve_task_id_for_session(
+        let conversation_id = resolve_conversation_id_for_session(
             self.product_store.as_deref(),
             self.subagent_parent_sessions.as_ref(),
             source_session_id,
         );
         let target = self.prompt_resolver.resolve_prompt_target(
             target_profile_id,
-            task_id.as_ref(),
+            conversation_id.as_ref(),
             None,
             None,
         );
@@ -3333,30 +3354,37 @@ impl LiliaAgentEngine {
             .set_fallback(provider_id.trim(), fallback);
     }
 
-    pub fn task_cost_limit_usd(&self, task_id: &str) -> Option<f64> {
-        self.task_overrides.cost_limit_usd(task_id)
+    pub fn conversation_cost_limit_usd(&self, conversation_id: &str) -> Option<f64> {
+        self.conversation_overrides.cost_limit_usd(conversation_id)
     }
 
-    pub fn set_task_cost_limit_usd(
+    pub fn set_conversation_cost_limit_usd(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         limit: Option<f64>,
     ) -> Result<(), HarnessError> {
-        self.task_overrides.set_cost_limit_usd(task_id, limit)
+        self.conversation_overrides
+            .set_cost_limit_usd(conversation_id, limit)
     }
 
     pub(crate) fn limit_run_cost(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         limit_usd: f64,
     ) -> crate::model_middleware::RunLimitGuard {
         self.adapter_middleware
             .cost_ledger
-            .limit_run(task_id, limit_usd)
+            .limit_run(conversation_id, limit_usd)
     }
 
-    pub(crate) fn seed_task_cost(&self, task_id: &str, total_usd: impl FnOnce() -> f64) {
-        self.adapter_middleware.cost_ledger.seed(task_id, total_usd);
+    pub(crate) fn seed_conversation_cost(
+        &self,
+        conversation_id: &str,
+        total_usd: impl FnOnce() -> f64,
+    ) {
+        self.adapter_middleware
+            .cost_ledger
+            .seed(conversation_id, total_usd);
     }
 
     pub fn remove_provider(&self, provider_id: &str) -> Result<bool, HarnessError> {
@@ -3470,29 +3498,32 @@ impl LiliaAgentEngine {
         Ok(SessionStreamHandle { durable, live })
     }
 
-    pub fn record_task_session_binding(
+    pub fn record_conversation_session_binding(
         &self,
-        task_id: &lilia_contracts::ConversationId,
+        conversation_id: &lilia_contracts::ConversationId,
         session_id: &str,
         baseline_after_seq: u64,
     ) {
-        self.task_stream_hub
-            .record_binding(task_id.as_str(), session_id, baseline_after_seq);
+        self.conversation_stream_hub.record_binding(
+            conversation_id.as_str(),
+            session_id,
+            baseline_after_seq,
+        );
     }
 
-    pub fn push_task_status_note(
+    pub fn push_conversation_status_note(
         &self,
-        task_id: &lilia_contracts::ConversationId,
+        conversation_id: &lilia_contracts::ConversationId,
         note: impl Into<String>,
     ) {
-        self.task_stream_hub.push_status_note(task_id.as_str(), note);
+        self.conversation_stream_hub.push_status_note(conversation_id.as_str(), note);
     }
 
-    pub fn subscribe_task_stream(
+    pub fn subscribe_conversation_stream(
         &self,
-        task_id: &lilia_contracts::ConversationId,
+        conversation_id: &lilia_contracts::ConversationId,
         initial_session_id: &str,
-    ) -> Result<TaskStreamHandle, HarnessError> {
+    ) -> Result<ConversationStreamHandle, HarnessError> {
         let session = self.get_session(initial_session_id)?;
         let after_seq = session.events.last().map_or(0, |env| env.sequence);
         let durable_sub = self
@@ -3501,19 +3532,21 @@ impl LiliaAgentEngine {
             .subscribe_events(initial_session_id, after_seq)
             .map_err(|err| HarnessError::Agent(err.to_string()))?;
         let live_sub = self.bundle.model.subscribe_live(initial_session_id);
-        let tracker =
-            self.task_stream_hub
-                .tracker_for_task(task_id.as_str(), initial_session_id, after_seq);
+        let tracker = self.conversation_stream_hub.tracker_for_conversation(
+            conversation_id.as_str(),
+            initial_session_id,
+            after_seq,
+        );
         let (active_gen, _, _) = tracker.current_snapshot();
-        Ok(TaskStreamHandle {
-            durable: TaskDurableStream {
+        Ok(ConversationStreamHandle {
+            durable: ConversationDurableStream {
                 bundle: self.bundle.clone(),
                 tracker: Arc::clone(&tracker),
                 active_gen,
                 active_session_id: initial_session_id.to_owned(),
                 sub: durable_sub,
             },
-            live: TaskLiveStream {
+            live: ConversationLiveStream {
                 bundle: self.bundle.clone(),
                 tracker: Arc::clone(&tracker),
                 inner: Mutex::new((active_gen, initial_session_id.to_owned(), live_sub)),
@@ -4333,7 +4366,7 @@ impl LiliaAgentEngine {
         )
     }
 
-    fn apply_task_model_overrides_to_request(
+    fn apply_conversation_model_overrides_to_request(
         &self,
         session_id: &str,
         profile_id: &str,
@@ -4341,19 +4374,19 @@ impl LiliaAgentEngine {
         reasoning_effort: ReasoningEffort,
         request: &mut AgentRunRequest,
     ) {
-        let task_id = resolve_task_id_for_session(
+        let conversation_id = resolve_conversation_id_for_session(
             self.product_store.as_deref(),
             self.subagent_parent_sessions.as_ref(),
             session_id,
         );
-        let task_effort = task_id
+        let conversation_effort = conversation_id
             .as_ref()
-            .map(|tid| self.task_overrides.reasoning_effort(tid.as_str()))
+            .map(|tid| self.conversation_overrides.reasoning_effort(tid.as_str()))
             .unwrap_or(ReasoningEffort::Auto);
 
         let (resolved_provider, resolved_model) = self.resolve_effective_provider_and_model(
             profile_id,
-            task_id.as_ref(),
+            conversation_id.as_ref(),
             None,
             model_override,
         );
@@ -4371,7 +4404,7 @@ impl LiliaAgentEngine {
         let effective_effort = if reasoning_effort != ReasoningEffort::Auto {
             reasoning_effort
         } else {
-            task_effort
+            conversation_effort
         };
         if let Some(effort_val) = effective_effort.metadata_value() {
             let meta = request.metadata.get_or_insert_with(|| json!({}));
@@ -4379,20 +4412,29 @@ impl LiliaAgentEngine {
                 obj.insert("reasoningEffort".into(), json!(effort_val));
             }
         }
-        if let Some(tid) = task_id.as_ref() {
-            if let Some(temp) = self.task_overrides.temperature_override(tid.as_str()) {
+        if let Some(tid) = conversation_id.as_ref() {
+            if let Some(temp) = self
+                .conversation_overrides
+                .temperature_override(tid.as_str())
+            {
                 let meta = request.metadata.get_or_insert_with(|| json!({}));
                 if let Some(obj) = meta.as_object_mut() {
                     obj.insert("temperature".into(), json!(temp));
                 }
             }
-            if let Some(max_tok) = self.task_overrides.max_output_tokens_override(tid.as_str()) {
+            if let Some(max_tok) = self
+                .conversation_overrides
+                .max_output_tokens_override(tid.as_str())
+            {
                 let meta = request.metadata.get_or_insert_with(|| json!({}));
                 if let Some(obj) = meta.as_object_mut() {
                     obj.insert("max_output_tokens".into(), json!(max_tok));
                 }
             }
-            if let Some(budget) = self.task_overrides.thinking_budget_override(tid.as_str()) {
+            if let Some(budget) = self
+                .conversation_overrides
+                .thinking_budget_override(tid.as_str())
+            {
                 let meta = request.metadata.get_or_insert_with(|| json!({}));
                 if let Some(obj) = meta.as_object_mut() {
                     obj.insert("thinking_budget_tokens".into(), json!(budget));
@@ -4451,7 +4493,7 @@ impl LiliaAgentEngine {
         request.permission_mode = permission_mode;
         request.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
         request.stream = true;
-        self.apply_task_model_overrides_to_request(
+        self.apply_conversation_model_overrides_to_request(
             session_id,
             profile_id,
             model_override,
@@ -4553,7 +4595,7 @@ impl LiliaAgentEngine {
         request.permission_mode = permission_mode;
         request.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
         request.stream = true;
-        self.apply_task_model_overrides_to_request(
+        self.apply_conversation_model_overrides_to_request(
             session_id,
             profile_id,
             model_override,
@@ -4622,10 +4664,10 @@ impl LiliaAgentEngine {
         session_id: &str,
         model_override: Option<&str>,
     ) -> Result<LiliaTrajectoryView, HarnessError> {
-        self.trajectory_for_task_target(session_id, None, model_override)
+        self.trajectory_for_conversation_target(session_id, None, model_override)
     }
 
-    pub fn trajectory_for_task_target(
+    pub fn trajectory_for_conversation_target(
         &self,
         session_id: &str,
         provider_override: Option<&str>,
@@ -5316,7 +5358,7 @@ fn default_permission_rules_path(lilia_home: &Path, sessions_db_path: &Path) -> 
     }
 }
 
-fn default_task_overrides_path(lilia_home: &Path, sessions_db_path: &Path) -> PathBuf {
+fn default_conversation_overrides_path(lilia_home: &Path, sessions_db_path: &Path) -> PathBuf {
     if lilia_home.as_os_str().is_empty() {
         sessions_db_path
             .parent()
@@ -5449,7 +5491,7 @@ fn render_page_text_with_browser(
         status: None,
         message,
     };
-    let (Ok(project_id), Ok(task_id)) = (
+    let (Ok(project_id), Ok(conversation_id)) = (
         lilia_contracts::ProjectId::new("web-fetch"),
         lilia_contracts::ConversationId::new("web-fetch"),
     ) else {
@@ -5457,7 +5499,7 @@ fn render_page_text_with_browser(
     };
     let scope = lilia_contracts::BrowserScope {
         project_id,
-        task_id,
+        conversation_id,
         tab_id: format!("render-{}", uuid::Uuid::new_v4()),
     };
     sessions
@@ -6349,7 +6391,7 @@ fn checkpoint_owner(
     None
 }
 
-pub(crate) fn resolve_task_id_for_session(
+pub(crate) fn resolve_conversation_id_for_session(
     product_store: Option<&SqliteProductStore>,
     subagent_parent_sessions: Option<&Arc<RwLock<HashMap<String, String>>>>,
     session_id: &str,
@@ -6497,12 +6539,12 @@ impl HarnessPtcHookBridge {
         }
 
         if let Some(sid) = session_id
-            && let Some(task_id) = resolve_task_id_for_session(
+            && let Some(conversation_id) = resolve_conversation_id_for_session(
                 self.product_store.as_deref(),
                 self.subagent_parent_sessions.as_ref(),
                 sid,
             )
-            && self.plan_modes.is_enabled(&task_id)
+            && self.plan_modes.is_enabled(&conversation_id)
         {
             let descriptor = self.tool_registry.get(tool_name).ok();
             if is_mutating_tool_blocked_in_plan_mode(tool_name, descriptor.as_ref()) {
@@ -6528,7 +6570,7 @@ impl HarnessPtcHookBridge {
         if runs_shell_command(tool_name)
             && session_id
                 .and_then(|sid| {
-                    resolve_task_id_for_session(
+                    resolve_conversation_id_for_session(
                         self.product_store.as_deref(),
                         self.subagent_parent_sessions.as_ref(),
                         sid,
@@ -6606,7 +6648,7 @@ impl HarnessPtcHookBridge {
                     if runs_shell_command(tool_name)
                         && session_id
                             .and_then(|sid| {
-                                resolve_task_id_for_session(
+                                resolve_conversation_id_for_session(
                                     self.product_store.as_deref(),
                                     self.subagent_parent_sessions.as_ref(),
                                     sid,
@@ -6939,7 +6981,7 @@ impl HookInterceptingToolRunner {
                 .session_id
                 .as_deref()
                 .and_then(|sid| {
-                    resolve_task_id_for_session(
+                    resolve_conversation_id_for_session(
                         self.product_store.as_deref(),
                         self.subagent_parent_sessions.as_ref(),
                         sid,
@@ -7084,12 +7126,12 @@ impl Runner for HookInterceptingToolRunner {
                     }
                 }
                 if let Some(sid) = req.session_id.as_deref()
-                    && let Some(task_id) = resolve_task_id_for_session(
+                    && let Some(conversation_id) = resolve_conversation_id_for_session(
                         self.product_store.as_deref(),
                         self.subagent_parent_sessions.as_ref(),
                         sid,
                     )
-                    && self.plan_modes.is_enabled(&task_id)
+                    && self.plan_modes.is_enabled(&conversation_id)
                 {
                     let descriptor = self.tool_registry.get(&req.name).ok();
                     if is_mutating_tool_blocked_in_plan_mode(&req.name, descriptor.as_ref()) {
@@ -7577,7 +7619,7 @@ fn attach_hook_messages_to_output(output: Option<Value>, messages: Vec<String>) 
 #[cfg(test)]
 mod wave1_tests {
     use super::*;
-    use crate::task_bridge::LiliaTaskBridge;
+    use crate::conversation_bridge::LiliaConversationBridge;
     use lilia_storage::{ProductRepository, WriterRole};
 
     #[test]
@@ -7686,7 +7728,7 @@ mod wave1_tests {
                 .unwrap(),
             )
             .expect("project");
-        let task = store
+        let conversation = store
             .create_conversation(
                 lilia_contracts::ProductConversation::new(
                     lilia_contracts::ConversationId::new("task-sec").unwrap(),
@@ -7697,20 +7739,20 @@ mod wave1_tests {
             )
             .expect("task");
 
-        let bridge = LiliaTaskBridge::new(
+        let bridge = LiliaConversationBridge::new(
             store.as_ref(),
             &engine,
             "lilia.profile.standard",
             AgentPermissionMode::Ask,
         );
         bridge
-            .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+            .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
             .expect("set bypass");
         bridge
-            .allow_tool_for_session(&task.id, "terminal.exec")
+            .allow_tool_for_session(&conversation.id, "terminal.exec")
             .expect("allow terminal for session");
         let session = bridge
-            .ensure_task_session(&task.id)
+            .ensure_conversation_session(&conversation.id)
             .expect("ensure session");
 
         let hook_bridge = HarnessPtcHookBridge {

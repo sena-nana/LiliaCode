@@ -286,13 +286,13 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "M10 Subagent E2E")
+    let conversation = runtime
+        .create_conversation(None, "M10 Subagent E2E")
         .expect("create task");
 
     // 1. AgentAsTool via real LLM tool call `subagent.spawn`
     let parent_run = runtime
-        .run_task_prompt(&task.id, "DELEGATE_FROM_PARENT")
+        .run_conversation_prompt(&conversation.id, "DELEGATE_FROM_PARENT")
         .expect("run parent turn");
     assert_eq!(parent_run.status, AgentRunStatus::Completed);
     assert!(
@@ -326,7 +326,9 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
     );
 
     // Parent session must project the completed subagent node via `AgentEvent::SubAgentStatus`!
-    let subagents = runtime.task_subagents(&task.id).expect("task subagents");
+    let subagents = runtime
+        .conversation_subagents(&conversation.id)
+        .expect("task subagents");
     assert_eq!(subagents.len(), 1);
     assert_eq!(subagents[0].status, SubAgentRunStatus::Completed);
     assert!(subagents[0].summary.contains("CHILD_REVIEW_OK"));
@@ -334,7 +336,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
     // 2. Parallel subagent fan-out
     let parallel_res = runtime
         .spawn_subagent(
-            &task.id,
+            &conversation.id,
             SubagentSpawnRequest {
                 mode: SubagentExecutionMode::Parallel,
                 prompt: None,
@@ -394,10 +396,10 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
 
     // 3. Live `abort_subagent` on a running slow child
     let executor = runtime.turn_executor();
-    let task_id_bg = task.id.clone();
+    let conversation_id_bg = conversation.id.clone();
     let slow_handle = thread::spawn(move || {
         executor.spawn_subagent(
-            &task_id_bg,
+            &conversation_id_bg,
             SubagentSpawnRequest {
                 mode: SubagentExecutionMode::AgentAsTool,
                 prompt: Some("SLOW_CHILD_ABORT_PROBE".into()),
@@ -426,7 +428,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
     );
 
     let active_nodes = runtime
-        .task_subagents(&task.id)
+        .conversation_subagents(&conversation.id)
         .expect("subagents while slow");
     let running_id = active_nodes
         .iter()
@@ -441,7 +443,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
 
     assert!(
         runtime
-            .abort_subagent(&task.id, &running_id)
+            .abort_subagent(&conversation.id, &running_id)
             .expect("abort subagent"),
         "abort_subagent must return true for active child"
     );
@@ -454,7 +456,9 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
     assert_eq!(aborted_res.runs.len(), 1);
     assert_eq!(aborted_res.runs[0].status, SubAgentRunStatus::Cancelled);
 
-    let final_nodes = runtime.task_subagents(&task.id).expect("final subagents");
+    let final_nodes = runtime
+        .conversation_subagents(&conversation.id)
+        .expect("final subagents");
     let cancelled_node = final_nodes
         .iter()
         .find(|n| n.subagent_id == running_id)
@@ -510,8 +514,8 @@ fn m10_memory_auto_extraction_crud_and_context_provider_injection() {
     let project = runtime
         .create_project("Memory Project", Some(&ws.path().to_string_lossy()))
         .expect("create project");
-    let task = runtime
-        .create_task(Some(&project.id), "Memory E2E")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Memory E2E")
         .expect("create task");
 
     // Manual memory CRUD
@@ -520,7 +524,7 @@ fn m10_memory_auto_extraction_crud_and_context_provider_injection() {
             id: None,
             scope: MemoryScope::Global,
             project_id: None,
-            task_id: None,
+            conversation_id: None,
             title: "Coding Style".into(),
             content: "MANUAL_MEMORY_TOKEN_RUST2024".into(),
             tags: vec!["rust".into()],
@@ -530,8 +534,8 @@ fn m10_memory_auto_extraction_crud_and_context_provider_injection() {
 
     // Turn 1: explicit directive triggers post-turn auto-extraction into product.db
     let run1 = runtime
-        .run_task_prompt(
-            &task.id,
+        .run_conversation_prompt(
+            &conversation.id,
             "Remember that we use AUTO_MEMORY_TOKEN_NANAUI for desktop UI.",
         )
         .expect("turn 1");
@@ -548,7 +552,10 @@ fn m10_memory_auto_extraction_crud_and_context_provider_injection() {
 
     // Turn 2: `lilia.context.memory` must inject BOTH manual & auto-extracted memories into the HTTP model request!
     let run2 = runtime
-        .run_task_prompt(&task.id, "What UI stack and Rust edition do we use?")
+        .run_conversation_prompt(
+            &conversation.id,
+            "What UI stack and Rust edition do we use?",
+        )
         .expect("turn 2");
     assert_eq!(run2.status, AgentRunStatus::Completed);
 
@@ -792,7 +799,7 @@ fn m10_legacy_import_custom_profiles_and_creator_live_reload_profile_sync() {
 }
 
 #[test]
-fn legacy_import_populates_memories_automations_and_hydrates_task_messages() {
+fn legacy_import_populates_memories_automations_and_hydrates_conversation_messages() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("lilia-home");
     let legacy_db = dir.path().join("legacy.db");
@@ -859,11 +866,11 @@ fn legacy_import_populates_memories_automations_and_hydrates_task_messages() {
     assert_eq!(auto.project_id.as_deref(), Some("proj-leg"));
     assert_eq!(auto.prompt, "Check status");
 
-    // 3. Imported task session hydrates legacy messages
-    let task_id = lilia_contracts::ConversationId::new("task-leg").expect("task id");
+    // 3. Imported conversation session hydrates legacy messages
+    let conversation_id = lilia_contracts::ConversationId::new("task-leg").expect("task id");
     let session = runtime
-        .task_bridge()
-        .ensure_task_session(&task_id)
+        .conversation_bridge()
+        .ensure_conversation_session(&conversation_id)
         .expect("ensure imported task session");
     assert_eq!(session.messages.len(), 2);
     assert_eq!(session.messages[0].content, "Previous question");
@@ -1125,16 +1132,22 @@ return results;
     let project = runtime
         .create_project("PTC Parallel", Some(&workspace.path().to_string_lossy()))
         .expect("project");
-    let task = runtime
-        .create_task(Some(&project.id), "Parallel Test")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Parallel Test")
         .expect("task");
     let res = runtime
-        .run_task_prompt(&task.id, "Run two workspace.read_file calls in parallel")
+        .run_conversation_prompt(
+            &conversation.id,
+            "Run two workspace.read_file calls in parallel",
+        )
         .expect("run task");
     assert_eq!(res.status, AgentRunStatus::Completed);
 
     let res_deny = runtime
-        .run_task_prompt(&task.id, "Attempt creator.inspect_runtime in Code mode")
+        .run_conversation_prompt(
+            &conversation.id,
+            "Attempt creator.inspect_runtime in Code mode",
+        )
         .expect("run deny check task");
     assert_eq!(res_deny.status, AgentRunStatus::Completed);
 

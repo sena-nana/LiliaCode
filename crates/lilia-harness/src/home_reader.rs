@@ -85,7 +85,7 @@ impl LiliaHomeReader {
 
     /// Each `status` comes from the session log. A turn whose process died reads as running until a
     /// runtime opens the home.
-    pub fn list_tasks(&self) -> Result<Vec<ReportedConversation>, HarnessError> {
+    pub fn list_conversations(&self) -> Result<Vec<ReportedConversation>, HarnessError> {
         let mut sessions = HashMap::new();
         for binding in self.product_store.list_all_bindings()? {
             sessions
@@ -137,29 +137,34 @@ impl LiliaHomeReader {
 
     /// Events and metrics as persisted. Context-window telemetry needs a running engine and is
     /// left unset.
-    pub fn task_trajectory(
+    pub fn conversation_trajectory(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<LiliaTrajectoryView, HarnessError> {
-        Ok(match self.task_session(task_id)? {
+        Ok(match self.conversation_session(conversation_id)? {
             Some(session) => LiliaTrajectoryView::from_events(&session.session_id, &session.events),
-            None => LiliaTrajectoryView::empty(format!("unbound:{}", task_id.as_str())),
+            None => LiliaTrajectoryView::empty(format!("unbound:{}", conversation_id.as_str())),
         })
     }
 
-    pub fn task_subagents(
+    pub fn conversation_subagents(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<Vec<SubagentNode>, HarnessError> {
         Ok(self
-            .task_session(task_id)?
+            .conversation_session(conversation_id)?
             .map(|session| project_subagent_tree(&session.events))
             .unwrap_or_default())
     }
 
-    fn task_session(&self, task_id: &ConversationId) -> Result<Option<AgentSession>, HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+    fn conversation_session(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<Option<AgentSession>, HarnessError> {
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let Some(binding) = bindings.first() else {
             return Ok(None);
         };

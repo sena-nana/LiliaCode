@@ -86,7 +86,7 @@ fn openai_provider(
 }
 
 #[test]
-fn dynamic_workspace_resolver_routes_each_task_to_its_own_project_directory() {
+fn dynamic_workspace_resolver_routes_each_conversation_to_its_own_project_directory() {
     let home = tempfile::tempdir().expect("temp home");
     let dir_a = tempfile::tempdir().expect("dir_a");
     let dir_b = tempfile::tempdir().expect("dir_b");
@@ -218,7 +218,7 @@ fn dynamic_workspace_resolver_routes_each_task_to_its_own_project_directory() {
         }
     });
 
-    // Boot WITHOUT any static workspace_root — TaskWorkspaceResolver must route dynamically!
+    // Boot WITHOUT any static workspace_root — ConversationWorkspaceResolver must route dynamically!
     let runtime = LiliaHarnessRuntime::open_with_options(
         support::writer(home.path()),
         LiliaMode::Code,
@@ -242,26 +242,29 @@ fn dynamic_workspace_resolver_routes_each_task_to_its_own_project_directory() {
     let proj_b = runtime
         .create_project("Project B", Some(&dir_b.path().display().to_string()))
         .expect("create proj B");
-    let task_a = runtime
-        .create_task(Some(&proj_a.id), "Task #1")
+    let conversation_a = runtime
+        .create_conversation(Some(&proj_a.id), "Task #1")
         .expect("task A");
-    let task_b = runtime
-        .create_task(Some(&proj_b.id), "Task #2")
+    let conversation_b = runtime
+        .create_conversation(Some(&proj_b.id), "Task #2")
         .expect("task B");
 
     let res_a = runtime
-        .run_task_prompt(&task_a.id, "Read alpha.txt from project A")
+        .run_conversation_prompt(&conversation_a.id, "Read alpha.txt from project A")
         .expect("run task A");
     assert_eq!(res_a.status, AgentRunStatus::Completed);
 
     let res_b = runtime
-        .run_task_prompt(&task_b.id, "Read beta.txt from project B")
+        .run_conversation_prompt(&conversation_b.id, "Read beta.txt from project B")
         .expect("run task B");
     assert_eq!(res_b.status, AgentRunStatus::Completed);
 
     // Also verify auto-title updated the default "Task #*" titles cleanly.
-    let tasks = runtime.list_tasks().expect("list tasks");
-    let updated_a = tasks.iter().find(|t| t.id == task_a.id).expect("find A");
+    let conversations = runtime.list_conversations().expect("list tasks");
+    let updated_a = conversations
+        .iter()
+        .find(|t| t.id == conversation_a.id)
+        .expect("find A");
     assert_eq!(updated_a.title, "Read alpha.txt from project A");
 
     server.join().expect("server thread");
@@ -335,14 +338,16 @@ fn hot_provider_keyless_localhost_default_switch_delete_and_connection_test() {
     assert_eq!(saved.len(), 1);
     assert!(runtime.has_registered_provider());
 
-    let task = runtime
-        .create_task(None, "Local test")
+    let conversation = runtime
+        .create_conversation(None, "Local test")
         .expect("create task");
     let result = runtime
-        .run_task_prompt(&task.id, "Say hello")
+        .run_conversation_prompt(&conversation.id, "Say hello")
         .expect("run local turn");
     assert_eq!(result.status, AgentRunStatus::Completed);
-    let msgs = runtime.task_messages(&task.id).expect("messages");
+    let msgs = runtime
+        .conversation_messages(&conversation.id)
+        .expect("messages");
     assert!(
         msgs.iter()
             .any(|m| m.role == AgentRole::Assistant && m.content == "Local Ollama hello")
@@ -559,10 +564,12 @@ fn streaming_sse_delivers_live_deltas_and_supports_interrupt_and_edit_regenerate
     .expect("open runtime");
 
     let proj = runtime.create_project("Demo", None).expect("project");
-    let task = runtime
-        .create_task(Some(&proj.id), "Initial Title")
+    let conversation = runtime
+        .create_conversation(Some(&proj.id), "Initial Title")
         .expect("task");
-    let session = runtime.ensure_task_session(&task.id).expect("session");
+    let session = runtime
+        .ensure_conversation_session(&conversation.id)
+        .expect("session");
     let stream_handle = runtime
         .subscribe_session_stream(&session.session_id)
         .expect("subscribe");
@@ -601,7 +608,7 @@ fn streaming_sse_delivers_live_deltas_and_supports_interrupt_and_edit_regenerate
     });
 
     let run1 = runtime
-        .run_task_prompt(&task.id, "First prompt")
+        .run_conversation_prompt(&conversation.id, "First prompt")
         .expect("run 1");
     stop_reader.store(true, std::sync::atomic::Ordering::Release);
     reader.join().expect("join reader");
@@ -613,18 +620,24 @@ fn streaming_sse_delivers_live_deltas_and_supports_interrupt_and_edit_regenerate
     assert_eq!(collected_text.lock().unwrap().as_str(), "Hello Stream!");
 
     // Regenerate last reply
-    let run2 = runtime.regenerate_last_reply(&task.id).expect("regenerate");
+    let run2 = runtime
+        .regenerate_last_reply(&conversation.id)
+        .expect("regenerate");
     assert_eq!(run2.status, AgentRunStatus::Completed);
-    let msgs2 = runtime.task_messages(&task.id).expect("msgs 2");
+    let msgs2 = runtime
+        .conversation_messages(&conversation.id)
+        .expect("msgs 2");
     assert!(msgs2.iter().any(|m| m.content == "Regenerated reply"));
     assert!(!msgs2.iter().any(|m| m.content == "Hello Stream!"));
 
     // Edit user turn 0 and resend
     let run3 = runtime
-        .edit_and_resend_user_message(&task.id, 0, "Edited prompt")
+        .edit_and_resend_user_message(&conversation.id, 0, "Edited prompt")
         .expect("edit resend");
     assert_eq!(run3.status, AgentRunStatus::Completed);
-    let msgs3 = runtime.task_messages(&task.id).expect("msgs 3");
+    let msgs3 = runtime
+        .conversation_messages(&conversation.id)
+        .expect("msgs 3");
     assert!(
         msgs3
             .iter()
@@ -638,14 +651,14 @@ fn streaming_sse_delivers_live_deltas_and_supports_interrupt_and_edit_regenerate
         .expect("rename project");
     assert_eq!(renamed_p.name, "Renamed Project");
     let renamed_t = runtime
-        .rename_task(&task.id, "Renamed Task")
+        .rename_conversation(&conversation.id, "Renamed Task")
         .expect("rename task");
     assert_eq!(renamed_t.title, "Renamed Task");
 
     // Interrupt slow turn deterministically once the server receives the in-flight HTTP request
     let executor = runtime.turn_executor();
-    let tid_bg = task.id.clone();
-    let bg_turn = thread::spawn(move || executor.run_task_prompt(&tid_bg, "Slow prompt"));
+    let tid_bg = conversation.id.clone();
+    let bg_turn = thread::spawn(move || executor.run_conversation_prompt(&tid_bg, "Slow prompt"));
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !slow_req_received.load(std::sync::atomic::Ordering::Acquire) {
         assert!(
@@ -654,7 +667,9 @@ fn streaming_sse_delivers_live_deltas_and_supports_interrupt_and_edit_regenerate
         );
         thread::sleep(Duration::from_millis(5));
     }
-    let interrupted = runtime.interrupt_task(&task.id).expect("interrupt task");
+    let interrupted = runtime
+        .interrupt_conversation(&conversation.id)
+        .expect("interrupt task");
     assert!(interrupted, "in-flight slow turn must be interrupted");
     let bg_res = bg_turn.join().expect("join slow turn");
     assert!(
@@ -662,7 +677,9 @@ fn streaming_sse_delivers_live_deltas_and_supports_interrupt_and_edit_regenerate
         "interrupted turn must return HarnessError::Cancelled, got: {bg_res:?}"
     );
 
-    runtime.delete_task(&task.id).expect("delete task");
+    runtime
+        .delete_conversation(&conversation.id)
+        .expect("delete task");
     runtime.delete_project(&proj.id).expect("delete project");
 
     let prompts = seen_prompts.lock().unwrap().clone();
@@ -809,10 +826,12 @@ fn multi_turn_edit_and_resend_and_regenerate_specific_turn_preserve_prior_histor
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Multi-turn stream test")
+    let conversation = runtime
+        .create_conversation(None, "Multi-turn stream test")
         .expect("create task");
-    let orig_session = runtime.ensure_task_session(&task.id).expect("session");
+    let orig_session = runtime
+        .ensure_conversation_session(&conversation.id)
+        .expect("session");
     let part = AgentContentPart::Document {
         resource: ResourceRef {
             ref_id: "res-doc-1".into(),
@@ -842,23 +861,25 @@ fn multi_turn_edit_and_resend_and_regenerate_specific_turn_preserve_prior_histor
     };
 
     runtime
-        .run_task_prompt_with_parts(&task.id, "Prompt zero", vec![part.clone()])
+        .run_conversation_prompt_with_parts(&conversation.id, "Prompt zero", vec![part.clone()])
         .expect("turn 0");
     runtime
-        .run_task_prompt(&task.id, "Prompt one original")
+        .run_conversation_prompt(&conversation.id, "Prompt one original")
         .expect("turn 1");
     runtime
-        .run_task_prompt(&task.id, "Prompt two original")
+        .run_conversation_prompt(&conversation.id, "Prompt two original")
         .expect("turn 2");
 
     // Verify multimodal attachment persisted on turn 0 user message.
-    let initial_msgs = runtime.task_messages(&task.id).expect("msgs");
+    let initial_msgs = runtime
+        .conversation_messages(&conversation.id)
+        .expect("msgs");
     assert_eq!(initial_msgs[0].parts, vec![part]);
 
     // Phase 1 + Subscribe + Phase 2 for edit-and-resend at user_turn_index = 1 (>= 1!).
     let executor = runtime.turn_executor();
     let prepared_edit = executor
-        .prepare_edit_session(&task.id, 1, "Prompt one edited")
+        .prepare_edit_session(&conversation.id, 1, "Prompt one edited")
         .expect("prepare edit");
     assert_ne!(prepared_edit.session_id, orig_session.session_id);
     assert_eq!(prepared_edit.user_turn_index, 1);
@@ -910,7 +931,7 @@ fn multi_turn_edit_and_resend_and_regenerate_specific_turn_preserve_prior_histor
 
     // Phase 1 + Subscribe + Phase 2 for regenerate at specific user_turn_index = 1.
     let prepared_regen = executor
-        .prepare_regenerate_session(&task.id, Some(1))
+        .prepare_regenerate_session(&conversation.id, Some(1))
         .expect("prepare regen");
     assert_ne!(prepared_regen.session_id, prepared_edit.session_id);
     assert_eq!(prepared_regen.prompt, "Prompt one edited");
@@ -987,8 +1008,8 @@ fn multi_turn_edit_and_resend_and_regenerate_specific_turn_preserve_prior_histor
 }
 
 #[test]
-fn mode_switch_on_existing_task_updates_tools_sent_in_http_requests_including_browser_from_minimal()
-{
+fn mode_switch_on_existing_conversation_updates_tools_sent_in_http_requests_including_browser_from_minimal()
+ {
     let home = tempfile::tempdir().expect("temp home");
     let ws = tempfile::tempdir().expect("temp ws");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
@@ -1057,20 +1078,20 @@ fn mode_switch_on_existing_task_updates_tools_sent_in_http_requests_including_br
     )
     .expect("open minimal runtime");
 
-    let task = runtime
-        .create_task(None, "Mode switch existing task")
+    let conversation = runtime
+        .create_conversation(None, "Mode switch existing task")
         .expect("create task");
     let run1 = runtime
-        .run_task_prompt(&task.id, "First turn in minimal mode")
+        .run_conversation_prompt(&conversation.id, "First turn in minimal mode")
         .expect("run minimal turn");
     assert_eq!(run1.status, AgentRunStatus::Completed);
 
-    // Switch mode on the SAME runtime, then continue the SAME existing task!
+    // Switch mode on the SAME runtime, then continue the SAME existing conversation!
     runtime
         .switch_mode(LiliaMode::Code)
         .expect("switch to code mode");
     let run2 = runtime
-        .run_task_prompt(&task.id, "Second turn in code mode")
+        .run_conversation_prompt(&conversation.id, "Second turn in code mode")
         .expect("run code turn on existing task");
     assert_eq!(run2.status, AgentRunStatus::Completed);
 
@@ -1094,7 +1115,7 @@ fn mode_switch_on_existing_task_updates_tools_sent_in_http_requests_including_br
     sorted_minimal.sort();
     assert_eq!(minimal_tools, &sorted_minimal);
 
-    // Turn 2 (Code): existing task now receives Code + Browser + PTC + Terminal + Interaction tools!
+    // Turn 2 (Code): existing conversation now receives Code + Browser + PTC + Terminal + Interaction tools!
     let code_tools = &tool_lists[1];
     for expected in [
         "ask_user",

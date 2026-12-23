@@ -135,7 +135,7 @@ pub struct MemoryRecord {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(rename = "task_id")]
-    pub task_id: Option<String>,
+    pub conversation_id: Option<String>,
     pub title: String,
     pub content: String,
     #[serde(default)]
@@ -159,7 +159,7 @@ pub struct SaveMemoryInput {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(rename = "task_id")]
-    pub task_id: Option<String>,
+    pub conversation_id: Option<String>,
     pub title: String,
     pub content: String,
     #[serde(default)]
@@ -314,15 +314,15 @@ impl MemoryService {
             .project_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let task_id = input
-            .task_id
+        let conversation_id = input
+            .conversation_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         let scope = input.scope;
-        let (project_id, task_id) = match scope {
+        let (project_id, conversation_id) = match scope {
             MemoryScope::Global => (None, None),
             MemoryScope::Project => (project_id, None),
-            MemoryScope::Conversation => (project_id, task_id),
+            MemoryScope::Conversation => (project_id, conversation_id),
         };
         let mut tags: Vec<String> = input
             .tags
@@ -374,7 +374,7 @@ impl MemoryService {
                         scope.as_str(),
                         project_id.as_deref(),
                         title,
-                        task_id.as_deref()
+                        conversation_id.as_deref()
                     ],
                     |row| {
                         Ok((
@@ -395,7 +395,7 @@ impl MemoryService {
                     &guard,
                     scope,
                     project_id.as_deref(),
-                    task_id.as_deref(),
+                    conversation_id.as_deref(),
                     &title,
                     &content,
                 )?
@@ -432,7 +432,7 @@ impl MemoryService {
                     id,
                     scope.as_str(),
                     project_id.as_deref(),
-                    task_id.as_deref(),
+                    conversation_id.as_deref(),
                     title,
                     content,
                     tags_json,
@@ -450,7 +450,7 @@ impl MemoryService {
             id,
             scope,
             project_id,
-            task_id,
+            conversation_id,
             title,
             content,
             tags,
@@ -475,16 +475,16 @@ impl MemoryService {
             .get_memory(id)?
             .ok_or_else(|| HarnessError::Agent(format!("memory `{}` not found", id.trim())))?;
         let next_scope = scope.unwrap_or(existing.scope);
-        let (next_project_id, next_task_id) = match next_scope {
+        let (next_project_id, next_conversation_id) = match next_scope {
             MemoryScope::Global => (None, None),
             MemoryScope::Project => (existing.project_id, None),
-            MemoryScope::Conversation => (existing.project_id, existing.task_id),
+            MemoryScope::Conversation => (existing.project_id, existing.conversation_id),
         };
         self.save_memory(SaveMemoryInput {
             id: Some(existing.id),
             scope: next_scope,
             project_id: next_project_id,
-            task_id: next_task_id,
+            conversation_id: next_conversation_id,
             title: title.unwrap_or(existing.title),
             content: content.unwrap_or(existing.content),
             tags: tags.unwrap_or(existing.tags),
@@ -520,21 +520,21 @@ impl MemoryService {
         query: &str,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>, HarnessError> {
-        self.search_relevant_memories_for_task(project_id, None, query, limit)
+        self.search_relevant_memories_for_conversation(project_id, None, query, limit)
     }
 
-    /// Selects the highest-signal memories eligible for a specific task (`Global` + matching
+    /// Selects the highest-signal memories eligible for a specific conversation (`Global` + matching
     /// `Project` + matching `Conversation`), ensuring `MemoryScope::Conversation` never leaks into others.
-    pub fn search_relevant_memories_for_task(
+    pub fn search_relevant_memories_for_conversation(
         &self,
         project_id: Option<&str>,
-        task_id: Option<&str>,
+        conversation_id: Option<&str>,
         query: &str,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>, HarnessError> {
         self.search_relevant_memories_with_min_score(
             project_id,
-            task_id,
+            conversation_id,
             query,
             limit,
             DEFAULT_MIN_MEMORY_RELEVANCE_SCORE,
@@ -546,7 +546,7 @@ impl MemoryService {
     pub fn search_relevant_memories_with_min_score(
         &self,
         project_id: Option<&str>,
-        task_id: Option<&str>,
+        conversation_id: Option<&str>,
         query: &str,
         limit: usize,
         min_score: i64,
@@ -565,7 +565,7 @@ impl MemoryService {
                     project_id.is_some_and(|pid| rec.project_id.as_deref() == Some(pid))
                 }
                 MemoryScope::Conversation => {
-                    task_id.is_some_and(|tid| rec.task_id.as_deref() == Some(tid))
+                    conversation_id.is_some_and(|tid| rec.conversation_id.as_deref() == Some(tid))
                         && (rec.project_id.is_none()
                             || project_id.is_some_and(|pid| rec.project_id.as_deref() == Some(pid)))
                 }
@@ -685,7 +685,7 @@ impl MemoryService {
     pub fn extract_and_persist_from_turn(
         &self,
         project_id: Option<&str>,
-        task_id: Option<&str>,
+        conversation_id: Option<&str>,
         user_prompt: &str,
         assistant_reply: &str,
     ) -> Result<Vec<MemoryRecord>, HarnessError> {
@@ -713,7 +713,7 @@ impl MemoryService {
                 id: None,
                 scope,
                 project_id: project_id.map(str::to_owned),
-                task_id: task_id.map(str::to_owned),
+                conversation_id: conversation_id.map(str::to_owned),
                 title: candidate.title,
                 content: candidate.content,
                 tags: candidate.tags,
@@ -1009,7 +1009,7 @@ fn map_memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
         id: row.get(0)?,
         scope: MemoryScope::parse(&row.get::<_, String>(1)?),
         project_id: row.get(2)?,
-        task_id: row.get(3)?,
+        conversation_id: row.get(3)?,
         title: row.get(4)?,
         content: row.get(5)?,
         tags,
@@ -1053,7 +1053,7 @@ fn find_similar_or_conflicting_memory(
     conn: &rusqlite::Connection,
     scope: MemoryScope,
     project_id: Option<&str>,
-    task_id: Option<&str>,
+    conversation_id: Option<&str>,
     new_title: &str,
     new_content: &str,
 ) -> Result<ExistingMemoryMatch, HarnessError> {
@@ -1068,16 +1068,19 @@ fn find_similar_or_conflicting_memory(
         )
         .map_err(|err| HarnessError::Persistence(err.to_string()))?;
     let rows = stmt
-        .query_map(params![scope.as_str(), project_id, task_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)? as u64,
-                row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
-                row.get::<_, i64>(5)?.max(0) as u64,
-            ))
-        })
+        .query_map(
+            params![scope.as_str(), project_id, conversation_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)? as u64,
+                    row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+                    row.get::<_, i64>(5)?.max(0) as u64,
+                ))
+            },
+        )
         .map_err(|err| HarnessError::Persistence(err.to_string()))?;
 
     let new_norm = normalize_memory_text(new_content);
@@ -1427,15 +1430,15 @@ impl MemoryToolsRunner {
         let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return (None, None);
         };
-        let Ok(Some(task_id)) = self.product_store.find_conversation_by_session(sid) else {
+        let Ok(Some(conversation_id)) = self.product_store.find_conversation_by_session(sid) else {
             return (None, None);
         };
         let project_id = self
             .product_store
-            .get_conversation(&task_id)
+            .get_conversation(&conversation_id)
             .ok()
-            .map(|task| task.project_id.as_str().to_owned());
-        (project_id, Some(task_id.as_str().to_owned()))
+            .map(|conversation| conversation.project_id.as_str().to_owned());
+        (project_id, Some(conversation_id.as_str().to_owned()))
     }
 
     fn run_task(&self, task: &Task) -> RuntimeResult<RunnerResult> {
@@ -1443,7 +1446,7 @@ impl MemoryToolsRunner {
             return Err(unsupported_protocol(MEMORY_TOOLS_PLUGIN_ID, task));
         }
         let req: AgentToolExecuteRequest = task_payload(MEMORY_TOOLS_PLUGIN_ID, task)?;
-        let (project_id, task_id) = self.resolve_session_scope(req.session_id.as_deref());
+        let (project_id, conversation_id) = self.resolve_session_scope(req.session_id.as_deref());
         let outcome = match req.name.as_str() {
             MEMORY_SAVE_TOOL_NAME => {
                 let title = req
@@ -1486,7 +1489,7 @@ impl MemoryToolsRunner {
                         id: None,
                         scope,
                         project_id,
-                        task_id,
+                        conversation_id,
                         title,
                         content,
                         tags,
@@ -1504,7 +1507,7 @@ impl MemoryToolsRunner {
                 self.service
                     .search_relevant_memories_with_min_score(
                         project_id.as_deref(),
-                        task_id.as_deref(),
+                        conversation_id.as_deref(),
                         query,
                         limit,
                         TOOL_SEARCH_MIN_RELEVANCE_SCORE,
@@ -1525,7 +1528,7 @@ impl MemoryToolsRunner {
                             authorize_memory_mutation(
                                 &existing,
                                 project_id.as_deref(),
-                                task_id.as_deref(),
+                                conversation_id.as_deref(),
                             )?;
                             self.service
                                 .delete_memory(&id)
@@ -1552,7 +1555,7 @@ impl MemoryToolsRunner {
                         authorize_memory_mutation(
                             &existing,
                             project_id.as_deref(),
-                            task_id.as_deref(),
+                            conversation_id.as_deref(),
                         )?;
                         let title = req
                             .input
@@ -1616,7 +1619,7 @@ impl MemoryToolsRunner {
 fn authorize_memory_mutation(
     record: &MemoryRecord,
     caller_project_id: Option<&str>,
-    caller_task_id: Option<&str>,
+    caller_conversation_id: Option<&str>,
 ) -> Result<(), HarnessError> {
     match record.scope {
         MemoryScope::Global => Ok(()),
@@ -1631,11 +1634,12 @@ fn authorize_memory_mutation(
             }
         }
         MemoryScope::Conversation => {
-            let task_ok = caller_task_id.is_some() && record.task_id.as_deref() == caller_task_id;
+            let conversation_ok = caller_conversation_id.is_some()
+                && record.conversation_id.as_deref() == caller_conversation_id;
             let project_ok = record.project_id.is_none()
                 || (caller_project_id.is_some()
                     && record.project_id.as_deref() == caller_project_id);
-            if task_ok && project_ok {
+            if conversation_ok && project_ok {
                 Ok(())
             } else {
                 Err(HarnessError::Agent(format!(
@@ -1727,7 +1731,7 @@ impl MemoryContextRunner {
     }
 
     fn resolve_scope_for_session(&self, session_id: &str) -> (Option<String>, Option<String>) {
-        let Some(task_id) = self
+        let Some(conversation_id) = self
             .product_store
             .find_conversation_by_session(session_id)
             .ok()
@@ -1737,10 +1741,10 @@ impl MemoryContextRunner {
         };
         let project_id = self
             .product_store
-            .get_conversation(&task_id)
+            .get_conversation(&conversation_id)
             .ok()
-            .map(|task| task.project_id.as_str().to_owned());
-        (project_id, Some(task_id.as_str().to_owned()))
+            .map(|conversation| conversation.project_id.as_str().to_owned());
+        (project_id, Some(conversation_id.as_str().to_owned()))
     }
 
     fn resolve_query(&self, request: &ContextProviderRequest) -> String {
@@ -1803,7 +1807,7 @@ impl MemoryContextRunner {
             ));
         }
 
-        let (project_id, task_id) = self.resolve_scope_for_session(&request.session_id);
+        let (project_id, conversation_id) = self.resolve_scope_for_session(&request.session_id);
         let query = self.resolve_query(&request);
         let source_version = request
             .input
@@ -1814,9 +1818,9 @@ impl MemoryContextRunner {
 
         let memories = self
             .service
-            .search_relevant_memories_for_task(
+            .search_relevant_memories_for_conversation(
                 project_id.as_deref(),
-                task_id.as_deref(),
+                conversation_id.as_deref(),
                 &query,
                 MAX_INJECTED_MEMORIES,
             )
@@ -1971,7 +1975,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Global,
                 project_id: None,
-                task_id: None,
+                conversation_id: None,
                 title: "Rust toolchain".into(),
                 content: "Always run cargo clippy with -D warnings".into(),
                 tags: vec!["rust".into(), "lint".into()],
@@ -1983,7 +1987,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("proj-alpha".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Database engine".into(),
                 content: "This project uses SQLite in WAL mode".into(),
                 tags: vec!["sqlite".into()],
@@ -2048,7 +2052,7 @@ mod tests {
             id: None,
             scope: MemoryScope::Global,
             project_id: None,
-            task_id: None,
+            conversation_id: None,
             title: "WGPU renderer".into(),
             content: "NanaUI renders retained trees using WGPU shaders".into(),
             tags: vec!["wgpu".into(), "nanaui".into()],
@@ -2059,7 +2063,7 @@ mod tests {
             id: None,
             scope: MemoryScope::Global,
             project_id: None,
-            task_id: None,
+            conversation_id: None,
             title: "SQLite config".into(),
             content: "Enable WAL mode for SQLite product storage".into(),
             tags: vec!["sqlite".into(), "wal".into()],
@@ -2115,7 +2119,7 @@ mod tests {
     }
 
     #[test]
-    fn cjk_tokenizer_task_scoping_and_relevance_cutoff_work() {
+    fn cjk_tokenizer_conversation_scoping_and_relevance_cutoff_work() {
         let store = Arc::new(SqliteProductStore::open_in_memory().expect("open store"));
         let svc = MemoryService::new(store).expect("init memory service");
 
@@ -2124,7 +2128,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("proj-zh".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "中文风格".into(),
                 content: "请使用中文编写所有架构文档".into(),
                 tags: vec!["语言".into()],
@@ -2136,19 +2140,19 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("proj-zh".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Unrelated setting".into(),
                 content: "PostgreSQL vacuum tuning notes".into(),
                 tags: vec!["postgres".into()],
                 source: MemorySource::AutoExtracted,
             })
             .expect("save unrelated");
-        let task1_mem = svc
+        let conversation1_mem = svc
             .save_memory(SaveMemoryInput {
                 id: None,
                 scope: MemoryScope::Conversation,
                 project_id: Some("proj-zh".into()),
-                task_id: Some("task-a".into()),
+                conversation_id: Some("task-a".into()),
                 title: "Task A secret".into(),
                 content: "Architecture token for task A only".into(),
                 tags: Vec::new(),
@@ -2158,21 +2162,26 @@ mod tests {
 
         // CJK bigram query matches zh memory, filters out irrelevant auto memory, and blocks task-a leakage to task-b.
         let results_b = svc
-            .search_relevant_memories_for_task(Some("proj-zh"), Some("task-b"), "架构文档", 10)
+            .search_relevant_memories_for_conversation(
+                Some("proj-zh"),
+                Some("task-b"),
+                "架构文档",
+                10,
+            )
             .expect("search task-b");
         assert!(results_b.iter().any(|m| m.id == zh.id));
         assert!(!results_b.iter().any(|m| m.id == irrelevant_auto.id));
-        assert!(!results_b.iter().any(|m| m.id == task1_mem.id));
+        assert!(!results_b.iter().any(|m| m.id == conversation1_mem.id));
 
         let results_a = svc
-            .search_relevant_memories_for_task(
+            .search_relevant_memories_for_conversation(
                 Some("proj-zh"),
                 Some("task-a"),
                 "architecture token",
                 10,
             )
             .expect("search task-a");
-        assert!(results_a.iter().any(|m| m.id == task1_mem.id));
+        assert!(results_a.iter().any(|m| m.id == conversation1_mem.id));
     }
 
     #[test]
@@ -2209,7 +2218,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("proj-1".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Package Manager".into(),
                 content: "Always use npm for frontend workspace builds".into(),
                 tags: vec!["node".into()],
@@ -2222,7 +2231,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("proj-1".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Build Tooling".into(),
                 content: "Always use npm for frontend workspace builds!".into(),
                 tags: vec!["node".into()],
@@ -2238,7 +2247,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("proj-1".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Package Manager Constraint".into(),
                 content: "Never use npm for frontend workspace builds".into(),
                 tags: vec!["constraint".into()],
@@ -2255,7 +2264,7 @@ mod tests {
             id: None,
             scope: MemoryScope::Global,
             project_id: None,
-            task_id: None,
+            conversation_id: None,
             title: "Global note".into(),
             content: "Global preference".into(),
             tags: vec![],
@@ -2272,7 +2281,7 @@ mod tests {
         assert_eq!(hits[0].hit_count, 1);
         assert!(hits[0].last_accessed_at.is_some());
 
-        // 4. memory.update and memory.delete agent tools enforce project/task ownership
+        // 4. memory.update and memory.delete agent tools enforce project/conversation ownership
         use lilia_contracts::{
             AgentSessionBinding, AgentSessionRef, BindingId, ConversationId, ProductConversation,
             ProductRevision, Project, ProjectId,
@@ -2404,7 +2413,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("proj-tech".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Language".into(),
                 content: "This project uses Rust".into(),
                 tags: vec![],
@@ -2416,7 +2425,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("proj-tech".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Storage".into(),
                 content: "This project uses SQLite".into(),
                 tags: vec![],
@@ -2432,7 +2441,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("proj-stop".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Rule A".into(),
                 content: "Always use tracing for logging in the backend".into(),
                 tags: vec![],
@@ -2444,7 +2453,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("proj-stop".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Rule B".into(),
                 content: "Never use console for telemetry in the frontend".into(),
                 tags: vec![],
@@ -2459,7 +2468,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("proj-stop".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Console policy".into(),
                 content: "Use structured logging instead of println".into(),
                 tags: vec![],
@@ -2481,7 +2490,7 @@ mod tests {
             .unwrap();
         assert_eq!(promoted.scope, MemoryScope::Global);
         assert_eq!(promoted.project_id, None);
-        assert_eq!(promoted.task_id, None);
+        assert_eq!(promoted.conversation_id, None);
         assert!(
             !svc.list_memories_for_project("proj-tech")
                 .unwrap()
@@ -2506,7 +2515,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("p-fts".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Database pooling strategy".into(),
                 content: "Always reuse sqlite WAL connection pool across async workers".into(),
                 tags: vec!["sqlite".into(), "pooling".into()],
@@ -2518,7 +2527,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("p-fts".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Database pooling convention".into(),
                 content: "Keep sqlite WAL pool max connections bounded to eight".into(),
                 tags: vec!["sqlite".into(), "pooling".into()],
@@ -2530,7 +2539,7 @@ mod tests {
                 id: None,
                 scope: MemoryScope::Project,
                 project_id: Some("p-fts".into()),
-                task_id: None,
+                conversation_id: None,
                 title: "Font choice".into(),
                 content: "Prefer JetBrains Mono in editor".into(),
                 tags: vec!["ui".into()],

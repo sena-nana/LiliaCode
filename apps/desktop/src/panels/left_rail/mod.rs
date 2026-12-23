@@ -1,6 +1,6 @@
 mod activity;
 mod context_menu;
-mod task_row;
+mod conversation_row;
 mod workspace_tree;
 
 pub use context_menu::build_sidebar_context_menu;
@@ -22,13 +22,14 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TypeRole, space};
 
-use crate::actions::ACTION_NEW_TASK;
+use crate::actions::ACTION_NEW_CONVERSATION;
 use crate::messages::{ConversationMsg, SettingsMsg, ShellMsg};
 use crate::panels::settings::{settings_model, settings_section_from_tab_id, settings_state_for};
 use crate::store::{
-    ConversationStoreStoreFields, LiveStreamStoreStoreFields, ProjectRow, ProjectRowStoreFields,
-    SettingsStoreStoreFields, ShellStoreStoreFields, SidebarMenuKind, TaskRow, TaskRowStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    ConversationRow, ConversationRowStoreFields, ConversationStoreStoreFields,
+    LiveStreamStoreStoreFields, ProjectRow, ProjectRowStoreFields, SettingsStoreStoreFields,
+    ShellStoreStoreFields, SidebarMenuKind, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab,
 };
 use crate::target_ids::{self, TargetRegistry, bind_target};
 use crate::view::DesktopDispatcher;
@@ -61,8 +62,12 @@ pub(crate) fn format_relative_time_compact(updated_at_ms: i64, now_ms: i64) -> S
     }
 }
 
-pub(crate) fn sort_sidebar_tasks(tasks: &mut [TaskRow], pinned_ids: &[String], sort_mode: &str) {
-    tasks.sort_by(|a, b| {
+pub(crate) fn sort_sidebar_conversations(
+    conversations: &mut [ConversationRow],
+    pinned_ids: &[String],
+    sort_mode: &str,
+) {
+    conversations.sort_by(|a, b| {
         let a_pinned = pinned_ids.iter().any(|id| id == &a.id);
         let b_pinned = pinned_ids.iter().any(|id| id == &b.id);
         b_pinned
@@ -186,10 +191,10 @@ fn build_workspace_top(store: Store<WorkbenchStore>) -> impl IntoView {
             .leading(widget(SidebarRowIcon::new(BuiltinIcon::MessageSquarePlus)))
             .on_cx(|_, _: &Activate, cx| {
                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                    ShellMsg::DispatchAction(ActionId::new(ACTION_NEW_TASK)),
+                    ShellMsg::DispatchAction(ActionId::new(ACTION_NEW_CONVERSATION)),
                 ));
             }),
-        target_ids::NEW_TASK,
+        target_ids::NEW_CONVERSATION,
     );
 
     let search_toggle = bind_target(
@@ -273,7 +278,7 @@ fn build_workspace_top(store: Store<WorkbenchStore>) -> impl IntoView {
                     "切换排序（最近活动 / 按标题）",
                 ))
                 .bind(move |btn| {
-                    let is_title = shell.task_sort_mode().get() == "title";
+                    let is_title = shell.conversation_sort_mode().get() == "title";
                     btn.icon = if is_title {
                         tabler::SORT_A_Z
                     } else {
@@ -292,7 +297,7 @@ fn build_workspace_top(store: Store<WorkbenchStore>) -> impl IntoView {
                 })
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                        ShellMsg::ToggleTaskSortMode,
+                        ShellMsg::ToggleConversationSortMode,
                     ));
                 }),
                 target_ids::SIDEBAR_SORT_TOGGLE,

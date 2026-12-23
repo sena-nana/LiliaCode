@@ -430,7 +430,7 @@ pub fn collect_context_items(
             "- tab={} project={} task={} control={} lifecycle={} pageVersion={} url={}",
             state.scope.tab_id,
             state.scope.project_id,
-            state.scope.task_id,
+            state.scope.conversation_id,
             control,
             state.lifecycle,
             state.page_version,
@@ -669,7 +669,7 @@ fn parse_scope_and_versions(
     };
 
     let mut project_id = optional_alias_non_empty_string(scope_map, "projectId", "project_id")?;
-    let mut task_id = optional_conversation_id(scope_map)?;
+    let mut conversation_id = optional_conversation_id(scope_map)?;
     let mut tab_id = optional_alias_non_empty_string(scope_map, "tabId", "tab_id")?;
 
     if let Some(ctx_val) = context
@@ -693,15 +693,15 @@ fn parse_scope_and_versions(
                 _ => {}
             }
         }
-        if let Some(bound_task) = optional_conversation_id(ctx_scope)? {
-            match &task_id {
-                Some(input_task) if input_task != &bound_task => {
+        if let Some(bound_conversation) = optional_conversation_id(ctx_scope)? {
+            match &conversation_id {
+                Some(input_conversation) if input_conversation != &bound_conversation => {
                     return Err(AgentError::new(
                         "browser.scope_authority_mismatch",
                         "model input cannot override host-bound conversationId",
                     ));
                 }
-                None => task_id = Some(bound_task),
+                None => conversation_id = Some(bound_conversation),
                 _ => {}
             }
         }
@@ -721,7 +721,7 @@ fn parse_scope_and_versions(
 
     let project_raw = project_id
         .ok_or_else(|| AgentError::invalid_input("tool input requires `scope.projectId`"))?;
-    let task_raw = task_id
+    let conversation_raw = conversation_id
         .ok_or_else(|| AgentError::invalid_input("tool input requires `scope.conversationId`"))?;
     let tab_raw =
         tab_id.ok_or_else(|| AgentError::invalid_input("tool input requires `scope.tabId`"))?;
@@ -729,7 +729,7 @@ fn parse_scope_and_versions(
     let scope = BrowserScope {
         project_id: ProjectId::new(project_raw)
             .map_err(|err| AgentError::invalid_input(err.to_string()))?,
-        task_id: ConversationId::new(task_raw)
+        conversation_id: ConversationId::new(conversation_raw)
             .map_err(|err| AgentError::invalid_input(err.to_string()))?,
         tab_id: tab_raw,
     };

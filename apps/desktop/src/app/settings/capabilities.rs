@@ -2823,7 +2823,7 @@ pub(in crate::app) fn collect_mcp_elicitation_rows(
                 message,
                 schema_preview,
                 fields,
-                target_task_id: String::new(),
+                target_conversation_id: String::new(),
                 received_at_ms: now_ms,
             }
         })

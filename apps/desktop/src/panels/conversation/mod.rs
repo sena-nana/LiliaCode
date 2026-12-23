@@ -29,10 +29,10 @@ use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole};
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
 use crate::panels::{CHAT_CONTENT_MAX_WIDTH, build_dock_tool_pane, build_settings_view};
 use crate::store::{
-    ConversationStoreStoreFields, InterruptedTaskRowStoreFields, LiveStreamStoreStoreFields,
-    LiveTaskStreamState, LiveToolCallRow, SettingsSection, ShellStoreStoreFields,
-    TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
-    active_conversation_capabilities,
+    ConversationStoreStoreFields, InterruptedConversationRowStoreFields,
+    LiveConversationStreamState, LiveStreamStoreStoreFields, LiveToolCallRow, SettingsSection,
+    ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab, active_conversation_capabilities,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -43,21 +43,23 @@ use self::interaction_cards::{
 };
 use self::timeline::build_message_timeline;
 
-pub(crate) fn is_active_task_generating(store: Store<WorkbenchStore>) -> bool {
-    let active_task = store.shell().active_task_id().get();
-    !active_task.is_empty()
+pub(crate) fn is_active_conversation_generating(store: Store<WorkbenchStore>) -> bool {
+    let active_conversation = store.shell().active_conversation_id().get();
+    !active_conversation.is_empty()
         && store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .get()
             .iter()
-            .any(|id| id == &active_task)
+            .any(|id| id == &active_conversation)
 }
 
-pub(crate) fn active_live_stream(store: Store<WorkbenchStore>) -> Option<LiveTaskStreamState> {
-    let active_task = store.shell().active_task_id().get();
-    if active_task.is_empty() {
+pub(crate) fn active_live_stream(
+    store: Store<WorkbenchStore>,
+) -> Option<LiveConversationStreamState> {
+    let active_conversation = store.shell().active_conversation_id().get();
+    if active_conversation.is_empty() {
         return None;
     }
     store
@@ -65,27 +67,27 @@ pub(crate) fn active_live_stream(store: Store<WorkbenchStore>) -> Option<LiveTas
         .live()
         .live_streams()
         .get()
-        .get(&active_task)
+        .get(&active_conversation)
         .cloned()
 }
 
 pub(crate) fn is_active_stream_visible(store: Store<WorkbenchStore>) -> bool {
-    let active_task = store.shell().active_task_id().get();
-    if active_task.is_empty() {
+    let active_conversation = store.shell().active_conversation_id().get();
+    if active_conversation.is_empty() {
         return false;
     }
     let conv = store.conversation();
     let generating = conv
         .live()
-        .generating_task_ids()
+        .generating_conversation_ids()
         .get()
         .iter()
-        .any(|id| id == &active_task);
+        .any(|id| id == &active_conversation);
     let handing_off = conv
         .live()
         .live_streams()
         .get()
-        .get(&active_task)
+        .get(&active_conversation)
         .is_some_and(|s| s.handing_off);
     generating || handing_off
 }
@@ -291,13 +293,13 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let settings = store.settings();
     let interrupted_banner = when(
-        move || !shell.interrupted_tasks().is_empty(),
+        move || !shell.interrupted_conversations().is_empty(),
         move || {
-            let tasks_view = shell
-                .interrupted_tasks()
-                .keyed(|row| row.task_id.clone())
+            let conversations_view = shell
+                .interrupted_conversations()
+                .keyed(|row| row.conversation_id.clone())
                 .each(|row| {
-                    let tid = row.task_id().get_untracked();
+                    let tid = row.conversation_id().get_untracked();
                     let resume_target = target_ids::interrupted_recovery_resume_target_id(&tid);
                     widget(
                         Stack::bar(0.0)
@@ -324,7 +326,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                             )
                             .on_cx(move |_, _: &Activate, cx| {
                                 cx.dispatch_program_all(DesktopMessage::from(
-                                    ShellMsg::ResumeInterruptedTask(tid.clone()),
+                                    ShellMsg::ResumeInterruptedConversation(tid.clone()),
                                 ));
                             }),
                             resume_target,
@@ -364,7 +366,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                     )
                     .on_cx(|_, _: &Activate, cx| {
                         cx.dispatch_program_all(DesktopMessage::from(
-                            ShellMsg::DismissInterruptedTasksBanner,
+                            ShellMsg::DismissInterruptedConversationsBanner,
                         ));
                     }),
                     target_ids::INTERRUPTED_RECOVERY_DISMISS,
@@ -382,7 +384,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                         .width(LengthSpec::Fill)
                         .min_width(LengthSpec::Px(0.0)),
                 )
-                .children((header, tasks_view)),
+                .children((header, conversations_view)),
                 target_ids::INTERRUPTED_RECOVERY_BANNER,
             )
         },

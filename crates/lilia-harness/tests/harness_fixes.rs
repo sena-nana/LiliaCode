@@ -129,11 +129,11 @@ fn anthropic_provider_sends_generous_max_tokens_instead_of_1024_fallback() {
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Anthropic Max Tokens")
+    let conversation = runtime
+        .create_conversation(None, "Anthropic Max Tokens")
         .expect("task");
     let run = runtime
-        .run_task_prompt(&task.id, "Say hello")
+        .run_conversation_prompt(&conversation.id, "Say hello")
         .expect("run turn");
     assert_eq!(run.status, AgentRunStatus::Completed);
     let _ = server.join();
@@ -208,15 +208,19 @@ fn per_model_limits_drive_request_max_tokens_and_context_window() {
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Per-model limits").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Per-model limits")
+        .expect("task");
     let run = runtime
-        .run_task_prompt(&task.id, "Say hello")
+        .run_conversation_prompt(&conversation.id, "Say hello")
         .expect("run turn");
     assert_eq!(run.status, AgentRunStatus::Completed);
     let _ = server.join();
 
     assert_eq!(*seen_max_tokens.lock().unwrap(), Some(4_096));
-    let trajectory = runtime.task_trajectory(&task.id).expect("trajectory");
+    let trajectory = runtime
+        .conversation_trajectory(&conversation.id)
+        .expect("trajectory");
     assert_eq!(trajectory.context_window, Some(64_000));
     assert_eq!(
         runtime
@@ -373,56 +377,58 @@ fn permission_mode_persists_plan_mode_overrides_and_session_allow_auto_approves(
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Perm Mode Test").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Perm Mode Test")
+        .expect("task");
     assert_eq!(
-        runtime.task_permission_mode(&task.id),
+        runtime.conversation_permission_mode(&conversation.id),
         AgentPermissionMode::Ask
     );
 
     // 1. Persisted permission mode + Plan Mode precedence.
     runtime
-        .set_task_permission_mode(&task.id, AgentPermissionMode::Full)
+        .set_conversation_permission_mode(&conversation.id, AgentPermissionMode::Full)
         .expect("set full");
     assert_eq!(
-        runtime.task_permission_mode(&task.id),
+        runtime.conversation_permission_mode(&conversation.id),
         AgentPermissionMode::Full
     );
     runtime
-        .set_task_plan_mode(&task.id, true)
+        .set_conversation_plan_mode(&conversation.id, true)
         .expect("enable plan mode");
     // Plan Mode overrides effective permission mode without erasing the user's configured mode.
     assert_eq!(
-        runtime.task_permission_mode(&task.id),
+        runtime.conversation_permission_mode(&conversation.id),
         AgentPermissionMode::Full
     );
     runtime
-        .set_task_plan_mode(&task.id, false)
+        .set_conversation_plan_mode(&conversation.id, false)
         .expect("disable plan mode");
     runtime
-        .set_task_permission_mode(&task.id, AgentPermissionMode::Ask)
+        .set_conversation_permission_mode(&conversation.id, AgentPermissionMode::Ask)
         .expect("back to ask");
 
     // 2. In Ask mode without session allow, workspace.write_file requires approval.
     let run1 = runtime
-        .run_task_prompt(&task.id, "Write a.txt")
+        .run_conversation_prompt(&conversation.id, "Write a.txt")
         .expect("run1");
     assert_eq!(run1.status, AgentRunStatus::WaitingApproval);
     assert_eq!(run1.pending_approvals.len(), 1);
     assert_eq!(run1.pending_approvals[0].tool, "workspace.write_file");
 
-    // 3. Allow `workspace.write_file` for session on a fresh task -> auto-approves seamlessly!
-    let task2 = runtime
-        .create_task(None, "Session Allow Test")
+    // 3. Allow `workspace.write_file` for session on a fresh conversation -> auto-approves seamlessly!
+    let conversation2 = runtime
+        .create_conversation(None, "Session Allow Test")
         .expect("task2");
     runtime
-        .allow_tool_for_session(&task2.id, "workspace.write_file")
+        .allow_tool_for_session(&conversation2.id, "workspace.write_file")
         .expect("allow tool");
     assert_eq!(
-        runtime.session_allowed_tools(&task2.id),
+        runtime.session_allowed_tools(&conversation2.id),
         vec!["workspace.write_file"]
     );
     let run2 = runtime
-        .run_task_prompt(&task2.id, "Write b.txt")
+        .run_conversation_prompt(&conversation2.id, "Write b.txt")
         .expect("run2");
     assert_eq!(run2.status, AgentRunStatus::Completed);
     assert_eq!(
@@ -467,9 +473,13 @@ fn transient_429_retries_and_context_overflow_auto_compacts_and_recovers() {
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Retry & Compact").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Retry & Compact")
+        .expect("task");
 
-    let r1 = runtime.run_task_prompt(&task.id, "Turn 1").expect("turn 1");
+    let r1 = runtime
+        .run_conversation_prompt(&conversation.id, "Turn 1")
+        .expect("turn 1");
     assert_eq!(r1.status, AgentRunStatus::Completed);
     assert!(
         r1.messages
@@ -477,7 +487,9 @@ fn transient_429_retries_and_context_overflow_auto_compacts_and_recovers() {
             .any(|m| m.content.contains("Recovered after 429"))
     );
     // Verify 429 retry did NOT duplicate UserMessage in persisted messages or events.
-    let msgs_after_r1 = runtime.task_messages(&task.id).expect("messages after r1");
+    let msgs_after_r1 = runtime
+        .conversation_messages(&conversation.id)
+        .expect("messages after r1");
     let user_msgs_after_r1: Vec<&str> = msgs_after_r1
         .iter()
         .filter(|m| m.role == lilia_harness::AgentRole::User)
@@ -488,7 +500,9 @@ fn transient_429_retries_and_context_overflow_auto_compacts_and_recovers() {
         vec!["Turn 1"],
         "429 retry must not duplicate user messages"
     );
-    let events_after_r1 = runtime.task_events(&task.id).expect("events after r1");
+    let events_after_r1 = runtime
+        .conversation_events(&conversation.id)
+        .expect("events after r1");
     let user_event_count_r1 = events_after_r1
         .iter()
         .filter(|e| matches!(e.event, lilia_harness::AgentEvent::UserMessage { .. }))
@@ -498,10 +512,14 @@ fn transient_429_retries_and_context_overflow_auto_compacts_and_recovers() {
         "429 retry must not leave duplicate UserMessage events in timeline"
     );
 
-    let r2 = runtime.run_task_prompt(&task.id, "Turn 2").expect("turn 2");
+    let r2 = runtime
+        .run_conversation_prompt(&conversation.id, "Turn 2")
+        .expect("turn 2");
     assert_eq!(r2.status, AgentRunStatus::Completed);
 
-    let r3 = runtime.run_task_prompt(&task.id, "Turn 3").expect("turn 3");
+    let r3 = runtime
+        .run_conversation_prompt(&conversation.id, "Turn 3")
+        .expect("turn 3");
     assert_eq!(r3.status, AgentRunStatus::Completed);
     assert!(
         r3.messages
@@ -510,7 +528,9 @@ fn transient_429_retries_and_context_overflow_auto_compacts_and_recovers() {
     );
     // After overflow compaction (keep_recent_turns=1 keeps Turn 2) + Turn 3 retry,
     // there must be exactly 2 User messages and 2 UserMessage events (Turn 2, Turn 3).
-    let msgs_after_r3 = runtime.task_messages(&task.id).expect("messages after r3");
+    let msgs_after_r3 = runtime
+        .conversation_messages(&conversation.id)
+        .expect("messages after r3");
     let user_msgs_after_r3: Vec<&str> = msgs_after_r3
         .iter()
         .filter(|m| m.role == lilia_harness::AgentRole::User)
@@ -521,7 +541,9 @@ fn transient_429_retries_and_context_overflow_auto_compacts_and_recovers() {
         vec!["Turn 2", "Turn 3"],
         "overflow auto-compact retry must preserve Turn 2 and send Turn 3 exactly once"
     );
-    let events_after_r3 = runtime.task_events(&task.id).expect("events after r3");
+    let events_after_r3 = runtime
+        .conversation_events(&conversation.id)
+        .expect("events after r3");
     let user_event_count_r3 = events_after_r3
         .iter()
         .filter(|e| matches!(e.event, lilia_harness::AgentEvent::UserMessage { .. }))
@@ -540,7 +562,7 @@ fn transient_429_retries_and_context_overflow_auto_compacts_and_recovers() {
 }
 
 #[test]
-fn unbound_task_does_not_leak_another_projects_active_workspace() {
+fn unbound_conversation_does_not_leak_another_projects_active_workspace() {
     let home = tempfile::tempdir().expect("temp home");
     let proj_a_ws = tempfile::tempdir().expect("project a ws");
     std::fs::write(proj_a_ws.path().join("secret.txt"), "project-a-secret").unwrap();
@@ -572,12 +594,12 @@ fn unbound_task_does_not_leak_another_projects_active_workspace() {
         .expect("create proj a");
     runtime.set_active_workspace_root(Some(proj_a_ws.path().to_path_buf()));
 
-    // Create an explicitly unbound task (`project_id: None`).
-    let unbound_task = runtime
-        .create_task(None, "Unbound Chat")
+    // Create an explicitly unbound conversation (`project_id: None`).
+    let unbound_conversation = runtime
+        .create_conversation(None, "Unbound Chat")
         .expect("unbound task");
     let run = runtime
-        .run_task_prompt(&unbound_task.id, "Try reading secret.txt")
+        .run_conversation_prompt(&unbound_conversation.id, "Try reading secret.txt")
         .expect("run unbound task");
     assert_eq!(run.status, AgentRunStatus::Completed);
     // The tool message must NOT contain project A's secret file contents!
@@ -615,7 +637,7 @@ fn memory_context_runner_uses_live_user_prompt_for_relevance_ranking() {
             id: None,
             scope: MemoryScope::Global,
             project_id: None,
-            task_id: None,
+            conversation_id: None,
             title: "Quantum Flux Capacitor".into(),
             content: "Always calibrate quantum_flux_capacitor to 1.21 gigawatts".into(),
             tags: vec!["quantum_flux_capacitor".into()],
@@ -628,7 +650,7 @@ fn memory_context_runner_uses_live_user_prompt_for_relevance_ranking() {
                 id: None,
                 scope: MemoryScope::Global,
                 project_id: None,
-                task_id: None,
+                conversation_id: None,
                 title: format!("Unrelated filler {i}"),
                 content: format!("Generic note number {i} about lunches and meetings"),
                 tags: vec!["filler".into()],
@@ -637,9 +659,14 @@ fn memory_context_runner_uses_live_user_prompt_for_relevance_ranking() {
             .expect("save filler memory");
     }
 
-    let task = runtime.create_task(None, "Memory Query").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Memory Query")
+        .expect("task");
     let run = runtime
-        .run_task_prompt(&task.id, "How should I configure quantum_flux_capacitor?")
+        .run_conversation_prompt(
+            &conversation.id,
+            "How should I configure quantum_flux_capacitor?",
+        )
         .expect("run");
     assert_eq!(run.status, AgentRunStatus::Completed);
 
@@ -722,7 +749,7 @@ fn automation_waiting_approval_is_marked_failed_not_completed() {
         record.error
     );
     assert!(
-        record.task_id.is_some(),
+        record.conversation_id.is_some(),
         "task_id should be preserved on WaitingApproval automation run"
     );
 }
@@ -794,9 +821,11 @@ fn post_tool_use_hook_injected_message_is_surfaced_in_tool_output() {
         )
         .expect("upsert hook");
 
-    let task = runtime.create_task(None, "Hook Inject Test").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Hook Inject Test")
+        .expect("task");
     let run = runtime
-        .run_task_prompt(&task.id, "Read sample.txt")
+        .run_conversation_prompt(&conversation.id, "Read sample.txt")
         .expect("run");
     assert_eq!(run.status, AgentRunStatus::Completed);
 
@@ -961,7 +990,7 @@ fn volatile_context_providers_emit_trailing_placement_and_preserve_prompt_prefix
             id: None,
             scope: MemoryScope::Global,
             project_id: None,
-            task_id: None,
+            conversation_id: None,
             title: "Prefix cache rule".into(),
             content: "VOLATILE_MEMORY_MARKER_77".into(),
             tags: vec!["cache".into()],
@@ -972,12 +1001,12 @@ fn volatile_context_providers_emit_trailing_placement_and_preserve_prompt_prefix
     let project = runtime
         .create_project("CacheTest", Some(&ws.path().display().to_string()))
         .expect("project");
-    let task = runtime
-        .create_task(Some(&project.id), "Prefix Cache Task")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Prefix Cache Task")
         .expect("task");
 
     let run1 = runtime
-        .run_task_prompt(&task.id, "First turn cache prompt")
+        .run_conversation_prompt(&conversation.id, "First turn cache prompt")
         .expect("run 1");
     assert_eq!(run1.status, AgentRunStatus::Completed);
 
@@ -985,12 +1014,14 @@ fn volatile_context_providers_emit_trailing_placement_and_preserve_prompt_prefix
     std::fs::write(ws.path().join("dirty.txt"), "untracked").expect("write dirty");
 
     let run2 = runtime
-        .run_task_prompt(&task.id, "Second turn cache prompt")
+        .run_conversation_prompt(&conversation.id, "Second turn cache prompt")
         .expect("run 2");
     assert_eq!(run2.status, AgentRunStatus::Completed);
 
     // Inspect ContextInjected events emitted in Turn 2 to confirm provider placements.
-    let events = runtime.task_events(&task.id).expect("task events");
+    let events = runtime
+        .conversation_events(&conversation.id)
+        .expect("task events");
     let mut provider_placements = BTreeMap::new();
     for env in &events {
         if let lilia_harness::AgentEvent::ContextInjected {
@@ -1152,19 +1183,19 @@ fn approval_denial_continue_with_tool_error_lets_model_pivot_and_complete() {
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Non-fatal Approval Denial")
+    let conversation = runtime
+        .create_conversation(None, "Non-fatal Approval Denial")
         .expect("task");
     let waiting = runtime
-        .run_task_prompt(&task.id, "Write forbidden.txt")
+        .run_conversation_prompt(&conversation.id, "Write forbidden.txt")
         .expect("waiting run");
     assert_eq!(waiting.status, AgentRunStatus::WaitingApproval);
     assert_eq!(waiting.pending_approvals.len(), 1);
     let req = &waiting.pending_approvals[0];
 
     let resumed = runtime
-        .submit_task_approval(
-            &task.id,
+        .submit_conversation_approval(
+            &conversation.id,
             &req.turn_id,
             vec![PermissionDecision {
                 session_id: req.session_id.clone(),
@@ -1313,7 +1344,7 @@ fn harness_runtime_and_turn_executor_dispatch_interactive_browser_surface_inputs
 
     let scope = BrowserScope {
         project_id: ProjectId::new("proj-surface").expect("project id"),
-        task_id: ConversationId::new("task-surface").expect("task id"),
+        conversation_id: ConversationId::new("task-surface").expect("task id"),
         tab_id: "tab-1".into(),
     };
 
@@ -1476,7 +1507,7 @@ fn custom_profile_honors_deepseek_models_provider_instance_id_and_delete_resets_
 }
 
 #[test]
-fn task_model_override_reasoning_effort_bypass_rules_and_telemetry_work() {
+fn conversation_model_override_reasoning_effort_bypass_rules_and_telemetry_work() {
     let home = tempfile::tempdir().expect("temp home");
     let ws = tempfile::tempdir().expect("temp ws");
     let adapter = Arc::new(ScriptedAdapter::new(vec![
@@ -1539,22 +1570,22 @@ fn task_model_override_reasoning_effort_bypass_rules_and_telemetry_work() {
     let proj = runtime
         .create_project("Test", Some(&ws.path().display().to_string()))
         .expect("project");
-    let task = runtime
-        .create_task(Some(&proj.id), "Overrides")
+    let conversation = runtime
+        .create_conversation(Some(&proj.id), "Overrides")
         .expect("task");
 
     runtime
-        .set_task_model_override(&task.id, Some("gpt-4o"))
+        .set_conversation_model_override(&conversation.id, Some("gpt-4o"))
         .expect("model override");
     runtime
-        .set_task_reasoning_effort(&task.id, ReasoningEffort::High)
+        .set_conversation_reasoning_effort(&conversation.id, ReasoningEffort::High)
         .expect("reasoning effort");
     runtime
-        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+        .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
         .expect("bypass mode");
 
     let res = runtime
-        .run_task_prompt(&task.id, "Run bypass test")
+        .run_conversation_prompt(&conversation.id, "Run bypass test")
         .expect("run turn");
     assert_eq!(res.status, AgentRunStatus::Completed);
     assert!(
@@ -1573,7 +1604,9 @@ fn task_model_override_reasoning_effort_bypass_rules_and_telemetry_work() {
         Some("high")
     );
 
-    let traj = runtime.task_trajectory(&task.id).expect("trajectory");
+    let traj = runtime
+        .conversation_trajectory(&conversation.id)
+        .expect("trajectory");
     assert_eq!(traj.model_id.as_deref(), Some("gpt-4o"));
     assert!(traj.estimated_cost_usd.is_some());
     assert!(traj.context_window.is_some());
@@ -1611,15 +1644,15 @@ fn side_effecting_write_blocks_retry_replay_on_transient_error() {
     let proj = runtime
         .create_project("SideEffect", Some(&ws.path().display().to_string()))
         .expect("proj");
-    let task = runtime
-        .create_task(Some(&proj.id), "No Double Apply")
+    let conversation = runtime
+        .create_conversation(Some(&proj.id), "No Double Apply")
         .expect("task");
     runtime
-        .set_task_permission_mode(&task.id, AgentPermissionMode::Full)
+        .set_conversation_permission_mode(&conversation.id, AgentPermissionMode::Full)
         .expect("full mode");
 
     let err = runtime
-        .run_task_prompt(&task.id, "Write once")
+        .run_conversation_prompt(&conversation.id, "Write once")
         .expect_err("must surface 503 without replaying committed write");
     assert!(err.to_string().contains("503"));
     assert_eq!(
@@ -1654,7 +1687,7 @@ fn mid_tool_cancellation_closes_unresolved_calls_so_next_turn_succeeds() {
         ) -> ModelAdapterFuture {
             let n = self.step.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
-                // Step 0 asks for terminal.exec running a slow sleep command so interrupt_task
+                // Step 0 asks for terminal.exec running a slow sleep command so interrupt_conversation
                 // hits mid-tool while ToolCallStarted is persisted without ToolCallCompleted.
                 return Box::pin(async {
                     tool_call_result(
@@ -1733,20 +1766,21 @@ fn mid_tool_cancellation_closes_unresolved_calls_so_next_turn_succeeds() {
     let proj = runtime
         .create_project("Cancel", Some(&ws.path().display().to_string()))
         .expect("proj");
-    let task = runtime
-        .create_task(Some(&proj.id), "Cancel mid tool")
+    let conversation = runtime
+        .create_conversation(Some(&proj.id), "Cancel mid tool")
         .expect("task");
     runtime
-        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+        .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
         .expect("bypass");
 
     let rt_bg = Arc::clone(&runtime);
-    let task_bg = task.id.clone();
-    let handle = thread::spawn(move || rt_bg.run_task_prompt(&task_bg, "Run slow cmd"));
+    let conversation_bg = conversation.id.clone();
+    let handle =
+        thread::spawn(move || rt_bg.run_conversation_prompt(&conversation_bg, "Run slow cmd"));
     let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
     // Give Mutsuki time to enter `terminal.exec` mid-tool, then interrupt.
     thread::sleep(std::time::Duration::from_millis(250));
-    let _ = runtime.interrupt_task(&task.id);
+    let _ = runtime.interrupt_conversation(&conversation.id);
     let first_res = handle.join().expect("join turn");
     assert!(
         matches!(
@@ -1760,9 +1794,9 @@ fn mid_tool_cancellation_closes_unresolved_calls_so_next_turn_succeeds() {
         "unexpected first turn result: {first_res:?}"
     );
 
-    // Next turn on the SAME task MUST NOT fail with `agent.tool.recovery_messages_not_allowed`.
+    // Next turn on the SAME conversation MUST NOT fail with `agent.tool.recovery_messages_not_allowed`.
     let second = runtime
-        .run_task_prompt(&task.id, "Continue after cancel")
+        .run_conversation_prompt(&conversation.id, "Continue after cancel")
         .expect("next turn after cancel must succeed");
     assert_eq!(second.status, AgentRunStatus::Completed);
 }
@@ -1812,24 +1846,26 @@ fn cascading_checkpoint_restore_with_conversation_rewind_and_bypass_automation_w
     let proj = runtime
         .create_project("Checkpoints", Some(&ws.path().display().to_string()))
         .expect("proj");
-    let task = runtime
-        .create_task(Some(&proj.id), "Rewind test")
+    let conversation = runtime
+        .create_conversation(Some(&proj.id), "Rewind test")
         .expect("task");
     runtime
-        .set_task_permission_mode(&task.id, AgentPermissionMode::Full)
+        .set_conversation_permission_mode(&conversation.id, AgentPermissionMode::Full)
         .expect("full");
 
     runtime
-        .run_task_prompt(&task.id, "Edit doc v1")
+        .run_conversation_prompt(&conversation.id, "Edit doc v1")
         .expect("turn 1");
     runtime
-        .run_task_prompt(&task.id, "Edit doc v2 and add extra")
+        .run_conversation_prompt(&conversation.id, "Edit doc v2 and add extra")
         .expect("turn 2");
 
-    let cps = runtime.list_task_checkpoints(&task.id).expect("list cps");
+    let cps = runtime
+        .list_conversation_checkpoints(&conversation.id)
+        .expect("list cps");
     assert_eq!(cps.len(), 2);
     let preview = runtime
-        .preview_task_checkpoint_restore(&task.id, &cps[0].turn_id)
+        .preview_conversation_checkpoint_restore(&conversation.id, &cps[0].turn_id)
         .expect("preview");
     assert_eq!(preview.reverted_turns.len(), 2);
     assert!(
@@ -1846,7 +1882,7 @@ fn cascading_checkpoint_restore_with_conversation_rewind_and_bypass_automation_w
     );
 
     let restored = runtime
-        .restore_task_checkpoint_with_options(&task.id, &cps[0].turn_id, true)
+        .restore_conversation_checkpoint_with_options(&conversation.id, &cps[0].turn_id, true)
         .expect("restore + rewind");
     assert_eq!(restored.reverted_turns.len(), 2);
     assert_eq!(
@@ -1855,7 +1891,10 @@ fn cascading_checkpoint_restore_with_conversation_rewind_and_bypass_automation_w
     );
     assert!(!ws.path().join("extra.txt").exists());
     assert!(
-        runtime.task_messages(&task.id).unwrap().is_empty(),
+        runtime
+            .conversation_messages(&conversation.id)
+            .unwrap()
+            .is_empty(),
         "conversation rewound back to before turn 1"
     );
 
@@ -1980,11 +2019,11 @@ fn post_tool_use_failure_hook_fires_on_tool_error_and_surfaces_injected_message(
         )
         .expect("upsert PostToolUseFailure hook");
 
-    let task = runtime
-        .create_task(None, "PostToolUseFailure Hook Test")
+    let conversation = runtime
+        .create_conversation(None, "PostToolUseFailure Hook Test")
         .expect("task");
     let run = runtime
-        .run_task_prompt(&task.id, "Read missing_file.txt")
+        .run_conversation_prompt(&conversation.id, "Read missing_file.txt")
         .expect("run");
     assert_eq!(run.status, AgentRunStatus::Completed);
     assert!(
@@ -2070,13 +2109,13 @@ fn scoped_hook_message_buffer_isolates_subagent_hooks_from_unrelated_ptc_runs() 
         )
         .expect("upsert PostToolUse hook");
 
-    let task = runtime
-        .create_task(None, "Scoped Hook Buffer Isolation")
+    let conversation = runtime
+        .create_conversation(None, "Scoped Hook Buffer Isolation")
         .expect("task");
 
     let subagent_res = runtime
         .spawn_subagent(
-            &task.id,
+            &conversation.id,
             SubagentSpawnRequest {
                 mode: SubagentExecutionMode::AgentAsTool,
                 prompt: Some("Read note.txt".into()),
@@ -2095,7 +2134,7 @@ fn scoped_hook_message_buffer_isolates_subagent_hooks_from_unrelated_ptc_runs() 
     assert_eq!(subagent_res.runs.len(), 1);
 
     let ptc_run = runtime
-        .run_task_prompt(&task.id, "List directory via PTC")
+        .run_conversation_prompt(&conversation.id, "List directory via PTC")
         .expect("run PTC task");
     assert_eq!(ptc_run.status, AgentRunStatus::Completed);
 
@@ -2160,11 +2199,11 @@ fn session_start_hook_injects_context_and_deny_blocks_session_creation() {
             )
             .expect("upsert SessionStart hook");
 
-        let task = runtime
-            .create_task(None, "SessionStart Inject Test")
+        let conversation = runtime
+            .create_conversation(None, "SessionStart Inject Test")
             .expect("task");
         let run = runtime
-            .run_task_prompt(&task.id, "Hello")
+            .run_conversation_prompt(&conversation.id, "Hello")
             .expect("run task");
         assert_eq!(run.status, AgentRunStatus::Completed);
 
@@ -2181,7 +2220,9 @@ fn session_start_hook_injects_context_and_deny_blocks_session_creation() {
             "SessionStart injected_message must be included in initial model request, got: {req0_text}"
         );
 
-        let events = runtime.task_events(&task.id).expect("task events");
+        let events = runtime
+            .conversation_events(&conversation.id)
+            .expect("task events");
         assert!(
             events.iter().any(|env| matches!(
                 &env.event,
@@ -2233,11 +2274,11 @@ fn session_start_hook_injects_context_and_deny_blocks_session_creation() {
             )
             .expect("upsert SessionStart deny hook");
 
-        let task = runtime
-            .create_task(None, "SessionStart Deny Test")
+        let conversation = runtime
+            .create_conversation(None, "SessionStart Deny Test")
             .expect("task");
         let err = runtime
-            .run_task_prompt(&task.id, "Hello")
+            .run_conversation_prompt(&conversation.id, "Hello")
             .expect_err("SessionStart Deny must fail run_task_prompt");
         let msg = err.to_string();
         assert!(
@@ -2245,7 +2286,10 @@ fn session_start_hook_injects_context_and_deny_blocks_session_creation() {
             "SessionStart Deny error should surface reason and injected_message, got: {msg}"
         );
         assert!(
-            runtime.task_messages(&task.id).unwrap().is_empty(),
+            runtime
+                .conversation_messages(&conversation.id)
+                .unwrap()
+                .is_empty(),
             "denied SessionStart must not bind a session to the task"
         );
     }
@@ -2295,11 +2339,11 @@ fn turn_end_hook_consumes_injected_messages_decision_and_reason() {
             )
             .expect("upsert TurnEnd hook");
 
-        let task = runtime
-            .create_task(None, "TurnEnd Inject Test")
+        let conversation = runtime
+            .create_conversation(None, "TurnEnd Inject Test")
             .expect("task");
         let run = runtime
-            .run_task_prompt(&task.id, "Finish work")
+            .run_conversation_prompt(&conversation.id, "Finish work")
             .expect("run task");
         assert_eq!(run.status, AgentRunStatus::Completed);
         assert!(
@@ -2308,7 +2352,9 @@ fn turn_end_hook_consumes_injected_messages_decision_and_reason() {
                 .any(|m| m.role == AgentRole::System && m.content == "TURN_AUDIT_COMPLETE_88"),
             "TurnEnd injected_message must be surfaced in AgentRunResult.messages"
         );
-        let events = runtime.task_events(&task.id).expect("task events");
+        let events = runtime
+            .conversation_events(&conversation.id)
+            .expect("task events");
         assert!(
             events.iter().any(|env| matches!(
                 &env.event,
@@ -2360,11 +2406,11 @@ fn turn_end_hook_consumes_injected_messages_decision_and_reason() {
             )
             .expect("upsert TurnEnd deny hook");
 
-        let task = runtime
-            .create_task(None, "TurnEnd Deny Test")
+        let conversation = runtime
+            .create_conversation(None, "TurnEnd Deny Test")
             .expect("task");
         let err = runtime
-            .run_task_prompt(&task.id, "Finish work")
+            .run_conversation_prompt(&conversation.id, "Finish work")
             .expect_err("TurnEnd Deny must surface error");
         let msg = err.to_string();
         assert!(
@@ -2404,15 +2450,15 @@ fn ptc_propagates_session_allowed_tools_and_auto_edit_writes_with_checkpoints() 
         )
         .expect("open runtime");
 
-        let task = runtime
-            .create_task(None, "PTC AutoEdit Test")
+        let conversation = runtime
+            .create_conversation(None, "PTC AutoEdit Test")
             .expect("create task");
         runtime
-            .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::AutoEdit)
+            .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::AutoEdit)
             .expect("set AutoEdit");
 
         let run = runtime
-            .run_task_prompt(&task.id, "Edit target.txt via PTC")
+            .run_conversation_prompt(&conversation.id, "Edit target.txt via PTC")
             .expect("run task");
         assert_eq!(run.status, AgentRunStatus::Completed);
         assert_eq!(
@@ -2420,7 +2466,7 @@ fn ptc_propagates_session_allowed_tools_and_auto_edit_writes_with_checkpoints() 
             "after line\n"
         );
         let checkpoints = runtime
-            .list_task_checkpoints(&task.id)
+            .list_conversation_checkpoints(&conversation.id)
             .expect("list checkpoints");
         assert!(
             !checkpoints.is_empty(),
@@ -2455,18 +2501,18 @@ fn ptc_propagates_session_allowed_tools_and_auto_edit_writes_with_checkpoints() 
         )
         .expect("open runtime");
 
-        let task = runtime
-            .create_task(None, "PTC Session Allow Test")
+        let conversation = runtime
+            .create_conversation(None, "PTC Session Allow Test")
             .expect("create task");
         runtime
-            .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Ask)
+            .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Ask)
             .expect("set Ask");
         runtime
-            .allow_tool_for_session(&task.id, "workspace.write_file")
+            .allow_tool_for_session(&conversation.id, "workspace.write_file")
             .expect("allow workspace.write_file for session");
 
         let run = runtime
-            .run_task_prompt(&task.id, "Write note.txt via PTC")
+            .run_conversation_prompt(&conversation.id, "Write note.txt via PTC")
             .expect("run task");
         assert_eq!(run.status, AgentRunStatus::Completed);
         assert_eq!(
@@ -2513,15 +2559,15 @@ fn ptc_propagates_session_allowed_tools_and_auto_edit_writes_with_checkpoints() 
             })
             .expect("upsert allow rule");
 
-        let task = runtime
-            .create_task(None, "PTC Durable Rule Test")
+        let conversation = runtime
+            .create_conversation(None, "PTC Durable Rule Test")
             .expect("create task");
         runtime
-            .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Ask)
+            .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Ask)
             .expect("set Ask");
 
         let run = runtime
-            .run_task_prompt(&task.id, "Write rule.txt via PTC")
+            .run_conversation_prompt(&conversation.id, "Write rule.txt via PTC")
             .expect("run task");
         assert_eq!(run.status, AgentRunStatus::Completed);
         assert_eq!(
@@ -2664,11 +2710,11 @@ fn proxy_bridge_streams_sse_through_http_proxy_and_applies_cw_override() {
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Proxy + cw_override")
+    let conversation = runtime
+        .create_conversation(None, "Proxy + cw_override")
         .expect("create task");
     let run = runtime
-        .run_task_prompt(&task.id, "Say Proxied SSE OK")
+        .run_conversation_prompt(&conversation.id, "Say Proxied SSE OK")
         .expect("run task via proxy");
     assert_eq!(run.status, AgentRunStatus::Completed);
     let reply = run
@@ -2685,7 +2731,9 @@ fn proxy_bridge_streams_sse_through_http_proxy_and_applies_cw_override() {
     assert_eq!(e2e_saw_proxy.load(Ordering::SeqCst), 1);
     let _ = e2e_proxy_server.join();
 
-    let trajectory = runtime.task_trajectory(&task.id).expect("trajectory");
+    let trajectory = runtime
+        .conversation_trajectory(&conversation.id)
+        .expect("trajectory");
     assert_eq!(trajectory.context_window, Some(123_456));
 }
 
@@ -2841,19 +2889,19 @@ fn cjk_compaction_single_turn_overflow_and_zero_tool_model_summary() {
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Single-Turn Compaction")
+    let conversation = runtime
+        .create_conversation(None, "Single-Turn Compaction")
         .expect("task");
     let run = runtime
-        .run_task_prompt(&task.id, "Inspect workspace 4 times")
+        .run_conversation_prompt(&conversation.id, "Inspect workspace 4 times")
         .expect("run single turn");
     assert_eq!(run.status, AgentRunStatus::Completed);
 
     // Force intra-turn compaction with keep_recent_turns=2 even though there is only 1 user turn!
     let report = runtime
-        .task_bridge()
-        .compact_task_session_with_force(
-            &task.id,
+        .conversation_bridge()
+        .compact_conversation_session_with_force(
+            &conversation.id,
             ContextCompactionOptions {
                 keep_recent_turns: 2,
                 max_summary_chars: 2_000,
@@ -3002,12 +3050,14 @@ fn ptc_scoped_deny_rule_and_command_prefix_and_glob_and_bypass_hardening() {
         None
     );
 
-    let task = runtime.create_task(None, "PTC Scoped Deny").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "PTC Scoped Deny")
+        .expect("task");
     runtime
-        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+        .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
         .expect("set Bypass");
     let run = runtime
-        .run_task_prompt(&task.id, "Attempt writing secrets/prod.env via PTC")
+        .run_conversation_prompt(&conversation.id, "Attempt writing secrets/prod.env via PTC")
         .expect("run task");
     assert_eq!(run.status, AgentRunStatus::Completed);
     assert!(
@@ -3041,9 +3091,11 @@ fn approval_rejection_reason_flows_into_model_tool_result() {
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Rejection Reason").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Rejection Reason")
+        .expect("task");
     let run1 = runtime
-        .run_task_prompt(&task.id, "Write bar.rs")
+        .run_conversation_prompt(&conversation.id, "Write bar.rs")
         .expect("run1");
     assert_eq!(run1.status, AgentRunStatus::WaitingApproval);
     let pending = &run1.pending_approvals[0];
@@ -3054,8 +3106,8 @@ fn approval_rejection_reason_flows_into_model_tool_result() {
         "use foo.rs instead of bar.rs".to_owned(),
     );
     let run2 = runtime
-        .submit_task_approval_with_reasons(
-            &task.id,
+        .submit_conversation_approval_with_reasons(
+            &conversation.id,
             &pending.turn_id,
             vec![PermissionDecision {
                 session_id: pending.session_id.clone(),
@@ -3083,34 +3135,36 @@ fn approval_rejection_reason_flows_into_model_tool_result() {
 }
 
 #[test]
-fn fork_task_preserves_bypass_model_and_reasoning_effort() {
+fn fork_conversation_preserves_bypass_model_and_reasoning_effort() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime =
         LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open runtime");
     let source = runtime
-        .create_task(None, "Source Task")
+        .create_conversation(None, "Source Task")
         .expect("create source");
     runtime
-        .set_task_lilia_permission_mode(&source.id, LiliaPermissionMode::Bypass)
+        .set_conversation_lilia_permission_mode(&source.id, LiliaPermissionMode::Bypass)
         .expect("set Bypass");
     runtime
-        .set_task_model_override(&source.id, Some("gpt-5"))
+        .set_conversation_model_override(&source.id, Some("gpt-5"))
         .expect("set model");
     runtime
-        .set_task_reasoning_effort(&source.id, ReasoningEffort::High)
+        .set_conversation_reasoning_effort(&source.id, ReasoningEffort::High)
         .expect("set reasoning");
 
-    let forked = runtime.fork_task(&source.id, None).expect("fork task");
+    let forked = runtime
+        .fork_conversation(&source.id, None)
+        .expect("fork task");
     assert_eq!(
-        runtime.task_lilia_permission_mode(&forked.id),
+        runtime.conversation_lilia_permission_mode(&forked.id),
         LiliaPermissionMode::Bypass
     );
     assert_eq!(
-        runtime.task_model_override(&forked.id).as_deref(),
+        runtime.conversation_model_override(&forked.id).as_deref(),
         Some("gpt-5")
     );
     assert_eq!(
-        runtime.task_reasoning_effort(&forked.id),
+        runtime.conversation_reasoning_effort(&forked.id),
         ReasoningEffort::High
     );
 }
@@ -3118,7 +3172,7 @@ fn fork_task_preserves_bypass_model_and_reasoning_effort() {
 #[test]
 fn subagent_worktree_index_persistence_committed_merge_and_conflict_check() {
     use lilia_harness::subagent::{SubagentManager, SubagentTaskSpec};
-    use lilia_harness::{SessionWorkspaceOverrides, TaskModelSettingsRegistry};
+    use lilia_harness::{ConversationModelSettingsRegistry, SessionWorkspaceOverrides};
     use lilia_plugin_terminal::TerminalExecutionTracker;
     use mutsuki_agent_bundle::{AgentLoop, ModelGateway, SessionStore, ToolRegistry};
     use mutsuki_runtime_host::PluginScopeManager;
@@ -3197,19 +3251,19 @@ fn subagent_worktree_index_persistence_committed_merge_and_conflict_check() {
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Subagent Worktree Commit")
+    let conversation = runtime
+        .create_conversation(None, "Subagent Worktree Commit")
         .expect("task");
     runtime
-        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+        .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
         .expect("set Bypass");
     // Allow terminal.exec for session so child inherits Full/Bypass write permissions cleanly
     runtime
-        .allow_tool_for_session(&task.id, "terminal.exec")
+        .allow_tool_for_session(&conversation.id, "terminal.exec")
         .expect("allow terminal");
 
     let run = runtime
-        .run_task_prompt(&task.id, "Run isolated subagent that commits")
+        .run_conversation_prompt(&conversation.id, "Run isolated subagent that commits")
         .expect("run task");
     assert_eq!(run.status, AgentRunStatus::Completed);
 
@@ -3291,7 +3345,7 @@ fn subagent_worktree_index_persistence_committed_merge_and_conflict_check() {
         std::marker::PhantomData::<SubagentManager>,
         std::marker::PhantomData::<SubagentTaskSpec>,
         std::marker::PhantomData::<SessionWorkspaceOverrides>,
-        std::marker::PhantomData::<TaskModelSettingsRegistry>,
+        std::marker::PhantomData::<ConversationModelSettingsRegistry>,
         std::marker::PhantomData::<TerminalExecutionTracker>,
         std::marker::PhantomData::<AgentLoop>,
         std::marker::PhantomData::<ModelGateway>,
@@ -3302,17 +3356,17 @@ fn subagent_worktree_index_persistence_committed_merge_and_conflict_check() {
 }
 
 #[test]
-fn crash_recovery_repairs_dangling_tool_calls_and_lists_interrupted_tasks() {
+fn crash_recovery_repairs_dangling_tool_calls_and_lists_interrupted_conversations() {
     use mutsuki_agent_contracts::{AgentEventEnvelope, AgentEventMeta};
 
     let home = tempfile::tempdir().expect("temp home");
     let runtime =
         LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open runtime");
-    let task = runtime
-        .create_task(None, "Crash Victim")
+    let conversation = runtime
+        .create_conversation(None, "Crash Victim")
         .expect("create task");
     let session = runtime
-        .ensure_task_session(&task.id)
+        .ensure_conversation_session(&conversation.id)
         .expect("ensure session");
 
     // Simulate hard crash mid-turn: TurnState("running") + ToolCallStarted without ToolResult.
@@ -3374,14 +3428,14 @@ fn crash_recovery_repairs_dangling_tool_calls_and_lists_interrupted_tasks() {
     let reopened =
         LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("reopen runtime");
     let interrupted = reopened
-        .list_interrupted_tasks()
+        .list_interrupted_conversations()
         .expect("list interrupted tasks");
     assert_eq!(interrupted.len(), 1);
-    assert_eq!(interrupted[0].id, task.id);
+    assert_eq!(interrupted[0].id, conversation.id);
     assert!(interrupted[0].interrupted_at.is_some());
 
     let timeline = reopened
-        .task_timeline_projection(&task.id)
+        .conversation_timeline_projection(&conversation.id)
         .expect("timeline projection");
     assert!(
         !timeline.iter().any(|ev| {
@@ -3585,25 +3639,25 @@ fn checkpoint_covers_rename_path_and_create_dir() {
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Checkpoint Rename/Mkdir")
+    let conversation = runtime
+        .create_conversation(None, "Checkpoint Rename/Mkdir")
         .expect("task");
     runtime
-        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::AutoEdit)
+        .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::AutoEdit)
         .expect("set AutoEdit");
     let run = runtime
-        .run_task_prompt(&task.id, "Create dir and rename file")
+        .run_conversation_prompt(&conversation.id, "Create dir and rename file")
         .expect("run");
     assert_eq!(run.status, AgentRunStatus::Completed);
     assert!(ws.path().join("new_dir/moved.txt").is_file());
     assert!(!ws.path().join("old_name.txt").exists());
 
     let checkpoints = runtime
-        .list_task_checkpoints(&task.id)
+        .list_conversation_checkpoints(&conversation.id)
         .expect("list checkpoints");
     assert_eq!(checkpoints.len(), 1);
     let restore = runtime
-        .restore_task_checkpoint(&task.id, &checkpoints[0].turn_id)
+        .restore_conversation_checkpoint(&conversation.id, &checkpoints[0].turn_id)
         .expect("restore checkpoint");
     assert!(!restore.restored_files.is_empty());
     assert!(!ws.path().join("new_dir/moved.txt").exists());
@@ -3796,10 +3850,11 @@ fn completed_turn_unpaired_tool_call_settles_while_interrupted_turn_fails() {
         },
     ];
 
-    let task_id = ConversationId::new("task-fold").expect("task id");
+    let conversation_id = ConversationId::new("task-fold").expect("task id");
     let session_ref = lilia_contracts::AgentSessionRef::new("sess-fold".to_owned()).expect("sess");
     let view = lilia_harness::LiliaTrajectoryView::from_events("sess-fold", &events);
-    let timeline = project_trajectory_to_timeline_events(&task_id, &session_ref, &[], Some(&view));
+    let timeline =
+        project_trajectory_to_timeline_events(&conversation_id, &session_ref, &[], Some(&view));
     let done_step = timeline
         .iter()
         .find(|ev| {
@@ -3966,11 +4021,11 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
     }
 
     // Turn 1: invoke `/ro-skill` -> `workspace.read_file` must be blocked by skill allowed-tools!
-    let task = runtime
-        .create_task(None, "Skill Policy Test")
+    let conversation = runtime
+        .create_conversation(None, "Skill Policy Test")
         .expect("task");
     let run1 = runtime
-        .run_task_prompt(&task.id, "/ro-skill check ok.txt")
+        .run_conversation_prompt(&conversation.id, "/ro-skill check ok.txt")
         .expect("run1");
     assert_eq!(run1.status, AgentRunStatus::Completed);
 
@@ -4003,7 +4058,7 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
     }
 
     // Trigger compaction to fire PreCompact hook.
-    let _ = runtime.compact_task_session(&task.id);
+    let _ = runtime.compact_conversation_session(&conversation.id);
 
     let log_text = std::fs::read_to_string(&hook_log).expect("hook log written");
     assert!(log_text.contains("USER_PROMPT_SUBMIT"), "log: {log_text}");
@@ -4057,7 +4112,7 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
             id: None,
             scope: MemoryScope::Project,
             project_id: Some("proj-wrap".into()),
-            task_id: None,
+            conversation_id: None,
             title: "T1".into(),
             content: "C1".into(),
             tags: vec![],
@@ -4114,25 +4169,25 @@ fn directory_rename_checkpoint_restore_cleans_moved_dir_and_restores_tree() {
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Dir Rename Checkpoint")
+    let conversation = runtime
+        .create_conversation(None, "Dir Rename Checkpoint")
         .expect("task");
     runtime
-        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::AutoEdit)
+        .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::AutoEdit)
         .expect("set AutoEdit");
     let run = runtime
-        .run_task_prompt(&task.id, "Rename src_dir to moved_dir")
+        .run_conversation_prompt(&conversation.id, "Rename src_dir to moved_dir")
         .expect("run");
     assert_eq!(run.status, AgentRunStatus::Completed);
     assert!(ws.path().join("moved_dir/sub/data.txt").is_file());
     assert!(!ws.path().join("src_dir").exists());
 
     let checkpoints = runtime
-        .list_task_checkpoints(&task.id)
+        .list_conversation_checkpoints(&conversation.id)
         .expect("checkpoints");
     assert_eq!(checkpoints.len(), 1);
     runtime
-        .restore_task_checkpoint(&task.id, &checkpoints[0].turn_id)
+        .restore_conversation_checkpoint(&conversation.id, &checkpoints[0].turn_id)
         .expect("restore");
     assert!(!ws.path().join("moved_dir").exists());
     assert_eq!(
@@ -4199,14 +4254,14 @@ fn subagent_worktree_merge_handles_untracked_subdirs_and_missing_base_commit() {
         },
     )
     .expect("open runtime");
-    let task = runtime
-        .create_task(None, "Untracked Subdir Worktree")
+    let conversation = runtime
+        .create_conversation(None, "Untracked Subdir Worktree")
         .expect("task");
     runtime
-        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+        .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
         .expect("set Bypass");
     let run = runtime
-        .run_task_prompt(&task.id, "Create nested file")
+        .run_conversation_prompt(&conversation.id, "Create nested file")
         .expect("run");
     assert_eq!(run.status, AgentRunStatus::Completed);
     drop(runtime);
@@ -4361,9 +4416,11 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         },
     )
     .expect("add rewrite hook");
-    let task1 = rt1.create_task(None, "Rewrite Denied").expect("task1");
+    let conversation1 = rt1
+        .create_conversation(None, "Rewrite Denied")
+        .expect("task1");
     let run1 = rt1
-        .run_task_prompt(&task1.id, "Read safe.txt")
+        .run_conversation_prompt(&conversation1.id, "Read safe.txt")
         .expect("run1");
     assert_eq!(run1.status, AgentRunStatus::Completed);
     let step2_msg = adapter1
@@ -4425,14 +4482,14 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         },
     )
     .expect("add fail hook");
-    let task2 = rt2
-        .create_task(None, "Hook Error Fail Closed")
+    let conversation2 = rt2
+        .create_conversation(None, "Hook Error Fail Closed")
         .expect("task2");
-    rt2.allow_tool_for_session(&task2.id, "workspace.write_file")
+    rt2.allow_tool_for_session(&conversation2.id, "workspace.write_file")
         .expect("allow session");
     // Exit code 2 blocks write cleanly with agent.permission.denied.
     let run_exit2 = rt2
-        .run_task_prompt(&task2.id, "Write out.txt")
+        .run_conversation_prompt(&conversation2.id, "Write out.txt")
         .expect("exit 2 produces denied tool result");
     assert_eq!(run_exit2.status, AgentRunStatus::Completed);
     assert!(!ws.path().join("out.txt").exists());
@@ -4466,7 +4523,7 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         text_result("Should not finish"),
     ]);
     let run_pre_err = rt2
-        .run_task_prompt(&task2.id, "Write out.txt again")
+        .run_conversation_prompt(&conversation2.id, "Write out.txt again")
         .expect("PreToolUse hook error denies tool call");
     assert!(!ws.path().join("out.txt").exists());
     assert!(
@@ -4479,9 +4536,9 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         run_pre_err.messages
     );
 
-    // Broken PermissionRequest hook in task_bridge auto_resolve must surface Err instead of swallowing!
-    let task3 = rt2
-        .create_task(None, "PermissionRequest Error")
+    // Broken PermissionRequest hook in conversation_bridge auto_resolve must surface Err instead of swallowing!
+    let conversation3 = rt2
+        .create_conversation(None, "PermissionRequest Error")
         .expect("task3");
     rt2.upsert_hook(
         HookScope::Global,
@@ -4511,7 +4568,7 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         text_result("Should not finish"),
     ]);
     let err = rt2
-        .run_task_prompt(&task3.id, "Write out.txt perm hook")
+        .run_conversation_prompt(&conversation3.id, "Write out.txt perm hook")
         .expect_err("PermissionRequest hook error in auto_resolve must surface Err");
     assert!(!err.to_string().is_empty());
     assert!(!ws.path().join("out.txt").exists());
@@ -4549,14 +4606,16 @@ fn slash_skill_clears_stale_active_skills_on_plain_turn() {
         },
     )
     .expect("open runtime");
-    let task = runtime.create_task(None, "Skill Clearing").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Skill Clearing")
+        .expect("task");
 
     let run1 = runtime
-        .run_task_prompt(&task.id, "/only-read inspect")
+        .run_conversation_prompt(&conversation.id, "/only-read inspect")
         .expect("turn 1");
     assert_eq!(run1.status, AgentRunStatus::Completed);
     let run2 = runtime
-        .run_task_prompt(&task.id, "plain prompt now read note.txt")
+        .run_conversation_prompt(&conversation.id, "plain prompt now read note.txt")
         .expect("turn 2");
     assert_eq!(run2.status, AgentRunStatus::Completed);
 
@@ -4584,18 +4643,24 @@ fn slash_skill_clears_stale_active_skills_on_plain_turn() {
 }
 
 #[test]
-fn crash_recovery_finalizes_multiple_turns_and_leaves_out_archived_tasks() {
+fn crash_recovery_finalizes_multiple_turns_and_leaves_out_archived_conversations() {
     use mutsuki_agent_contracts::{AgentEventEnvelope, AgentEventMeta};
 
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)
         .expect("open initial runtime");
-    let t_crash = runtime.create_task(None, "Crashed Task").expect("task 1");
-    let t_archived = runtime.create_task(None, "Archived Task").expect("task 2");
+    let t_crash = runtime
+        .create_conversation(None, "Crashed Task")
+        .expect("task 1");
+    let t_archived = runtime
+        .create_conversation(None, "Archived Task")
+        .expect("task 2");
 
-    let sess1 = runtime.ensure_task_session(&t_crash.id).expect("session 1");
+    let sess1 = runtime
+        .ensure_conversation_session(&t_crash.id)
+        .expect("session 1");
     let sess2 = runtime
-        .ensure_task_session(&t_archived.id)
+        .ensure_conversation_session(&t_archived.id)
         .expect("session 2");
 
     // Persist two unfinished turns in sess1 (no prior TurnState on turn-2) and one unfinished turn in sess2.
@@ -4657,7 +4722,7 @@ fn crash_recovery_finalizes_multiple_turns_and_leaves_out_archived_tasks() {
     let recovered_rt =
         LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
     let interrupted = recovered_rt
-        .list_interrupted_tasks()
+        .list_interrupted_conversations()
         .expect("list interrupted");
     assert_eq!(
         interrupted.len(),
@@ -4726,8 +4791,12 @@ fn creator_context_providers_mount_once_across_modes_and_compaction_cancels_prom
             },
         )
         .expect("open runtime");
-        let task = runtime.create_task(None, "Ctx Count Check").expect("task");
-        let run = runtime.run_task_prompt(&task.id, "hello").expect("run");
+        let conversation = runtime
+            .create_conversation(None, "Ctx Count Check")
+            .expect("task");
+        let run = runtime
+            .run_conversation_prompt(&conversation.id, "hello")
+            .expect("run");
         assert_eq!(run.status, AgentRunStatus::Completed);
         let reqs = adapter.seen_requests.lock().unwrap();
         let combined: String = reqs[0]
@@ -4954,9 +5023,11 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
             },
         )
         .expect("set empty hook");
-    let t1 = runtime.create_task(None, "Empty Audit Hook").expect("t1");
+    let t1 = runtime
+        .create_conversation(None, "Empty Audit Hook")
+        .expect("t1");
     let r1 = runtime
-        .run_task_prompt(&t1.id, "Write a.txt")
+        .run_conversation_prompt(&t1.id, "Write a.txt")
         .expect("run t1");
     assert_eq!(r1.status, AgentRunStatus::WaitingApproval);
     assert_eq!(r1.pending_approvals.len(), 1);
@@ -4982,9 +5053,11 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
             },
         )
         .expect("set mod-only hook");
-    let t2 = runtime.create_task(None, "Mod Only Hook").expect("t2");
+    let t2 = runtime
+        .create_conversation(None, "Mod Only Hook")
+        .expect("t2");
     let r2 = runtime
-        .run_task_prompt(&t2.id, "Write orig.txt")
+        .run_conversation_prompt(&t2.id, "Write orig.txt")
         .expect("run t2");
     assert_eq!(r2.status, AgentRunStatus::WaitingApproval);
     assert_eq!(r2.pending_approvals.len(), 1);
@@ -4993,7 +5066,7 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
 
     let req2 = &r2.pending_approvals[0];
     let r2_resumed = runtime
-        .submit_task_approval(
+        .submit_conversation_approval(
             &t2.id,
             &req2.turn_id,
             vec![PermissionDecision {
@@ -5033,10 +5106,10 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
         )
         .expect("set explicit allow hook");
     let t3 = runtime
-        .create_task(None, "Explicit Allow Hook")
+        .create_conversation(None, "Explicit Allow Hook")
         .expect("t3");
     let r3 = runtime
-        .run_task_prompt(&t3.id, "Write auto.txt")
+        .run_conversation_prompt(&t3.id, "Write auto.txt")
         .expect("run t3");
     assert_eq!(r3.status, AgentRunStatus::Completed);
     assert!(r3.pending_approvals.is_empty());
@@ -5180,31 +5253,37 @@ fn opencode_endpoints_auto_inject_stable_per_session_header_without_overriding_e
     )
     .expect("open runtime");
 
-    let task_a = runtime.create_task(None, "Task A").expect("task a");
-    runtime.run_task_prompt(&task_a.id, "Turn 1").expect("a1");
-    runtime.run_task_prompt(&task_a.id, "Turn 2").expect("a2");
+    let conversation_a = runtime.create_conversation(None, "Task A").expect("task a");
+    runtime
+        .run_conversation_prompt(&conversation_a.id, "Turn 1")
+        .expect("a1");
+    runtime
+        .run_conversation_prompt(&conversation_a.id, "Turn 2")
+        .expect("a2");
 
-    let task_b = runtime.create_task(None, "Task B").expect("task b");
-    runtime.run_task_prompt(&task_b.id, "Turn 1").expect("b1");
+    let conversation_b = runtime.create_conversation(None, "Task B").expect("task b");
+    runtime
+        .run_conversation_prompt(&conversation_b.id, "Turn 1")
+        .expect("b1");
 
-    let task_explicit = runtime
-        .create_task(None, "Task Explicit")
+    let conversation_explicit = runtime
+        .create_conversation(None, "Task Explicit")
         .expect("task exp");
     runtime
-        .set_task_provider_override(&task_explicit.id, Some("opencode-explicit"))
+        .set_conversation_provider_override(&conversation_explicit.id, Some("opencode-explicit"))
         .expect("override explicit");
     runtime
-        .run_task_prompt(&task_explicit.id, "Explicit")
+        .run_conversation_prompt(&conversation_explicit.id, "Explicit")
         .expect("explicit run");
 
-    let task_openai = runtime
-        .create_task(None, "Task OpenAI")
+    let conversation_openai = runtime
+        .create_conversation(None, "Task OpenAI")
         .expect("task openai");
     runtime
-        .set_task_provider_override(&task_openai.id, Some("openai-regular"))
+        .set_conversation_provider_override(&conversation_openai.id, Some("openai-regular"))
         .expect("override openai");
     runtime
-        .run_task_prompt(&task_openai.id, "OpenAI")
+        .run_conversation_prompt(&conversation_openai.id, "OpenAI")
         .expect("openai run");
 
     let auto_seen = opencode_auto.seen_providers.lock().unwrap();
@@ -5279,9 +5358,11 @@ fn failed_turn_formats_clean_error_persists_failed_event_and_projects_timeline_e
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "HTTP 402 Failure").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "HTTP 402 Failure")
+        .expect("task");
     let err = runtime
-        .run_task_prompt(&task.id, "Test prompt")
+        .run_conversation_prompt(&conversation.id, "Test prompt")
         .expect_err("HTTP 402 must fail without retry");
     assert_eq!(
         adapter.calls.load(Ordering::SeqCst),
@@ -5296,7 +5377,9 @@ fn failed_turn_formats_clean_error_persists_failed_event_and_projects_timeline_e
         "must not leak Debug evidence map in error string: {err_text}"
     );
 
-    let events = runtime.task_events(&task.id).expect("task events");
+    let events = runtime
+        .conversation_events(&conversation.id)
+        .expect("task events");
     let failed_event = events.iter().find_map(|env| match &env.event {
         AgentEvent::Failed { error, .. } => Some(error),
         _ => None,
@@ -5306,11 +5389,15 @@ fn failed_turn_formats_clean_error_persists_failed_event_and_projects_timeline_e
     assert!(failed_error.message.contains("HTTP 402"));
     assert!(failed_error.message.contains("balance is empty"));
 
-    let trajectory = runtime.task_trajectory(&task.id).expect("trajectory");
-    let messages = runtime.task_messages(&task.id).expect("messages");
+    let trajectory = runtime
+        .conversation_trajectory(&conversation.id)
+        .expect("trajectory");
+    let messages = runtime
+        .conversation_messages(&conversation.id)
+        .expect("messages");
     let session_ref =
         lilia_contracts::AgentSessionRef::new(trajectory.session_id.clone()).expect("session ref");
-    let timeline = trajectory.project_timeline_events(&task.id, &session_ref, &messages);
+    let timeline = trajectory.project_timeline_events(&conversation.id, &session_ref, &messages);
     let error_row = timeline
         .iter()
         .find(|row| row.kind == "error")
@@ -5348,24 +5435,24 @@ fn kv_cache_prefix_stays_byte_identical_across_workspace_file_churn() {
     let project = runtime
         .create_project("KVChurnProj", Some(&ws.path().display().to_string()))
         .expect("project");
-    let task = runtime
-        .create_task(Some(&project.id), "KV Churn Task")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "KV Churn Task")
         .expect("task");
 
     runtime
-        .run_task_prompt(&task.id, "Turn 1 inspect")
+        .run_conversation_prompt(&conversation.id, "Turn 1 inspect")
         .expect("turn 1");
 
     // Mutate workspace files between turns (create new file, then delete and replace).
     std::fs::write(ws.path().join("ephemeral_one.rs"), "fn tmp1() {}\n").expect("create file 1");
     runtime
-        .run_task_prompt(&task.id, "Turn 2 inspect")
+        .run_conversation_prompt(&conversation.id, "Turn 2 inspect")
         .expect("turn 2");
 
     std::fs::remove_file(ws.path().join("ephemeral_one.rs")).expect("remove file 1");
     std::fs::write(ws.path().join("ephemeral_two.rs"), "fn tmp2() {}\n").expect("create file 2");
     runtime
-        .run_task_prompt(&task.id, "Turn 3 inspect")
+        .run_conversation_prompt(&conversation.id, "Turn 3 inspect")
         .expect("turn 3");
 
     let seen = adapter.seen_requests.lock().unwrap();
@@ -5445,10 +5532,12 @@ fn model_family_overlay_selection_adapts_system_prompt_without_changing_core() {
             },
         )
         .expect("open runtime");
-        let task = runtime.create_task(None, "Overlay Test").expect("task");
-        let inspection = runtime.inspect_prompt_assembly(Some(&task.id));
+        let conversation = runtime
+            .create_conversation(None, "Overlay Test")
+            .expect("task");
+        let inspection = runtime.inspect_prompt_assembly(Some(&conversation.id));
         runtime
-            .run_task_prompt(&task.id, "Check overlay")
+            .run_conversation_prompt(&conversation.id, "Check overlay")
             .expect("run");
 
         let seen = adapter.seen_requests.lock().unwrap();
@@ -5514,17 +5603,17 @@ fn subagent_shares_parent_static_system_prefix_and_places_role_in_user_prompt() 
     let project = runtime
         .create_project("SubagentPrefixProj", Some(&ws.path().display().to_string()))
         .expect("project");
-    let task = runtime
-        .create_task(Some(&project.id), "Subagent Prefix Share")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Subagent Prefix Share")
         .expect("task");
 
     runtime
-        .run_task_prompt(&task.id, "Parent baseline turn")
+        .run_conversation_prompt(&conversation.id, "Parent baseline turn")
         .expect("parent turn");
 
     let subagent_res = runtime
         .spawn_subagent(
-            &task.id,
+            &conversation.id,
             SubagentSpawnRequest {
                 mode: SubagentExecutionMode::AgentAsTool,
                 prompt: Some("Map out crate dependencies".into()),
@@ -5610,18 +5699,18 @@ fn skills_activation_preserves_static_kv_prefix_and_injects_body_in_trailing() {
     let project = runtime
         .create_project("SkillsKV", Some(&ws.path().display().to_string()))
         .expect("project");
-    let task = runtime
-        .create_task(Some(&project.id), "Skills KV Prefix")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Skills KV Prefix")
         .expect("task");
 
     runtime
-        .run_task_prompt(&task.id, "Regular prompt")
+        .run_conversation_prompt(&conversation.id, "Regular prompt")
         .expect("turn 1");
     runtime
-        .run_task_prompt(&task.id, "/kv-skill inspect module")
+        .run_conversation_prompt(&conversation.id, "/kv-skill inspect module")
         .expect("turn 2");
     runtime
-        .run_task_prompt(&task.id, "Follow-up plain turn")
+        .run_conversation_prompt(&conversation.id, "Follow-up plain turn")
         .expect("turn 3");
 
     let seen = adapter.seen_requests.lock().unwrap();
@@ -5753,23 +5842,25 @@ fn manual_plan_mode_exit_injects_one_shot_trailing_reminder_and_keeps_prefix_sta
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Manual Plan Exit").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Manual Plan Exit")
+        .expect("task");
     runtime
-        .set_task_plan_mode(&task.id, true)
+        .set_conversation_plan_mode(&conversation.id, true)
         .expect("enable plan mode");
     runtime
-        .run_task_prompt(&task.id, "Turn 1 plan")
+        .run_conversation_prompt(&conversation.id, "Turn 1 plan")
         .expect("turn 1");
 
     // User manually disables Plan Mode without submit_plan approval.
     runtime
-        .set_task_plan_mode(&task.id, false)
+        .set_conversation_plan_mode(&conversation.id, false)
         .expect("manual disable plan mode");
     runtime
-        .run_task_prompt(&task.id, "Turn 2 start editing")
+        .run_conversation_prompt(&conversation.id, "Turn 2 start editing")
         .expect("turn 2");
     runtime
-        .run_task_prompt(&task.id, "Turn 3 continue editing")
+        .run_conversation_prompt(&conversation.id, "Turn 3 continue editing")
         .expect("turn 3");
 
     let seen = adapter.seen_requests.lock().unwrap();
@@ -5827,7 +5918,7 @@ fn manual_plan_mode_exit_injects_one_shot_trailing_reminder_and_keeps_prefix_sta
 }
 
 #[test]
-fn subagent_inherits_parent_task_provider_override_and_overlay() {
+fn subagent_inherits_parent_conversation_provider_override_and_overlay() {
     use lilia_harness::prompt_engine::ModelPromptFamily;
 
     let home = tempfile::tempdir().expect("temp home");
@@ -5897,19 +5988,19 @@ fn subagent_inherits_parent_task_provider_override_and_overlay() {
             Some(&ws.path().display().to_string()),
         )
         .expect("project");
-    let task = runtime
-        .create_task(Some(&project.id), "Provider Override Task")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Provider Override Task")
         .expect("task");
     runtime
-        .set_task_provider_override(&task.id, Some("secondary-claude"))
+        .set_conversation_provider_override(&conversation.id, Some("secondary-claude"))
         .expect("set provider override");
 
     runtime
-        .run_task_prompt(&task.id, "Parent turn on overridden provider")
+        .run_conversation_prompt(&conversation.id, "Parent turn on overridden provider")
         .expect("parent turn");
     let subagent_res = runtime
         .spawn_subagent(
-            &task.id,
+            &conversation.id,
             SubagentSpawnRequest {
                 mode: SubagentExecutionMode::AgentAsTool,
                 prompt: Some("Inspect crate structure".into()),
@@ -5942,7 +6033,7 @@ fn subagent_inherits_parent_task_provider_override_and_overlay() {
 }
 
 #[test]
-fn custom_profile_explicit_model_and_task_provider_override_match_prompt_target() {
+fn custom_profile_explicit_model_and_conversation_provider_override_match_prompt_target() {
     use lilia_harness::prompt_engine::ModelPromptFamily;
 
     let home = tempfile::tempdir().expect("temp home");
@@ -6018,15 +6109,15 @@ fn custom_profile_explicit_model_and_task_provider_override_match_prompt_target(
         .activate_custom_profile("claude-custom")
         .expect("activate custom profile");
 
-    let custom_task = runtime
-        .create_task(None, "Custom profile task")
+    let custom_conversation = runtime
+        .create_conversation(None, "Custom profile task")
         .expect("custom task");
-    let custom_inspection = runtime.inspect_prompt_assembly(Some(&custom_task.id));
+    let custom_inspection = runtime.inspect_prompt_assembly(Some(&custom_conversation.id));
     assert_eq!(custom_inspection.model_id, "claude-sonnet-4-6");
     assert_eq!(custom_inspection.model_family_id, "claude");
 
     runtime
-        .run_task_prompt(&custom_task.id, "Check custom profile model")
+        .run_conversation_prompt(&custom_conversation.id, "Check custom profile model")
         .expect("run custom profile turn");
     let default_seen = default_adapter.seen_requests.lock().unwrap();
     assert_eq!(default_seen.len(), 1);
@@ -6042,24 +6133,24 @@ fn custom_profile_explicit_model_and_task_provider_override_match_prompt_target(
     assert!(custom_sys.contains(ModelPromptFamily::Claude.overlay_text()));
     drop(default_seen);
 
-    // 2. Task-level `provider_override` without `model_override` resolves to that provider's
+    // 2. Conversation-level `provider_override` without `model_override` resolves to that provider's
     // default model (`gemini-2.5-pro`) in both inspection and turn execution.
     runtime
         .switch_mode(LiliaMode::Code)
         .expect("switch back to built-in Code mode");
-    let gemini_task = runtime
-        .create_task(None, "Gemini override task")
+    let gemini_conversation = runtime
+        .create_conversation(None, "Gemini override task")
         .expect("gemini task");
     runtime
-        .set_task_provider_override(&gemini_task.id, Some("secondary-gemini"))
+        .set_conversation_provider_override(&gemini_conversation.id, Some("secondary-gemini"))
         .expect("set gemini provider override");
 
-    let gemini_inspection = runtime.inspect_prompt_assembly(Some(&gemini_task.id));
+    let gemini_inspection = runtime.inspect_prompt_assembly(Some(&gemini_conversation.id));
     assert_eq!(gemini_inspection.model_id, "gemini-2.5-pro");
     assert_eq!(gemini_inspection.model_family_id, "gemini");
 
     runtime
-        .run_task_prompt(&gemini_task.id, "Check task provider override")
+        .run_conversation_prompt(&gemini_conversation.id, "Check task provider override")
         .expect("run gemini override turn");
     let gemini_seen = gemini_adapter.seen_requests.lock().unwrap();
     assert_eq!(gemini_seen.len(), 1);
@@ -6184,16 +6275,16 @@ fn global_permission_model_and_effort_persist_and_bypass_allows_safe_shell_wrapp
     let proj = reopened
         .create_project("Bypass", Some(&ws.path().display().to_string()))
         .expect("project");
-    let task = reopened
-        .create_task(Some(&proj.id), "Global Defaults Task")
+    let conversation = reopened
+        .create_conversation(Some(&proj.id), "Global Defaults Task")
         .expect("task");
     assert_eq!(
-        reopened.task_lilia_permission_mode(&task.id),
+        reopened.conversation_lilia_permission_mode(&conversation.id),
         LiliaPermissionMode::Bypass
     );
 
     let res = reopened
-        .run_task_prompt(&task.id, "Run safe shell wrapper then write")
+        .run_conversation_prompt(&conversation.id, "Run safe shell wrapper then write")
         .expect("safe bypass run");
     assert_eq!(res.status, AgentRunStatus::Completed);
     assert_eq!(
@@ -6214,13 +6305,14 @@ fn global_permission_model_and_effort_persist_and_bypass_allows_safe_shell_wrapp
     drop(seen);
 
     let danger_res = reopened
-        .run_task_prompt(&task.id, "Run destructive shell wrapper")
+        .run_conversation_prompt(&conversation.id, "Run destructive shell wrapper")
         .expect("danger run should pause");
     assert_eq!(danger_res.status, AgentRunStatus::WaitingApproval);
 }
 
 #[test]
-fn non_default_task_provider_override_drives_trajectory_context_window_and_compaction_routing() {
+fn non_default_conversation_provider_override_drives_trajectory_context_window_and_compaction_routing()
+ {
     let home = tempfile::tempdir().expect("temp home");
     let ws = tempfile::tempdir().expect("temp ws");
 
@@ -6286,30 +6378,34 @@ fn non_default_task_provider_override_drives_trajectory_context_window_and_compa
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Override Task").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Override Task")
+        .expect("task");
     runtime
-        .set_task_provider_override(&task.id, Some("secondary"))
+        .set_conversation_provider_override(&conversation.id, Some("secondary"))
         .expect("set provider override");
     runtime
-        .set_task_model_override(&task.id, Some("sec-large-model"))
+        .set_conversation_model_override(&conversation.id, Some("sec-large-model"))
         .expect("set model override");
 
     runtime
-        .run_task_prompt(&task.id, "Turn 1")
+        .run_conversation_prompt(&conversation.id, "Turn 1")
         .expect("turn 1");
     runtime
-        .run_task_prompt(&task.id, "Turn 2")
+        .run_conversation_prompt(&conversation.id, "Turn 2")
         .expect("turn 2");
     runtime
-        .run_task_prompt(&task.id, "Turn 3")
+        .run_conversation_prompt(&conversation.id, "Turn 3")
         .expect("turn 3");
 
-    let traj = runtime.task_trajectory(&task.id).expect("trajectory");
+    let traj = runtime
+        .conversation_trajectory(&conversation.id)
+        .expect("trajectory");
     assert_eq!(traj.context_window, Some(512_000));
     assert!(traj.auto_compact_threshold.is_some_and(|t| t > 350_000));
 
     let report = runtime
-        .compact_task_session(&task.id)
+        .compact_conversation_session(&conversation.id)
         .expect("compact on overridden provider");
     assert!(report.compacted);
     assert!(
@@ -6393,14 +6489,18 @@ fn multi_step_tool_turn_reports_single_step_context_and_triggers_layer2_micro_co
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Multi-Step Guard").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Multi-Step Guard")
+        .expect("task");
     let res = runtime
-        .run_task_prompt(&task.id, "Read big_1, big_2, big_3")
+        .run_conversation_prompt(&conversation.id, "Read big_1, big_2, big_3")
         .expect("run multi-step");
     assert_eq!(res.status, AgentRunStatus::Completed);
 
     // Trajectory must reflect single-step occupancy (~4_800 / 8_192 ~= 0.59), NOT summed 13_800 (>1.6)!
-    let traj = runtime.task_trajectory(&task.id).expect("trajectory");
+    let traj = runtime
+        .conversation_trajectory(&conversation.id)
+        .expect("trajectory");
     assert_eq!(traj.context_window, Some(8_192));
     let util = traj.context_utilization.expect("context utilization");
     assert!(
@@ -6409,7 +6509,9 @@ fn multi_step_tool_turn_reports_single_step_context_and_triggers_layer2_micro_co
     );
 
     // Durable session history keeps the original full tool output untouched.
-    let durable_msgs = runtime.task_messages(&task.id).expect("durable messages");
+    let durable_msgs = runtime
+        .conversation_messages(&conversation.id)
+        .expect("durable messages");
     assert!(
         durable_msgs
             .iter()
@@ -6489,16 +6591,18 @@ fn layer1_auto_compaction_triggers_pre_turn_and_recovers_overflow_without_replay
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Safe Overflow").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Safe Overflow")
+        .expect("task");
     runtime
-        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+        .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
         .expect("bypass mode for write test");
     runtime
-        .run_task_prompt(&task.id, "First message")
+        .run_conversation_prompt(&conversation.id, "First message")
         .expect("turn 1");
 
     let res = runtime
-        .run_task_prompt(&task.id, "Write writes.log once and finish")
+        .run_conversation_prompt(&conversation.id, "Write writes.log once and finish")
         .expect("turn 2 should recover from overflow cleanly");
     assert_eq!(res.status, AgentRunStatus::Completed);
     assert_eq!(
@@ -6570,21 +6674,25 @@ fn layer1_pre_turn_auto_compaction_triggers_before_overflow_at_dynamic_threshold
     )
     .expect("open runtime");
 
-    let task = runtime.create_task(None, "Pre-Turn Auto Compact").expect("task");
+    let conversation = runtime.create_conversation(None, "Pre-Turn Auto Compact").expect("task");
     let initial_session_id = runtime
-        .ensure_task_session(&task.id)
+        .ensure_conversation_session(&conversation.id)
         .expect("ensure session")
         .session_id;
 
-    runtime.run_task_prompt(&task.id, "Turn 1").expect("t1");
-    runtime.run_task_prompt(&task.id, "Turn 2").expect("t2");
+    runtime
+        .run_conversation_prompt(&conversation.id, "Turn 1")
+        .expect("t1");
+    runtime
+        .run_conversation_prompt(&conversation.id, "Turn 2")
+        .expect("t2");
 
     let t3 = runtime
-        .run_task_prompt(&task.id, "Turn 3 should auto-compact first")
+        .run_conversation_prompt(&conversation.id, "Turn 3 should auto-compact first")
         .expect("t3");
     assert_eq!(t3.status, AgentRunStatus::Completed);
 
-    let after_session = runtime.ensure_task_session(&task.id).expect("session after");
+    let after_session = runtime.ensure_conversation_session(&conversation.id).expect("session after");
     assert_ne!(
         after_session.session_id, initial_session_id,
         "pre-turn auto-compaction must rebind task to a new compacted session"

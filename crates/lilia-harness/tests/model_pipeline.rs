@@ -61,15 +61,17 @@ fn unavailable_provider_hands_the_request_to_its_fallback() {
         .engine()
         .set_provider_fallback("backup", Some("primary"));
 
-    let task = runtime.create_task(None, "Fallback").expect("task");
-    let run = runtime.run_task_prompt(&task.id, "hello").expect("run");
+    let conversation = runtime.create_conversation(None, "Fallback").expect("task");
+    let run = runtime
+        .run_conversation_prompt(&conversation.id, "hello")
+        .expect("run");
     assert_eq!(run.status, AgentRunStatus::Completed);
     assert_eq!(primary.requests().len(), 1);
     assert_eq!(backup.requests()[0].request.model, "model-b");
 
     backup.set_script(|_| rate_limited());
     runtime
-        .run_task_prompt(&task.id, "again")
+        .run_conversation_prompt(&conversation.id, "again")
         .expect_err("both providers are down");
 }
 
@@ -78,24 +80,24 @@ fn cost_limit_blocks_requests_until_it_is_raised() {
     let home = tempfile::tempdir().expect("home");
     let expensive = reply("ok", Vec::new(), AgentUsage::new(1_000_000, 0));
     let adapter = ScriptedAdapter::new(vec![expensive]);
-    let task_id = {
+    let conversation_id = {
         let runtime = open(
             home.path(),
             None,
             vec![adapter.config("primary", "claude-sonnet-4")],
         );
-        let task = runtime.create_task(None, "Budget").expect("task");
+        let conversation = runtime.create_conversation(None, "Budget").expect("task");
         runtime
-            .set_task_cost_limit_usd(&task.id, Some(2.0))
+            .set_conversation_cost_limit_usd(&conversation.id, Some(2.0))
             .expect("limit");
         runtime
-            .run_task_prompt(&task.id, "first")
+            .run_conversation_prompt(&conversation.id, "first")
             .expect("within the limit");
         runtime
-            .run_task_prompt(&task.id, "second")
+            .run_conversation_prompt(&conversation.id, "second")
             .expect_err("limit reached");
         assert_eq!(adapter.requests().len(), 1);
-        task.id
+        conversation.id
     };
 
     // Both the limit and the earlier spend survive a restart.
@@ -105,13 +107,13 @@ fn cost_limit_blocks_requests_until_it_is_raised() {
         vec![adapter.config("primary", "claude-sonnet-4")],
     );
     runtime
-        .run_task_prompt(&task_id, "third")
+        .run_conversation_prompt(&conversation_id, "third")
         .expect_err("still over the limit");
     runtime
-        .set_task_cost_limit_usd(&task_id, Some(50.0))
+        .set_conversation_cost_limit_usd(&conversation_id, Some(50.0))
         .expect("raise");
     runtime
-        .run_task_prompt(&task_id, "fourth")
+        .run_conversation_prompt(&conversation_id, "fourth")
         .expect("raised limit");
     assert_eq!(adapter.requests().len(), 2);
 }
@@ -139,8 +141,10 @@ fn image_files_read_by_the_agent_reach_only_models_that_accept_images() {
             Some(workspace.path()),
             vec![adapter.config("primary", model)],
         );
-        let task = runtime.create_task(None, "Vision").expect("task");
-        runtime.run_task_prompt(&task.id, "look").expect("run");
+        let conversation = runtime.create_conversation(None, "Vision").expect("task");
+        runtime
+            .run_conversation_prompt(&conversation.id, "look")
+            .expect("run");
         let requests = adapter.requests();
         let messages = &requests[1].request.messages;
         let tool_index = messages
@@ -159,7 +163,7 @@ fn image_files_read_by_the_agent_reach_only_models_that_accept_images() {
 }
 
 #[test]
-fn mode_override_applies_to_one_task_only() {
+fn mode_override_applies_to_one_conversation_only() {
     let home = tempfile::tempdir().expect("home");
     let workspace = tempfile::tempdir().expect("workspace");
     let adapter = ScriptedAdapter::new(vec![text("ok")]);
@@ -168,17 +172,23 @@ fn mode_override_applies_to_one_task_only() {
         Some(workspace.path()),
         vec![adapter.config("primary", "model-a")],
     );
-    let pinned = runtime.create_task(None, "Pinned").expect("task");
-    let plain = runtime.create_task(None, "Plain").expect("task");
+    let pinned = runtime.create_conversation(None, "Pinned").expect("task");
+    let plain = runtime.create_conversation(None, "Plain").expect("task");
     runtime
-        .set_task_mode_override(&pinned.id, Some(LiliaMode::Minimal))
+        .set_conversation_mode_override(&pinned.id, Some(LiliaMode::Minimal))
         .expect("override");
-    runtime.run_task_prompt(&pinned.id, "hi").expect("pinned");
-    runtime.run_task_prompt(&plain.id, "hi").expect("plain");
     runtime
-        .set_task_mode_override(&pinned.id, None)
+        .run_conversation_prompt(&pinned.id, "hi")
+        .expect("pinned");
+    runtime
+        .run_conversation_prompt(&plain.id, "hi")
+        .expect("plain");
+    runtime
+        .set_conversation_mode_override(&pinned.id, None)
         .expect("clear");
-    runtime.run_task_prompt(&pinned.id, "hi").expect("cleared");
+    runtime
+        .run_conversation_prompt(&pinned.id, "hi")
+        .expect("cleared");
 
     let can_write: Vec<bool> = adapter
         .requests()
@@ -228,13 +238,17 @@ fn stop_hook_feedback_continues_a_turn_resumed_from_approval() {
         .upsert_hook(HookScope::Global, rule)
         .expect("save hook");
 
-    let task = runtime.create_task(None, "Stop hook").expect("task");
-    let waiting = runtime.run_task_prompt(&task.id, "write").expect("run");
+    let conversation = runtime
+        .create_conversation(None, "Stop hook")
+        .expect("task");
+    let waiting = runtime
+        .run_conversation_prompt(&conversation.id, "write")
+        .expect("run");
     assert_eq!(waiting.status, AgentRunStatus::WaitingApproval);
     let pending = &waiting.pending_approvals[0];
     let resumed = runtime
-        .submit_task_approval(
-            &task.id,
+        .submit_conversation_approval(
+            &conversation.id,
             &pending.turn_id,
             vec![PermissionDecision {
                 session_id: pending.session_id.clone(),
@@ -276,13 +290,13 @@ fn automation_cost_limit_applies_to_each_run_separately() {
         None,
         vec![adapter.config("primary", "claude-sonnet-4")],
     );
-    let task = runtime.create_task(None, "Nightly").expect("task");
+    let conversation = runtime.create_conversation(None, "Nightly").expect("task");
     let automation = runtime
         .save_automation(SaveAutomationInput {
             name: "nightly".into(),
             prompt: "loop".into(),
             interval_secs: 3_600,
-            task_id: Some(task.id.as_str().into()),
+            conversation_id: Some(conversation.id.as_str().into()),
             cost_limit_cents: Some(500),
             enabled: true,
             ..Default::default()

@@ -39,7 +39,8 @@ use uuid::Uuid;
 use crate::HarnessError;
 use crate::context_cache::LiliaContextPrefixOrder;
 use crate::engine::{
-    PromptResolver, ReasoningEffort, TaskModelSettingsRegistry, resolve_task_id_for_session,
+    ConversationModelSettingsRegistry, PromptResolver, ReasoningEffort,
+    resolve_conversation_id_for_session,
 };
 use crate::extension_sources::ExtensionSources;
 use crate::permission_mode::{
@@ -617,7 +618,7 @@ struct ActiveSubagentEntry {
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     active_tool_handle: Option<TaskHandle>,
-    /// Task (or unbound session) that spawned the run; outlives session forks and compaction.
+    /// Conversation (or unbound session) that spawned the run; outlives session forks and compaction.
     owner: String,
     spec: SubagentTaskSpec,
     awaiting_approval: bool,
@@ -741,7 +742,7 @@ pub struct SubagentManager {
     session_workspace_overrides: SessionWorkspaceOverrides,
     worktree_git_lock: Arc<Mutex<()>>,
     product_store: Option<Arc<SqliteProductStore>>,
-    task_overrides: Option<Arc<TaskModelSettingsRegistry>>,
+    conversation_overrides: Option<Arc<ConversationModelSettingsRegistry>>,
     permission_modes: Option<Arc<PermissionModeRegistry>>,
     prompt_resolver: Option<Arc<PromptResolver>>,
     active_session_skills: Option<ActiveSessionSkillsMap>,
@@ -874,7 +875,7 @@ impl SubagentManager {
             session_workspace_overrides: SessionWorkspaceOverrides::new(),
             worktree_git_lock: Arc::new(Mutex::new(())),
             product_store: None,
-            task_overrides: None,
+            conversation_overrides: None,
             permission_modes: None,
             prompt_resolver: None,
             active_session_skills: None,
@@ -941,13 +942,13 @@ impl SubagentManager {
         self
     }
 
-    pub fn with_task_context(
+    pub fn with_conversation_context(
         mut self,
         product_store: Option<Arc<SqliteProductStore>>,
-        task_overrides: Arc<TaskModelSettingsRegistry>,
+        conversation_overrides: Arc<ConversationModelSettingsRegistry>,
     ) -> Self {
         self.product_store = product_store;
-        self.task_overrides = Some(task_overrides);
+        self.conversation_overrides = Some(conversation_overrides);
         self
     }
 
@@ -1005,25 +1006,27 @@ impl SubagentManager {
 
     fn parent_is_bypass(&self, parent_session_id: &str) -> bool {
         self.permission_modes.as_ref().is_some_and(|pm| {
-            let task_mode = resolve_task_id_for_session(
+            let conversation_mode = resolve_conversation_id_for_session(
                 self.product_store.as_deref(),
                 Some(&self.parent_sessions),
                 parent_session_id,
             )
             .and_then(|tid| pm.lilia_mode_for(&tid));
-            task_mode.or_else(|| pm.global_default()) == Some(LiliaPermissionMode::Bypass)
+            conversation_mode.or_else(|| pm.global_default()) == Some(LiliaPermissionMode::Bypass)
         })
     }
 
     /// Whether the user allowed `tool` for the rest of the parent's session.
     fn parent_allows_tool(&self, parent_session_id: &str, tool: &str) -> bool {
         self.permission_modes.as_ref().is_some_and(|modes| {
-            resolve_task_id_for_session(
+            resolve_conversation_id_for_session(
                 self.product_store.as_deref(),
                 Some(&self.parent_sessions),
                 parent_session_id,
             )
-            .is_some_and(|task_id| modes.is_tool_allowed_for_session(&task_id, tool))
+            .is_some_and(|conversation_id| {
+                modes.is_tool_allowed_for_session(&conversation_id, tool)
+            })
         })
     }
 
@@ -1052,7 +1055,7 @@ impl SubagentManager {
     }
 
     fn owner_of(&self, session_id: &str) -> String {
-        resolve_task_id_for_session(
+        resolve_conversation_id_for_session(
             self.product_store.as_deref(),
             Some(&self.parent_sessions),
             session_id,
@@ -1060,14 +1063,14 @@ impl SubagentManager {
         .map_or_else(|| session_id.to_owned(), |id| id.as_str().to_owned())
     }
 
-    /// Until the guard drops, nobody is there to answer approval requests for `task_id`.
-    pub(crate) fn mark_unattended(self: &Arc<Self>, task_id: &str) -> UnattendedGuard {
+    /// Until the guard drops, nobody is there to answer approval requests for `conversation_id`.
+    pub(crate) fn mark_unattended(self: &Arc<Self>, conversation_id: &str) -> UnattendedGuard {
         if let Ok(mut guard) = self.unattended_owners.lock() {
-            *guard.entry(task_id.to_owned()).or_default() += 1;
+            *guard.entry(conversation_id.to_owned()).or_default() += 1;
         }
         UnattendedGuard {
             manager: Arc::clone(self),
-            owner: task_id.to_owned(),
+            owner: conversation_id.to_owned(),
         }
     }
 
@@ -1791,14 +1794,14 @@ impl SubagentManager {
                 ))
             })?;
 
-        let parent_task_id_for_plan = resolve_task_id_for_session(
+        let parent_conversation_id_for_plan = resolve_conversation_id_for_session(
             self.product_store.as_deref(),
             Some(&self.parent_sessions),
             parent_session_id,
         );
         let parent_plan_mode = parent_session.profile_id.ends_with(PLAN_PROFILE_SUFFIX)
             || parent_permission_mode == AgentPermissionMode::ReadOnly
-            || parent_task_id_for_plan.as_ref().is_some_and(|tid| {
+            || parent_conversation_id_for_plan.as_ref().is_some_and(|tid| {
                 self.prompt_resolver
                     .as_ref()
                     .is_some_and(|resolver| resolver.is_plan_mode_enabled(tid))
@@ -2163,14 +2166,20 @@ impl SubagentManager {
             .map(|d| (d.name.clone(), d.clone()))
             .collect();
 
-        let parent_task_id = resolve_task_id_for_session(
+        let parent_conversation_id = resolve_conversation_id_for_session(
             self.product_store.as_deref(),
             Some(&self.parent_sessions),
             parent_session_id,
         );
-        let parent_reasoning_effort = parent_task_id
+        let parent_reasoning_effort = parent_conversation_id
             .as_ref()
-            .and_then(|tid| Some(self.task_overrides.as_ref()?.reasoning_effort(tid.as_str())))
+            .and_then(|tid| {
+                Some(
+                    self.conversation_overrides
+                        .as_ref()?
+                        .reasoning_effort(tid.as_str()),
+                )
+            })
             .unwrap_or(ReasoningEffort::Auto);
         let custom_model = custom_agent
             .as_ref()
@@ -2182,7 +2191,7 @@ impl SubagentManager {
         {
             let target = resolver.resolve_prompt_target(
                 &parent_profile.profile_id,
-                parent_task_id.as_ref(),
+                parent_conversation_id.as_ref(),
                 None,
                 custom_model,
             );

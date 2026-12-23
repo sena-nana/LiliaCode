@@ -1012,13 +1012,13 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
         project_id: &str,
-        worktree_task_id: &str,
+        worktree_conversation_id: &str,
     ) {
         store.shell().active_project_id().set(project_id.to_owned());
         store
             .shell()
-            .worktree_task_id()
-            .set(worktree_task_id.to_owned());
+            .worktree_conversation_id()
+            .set(worktree_conversation_id.to_owned());
         store.tools().git().git_stashes().set(Vec::new());
         self.reload_visible_stashes(store);
     }
@@ -1308,7 +1308,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let project_id = self.active_workspace_ref(store)?;
-        let active_task = store.shell().active_task_id().get_untracked();
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
         let chosen = self.files_being_committed(store);
         store.tools().git().git_commit_generating().set(true);
         cx.flush_reactive()?;
@@ -1320,7 +1320,7 @@ impl LiliaDesktopApp {
                 prepare_commit_message_request(
                     &guard,
                     &project_id,
-                    (!active_task.is_empty()).then_some(active_task.as_str()),
+                    (!active_conversation.is_empty()).then_some(active_conversation.as_str()),
                     chosen,
                 )
             };
@@ -1972,7 +1972,7 @@ fn load_git_log_rows(
 pub(super) fn prepare_commit_message_request(
     harness: &LiliaHarnessRuntime,
     project_id: &WorkspaceRef,
-    task_id: Option<&str>,
+    conversation_id: Option<&str>,
     chosen: Option<GitDiffResult>,
 ) -> Result<
     (
@@ -2006,9 +2006,9 @@ pub(super) fn prepare_commit_message_request(
         "请根据以下 Git diff 生成一条简洁、准确的提交说明（仅输出最终提交说明文本，不要包含代码块标记或额外解释；第一行为简短主题句，如有必要可空一行附简明要点）：\n\n{diff_snippet}"
     );
     let profile_id = harness.active_profile_spec().profile_id.clone();
-    let model_override = task_id
+    let model_override = conversation_id
         .and_then(|tid| ConversationId::new(tid).ok())
-        .and_then(|tid| harness.task_model_override(&tid));
+        .and_then(|tid| harness.conversation_model_override(&tid));
     Ok((harness.turn_executor(), profile_id, prompt, model_override))
 }
 

@@ -177,7 +177,7 @@ fn extract_terminal_commands_by_call_id(messages: &[AgentMessage]) -> HashMap<St
     commands
 }
 
-pub fn terminal_rows_from_task(
+pub fn terminal_rows_from_conversation(
     messages: &[AgentMessage],
     trajectory_view: Option<&LiliaTrajectoryView>,
 ) -> Vec<TerminalRecordRow> {
@@ -466,7 +466,7 @@ mod tests {
             },
         ];
 
-        let rows = terminal_rows_from_task(&messages, None);
+        let rows = terminal_rows_from_conversation(&messages, None);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].call_summary, "[apps/desktop] cargo test --locked");
         assert_eq!(rows[0].exit_label, "exit 0");

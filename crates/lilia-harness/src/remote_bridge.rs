@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::HarnessError;
 use crate::ask_user::{parse_ask_user_form, pending_interactions_from_events};
+use crate::conversation_bridge::LiliaConversationBridge;
 use crate::conversation_workspace::{has_worktree, prepare_workspace};
 use crate::engine::LiliaAgentEngine;
 use crate::mode::LiliaMode;
@@ -31,7 +32,6 @@ use crate::permission_mode::LiliaPermissionMode;
 use crate::plan_mode::{SUBMIT_PLAN_TOOL_NAME, parse_plan_submission};
 use crate::profile_store::load_profile_spec;
 use crate::provider_config::load_provider_profiles;
-use crate::task_bridge::LiliaTaskBridge;
 use crate::trajectory::pending_approvals_from_events;
 
 #[derive(Clone, Debug)]
@@ -87,14 +87,14 @@ impl HarnessRemoteCommandHandler {
     fn emit_event(
         &self,
         event_type: &str,
-        task_id: Option<&str>,
+        conversation_id: Option<&str>,
         session_id: Option<&str>,
         payload: Value,
     ) {
         if let Some(manager) = self.attached_manager() {
             manager.publish_event(
                 event_type,
-                task_id.map(str::to_owned),
+                conversation_id.map(str::to_owned),
                 session_id.map(str::to_owned),
                 payload,
             );
@@ -103,14 +103,14 @@ impl HarnessRemoteCommandHandler {
 
     fn spawn_session_sse_relay(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         session_id: &str,
     ) -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
         let manager = self.attached_manager()?;
         let stream = self.engine.subscribe_session_stream(session_id).ok()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let task_id_str = task_id.as_str().to_owned();
+        let conversation_id_str = conversation_id.as_str().to_owned();
         let session_id_str = session_id.to_owned();
 
         let join = std::thread::Builder::new()
@@ -120,7 +120,7 @@ impl HarnessRemoteCommandHandler {
                     for projected in project_remote_timeline_events(&envelopes) {
                         manager.publish_event(
                             "turn.event",
-                            Some(task_id_str.clone()),
+                            Some(conversation_id_str.clone()),
                             Some(session_id_str.clone()),
                             projected.json,
                         );
@@ -131,7 +131,7 @@ impl HarnessRemoteCommandHandler {
                     ModelStreamEvent::MessageDelta { text, .. } if !text.is_empty() => {
                         manager.publish_event(
                             "turn.delta",
-                            Some(task_id_str.clone()),
+                            Some(conversation_id_str.clone()),
                             Some(session_id_str.clone()),
                             json!({
                                 "kind": "text",
@@ -142,7 +142,7 @@ impl HarnessRemoteCommandHandler {
                     ModelStreamEvent::ReasoningDelta { text, .. } if !text.is_empty() => {
                         manager.publish_event(
                             "turn.delta",
-                            Some(task_id_str.clone()),
+                            Some(conversation_id_str.clone()),
                             Some(session_id_str.clone()),
                             json!({
                                 "kind": "reasoning",
@@ -182,7 +182,7 @@ impl HarnessRemoteCommandHandler {
 
     fn emit_run_outcome_events(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         session_id: &str,
         status: &AgentRunStatus,
     ) {
@@ -190,7 +190,7 @@ impl HarnessRemoteCommandHandler {
         match status {
             AgentRunStatus::WaitingApproval => {
                 let interactions = self
-                    .bound_session_events(task_id)
+                    .bound_session_events(conversation_id)
                     .ok()
                     .flatten()
                     .map(|(_, events)| {
@@ -198,7 +198,7 @@ impl HarnessRemoteCommandHandler {
                             .into_iter()
                             .map(|req| {
                                 json!({
-                                    "taskId": task_id.as_str(),
+                                    "taskId": conversation_id.as_str(),
                                     "requestId": remote_request_id(&req.turn_id, &req.action_id, req.version),
                                     "toolName": req.tool,
                                     "summary": req.summary,
@@ -210,10 +210,10 @@ impl HarnessRemoteCommandHandler {
                     .unwrap_or_default();
                 self.emit_event(
                     "approval.requested",
-                    Some(task_id.as_str()),
+                    Some(conversation_id.as_str()),
                     Some(session_id),
                     json!({
-                        "taskId": task_id.as_str(),
+                        "taskId": conversation_id.as_str(),
                         "sessionId": session_id,
                         "interactions": interactions,
                     }),
@@ -221,22 +221,22 @@ impl HarnessRemoteCommandHandler {
             }
             AgentRunStatus::WaitingInteraction => {
                 let interactions = self
-                    .bound_session_events(task_id)
+                    .bound_session_events(conversation_id)
                     .ok()
                     .flatten()
                     .map(|(_, events)| {
                         pending_interactions_from_events(&events)
                             .into_iter()
-                            .map(|req| project_pending_interaction_json(task_id, &req))
+                            .map(|req| project_pending_interaction_json(conversation_id, &req))
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
                 self.emit_event(
                     "interaction.requested",
-                    Some(task_id.as_str()),
+                    Some(conversation_id.as_str()),
                     Some(session_id),
                     json!({
-                        "taskId": task_id.as_str(),
+                        "taskId": conversation_id.as_str(),
                         "sessionId": session_id,
                         "interactions": interactions,
                     }),
@@ -245,10 +245,10 @@ impl HarnessRemoteCommandHandler {
             AgentRunStatus::Completed => {
                 self.emit_event(
                     "turn.completed",
-                    Some(task_id.as_str()),
+                    Some(conversation_id.as_str()),
                     Some(session_id),
                     json!({
-                        "taskId": task_id.as_str(),
+                        "taskId": conversation_id.as_str(),
                         "sessionId": session_id,
                         "status": status_label,
                     }),
@@ -257,10 +257,10 @@ impl HarnessRemoteCommandHandler {
             AgentRunStatus::Cancelled => {
                 self.emit_event(
                     "turn.cancelled",
-                    Some(task_id.as_str()),
+                    Some(conversation_id.as_str()),
                     Some(session_id),
                     json!({
-                        "taskId": task_id.as_str(),
+                        "taskId": conversation_id.as_str(),
                         "sessionId": session_id,
                         "status": status_label,
                     }),
@@ -269,10 +269,10 @@ impl HarnessRemoteCommandHandler {
             AgentRunStatus::Failed | AgentRunStatus::BudgetExceeded => {
                 self.emit_event(
                     "turn.failed",
-                    Some(task_id.as_str()),
+                    Some(conversation_id.as_str()),
                     Some(session_id),
                     json!({
-                        "taskId": task_id.as_str(),
+                        "taskId": conversation_id.as_str(),
                         "sessionId": session_id,
                         "status": status_label,
                     }),
@@ -281,10 +281,10 @@ impl HarnessRemoteCommandHandler {
         }
         self.emit_event(
             "task.updated",
-            Some(task_id.as_str()),
+            Some(conversation_id.as_str()),
             Some(session_id),
             json!({
-                "taskId": task_id.as_str(),
+                "taskId": conversation_id.as_str(),
                 "sessionId": session_id,
                 "status": status_label,
             }),
@@ -298,8 +298,11 @@ impl HarnessRemoteCommandHandler {
             .map_err(|_| RemoteError::internal("shared harness mode lock poisoned"))
     }
 
-    fn task_bridge<'a>(&'a self, mode: &'a SharedHarnessMode) -> LiliaTaskBridge<'a> {
-        LiliaTaskBridge::new(
+    fn conversation_bridge<'a>(
+        &'a self,
+        mode: &'a SharedHarnessMode,
+    ) -> LiliaConversationBridge<'a> {
+        LiliaConversationBridge::new(
             self.product_store.as_ref(),
             self.engine.as_ref(),
             mode.profile_id.as_str(),
@@ -320,11 +323,11 @@ impl HarnessRemoteCommandHandler {
 
     fn bound_session_events(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<Option<(String, Vec<AgentEventEnvelope>)>, RemoteError> {
         let bindings = self
             .product_store
-            .list_bindings_for_conversation(task_id)
+            .list_bindings_for_conversation(conversation_id)
             .map_err(product_to_remote_error)?;
         let Some(binding) = bindings.first() else {
             return Ok(None);
@@ -336,27 +339,27 @@ impl HarnessRemoteCommandHandler {
         Ok(Some((session.session_id, session.events)))
     }
 
-    fn task_status(&self, task: &ProductConversation) -> &'static str {
-        self.engine.run_states().reported_status(task)
+    fn conversation_status(&self, conversation: &ProductConversation) -> &'static str {
+        self.engine.run_states().reported_status(conversation)
     }
 
-    fn serialize_task_summary(
+    fn serialize_conversation_summary(
         &self,
-        task: &ProductConversation,
+        conversation: &ProductConversation,
         project_names: &BTreeMap<String, String>,
     ) -> Value {
-        let project_name = project_names.get(task.project_id.as_str()).cloned();
+        let project_name = project_names.get(conversation.project_id.as_str()).cloned();
         json!({
-            "taskId": task.id.as_str(),
-            "id": task.id.as_str(),
-            "projectId": task.project_id.as_str(),
+            "taskId": conversation.id.as_str(),
+            "id": conversation.id.as_str(),
+            "projectId": conversation.project_id.as_str(),
             "projectName": project_name,
-            "title": task.title,
-            "status": self.task_status(task),
+            "title": conversation.title,
+            "status": self.conversation_status(conversation),
             "dependsOn": [],
-            "createdAt": task.created_at,
-            "updatedAt": task.updated_at,
-            "pinned": task.pinned,
+            "createdAt": conversation.created_at,
+            "updatedAt": conversation.updated_at,
+            "pinned": conversation.pinned,
         })
     }
 
@@ -367,44 +370,44 @@ impl HarnessRemoteCommandHandler {
             .map_or(80, |value| usize::try_from(value).unwrap_or(80))
             .clamp(1, 500);
         let project_names = self.project_names()?;
-        let tasks = self
+        let conversations = self
             .product_store
             .list_conversations()
             .map_err(product_to_remote_error)?;
-        let encoded_tasks: Vec<Value> = tasks
+        let encoded_conversations: Vec<Value> = conversations
             .iter()
-            .filter(|task| !task.archived)
+            .filter(|conversation| !conversation.archived)
             .take(limit)
-            .map(|task| self.serialize_task_summary(task, &project_names))
+            .map(|conversation| self.serialize_conversation_summary(conversation, &project_names))
             .collect();
         Ok(json!({
             "type": "tasks.list",
-            "tasks": encoded_tasks,
+            "tasks": encoded_conversations,
         }))
     }
 
     fn handle_tasks_get(&self, request: &Value) -> Result<Value, RemoteError> {
-        let task_id = parse_task_id(request, "taskId")?;
-        let task = self
+        let conversation_id = parse_conversation_id(request, "taskId")?;
+        let conversation = self
             .product_store
-            .get_conversation(&task_id)
+            .get_conversation(&conversation_id)
             .map_err(product_to_remote_error)?;
         let project_names = self.project_names()?;
-        let bound = self.bound_session_events(&task_id)?;
+        let bound = self.bound_session_events(&conversation_id)?;
         let (phase, process_session_id) = match bound {
             Some((session_id, events)) => {
                 let phase = if !pending_approvals_from_events(&events).is_empty() {
                     "waiting_approval"
                 } else {
-                    self.task_status(&task)
+                    self.conversation_status(&conversation)
                 };
                 (phase, Some(session_id))
             }
-            None => (self.task_status(&task), None),
+            None => (self.conversation_status(&conversation), None),
         };
         Ok(json!({
             "type": "tasks.get",
-            "task": self.serialize_task_summary(&task, &project_names),
+            "task": self.serialize_conversation_summary(&conversation, &project_names),
             "runtime": {
                 "phase": phase,
                 "processSessionId": process_session_id,
@@ -460,10 +463,10 @@ impl HarnessRemoteCommandHandler {
     }
 
     fn handle_timeline_snapshot(&self, request: &Value) -> Result<Value, RemoteError> {
-        let task_id = parse_task_id(request, "taskId")?;
+        let conversation_id = parse_conversation_id(request, "taskId")?;
         let _ = self
             .product_store
-            .get_conversation(&task_id)
+            .get_conversation(&conversation_id)
             .map_err(product_to_remote_error)?;
         let limit = request
             .get("limit")
@@ -481,7 +484,7 @@ impl HarnessRemoteCommandHandler {
             .filter(|value| !value.is_empty());
 
         let events = self
-            .bound_session_events(&task_id)?
+            .bound_session_events(&conversation_id)?
             .map(|(_, envs)| project_remote_timeline_events(&envs))
             .unwrap_or_default();
 
@@ -512,7 +515,7 @@ impl HarnessRemoteCommandHandler {
 
         Ok(json!({
             "type": "timeline.snapshot",
-            "taskId": task_id.as_str(),
+            "taskId": conversation_id.as_str(),
             "events": page_slice.iter().map(|item| &item.json).collect::<Vec<_>>(),
             "page": {
                 "beforeCursor": before_cursor,
@@ -524,10 +527,10 @@ impl HarnessRemoteCommandHandler {
     }
 
     fn handle_timeline_subscribe(&self, request: &Value) -> Result<Value, RemoteError> {
-        let task_id = parse_task_id(request, "taskId")?;
+        let conversation_id = parse_conversation_id(request, "taskId")?;
         let _ = self
             .product_store
-            .get_conversation(&task_id)
+            .get_conversation(&conversation_id)
             .map_err(product_to_remote_error)?;
         let after_event_id = request
             .get("afterEventId")
@@ -536,7 +539,7 @@ impl HarnessRemoteCommandHandler {
             .filter(|value| !value.is_empty());
 
         let events = self
-            .bound_session_events(&task_id)?
+            .bound_session_events(&conversation_id)?
             .map(|(_, envs)| project_remote_timeline_events(&envs))
             .unwrap_or_default();
 
@@ -567,7 +570,7 @@ impl HarnessRemoteCommandHandler {
 
         Ok(json!({
             "type": "timeline.subscribe",
-            "taskId": task_id.as_str(),
+            "taskId": conversation_id.as_str(),
             "events": slice.iter().map(|item| &item.json).collect::<Vec<_>>(),
             "page": {
                 "beforeCursor": before_cursor,
@@ -579,19 +582,19 @@ impl HarnessRemoteCommandHandler {
     }
 
     fn handle_interaction_pending(&self, request: &Value) -> Result<Value, RemoteError> {
-        let task_id = parse_task_id(request, "taskId")?;
+        let conversation_id = parse_conversation_id(request, "taskId")?;
         let _ = self
             .product_store
-            .get_conversation(&task_id)
+            .get_conversation(&conversation_id)
             .map_err(product_to_remote_error)?;
         let interactions: Vec<Value> = self
-            .bound_session_events(&task_id)?
+            .bound_session_events(&conversation_id)?
             .map(|(_, events)| {
                 let mut list: Vec<Value> = pending_approvals_from_events(&events)
                     .into_iter()
                     .map(|req| {
                         json!({
-                            "taskId": task_id.as_str(),
+                            "taskId": conversation_id.as_str(),
                             "requestId": remote_request_id(&req.turn_id, &req.action_id, req.version),
                             "kind": "permission_approval",
                             "backend": "mutsuki-harness",
@@ -608,7 +611,7 @@ impl HarnessRemoteCommandHandler {
                     })
                     .collect();
                 for req in pending_interactions_from_events(&events) {
-                    list.push(project_pending_interaction_json(&task_id, &req));
+                    list.push(project_pending_interaction_json(&conversation_id, &req));
                 }
                 list
             })
@@ -616,19 +619,21 @@ impl HarnessRemoteCommandHandler {
 
         Ok(json!({
             "type": "interaction.pending",
-            "taskId": task_id.as_str(),
+            "taskId": conversation_id.as_str(),
             "interactions": interactions,
         }))
     }
 
     fn handle_interaction_respond(&self, request: &Value) -> Result<Value, RemoteError> {
         let payload = request.get("response").unwrap_or(request);
-        let task_id = parse_task_id(payload, "taskId")?;
+        let conversation_id = parse_conversation_id(payload, "taskId")?;
         let request_id = required_non_empty_str(payload, "requestId")?;
 
         let (session_id_for_relay, events) = self
-            .bound_session_events(&task_id)?
-            .ok_or_else(|| RemoteError::not_found(format!("task `{task_id}` has no session")))?;
+            .bound_session_events(&conversation_id)?
+            .ok_or_else(|| {
+                RemoteError::not_found(format!("task `{conversation_id}` has no session"))
+            })?;
         if let Some(approval_req) = pending_approvals_from_events(&events)
             .into_iter()
             .find(|req| remote_request_id(&req.turn_id, &req.action_id, req.version) == request_id)
@@ -646,10 +651,14 @@ impl HarnessRemoteCommandHandler {
                 },
             };
             let mode = self.current_mode()?;
-            let relay = self.spawn_session_sse_relay(&task_id, &approval_req.session_id);
+            let relay = self.spawn_session_sse_relay(&conversation_id, &approval_req.session_id);
             let result = self
-                .task_bridge(&mode)
-                .submit_task_approval(&task_id, &approval_req.turn_id, vec![decision])
+                .conversation_bridge(&mode)
+                .submit_conversation_approval(
+                    &conversation_id,
+                    &approval_req.turn_id,
+                    vec![decision],
+                )
                 .map_err(harness_to_remote_error);
             if let Some((stop, join)) = relay {
                 stop.store(true, Ordering::Release);
@@ -660,21 +669,25 @@ impl HarnessRemoteCommandHandler {
             let status_label = run_status_str(&result.status);
             self.emit_event(
                 "approval.resolved",
-                Some(task_id.as_str()),
+                Some(conversation_id.as_str()),
                 Some(&approval_req.session_id),
                 json!({
-                    "taskId": task_id.as_str(),
+                    "taskId": conversation_id.as_str(),
                     "requestId": request_id,
                     "approved": approve,
                     "status": status_label,
                 }),
             );
-            self.emit_run_outcome_events(&task_id, &approval_req.session_id, &result.status);
+            self.emit_run_outcome_events(
+                &conversation_id,
+                &approval_req.session_id,
+                &result.status,
+            );
 
             return Ok(json!({
                 "type": "interaction.respond",
                 "accepted": true,
-                "taskId": task_id.as_str(),
+                "taskId": conversation_id.as_str(),
                 "requestId": request_id,
                 "status": status_label,
             }));
@@ -687,17 +700,21 @@ impl HarnessRemoteCommandHandler {
             })
             .ok_or_else(|| {
                 RemoteError::not_found(format!(
-                    "pending interaction `{request_id}` not found for task `{task_id}`"
+                    "pending interaction `{request_id}` not found for task `{conversation_id}`"
                 ))
             })?;
 
         let resolution = build_remote_interaction_resolution(&interaction_req, payload)?;
         let accepted = resolution.accepted;
         let mode = self.current_mode()?;
-        let relay = self.spawn_session_sse_relay(&task_id, &session_id_for_relay);
+        let relay = self.spawn_session_sse_relay(&conversation_id, &session_id_for_relay);
         let result = self
-            .task_bridge(&mode)
-            .submit_task_interaction(&task_id, &interaction_req.turn_id, vec![resolution])
+            .conversation_bridge(&mode)
+            .submit_conversation_interaction(
+                &conversation_id,
+                &interaction_req.turn_id,
+                vec![resolution],
+            )
             .map_err(harness_to_remote_error);
         if let Some((stop, join)) = relay {
             stop.store(true, Ordering::Release);
@@ -708,29 +725,29 @@ impl HarnessRemoteCommandHandler {
         let status_label = run_status_str(&result.status);
         self.emit_event(
             "interaction.resolved",
-            Some(task_id.as_str()),
+            Some(conversation_id.as_str()),
             Some(&session_id_for_relay),
             json!({
-                "taskId": task_id.as_str(),
+                "taskId": conversation_id.as_str(),
                 "requestId": request_id,
                 "accepted": accepted,
                 "status": status_label,
             }),
         );
-        self.emit_run_outcome_events(&task_id, &session_id_for_relay, &result.status);
+        self.emit_run_outcome_events(&conversation_id, &session_id_for_relay, &result.status);
 
         Ok(json!({
             "type": "interaction.respond",
             "accepted": accepted,
-            "taskId": task_id.as_str(),
+            "taskId": conversation_id.as_str(),
             "requestId": request_id,
             "status": status_label,
         }))
     }
 
-    fn execute_task_turn<F>(
+    fn execute_conversation_turn<F>(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         session_id: &str,
         prompt: &str,
         run_fn: F,
@@ -740,86 +757,96 @@ impl HarnessRemoteCommandHandler {
     {
         self.emit_event(
             "turn.started",
-            Some(task_id.as_str()),
+            Some(conversation_id.as_str()),
             Some(session_id),
             json!({
-                "taskId": task_id.as_str(),
+                "taskId": conversation_id.as_str(),
                 "sessionId": session_id,
                 "status": "running",
             }),
         );
         self.emit_event(
             "task.updated",
-            Some(task_id.as_str()),
+            Some(conversation_id.as_str()),
             Some(session_id),
             json!({
-                "taskId": task_id.as_str(),
+                "taskId": conversation_id.as_str(),
                 "sessionId": session_id,
                 "status": "running",
             }),
         );
 
-        let relay = self.spawn_session_sse_relay(task_id, session_id);
-        let result = prepare_workspace(&self.product_store, self.paths.home(), task_id, prompt)
-            .and_then(|_| run_fn())
-            .map_err(harness_to_remote_error);
+        let relay = self.spawn_session_sse_relay(conversation_id, session_id);
+        let result = prepare_workspace(
+            &self.product_store,
+            self.paths.home(),
+            conversation_id,
+            prompt,
+        )
+        .and_then(|_| run_fn())
+        .map_err(harness_to_remote_error);
         if let Some((stop, join)) = relay {
             stop.store(true, Ordering::Release);
             let _ = join.join();
         }
         let result = result?;
-        self.emit_run_outcome_events(task_id, session_id, &result.status);
+        self.emit_run_outcome_events(conversation_id, session_id, &result.status);
         Ok(result)
     }
 
     fn handle_chat_send(&self, request: &Value) -> Result<Value, RemoteError> {
-        let task_id = parse_task_id(request, "taskId")?;
+        let conversation_id = parse_conversation_id(request, "taskId")?;
         let content = required_non_empty_str(request, "content")?;
         let mode = self.current_mode()?;
-        let bridge = self.task_bridge(&mode);
+        let bridge = self.conversation_bridge(&mode);
         let session = bridge
-            .ensure_task_session(&task_id)
+            .ensure_conversation_session(&conversation_id)
             .map_err(harness_to_remote_error)?;
-        let result = self.execute_task_turn(&task_id, &session.session_id, &content, || {
-            bridge.run_task_prompt(&task_id, &content)
-        })?;
+        let result = self.execute_conversation_turn(
+            &conversation_id,
+            &session.session_id,
+            &content,
+            || bridge.run_conversation_prompt(&conversation_id, &content),
+        )?;
 
         Ok(json!({
             "type": "chat.send",
             "accepted": true,
-            "taskId": task_id.as_str(),
+            "taskId": conversation_id.as_str(),
             "sessionId": session.session_id,
             "status": run_status_str(&result.status),
         }))
     }
 
     fn handle_chat_retry(&self, request: &Value) -> Result<Value, RemoteError> {
-        let task_id = parse_task_id(request, "taskId")?;
+        let conversation_id = parse_conversation_id(request, "taskId")?;
         let mode = self.current_mode()?;
-        let bridge = self.task_bridge(&mode);
+        let bridge = self.conversation_bridge(&mode);
         let prepared = bridge
-            .prepare_regenerate_session(&task_id, None)
+            .prepare_regenerate_session(&conversation_id, None)
             .map_err(harness_to_remote_error)?;
-        let result =
-            self.execute_task_turn(&task_id, &prepared.session_id, &prepared.prompt, || {
-                bridge.run_prepared_turn(&prepared)
-            })?;
+        let result = self.execute_conversation_turn(
+            &conversation_id,
+            &prepared.session_id,
+            &prepared.prompt,
+            || bridge.run_prepared_turn(&prepared),
+        )?;
 
         Ok(json!({
             "type": "chat.retry",
             "accepted": true,
-            "taskId": task_id.as_str(),
+            "taskId": conversation_id.as_str(),
             "sessionId": prepared.session_id,
             "status": run_status_str(&result.status),
         }))
     }
 
     fn handle_agent_session_open(&self, request: &Value) -> Result<Value, RemoteError> {
-        let task_id = parse_task_id(request, "taskId")?;
+        let conversation_id = parse_conversation_id(request, "taskId")?;
         let mode = self.current_mode()?;
         let session = self
-            .task_bridge(&mode)
-            .ensure_task_session(&task_id)
+            .conversation_bridge(&mode)
+            .ensure_conversation_session(&conversation_id)
             .map_err(harness_to_remote_error)?;
         Ok(json!({
             "type": "agent.session.open",
@@ -877,7 +904,7 @@ impl HarnessRemoteCommandHandler {
                         )
                     })?
                     .to_owned();
-                let task_id = self
+                let conversation_id = self
                     .product_store
                     .find_conversation_by_session(&session_id)
                     .map_err(product_to_remote_error)?
@@ -885,9 +912,9 @@ impl HarnessRemoteCommandHandler {
                         RemoteError::not_found(format!("no task bound to session `{session_id}`"))
                     })?;
                 let mode = self.current_mode()?;
-                let bridge = self.task_bridge(&mode);
-                self.execute_task_turn(&task_id, &session_id, &content, || {
-                    bridge.run_task_prompt(&task_id, &content)
+                let bridge = self.conversation_bridge(&mode);
+                self.execute_conversation_turn(&conversation_id, &session_id, &content, || {
+                    bridge.run_conversation_prompt(&conversation_id, &content)
                 })?;
                 Ok(json!({
                     "type": "agent.wire",
@@ -909,14 +936,14 @@ impl HarnessRemoteCommandHandler {
     }
 
     fn handle_chat_interrupt(&self, request: &Value) -> Result<Value, RemoteError> {
-        let task_id = parse_task_id(request, "taskId")?;
+        let conversation_id = parse_conversation_id(request, "taskId")?;
         let _ = self
             .product_store
-            .get_conversation(&task_id)
+            .get_conversation(&conversation_id)
             .map_err(product_to_remote_error)?;
         let bindings = self
             .product_store
-            .list_bindings_for_conversation(&task_id)
+            .list_bindings_for_conversation(&conversation_id)
             .map_err(product_to_remote_error)?;
         let session_id = bindings
             .first()
@@ -930,26 +957,26 @@ impl HarnessRemoteCommandHandler {
         };
         self.emit_event(
             "turn.cancelled",
-            Some(task_id.as_str()),
+            Some(conversation_id.as_str()),
             session_id.as_deref(),
             json!({
-                "taskId": task_id.as_str(),
+                "taskId": conversation_id.as_str(),
                 "interrupted": interrupted,
             }),
         );
         self.emit_event(
             "task.updated",
-            Some(task_id.as_str()),
+            Some(conversation_id.as_str()),
             session_id.as_deref(),
             json!({
-                "taskId": task_id.as_str(),
+                "taskId": conversation_id.as_str(),
                 "status": if interrupted { "cancelled" } else { "idle" },
             }),
         );
         Ok(json!({
             "type": "chat.interrupt",
             "accepted": true,
-            "taskId": task_id.as_str(),
+            "taskId": conversation_id.as_str(),
             "interrupted": interrupted,
         }))
     }
@@ -959,7 +986,7 @@ impl HarnessRemoteCommandHandler {
             .product_store
             .list_projects()
             .map_err(product_to_remote_error)?;
-        let tasks = self
+        let conversations = self
             .product_store
             .list_conversations()
             .map_err(product_to_remote_error)?;
@@ -978,7 +1005,7 @@ impl HarnessRemoteCommandHandler {
             "profileId": mode.profile_id,
             "activeScopeCount": self.scope_manager.snapshots().len(),
             "projectCount": projects.len(),
-            "taskCount": tasks.len(),
+            "taskCount": conversations.len(),
             "sessionCount": session_count,
             "hasRegisteredProvider": self.engine.has_registered_provider(),
             "browserAvailable": browser.is_available(),
@@ -1037,11 +1064,12 @@ impl HarnessRemoteCommandHandler {
     }
 
     fn handle_harness_trajectory_read(&self, request: &Value) -> Result<Value, RemoteError> {
-        let view = if let Some(raw_task) = optional_non_empty_str(request, "taskId") {
-            let task_id = ConversationId::new(raw_task).map_err(product_to_remote_error)?;
+        let view = if let Some(raw_conversation) = optional_non_empty_str(request, "taskId") {
+            let conversation_id =
+                ConversationId::new(raw_conversation).map_err(product_to_remote_error)?;
             let mode = self.current_mode()?;
-            self.task_bridge(&mode)
-                .task_trajectory(&task_id)
+            self.conversation_bridge(&mode)
+                .conversation_trajectory(&conversation_id)
                 .map_err(harness_to_remote_error)?
         } else if let Some(session_id) = optional_non_empty_str(request, "sessionId") {
             self.engine
@@ -1060,11 +1088,12 @@ impl HarnessRemoteCommandHandler {
     }
 
     fn handle_harness_subagents_read(&self, request: &Value) -> Result<Value, RemoteError> {
-        let subagents = if let Some(raw_task) = optional_non_empty_str(request, "taskId") {
-            let task_id = ConversationId::new(raw_task).map_err(product_to_remote_error)?;
+        let subagents = if let Some(raw_conversation) = optional_non_empty_str(request, "taskId") {
+            let conversation_id =
+                ConversationId::new(raw_conversation).map_err(product_to_remote_error)?;
             let mode = self.current_mode()?;
-            self.task_bridge(&mode)
-                .task_subagents(&task_id)
+            self.conversation_bridge(&mode)
+                .conversation_subagents(&conversation_id)
                 .map_err(harness_to_remote_error)?
         } else if let Some(session_id) = optional_non_empty_str(request, "sessionId") {
             self.engine
@@ -1089,42 +1118,42 @@ impl HarnessRemoteCommandHandler {
         };
         let title = required_non_empty_str(request, "title")?;
         let mode = self.current_mode()?;
-        let task = self
-            .task_bridge(&mode)
-            .create_task(project_id.as_ref(), &title)
+        let conversation = self
+            .conversation_bridge(&mode)
+            .create_conversation(project_id.as_ref(), &title)
             .map_err(harness_to_remote_error)?;
         let project_names = self.project_names()?;
-        let summary = self.serialize_task_summary(&task, &project_names);
+        let summary = self.serialize_conversation_summary(&conversation, &project_names);
         self.emit_event(
             "task.created",
-            Some(task.id.as_str()),
+            Some(conversation.id.as_str()),
             None,
             json!({ "task": summary }),
         );
         Ok(json!({
             "type": "project.create_task",
-            "task": self.serialize_task_summary(&task, &project_names),
+            "task": self.serialize_conversation_summary(&conversation, &project_names),
         }))
     }
 
     fn handle_project_delete_task(&self, request: &Value) -> Result<Value, RemoteError> {
-        let task_id = parse_task_id(request, "taskId")?;
-        if has_worktree(&self.product_store, &task_id).map_err(harness_to_remote_error)? {
+        let conversation_id = parse_conversation_id(request, "taskId")?;
+        if has_worktree(&self.product_store, &conversation_id).map_err(harness_to_remote_error)? {
             return Err(harness_to_remote_error(HarnessError::WorktreeInUse));
         }
         let mode = self.current_mode()?;
-        self.task_bridge(&mode)
-            .delete_task(&task_id)
+        self.conversation_bridge(&mode)
+            .delete_conversation(&conversation_id)
             .map_err(harness_to_remote_error)?;
         self.emit_event(
             "task.deleted",
-            Some(task_id.as_str()),
+            Some(conversation_id.as_str()),
             None,
-            json!({ "taskId": task_id.as_str() }),
+            json!({ "taskId": conversation_id.as_str() }),
         );
         Ok(json!({
             "type": "project.delete_task",
-            "taskId": task_id.as_str(),
+            "taskId": conversation_id.as_str(),
             "deleted": true,
         }))
     }
@@ -1164,32 +1193,32 @@ impl HarnessRemoteCommandHandler {
     }
 
     fn handle_task_switch_model(&self, request: &Value) -> Result<Value, RemoteError> {
-        let task_id = parse_task_id(request, "taskId")?;
+        let conversation_id = parse_conversation_id(request, "taskId")?;
         let model = optional_non_empty_str(request, "model");
         if let Some(ref model_id) = model {
             self.validate_requested_model(model_id)?;
         }
         let mode = self.current_mode()?;
-        let bridge = self.task_bridge(&mode);
+        let bridge = self.conversation_bridge(&mode);
         bridge
-            .set_task_model_override(&task_id, model.as_deref())
+            .set_conversation_model_override(&conversation_id, model.as_deref())
             .map_err(harness_to_remote_error)?;
         let effective_model = model
             .clone()
             .or_else(|| self.engine.effective_model_for_profile(&mode.profile_id));
         self.emit_event(
             "task.updated",
-            Some(task_id.as_str()),
+            Some(conversation_id.as_str()),
             None,
             json!({
-                "taskId": task_id.as_str(),
+                "taskId": conversation_id.as_str(),
                 "modelOverride": model,
                 "effectiveModel": effective_model,
             }),
         );
         Ok(json!({
             "type": "task.switch_model",
-            "taskId": task_id.as_str(),
+            "taskId": conversation_id.as_str(),
             "modelOverride": model,
             "effectiveModel": effective_model,
         }))
@@ -1198,13 +1227,14 @@ impl HarnessRemoteCommandHandler {
     fn handle_coding_get_diff(&self, request: &Value) -> Result<Value, RemoteError> {
         let project_id = if let Some(raw_project) = optional_non_empty_str(request, "projectId") {
             ProjectId::new(raw_project).map_err(product_to_remote_error)?
-        } else if let Some(raw_task) = optional_non_empty_str(request, "taskId") {
-            let task_id = ConversationId::new(raw_task).map_err(product_to_remote_error)?;
-            let task = self
+        } else if let Some(raw_conversation) = optional_non_empty_str(request, "taskId") {
+            let conversation_id =
+                ConversationId::new(raw_conversation).map_err(product_to_remote_error)?;
+            let conversation = self
                 .product_store
-                .get_conversation(&task_id)
+                .get_conversation(&conversation_id)
                 .map_err(product_to_remote_error)?;
-            task.project_id
+            conversation.project_id
         } else {
             return Err(RemoteError::invalid_request(
                 "coding.get_diff requires `projectId` or `taskId`",
@@ -1312,7 +1342,6 @@ impl KeepAwakeBackend for PlatformKeepAwakeBackend {
         Ok(())
     }
 }
-
 
 /// Sync-friendly local HTTP + SSE bridge host wrapping `lilia-plugin-remote`'s
 /// [`RemoteBridgeHandle`] and `lilia_platform::power::KeepAwakeGuard`.
@@ -1561,12 +1590,12 @@ impl RemoteBridgeServer {
     pub fn publish_event(
         &self,
         event_type: impl Into<String>,
-        task_id: Option<String>,
+        conversation_id: Option<String>,
         session_id: Option<String>,
         payload: Value,
     ) -> RemoteBridgeEvent {
         self.manager
-            .publish_event(event_type, task_id, session_id, payload)
+            .publish_event(event_type, conversation_id, session_id, payload)
     }
 
     pub fn shutdown(mut self) {
@@ -1795,7 +1824,7 @@ fn run_status_str(status: &AgentRunStatus) -> &'static str {
     }
 }
 
-fn parse_task_id(obj: &Value, field: &str) -> Result<ConversationId, RemoteError> {
+fn parse_conversation_id(obj: &Value, field: &str) -> Result<ConversationId, RemoteError> {
     let raw = required_non_empty_str(obj, field)?;
     ConversationId::new(raw).map_err(product_to_remote_error)
 }
@@ -1819,7 +1848,7 @@ fn remote_request_id(turn_id: &str, id: &str, version: u64) -> String {
 }
 
 fn project_pending_interaction_json(
-    task_id: &ConversationId,
+    conversation_id: &ConversationId,
     req: &mutsuki_agent_contracts::InteractionRequest,
 ) -> Value {
     let kind = if req.kind == InteractionKind::PlanConfirm
@@ -1836,7 +1865,7 @@ fn project_pending_interaction_json(
         .map(|p| p.title.as_str())
         .unwrap_or_else(|| req.prompt.as_str());
     json!({
-        "taskId": task_id.as_str(),
+        "taskId": conversation_id.as_str(),
         "requestId": remote_request_id(&req.turn_id, &req.interaction_id, req.version),
         "interactionId": req.interaction_id,
         "turnId": req.turn_id,
@@ -2091,8 +2120,8 @@ mod tests {
         let runtime =
             LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
         let project = runtime.create_project("SseProj", None).expect("project");
-        let task = runtime
-            .create_task(Some(&project.id), "SSE Live Task")
+        let conversation = runtime
+            .create_conversation(Some(&project.id), "SSE Live Task")
             .expect("task");
 
         runtime.remote_set_host_enabled(true).expect("host on");
@@ -2208,7 +2237,7 @@ mod tests {
 
         let intr_body = make_envelope(
             "i-1",
-            json!({ "type": "chat.interrupt", "taskId": task.id.as_str() }),
+            json!({ "type": "chat.interrupt", "taskId": conversation.id.as_str() }),
         );
         let ts2 = now_ms() + 1;
         let sig2 = sign_remote_request(&token, ts2, &intr_body);
@@ -2225,11 +2254,11 @@ mod tests {
 
         let cancel_frame = read_sse_frame(&mut sse_reader).expect("turn.cancelled sse frame");
         assert!(cancel_frame.contains("event: turn.cancelled"));
-        assert!(cancel_frame.contains(task.id.as_str()));
+        assert!(cancel_frame.contains(conversation.id.as_str()));
 
-        let task_frame = read_sse_frame(&mut sse_reader).expect("task.updated sse frame");
-        assert!(task_frame.contains("event: task.updated"));
-        assert!(task_frame.contains(task.id.as_str()));
+        let conversation_frame = read_sse_frame(&mut sse_reader).expect("task.updated sse frame");
+        assert!(conversation_frame.contains("event: task.updated"));
+        assert!(conversation_frame.contains(conversation.id.as_str()));
 
         // 5. Revoke device -> /dispatch returns 403 Forbidden.
         runtime
@@ -2429,7 +2458,7 @@ mod tests {
         assert_eq!(deleted["deleted"], true);
         assert!(
             runtime
-                .list_tasks()
+                .list_conversations()
                 .expect("list_tasks")
                 .into_iter()
                 .all(|t| t.id.as_str() != created_id)

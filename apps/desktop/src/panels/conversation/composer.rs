@@ -24,16 +24,17 @@ use crate::store::{
     ComposerAttachmentRowStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
     EffectiveMode, FilesStoreStoreFields, QueuedPromptItemStoreFields, SessionStoreStoreFields,
     SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, active_task_read_only_reason,
-    effective_mode, has_blocking_interaction, mode_label_zh, permission_mode_label_zh,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    active_conversation_read_only_reason, effective_mode, has_blocking_interaction, mode_label_zh,
+    permission_mode_label_zh,
 };
 use crate::target_ids::{self, bind_target};
 
-use super::{is_active_stream_visible, is_active_task_generating};
+use super::{is_active_conversation_generating, is_active_stream_visible};
 
 pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     dynamic(
-        move || active_task_read_only_reason(store),
+        move || active_conversation_read_only_reason(store),
         move |reason| match *reason {
             Some(r) => build_archived_composer_bar(store, r).into_any(),
             None => build_active_composer_block(store).into_any(),
@@ -43,15 +44,15 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
 
 fn build_archived_composer_bar(
     store: Store<WorkbenchStore>,
-    reason: lilia_harness::TaskReadOnlyReason,
+    reason: lilia_harness::ConversationReadOnlyReason,
 ) -> impl IntoView {
     let shell = store.shell();
     let (hint_copy, unarchive_label) = match reason {
-        lilia_harness::TaskReadOnlyReason::TaskArchived => (
+        lilia_harness::ConversationReadOnlyReason::ConversationArchived => (
             "此对话已归档，当前为只读状态，取消归档后可继续对话",
             "取消归档",
         ),
-        lilia_harness::TaskReadOnlyReason::ProjectArchived => (
+        lilia_harness::ConversationReadOnlyReason::ProjectArchived => (
             "所属工作区已归档，当前为只读状态，取消归档工作区后可继续对话",
             "取消归档工作区",
         ),
@@ -92,21 +93,21 @@ fn build_archived_composer_bar(
                 .icon(tabler::ARCHIVE_OFF),
         )
         .on_cx(move |_, _: &Activate, cx| match reason {
-            lilia_harness::TaskReadOnlyReason::TaskArchived => {
-                let task_id = shell.active_task_id().get_untracked();
-                if !task_id.is_empty() {
-                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleArchiveTask(
-                        task_id,
-                    )));
+            lilia_harness::ConversationReadOnlyReason::ConversationArchived => {
+                let conversation_id = shell.active_conversation_id().get_untracked();
+                if !conversation_id.is_empty() {
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        ShellMsg::ToggleArchiveConversation(conversation_id),
+                    ));
                 }
             }
-            lilia_harness::TaskReadOnlyReason::ProjectArchived => {
-                let active_task = shell.active_task_id().get_untracked();
+            lilia_harness::ConversationReadOnlyReason::ProjectArchived => {
+                let active_conversation = shell.active_conversation_id().get_untracked();
                 let project_id = shell
-                    .tasks()
+                    .conversations()
                     .get_untracked()
                     .into_iter()
-                    .find(|t| t.id == active_task)
+                    .find(|t| t.id == active_conversation)
                     .map(|t| t.project_id)
                     .unwrap_or_else(|| shell.active_project_id().get_untracked());
                 if !project_id.is_empty() {
@@ -119,7 +120,7 @@ fn build_archived_composer_bar(
         target_ids::CONVERSATION_UNARCHIVE,
     );
 
-    let new_task_btn = bind_target(
+    let new_conversation_btn = bind_target(
         widget(
             Button::new("新对话")
                 .kind(ButtonKind::Subtle)
@@ -128,9 +129,11 @@ fn build_archived_composer_bar(
         )
         .on_cx(move |_, _: &Activate, cx| {
             let project_id = shell.active_project_id().get_untracked();
-            cx.dispatch_program_all(DesktopMessage::from(ShellMsg::NewTaskInProject(project_id)));
+            cx.dispatch_program_all(DesktopMessage::from(ShellMsg::NewConversationInProject(
+                project_id,
+            )));
         }),
-        target_ids::CONVERSATION_ARCHIVED_NEW_TASK,
+        target_ids::CONVERSATION_ARCHIVED_NEW_CONVERSATION,
     );
 
     let actions = widget(
@@ -139,7 +142,7 @@ fn build_archived_composer_bar(
             .align(AlignSpec::Center)
             .shrink(0.0),
     )
-    .children((unarchive_btn, new_task_btn));
+    .children((unarchive_btn, new_conversation_btn));
 
     let bar = widget(
         Stack::bar(0.0)
@@ -285,7 +288,7 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     ));
 
     let action_button = dynamic(
-        move || is_active_task_generating(store),
+        move || is_active_conversation_generating(store),
         move |generating| {
             if *generating {
                 bind_target(
@@ -451,13 +454,13 @@ fn model_chip_label(store: Store<WorkbenchStore>) -> String {
     let conv = store.conversation();
     let override_provider = conv
         .composer()
-        .task_provider_override()
+        .conversation_provider_override()
         .get()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let override_model = conv
         .composer()
-        .task_model_override()
+        .conversation_model_override()
         .get()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
@@ -489,7 +492,7 @@ fn model_trigger_label(store: Store<WorkbenchStore>) -> String {
     let conv = store.conversation();
     let has_override = conv
         .composer()
-        .task_model_override()
+        .conversation_model_override()
         .get()
         .is_some_and(|s| !s.trim().is_empty());
     let ready = settings.provider_ready().get();
@@ -497,7 +500,7 @@ fn model_trigger_label(store: Store<WorkbenchStore>) -> String {
         return model_chip_label(store);
     }
     let model = model_chip_label(store);
-    let effort = reasoning_effort_label_zh(&conv.composer().task_reasoning_effort().get());
+    let effort = reasoning_effort_label_zh(&conv.composer().conversation_reasoning_effort().get());
     format!("{model} · {effort}")
 }
 
@@ -766,7 +769,7 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                         })
                         .on_cx(move |_, _: &Activate, cx| {
                             cx.dispatch_program_all(DesktopMessage::from(
-                                ConversationMsg::SetTaskPermissionMode(key.to_owned()),
+                                ConversationMsg::SetConversationPermissionMode(key.to_owned()),
                             ));
                         }),
                     target,
@@ -788,7 +791,7 @@ fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                 })
                 .on_cx(move |_, _: &Activate, cx| {
                     cx.dispatch_program_all(DesktopMessage::from(
-                        ConversationMsg::SetTaskPermissionMode(String::from("bypass")),
+                        ConversationMsg::SetConversationPermissionMode(String::from("bypass")),
                     ));
                 }),
                 bypass_target,
@@ -823,12 +826,17 @@ fn build_reasoning_effort_slider_section(store: Store<WorkbenchStore>) -> impl I
         )
         .flex_shrink(0.0)
         .value(move || {
-            reasoning_effort_label_zh(&conv.composer().task_reasoning_effort().get()).to_owned()
+            reasoning_effort_label_zh(&conv.composer().conversation_reasoning_effort().get())
+                .to_owned()
         }),
     ));
 
-    let initial_step =
-        reasoning_effort_to_step(&conv.composer().task_reasoning_effort().get_untracked());
+    let initial_step = reasoning_effort_to_step(
+        &conv
+            .composer()
+            .conversation_reasoning_effort()
+            .get_untracked(),
+    );
     let ticks: Arc<[RangeTick]> = Arc::from([
         RangeTick::dot(0.0),
         RangeTick::dot(1.0),
@@ -850,8 +858,9 @@ fn build_reasoning_effort_slider_section(store: Store<WorkbenchStore>) -> impl I
         widget(slider_field)
             .bind(move |field| {
                 if field.dragging.is_none() {
-                    let step =
-                        reasoning_effort_to_step(&conv.composer().task_reasoning_effort().get());
+                    let step = reasoning_effort_to_step(
+                        &conv.composer().conversation_reasoning_effort().get(),
+                    );
                     if (field.value - step).abs() > f64::EPSILON {
                         field.value = step;
                     }
@@ -860,7 +869,7 @@ fn build_reasoning_effort_slider_section(store: Store<WorkbenchStore>) -> impl I
             .on_cx(|_, ev: &RangeChanged, cx| {
                 let effort = step_to_reasoning_effort(ev.value);
                 cx.dispatch_program_all(DesktopMessage::from(
-                    ConversationMsg::SetTaskReasoningEffort(effort.to_owned()),
+                    ConversationMsg::SetConversationReasoningEffort(effort.to_owned()),
                 ));
             }),
         target_ids::COMPOSER_REASONING_MENU,
@@ -892,7 +901,7 @@ fn build_reasoning_effort_slider_section(store: Store<WorkbenchStore>) -> impl I
                     btn
                 })
                 .bind(move |btn| {
-                    let active = conv.composer().task_reasoning_effort().get() == key;
+                    let active = conv.composer().conversation_reasoning_effort().get() == key;
                     btn.style.foreground = Some(if active {
                         SemanticColorRole::Text
                     } else {
@@ -909,7 +918,7 @@ fn build_reasoning_effort_slider_section(store: Store<WorkbenchStore>) -> impl I
                 })
                 .on_cx(move |_, _: &Activate, cx| {
                     cx.dispatch_program_all(DesktopMessage::from(
-                        ConversationMsg::SetTaskReasoningEffort(key.to_owned()),
+                        ConversationMsg::SetConversationReasoningEffort(key.to_owned()),
                     ));
                 }),
                 target,
@@ -996,8 +1005,8 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                 shell.providers_initialized().get(),
                 settings.providers().get(),
                 conv.composer().provider_models().get(),
-                conv.composer().task_provider_override().get(),
-                conv.composer().task_model_override().get(),
+                conv.composer().conversation_provider_override().get(),
+                conv.composer().conversation_model_override().get(),
             )
         },
         move |(
@@ -1099,7 +1108,7 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                                     })
                                     .on_cx(move |_, _: &Activate, cx| {
                                         cx.dispatch_program_all(DesktopMessage::from(
-                                            ConversationMsg::SetTaskModelOverride {
+                                            ConversationMsg::SetConversationModelOverride {
                                                 provider_id: Some(pid.clone()),
                                                 model: Some(model_msg.clone()),
                                             },
@@ -1163,13 +1172,13 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                                 )
                                 .on_cx(|_, _: &Activate, cx| {
                                     cx.dispatch_program_all(DesktopMessage::from(
-                                        ConversationMsg::SetTaskModelOverride {
+                                        ConversationMsg::SetConversationModelOverride {
                                             provider_id: None,
                                             model: None,
                                         },
                                     ));
                                 }),
-                                target_ids::COMPOSER_TASK_MODEL_CLEAR,
+                                target_ids::COMPOSER_CONVERSATION_MODEL_CLEAR,
                             ));
                         }
                         menu.add(bind_target(

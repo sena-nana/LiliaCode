@@ -35,8 +35,8 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
         .timeline()
         .timeline_entries()
         .keyed(|row| row.id.clone());
-    let _reset_scroll_on_task = watch_effect(move || {
-        let _ = shell.active_task_id().get();
+    let _reset_scroll_on_conversation = watch_effect(move || {
+        let _ = shell.active_conversation_id().get();
         at_bottom.set_if_changed(true);
     });
     let scroll_list_ref = list_ref.clone();

@@ -17,7 +17,7 @@ pub enum BrowserError {
     #[error(
         "human control is active for browser scope `{}:{}:{}`; explicit human resume required",
         scope.project_id,
-        scope.task_id,
+        scope.conversation_id,
         scope.tab_id
     )]
     HumanControlActive { scope: BrowserScope },
@@ -37,7 +37,7 @@ pub enum BrowserError {
     #[error(
         "browser scope `{}:{}:{}` is not open",
         scope.project_id,
-        scope.task_id,
+        scope.conversation_id,
         scope.tab_id
     )]
     ScopeNotFound { scope: BrowserScope },

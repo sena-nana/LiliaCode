@@ -12,9 +12,9 @@ use crate::store::{ChangeView, ReviewComment, SettingsSection, WorkbenchTab};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingConfirmAction {
     DeleteProject(String),
-    ArchiveAllProjectTasks(String),
-    ArchiveRunningTask(String),
-    DeleteTask(String),
+    ArchiveAllProjectConversations(String),
+    ArchiveRunningConversation(String),
+    DeleteConversation(String),
     GitDiscardFile(String),
     GitRevertHunk {
         path: String,
@@ -50,7 +50,7 @@ pub enum PendingConfirmAction {
     CleanupSubagentWorktree(String),
     DeleteUserPlugin(String),
     EndWorktree {
-        task_id: String,
+        conversation_id: String,
         end: WorktreeEnd,
         left: WorktreeLeft,
     },
@@ -101,7 +101,7 @@ pub enum WorkplaceMsg {
     OpenMerge,
     CloseMerge,
     MergeLoaded {
-        task_id: String,
+        conversation_id: String,
         result: Result<Box<lilia_harness::MergeOverview>, String>,
     },
     SetMergeTarget(crate::store::MergeTarget),
@@ -109,22 +109,22 @@ pub enum WorkplaceMsg {
     SetPullRequestTitle(String),
     ConfirmMerge,
     MergeDone {
-        task_id: String,
+        conversation_id: String,
         result: Result<MergeDone, String>,
     },
     CommitBeforeMerge,
     DraftConflictPrompt,
     EndWorktree {
-        task_id: String,
+        conversation_id: String,
         end: WorktreeEnd,
     },
     WorktreeChecked {
-        task_id: String,
+        conversation_id: String,
         end: WorktreeEnd,
         left: WorktreeLeft,
     },
     WorktreeRemoved {
-        task_id: String,
+        conversation_id: String,
         end: WorktreeEnd,
         /// The files and the branch were kept.
         left_behind: bool,
@@ -153,28 +153,28 @@ pub struct GitRefreshPayload {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskCheckpointInfo {
+pub struct ConversationCheckpointInfo {
     pub turn_id: String,
     pub files: Vec<String>,
 }
 
 #[derive(Debug)]
-pub struct TaskSelectionPayload {
+pub struct ConversationSelectionPayload {
     pub request_seq: u64,
     pub projects: Vec<lilia_harness::Project>,
-    pub tasks: Vec<lilia_harness::ProductConversation>,
+    pub conversations: Vec<lilia_harness::ProductConversation>,
     pub project_id: String,
-    pub task_id: String,
+    pub conversation_id: String,
     pub plan_mode: bool,
     pub permission_mode: String,
-    pub task_provider_override: Option<String>,
-    pub task_model_override: Option<String>,
-    pub task_reasoning_effort: String,
+    pub conversation_provider_override: Option<String>,
+    pub conversation_model_override: Option<String>,
+    pub conversation_reasoning_effort: String,
     pub messages: Vec<lilia_harness::AgentMessage>,
     pub trajectory: Option<lilia_harness::LiliaTrajectoryView>,
     pub subagents: Vec<lilia_harness::SubagentNode>,
     pub interactions: Vec<lilia_harness::InteractionRequest>,
-    pub checkpoints: Vec<TaskCheckpointInfo>,
+    pub checkpoints: Vec<ConversationCheckpointInfo>,
 }
 
 #[derive(Debug)]
@@ -195,8 +195,8 @@ pub struct ProvidersSyncPayload {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ArchivedTaskUndoItem {
-    pub task_id: String,
+pub struct ArchivedConversationUndoItem {
+    pub conversation_id: String,
     pub was_pinned: bool,
 }
 
@@ -224,18 +224,18 @@ pub enum ShellMsg {
     ResetDockLayout,
     ToggleSidebarSearch,
     SelectProject(String),
-    SelectTask(String),
+    SelectConversation(String),
     PickProjectFolder,
     OpenProjectFolder(String),
     FileDialogFailed,
-    NewTaskInProject(String),
-    TogglePinTask(String),
-    ToggleArchiveTask(String),
-    UndoArchiveTasks {
+    NewConversationInProject(String),
+    TogglePinConversation(String),
+    ToggleArchiveConversation(String),
+    UndoArchiveConversations {
         toast_id: StableNodeId,
-        items: Vec<ArchivedTaskUndoItem>,
+        items: Vec<ArchivedConversationUndoItem>,
     },
-    ToggleTaskSortMode,
+    ToggleConversationSortMode,
     SetCloseToTray(bool),
     ToggleCloseToTray,
     SetSidebarSearch(String),
@@ -249,7 +249,7 @@ pub enum ShellMsg {
     SetInspectorWidth(u32),
     ApplyLaunchRequest(lilia_platform::launcher::LaunchRequest),
     StartRenameProject(String),
-    StartRenameTask(String),
+    StartRenameConversation(String),
     CommitRename,
     CommitRenameWithDraft(String),
     CancelRename,
@@ -260,10 +260,10 @@ pub enum ShellMsg {
     TrayActivated,
     ProjectFolderOpened {
         result: Result<String, String>,
-        pending_new_task_title: Option<String>,
+        pending_new_conversation_title: Option<String>,
         pending_prompt: Option<String>,
     },
-    TaskSelectionLoaded(Box<TaskSelectionPayload>),
+    ConversationSelectionLoaded(Box<ConversationSelectionPayload>),
     ViewportResized {
         width: f32,
         height: f32,
@@ -274,8 +274,8 @@ pub enum ShellMsg {
     SystemAppearanceChanged(nana_ui_platform::SystemAppearance),
     TogglePinProject(String),
     ToggleArchiveProject(String),
-    MoveTaskToProject {
-        task_id: String,
+    MoveConversationToProject {
+        conversation_id: String,
         project_id: String,
     },
     SidebarMessageSearchCompleted {
@@ -287,8 +287,8 @@ pub enum ShellMsg {
         tag: Option<String>,
     },
     ApplyPendingCliPrompt(String),
-    DismissInterruptedTasksBanner,
-    ResumeInterruptedTask(String),
+    DismissInterruptedConversationsBanner,
+    ResumeInterruptedConversation(String),
     /// A conversation started or stopped working, possibly from the phone or an automation.
     RunStatesChanged,
     GlobalPendingRefreshed(Vec<crate::store::GlobalPendingInteractionRow>),
@@ -309,13 +309,13 @@ pub enum ShellMsg {
     SaveWorkspaceSettings,
     OpenProjectDirectory(String),
     CopyProjectPath(String),
-    ForkTask(String),
-    CopyTaskId(String),
-    ContinueTaskInProject {
-        task_id: String,
+    ForkConversation(String),
+    CopyConversationId(String),
+    ContinueConversationInProject {
+        conversation_id: String,
         project_id: String,
     },
-    OpenTaskInNewWindow(String),
+    OpenConversationInNewWindow(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,42 +338,42 @@ pub enum ConversationMsg {
     CancelQueuedPrompt(String),
     SteerQueuedPrompt(String),
     StreamReasoningDelta {
-        task_id: String,
+        conversation_id: String,
         delta: String,
     },
     StreamTextDelta {
-        task_id: String,
+        conversation_id: String,
         delta: String,
     },
     StreamStatusNote {
-        task_id: String,
+        conversation_id: String,
         note: String,
     },
     StreamToolCallStarted {
-        task_id: String,
+        conversation_id: String,
         call_id: String,
         tool_name: String,
         summary: String,
     },
     StreamToolCallFinished {
-        task_id: String,
+        conversation_id: String,
         call_id: String,
         ok: bool,
         detail: String,
     },
     TurnFinished {
-        task_id: String,
+        conversation_id: String,
         status_note: Option<String>,
         error: Option<String>,
         cancelled: bool,
         completed_cleanly: bool,
     },
     StopGeneration,
-    StopTaskGeneration(String),
+    StopConversationGeneration(String),
     TogglePlanMode,
     CompactActiveSession,
     CompactSessionCompleted {
-        task_id: String,
+        conversation_id: String,
         result: Result<lilia_harness::ContextCompactionReport, String>,
     },
     ForkActiveSession,
@@ -395,7 +395,7 @@ pub enum ConversationMsg {
     CloseCheckpointRestoreDialog,
     MarkCheckpointRestoreDialogClosed,
     CodeCheckpointPreviewLoaded {
-        task_id: String,
+        conversation_id: String,
         turn_id: String,
         reverted_turns: Vec<String>,
         files: Vec<String>,
@@ -403,7 +403,7 @@ pub enum ConversationMsg {
         error: Option<String>,
     },
     CodeCheckpointRestored {
-        task_id: String,
+        conversation_id: String,
         turn_id: String,
         rewind_conversation: bool,
         result: Result<(usize, usize), String>,
@@ -470,12 +470,12 @@ pub enum ConversationMsg {
     },
     StopAgentProcess(String),
     SetSessionCostLimit(Option<u64>),
-    SetTaskPermissionMode(String),
-    SetTaskModelOverride {
+    SetConversationPermissionMode(String),
+    SetConversationModelOverride {
         provider_id: Option<String>,
         model: Option<String>,
     },
-    SetTaskReasoningEffort(String),
+    SetConversationReasoningEffort(String),
     CopyMarkdownCode(String),
     OpenConversationSearch,
     CloseConversationSearch,
@@ -558,7 +558,7 @@ pub enum ConversationMsg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConversationMutationPolicy {
     ReadOnly,
-    RequiresWritableActiveTask,
+    RequiresWritableActiveConversation,
     SlashCommand,
 }
 
@@ -600,7 +600,7 @@ impl ConversationMsg {
             | Self::UseSkillInComposer(_)
             | Self::SkillPromptLoaded { .. }
             | Self::AttachmentsPrepared { .. } => {
-                ConversationMutationPolicy::RequiresWritableActiveTask
+                ConversationMutationPolicy::RequiresWritableActiveConversation
             }
             Self::ExecuteSlashCommand(_) => ConversationMutationPolicy::SlashCommand,
             Self::StreamReasoningDelta { .. }
@@ -610,7 +610,7 @@ impl ConversationMsg {
             | Self::StreamToolCallFinished { .. }
             | Self::TurnFinished { .. }
             | Self::StopGeneration
-            | Self::StopTaskGeneration(_)
+            | Self::StopConversationGeneration(_)
             | Self::CompactSessionCompleted { .. }
             | Self::ForkActiveSession
             | Self::TimelineToggleExpand(_)
@@ -624,9 +624,9 @@ impl ConversationMsg {
             | Self::CodeCheckpointRestored { .. }
             | Self::AddDurablePermissionRule { .. }
             | Self::RemoveDurablePermissionRule(_)
-            | Self::SetTaskPermissionMode(_)
-            | Self::SetTaskModelOverride { .. }
-            | Self::SetTaskReasoningEffort(_)
+            | Self::SetConversationPermissionMode(_)
+            | Self::SetConversationModelOverride { .. }
+            | Self::SetConversationReasoningEffort(_)
             | Self::SessionActivitySynced(_)
             | Self::SubagentApprovalsSynced(_)
             | Self::DecideSubagentApproval { .. }
@@ -689,7 +689,7 @@ pub enum CodingMsg {
     },
     RefreshConversationChanges,
     ConversationChangesLoaded {
-        task_id: String,
+        conversation_id: String,
         view: ChangeView,
         result: Result<ConversationChanges, String>,
         /// Current line of each comment by id; `None` when the line is gone.
@@ -1378,7 +1378,7 @@ pub enum SettingsMsg {
     ClearDraftAutomationTimezone,
     SetDraftAutomationPermissionMode(&'static str),
     SetDraftAutomationProject(String),
-    OpenAutomationRunTask(String),
+    OpenAutomationRunConversation(String),
     // Wave 2 desktop-settings additions
     EditPermissionRule(String),
     CancelEditPermissionRule,

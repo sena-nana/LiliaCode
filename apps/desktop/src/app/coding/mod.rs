@@ -72,12 +72,12 @@ impl LiliaDesktopApp {
                 self.refresh_conversation_changes(window_id, cx, context)
             }
             CodingMsg::ConversationChangesLoaded {
-                task_id,
+                conversation_id,
                 view,
                 result,
                 located,
             } => {
-                self.show_conversation_changes(window_id, &task_id, view, result, &located);
+                self.show_conversation_changes(window_id, &conversation_id, view, result, &located);
                 cx.flush_reactive()?;
                 Ok(())
             }
@@ -1923,11 +1923,13 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                let active_task = store.shell().active_task_id().get_untracked();
-                self.sync_subagents_and_domain(store, &active_task)?;
-                if !active_task.is_empty()
-                    && let Ok(parsed_task) = ConversationId::new(&active_task)
-                    && let Ok(view) = self.harness_read().task_trajectory(&parsed_task)
+                let active_conversation = store.shell().active_conversation_id().get_untracked();
+                self.sync_subagents_and_domain(store, &active_conversation)?;
+                if !active_conversation.is_empty()
+                    && let Ok(parsed_conversation) = ConversationId::new(&active_conversation)
+                    && let Ok(view) = self
+                        .harness_read()
+                        .conversation_trajectory(&parsed_conversation)
                 {
                     store
                         .tools()

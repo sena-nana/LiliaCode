@@ -156,7 +156,7 @@ pub(super) fn build_memory_editor_body(store: Store<WorkbenchStore>) -> AnyView 
                     ));
                 }),
             segmented_option("当前任务")
-                .disabled(move || shell.active_task_id().get().is_empty())
+                .disabled(move || shell.active_conversation_id().get().is_empty())
                 .selected(move || settings.draft_memory_scope().get() == "conversation")
                 .on_cx(|_, _: &SegmentedOptionChosen, cx| {
                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -927,12 +927,12 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                     .automation_runs()
                     .keyed(|run| run.run_id.clone())
                     .each(move |run| {
-                        let run_id_for_task = run.run_id().get_untracked();
-                        let run_id_for_btn = run_id_for_task.clone();
-                        let open_task_target = format!(
+                        let run_id_for_conversation = run.run_id().get_untracked();
+                        let run_id_for_btn = run_id_for_conversation.clone();
+                        let open_conversation_target = format!(
                             "{}{}",
-                            target_ids::SETTINGS_AUTOMATION_RUN_OPEN_TASK_PREFIX,
-                            run_id_for_task
+                            target_ids::SETTINGS_AUTOMATION_RUN_OPEN_CONVERSATION_PREFIX,
+                            run_id_for_conversation
                         );
                         widget(surface_item_card(SpacingStep::Xs)).children((
                             widget(settings_item_header()).children((
@@ -974,8 +974,8 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                             .foreground(Some(SemanticColorRole::Muted)),
                             when(
                                 move || {
-                                    settings.automation_run_tasks().with(|m| {
-                                        m.get(&run_id_for_task).is_some_and(|t| !t.is_empty())
+                                    settings.automation_run_conversations().with(|m| {
+                                        m.get(&run_id_for_conversation).is_some_and(|t| !t.is_empty())
                                     })
                                 },
                                 move || {
@@ -983,19 +983,19 @@ pub(super) fn build_automations_card(store: Store<WorkbenchStore>) -> impl IntoV
                                     widget(settings_row_actions_bar()).children(
                                         bind_target_dynamic(
                                             subtle_small_button("查看会话"),
-                                            open_task_target.clone(),
+                                            open_conversation_target.clone(),
                                         )
                                         .on_cx(
                                             move |_, _: &Activate, cx| {
-                                                if let Some(task_id) = settings
-                                                    .automation_run_tasks()
+                                                if let Some(conversation_id) = settings
+                                                    .automation_run_conversations()
                                                     .with(|m| m.get(&lookup_id).cloned())
-                                                    && !task_id.is_empty()
+                                                    && !conversation_id.is_empty()
                                                 {
                                                     cx.dispatch_program_all(
                                                         crate::messages::DesktopMessage::from(
-                                                            SettingsMsg::OpenAutomationRunTask(
-                                                                task_id,
+                                                            SettingsMsg::OpenAutomationRunConversation(
+                                                                conversation_id,
                                                             ),
                                                         ),
                                                     );

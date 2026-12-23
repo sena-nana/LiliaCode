@@ -73,5 +73,5 @@
 ## 5. 双层自动上下文压缩
 
 - **动态预算模型（`ContextBudgetPlan`）**：由 `resolve_model_limits` 解析出的 `(context_window, max_output_tokens)` 动态计算 `output_reserve`、`effective_input_budget`、`auto_compact_threshold`、`intra_turn_guard_threshold` 与 `tail_token_budget`，不再硬编码固定 `128k` 或单一比例。
-- **Layer 1（持久化换会话压缩）**：在回合启动前、`Stop` Hook 续跑前、以及溢出安全恢复路径统一经 `LiliaTaskBridge` 检查预测占用并触发 Durable 换会话压缩（生成 `sess-compact-*` 并迁移 checkpoint/skills，保留原始会话；已提交副作用的回合仅做总结续跑、不回滚重放）；尾部按 `tail_token_budget` 动态保留，支持单轮单条超大工具输出压缩，摘要输入预算随模型窗口自适应缩放。
+- **Layer 1（持久化换会话压缩）**：在回合启动前、`Stop` Hook 续跑前、以及溢出安全恢复路径统一经 `LiliaConversationBridge` 检查预测占用并触发 Durable 换会话压缩（生成 `sess-compact-*` 并迁移 checkpoint/skills，保留原始会话；已提交副作用的回合仅做总结续跑、不回滚重放）；尾部按 `tail_token_budget` 动态保留，支持单轮单条超大工具输出压缩，摘要输入预算随模型窗口自适应缩放。
 - **Layer 2（回合内非破坏微压缩）**：在 `DenialReasonRewritingAdapter` 请求发送前检查当前单步请求体积，仅当逼近 `intra_turn_guard_threshold` 时对更早步骤的大体积 `Tool` 正文做内存级紧凑裁剪（严格保留最近工具轮次、原始 `tool_call_id` 配对与完整持久历史），防止单回合多步工具执行中途溢出。

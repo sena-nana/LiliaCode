@@ -17,8 +17,8 @@ use lilia_plugin_coding::{
 use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::SqliteProductStore;
 
+use crate::conversation_bridge::is_default_conversation_title;
 use crate::runtime::project_workspace_sandbox_for_store;
-use crate::task_bridge::is_default_task_title;
 use crate::turn_summary::turn_summaries;
 use crate::{
     ChangeScope, CheckKind, CheckOutcome, ConversationRunState, HarnessError, LiliaAgentEngine,
@@ -444,7 +444,7 @@ impl LiliaHarnessRuntime {
         &self,
         conversation: &ConversationId,
     ) -> Result<bool, HarnessError> {
-        Ok(!self.task_messages(conversation)?.is_empty())
+        Ok(!self.conversation_messages(conversation)?.is_empty())
     }
 
     /// Creates the worktree planned for `conversation`, and fails when an existing one has
@@ -592,12 +592,12 @@ pub(crate) fn prepare_workspace(
     prompt: &str,
 ) -> Result<PreparedWorkspace, HarnessError> {
     hold_directory!(conversation);
-    let task = store.get_conversation(conversation)?;
+    let stored = store.get_conversation(conversation)?;
     let planned = load_workspace(store, conversation)?;
     let (branch, from) = match planned.clone() {
         ConversationWorkspace::ProjectDirectory => {
             return Ok(PreparedWorkspace {
-                directory: project_workspace_sandbox_for_store(store, &task.project_id)
+                directory: project_workspace_sandbox_for_store(store, &stored.project_id)
                     .ok()
                     .map(|sandbox| sandbox.root().to_path_buf()),
                 created: false,
@@ -612,13 +612,15 @@ pub(crate) fn prepare_workspace(
         ConversationWorkspace::PlannedWorktree { branch, from } => (branch, from),
         ConversationWorkspace::Unreadable => return Err(HarnessError::WorkspaceUnreadable),
     };
-    let sandbox = project_workspace_sandbox_for_store(store, &task.project_id)?;
+    let sandbox = project_workspace_sandbox_for_store(store, &stored.project_id)?;
     let branch = match branch {
         Some(branch) => branch,
-        None if is_default_task_title(&task.title) => suggest_branch_name(&sandbox, prompt)?,
-        None => suggest_branch_name(&sandbox, &task.title)?,
+        None if is_default_conversation_title(&stored.title) => {
+            suggest_branch_name(&sandbox, prompt)?
+        }
+        None => suggest_branch_name(&sandbox, &stored.title)?,
     };
-    let root = worktrees_dir(home, &task.project_id);
+    let root = worktrees_dir(home, &stored.project_id);
     let created = create_session_worktree(&sandbox, &root, &branch, from.as_deref())?;
     let workspace = ConversationWorkspace::Worktree(ConversationWorktree {
         path: created.path.display().to_string(),

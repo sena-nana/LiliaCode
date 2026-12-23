@@ -96,13 +96,13 @@ impl Drop for PersistWorker {
 }
 
 /// Owns the authoritative in-memory domain state for workspace layout
-/// preferences, task composer drafts, and queued prompts, decoupling
+/// preferences, conversation composer drafts, and queued prompts, decoupling
 /// persistence from window-scoped reactive `Store` signals.
 pub(crate) struct AppPersistence {
     home: PathBuf,
     layout_prefs: WorkspaceLayoutPrefs,
     layout_prefs_dirty: bool,
-    task_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
+    conversation_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     queued_prompts: HashMap<String, Vec<QueuedPromptItem>>,
     review_comments: HashMap<String, Vec<ReviewComment>>,
     drafts_dirty: bool,
@@ -119,7 +119,7 @@ impl AppPersistence {
             home,
             layout_prefs,
             layout_prefs_dirty: false,
-            task_drafts: drafts.task_drafts,
+            conversation_drafts: drafts.conversation_drafts,
             queued_prompts: drafts.queued_prompts,
             review_comments: drafts.review_comments,
             drafts_dirty: false,
@@ -132,7 +132,7 @@ impl AppPersistence {
     }
 
     /// Aligns the initial in-memory preferences with resolved startup selection
-    /// and migrated task metadata without marking disk state dirty.
+    /// and migrated conversation metadata without marking disk state dirty.
     pub(crate) fn sync_initial_layout_prefs(
         &mut self,
         initial: &WorkbenchStore,
@@ -143,7 +143,7 @@ impl AppPersistence {
             inspector_visible: initial.shell.inspector_visible,
             diff_split_layout: initial.shell.diff_split_layout,
             active_project_id: initial.shell.active_project_id.clone(),
-            active_task_id: initial.shell.active_task_id.clone(),
+            active_conversation_id: initial.shell.active_conversation_id.clone(),
             active_right_panel: initial.shell.active_right_panel.as_str().to_owned(),
             inspector_width_px: initial
                 .shell
@@ -157,7 +157,7 @@ impl AppPersistence {
                 initial.tools.terminal.right_terminal_dock_height_px,
             ),
             active_mode: initial.conversation.composer.active_mode.clone(),
-            task_sort_mode: initial.shell.task_sort_mode.clone(),
+            conversation_sort_mode: initial.shell.conversation_sort_mode.clone(),
             close_to_tray: initial.shell.close_to_tray,
             browser_allow_localhost,
         };
@@ -218,57 +218,60 @@ impl AppPersistence {
         self.layout_prefs_dirty = false;
     }
 
-    pub(crate) fn task_draft(&self, key: &str) -> Option<&(String, Vec<ComposerAttachmentRow>)> {
-        self.task_drafts.get(key)
+    pub(crate) fn conversation_draft(
+        &self,
+        key: &str,
+    ) -> Option<&(String, Vec<ComposerAttachmentRow>)> {
+        self.conversation_drafts.get(key)
     }
 
-    pub(crate) fn set_task_draft(
+    pub(crate) fn set_conversation_draft(
         &mut self,
         key: &str,
         prompt: String,
         attachments: Vec<ComposerAttachmentRow>,
     ) {
         if prompt.is_empty() && attachments.is_empty() {
-            if self.task_drafts.remove(key).is_some() {
+            if self.conversation_drafts.remove(key).is_some() {
                 self.drafts_dirty = true;
             }
             return;
         }
         let entry = (prompt, attachments);
-        if self.task_drafts.get(key) != Some(&entry) {
-            self.task_drafts.insert(key.to_owned(), entry);
+        if self.conversation_drafts.get(key) != Some(&entry) {
+            self.conversation_drafts.insert(key.to_owned(), entry);
             self.drafts_dirty = true;
         }
     }
 
-    pub(crate) fn set_task_draft_prompt(&mut self, key: &str, prompt: String) {
+    pub(crate) fn set_conversation_draft_prompt(&mut self, key: &str, prompt: String) {
         let attachments = self
-            .task_drafts
+            .conversation_drafts
             .get(key)
             .map(|(_, atts)| atts.clone())
             .unwrap_or_default();
-        self.set_task_draft(key, prompt, attachments);
+        self.set_conversation_draft(key, prompt, attachments);
     }
 
-    pub(crate) fn set_task_draft_attachments(
+    pub(crate) fn set_conversation_draft_attachments(
         &mut self,
         key: &str,
         attachments: Vec<ComposerAttachmentRow>,
     ) {
         let prompt = self
-            .task_drafts
+            .conversation_drafts
             .get(key)
             .map(|(text, _)| text.clone())
             .unwrap_or_default();
-        self.set_task_draft(key, prompt, attachments);
+        self.set_conversation_draft(key, prompt, attachments);
     }
 
-    pub(crate) fn has_task_draft(&self, key: &str) -> bool {
-        self.task_drafts.contains_key(key)
+    pub(crate) fn has_conversation_draft(&self, key: &str) -> bool {
+        self.conversation_drafts.contains_key(key)
     }
 
-    pub(crate) fn remove_task_draft(&mut self, key: &str) -> bool {
-        let removed = self.task_drafts.remove(key).is_some();
+    pub(crate) fn remove_conversation_draft(&mut self, key: &str) -> bool {
+        let removed = self.conversation_drafts.remove(key).is_some();
         if removed {
             self.drafts_dirty = true;
         }
@@ -284,25 +287,30 @@ impl AppPersistence {
         &mut self.queued_prompts
     }
 
-    pub(crate) fn review_comments(&self, task_id: &str) -> Vec<ReviewComment> {
+    pub(crate) fn review_comments(&self, conversation_id: &str) -> Vec<ReviewComment> {
         self.review_comments
-            .get(task_id)
+            .get(conversation_id)
             .cloned()
             .unwrap_or_default()
     }
 
-    pub(crate) fn set_review_comments(&mut self, task_id: &str, comments: Vec<ReviewComment>) {
+    pub(crate) fn set_review_comments(
+        &mut self,
+        conversation_id: &str,
+        comments: Vec<ReviewComment>,
+    ) {
         if comments.is_empty() {
-            self.review_comments.remove(task_id);
+            self.review_comments.remove(conversation_id);
         } else {
-            self.review_comments.insert(task_id.to_owned(), comments);
+            self.review_comments
+                .insert(conversation_id.to_owned(), comments);
         }
         self.drafts_dirty = true;
     }
 
     fn drafts_state(&self) -> PersistedDraftsState {
         PersistedDraftsState {
-            task_drafts: self.task_drafts.clone(),
+            conversation_drafts: self.conversation_drafts.clone(),
             queued_prompts: self.queued_prompts.clone(),
             review_comments: self.review_comments.clone(),
         }

@@ -14,7 +14,7 @@ use lilia_harness::{
     LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaProfileSpec, LiliaProviderConfig,
     SubAgentRunStatus, SubagentExecutionMode, SubagentSpawnRequest, SubagentTaskSpec,
     TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE,
-    TaskAccessState, TaskReadOnlyReason, is_mutating_tool_blocked_in_plan_mode,
+    ConversationAccessState, ConversationReadOnlyReason, is_mutating_tool_blocked_in_plan_mode,
 };
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
 use mutsuki_agent_contracts::{AgentRunStatus, CredentialRef};
@@ -249,18 +249,18 @@ fn p2_code_checkpoint_records_first_touch_across_write_and_patch_and_restores_at
     let project = runtime
         .create_project("CheckpointProj", Some(&ws_str))
         .expect("create project");
-    let task = runtime
-        .create_task(Some(&project.id), "Checkpoint rewind test")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Checkpoint rewind test")
         .expect("create task");
     runtime
-        .allow_tool_for_session(&task.id, "workspace.write_file")
+        .allow_tool_for_session(&conversation.id, "workspace.write_file")
         .expect("allow write_file");
     runtime
-        .allow_tool_for_session(&task.id, "coding.apply_patch")
+        .allow_tool_for_session(&conversation.id, "coding.apply_patch")
         .expect("allow apply_patch");
 
     let run = runtime
-        .run_task_prompt(&task.id, "Bump version and create file")
+        .run_conversation_prompt(&conversation.id, "Bump version and create file")
         .expect("run turn");
     assert_eq!(run.status, AgentRunStatus::Completed);
     server.join().expect("mock server");
@@ -274,7 +274,7 @@ fn p2_code_checkpoint_records_first_touch_across_write_and_patch_and_restores_at
 
     // Checkpoints must be queryable via both runtime & turn_executor
     let ckpts = runtime
-        .list_task_checkpoints(&task.id)
+        .list_conversation_checkpoints(&conversation.id)
         .expect("list checkpoints");
     assert_eq!(ckpts.len(), 1);
     assert_eq!(ckpts[0].files, vec!["src/app.rs", "src/created.rs"]);
@@ -285,18 +285,18 @@ fn p2_code_checkpoint_records_first_touch_across_write_and_patch_and_restores_at
         .switch_mode(LiliaMode::Standard)
         .expect("switch mode");
     let _ = runtime
-        .ensure_task_session(&task.id)
+        .ensure_conversation_session(&conversation.id)
         .expect("rebind session");
     let executor = runtime.turn_executor();
     let ckpts_after_rebind = executor
-        .list_task_checkpoints(&task.id)
+        .list_conversation_checkpoints(&conversation.id)
         .expect("list after rebind");
     assert_eq!(ckpts_after_rebind.len(), 1);
     assert_eq!(ckpts_after_rebind[0].turn_id, turn_id);
 
     // Restore via LiliaTurnExecutor: must rewind src/app.rs to v0 (not v1!) and remove src/created.rs
     let restored = executor
-        .restore_task_checkpoint(&task.id, &turn_id)
+        .restore_conversation_checkpoint(&conversation.id, &turn_id)
         .expect("restore checkpoint");
     assert_eq!(restored.turn_id, turn_id);
     assert_eq!(restored.restored_files, vec!["src/app.rs"]);
@@ -501,13 +501,13 @@ fn p2_parallel_writing_subagents_isolate_in_git_worktrees_without_racing_main_wo
     let project = runtime
         .create_project("WorktreeProj", Some(&repo_str))
         .expect("create project");
-    let task = runtime
-        .create_task(Some(&project.id), "Parallel worktree subagents")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Parallel worktree subagents")
         .expect("create task");
 
     let result = runtime
         .spawn_subagent(
-            &task.id,
+            &conversation.id,
             SubagentSpawnRequest {
                 mode: SubagentExecutionMode::Parallel,
                 prompt: None,
@@ -690,15 +690,15 @@ fn p2_aborted_worktree_subagent_cleans_up_isolated_worktree() {
     let project = runtime
         .create_project("AbortWorktreeProj", Some(&repo_str))
         .expect("create project");
-    let task = runtime
-        .create_task(Some(&project.id), "Abort worktree test")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Abort worktree test")
         .expect("create task");
 
     let executor = runtime.turn_executor();
-    let task_id_bg = task.id.clone();
+    let conversation_id_bg = conversation.id.clone();
     let handle = thread::spawn(move || {
         executor.spawn_subagent(
-            &task_id_bg,
+            &conversation_id_bg,
             SubagentSpawnRequest {
                 mode: SubagentExecutionMode::AgentAsTool,
                 prompt: Some("SLOW_ABORT_WORKTREE".into()),
@@ -717,7 +717,9 @@ fn p2_aborted_worktree_subagent_cleans_up_isolated_worktree() {
     }
     assert!(reached.load(Ordering::SeqCst), "child reached mock server");
 
-    let nodes = runtime.task_subagents(&task.id).expect("subagents");
+    let nodes = runtime
+        .conversation_subagents(&conversation.id)
+        .expect("subagents");
     let running = nodes
         .iter()
         .find(|n| {
@@ -735,7 +737,7 @@ fn p2_aborted_worktree_subagent_cleans_up_isolated_worktree() {
 
     assert!(
         runtime
-            .abort_subagent(&task.id, &sub_id)
+            .abort_subagent(&conversation.id, &sub_id)
             .expect("abort subagent")
     );
     release.store(true, Ordering::SeqCst);
@@ -913,7 +915,7 @@ fn p2_workspace_file_ops_mcp_allowlist_browser_and_remote_hmac() {
 }
 
 #[test]
-fn archived_task_blocks_prompt_edit_regenerate_and_compact_but_allows_fork_and_restore() {
+fn archived_conversation_blocks_prompt_edit_regenerate_and_compact_but_allows_fork_and_restore() {
     let home = tempfile::tempdir().expect("temp home");
     let workspace = tempfile::tempdir().expect("temp workspace");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
@@ -957,71 +959,77 @@ fn archived_task_blocks_prompt_edit_regenerate_and_compact_but_allows_fork_and_r
     let project = runtime
         .create_project("Archive Guard Proj", Some(workspace.path().to_str().unwrap()))
         .expect("create project");
-    let task = runtime
-        .create_task(Some(&project.id), "Guarded Task")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Guarded Task")
         .expect("create task");
 
     let first = runtime
-        .run_task_prompt(&task.id, "First active turn")
+        .run_conversation_prompt(&conversation.id, "First active turn")
         .expect("active task prompt succeeds");
     assert_eq!(first.status, AgentRunStatus::Completed);
 
     runtime
         .product_store()
-        .set_conversation_archived(&task.id, true)
+        .set_conversation_archived(&conversation.id, true)
         .expect("archive task");
 
     assert!(
         runtime
-            .run_task_prompt(&task.id, "Should be rejected while archived")
+            .run_conversation_prompt(&conversation.id, "Should be rejected while archived")
             .is_err(),
         "run_task_prompt must reject archived tasks"
     );
     assert!(
         runtime
             .turn_executor()
-            .prepare_regenerate_session(&task.id, Some(0))
+            .prepare_regenerate_session(&conversation.id, Some(0))
             .is_err(),
         "prepare_regenerate_session must reject archived tasks"
     );
     assert!(
         runtime
             .turn_executor()
-            .prepare_edit_session(&task.id, 0, "Edited while archived")
+            .prepare_edit_session(&conversation.id, 0, "Edited while archived")
             .is_err(),
         "prepare_edit_session must reject archived tasks"
     );
     assert!(
-        runtime.compact_task_session(&task.id).is_err(),
+        runtime
+            .compact_conversation_session(&conversation.id)
+            .is_err(),
         "compact_task_session must reject archived tasks"
     );
     assert!(
-        runtime.set_task_plan_mode(&task.id, true).is_err(),
+        runtime
+            .set_conversation_plan_mode(&conversation.id, true)
+            .is_err(),
         "set_task_plan_mode must reject archived tasks"
     );
     assert!(
         runtime
             .turn_executor()
-            .restore_task_checkpoint(&task.id, "turn-1")
+            .restore_conversation_checkpoint(&conversation.id, "turn-1")
             .is_err(),
         "restore_task_checkpoint must reject archived tasks"
     );
     assert_eq!(
-        runtime.task_access_state(&task.id).expect("access state"),
-        TaskAccessState::ReadOnly(TaskReadOnlyReason::TaskArchived)
+        runtime
+            .conversation_access_state(&conversation.id)
+            .expect("access state"),
+        ConversationAccessState::ReadOnly(ConversationReadOnlyReason::ConversationArchived)
     );
 
     let forked = runtime
-        .fork_task(&task.id, None)
+        .fork_conversation(&conversation.id, None)
         .expect("forking an archived task must still succeed");
     assert!(!forked.archived, "forked task must be active (unarchived)");
 
     runtime
         .product_store()
-        .set_conversation_archived(&task.id, false)
+        .set_conversation_archived(&conversation.id, false)
         .expect("unarchive task");
     let resumed = runtime
-        .run_task_prompt(&task.id, "Resumed after unarchive")
+        .run_conversation_prompt(&conversation.id, "Resumed after unarchive")
         .expect("unarchived task prompt must succeed again");
     assert_eq!(resumed.status, AgentRunStatus::Completed);
 
@@ -1036,12 +1044,15 @@ fn archived_task_blocks_prompt_edit_regenerate_and_compact_but_allows_fork_and_r
         .upsert_project(&archived_project)
         .expect("archive project");
     assert_eq!(
-        runtime.task_access_state(&task.id).expect("project archived state"),
-        TaskAccessState::ReadOnly(TaskReadOnlyReason::ProjectArchived)
+        runtime.conversation_access_state(&conversation.id).expect("project archived state"),
+        ConversationAccessState::ReadOnly(ConversationReadOnlyReason::ProjectArchived)
     );
     assert!(
         runtime
-            .run_task_prompt(&task.id, "Should be rejected while parent project archived")
+            .run_conversation_prompt(
+                &conversation.id,
+                "Should be rejected while parent project archived"
+            )
             .is_err(),
         "run_task_prompt must reject tasks under archived project"
     );
@@ -1053,7 +1064,7 @@ fn archived_task_blocks_prompt_edit_regenerate_and_compact_but_allows_fork_and_r
         .upsert_project(&archived_project)
         .expect("unarchive project");
     let after_project_restore = runtime
-        .run_task_prompt(&task.id, "Resumed after project unarchive")
+        .run_conversation_prompt(&conversation.id, "Resumed after project unarchive")
         .expect("prompt must succeed after unarchiving project");
     assert_eq!(after_project_restore.status, AgentRunStatus::Completed);
 

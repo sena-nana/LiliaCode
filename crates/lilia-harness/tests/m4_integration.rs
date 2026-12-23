@@ -287,11 +287,11 @@ fn m4_code_mode_runs_ptc_parallel_filter_project_and_rejects_unapproved_or_recur
     let project = runtime
         .create_project("PtcProject", Some(&workspace.display().to_string()))
         .expect("create project");
-    let task = runtime
-        .create_task(Some(&project.id), "Run PTC program")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Run PTC program")
         .expect("create task");
     let result = runtime
-        .run_task_prompt(&task.id, "Index and filter alpha symbols via PTC")
+        .run_conversation_prompt(&conversation.id, "Index and filter alpha symbols via PTC")
         .expect("run task prompt");
     assert_eq!(result.status, AgentRunStatus::Completed);
     assert!(

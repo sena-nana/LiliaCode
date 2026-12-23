@@ -90,7 +90,7 @@ pub struct McpElicitationRow {
     pub message: String,
     pub schema_preview: String,
     pub fields: Vec<McpElicitationFieldRow>,
-    pub target_task_id: String,
+    pub target_conversation_id: String,
     pub received_at_ms: u64,
 }
 
@@ -653,7 +653,7 @@ pub struct SettingsStore {
     pub automations: Vec<AutomationItemRow>,
     pub automation_runs: Vec<AutomationRunRow>,
     pub automation_schedules: BTreeMap<String, String>,
-    pub automation_run_tasks: BTreeMap<String, String>,
+    pub automation_run_conversations: BTreeMap<String, String>,
     pub running_automation_id: String,
     pub draft_editing_automation_id: String,
     pub draft_automation_name: String,
@@ -855,7 +855,7 @@ impl SettingsStore {
             automations: Vec::new(),
             automation_runs: Vec::new(),
             automation_schedules: BTreeMap::new(),
-            automation_run_tasks: BTreeMap::new(),
+            automation_run_conversations: BTreeMap::new(),
             running_automation_id: String::new(),
             draft_editing_automation_id: String::new(),
             draft_automation_name: String::new(),

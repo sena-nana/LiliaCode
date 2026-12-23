@@ -12,11 +12,11 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_task = store.shell().active_task_id().get_untracked();
-        if active_task.is_empty() {
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
+        if active_conversation.is_empty() {
             return Ok(());
         }
-        if Self::is_task_generating(store, &active_task) {
+        if Self::is_conversation_generating(store, &active_conversation) {
             self.show_toast(
                 store,
                 "warning",
@@ -28,7 +28,7 @@ impl LiliaDesktopApp {
         }
         let fallback_files = self
             .composer
-            .active_task_checkpoints
+            .active_conversation_checkpoints
             .iter()
             .find(|cp| cp.turn_id == turn_id)
             .map(|cp| cp.files.clone())
@@ -62,15 +62,18 @@ impl LiliaDesktopApp {
         }
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             let harness = self.harness_arc();
-            let task_id_owned = active_task.clone();
+            let conversation_id_owned = active_conversation.clone();
             let turn_id_owned = turn_id.to_owned();
             std::thread::spawn(move || {
-                let res =
-                    preview_task_checkpoint_via_harness(&harness, &task_id_owned, &turn_id_owned);
+                let res = preview_conversation_checkpoint_via_harness(
+                    &harness,
+                    &conversation_id_owned,
+                    &turn_id_owned,
+                );
                 let msg = match res {
                     Ok((reverted_turns, files, diff_summary)) => {
                         ConversationMsg::CodeCheckpointPreviewLoaded {
-                            task_id: task_id_owned,
+                            conversation_id: conversation_id_owned,
                             turn_id: turn_id_owned,
                             reverted_turns,
                             files,
@@ -79,7 +82,7 @@ impl LiliaDesktopApp {
                         }
                     }
                     Err(err) => ConversationMsg::CodeCheckpointPreviewLoaded {
-                        task_id: task_id_owned,
+                        conversation_id: conversation_id_owned,
                         turn_id: turn_id_owned,
                         reverted_turns: Vec::new(),
                         files: Vec::new(),
@@ -92,12 +95,12 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let harness = self.harness_arc();
-        match preview_task_checkpoint_via_harness(&harness, &active_task, turn_id) {
+        match preview_conversation_checkpoint_via_harness(&harness, &active_conversation, turn_id) {
             Ok((reverted_turns, files, diff_summary)) => self
                 .handle_code_checkpoint_preview_loaded(
                     window_id,
                     cx,
-                    &active_task,
+                    &active_conversation,
                     turn_id,
                     reverted_turns,
                     files,
@@ -107,7 +110,7 @@ impl LiliaDesktopApp {
             Err(err) => self.handle_code_checkpoint_preview_loaded(
                 window_id,
                 cx,
-                &active_task,
+                &active_conversation,
                 turn_id,
                 Vec::new(),
                 Vec::new(),
@@ -122,7 +125,7 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        task_id: &str,
+        conversation_id: &str,
         turn_id: &str,
         reverted_turns: Vec<String>,
         files: Vec<String>,
@@ -133,7 +136,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if store.shell().active_task_id().get_untracked() != task_id
+        if store.shell().active_conversation_id().get_untracked() != conversation_id
             || store
                 .conversation()
                 .overlays()
@@ -212,24 +215,24 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_task = store.shell().active_task_id().get_untracked();
-        if active_task.is_empty() {
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
+        if active_conversation.is_empty() {
             return Ok(());
         }
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             let harness = self.harness_arc();
-            let task_id_owned = active_task.clone();
+            let conversation_id_owned = active_conversation.clone();
             let turn_id_owned = turn_id.to_owned();
             std::thread::spawn(move || {
-                let res = restore_task_checkpoint_via_harness(
+                let res = restore_conversation_checkpoint_via_harness(
                     &harness,
-                    &task_id_owned,
+                    &conversation_id_owned,
                     &turn_id_owned,
                     rewind_conversation,
                 );
                 dispatch_ctx.dispatch(
                     ConversationMsg::CodeCheckpointRestored {
-                        task_id: task_id_owned,
+                        conversation_id: conversation_id_owned,
                         turn_id: turn_id_owned,
                         rewind_conversation,
                         result: res,
@@ -240,9 +243,9 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let harness = self.harness_arc();
-        let res = restore_task_checkpoint_via_harness(
+        let res = restore_conversation_checkpoint_via_harness(
             &harness,
-            &active_task,
+            &active_conversation,
             turn_id,
             rewind_conversation,
         );
@@ -250,7 +253,7 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             context,
-            &active_task,
+            &active_conversation,
             turn_id,
             rewind_conversation,
             res,
@@ -263,7 +266,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
-        task_id: &str,
+        conversation_id: &str,
         _turn_id: &str,
         rewind_conversation: bool,
         result: Result<(usize, usize), String>,
@@ -287,7 +290,7 @@ impl LiliaDesktopApp {
                     self.sync_store_from_harness(
                         store,
                         (!active_project.is_empty()).then_some(active_project.as_str()),
-                        Some(task_id),
+                        Some(conversation_id),
                         None,
                     )?;
                 }
@@ -679,8 +682,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if task_id.is_empty() {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if conversation_id.is_empty() {
             self.show_toast(store, "warning", "当前没有可导出的会话");
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
@@ -699,10 +702,10 @@ impl LiliaDesktopApp {
         }
         let title = store
             .shell()
-            .tasks()
+            .conversations()
             .get_untracked()
             .into_iter()
-            .find(|t| t.id == task_id)
+            .find(|t| t.id == conversation_id)
             .map(|t| t.title)
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| String::from("LiliaCode 对话"));
@@ -719,7 +722,7 @@ impl LiliaDesktopApp {
             .collect();
         let slug = safe_slug.trim_matches('-');
         let file_name = if slug.is_empty() {
-            format!("conversation-{task_id}.md")
+            format!("conversation-{conversation_id}.md")
         } else {
             format!("{slug}.md")
         };
@@ -877,15 +880,16 @@ pub(super) fn decode_image_thumbnail_rgba8(
     Ok((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
-pub(super) fn preview_task_checkpoint_via_harness(
+pub(super) fn preview_conversation_checkpoint_via_harness(
     harness: &std::sync::Arc<std::sync::RwLock<lilia_harness::LiliaHarnessRuntime>>,
-    task_id: &str,
+    conversation_id: &str,
     turn_id: &str,
 ) -> Result<(Vec<String>, Vec<String>, String), String> {
-    let parsed_task = ConversationId::new(task_id).map_err(|err| err.to_string())?;
+    let parsed_conversation =
+        ConversationId::new(conversation_id).map_err(|err| err.to_string())?;
     let guard = harness.read().unwrap_or_else(|e| e.into_inner());
     let preview = guard
-        .preview_task_checkpoint_restore(&parsed_task, turn_id)
+        .preview_conversation_checkpoint_restore(&parsed_conversation, turn_id)
         .map_err(|err| err.to_string())?;
     let mut files = Vec::new();
     let mut diff_chunks = Vec::new();
@@ -907,16 +911,21 @@ pub(super) fn preview_task_checkpoint_via_harness(
     Ok((preview.reverted_turns, files, diff_summary))
 }
 
-pub(super) fn restore_task_checkpoint_via_harness(
+pub(super) fn restore_conversation_checkpoint_via_harness(
     harness: &std::sync::Arc<std::sync::RwLock<lilia_harness::LiliaHarnessRuntime>>,
-    task_id: &str,
+    conversation_id: &str,
     turn_id: &str,
     rewind_conversation: bool,
 ) -> Result<(usize, usize), String> {
-    let parsed_task = ConversationId::new(task_id).map_err(|err| err.to_string())?;
+    let parsed_conversation =
+        ConversationId::new(conversation_id).map_err(|err| err.to_string())?;
     let guard = harness.read().unwrap_or_else(|e| e.into_inner());
     let outcome = guard
-        .restore_task_checkpoint_with_options(&parsed_task, turn_id, rewind_conversation)
+        .restore_conversation_checkpoint_with_options(
+            &parsed_conversation,
+            turn_id,
+            rewind_conversation,
+        )
         .map_err(|err| err.to_string())?;
     Ok((outcome.restored_files.len(), outcome.removed_files.len()))
 }

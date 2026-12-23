@@ -18,7 +18,7 @@ use nana_ui::{ButtonKind, Icon as BuiltinIcon};
 
 use super::{SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX};
 use crate::actions::{
-    ACTION_NEW_TASK, ACTION_TAB_SETTINGS, action_id_for_tab, label_with_shortcut,
+    ACTION_NEW_CONVERSATION, ACTION_TAB_SETTINGS, action_id_for_tab, label_with_shortcut,
 };
 use crate::messages::{DesktopMessage, ShellMsg};
 use crate::store::{
@@ -85,7 +85,7 @@ pub(super) fn build_title_leading(
         cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleSidebar));
     });
 
-    let titlebar_new_task = when(
+    let titlebar_new_conversation = when(
         move || {
             !shell_store.sidebar_visible().get()
                 && shell_store.active_tab().get() != WorkbenchTab::Settings
@@ -96,14 +96,14 @@ pub(super) fn build_title_leading(
                     IconButton::new(BuiltinIcon::MessageSquarePlus, "新建会话")
                         .kind(ButtonKind::Ghost)
                         .size(ControlSize::Small)
-                        .with_tooltip(label_with_shortcut("新建会话", ACTION_NEW_TASK)),
+                        .with_tooltip(label_with_shortcut("新建会话", ACTION_NEW_CONVERSATION)),
                 )
                 .on_cx(|_, _: &Activate, cx| {
                     cx.dispatch_program_all(DesktopMessage::from(ShellMsg::DispatchAction(
-                        ActionId::new(ACTION_NEW_TASK),
+                        ActionId::new(ACTION_NEW_CONVERSATION),
                     )));
                 }),
-                target_ids::TITLEBAR_NEW_TASK,
+                target_ids::TITLEBAR_NEW_CONVERSATION,
             )
         },
     );
@@ -181,7 +181,7 @@ pub(super) fn build_title_leading(
     })
     .children((
         sidebar_toggle,
-        titlebar_new_task,
+        titlebar_new_conversation,
         titlebar_settings,
         titlebar_settings_back,
     ));
@@ -293,14 +293,14 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                         )
                         .with(move |menu| {
                             for row in rows {
-                                let tid = row.task_id.clone();
+                                let tid = row.conversation_id.clone();
                                 let label = if row.count > 1 {
                                     format!(
                                         "{} · {} ({})",
-                                        row.task_title, row.kind_label, row.count
+                                        row.conversation_title, row.kind_label, row.count
                                     )
                                 } else {
-                                    format!("{} · {}", row.task_title, row.kind_label)
+                                    format!("{} · {}", row.conversation_title, row.kind_label)
                                 };
                                 menu.add(
                                     widget(
@@ -309,7 +309,7 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                                     .on_cx(
                                         move |_, _: &Activate, cx| {
                                             cx.dispatch_program_all(DesktopMessage::from(
-                                                ShellMsg::SelectTask(tid.clone()),
+                                                ShellMsg::SelectConversation(tid.clone()),
                                             ));
                                         },
                                     ),

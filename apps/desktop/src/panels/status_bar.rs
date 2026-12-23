@@ -414,14 +414,14 @@ fn build_context_ring_popover(store: Store<WorkbenchStore>) -> impl IntoView {
             let compact_item = bind_target(
                 widget(ActionMenuItem::new("压缩上下文").leading(tabler::PACKAGE))
                     .disabled(move || {
-                        let active_task = shell.active_task_id().get();
-                        let generating = !active_task.is_empty()
+                        let active_conversation = shell.active_conversation_id().get();
+                        let generating = !active_conversation.is_empty()
                             && conv
                                 .live()
-                                .generating_task_ids()
+                                .generating_conversation_ids()
                                 .get()
                                 .iter()
-                                .any(|id| id == &active_task);
+                                .any(|id| id == &active_conversation);
                         generating || conv.timeline().timeline_entries().is_empty()
                     })
                     .on_cx(|_, _: &Activate, cx| {

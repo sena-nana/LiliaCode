@@ -298,15 +298,15 @@ pub fn attach_checkpoints_to_timeline(
     }
 }
 
-pub fn timeline_entries_for_task(
-    task_id: &ConversationId,
+pub fn timeline_entries_for_conversation(
+    conversation_id: &ConversationId,
     agent_session: &AgentSessionRef,
     messages: &[AgentMessage],
     trajectory: Option<&LiliaTrajectoryView>,
     expanded_ids: &HashSet<String>,
 ) -> Vec<TimelineEntryRow> {
     let events =
-        project_trajectory_to_timeline_events(task_id, agent_session, messages, trajectory);
+        project_trajectory_to_timeline_events(conversation_id, agent_session, messages, trajectory);
     timeline_entries_from_projection_events(&events, expanded_ids)
 }
 
@@ -315,9 +315,15 @@ pub fn timeline_entries_from_harness(
     trajectory: Option<&LiliaTrajectoryView>,
     expanded_ids: &HashSet<String>,
 ) -> Vec<TimelineEntryRow> {
-    let task_id = ConversationId::new("timeline-view").expect("static valid task id");
+    let conversation_id = ConversationId::new("timeline-view").expect("static valid task id");
     let session_ref = AgentSessionRef::new("timeline-session").expect("static valid session ref");
-    timeline_entries_for_task(&task_id, &session_ref, messages, trajectory, expanded_ids)
+    timeline_entries_for_conversation(
+        &conversation_id,
+        &session_ref,
+        messages,
+        trajectory,
+        expanded_ids,
+    )
 }
 
 fn timeline_entry_from_projection_event(

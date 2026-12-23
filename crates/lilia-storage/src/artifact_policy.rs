@@ -100,14 +100,14 @@ pub fn evaluate_artifact(
     }
 }
 
-/// Apply pin / expire decisions for one task against a projection repository.
-pub fn apply_retention_for_task(
+/// Apply pin / expire decisions for one conversation against a projection repository.
+pub fn apply_retention_for_conversation(
     store: &dyn TimelineProjectionRepository,
-    task_id: &ConversationId,
+    conversation_id: &ConversationId,
     now_ms: u64,
     policy: &ArtifactRetentionPolicy,
 ) -> ProductResult<Vec<ArtifactPolicyDecision>> {
-    let artifacts = store.list_artifacts_for_task(task_id);
+    let artifacts = store.list_artifacts_for_conversation(conversation_id);
     let mut decisions = Vec::new();
     for mut artifact in artifacts {
         let decision = evaluate_artifact(&artifact, now_ms, None, policy);
@@ -140,7 +140,7 @@ mod tests {
     fn sample(status: &str) -> ArtifactProjection {
         ArtifactProjection {
             id: "sess:art".into(),
-            task_id: ConversationId::new("task-art").unwrap(),
+            conversation_id: ConversationId::new("task-art").unwrap(),
             agent_session: AgentSessionRef::new("sess").unwrap(),
             sequence: 1,
             turn_id: None,
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn ttl_expires_unpinned() {
         let store = InMemoryTimelineProjectionStore::new();
-        let task = ConversationId::new("task-art").unwrap();
+        let conversation = ConversationId::new("task-art").unwrap();
         store
             .apply(TimelineProjectionCommand::UpsertArtifact {
                 artifact: sample(ARTIFACT_STATUS_AVAILABLE),
@@ -182,11 +182,12 @@ mod tests {
             default_ttl_ms: 10,
             ..Default::default()
         };
-        let decisions = apply_retention_for_task(&store, &task, 100, &policy).unwrap();
+        let decisions =
+            apply_retention_for_conversation(&store, &conversation, 100, &policy).unwrap();
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].next_status, ARTIFACT_STATUS_EXPIRED);
         assert_eq!(
-            store.list_artifacts_for_task(&task)[0].status,
+            store.list_artifacts_for_conversation(&conversation)[0].status,
             ARTIFACT_STATUS_EXPIRED
         );
     }

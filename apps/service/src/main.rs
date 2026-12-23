@@ -35,16 +35,16 @@ struct ServeOptions {
 enum ServiceCommand {
     Status,
     ListProjects,
-    ListTasks,
+    ListConversations,
     ListProviders,
     InspectRuntime,
     ListPlugins,
     ValidatePlugin { plugin_id: String },
     CreateProject { name: String, root: String },
-    CreateTask { project_id: String, title: String },
-    Trajectory { task_id: String },
+    CreateConversation { project_id: String, title: String },
+    Trajectory { conversation_id: String },
     GitStatus { project_id: String },
-    Subagents { task_id: String },
+    Subagents { conversation_id: String },
     BrowserStatus,
     RemoteStatus,
     ImportLegacy { path: PathBuf, dry_run: bool },
@@ -90,7 +90,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, Box<dyn std::error::Error>>
                 index += 1;
             }
             "--list-tasks" => {
-                set_command(&mut command, ServiceCommand::ListTasks)?;
+                set_command(&mut command, ServiceCommand::ListConversations)?;
                 index += 1;
             }
             "--list-providers" => {
@@ -136,16 +136,16 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, Box<dyn std::error::Error>>
                     .clone();
                 set_command(
                     &mut command,
-                    ServiceCommand::CreateTask { project_id, title },
+                    ServiceCommand::CreateConversation { project_id, title },
                 )?;
                 index += 3;
             }
             "--trajectory" => {
-                let task_id = args
+                let conversation_id = args
                     .get(index + 1)
                     .ok_or("missing <task_id> for --trajectory <task_id>")?
                     .clone();
-                set_command(&mut command, ServiceCommand::Trajectory { task_id })?;
+                set_command(&mut command, ServiceCommand::Trajectory { conversation_id })?;
                 index += 2;
             }
             "--git-status" => {
@@ -157,11 +157,11 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, Box<dyn std::error::Error>>
                 index += 2;
             }
             "--subagents" => {
-                let task_id = args
+                let conversation_id = args
                     .get(index + 1)
                     .ok_or("missing <task_id> for --subagents <task_id>")?
                     .clone();
-                set_command(&mut command, ServiceCommand::Subagents { task_id })?;
+                set_command(&mut command, ServiceCommand::Subagents { conversation_id })?;
                 index += 2;
             }
             "--browser-status" => {
@@ -377,7 +377,7 @@ fn publish_automation_run_event(
     };
     bridge.publish_event(
         "automation.run",
-        run.task_id.clone(),
+        run.conversation_id.clone(),
         None,
         json!({
             "workflowId": run.automation_id,
@@ -572,12 +572,12 @@ fn execute_cli(
         ServiceCommand::ListProjects => {
             json!({ "projects": open_reader()?.list_projects()? })
         }
-        ServiceCommand::ListTasks => {
-            let tasks = open_reader()?.list_tasks()?;
+        ServiceCommand::ListConversations => {
+            let conversations = open_reader()?.list_conversations()?;
             json!({
-                "tasks": tasks
+                "tasks": conversations
                     .iter()
-                    .map(|task| task_json(&task.conversation, task.status))
+                    .map(|conversation| conversation_json(&conversation.conversation, conversation.status))
                     .collect::<Vec<_>>(),
             })
         }
@@ -590,9 +590,9 @@ fn execute_cli(
         ServiceCommand::ValidatePlugin { plugin_id } => {
             serde_json::to_value(open_reader()?.validate_user_plugin(&plugin_id)?)?
         }
-        ServiceCommand::Trajectory { task_id } => {
-            trajectory_json(&open_reader()?.task_trajectory(&ConversationId::new(&task_id)?)?)
-        }
+        ServiceCommand::Trajectory { conversation_id } => trajectory_json(
+            &open_reader()?.conversation_trajectory(&ConversationId::new(&conversation_id)?)?,
+        ),
         ServiceCommand::GitStatus { project_id } => {
             let project_id = ProjectId::new(&project_id)?;
             let status = open_reader()?.workspace_git_status(&project_id)?;
@@ -605,11 +605,11 @@ fn execute_cli(
                 "untracked": status.untracked,
             })
         }
-        ServiceCommand::Subagents { task_id } => {
-            let task_id = ConversationId::new(&task_id)?;
+        ServiceCommand::Subagents { conversation_id } => {
+            let conversation_id = ConversationId::new(&conversation_id)?;
             json!({
-                "task_id": task_id.as_str(),
-                "subagents": open_reader()?.task_subagents(&task_id)?,
+                "task_id": conversation_id.as_str(),
+                "subagents": open_reader()?.conversation_subagents(&conversation_id)?,
             })
         }
         ServiceCommand::BrowserStatus => {
@@ -657,11 +657,11 @@ fn execute_cli(
         ServiceCommand::CreateProject { name, root } => {
             json!({ "project": LiliaHomeEditor::open(&acquire_writer()?)?.create_project(&name, Some(&root))? })
         }
-        ServiceCommand::CreateTask { project_id, title } => {
+        ServiceCommand::CreateConversation { project_id, title } => {
             let project_id = ProjectId::new(&project_id)?;
-            let task = LiliaHomeEditor::open(&acquire_writer()?)?
-                .create_task(Some(&project_id), &title)?;
-            json!({ "task": task_json(&task, "draft") })
+            let conversation = LiliaHomeEditor::open(&acquire_writer()?)?
+                .create_conversation(Some(&project_id), &title)?;
+            json!({ "task": conversation_json(&conversation, "draft") })
         }
         ServiceCommand::Serve(options) => {
             let shutdown = install_ctrl_c_shutdown_flag();
@@ -682,8 +682,8 @@ fn execute_cli(
 }
 
 /// Scripts read conversations in the shape they had when each one was also a task.
-fn task_json(conversation: &ProductConversation, status: &str) -> Value {
-    let mut task = json!({
+fn conversation_json(conversation: &ProductConversation, status: &str) -> Value {
+    let mut value = json!({
         "id": conversation.id,
         "projectId": conversation.project_id,
         "title": conversation.title,
@@ -708,9 +708,9 @@ fn task_json(conversation: &ProductConversation, status: &str) -> Value {
         "legacySource": conversation.legacy_source,
     });
     if let Some(at) = conversation.interrupted_at {
-        task["interruptedAt"] = at.into();
+        value["interruptedAt"] = at.into();
     }
-    task
+    value
 }
 
 fn trajectory_json(view: &LiliaTrajectoryView) -> Value {
@@ -811,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_creates_lists_projects_tasks_and_reports_status_across_reopen() {
+    fn cli_creates_lists_projects_conversations_and_reports_status_across_reopen() {
         let home = tempfile::tempdir().expect("temp home");
         let workspace = tempfile::tempdir().expect("temp workspace");
         let workspace_str = workspace.path().display().to_string();
@@ -845,23 +845,23 @@ mod tests {
         assert_eq!(projects.len(), 2);
         assert!(projects.iter().any(|p| p["id"] == project_id));
 
-        let created_task = execute_cli(
+        let created_conversation = execute_cli(
             &argv(&["--create-task", &project_id, "Wire M1 harness"]),
             LiliaDataPaths::from_home(home.path()),
         )
         .expect("create task");
-        let task_id = created_task["task"]["id"]
+        let conversation_id = created_conversation["task"]["id"]
             .as_str()
             .expect("task id")
             .to_owned();
-        assert_eq!(created_task["task"]["title"], "Wire M1 harness");
+        assert_eq!(created_conversation["task"]["title"], "Wire M1 harness");
         // Scripts read these keys.
-        let created_at = created_task["task"]["createdAt"].clone();
+        let created_at = created_conversation["task"]["createdAt"].clone();
         assert!(created_at.is_i64());
         assert_eq!(
-            created_task["task"],
+            created_conversation["task"],
             json!({
-                "id": task_id,
+                "id": conversation_id,
                 "projectId": project_id,
                 "title": "Wire M1 harness",
                 "description": null,
@@ -885,16 +885,18 @@ mod tests {
                 "legacySource": null,
             })
         );
-        assert_eq!(created_task["task"]["projectId"], project_id);
+        assert_eq!(created_conversation["task"]["projectId"], project_id);
 
-        let listed_tasks = execute_cli(
+        let listed_conversations = execute_cli(
             &argv(&["--list-tasks"]),
             LiliaDataPaths::from_home(home.path()),
         )
         .expect("list tasks");
-        let tasks = listed_tasks["tasks"].as_array().expect("tasks array");
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0]["id"], task_id);
+        let conversations = listed_conversations["tasks"]
+            .as_array()
+            .expect("tasks array");
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0]["id"], conversation_id);
 
         let status = execute_cli(
             &argv(&["--mode", "creator", "--status"]),
@@ -908,7 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_trajectory_returns_structured_json_for_persisted_task() {
+    fn cli_trajectory_returns_structured_json_for_persisted_conversation() {
         let home = tempfile::tempdir().expect("temp home");
         let workspace = tempfile::tempdir().expect("temp workspace");
         let workspace_str = workspace.path().display().to_string();
@@ -920,15 +922,15 @@ mod tests {
         .expect("create project");
         let project_id = project["project"]["id"].as_str().unwrap().to_owned();
 
-        let task = execute_cli(
+        let conversation = execute_cli(
             &argv(&["--create-task", &project_id, "Inspect trajectory"]),
             LiliaDataPaths::from_home(home.path()),
         )
         .expect("create task");
-        let task_id = task["task"]["id"].as_str().unwrap().to_owned();
+        let conversation_id = conversation["task"]["id"].as_str().unwrap().to_owned();
 
         let trajectory = execute_cli(
-            &argv(&["--trajectory", &task_id]),
+            &argv(&["--trajectory", &conversation_id]),
             LiliaDataPaths::from_home(home.path()),
         )
         .expect("trajectory");
@@ -1027,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_git_status_and_subagents_return_real_project_and_task_json() {
+    fn cli_git_status_and_subagents_return_real_project_and_conversation_json() {
         let home = tempfile::tempdir().expect("temp home");
         let workspace = tempfile::tempdir().expect("temp workspace");
         run_git(workspace.path(), &["init"]);
@@ -1063,18 +1065,19 @@ mod tests {
         assert_eq!(git_status["unstaged"], json!(["README.md"]));
         assert_eq!(git_status["untracked"], json!(["notes.txt"]));
 
-        let created_task = execute_cli(
+        let created_conversation = execute_cli(
             &argv(&["--create-task", &project_id, "Check subagents"]),
             paths.clone(),
         )
         .expect("create task");
-        let task_id = created_task["task"]["id"]
+        let conversation_id = created_conversation["task"]["id"]
             .as_str()
             .expect("task id")
             .to_owned();
 
-        let subagents = execute_cli(&argv(&["--subagents", &task_id]), paths).expect("subagents");
-        assert_eq!(subagents["task_id"], task_id);
+        let subagents =
+            execute_cli(&argv(&["--subagents", &conversation_id]), paths).expect("subagents");
+        assert_eq!(subagents["task_id"], conversation_id);
         assert_eq!(
             subagents["subagents"].as_array().expect("subagents").len(),
             0
@@ -1237,9 +1240,13 @@ mod tests {
         assert_eq!(run_arr.len(), 1);
         assert_eq!(run_arr[0]["status"], json!("completed"));
 
-        let listed_tasks = execute_cli(&argv(&["--list-tasks"]), paths).expect("list tasks");
-        assert_eq!(listed_tasks["tasks"].as_array().unwrap().len(), 1);
-        assert_eq!(listed_tasks["tasks"][0]["title"], json!("Legacy Task"));
+        let listed_conversations =
+            execute_cli(&argv(&["--list-tasks"]), paths).expect("list tasks");
+        assert_eq!(listed_conversations["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            listed_conversations["tasks"][0]["title"],
+            json!("Legacy Task")
+        );
 
         // 3. Source legacy DB bytes are untouched.
         assert_eq!(std::fs::read(&legacy_path).unwrap(), original_bytes);
@@ -1360,7 +1367,7 @@ mod tests {
                 prompt: "Report daemon health".into(),
                 interval_secs: 1,
                 project_id: None,
-                task_id: None,
+                conversation_id: None,
                 enabled: true,
                 ..Default::default()
             })
@@ -1569,10 +1576,12 @@ mod tests {
         let project = desktop
             .create_project("Held", Some(&home.path().display().to_string()))
             .expect("project");
-        let task = desktop
-            .create_task(Some(&project.id), "Running")
+        let conversation = desktop
+            .create_conversation(Some(&project.id), "Running")
             .expect("task");
-        let session = desktop.ensure_task_session(&task.id).expect("session");
+        let session = desktop
+            .ensure_conversation_session(&conversation.id)
+            .expect("session");
         // A real runtime would treat this turn as cut off by a crash.
         desktop
             .engine()
@@ -1599,9 +1608,9 @@ mod tests {
             vec!["--list-providers"],
             vec!["--list-plugins"],
             vec!["--validate-plugin", "missing"],
-            vec!["--trajectory", task.id.as_str()],
+            vec!["--trajectory", conversation.id.as_str()],
             vec!["--git-status", project.id.as_str()],
-            vec!["--subagents", task.id.as_str()],
+            vec!["--subagents", conversation.id.as_str()],
             vec!["--browser-status"],
             vec!["--remote-status"],
             vec!["--migration-runs"],
@@ -1613,8 +1622,8 @@ mod tests {
         }
         let status = execute_cli(&argv(&["--status"]), paths.clone()).expect("status");
         assert_eq!(status["task_count"], 1);
-        let tasks = execute_cli(&argv(&["--list-tasks"]), paths.clone()).expect("tasks");
-        assert_eq!(tasks["tasks"][0]["status"], "running");
+        let conversations = execute_cli(&argv(&["--list-tasks"]), paths.clone()).expect("tasks");
+        assert_eq!(conversations["tasks"][0]["status"], "running");
 
         // Each waits for the desktop to quit before it gives up, so they run side by side.
         std::thread::scope(|scope| {
@@ -1642,7 +1651,7 @@ mod tests {
     }
 
     #[test]
-    fn creating_projects_and_tasks_does_not_start_mcp_servers() {
+    fn creating_projects_and_conversations_does_not_start_mcp_servers() {
         let home = tempfile::tempdir().expect("temp home");
         let paths = LiliaDataPaths::from_home(home.path());
         let server = std::net::TcpListener::bind("127.0.0.1:0").expect("silent server");
@@ -1755,7 +1764,7 @@ mod tests {
         let completed_run = lilia_harness::AutomationRunRecord {
             run_id: "run-1".to_owned(),
             automation_id: "auto-1".to_owned(),
-            task_id: None,
+            conversation_id: None,
             status: ProductWorkflowRunStatus::Completed,
             run_status: lilia_harness::automation_service::AutomationRunStatus::Completed,
             started_at_ms: 1,
@@ -1772,7 +1781,7 @@ mod tests {
         let approval_run = lilia_harness::AutomationRunRecord {
             run_id: "run-2".to_owned(),
             automation_id: "auto-1".to_owned(),
-            task_id: None,
+            conversation_id: None,
             status: ProductWorkflowRunStatus::Waiting,
             run_status: lilia_harness::automation_service::AutomationRunStatus::WaitingApproval,
             started_at_ms: 3,

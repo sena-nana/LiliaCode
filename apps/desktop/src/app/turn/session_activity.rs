@@ -37,16 +37,16 @@ fn process_title(info: &ProcessInfo) -> String {
 
 pub(in crate::app) fn collect_session_activity(
     harness: &LiliaHarnessRuntime,
-    task_id: &ConversationId,
+    conversation_id: &ConversationId,
 ) -> SessionActivity {
     let processes = harness.agent_processes();
     SessionActivity {
-        task_id: task_id.as_str().to_owned(),
-        todos: harness.task_todos(task_id),
+        conversation_id: conversation_id.as_str().to_owned(),
+        todos: harness.conversation_todos(conversation_id),
         processes: processes
             .list_all()
             .into_iter()
-            .filter(|info| info.session_id.as_deref() == Some(task_id.as_str()))
+            .filter(|info| info.session_id.as_deref() == Some(conversation_id.as_str()))
             .map(|info| AgentProcessRow {
                 output: processes
                     .tail_output(&info.process_id, PROCESS_OUTPUT_TAIL_BYTES)
@@ -114,8 +114,8 @@ fn collect_subagent_approvals(
         .filter_map(|pending| {
             Some(SubagentApprovalRow {
                 id: pending.id,
-                task_id: harness
-                    .task_id_for_session(&pending.parent_session_id)?
+                conversation_id: harness
+                    .conversation_id_for_session(&pending.parent_session_id)?
                     .as_str()
                     .to_owned(),
                 tool: pending.request.tool,
@@ -131,7 +131,7 @@ pub(in crate::app) fn watch_session_activity(
     queue: &SubagentApprovalQueue,
     watched: &std::sync::Mutex<BTreeSet<String>>,
     context: &RuntimeProgramContext<DesktopMessage>,
-    task_id: &ConversationId,
+    conversation_id: &ConversationId,
     turn_ended: &AtomicBool,
 ) {
     // Only the process watch outlives the turn, and one per session is enough.
@@ -146,7 +146,7 @@ pub(in crate::app) fn watch_session_activity(
         };
         let snapshot = shared.try_read().ok().map(|guard| {
             (
-                collect_session_activity(&guard, task_id),
+                collect_session_activity(&guard, conversation_id),
                 collect_subagent_approvals(&guard, queue),
             )
         });
@@ -166,9 +166,9 @@ pub(in crate::app) fn watch_session_activity(
                     break;
                 }
                 if !holds_watch {
-                    holds_watch = watched
-                        .lock()
-                        .is_ok_and(|mut tasks| tasks.insert(task_id.as_str().to_owned()));
+                    holds_watch = watched.lock().is_ok_and(|mut conversations| {
+                        conversations.insert(conversation_id.as_str().to_owned())
+                    });
                     if !holds_watch {
                         return;
                     }
@@ -181,28 +181,32 @@ pub(in crate::app) fn watch_session_activity(
             TURN_POLL_INTERVAL
         });
     }
-    if holds_watch && let Ok(mut tasks) = watched.lock() {
-        tasks.remove(task_id.as_str());
+    if holds_watch && let Ok(mut conversations) = watched.lock() {
+        conversations.remove(conversation_id.as_str());
     }
 }
 
 impl LiliaDesktopApp {
-    /// Loads the session-scoped choices and agent state of `task_id` into the store.
-    pub(in crate::app) fn sync_session_state(&self, store: Store<WorkbenchStore>, task_id: &str) {
+    /// Loads the session-scoped choices and agent state of `conversation_id` into the store.
+    pub(in crate::app) fn sync_session_state(
+        &self,
+        store: Store<WorkbenchStore>,
+        conversation_id: &str,
+    ) {
         let session = store.conversation().session();
-        let parsed = ConversationId::new(task_id)
+        let parsed = ConversationId::new(conversation_id)
             .ok()
-            .filter(|_| !task_id.is_empty());
+            .filter(|_| !conversation_id.is_empty());
         let (mode, cost_limit, activity, results) = match &parsed {
-            Some(task) => {
+            Some(conversation) => {
                 let guard = self.harness_read();
                 (
                     guard
-                        .task_mode_override(task)
+                        .conversation_mode_override(conversation)
                         .map(|mode| mode.as_str().to_owned()),
-                    guard.task_cost_limit_usd(task),
-                    collect_session_activity(&guard, task),
-                    load_turn_results(&guard, task),
+                    guard.conversation_cost_limit_usd(conversation),
+                    collect_session_activity(&guard, conversation),
+                    load_turn_results(&guard, conversation),
                 )
             }
             None => (None, None, SessionActivity::default(), TurnResults::new()),
@@ -241,7 +245,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = window.store;
-        if store.shell().active_task_id().get_untracked() == activity.task_id {
+        if store.shell().active_conversation_id().get_untracked() == activity.conversation_id {
             Self::apply_activity(store, activity);
             cx.flush_reactive()?;
         }
@@ -270,7 +274,7 @@ impl LiliaDesktopApp {
         approvals.set(rows);
         if let Some(row) = added {
             let message = format!("子代理请求使用 `{}`", row.tool);
-            if store.shell().active_task_id().get_untracked() != row.task_id {
+            if store.shell().active_conversation_id().get_untracked() != row.conversation_id {
                 self.show_toast(store, "warning", message.clone());
                 self.sync_window_toast(window_id, cx)?;
             }
@@ -304,9 +308,10 @@ impl LiliaDesktopApp {
         };
         let row = rows.remove(index);
         if choice == SubagentApprovalChoice::AllowForSession {
-            let task = ConversationId::new(&row.task_id).map_err(HarnessError::from)?;
+            let conversation =
+                ConversationId::new(&row.conversation_id).map_err(HarnessError::from)?;
             self.harness_read()
-                .allow_tool_for_session(&task, &row.tool)?;
+                .allow_tool_for_session(&conversation, &row.tool)?;
         }
         let decision = match choice {
             SubagentApprovalChoice::Deny => PermissionDecisionKind::Rejected,
@@ -336,8 +341,8 @@ impl LiliaDesktopApp {
         self.harness_read()
             .agent_processes()
             .stop_process(process_id);
-        let task_id = store.shell().active_task_id().get_untracked();
-        self.sync_session_state(store, &task_id);
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        self.sync_session_state(store, &conversation_id);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -352,14 +357,16 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = window.store;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if task_id.is_empty() {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if conversation_id.is_empty() {
             return Ok(());
         }
-        let task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
-        self.harness_read()
-            .set_task_cost_limit_usd(&task, cents.map(|cents| cents as f64 / 100.0))?;
-        self.sync_session_state(store, &task_id);
+        let conversation = ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
+        self.harness_read().set_conversation_cost_limit_usd(
+            &conversation,
+            cents.map(|cents| cents as f64 / 100.0),
+        )?;
+        self.sync_session_state(store, &conversation_id);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -367,16 +374,16 @@ impl LiliaDesktopApp {
     /// Switches the open session, or the app-wide default while no session is open.
     pub(in crate::app) fn switch_session_mode(
         &self,
-        task_id: &str,
+        conversation_id: &str,
         mode: LiliaMode,
     ) -> Result<(), DesktopError> {
-        if task_id.is_empty() {
+        if conversation_id.is_empty() {
             self.harness_write().switch_mode(mode)?;
             return Ok(());
         }
-        let task = ConversationId::new(task_id).map_err(HarnessError::from)?;
+        let conversation = ConversationId::new(conversation_id).map_err(HarnessError::from)?;
         self.harness_read()
-            .set_task_mode_override(&task, Some(mode))?;
+            .set_conversation_mode_override(&conversation, Some(mode))?;
         Ok(())
     }
 }

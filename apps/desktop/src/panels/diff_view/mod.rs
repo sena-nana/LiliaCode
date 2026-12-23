@@ -69,7 +69,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
     };
     let toolbar = widget(panel_toolbar("代码变更工具栏")).children((
         when(
-            move || on_changes_tab() && !store.shell().active_task_id().get().is_empty(),
+            move || on_changes_tab() && !store.shell().active_conversation_id().get().is_empty(),
             move || {
                 compact_single_line_segmented("变更范围").children((
                     scope_option(

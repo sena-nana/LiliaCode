@@ -96,7 +96,7 @@ pub struct BrowserScope {
     pub project_id: ProjectId,
     #[serde(alias = "conversationId")]
     #[serde(rename = "taskId")]
-    pub task_id: ConversationId,
+    pub conversation_id: ConversationId,
     pub tab_id: String,
 }
 

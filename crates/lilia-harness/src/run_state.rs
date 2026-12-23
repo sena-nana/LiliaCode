@@ -97,64 +97,76 @@ impl ConversationRunStates {
         *lock(&self.listener) = listener;
     }
 
-    pub fn state(&self, task_id: &ConversationId) -> ConversationRunState {
-        self.known_state(task_id).unwrap_or_default()
+    pub fn state(&self, conversation_id: &ConversationId) -> ConversationRunState {
+        self.known_state(conversation_id).unwrap_or_default()
     }
 
     /// Whether no turn of the conversation is known. An imported one is unknown until it is opened.
-    pub fn is_unused(&self, task_id: &ConversationId) -> bool {
-        self.known_state(task_id).is_none()
+    pub fn is_unused(&self, conversation_id: &ConversationId) -> bool {
+        self.known_state(conversation_id).is_none()
     }
 
     /// Runs `change` unless the conversation was used. No turn is marked as
     /// running in the meantime, but one may already be preparing its prompt.
     pub(crate) fn while_unused<T>(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         change: impl FnOnce() -> T,
     ) -> Option<T> {
         let entries = lock(&self.entries);
-        let unused = entries.get(task_id).and_then(Entry::state).is_none();
+        let unused = entries
+            .get(conversation_id)
+            .and_then(Entry::state)
+            .is_none();
         unused.then(change)
     }
 
-    fn known_state(&self, task_id: &ConversationId) -> Option<ConversationRunState> {
-        lock(&self.entries).get(task_id).and_then(Entry::state)
+    fn known_state(&self, conversation_id: &ConversationId) -> Option<ConversationRunState> {
+        lock(&self.entries)
+            .get(conversation_id)
+            .and_then(Entry::state)
     }
 
-    pub(crate) fn reported_status(&self, task: &ProductConversation) -> &'static str {
-        reported_status(self.known_state(&task.id).or_else(|| imported_state(task)))
+    pub(crate) fn reported_status(&self, conversation: &ProductConversation) -> &'static str {
+        reported_status(
+            self.known_state(&conversation.id)
+                .or_else(|| imported_state(conversation)),
+        )
     }
 
     /// Sets the state of a conversation no run is working on. A log that ends inside a turn is one
     /// that was cut off, so it settles as idle.
-    pub(crate) fn settle(&self, task_id: &ConversationId, state: Option<ConversationRunState>) {
+    pub(crate) fn settle(
+        &self,
+        conversation_id: &ConversationId,
+        state: Option<ConversationRunState>,
+    ) {
         let state = state.map(|state| match state {
             ConversationRunState::Running => ConversationRunState::Idle,
             state => state,
         });
-        self.change(task_id, |entry| entry.settled = state);
+        self.change(conversation_id, |entry| entry.settled = state);
     }
 
-    pub(crate) fn forget(&self, task_id: &ConversationId) {
-        lock(&self.entries).remove(task_id);
+    pub(crate) fn forget(&self, conversation_id: &ConversationId) {
+        lock(&self.entries).remove(conversation_id);
     }
 
     /// Marks the conversation as running until the returned value is finished or dropped. Runs can
     /// nest: a resumed turn may start another one.
-    pub(crate) fn start(self: &Arc<Self>, task_id: &ConversationId) -> ActiveRun {
-        self.change(task_id, |entry| entry.active_runs += 1);
+    pub(crate) fn start(self: &Arc<Self>, conversation_id: &ConversationId) -> ActiveRun {
+        self.change(conversation_id, |entry| entry.active_runs += 1);
         ActiveRun {
             states: Arc::clone(self),
-            task_id: task_id.clone(),
+            conversation_id: conversation_id.clone(),
             outcome: ConversationRunState::Failed,
         }
     }
 
-    fn change(&self, task_id: &ConversationId, change: impl FnOnce(&mut Entry)) {
+    fn change(&self, conversation_id: &ConversationId, change: impl FnOnce(&mut Entry)) {
         let changed = {
             let mut entries = lock(&self.entries);
-            let entry = entries.entry(task_id.clone()).or_default();
+            let entry = entries.entry(conversation_id.clone()).or_default();
             let before = entry.state();
             change(entry);
             before != entry.state()
@@ -167,8 +179,9 @@ impl ConversationRunStates {
 }
 
 /// Imported conversations have messages but no session until they are opened.
-pub(crate) fn imported_state(task: &ProductConversation) -> Option<ConversationRunState> {
-    task.legacy_source
+pub(crate) fn imported_state(conversation: &ProductConversation) -> Option<ConversationRunState> {
+    conversation
+        .legacy_source
         .is_some()
         .then_some(ConversationRunState::Idle)
 }
@@ -176,7 +189,7 @@ pub(crate) fn imported_state(task: &ProductConversation) -> Option<ConversationR
 /// Settles as failed when dropped unfinished, so a panicking turn does not look like a running one.
 pub(crate) struct ActiveRun {
     states: Arc<ConversationRunStates>,
-    task_id: ConversationId,
+    conversation_id: ConversationId,
     outcome: ConversationRunState,
 }
 
@@ -189,7 +202,7 @@ impl ActiveRun {
 impl Drop for ActiveRun {
     fn drop(&mut self) {
         let outcome = self.outcome;
-        self.states.change(&self.task_id, |entry| {
+        self.states.change(&self.conversation_id, |entry| {
             entry.active_runs = entry.active_runs.saturating_sub(1);
             entry.settled = Some(outcome);
         });

@@ -308,13 +308,13 @@ pub fn build_browser_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .keyed(|tab| tab.key.clone())
                         .each(move |tab| {
                             let project_id = tab.project_id().get_untracked();
-                            let task_id = tab.task_id().get_untracked();
+                            let conversation_id = tab.conversation_id().get_untracked();
                             let tab_id = tab.tab_id().get_untracked();
                             let tab_key = tab.key().get_untracked();
                             let select_key = tab_key.clone();
                             let active_check_key = tab_key;
                             let target_tab_id = tab_id.clone();
-                            let close_scope = parse_scope(&project_id, &task_id, &tab_id);
+                            let close_scope = parse_scope(&project_id, &conversation_id, &tab_id);
                             let init_title = {
                                 let t = tab.title().get_untracked();
                                 if t.trim().is_empty() {
@@ -545,13 +545,17 @@ pub(super) fn active_browser_scope(store: Store<WorkbenchStore>) -> Option<Brows
         .iter()
         .find(|t| t.key == active_key)
         .or_else(|| tabs.first())?;
-    parse_scope(&tab.project_id, &tab.task_id, &tab.tab_id)
+    parse_scope(&tab.project_id, &tab.conversation_id, &tab.tab_id)
 }
 
-pub(super) fn parse_scope(project_id: &str, task_id: &str, tab_id: &str) -> Option<BrowserScope> {
+pub(super) fn parse_scope(
+    project_id: &str,
+    conversation_id: &str,
+    tab_id: &str,
+) -> Option<BrowserScope> {
     Some(BrowserScope {
         project_id: ProjectId::new(project_id).ok()?,
-        task_id: ConversationId::new(task_id).ok()?,
+        conversation_id: ConversationId::new(conversation_id).ok()?,
         tab_id: tab_id.to_owned(),
     })
 }

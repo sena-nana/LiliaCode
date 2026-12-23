@@ -81,7 +81,7 @@ fn comments_survive_a_restart_and_reach_the_agent_with_their_place() {
     let root = workspace.path();
     let adapter = ScriptedAdapter::new(vec![text("完成")]);
     let mut desk = Desk::open(home.path(), root, &adapter);
-    let task = desk.conversation(
+    let conversation = desk.conversation(
         &adapter,
         "comments",
         &[("src/a.rs", "one\nTWO\nthree\nFOUR\n")],
@@ -99,9 +99,9 @@ fn comments_survive_a_restart_and_reach_the_agent_with_their_place() {
     let changes = desk.store().tools().changes();
     changes.draft_body().set("还没写完".into());
     let other = desk.conversation(&adapter, "other", &[("src/b.rs", "B\n")]);
-    assert_ne!(other, task);
+    assert_ne!(other, conversation);
     assert_eq!(changes.editing().get_untracked(), None);
-    desk.show(&task);
+    desk.show(&conversation);
     assert!(changes.editing().get_untracked().is_some());
     assert_eq!(changes.draft_body().get_untracked(), "还没写完");
     drop(desk);
@@ -109,7 +109,7 @@ fn comments_survive_a_restart_and_reach_the_agent_with_their_place() {
     // One line moves down, the other is gone.
     std::fs::write(root.join("src/a.rs"), "zero\none\nTWO\nthree\nfive\n").unwrap();
     let mut desk = Desk::open(home.path(), root, &adapter);
-    desk.show(&task);
+    desk.show(&conversation);
     let places: Vec<(u32, bool)> = desk.comments().iter().map(|c| (c.line, c.moved)).collect();
     assert_eq!(places, [(3, false), (4, true)]);
 
@@ -141,7 +141,7 @@ fn the_review_panel_fits_in_both_themes() {
     let workspace = repository();
     let adapter = ScriptedAdapter::new(vec![text("完成")]);
     let mut desk = Desk::open(home.path(), workspace.path(), &adapter);
-    let task = desk.conversation(
+    let conversation = desk.conversation(
         &adapter,
         "统一写入入口",
         &[
@@ -157,8 +157,8 @@ fn the_review_panel_fits_in_both_themes() {
         "other",
         &[("src/a.rs", "one\nTWO\nthree\nFOUR\n5\n")],
     );
-    assert_ne!(task, other);
-    desk.show(&task);
+    assert_ne!(conversation, other);
+    desk.show(&conversation);
     desk.comment(0, 2, "把当前版本号一起返回，界面要用它提示用户。");
     let mut snapshots = OffscreenSnapshots::new().unwrap();
     for (name, theme) in [

@@ -14,11 +14,11 @@ pub struct AgentProcessRow {
     pub output: String,
 }
 
-/// A tool call that a subagent of `task_id` may not run before the user agrees.
+/// A tool call that a subagent of `conversation_id` may not run before the user agrees.
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct SubagentApprovalRow {
     pub id: u64,
-    pub task_id: String,
+    pub conversation_id: String,
     pub tool: String,
     pub detail: String,
 }
@@ -26,7 +26,7 @@ pub struct SubagentApprovalRow {
 /// What the agent is working through in one session, as last reported by the harness.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionActivity {
-    pub task_id: String,
+    pub conversation_id: String,
     pub todos: Vec<TodoItem>,
     pub processes: Vec<AgentProcessRow>,
 }

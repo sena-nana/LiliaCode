@@ -454,8 +454,8 @@ impl LiliaAgentEngine {
     }
 
     fn unfinished_todos(&self, session_id: &str) -> Vec<String> {
-        self.task_id_for_session(session_id)
-            .map(|task| self.todos().list(&task))
+        self.conversation_id_for_session(session_id)
+            .map(|conversation| self.todos().list(&conversation))
             .unwrap_or_default()
             .into_iter()
             .filter(|item| item.status != TodoStatus::Completed)
@@ -470,10 +470,10 @@ impl LiliaAgentEngine {
         turn_id: &str,
     ) -> Option<f64> {
         let events = self.get_session(session_id).ok()?.events;
-        let task = self.task_id_for_session(session_id);
+        let conversation = self.conversation_id_for_session(session_id);
         let (provider, model) = self.resolve_effective_provider_and_model(
             &request.profile_id,
-            task.as_ref(),
+            conversation.as_ref(),
             request.provider_hint.as_deref(),
             request.model.as_deref(),
         );

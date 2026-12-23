@@ -40,19 +40,21 @@ fn bypass_mode_still_asks_before_starting_a_destructive_process() {
         text("done"),
     ]);
     let runtime = open(home.path(), workspace.path(), &adapter);
-    let task = runtime.create_task(None, "bypass").unwrap();
+    let conversation = runtime.create_conversation(None, "bypass").unwrap();
     runtime
-        .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+        .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
         .unwrap();
 
-    let result = runtime.run_task_prompt(&task.id, "go").unwrap();
+    let result = runtime
+        .run_conversation_prompt(&conversation.id, "go")
+        .unwrap();
 
     assert_eq!(result.status, AgentRunStatus::WaitingApproval);
     assert!(workspace.path().join("keep.txt").exists());
 }
 
 #[test]
-fn started_process_belongs_to_the_task_and_ends_with_it() {
+fn started_process_belongs_to_the_conversation_and_ends_with_it() {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let adapter = ScriptedAdapter::new(vec![
@@ -64,13 +66,18 @@ fn started_process_belongs_to_the_task_and_ends_with_it() {
         text("done"),
     ]);
     let runtime = open(home.path(), workspace.path(), &adapter);
-    let task = runtime.create_task(None, "server").unwrap();
-    let waiting = runtime.run_task_prompt(&task.id, "go").unwrap();
+    let conversation = runtime.create_conversation(None, "server").unwrap();
+    let waiting = runtime
+        .run_conversation_prompt(&conversation.id, "go")
+        .unwrap();
     assert_eq!(waiting.status, AgentRunStatus::WaitingApproval);
-    let request = runtime.task_pending_approvals(&task.id).unwrap().remove(0);
+    let request = runtime
+        .conversation_pending_approvals(&conversation.id)
+        .unwrap()
+        .remove(0);
     runtime
-        .submit_task_approval(
-            &task.id,
+        .submit_conversation_approval(
+            &conversation.id,
             &request.turn_id,
             vec![lilia_harness::PermissionDecision {
                 session_id: request.session_id.clone(),
@@ -85,9 +92,12 @@ fn started_process_belongs_to_the_task_and_ends_with_it() {
     let processes = runtime.agent_processes().list_all();
     assert_eq!(processes.len(), 1);
     assert!(processes[0].running);
-    assert_eq!(processes[0].session_id.as_deref(), Some(task.id.as_str()));
+    assert_eq!(
+        processes[0].session_id.as_deref(),
+        Some(conversation.id.as_str())
+    );
 
-    runtime.delete_task(&task.id).unwrap();
+    runtime.delete_conversation(&conversation.id).unwrap();
     assert!(runtime.agent_processes().list_all().is_empty());
 }
 
@@ -154,12 +164,17 @@ fn command_isolation_choice_survives_a_restart_and_binds_agent_commands() {
 
     let runtime = open(home.path(), workspace.path(), &adapter);
     assert!(runtime.command_isolation().enabled);
-    let task = runtime.create_task(None, "isolated").unwrap();
-    runtime.run_task_prompt(&task.id, "go").unwrap();
-    let request = runtime.task_pending_approvals(&task.id).unwrap().remove(0);
+    let conversation = runtime.create_conversation(None, "isolated").unwrap();
     runtime
-        .submit_task_approval(
-            &task.id,
+        .run_conversation_prompt(&conversation.id, "go")
+        .unwrap();
+    let request = runtime
+        .conversation_pending_approvals(&conversation.id)
+        .unwrap()
+        .remove(0);
+    runtime
+        .submit_conversation_approval(
+            &conversation.id,
             &request.turn_id,
             vec![lilia_harness::PermissionDecision {
                 session_id: request.session_id.clone(),

@@ -4,6 +4,7 @@ pub mod automation_service;
 pub mod checkpoint;
 pub mod compact;
 pub mod context_cache;
+pub mod conversation_bridge;
 mod conversation_changes;
 mod conversation_workspace;
 pub mod domain_views;
@@ -30,7 +31,6 @@ pub mod runtime;
 pub mod session_store;
 pub mod subagent;
 mod subagent_approval;
-pub mod task_bridge;
 pub mod terminal;
 pub mod timeline_projection;
 pub mod todo;
@@ -68,6 +68,10 @@ pub use compact::{
     estimate_prompt_overhead_tokens, estimate_text_tokens, micro_compact_request_messages,
 };
 pub use context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
+pub use conversation_bridge::{
+    ConversationAccessState, ConversationReadOnlyReason, DEFAULT_CONVERSATION_TITLE,
+    LiliaConversationBridge, PreparedConversationTurn, is_default_conversation_title,
+};
 pub use conversation_changes::{
     ChangeKind, ChangeScope, ConversationChange, ConversationChanges, LineAnchor,
 };
@@ -78,11 +82,11 @@ pub use domain_views::{
     DomainItemSummary, DomainSummary, read_domain_summary, read_domain_summary_with_memories,
 };
 pub use engine::{
+    ConversationDurableStream, ConversationLiveStream, ConversationModelOverridesState,
+    ConversationModelSettingsRegistry, ConversationSessionTracker, ConversationStreamHandle,
     DEFAULT_MAX_WORKSPACE_READ_BYTES, DEFAULT_TURN_TIMEOUT_SECS, LiliaAgentEngine,
     LiliaAgentEngineConfig, LiliaProviderConfig, LiveTerminalChunk, ReasoningEffort,
-    SessionStreamHandle, StepContextAnchor, TaskDurableStream, TaskLiveStream,
-    TaskModelOverridesState, TaskModelSettingsRegistry, TaskSessionTracker, TaskStreamHandle,
-    TerminalStreamSubscription,
+    SessionStreamHandle, StepContextAnchor, TerminalStreamSubscription,
 };
 pub use lilia_contracts::{
     BrowserControl, BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind,
@@ -246,10 +250,6 @@ pub use lilia_plugin_terminal::{
     isolation_support,
 };
 pub use subagent_approval::{PendingSubagentApproval, SubagentApprovalQueue};
-pub use task_bridge::{
-    DEFAULT_TASK_TITLE, LiliaTaskBridge, PreparedTaskTurn, TaskAccessState, TaskReadOnlyReason,
-    is_default_task_title,
-};
 pub use terminal::{
     DEFAULT_TERMINAL_SCROLLBACK_ROWS, LiliaPtyTerminalService, TerminalEmulator,
     TerminalWakeupEvent, TerminalWakeupSink, TerminalWakeupSubscription, clamp_terminal_dimensions,

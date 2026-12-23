@@ -16,7 +16,7 @@ impl LiliaDesktopApp {
         }
         let store = session.store;
         let current_project = store.shell().active_project_id().get_untracked();
-        let current_task = store.shell().active_task_id().get_untracked();
+        let current_conversation = store.shell().active_conversation_id().get_untracked();
 
         if action.as_str() == ACTION_OPEN_PROJECT {
             if let Some(ctx) = session.program_context.as_ref() {
@@ -29,11 +29,11 @@ impl LiliaDesktopApp {
         }
 
         if let Some(mode) = mode_for_action_id(action) {
-            self.switch_session_mode(&current_task, mode)?;
+            self.switch_session_mode(&current_conversation, mode)?;
             self.sync_store_from_harness(
                 store,
                 (!current_project.is_empty()).then_some(current_project.as_str()),
-                (!current_task.is_empty()).then_some(current_task.as_str()),
+                (!current_conversation.is_empty()).then_some(current_conversation.as_str()),
                 Some(format!(
                     "已切换至{}模式",
                     crate::store::mode_label_zh(mode.as_str())
@@ -129,15 +129,15 @@ impl LiliaDesktopApp {
         }
 
         if action.as_str() == ACTION_FORK_SESSION {
-            return self.fork_task_at_turn(window_id, cx, None);
+            return self.fork_conversation_at_turn(window_id, cx, None);
         }
 
         if action.as_str() == ACTION_COMPACT_SESSION {
             return self.compact_active_session(window_id, cx);
         }
 
-        if action.as_str() == ACTION_NEW_TASK {
-            return self.new_task_in_project(window_id, cx, &current_project);
+        if action.as_str() == ACTION_NEW_CONVERSATION {
+            return self.new_conversation_in_project(window_id, cx, &current_project);
         }
 
         Ok(())
@@ -545,8 +545,8 @@ impl LiliaDesktopApp {
                 self.sync_workspace_tree_for_project(window_id, None, false)?;
             }
             WorkbenchTab::Subagents => {
-                let task_id = store.shell().active_task_id().get_untracked();
-                self.sync_subagents_and_domain(store, &task_id)?;
+                let conversation_id = store.shell().active_conversation_id().get_untracked();
+                self.sync_subagents_and_domain(store, &conversation_id)?;
             }
             WorkbenchTab::Browser => {
                 self.sync_browser(store);

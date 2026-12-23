@@ -61,12 +61,12 @@ impl LiliaDesktopApp {
                     .map(|expr| (spec.id, format!("Cron: {expr}")))
             })
             .collect();
-        let run_tasks: BTreeMap<String, String> = guard
+        let run_conversations: BTreeMap<String, String> = guard
             .list_automation_runs(None)
             .unwrap_or_default()
             .into_iter()
             .filter_map(|run| {
-                run.task_id
+                run.conversation_id
                     .filter(|t| !t.trim().is_empty())
                     .map(|t| (run.run_id, t))
             })
@@ -76,8 +76,10 @@ impl LiliaDesktopApp {
         if settings.automation_schedules().get_untracked() != schedules {
             settings.automation_schedules().set(schedules);
         }
-        if settings.automation_run_tasks().get_untracked() != run_tasks {
-            settings.automation_run_tasks().set(run_tasks);
+        if settings.automation_run_conversations().get_untracked() != run_conversations {
+            settings
+                .automation_run_conversations()
+                .set(run_conversations);
         }
     }
 
@@ -112,7 +114,7 @@ impl LiliaDesktopApp {
         let editing_trimmed = editing_id.trim().to_owned();
         let is_editing = !editing_trimmed.is_empty();
         let active_project = store.shell().active_project_id().get_untracked();
-        let active_task = store.shell().active_task_id().get_untracked();
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
             let title_owned = title.trim().to_owned();
@@ -151,10 +153,14 @@ impl LiliaDesktopApp {
                 } else {
                     None
                 };
-                let task_id = if scope == MemoryScope::Conversation {
-                    let resolved = (!active_task.is_empty())
-                        .then_some(active_task)
-                        .or_else(|| existing.as_ref().and_then(|rec| rec.task_id.clone()));
+                let conversation_id = if scope == MemoryScope::Conversation {
+                    let resolved = (!active_conversation.is_empty())
+                        .then_some(active_conversation)
+                        .or_else(|| {
+                            existing
+                                .as_ref()
+                                .and_then(|rec| rec.conversation_id.clone())
+                        });
                     if resolved.is_none() {
                         let payload = collect_m10_settings_payload(&guard);
                         dispatch_ctx.dispatch(
@@ -172,7 +178,9 @@ impl LiliaDesktopApp {
                     }
                     resolved
                 } else {
-                    existing.as_ref().and_then(|rec| rec.task_id.clone())
+                    existing
+                        .as_ref()
+                        .and_then(|rec| rec.conversation_id.clone())
                 };
                 let preserved_source = existing
                     .as_ref()
@@ -182,7 +190,7 @@ impl LiliaDesktopApp {
                     id: is_editing.then_some(editing_trimmed),
                     scope,
                     project_id,
-                    task_id,
+                    conversation_id,
                     title: title_owned,
                     content: content_owned,
                     tags,
@@ -248,10 +256,14 @@ impl LiliaDesktopApp {
         } else {
             None
         };
-        let preserved_task_id = if scope == MemoryScope::Conversation {
-            let resolved = (!active_task.is_empty())
-                .then_some(active_task)
-                .or_else(|| existing.as_ref().and_then(|rec| rec.task_id.clone()));
+        let preserved_conversation_id = if scope == MemoryScope::Conversation {
+            let resolved = (!active_conversation.is_empty())
+                .then_some(active_conversation)
+                .or_else(|| {
+                    existing
+                        .as_ref()
+                        .and_then(|rec| rec.conversation_id.clone())
+                });
             if resolved.is_none() {
                 return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                     "当前未打开任务，无法保存任务级记忆",
@@ -259,7 +271,9 @@ impl LiliaDesktopApp {
             }
             resolved
         } else {
-            existing.as_ref().and_then(|rec| rec.task_id.clone())
+            existing
+                .as_ref()
+                .and_then(|rec| rec.conversation_id.clone())
         };
         let preserved_source = existing
             .as_ref()
@@ -270,7 +284,7 @@ impl LiliaDesktopApp {
             id: is_editing.then_some(editing_trimmed),
             scope,
             project_id,
-            task_id: preserved_task_id,
+            conversation_id: preserved_conversation_id,
             title: title.trim().to_owned(),
             content: content.trim().to_owned(),
             tags,
@@ -505,7 +519,8 @@ impl LiliaDesktopApp {
                     None
                 };
                 let preserved_enabled = existing.as_ref().map(|a| a.enabled).unwrap_or(true);
-                let preserved_task_id = existing.as_ref().and_then(|a| a.task_id.clone());
+                let preserved_conversation_id =
+                    existing.as_ref().and_then(|a| a.conversation_id.clone());
                 let preserved_project_id = explicit_project_id
                     .or_else(|| existing.as_ref().and_then(|a| a.project_id.clone()))
                     .or_else(|| (!pid.is_empty()).then_some(pid));
@@ -519,7 +534,7 @@ impl LiliaDesktopApp {
                         permission_mode,
                         cost_limit_cents,
                         project_id: preserved_project_id,
-                        task_id: preserved_task_id,
+                        conversation_id: preserved_conversation_id,
                         enabled: preserved_enabled,
                     },
                     timezone_opt.as_deref(),
@@ -568,7 +583,7 @@ impl LiliaDesktopApp {
             None
         };
         let preserved_enabled = existing.as_ref().map(|a| a.enabled).unwrap_or(true);
-        let preserved_task_id = existing.as_ref().and_then(|a| a.task_id.clone());
+        let preserved_conversation_id = existing.as_ref().and_then(|a| a.conversation_id.clone());
         let preserved_project_id = explicit_project_id
             .or_else(|| existing.as_ref().and_then(|a| a.project_id.clone()))
             .or_else(|| (!pid.is_empty()).then_some(pid));
@@ -586,7 +601,7 @@ impl LiliaDesktopApp {
                     permission_mode,
                     cost_limit_cents,
                     project_id: preserved_project_id,
-                    task_id: preserved_task_id,
+                    conversation_id: preserved_conversation_id,
                     enabled: preserved_enabled,
                 },
                 timezone_opt.as_deref(),
@@ -787,7 +802,7 @@ impl LiliaDesktopApp {
             let turn_executor = self.harness_read().turn_executor();
             let dispatch_ctx = ctx.clone();
             let target_id = id.to_owned();
-            let task_name = auto_name.clone();
+            let conversation_name = auto_name.clone();
             std::thread::spawn(move || {
                 let result = turn_executor
                     .run_automation_now(&target_id)
@@ -795,7 +810,7 @@ impl LiliaDesktopApp {
                 dispatch_ctx.dispatch(
                     SettingsMsg::ManualAutomationRunCompleted {
                         id: target_id,
-                        name: task_name,
+                        name: conversation_name,
                         result,
                     }
                     .into(),
@@ -1018,23 +1033,23 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    pub fn open_automation_run_task_action(
+    pub fn open_automation_run_conversation_action(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        task_id: &str,
+        conversation_id: &str,
     ) -> Result<(), DesktopError> {
-        let trimmed = task_id.trim();
+        let trimmed = conversation_id.trim();
         if trimmed.is_empty() {
             return Ok(());
         }
-        let parsed_task = ConversationId::new(trimmed).map_err(HarnessError::from)?;
+        let parsed_conversation = ConversationId::new(trimmed).map_err(HarnessError::from)?;
         let project_id = {
             let guard = self.harness_read();
             guard
-                .list_tasks()?
+                .list_conversations()?
                 .into_iter()
-                .find(|t| t.id == parsed_task)
+                .find(|t| t.id == parsed_conversation)
                 .map(|t| t.project_id.as_str().to_owned())
         };
         if let Some(pid) = project_id
@@ -1043,7 +1058,7 @@ impl LiliaDesktopApp {
         {
             self.show_workspace(session.store, &pid, "");
         }
-        self.select_task(window_id, cx, trimmed)?;
+        self.select_conversation(window_id, cx, trimmed)?;
         self.select_tab(window_id, cx, crate::store::WorkbenchTab::Conversation)?;
         Ok(())
     }
@@ -1313,7 +1328,7 @@ mod tests {
         let waiting = AutomationRunRecord {
             run_id: String::from("r1"),
             automation_id: String::from("a1"),
-            task_id: None,
+            conversation_id: None,
             status: ProductWorkflowRunStatus::Failed,
             run_status: AutomationRunStatus::WaitingApproval,
             started_at_ms: 100,
@@ -1324,7 +1339,7 @@ mod tests {
         let failed = AutomationRunRecord {
             run_id: String::from("r2"),
             automation_id: String::from("a2"),
-            task_id: None,
+            conversation_id: None,
             status: ProductWorkflowRunStatus::Failed,
             run_status: AutomationRunStatus::Failed,
             started_at_ms: 200,
@@ -1335,7 +1350,7 @@ mod tests {
         let completed = AutomationRunRecord {
             run_id: String::from("r3"),
             automation_id: String::from("a3"),
-            task_id: None,
+            conversation_id: None,
             status: ProductWorkflowRunStatus::Completed,
             run_status: AutomationRunStatus::Completed,
             started_at_ms: 300,

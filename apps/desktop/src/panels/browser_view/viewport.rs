@@ -95,15 +95,18 @@ pub(super) fn build_active_viewport_section(store: Store<WorkbenchStore>) -> imp
             let takeover_banner = dynamic(
                 move || {
                     active_browser_tab_row(store).and_then(|tab| {
-                        tab.is_human_control
-                            .then_some((tab.project_id, tab.task_id, tab.tab_id))
+                        tab.is_human_control.then_some((
+                            tab.project_id,
+                            tab.conversation_id,
+                            tab.tab_id,
+                        ))
                     })
                 },
                 move |control_target| {
-                    let Some((project_id, task_id, tab_id)) = control_target else {
+                    let Some((project_id, conversation_id, tab_id)) = control_target else {
                         return ().into_any();
                     };
-                    let resume_scope = parse_scope(project_id, task_id, tab_id);
+                    let resume_scope = parse_scope(project_id, conversation_id, tab_id);
                     callout(
                         tabler::HAND_STOP,
                         StatusTone::Info,

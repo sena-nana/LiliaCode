@@ -13,14 +13,17 @@ use lilia_contracts::{
 /// and must be rebuildable from this store.
 pub trait TimelineProjectionRepository: Send + Sync {
     fn apply(&self, command: TimelineProjectionCommand) -> ProductResult<ProjectionApplyResult>;
-    fn list_for_task(&self, task_id: &ConversationId) -> Vec<TimelineProjectionEvent>;
-    fn list_task_page_before(
+    fn list_for_conversation(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
+    ) -> Vec<TimelineProjectionEvent>;
+    fn list_conversation_page_before(
+        &self,
+        conversation_id: &ConversationId,
         before: Option<&TimelineProjectionCursor>,
         limit: usize,
     ) -> ProductResult<TimelineProjectionPage> {
-        let mut events = self.list_for_task(task_id);
+        let mut events = self.list_for_conversation(conversation_id);
         if let Some(before) = before {
             events.retain(|event| {
                 event.sequence < before.sequence
@@ -41,9 +44,15 @@ pub trait TimelineProjectionRepository: Send + Sync {
         })
     }
     fn list_for_session(&self, session: &AgentSessionRef) -> Vec<TimelineProjectionEvent>;
-    fn list_artifacts_for_task(&self, task_id: &ConversationId) -> Vec<ArtifactProjection>;
-    fn list_todos_for_task(&self, task_id: &ConversationId) -> Vec<TodoProjection>;
-    fn list_pending_for_task(&self, task_id: &ConversationId) -> Vec<PendingProjection>;
+    fn list_artifacts_for_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Vec<ArtifactProjection>;
+    fn list_todos_for_conversation(&self, conversation_id: &ConversationId) -> Vec<TodoProjection>;
+    fn list_pending_for_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Vec<PendingProjection>;
     fn list_open_pending(&self) -> Vec<PendingProjection>;
     fn clear_session(&self, session: &AgentSessionRef) -> ProductResult<()>;
     /// Apply commands without clearing. Duplicate ids are ignored.
@@ -226,12 +235,15 @@ impl TimelineProjectionRepository for InMemoryTimelineProjectionStore {
         ))
     }
 
-    fn list_for_task(&self, task_id: &ConversationId) -> Vec<TimelineProjectionEvent> {
+    fn list_for_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Vec<TimelineProjectionEvent> {
         let store = self.inner.lock().expect("timeline projection store lock");
         let mut events: Vec<_> = store
             .events
             .values()
-            .filter(|event| &event.task_id == task_id)
+            .filter(|event| &event.conversation_id == conversation_id)
             .cloned()
             .collect();
         events.sort_by(|a, b| {
@@ -254,36 +266,42 @@ impl TimelineProjectionRepository for InMemoryTimelineProjectionStore {
         events
     }
 
-    fn list_artifacts_for_task(&self, task_id: &ConversationId) -> Vec<ArtifactProjection> {
+    fn list_artifacts_for_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Vec<ArtifactProjection> {
         let store = self.inner.lock().expect("timeline projection store lock");
         let mut rows: Vec<_> = store
             .artifacts
             .values()
-            .filter(|row| &row.task_id == task_id)
+            .filter(|row| &row.conversation_id == conversation_id)
             .cloned()
             .collect();
         rows.sort_by(|a, b| a.sequence.cmp(&b.sequence).then_with(|| a.id.cmp(&b.id)));
         rows
     }
 
-    fn list_todos_for_task(&self, task_id: &ConversationId) -> Vec<TodoProjection> {
+    fn list_todos_for_conversation(&self, conversation_id: &ConversationId) -> Vec<TodoProjection> {
         let store = self.inner.lock().expect("timeline projection store lock");
         let mut rows: Vec<_> = store
             .todos
             .values()
-            .filter(|row| &row.task_id == task_id)
+            .filter(|row| &row.conversation_id == conversation_id)
             .cloned()
             .collect();
         rows.sort_by(|a, b| a.sequence.cmp(&b.sequence).then_with(|| a.id.cmp(&b.id)));
         rows
     }
 
-    fn list_pending_for_task(&self, task_id: &ConversationId) -> Vec<PendingProjection> {
+    fn list_pending_for_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Vec<PendingProjection> {
         let store = self.inner.lock().expect("timeline projection store lock");
         let mut rows: Vec<_> = store
             .pendings
             .values()
-            .filter(|row| &row.task_id == task_id)
+            .filter(|row| &row.conversation_id == conversation_id)
             .cloned()
             .collect();
         rows.sort_by(|a, b| a.sequence.cmp(&b.sequence).then_with(|| a.id.cmp(&b.id)));
@@ -360,7 +378,7 @@ mod tests {
     fn sample_event(session: &str, sequence: u64) -> TimelineProjectionEvent {
         TimelineProjectionEvent {
             id: ProjectionEventId::from_session_sequence(session, sequence),
-            task_id: ConversationId::new("task-1").unwrap(),
+            conversation_id: ConversationId::new("task-1").unwrap(),
             agent_session: AgentSessionRef::new(session).unwrap(),
             sequence,
             turn_id: Some("turn-1".into()),
@@ -388,14 +406,14 @@ mod tests {
             store.apply(cmd).unwrap(),
             ProjectionApplyResult::DuplicateIgnored
         );
-        assert_eq!(store.list_for_task(&event.task_id).len(), 1);
+        assert_eq!(store.list_for_conversation(&event.conversation_id).len(), 1);
         assert_eq!(store.cursor_for_session(&event.agent_session), Some(3));
     }
 
     #[test]
-    fn task_pages_use_a_stable_exclusive_cursor() {
+    fn conversation_pages_use_a_stable_exclusive_cursor() {
         let store = InMemoryTimelineProjectionStore::new();
-        let task = ConversationId::new("task-1").unwrap();
+        let conversation = ConversationId::new("task-1").unwrap();
         for sequence in 1..=5 {
             store
                 .apply(TimelineProjectionCommand::UpsertTimelineEvent {
@@ -404,7 +422,9 @@ mod tests {
                 .unwrap();
         }
 
-        let latest = store.list_task_page_before(&task, None, 2).unwrap();
+        let latest = store
+            .list_conversation_page_before(&conversation, None, 2)
+            .unwrap();
         assert_eq!(
             latest
                 .events
@@ -416,7 +436,7 @@ mod tests {
         assert!(latest.has_more_before);
 
         let middle = store
-            .list_task_page_before(&task, latest.before_cursor.as_ref(), 2)
+            .list_conversation_page_before(&conversation, latest.before_cursor.as_ref(), 2)
             .unwrap();
         assert_eq!(
             middle
@@ -429,7 +449,7 @@ mod tests {
         assert!(middle.has_more_before);
 
         let oldest = store
-            .list_task_page_before(&task, middle.before_cursor.as_ref(), 2)
+            .list_conversation_page_before(&conversation, middle.before_cursor.as_ref(), 2)
             .unwrap();
         assert_eq!(oldest.events[0].sequence, 1);
         assert!(!oldest.has_more_before);
@@ -498,13 +518,13 @@ mod tests {
     #[test]
     fn artifact_todo_pending_projection_roundtrip() {
         let store = InMemoryTimelineProjectionStore::new();
-        let task = ConversationId::new("task-side").unwrap();
+        let conversation = ConversationId::new("task-side").unwrap();
         let session = AgentSessionRef::new("sess-side").unwrap();
         store
             .apply(TimelineProjectionCommand::UpsertArtifact {
                 artifact: ArtifactProjection {
                     id: format!("{}:art-1", session.as_str()),
-                    task_id: task.clone(),
+                    conversation_id: conversation.clone(),
                     agent_session: session.clone(),
                     sequence: 1,
                     turn_id: Some("t1".into()),
@@ -524,7 +544,7 @@ mod tests {
             .apply(TimelineProjectionCommand::UpsertTodo {
                 todo: TodoProjection {
                     id: format!("{}:todo-1", session.as_str()),
-                    task_id: task.clone(),
+                    conversation_id: conversation.clone(),
                     agent_session: session.clone(),
                     sequence: 2,
                     turn_id: Some("t1".into()),
@@ -538,7 +558,7 @@ mod tests {
             .apply(TimelineProjectionCommand::UpsertPending {
                 pending: PendingProjection {
                     id: format!("{}:req-1", session.as_str()),
-                    task_id: task.clone(),
+                    conversation_id: conversation.clone(),
                     agent_session: session.clone(),
                     sequence: 3,
                     turn_id: Some("t1".into()),
@@ -568,7 +588,7 @@ mod tests {
                 .apply(TimelineProjectionCommand::UpsertPending {
                     pending: PendingProjection {
                         id: format!("{}:req-1", session.as_str()),
-                        task_id: task.clone(),
+                        conversation_id: conversation.clone(),
                         agent_session: session.clone(),
                         sequence: 5,
                         turn_id: Some("t1".into()),
@@ -596,9 +616,12 @@ mod tests {
             ProjectionApplyResult::DuplicateIgnored
         );
 
-        assert_eq!(store.list_artifacts_for_task(&task).len(), 1);
-        assert_eq!(store.list_todos_for_task(&task).len(), 1);
-        let pending = store.list_pending_for_task(&task);
+        assert_eq!(
+            store.list_artifacts_for_conversation(&conversation).len(),
+            1
+        );
+        assert_eq!(store.list_todos_for_conversation(&conversation).len(), 1);
+        let pending = store.list_pending_for_conversation(&conversation);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].status, PendingProjectionStatus::Resolved);
         assert!(store.list_open_pending().is_empty());

@@ -372,13 +372,18 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_task = store.shell().active_task_id().get_untracked();
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
         let cancelled = {
             let guard = self.harness_read();
-            let target_session_id = (!active_task.is_empty())
-                .then(|| ConversationId::new(&active_task).ok())
+            let target_session_id = (!active_conversation.is_empty())
+                .then(|| ConversationId::new(&active_conversation).ok())
                 .flatten()
-                .and_then(|tid| guard.task_trajectory(&tid).ok().map(|v| v.session_id));
+                .and_then(|tid| {
+                    guard
+                        .conversation_trajectory(&tid)
+                        .ok()
+                        .map(|v| v.session_id)
+                });
             if let Some(session_id) = target_session_id.filter(|s| !s.trim().is_empty()) {
                 guard
                     .terminal_execution_tracker()

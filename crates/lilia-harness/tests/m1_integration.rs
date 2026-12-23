@@ -316,12 +316,12 @@ fn m1_non_blocking_approval_writes_only_when_approved_and_continues_on_rejection
     let project = runtime
         .create_project("Demo", Some(&workspace.display().to_string()))
         .expect("create project");
-    let task = runtime
-        .create_task(Some(&project.id), "Write approved file")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Write approved file")
         .expect("create task");
 
     let waiting = runtime
-        .run_task_prompt(&task.id, "Create notes/approved.txt")
+        .run_conversation_prompt(&conversation.id, "Create notes/approved.txt")
         .expect("run task prompt");
     assert_eq!(waiting.status, AgentRunStatus::WaitingApproval);
     assert_eq!(waiting.pending_approvals.len(), 1);
@@ -333,15 +333,15 @@ fn m1_non_blocking_approval_writes_only_when_approved_and_continues_on_rejection
     );
     assert_eq!(
         runtime
-            .task_pending_approvals(&task.id)
+            .conversation_pending_approvals(&conversation.id)
             .expect("pending")
             .len(),
         1
     );
 
     let completed = runtime
-        .submit_task_approval(
-            &task.id,
+        .submit_conversation_approval(
+            &conversation.id,
             &approval_req.turn_id,
             vec![PermissionDecision {
                 session_id: approval_req.session_id.clone(),
@@ -359,28 +359,28 @@ fn m1_non_blocking_approval_writes_only_when_approved_and_continues_on_rejection
     );
     assert_eq!(
         runtime
-            .task_pending_approvals(&task.id)
+            .conversation_pending_approvals(&conversation.id)
             .expect("pending cleared")
             .len(),
         0
     );
     assert_eq!(
-        runtime.run_states().state(&task.id),
+        runtime.run_states().state(&conversation.id),
         lilia_harness::ConversationRunState::Idle
     );
 
     // Rejection flow
-    let reject_task = runtime
-        .create_task(Some(&project.id), "Write rejected file")
+    let reject_conversation = runtime
+        .create_conversation(Some(&project.id), "Write rejected file")
         .expect("create reject task");
     let waiting_reject = runtime
-        .run_task_prompt(&reject_task.id, "Create notes/rejected.txt")
+        .run_conversation_prompt(&reject_conversation.id, "Create notes/rejected.txt")
         .expect("run reject prompt");
     assert_eq!(waiting_reject.status, AgentRunStatus::WaitingApproval);
     let reject_req = &waiting_reject.pending_approvals[0];
     let rejected = runtime
-        .submit_task_approval(
-            &reject_task.id,
+        .submit_conversation_approval(
+            &reject_conversation.id,
             &reject_req.turn_id,
             vec![PermissionDecision {
                 session_id: reject_req.session_id.clone(),
@@ -395,7 +395,7 @@ fn m1_non_blocking_approval_writes_only_when_approved_and_continues_on_rejection
     assert!(!workspace.join("notes/rejected.txt").exists());
     assert_eq!(
         runtime
-            .task_pending_approvals(&reject_task.id)
+            .conversation_pending_approvals(&reject_conversation.id)
             .expect("pending cleared after rejection")
             .len(),
         0
@@ -586,20 +586,22 @@ fn m1_read_only_workspace_tool_executes_without_approval_and_profile_override_ap
     let project = runtime
         .create_project("ReadProj", Some(&workspace.display().to_string()))
         .expect("create project");
-    let task = runtime
-        .create_task(Some(&project.id), "Read hello.txt")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Read hello.txt")
         .expect("create task");
     let empty_traj = runtime
-        .task_trajectory(&task.id)
+        .conversation_trajectory(&conversation.id)
         .expect("unbound trajectory");
     assert_eq!(empty_traj.total_events, 0);
     assert_eq!(empty_traj.pending_approval_count(), 0);
 
     let res = runtime
-        .run_task_prompt(&task.id, "Read hello.txt")
+        .run_conversation_prompt(&conversation.id, "Read hello.txt")
         .expect("run read prompt");
     assert_eq!(res.status, AgentRunStatus::Completed);
-    let traj = runtime.task_trajectory(&task.id).expect("bound trajectory");
+    let traj = runtime
+        .conversation_trajectory(&conversation.id)
+        .expect("bound trajectory");
     assert!(traj.total_events > 0);
     assert_eq!(traj.pending_approval_count(), 0);
 
@@ -618,17 +620,17 @@ fn production_runtime_fails_loud_when_no_provider_is_registered() {
     let runtime = LiliaHarnessRuntime::open_in_dir(temp.path(), LiliaMode::Standard)
         .expect("open runtime without providers");
     assert!(!runtime.has_registered_provider());
-    let task = runtime
-        .create_task(None, "Unconfigured provider check")
+    let conversation = runtime
+        .create_conversation(None, "Unconfigured provider check")
         .expect("create task");
     assert!(
         runtime
-            .task_messages(&task.id)
+            .conversation_messages(&conversation.id)
             .expect("unbound task messages")
             .is_empty()
     );
     let err = runtime
-        .run_task_prompt(&task.id, "Hello")
+        .run_conversation_prompt(&conversation.id, "Hello")
         .expect_err("must fail loud without fake provider");
     assert!(matches!(err, HarnessError::Agent(_)));
     assert!(err.to_string().contains("provider_unavailable"));
@@ -703,32 +705,36 @@ fn v2_openai_cache_policy_propagates_key_tool_order_and_surfaces_cache_metrics()
     let project = runtime
         .create_project("CacheOpenAI", Some(&workspace.display().to_string()))
         .expect("create project");
-    let task = runtime
-        .create_task(Some(&project.id), "Verify OpenAI cache policy")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Verify OpenAI cache policy")
         .expect("create task");
     assert!(
         runtime
-            .task_messages(&task.id)
+            .conversation_messages(&conversation.id)
             .expect("unbound messages")
             .is_empty()
     );
 
     let run = runtime
-        .run_task_prompt(&task.id, "Check prefix caching")
+        .run_conversation_prompt(&conversation.id, "Check prefix caching")
         .expect("run task prompt");
     assert_eq!(run.status, AgentRunStatus::Completed);
 
     let session = runtime
-        .ensure_task_session(&task.id)
+        .ensure_conversation_session(&conversation.id)
         .expect("bound task session");
-    let messages = runtime.task_messages(&task.id).expect("task messages");
+    let messages = runtime
+        .conversation_messages(&conversation.id)
+        .expect("task messages");
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].role, AgentRole::User);
     assert_eq!(messages[0].content, "Check prefix caching");
     assert_eq!(messages[1].role, AgentRole::Assistant);
     assert_eq!(messages[1].content, "OpenAI cached reply.");
 
-    let traj = runtime.task_trajectory(&task.id).expect("task trajectory");
+    let traj = runtime
+        .conversation_trajectory(&conversation.id)
+        .expect("task trajectory");
     assert_eq!(traj.total_tokens(), 250);
     assert_eq!(traj.cache_read_tokens(), 150);
     assert_eq!(traj.cache_creation_tokens(), 50);
@@ -793,15 +799,17 @@ fn v2_anthropic_cache_policy_emits_ephemeral_breakpoints_tool_order_and_cache_me
     let project = runtime
         .create_project("CacheAnthropic", Some(&workspace.display().to_string()))
         .expect("create project");
-    let task = runtime
-        .create_task(Some(&project.id), "Verify Anthropic cache policy")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Verify Anthropic cache policy")
         .expect("create task");
     let run = runtime
-        .run_task_prompt(&task.id, "Check ephemeral breakpoints")
+        .run_conversation_prompt(&conversation.id, "Check ephemeral breakpoints")
         .expect("run task prompt");
     assert_eq!(run.status, AgentRunStatus::Completed);
 
-    let traj = runtime.task_trajectory(&task.id).expect("task trajectory");
+    let traj = runtime
+        .conversation_trajectory(&conversation.id)
+        .expect("task trajectory");
     assert_eq!(traj.total_tokens(), 340);
     assert_eq!(traj.cache_read_tokens(), 240);
     assert_eq!(traj.cache_creation_tokens(), 60);
@@ -963,11 +971,15 @@ fn v2_multimodal_mmap_image_delivers_base64_to_openai_and_anthropic() {
         let project = runtime
             .create_project("ImgOpenAI", Some(&workspace.display().to_string()))
             .expect("create project");
-        let task = runtime
-            .create_task(Some(&project.id), "Inspect image")
+        let conversation = runtime
+            .create_conversation(Some(&project.id), "Inspect image")
             .expect("create task");
         let run = runtime
-            .run_task_prompt_with_parts(&task.id, "inspect image", vec![mmap_image("img-openai")])
+            .run_conversation_prompt_with_parts(
+                &conversation.id,
+                "inspect image",
+                vec![mmap_image("img-openai")],
+            )
             .expect("run openai image task");
         assert_eq!(run.status, AgentRunStatus::Completed);
 
@@ -1015,12 +1027,12 @@ fn v2_multimodal_mmap_image_delivers_base64_to_openai_and_anthropic() {
         let project = runtime
             .create_project("ImgAnthropic", Some(&workspace.display().to_string()))
             .expect("create project");
-        let task = runtime
-            .create_task(Some(&project.id), "Inspect image")
+        let conversation = runtime
+            .create_conversation(Some(&project.id), "Inspect image")
             .expect("create task");
         let run = runtime
-            .run_task_prompt_with_parts(
-                &task.id,
+            .run_conversation_prompt_with_parts(
+                &conversation.id,
                 "inspect image",
                 vec![mmap_image("img-anthropic")],
             )

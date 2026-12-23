@@ -16,14 +16,14 @@ const MENU_SHOW_WINDOW: u32 = 1001;
 const MENU_HIDE_WINDOW: u32 = 1002;
 const MENU_TOGGLE_KEEP_AWAKE: u32 = 1003;
 const MENU_QUIT: u32 = 1004;
-const MENU_NEW_TASK: u32 = 1005;
+const MENU_NEW_CONVERSATION: u32 = 1005;
 const MENU_STATUS_INFO: u32 = 1006;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
     ShowWindow,
     HideWindow,
-    NewTask,
+    NewConversation,
     ToggleKeepAwake,
     Quit,
 }
@@ -33,7 +33,7 @@ impl TrayEvent {
         match id {
             MENU_SHOW_WINDOW => Some(Self::ShowWindow),
             MENU_HIDE_WINDOW => Some(Self::HideWindow),
-            MENU_NEW_TASK => Some(Self::NewTask),
+            MENU_NEW_CONVERSATION => Some(Self::NewConversation),
             MENU_TOGGLE_KEEP_AWAKE => Some(Self::ToggleKeepAwake),
             MENU_QUIT => Some(Self::Quit),
             _ => None,
@@ -46,13 +46,16 @@ pub(super) struct SystemTray {
     native_active: bool,
     keep_awake_enabled: bool,
     remote_host_enabled: bool,
-    running_task_count: usize,
+    running_conversation_count: usize,
 }
 
 impl SystemTray {
     fn tooltip_text(&self) -> String {
-        if self.running_task_count > 0 {
-            format!("LiliaCode（{} 个任务运行中）", self.running_task_count)
+        if self.running_conversation_count > 0 {
+            format!(
+                "LiliaCode（{} 个任务运行中）",
+                self.running_conversation_count
+            )
         } else {
             TRAY_TOOLTIP.to_owned()
         }
@@ -60,11 +63,11 @@ impl SystemTray {
 
     fn menu(&self) -> Vec<MenuEntry> {
         let mut entries = Vec::new();
-        if self.running_task_count > 0 {
+        if self.running_conversation_count > 0 {
             entries.push(
                 MenuEntry::item(
                     MENU_STATUS_INFO,
-                    format!("{} 个任务运行中", self.running_task_count),
+                    format!("{} 个任务运行中", self.running_conversation_count),
                 )
                 .enabled(false),
             );
@@ -73,7 +76,7 @@ impl SystemTray {
         entries.extend([
             MenuEntry::item(MENU_SHOW_WINDOW, "显示 LiliaCode"),
             MenuEntry::item(MENU_HIDE_WINDOW, "隐藏窗口"),
-            MenuEntry::item(MENU_NEW_TASK, "新建会话"),
+            MenuEntry::item(MENU_NEW_CONVERSATION, "新建会话"),
             MenuEntry::item(
                 MENU_TOGGLE_KEEP_AWAKE,
                 if self.remote_host_enabled {
@@ -133,7 +136,7 @@ impl LiliaDesktopApp {
             native_active: false,
             keep_awake_enabled,
             remote_host_enabled: remote.as_ref().is_some_and(|r| r.host_enabled),
-            running_task_count: 0,
+            running_conversation_count: 0,
         };
         tray.present();
         self.tray = Some(tray);
@@ -199,14 +202,14 @@ impl LiliaDesktopApp {
                     },
                 ])
             }
-            TrayEvent::NewTask => {
+            TrayEvent::NewConversation => {
                 self.ui.window_hidden = false;
                 let active_project = self
                     .windows
                     .get(&window_id)
                     .map(|s| s.store.shell().active_project_id().get_untracked())
                     .unwrap_or_default();
-                self.new_task_in_project(window_id, cx, &active_project)?;
+                self.new_conversation_in_project(window_id, cx, &active_project)?;
                 Ok(vec![
                     WindowCommand::SetSkipTaskbar {
                         id: window_id,
@@ -301,9 +304,9 @@ impl LiliaDesktopApp {
 
     pub(super) fn sync_tray_running_count(&mut self, count: usize) {
         if let Some(tray) = &mut self.tray
-            && tray.running_task_count != count
+            && tray.running_conversation_count != count
         {
-            tray.running_task_count = count;
+            tray.running_conversation_count = count;
             tray.present();
         }
     }
@@ -327,7 +330,7 @@ impl LiliaDesktopApp {
                 native_active: active,
                 keep_awake_enabled: false,
                 remote_host_enabled: false,
-                running_task_count: 0,
+                running_conversation_count: 0,
             });
         }
     }

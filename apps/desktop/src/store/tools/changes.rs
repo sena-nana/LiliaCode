@@ -41,7 +41,7 @@ pub struct ReviewComment {
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct ChangesStore {
     pub view: ChangeView,
-    pub task_id: String,
+    pub conversation_id: String,
     pub files: Arc<Vec<ConversationChange>>,
     pub loaded: bool,
     pub load_error: String,
@@ -61,7 +61,7 @@ impl ChangesStore {
     pub fn initial() -> Self {
         Self {
             view: ChangeView::default(),
-            task_id: String::new(),
+            conversation_id: String::new(),
             files: Arc::default(),
             loaded: false,
             load_error: String::new(),
@@ -79,7 +79,7 @@ impl ChangesStore {
 
 /// Without a conversation there is only the repository to show.
 pub fn shown_change_view(store: Store<WorkbenchStore>) -> ChangeView {
-    if store.shell().active_task_id().get().is_empty() {
+    if store.shell().active_conversation_id().get().is_empty() {
         ChangeView::Repository
     } else {
         store.tools().changes().view().get()

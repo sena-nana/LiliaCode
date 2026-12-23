@@ -31,13 +31,13 @@ use crate::store::{
 /// Creates the planned worktree of a conversation, if any, and names the directory it works in.
 pub(super) fn prepare_directory(
     executor: &LiliaTurnExecutor,
-    task: &ConversationId,
+    conversation: &ConversationId,
     prompt: &str,
     context: &RuntimeProgramContext<DesktopMessage>,
 ) -> Result<Option<PathBuf>, HarnessError> {
-    let prepared = executor.prepare_conversation_workspace(task, prompt)?;
+    let prepared = executor.prepare_conversation_workspace(conversation, prompt)?;
     if prepared.created {
-        context.dispatch(WorkplaceMsg::WorktreeCreated(task.as_str().to_owned()).into());
+        context.dispatch(WorkplaceMsg::WorktreeCreated(conversation.as_str().to_owned()).into());
     }
     Ok(prepared.directory)
 }
@@ -99,45 +99,55 @@ impl LiliaDesktopApp {
             WorkplaceMsg::Choose { worktree } => {
                 self.choose_workplace(window_id, cx, context, worktree)?
             }
-            WorkplaceMsg::WorktreeUnavailable(task_id) => {
-                let task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
+            WorkplaceMsg::WorktreeUnavailable(conversation_id) => {
+                let conversation =
+                    ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
                 // Nothing to take back once a message found the same reason.
                 let _ = self
                     .harness_read()
-                    .choose_conversation_workspace(&task, false);
-                self.show_workplace(window_id, &task_id);
+                    .choose_conversation_workspace(&conversation, false);
+                self.show_workplace(window_id, &conversation_id);
             }
-            WorkplaceMsg::PlaceChanged(task_id) => {
+            WorkplaceMsg::PlaceChanged(conversation_id) => {
                 let shell = store.shell();
-                if shell.active_task_id().get_untracked() == task_id {
+                if shell.active_conversation_id().get_untracked() == conversation_id {
                     let project = shell.active_project_id().get_untracked();
                     let project = (!project.is_empty()).then_some(project);
-                    self.sync_store_from_harness(store, project.as_deref(), Some(&task_id), None)?;
+                    self.sync_store_from_harness(
+                        store,
+                        project.as_deref(),
+                        Some(&conversation_id),
+                        None,
+                    )?;
                 }
             }
             WorkplaceMsg::SetBranch(branch) => {
                 place.branch().set(branch.clone());
-                let task = self.active_conversation(store)?;
-                self.harness_read().name_planned_branch(&task, &branch)?;
+                let conversation = self.active_conversation(store)?;
+                self.harness_read()
+                    .name_planned_branch(&conversation, &branch)?;
             }
-            WorkplaceMsg::WorktreeCreated(task_id) => {
-                self.reload_after_place_change(window_id, context, &task_id)?;
+            WorkplaceMsg::WorktreeCreated(conversation_id) => {
+                self.reload_after_place_change(window_id, context, &conversation_id)?;
             }
             WorkplaceMsg::Parallel(choice) => {
                 self.answer_parallel_work(window_id, cx, context, choice)?
             }
-            WorkplaceMsg::ParallelReady(task_id) => {
-                if store.shell().active_task_id().get_untracked() == task_id
+            WorkplaceMsg::ParallelReady(conversation_id) => {
+                if store.shell().active_conversation_id().get_untracked() == conversation_id
                     && place.parallel().get_untracked().is_some()
                 {
-                    self.set_workplace(window_id, &task_id, true)?;
+                    self.set_workplace(window_id, &conversation_id, true)?;
                     self.send_held_prompt(window_id, cx, context)?;
                 }
             }
             WorkplaceMsg::OpenMerge => self.open_merge(window_id, cx, context)?,
             WorkplaceMsg::CloseMerge => merge.set(MergeStore::default()),
-            WorkplaceMsg::MergeLoaded { task_id, result } => {
-                if merge.task_id().get_untracked() == task_id {
+            WorkplaceMsg::MergeLoaded {
+                conversation_id,
+                result,
+            } => {
+                if merge.conversation_id().get_untracked() == conversation_id {
                     show_overview(store, result);
                 }
             }
@@ -151,8 +161,11 @@ impl LiliaDesktopApp {
             WorkplaceMsg::SetMergeRemovesWorktree(remove) => merge.remove_worktree().set(remove),
             WorkplaceMsg::SetPullRequestTitle(title) => merge.pull_request_title().set(title),
             WorkplaceMsg::ConfirmMerge => self.merge_conversation(window_id, cx, context)?,
-            WorkplaceMsg::MergeDone { task_id, result } => {
-                self.finish_merge(window_id, cx, context, &task_id, result)?;
+            WorkplaceMsg::MergeDone {
+                conversation_id,
+                result,
+            } => {
+                self.finish_merge(window_id, cx, context, &conversation_id, result)?;
             }
             WorkplaceMsg::CommitBeforeMerge => {
                 merge.set(MergeStore::default());
@@ -188,22 +201,29 @@ impl LiliaDesktopApp {
                     format!("把 {base} 合并到当前分支，解决这些文件的冲突后提交：{conflicts}"),
                 );
             }
-            WorkplaceMsg::EndWorktree { task_id, end } => {
-                self.check_worktree(window_id, cx, context, &task_id, end)?;
+            WorkplaceMsg::EndWorktree {
+                conversation_id,
+                end,
+            } => {
+                self.check_worktree(window_id, cx, context, &conversation_id, end)?;
             }
-            WorkplaceMsg::WorktreeChecked { task_id, end, left } => {
+            WorkplaceMsg::WorktreeChecked {
+                conversation_id,
+                end,
+                left,
+            } => {
                 // The user has turned to another question since.
                 if !store.shell().confirm_open().get_untracked() {
-                    self.end_checked_worktree(window_id, cx, &task_id, end, left)?;
+                    self.end_checked_worktree(window_id, cx, &conversation_id, end, left)?;
                 }
             }
             WorkplaceMsg::WorktreeRemoved {
-                task_id,
+                conversation_id,
                 end,
                 left_behind,
             } => {
                 if end == WorktreeEnd::Delete {
-                    self.delete_task(window_id, cx, &task_id)?;
+                    self.delete_conversation(window_id, cx, &conversation_id)?;
                 } else {
                     let done = if left_behind {
                         "已不再使用该工作树"
@@ -211,7 +231,7 @@ impl LiliaDesktopApp {
                         "已删除工作树"
                     };
                     self.show_toast(store, "success", done);
-                    self.reload_after_place_change(window_id, context, &task_id)?;
+                    self.reload_after_place_change(window_id, context, &conversation_id)?;
                 }
                 if store.settings().worktrees().get_untracked().is_some() {
                     self.load_worktree_rows(window_id, cx, context)?;
@@ -231,7 +251,7 @@ impl LiliaDesktopApp {
         store: Store<WorkbenchStore>,
     ) -> Result<ConversationId, DesktopError> {
         Ok(
-            ConversationId::new(store.shell().active_task_id().get_untracked())
+            ConversationId::new(store.shell().active_conversation_id().get_untracked())
                 .map_err(HarnessError::from)?,
         )
     }
@@ -257,50 +277,59 @@ impl LiliaDesktopApp {
             .conversation_worktrees()
             .unwrap_or_default()
             .into_iter()
-            .map(|(task, _)| task.as_str().to_owned())
+            .map(|(conversation, _)| conversation.as_str().to_owned())
             .collect();
-        if store.shell().worktree_task_ids().get_untracked() != worktrees {
-            store.shell().worktree_task_ids().set(worktrees);
+        if store.shell().worktree_conversation_ids().get_untracked() != worktrees {
+            store.shell().worktree_conversation_ids().set(worktrees);
         }
     }
 
-    fn show_workplace(&self, window_id: WindowId, task_id: &str) {
+    fn show_workplace(&self, window_id: WindowId, conversation_id: &str) {
         let Some(session) = self.windows.get(&window_id) else {
             return;
         };
         let store = session.store;
-        if store.shell().active_task_id().get_untracked() != task_id {
+        if store.shell().active_conversation_id().get_untracked() != conversation_id {
             return;
         }
-        if let Ok(task) = ConversationId::new(task_id)
-            && let Ok(workspace) = self.harness_read().conversation_workspace(&task)
+        if let Ok(conversation) = ConversationId::new(conversation_id)
+            && let Ok(workspace) = self.harness_read().conversation_workspace(&conversation)
         {
             let started = store.conversation().workplace().started().get_untracked();
             self.sync_workplace(store, &workspace, started, false);
         }
     }
 
-    /// Shows the directory `task_id` now works in, in every window that shows the conversation.
+    /// Shows the directory `conversation_id` now works in, in every window that shows the conversation.
     fn reload_after_place_change(
         &mut self,
         window_id: WindowId,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
-        task_id: &str,
+        conversation_id: &str,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
         self.tell_other_windows(window_id, || {
-            WorkplaceMsg::PlaceChanged(task_id.to_owned()).into()
+            WorkplaceMsg::PlaceChanged(conversation_id.to_owned()).into()
         });
-        let active = store.shell().active_task_id().get_untracked();
+        let active = store.shell().active_conversation_id().get_untracked();
         let project = store.shell().active_project_id().get_untracked();
         let project = (!project.is_empty()).then_some(project);
-        let shown = if active.is_empty() { task_id } else { &active };
+        let shown = if active.is_empty() {
+            conversation_id
+        } else {
+            &active
+        };
         match self.dispatch_context_for(window_id, context) {
             Some(context) => {
-                self.spawn_load_task_selection(context, project, Some(shown.to_owned()), None);
+                self.spawn_load_conversation_selection(
+                    context,
+                    project,
+                    Some(shown.to_owned()),
+                    None,
+                );
                 Ok(())
             }
             None => self.sync_store_from_harness(store, project.as_deref(), Some(shown), None),
@@ -324,15 +353,15 @@ impl LiliaDesktopApp {
     fn set_workplace(
         &self,
         window_id: WindowId,
-        task_id: &str,
+        conversation_id: &str,
         worktree: bool,
     ) -> Result<(), DesktopError> {
-        let task = ConversationId::new(task_id).map_err(HarnessError::from)?;
+        let conversation = ConversationId::new(conversation_id).map_err(HarnessError::from)?;
         self.harness_read()
-            .choose_conversation_workspace(&task, worktree)?;
-        self.show_workplace(window_id, task_id);
+            .choose_conversation_workspace(&conversation, worktree)?;
+        self.show_workplace(window_id, conversation_id);
         self.tell_other_windows(window_id, || {
-            WorkplaceMsg::PlaceChanged(task_id.to_owned()).into()
+            WorkplaceMsg::PlaceChanged(conversation_id.to_owned()).into()
         });
         Ok(())
     }
@@ -344,28 +373,31 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         worktree: bool,
     ) -> Result<(), DesktopError> {
-        let Some(task_id) = self.ensure_active_conversation(window_id)? else {
+        let Some(conversation_id) = self.ensure_active_conversation(window_id)? else {
             return Ok(());
         };
         // Recorded right away: the next message may follow at once.
-        self.set_workplace(window_id, &task_id, worktree)?;
+        self.set_workplace(window_id, &conversation_id, worktree)?;
         if worktree {
-            self.check_worktree_base(window_id, cx, context, task_id, None)?;
+            self.check_worktree_base(window_id, cx, context, conversation_id, None)?;
         }
         Ok(())
     }
 
-    /// Finds out whether the project of `task_id` can have a worktree, then goes on with `ready`.
+    /// Finds out whether the project of `conversation_id` can have a worktree, then goes on with `ready`.
     fn check_worktree_base(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
-        task_id: String,
+        conversation_id: String,
         ready: Option<WorkplaceMsg>,
     ) -> Result<(), DesktopError> {
-        let task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
-        let project = self.harness_read().product_store().get_conversation(&task);
+        let conversation = ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
+        let project = self
+            .harness_read()
+            .product_store()
+            .get_conversation(&conversation);
         let project = project.map_err(HarnessError::from)?.project_id;
         let harness = self.harness_arc();
         let key = TaskKey::window(window_id, "workplace.choose");
@@ -385,7 +417,7 @@ impl LiliaDesktopApp {
                         if ready.is_some() {
                             failed
                         } else {
-                            failed.with(WorkplaceMsg::WorktreeUnavailable(task_id))
+                            failed.with(WorkplaceMsg::WorktreeUnavailable(conversation_id))
                         }
                     }
                 }
@@ -402,65 +434,79 @@ impl LiliaDesktopApp {
             return Ok(None);
         };
         let store = session.store;
-        let active = store.shell().active_task_id().get_untracked();
+        let active = store.shell().active_conversation_id().get_untracked();
         if !active.is_empty() {
             return Ok(Some(active));
         }
         let project = store.shell().active_project_id().get_untracked();
-        let (project, task) = self.create_bound_task(&project)?;
+        let (project, conversation) = self.create_bound_conversation(&project)?;
         // Selecting another conversation replaces the draft with that conversation's own.
         let composer = store.conversation().composer();
         let prompt = composer.draft_prompt().get_untracked();
         let attachments = composer.composer_attachments().get_untracked();
         let parallel = store.conversation().workplace().parallel().get_untracked();
-        self.sync_active_task_projection(window_id, store, Some(&project), Some(&task))?;
+        self.sync_active_conversation_projection(
+            window_id,
+            store,
+            Some(&project),
+            Some(&conversation),
+        )?;
         composer.draft_prompt().set(prompt);
         composer.composer_attachments().set(attachments);
         store.conversation().workplace().parallel().set(parallel);
-        Ok(Some(task))
+        Ok(Some(conversation))
     }
 
-    /// Another conversation that is at work in the project directory `task_id` would use.
-    fn parallel_work(&self, store: Store<WorkbenchStore>, task_id: &str) -> Option<ParallelWork> {
+    /// Another conversation that is at work in the project directory `conversation_id` would use.
+    fn parallel_work(
+        &self,
+        store: Store<WorkbenchStore>,
+        conversation_id: &str,
+    ) -> Option<ParallelWork> {
         let guard = self.harness_read();
         let place = |id: &str| {
-            let task = ConversationId::new(id).ok()?;
-            guard.conversation_workspace(&task).ok()
+            let conversation = ConversationId::new(id).ok()?;
+            guard.conversation_workspace(&conversation).ok()
         };
-        if !task_id.is_empty() && place(task_id)? != ConversationWorkspace::ProjectDirectory {
+        if !conversation_id.is_empty()
+            && place(conversation_id)? != ConversationWorkspace::ProjectDirectory
+        {
             return None;
         }
-        let tasks = store.shell().tasks().get_untracked();
-        let archived = store.shell().archived_task_ids().get_untracked();
-        let project = tasks.iter().find(|task| task.id == task_id).map_or_else(
-            || store.shell().active_project_id().get_untracked(),
-            |task| task.project_id.clone(),
-        );
+        let conversations = store.shell().conversations().get_untracked();
+        let archived = store.shell().archived_conversation_ids().get_untracked();
+        let project = conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)
+            .map_or_else(
+                || store.shell().active_project_id().get_untracked(),
+                |conversation| conversation.project_id.clone(),
+            );
         super::coding::workspace_root(&guard, &project).ok()??;
         // A turn that waits for an answer goes on in the same directory once it has one.
         let at_work = |id: &str| {
             self.windows
                 .values()
-                .any(|session| Self::is_task_generating(session.store, id))
-                || ConversationId::new(id).is_ok_and(|task| {
+                .any(|session| Self::is_conversation_generating(session.store, id))
+                || ConversationId::new(id).is_ok_and(|conversation| {
                     matches!(
-                        guard.run_states().state(&task),
+                        guard.run_states().state(&conversation),
                         ConversationRunState::Running | ConversationRunState::WaitingUser
                     )
                 })
         };
-        tasks
+        conversations
             .iter()
-            .find(|task| {
-                task.id != task_id
-                    && !archived.contains(&task.id)
-                    && task.project_id == project
-                    && at_work(&task.id)
-                    && place(&task.id) == Some(ConversationWorkspace::ProjectDirectory)
+            .find(|conversation| {
+                conversation.id != conversation_id
+                    && !archived.contains(&conversation.id)
+                    && conversation.project_id == project
+                    && at_work(&conversation.id)
+                    && place(&conversation.id) == Some(ConversationWorkspace::ProjectDirectory)
             })
-            .map(|task| ParallelWork {
-                task_id: task.id.clone(),
-                title: task.title.clone(),
+            .map(|conversation| ParallelWork {
+                conversation_id: conversation.id.clone(),
+                title: conversation.title.clone(),
             })
     }
 
@@ -471,7 +517,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &AppContext,
         store: Store<WorkbenchStore>,
-        task_id: &str,
+        conversation_id: &str,
         prompt: Option<&str>,
     ) -> bool {
         let place = store.conversation().workplace();
@@ -479,7 +525,7 @@ impl LiliaDesktopApp {
             place.parallel().set(None);
             return false;
         }
-        let Some(parallel) = self.parallel_work(store, task_id) else {
+        let Some(parallel) = self.parallel_work(store, conversation_id) else {
             place.parallel().set(None);
             return false;
         };
@@ -507,11 +553,11 @@ impl LiliaDesktopApp {
         match choice {
             ParallelChoice::ProjectDirectory => self.send_held_prompt(window_id, cx, context),
             ParallelChoice::Worktree => {
-                let Some(task_id) = self.ensure_active_conversation(window_id)? else {
+                let Some(conversation_id) = self.ensure_active_conversation(window_id)? else {
                     return Ok(());
                 };
-                let ready = WorkplaceMsg::ParallelReady(task_id.clone());
-                self.check_worktree_base(window_id, cx, context, task_id, Some(ready))
+                let ready = WorkplaceMsg::ParallelReady(conversation_id.clone());
+                self.check_worktree_base(window_id, cx, context, conversation_id, Some(ready))
             }
             ParallelChoice::Wait => self.queue_held_prompt(window_id, cx),
         }
@@ -544,7 +590,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        let Some(task_id) = self.ensure_active_conversation(window_id)? else {
+        let Some(conversation_id) = self.ensure_active_conversation(window_id)? else {
             return Ok(());
         };
         let Some(session) = self.windows.get(&window_id) else {
@@ -564,12 +610,12 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         self.clear_active_draft(window_id, cx);
-        self.persistence.remove_task_draft(&task_id);
+        self.persistence.remove_conversation_draft(&conversation_id);
         store.conversation().workplace().parallel().set(None);
-        self.enqueue_prompt(store, &task_id, prompt, attachments);
+        self.enqueue_prompt(store, &conversation_id, prompt, attachments);
         self.composer
             .waiting_for_directory
-            .insert(task_id, window_id);
+            .insert(conversation_id, window_id);
         self.show_toast(store, "info", "已加入待发送队列，另一个会话结束后自动发送");
         // The other conversation may have ended while the card was open.
         self.send_waiting_prompt(window_id, cx, None)
@@ -601,7 +647,7 @@ impl LiliaDesktopApp {
             let shown = session.store;
             let parallel = shown.conversation().workplace().parallel();
             if parallel.get_untracked().is_some() {
-                let active = shown.shell().active_task_id().get_untracked();
+                let active = shown.shell().active_conversation_id().get_untracked();
                 let current = self.parallel_work(shown, &active);
                 if parallel.get_untracked() != current {
                     parallel.set(current);
@@ -609,30 +655,37 @@ impl LiliaDesktopApp {
             }
         }
         let waiting = self.composer.waiting_for_directory.clone();
-        for (task_id, owner) in waiting {
+        for (conversation_id, owner) in waiting {
             let owner = if self.windows.contains_key(&owner) {
                 owner
             } else {
                 WindowId::PRIMARY
             };
             if owner != window_id
-                || self.is_task_running(store, &task_id)
-                || self.parallel_work(store, &task_id).is_some()
+                || self.is_conversation_running(store, &conversation_id)
+                || self.parallel_work(store, &conversation_id).is_some()
             {
                 continue;
             }
-            self.composer.waiting_for_directory.remove(&task_id);
-            if self.task_read_only_reason(store, &task_id).is_some() {
+            self.composer.waiting_for_directory.remove(&conversation_id);
+            if self
+                .conversation_read_only_reason(store, &conversation_id)
+                .is_some()
+            {
                 continue;
             }
-            let Some(item) = self.take_next_queued_prompt(store, &task_id) else {
+            let Some(item) = self.take_next_queued_prompt(store, &conversation_id) else {
                 continue;
             };
             let sent = match self.dispatch_context_for(window_id, context) {
-                Some(context) => {
-                    self.dispatch_queued_prompt_async(window_id, cx, &context, &task_id, item)
-                }
-                None => self.dispatch_queued_prompt_sync(window_id, cx, &task_id, item),
+                Some(context) => self.dispatch_queued_prompt_async(
+                    window_id,
+                    cx,
+                    &context,
+                    &conversation_id,
+                    item,
+                ),
+                None => self.dispatch_queued_prompt_sync(window_id, cx, &conversation_id, item),
             };
             if let Err(error) = sent {
                 self.show_toast(store, "danger", error.to_string());
@@ -651,27 +704,27 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task = self.active_conversation(store)?;
-        if self.is_task_running(store, task.as_str()) {
+        let conversation = self.active_conversation(store)?;
+        if self.is_conversation_running(store, conversation.as_str()) {
             self.show_toast(store, "warning", "会话正在运行，结束后再合入");
             return Ok(());
         }
         let title = store
             .shell()
-            .tasks()
+            .conversations()
             .get_untracked()
             .into_iter()
-            .find(|row| row.id == task.as_str())
+            .find(|row| row.id == conversation.as_str())
             .map(|row| row.title)
             .unwrap_or_default();
         store.conversation().workplace().merge().set(MergeStore {
             open: true,
-            task_id: task.as_str().to_owned(),
+            conversation_id: conversation.as_str().to_owned(),
             pull_request_title: title.clone(),
             title,
             ..MergeStore::default()
         });
-        self.load_merge_overview(window_id, cx, context, task)
+        self.load_merge_overview(window_id, cx, context, conversation)
     }
 
     fn load_merge_overview(
@@ -679,7 +732,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
-        task: ConversationId,
+        conversation: ConversationId,
     ) -> Result<(), DesktopError> {
         let workspaces = self.harness_read().workspaces();
         let key = TaskKey::window(window_id, "workplace.merge.load");
@@ -687,24 +740,27 @@ impl LiliaDesktopApp {
             cx,
             context,
             Task::new(window_id, key, Policy::ReplacePrevious, move |_| {
-                let overview = workspaces.merge_overview(&task).map(|mut overview| {
-                    if let Some(remote) = &overview.remote {
-                        overview.pull_request = workspaces.supports_pull_request(&task, remote);
-                    }
-                    Box::new(overview)
-                });
+                let overview = workspaces
+                    .merge_overview(&conversation)
+                    .map(|mut overview| {
+                        if let Some(remote) = &overview.remote {
+                            overview.pull_request =
+                                workspaces.supports_pull_request(&conversation, remote);
+                        }
+                        Box::new(overview)
+                    });
                 TaskOutcome::done(WorkplaceMsg::MergeLoaded {
-                    task_id: task.as_str().to_owned(),
+                    conversation_id: conversation.as_str().to_owned(),
                     result: overview.map_err(|error| error.to_string()),
                 })
             }),
         )
     }
 
-    /// Work that changes the repository of the project `task` belongs to.
-    fn repository_key(&self, task: &ConversationId) -> Result<TaskKey, DesktopError> {
+    /// Work that changes the repository of the project `conversation` belongs to.
+    fn repository_key(&self, conversation: &ConversationId) -> Result<TaskKey, DesktopError> {
         let guard = self.harness_read();
-        let workspace = guard.conversation_workspace_ref(task)?;
+        let workspace = guard.conversation_workspace_ref(conversation)?;
         let key = Lanes::IndexAndRefs.key(&workspace.key());
         Ok(
             match super::coding::workspace_root(&guard, &workspace.key())? {
@@ -728,7 +784,7 @@ impl LiliaDesktopApp {
         let Some(overview) = request.overview.clone().filter(|_| request.can_confirm()) else {
             return Ok(());
         };
-        if self.is_task_running(session.store, &request.task_id) {
+        if self.is_conversation_running(session.store, &request.conversation_id) {
             merge
                 .error()
                 .set(String::from("会话正在运行，结束后再合入"));
@@ -736,16 +792,17 @@ impl LiliaDesktopApp {
         }
         merge.busy().set(true);
         merge.error().set(String::new());
-        let task = ConversationId::new(&request.task_id).map_err(HarnessError::from)?;
-        let key = self.repository_key(&task)?;
+        let conversation =
+            ConversationId::new(&request.conversation_id).map_err(HarnessError::from)?;
+        let key = self.repository_key(&conversation)?;
         let workspaces = self.harness_read().workspaces();
         self.run_task(
             cx,
             context,
             Task::new(window_id, key, Policy::Queue, move |_| {
                 TaskOutcome::done(WorkplaceMsg::MergeDone {
-                    task_id: request.task_id.clone(),
-                    result: carry_out(&workspaces, &task, &request, &overview),
+                    conversation_id: request.conversation_id.clone(),
+                    result: carry_out(&workspaces, &conversation, &request, &overview),
                 })
             })
             .slow(true),
@@ -757,7 +814,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
-        task_id: &str,
+        conversation_id: &str,
         result: Result<MergeDone, String>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
@@ -765,13 +822,14 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let merge = store.conversation().workplace().merge();
-        let shown = merge.task_id().get_untracked() == task_id;
+        let shown = merge.conversation_id().get_untracked() == conversation_id;
         match result {
             Err(error) if shown => {
                 merge.busy().set(false);
                 // The branches may have moved, so what the dialog shows is read again.
-                let task = ConversationId::new(task_id).map_err(HarnessError::from)?;
-                self.load_merge_overview(window_id, cx, context, task)?;
+                let conversation =
+                    ConversationId::new(conversation_id).map_err(HarnessError::from)?;
+                self.load_merge_overview(window_id, cx, context, conversation)?;
                 merge.error().set(error);
                 return Ok(());
             }
@@ -791,16 +849,16 @@ impl LiliaDesktopApp {
                 }
             }
         }
-        self.reload_after_place_change(window_id, context, task_id)?;
+        self.reload_after_place_change(window_id, context, conversation_id)?;
         self.refresh_diff_with_ctx(window_id, cx, context)
     }
 
-    /// Whether ending `task_id` first needs a look at its worktree. That look then goes on with
+    /// Whether ending `conversation_id` first needs a look at its worktree. That look then goes on with
     /// `end`, after asking if something would be left behind.
-    pub(super) fn worktree_needs_check(&self, task_id: &str) -> bool {
-        ConversationId::new(task_id).is_ok_and(|task| {
+    pub(super) fn worktree_needs_check(&self, conversation_id: &str) -> bool {
+        ConversationId::new(conversation_id).is_ok_and(|conversation| {
             matches!(
-                self.harness_read().conversation_workspace(&task),
+                self.harness_read().conversation_workspace(&conversation),
                 Ok(ConversationWorkspace::Worktree(_))
             )
         })
@@ -811,19 +869,19 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
-        task_id: &str,
+        conversation_id: &str,
         end: WorktreeEnd,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        if end != WorktreeEnd::Archive && self.is_task_running(store, task_id) {
+        if end != WorktreeEnd::Archive && self.is_conversation_running(store, conversation_id) {
             self.show_toast(store, "warning", "会话正在运行，请先停止");
             return Ok(());
         }
-        let task = ConversationId::new(task_id).map_err(HarnessError::from)?;
-        let task_id = task_id.to_owned();
+        let conversation = ConversationId::new(conversation_id).map_err(HarnessError::from)?;
+        let conversation_id = conversation_id.to_owned();
         let workspaces = self.harness_read().workspaces();
         let key = TaskKey::window(window_id, "workplace.check");
         self.run_task(
@@ -832,10 +890,10 @@ impl LiliaDesktopApp {
             Task::new(window_id, key, Policy::ReplacePrevious, move |_| {
                 TaskOutcome::done(WorkplaceMsg::WorktreeChecked {
                     left: workspaces
-                        .unfinished(&task)
+                        .unfinished(&conversation)
                         .map(|left| left.map(Box::new))
                         .map_err(|error| error.to_string()),
-                    task_id,
+                    conversation_id,
                     end,
                 })
             }),
@@ -846,20 +904,20 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        task_id: &str,
+        conversation_id: &str,
         end: WorktreeEnd,
         left: WorktreeLeft,
     ) -> Result<(), DesktopError> {
         let finished =
             matches!(&left, Ok(left) if left.as_ref().is_none_or(|left| left.is_finished()));
         if end == WorktreeEnd::Archive && finished {
-            return self.archive_task_immediately(window_id, cx, task_id);
+            return self.archive_conversation_immediately(window_id, cx, conversation_id);
         }
         self.request_confirm(
             window_id,
             cx,
             PendingConfirmAction::EndWorktree {
-                task_id: task_id.to_owned(),
+                conversation_id: conversation_id.to_owned(),
                 end,
                 left,
             },
@@ -871,14 +929,14 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        task_id: &str,
+        conversation_id: &str,
         end: WorktreeEnd,
         left: WorktreeLeft,
     ) -> Result<(), DesktopError> {
         if end == WorktreeEnd::Archive {
-            return self.archive_task_immediately(window_id, cx, task_id);
+            return self.archive_conversation_immediately(window_id, cx, conversation_id);
         }
-        let task = ConversationId::new(task_id).map_err(HarnessError::from)?;
+        let conversation = ConversationId::new(conversation_id).map_err(HarnessError::from)?;
         let removal = match left {
             Ok(Some(left)) if left.is_finished() => WorktreeRemoval::Finished {
                 ignored: left.ignored_files,
@@ -890,16 +948,16 @@ impl LiliaDesktopApp {
             Err(_) => WorktreeRemoval::LeaveBehind,
         };
         let left_behind = removal == WorktreeRemoval::LeaveBehind;
-        let key = self.repository_key(&task)?;
-        let task_id = task_id.to_owned();
+        let key = self.repository_key(&conversation)?;
+        let conversation_id = conversation_id.to_owned();
         let workspaces = self.harness_read().workspaces();
         self.run_task(
             cx,
             None,
             Task::new(window_id, key, Policy::Queue, move |_| {
-                match workspaces.remove(&task, removal) {
+                match workspaces.remove(&conversation, removal) {
                     Ok(()) => TaskOutcome::done(WorkplaceMsg::WorktreeRemoved {
-                        task_id,
+                        conversation_id,
                         end,
                         left_behind,
                     }),
@@ -926,25 +984,27 @@ impl LiliaDesktopApp {
                     let guard = harness.read().expect("harness lock poisoned");
                     guard
                         .conversation_worktrees()
-                        .and_then(|worktrees| Ok((worktrees, guard.list_tasks()?)))
+                        .and_then(|worktrees| Ok((worktrees, guard.list_conversations()?)))
                 };
                 match listed {
-                    Ok((worktrees, tasks)) => TaskOutcome::done(WorkplaceMsg::WorktreesLoaded(
-                        worktrees
-                            .into_iter()
-                            .filter(|(_, worktree)| Path::new(&worktree.path).exists())
-                            .map(|(id, worktree)| WorktreeRow {
-                                title: tasks
-                                    .iter()
-                                    .find(|task| task.id == id)
-                                    .map(|task| task.title.clone())
-                                    .unwrap_or_default(),
-                                task_id: id.as_str().to_owned(),
-                                bytes: directory_size(Path::new(&worktree.path)),
-                                branch: worktree.branch,
-                            })
-                            .collect(),
-                    )),
+                    Ok((worktrees, conversations)) => {
+                        TaskOutcome::done(WorkplaceMsg::WorktreesLoaded(
+                            worktrees
+                                .into_iter()
+                                .filter(|(_, worktree)| Path::new(&worktree.path).exists())
+                                .map(|(id, worktree)| WorktreeRow {
+                                    title: conversations
+                                        .iter()
+                                        .find(|conversation| conversation.id == id)
+                                        .map(|conversation| conversation.title.clone())
+                                        .unwrap_or_default(),
+                                    conversation_id: id.as_str().to_owned(),
+                                    bytes: directory_size(Path::new(&worktree.path)),
+                                    branch: worktree.branch,
+                                })
+                                .collect(),
+                        ))
+                    }
                     Err(error) => TaskOutcome::failed(error),
                 }
             }),
@@ -980,7 +1040,7 @@ fn show_overview(store: Store<WorkbenchStore>, result: Result<Box<MergeOverview>
 
 fn carry_out(
     workspaces: &ConversationWorkspaces,
-    task: &ConversationId,
+    conversation: &ConversationId,
     request: &MergeStore,
     overview: &MergeOverview,
 ) -> Result<MergeDone, String> {
@@ -988,14 +1048,14 @@ fn carry_out(
     let missing = || text(HarnessError::NoWorktree);
     let push = || {
         let remote = overview.remote.as_deref().ok_or_else(missing)?;
-        workspaces.push(task, remote).map_err(text)?;
+        workspaces.push(conversation, remote).map_err(text)?;
         Ok::<_, String>(remote)
     };
     let ignored = overview.ignored_files.clone();
     let (message, pull_request, removal) = match request.target {
         MergeTarget::BaseBranch => {
             let preflight = overview.preflight.as_ref().map_err(|_| missing())?;
-            workspaces.merge(task, preflight).map_err(text)?;
+            workspaces.merge(conversation, preflight).map_err(text)?;
             (
                 format!("已合入 {}", overview.base_branch),
                 None,
@@ -1005,7 +1065,7 @@ fn carry_out(
         MergeTarget::PullRequest => {
             let title = request.pull_request_title.trim();
             let pull_request = workspaces
-                .create_pull_request(task, push()?, title, "")
+                .create_pull_request(conversation, push()?, title, "")
                 .map_err(|error| format!("分支已推送，但没有创建 PR：{error}"))?;
             let message = if pull_request.created {
                 "已创建 PR"
@@ -1029,7 +1089,7 @@ fn carry_out(
     };
     let removal_error = request
         .remove_worktree
-        .then(|| workspaces.remove(task, removal).err())
+        .then(|| workspaces.remove(conversation, removal).err())
         .flatten()
         .map(text);
     Ok(MergeDone {

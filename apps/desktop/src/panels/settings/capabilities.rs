@@ -98,18 +98,18 @@ pub(crate) fn build_mcp_elicitation_section(
     store: Store<WorkbenchStore>,
     accept_prefix: &'static str,
     decline_prefix: &'static str,
-    only_active_task: bool,
+    only_active_conversation: bool,
 ) -> impl IntoView {
     let settings = store.settings();
     let shell = store.shell();
     when(
         move || {
-            let active_task = shell.active_task_id().get();
+            let active_conversation = shell.active_conversation_id().get();
             settings.mcp_elicitations().with(|rows| {
                 rows.iter().any(|row| {
-                    !only_active_task
-                        || row.target_task_id.is_empty()
-                        || row.target_task_id == active_task
+                    !only_active_conversation
+                        || row.target_conversation_id.is_empty()
+                        || row.target_conversation_id == active_conversation
                 })
             })
         },
@@ -120,11 +120,11 @@ pub(crate) fn build_mcp_elicitation_section(
                     .mcp_elicitations()
                     .keyed(|row| row.key.clone())
                     .each(move |row| {
-                        let target_task = row.target_task_id().get_untracked();
-                        let active_task = shell.active_task_id().get_untracked();
-                        let visible = !only_active_task
-                            || target_task.is_empty()
-                            || target_task == active_task;
+                        let target_conversation = row.target_conversation_id().get_untracked();
+                        let active_conversation = shell.active_conversation_id().get_untracked();
+                        let visible = !only_active_conversation
+                            || target_conversation.is_empty()
+                            || target_conversation == active_conversation;
                         if !visible {
                             return None;
                         }

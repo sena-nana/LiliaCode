@@ -73,16 +73,19 @@ impl Fixture {
             .into_iter()
             .find(|candidate| candidate.name == "demo")
             .unwrap_or(project);
-        let task = self.runtime.create_task(Some(&project.id), title).unwrap();
+        let conversation = self
+            .runtime
+            .create_conversation(Some(&project.id), title)
+            .unwrap();
         self.runtime
-            .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+            .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
             .unwrap();
         if worktree {
             self.runtime
-                .choose_conversation_workspace(&task.id, true)
+                .choose_conversation_workspace(&conversation.id, true)
                 .unwrap();
         }
-        task
+        conversation
     }
 
     fn write(&self, conversation: &ProductConversation, path: &str, content: &str) {
@@ -101,7 +104,7 @@ impl Fixture {
         self.adapter
             .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
         self.runtime
-            .run_task_prompt(&conversation.id, "go")
+            .run_conversation_prompt(&conversation.id, "go")
             .expect("run turn");
     }
 
@@ -209,7 +212,9 @@ fn a_restart_keeps_the_worktree_and_a_missing_one_never_becomes_the_project_dire
     let workspace = WorkspaceRef::Conversation(conversation.id.clone());
     std::fs::remove_dir_all(directory.parent().unwrap()).unwrap();
     assert!(matches!(
-        fixture.runtime.run_task_prompt(&conversation.id, "go on"),
+        fixture
+            .runtime
+            .run_conversation_prompt(&conversation.id, "go on"),
         Err(HarnessError::WorktreeMissing(_))
     ));
     assert!(fixture.runtime.workspace_git_status(&workspace).is_err());
@@ -322,10 +327,10 @@ fn a_fork_builds_on_the_commits_of_the_worktree_it_came_from() {
         .workspaces()
         .commit_conversation_files(&source.id, &["a.txt".into()], "step")
         .unwrap();
-    let fork = fixture.runtime.fork_task(&source.id, None).unwrap();
+    let fork = fixture.runtime.fork_conversation(&source.id, None).unwrap();
     fixture
         .runtime
-        .set_task_lilia_permission_mode(&fork.id, LiliaPermissionMode::Bypass)
+        .set_conversation_lilia_permission_mode(&fork.id, LiliaPermissionMode::Bypass)
         .unwrap();
     fixture.write(&fork, "b.txt", "fork\n");
 
@@ -350,7 +355,7 @@ fn a_worktree_outlives_its_project_but_does_not_move_to_another() {
         Err(HarnessError::WorktreeInUse)
     ));
     assert!(matches!(
-        runtime.delete_task(&conversation.id),
+        runtime.delete_conversation(&conversation.id),
         Err(HarnessError::WorktreeInUse)
     ));
 
@@ -386,7 +391,7 @@ fn a_worktree_in_use_or_changed_since_it_was_looked_at_is_not_removed() {
     });
     fixture
         .runtime
-        .run_task_prompt(&conversation.id, "go")
+        .run_conversation_prompt(&conversation.id, "go")
         .unwrap();
     assert!(matches!(
         answers.recv().unwrap(),
@@ -444,7 +449,7 @@ fn commits_outlive_a_worktree_directory_that_someone_deleted() {
         Err(HarnessError::WorktreeMissing(_))
     ));
     assert!(matches!(
-        fixture.runtime.delete_task(&conversation.id),
+        fixture.runtime.delete_conversation(&conversation.id),
         Err(HarnessError::WorktreeInUse)
     ));
     workspaces
@@ -475,7 +480,9 @@ fn a_directory_that_is_no_worktree_any_more_is_not_taken_for_the_repository_arou
     let workspace = WorkspaceRef::Conversation(conversation.id.clone());
     assert!(fixture.runtime.workspace_git_status(&workspace).is_err());
     assert!(matches!(
-        fixture.runtime.run_task_prompt(&conversation.id, "go on"),
+        fixture
+            .runtime
+            .run_conversation_prompt(&conversation.id, "go on"),
         Err(HarnessError::WorktreeMissing(_))
     ));
     assert!(workspaces.unfinished(&conversation.id).is_err());
@@ -483,7 +490,10 @@ fn a_directory_that_is_no_worktree_any_more_is_not_taken_for_the_repository_arou
         .remove(&conversation.id, WorktreeRemoval::LeaveBehind)
         .unwrap();
     assert_eq!(read(&directory, "a.txt"), "changed\n");
-    fixture.runtime.delete_task(&conversation.id).unwrap();
+    fixture
+        .runtime
+        .delete_conversation(&conversation.id)
+        .unwrap();
 }
 
 #[test]

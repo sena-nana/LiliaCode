@@ -7,7 +7,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         context: &RuntimeProgramContext<DesktopMessage>,
-        task_id: String,
+        conversation_id: String,
         initial_status: &str,
         run_fn: F,
     ) -> Result<(), DesktopError>
@@ -23,7 +23,7 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             context,
-            task_id,
+            conversation_id,
             initial_status,
             None,
             run_fn,
@@ -36,7 +36,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         context: &RuntimeProgramContext<DesktopMessage>,
-        task_id: String,
+        conversation_id: String,
         initial_status: &str,
         pending_user_prompt: Option<String>,
         run_fn: F,
@@ -53,11 +53,11 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             context,
-            task_id,
+            conversation_id,
             initial_status,
             pending_user_prompt,
             |exec, tid| {
-                let session = exec.ensure_task_session(tid)?;
+                let session = exec.ensure_conversation_session(tid)?;
                 Ok((session.session_id, ()))
             },
             move |exec, tid, ()| run_fn(exec, tid),
@@ -70,7 +70,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         context: &RuntimeProgramContext<DesktopMessage>,
-        task_id: String,
+        conversation_id: String,
         initial_status: &str,
         prepare_fn: P,
         run_fn: R,
@@ -95,7 +95,7 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             context,
-            task_id,
+            conversation_id,
             initial_status,
             None,
             prepare_fn,
@@ -109,7 +109,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         context: &RuntimeProgramContext<DesktopMessage>,
-        task_id: String,
+        conversation_id: String,
         initial_status: &str,
         pending_user_prompt: Option<String>,
         prepare_fn: P,
@@ -135,40 +135,41 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if Self::is_task_generating(store, &task_id) {
+        if Self::is_conversation_generating(store, &conversation_id) {
             return Ok(());
         }
 
-        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_conversation =
+            ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
         let mut gen_ids = store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .get_untracked();
-        if !gen_ids.iter().any(|id| id == &task_id) {
-            gen_ids.push(task_id.clone());
+        if !gen_ids.iter().any(|id| id == &conversation_id) {
+            gen_ids.push(conversation_id.clone());
             store
                 .conversation()
                 .live()
-                .generating_task_ids()
+                .generating_conversation_ids()
                 .set(gen_ids);
         }
         let running_count = store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .get_untracked()
             .len();
         self.sync_tray_running_count(running_count);
         let mut streams = store.conversation().live().live_streams().get_untracked();
-        let mut stream_state = LiveTaskStreamState::empty(task_id.clone());
+        let mut stream_state = LiveConversationStreamState::empty(conversation_id.clone());
         stream_state.status_label = initial_status.to_owned();
         if let Some(prompt) = pending_user_prompt
             && !prompt.trim().is_empty()
         {
             stream_state.set_pending_user_prompt(prompt);
         }
-        streams.insert(task_id.clone(), stream_state);
+        streams.insert(conversation_id.clone(), stream_state);
         store.conversation().live().live_streams().set(streams);
         store
             .tools()
@@ -184,17 +185,17 @@ impl LiliaDesktopApp {
         cx.flush_reactive()?;
         self.publish_desktop_remote_event(
             "turn.started",
-            &task_id,
+            &conversation_id,
             serde_json::json!({
-                "taskId": task_id,
+                "taskId": conversation_id,
                 "status": "running",
             }),
         );
         self.publish_desktop_remote_event(
             "task.updated",
-            &task_id,
+            &conversation_id,
             serde_json::json!({
-                "taskId": task_id,
+                "taskId": conversation_id,
                 "status": "running",
             }),
         );
@@ -203,17 +204,17 @@ impl LiliaDesktopApp {
         let elicit_harness = self.harness_arc();
         let activity_harness = self.harness_arc();
         let subagent_approvals = Arc::clone(&self.subagent_approvals);
-        let watched_processes = Arc::clone(&self.watched_process_tasks);
+        let watched_processes = Arc::clone(&self.watched_process_conversations);
         let dispatch_ctx = context.clone();
         std::thread::spawn(move || {
             let _turn_keep_awake = lilia_platform::power::KeepAwakeGuard::acquire().ok();
-            let prepared = match prepare_fn(&turn_executor, &parsed_task) {
+            let prepared = match prepare_fn(&turn_executor, &parsed_conversation) {
                 Ok(pair) => pair,
                 Err(err) => {
                     let cancelled = err.is_cancelled();
                     dispatch_ctx.dispatch(
                         ConversationMsg::TurnFinished {
-                            task_id,
+                            conversation_id,
                             status_note: cancelled.then(|| String::from("已停止生成")),
                             error: (!cancelled).then(|| err.to_string()),
                             cancelled,
@@ -229,21 +230,25 @@ impl LiliaDesktopApp {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let term_sub = turn_executor.subscribe_terminal_stream();
             let mut forwarder_handles = Vec::new();
-            let task_stream = turn_executor.subscribe_task_stream(&parsed_task).ok();
-            let session_tracker = task_stream.as_ref().map(|stream| stream.tracker.clone());
-            if let Some(stream) = task_stream {
-                let TaskStreamHandle {
+            let conversation_stream = turn_executor
+                .subscribe_conversation_stream(&parsed_conversation)
+                .ok();
+            let session_tracker = conversation_stream
+                .as_ref()
+                .map(|stream| stream.tracker.clone());
+            if let Some(stream) = conversation_stream {
+                let ConversationStreamHandle {
                     mut durable, live, ..
                 } = stream;
                 let live_stop = Arc::clone(&stop_flag);
                 let live_ctx = dispatch_ctx.clone();
-                let live_task_id = task_id.clone();
+                let live_conversation_id = conversation_id.clone();
                 forwarder_handles.push(std::thread::spawn(move || {
                     let forward_live = |ev: lilia_harness::LiveModelStreamEvent| match ev.event {
                         ModelStreamEvent::ReasoningDelta { text, .. } if !text.is_empty() => {
                             live_ctx.dispatch(
                                 ConversationMsg::StreamReasoningDelta {
-                                    task_id: live_task_id.clone(),
+                                    conversation_id: live_conversation_id.clone(),
                                     delta: text,
                                 }
                                 .into(),
@@ -252,7 +257,7 @@ impl LiliaDesktopApp {
                         ModelStreamEvent::MessageDelta { text, .. } if !text.is_empty() => {
                             live_ctx.dispatch(
                                 ConversationMsg::StreamTextDelta {
-                                    task_id: live_task_id.clone(),
+                                    conversation_id: live_conversation_id.clone(),
                                     delta: text,
                                 }
                                 .into(),
@@ -275,7 +280,7 @@ impl LiliaDesktopApp {
 
                 let durable_stop = Arc::clone(&stop_flag);
                 let durable_ctx = dispatch_ctx.clone();
-                let durable_task_id = task_id.clone();
+                let durable_conversation_id = conversation_id.clone();
                 let mut subagent_live = turn_executor.subscribe_subagent_live();
                 let subagent_tracker = session_tracker.clone();
                 forwarder_handles.push(std::thread::spawn(move || {
@@ -291,7 +296,7 @@ impl LiliaDesktopApp {
                                     let summary = summarize_tool_input(&name, &input);
                                     durable_ctx.dispatch(
                                         ConversationMsg::StreamToolCallStarted {
-                                            task_id: durable_task_id.clone(),
+                                            conversation_id: durable_conversation_id.clone(),
                                             call_id,
                                             tool_name: name.clone(),
                                             summary,
@@ -300,7 +305,7 @@ impl LiliaDesktopApp {
                                     );
                                     durable_ctx.dispatch(
                                         ConversationMsg::StreamStatusNote {
-                                            task_id: durable_task_id.clone(),
+                                            conversation_id: durable_conversation_id.clone(),
                                             note: format!("正在执行 {name}..."),
                                         }
                                         .into(),
@@ -312,7 +317,7 @@ impl LiliaDesktopApp {
                                     let ok = !is_tool_summary_explicit_failure(&summary);
                                     durable_ctx.dispatch(
                                         ConversationMsg::StreamToolCallFinished {
-                                            task_id: durable_task_id.clone(),
+                                            conversation_id: durable_conversation_id.clone(),
                                             call_id,
                                             ok,
                                             detail: summary,
@@ -321,7 +326,7 @@ impl LiliaDesktopApp {
                                     );
                                     durable_ctx.dispatch(
                                         ConversationMsg::StreamStatusNote {
-                                            task_id: durable_task_id.clone(),
+                                            conversation_id: durable_conversation_id.clone(),
                                             note: String::from("正在整理回复..."),
                                         }
                                         .into(),
@@ -333,7 +338,7 @@ impl LiliaDesktopApp {
                                     let ok = !is_tool_summary_explicit_failure(&summary);
                                     durable_ctx.dispatch(
                                         ConversationMsg::StreamToolCallFinished {
-                                            task_id: durable_task_id.clone(),
+                                            conversation_id: durable_conversation_id.clone(),
                                             call_id,
                                             ok,
                                             detail: summary,
@@ -344,7 +349,7 @@ impl LiliaDesktopApp {
                                 AgentEvent::SubAgentStatus { status, .. } => {
                                     durable_ctx.dispatch(
                                         ConversationMsg::StreamStatusNote {
-                                            task_id: durable_task_id.clone(),
+                                            conversation_id: durable_conversation_id.clone(),
                                             note: status.summary,
                                         }
                                         .into(),
@@ -359,7 +364,7 @@ impl LiliaDesktopApp {
                             for note in tracker.drain_status_notes() {
                                 durable_ctx.dispatch(
                                     ConversationMsg::StreamStatusNote {
-                                        task_id: durable_task_id.clone(),
+                                        conversation_id: durable_conversation_id.clone(),
                                         note,
                                     }
                                     .into(),
@@ -374,7 +379,7 @@ impl LiliaDesktopApp {
                             if matches && !up.node.summary.trim().is_empty() {
                                 durable_ctx.dispatch(
                                     ConversationMsg::StreamStatusNote {
-                                        task_id: durable_task_id.clone(),
+                                        conversation_id: durable_conversation_id.clone(),
                                         note: up.node.summary,
                                     }
                                     .into(),
@@ -448,14 +453,14 @@ impl LiliaDesktopApp {
 
             let activity_stop = Arc::clone(&stop_flag);
             let activity_ctx = dispatch_ctx.clone();
-            let activity_task = parsed_task.clone();
+            let activity_conversation = parsed_conversation.clone();
             forwarder_handles.push(std::thread::spawn(move || {
                 super::session_activity::watch_session_activity(
                     &activity_harness,
                     &subagent_approvals,
                     &watched_processes,
                     &activity_ctx,
-                    &activity_task,
+                    &activity_conversation,
                     &activity_stop,
                 );
             }));
@@ -489,13 +494,13 @@ impl LiliaDesktopApp {
                 }
             }));
 
-            let outcome = run_fn(&turn_executor, &parsed_task, prepared_payload);
+            let outcome = run_fn(&turn_executor, &parsed_conversation, prepared_payload);
             stop_flag.store(true, Ordering::Release);
             let _ = forwarder_handles;
 
             let finished: DesktopMessage = match outcome {
                 Ok(run) => ConversationMsg::TurnFinished {
-                    task_id,
+                    conversation_id,
                     status_note: Some(
                         match run.status {
                             lilia_harness::AgentRunStatus::WaitingApproval => "等待工具审批",
@@ -516,7 +521,7 @@ impl LiliaDesktopApp {
                 }
                 .into(),
                 Err(err) if err.is_cancelled() => ConversationMsg::TurnFinished {
-                    task_id,
+                    conversation_id,
                     status_note: Some(String::from("已停止生成")),
                     error: None,
                     cancelled: true,
@@ -524,7 +529,7 @@ impl LiliaDesktopApp {
                 }
                 .into(),
                 Err(err) => ConversationMsg::TurnFinished {
-                    task_id,
+                    conversation_id,
                     status_note: None,
                     error: Some(err.to_string()),
                     cancelled: false,
@@ -550,11 +555,11 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_task = store.shell().active_task_id().get_untracked();
-        if self.guard_task_writable(window_id, cx, &active_task)? {
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
+        if self.guard_conversation_writable(window_id, cx, &active_conversation)? {
             return Ok(());
         }
-        if Self::is_task_generating(store, &active_task) {
+        if Self::is_conversation_generating(store, &active_conversation) {
             if override_prompt.is_none() && clear_draft {
                 return self.enqueue_active_composer_prompt(window_id, cx);
             }
@@ -644,7 +649,7 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             store,
-            &active_task,
+            &active_conversation,
             override_prompt.as_deref(),
         ) {
             cx.flush_reactive()?;
@@ -652,12 +657,12 @@ impl LiliaDesktopApp {
         }
 
         let current_project = store.shell().active_project_id().get_untracked();
-        let current_task = store.shell().active_task_id().get_untracked();
-        let (project_id, task_id) = if current_task.is_empty() {
-            let (pid, tid) = self.create_bound_task(&current_project)?;
+        let current_conversation = store.shell().active_conversation_id().get_untracked();
+        let (project_id, conversation_id) = if current_conversation.is_empty() {
+            let (pid, tid) = self.create_bound_conversation(&current_project)?;
             (pid, tid)
         } else {
-            (current_project, current_task)
+            (current_project, current_conversation)
         };
 
         let editing_turn = if override_prompt.is_some() {
@@ -666,7 +671,7 @@ impl LiliaDesktopApp {
                 .composer()
                 .editing_user_turn_index()
                 .set(None);
-            self.composer.pre_edit_drafts.remove(&task_id);
+            self.composer.pre_edit_drafts.remove(&conversation_id);
             None
         } else {
             store
@@ -685,14 +690,19 @@ impl LiliaDesktopApp {
             trimmed_raw.clone()
         };
         if editing_turn.is_none()
-            && let Ok(parsed_task) = ConversationId::new(&task_id)
+            && let Ok(parsed_conversation) = ConversationId::new(&conversation_id)
         {
             let _ = self
                 .harness_read()
-                .auto_title_task_if_default(&parsed_task, &title_seed);
+                .auto_title_conversation_if_default(&parsed_conversation, &title_seed);
         }
-        let saved_for_recovery =
-            clear_draft.then(|| (task_id.clone(), raw_prompt.clone(), attachments.clone()));
+        let saved_for_recovery = clear_draft.then(|| {
+            (
+                conversation_id.clone(),
+                raw_prompt.clone(),
+                attachments.clone(),
+            )
+        });
         if clear_draft {
             if !trimmed_raw.is_empty() {
                 self.record_prompt_history(&trimmed_raw);
@@ -702,16 +712,16 @@ impl LiliaDesktopApp {
                 .composer()
                 .editing_user_turn_index()
                 .set(None);
-            self.composer.pre_edit_drafts.remove(&task_id);
+            self.composer.pre_edit_drafts.remove(&conversation_id);
             self.clear_active_draft(window_id, cx);
-            self.persistence.remove_task_draft(&task_id);
+            self.persistence.remove_conversation_draft(&conversation_id);
             self.persist_drafts_sync();
         }
-        self.sync_active_task_projection(
+        self.sync_active_conversation_projection(
             window_id,
             store,
             (!project_id.is_empty()).then_some(project_id.as_str()),
-            Some(&task_id),
+            Some(&conversation_id),
         )?;
         self.sync_breadcrumb(window_id, cx)?;
 
@@ -746,7 +756,7 @@ impl LiliaDesktopApp {
                 window_id,
                 cx,
                 context,
-                task_id,
+                conversation_id,
                 "正在重新生成...",
                 Some(optimistic_prompt),
                 move |exec, tid| {
@@ -777,7 +787,7 @@ impl LiliaDesktopApp {
                 window_id,
                 cx,
                 context,
-                task_id,
+                conversation_id,
                 "正在连接模型...",
                 Some(optimistic_prompt),
                 move |exec, tid| {
@@ -793,7 +803,7 @@ impl LiliaDesktopApp {
                     );
                     let effective_prompt =
                         format_prompt_with_attachments(&expanded_raw, &attachments);
-                    exec.run_task_prompt_with_parts(tid, &effective_prompt, parts)
+                    exec.run_conversation_prompt_with_parts(tid, &effective_prompt, parts)
                 },
             )
         };
@@ -804,10 +814,10 @@ impl LiliaDesktopApp {
                 let _ = cx.flush_reactive();
             }
         } else {
-            if let Some((task_id, prompt, attachments)) = saved_for_recovery {
+            if let Some((conversation_id, prompt, attachments)) = saved_for_recovery {
                 self.composer
                     .submitted_drafts
-                    .insert(task_id, (prompt, attachments));
+                    .insert(conversation_id, (prompt, attachments));
             }
             store.conversation().workplace().started().set(true);
         }
@@ -825,8 +835,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if Self::is_task_generating(store, &task_id) {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if Self::is_conversation_generating(store, &conversation_id) {
             let msg = "当前会话正在生成回复，请等待完成或先点击停止";
             self.show_toast(store, "warning", msg);
             self.sync_window_toast(window_id, cx)?;
@@ -858,7 +868,7 @@ impl LiliaDesktopApp {
                 "尚未配置模型服务，请先在设置中添加模型服务",
             ))));
         }
-        if task_id.is_empty() {
+        if conversation_id.is_empty() {
             return Ok(());
         }
         let entries = store
@@ -876,7 +886,7 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             context,
-            task_id,
+            conversation_id,
             "正在重新生成...",
             move |exec, tid| {
                 let prepared = exec.prepare_regenerate_session(tid, Some(target_turn))?;
@@ -889,7 +899,7 @@ impl LiliaDesktopApp {
     pub(super) fn publish_desktop_remote_event(
         &self,
         event_type: &str,
-        task_id: &str,
+        conversation_id: &str,
         payload: serde_json::Value,
     ) {
         let has_bridge = self
@@ -900,7 +910,7 @@ impl LiliaDesktopApp {
         if has_bridge {
             self.harness_read().remote_manager().publish_event(
                 event_type,
-                (!task_id.is_empty()).then(|| task_id.to_owned()),
+                (!conversation_id.is_empty()).then(|| conversation_id.to_owned()),
                 None,
                 payload,
             );
@@ -911,24 +921,24 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        task_id: &str,
+        conversation_id: &str,
         delta: &str,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        if !Self::is_task_generating(store, task_id) {
+        if !Self::is_conversation_generating(store, conversation_id) {
             return Ok(());
         }
         self.timers
             .pending_stream_deltas
-            .entry(task_id.to_owned())
+            .entry(conversation_id.to_owned())
             .or_default()
             .push_reasoning(delta);
         self.publish_desktop_remote_event(
             "turn.event",
-            task_id,
+            conversation_id,
             serde_json::json!({ "kind": "reasoning.delta", "text": delta }),
         );
         self.maybe_flush_stream_deltas(window_id, cx, false)
@@ -938,24 +948,24 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        task_id: &str,
+        conversation_id: &str,
         delta: &str,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
-        if !Self::is_task_generating(store, task_id) {
+        if !Self::is_conversation_generating(store, conversation_id) {
             return Ok(());
         }
         self.timers
             .pending_stream_deltas
-            .entry(task_id.to_owned())
+            .entry(conversation_id.to_owned())
             .or_default()
             .push_reply(delta);
         self.publish_desktop_remote_event(
             "turn.event",
-            task_id,
+            conversation_id,
             serde_json::json!({ "kind": "message.delta", "text": delta }),
         );
         self.maybe_flush_stream_deltas(window_id, cx, false)
@@ -965,7 +975,7 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        task_id: &str,
+        conversation_id: &str,
         note: &str,
     ) -> Result<(), DesktopError> {
         self.flush_pending_stream_deltas(window_id, cx)?;
@@ -973,19 +983,19 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if !Self::is_task_generating(store, task_id) {
+        if !Self::is_conversation_generating(store, conversation_id) {
             return Ok(());
         }
         let mut streams = store.conversation().live().live_streams().get_untracked();
         let entry = streams
-            .entry(task_id.to_owned())
-            .or_insert_with(|| LiveTaskStreamState::empty(task_id.to_owned()));
+            .entry(conversation_id.to_owned())
+            .or_insert_with(|| LiveConversationStreamState::empty(conversation_id.to_owned()));
         entry.status_label = note.to_owned();
         store.conversation().live().live_streams().set(streams);
-        let _ = self.sync_subagents_and_domain(store, task_id);
+        let _ = self.sync_subagents_and_domain(store, conversation_id);
         self.publish_desktop_remote_event(
             "turn.event",
-            task_id,
+            conversation_id,
             serde_json::json!({ "kind": "status", "note": note }),
         );
         cx.flush_reactive()?;
@@ -995,7 +1005,7 @@ impl LiliaDesktopApp {
     pub(in crate::app) fn handle_stream_tool_call_started(
         &mut self,
         window_id: WindowId,
-        task_id: &str,
+        conversation_id: &str,
         call_id: &str,
         tool_name: &str,
         summary: &str,
@@ -1006,13 +1016,13 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if !Self::is_task_generating(store, task_id) {
+        if !Self::is_conversation_generating(store, conversation_id) {
             return Ok(());
         }
         let mut streams = store.conversation().live().live_streams().get_untracked();
         let entry = streams
-            .entry(task_id.to_owned())
-            .or_insert_with(|| LiveTaskStreamState::empty(task_id.to_owned()));
+            .entry(conversation_id.to_owned())
+            .or_insert_with(|| LiveConversationStreamState::empty(conversation_id.to_owned()));
         entry.push_tool_started(call_id, tool_name, summary);
         store.conversation().live().live_streams().set(streams);
         cx.flush_reactive()?;
@@ -1022,7 +1032,7 @@ impl LiliaDesktopApp {
     pub(in crate::app) fn handle_stream_tool_call_finished(
         &mut self,
         window_id: WindowId,
-        task_id: &str,
+        conversation_id: &str,
         call_id: &str,
         ok: bool,
         detail: &str,
@@ -1034,7 +1044,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let mut streams = store.conversation().live().live_streams().get_untracked();
-        if let Some(entry) = streams.get_mut(task_id) {
+        if let Some(entry) = streams.get_mut(conversation_id) {
             entry.push_tool_finished(call_id, ok, detail);
             store.conversation().live().live_streams().set(streams);
             cx.flush_reactive()?;
@@ -1047,7 +1057,7 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        task_id: &str,
+        conversation_id: &str,
         status_note: Option<String>,
         error: Option<String>,
         cancelled: bool,
@@ -1060,34 +1070,35 @@ impl LiliaDesktopApp {
         let store = session.store;
         let has_error = error.is_some();
         let active_project = store.shell().active_project_id().get_untracked();
-        let active_task = store.shell().active_task_id().get_untracked();
-        let is_background_task = !active_task.is_empty() && active_task != task_id;
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
+        let is_background_conversation =
+            !active_conversation.is_empty() && active_conversation != conversation_id;
         let (had_streamed_reply, had_live_content) = store
             .conversation()
             .live()
             .live_streams()
             .get_untracked()
-            .get(task_id)
+            .get(conversation_id)
             .map(|s| (!s.reply_text.trim().is_empty(), s.has_live_content()))
             .unwrap_or((false, false));
 
-        if let Some((item, latest_turn)) = self.composer.sent_from_queue.remove(task_id)
+        if let Some((item, latest_turn)) = self.composer.sent_from_queue.remove(conversation_id)
             && !completed_cleanly
-            && self.latest_turn(task_id) == latest_turn
+            && self.latest_turn(conversation_id) == latest_turn
         {
             // No turn began, so the message is not part of the conversation.
-            self.put_back_queued_prompt(window_id, task_id, item);
+            self.put_back_queued_prompt(window_id, conversation_id, item);
         }
-        let submitted = self.composer.submitted_drafts.remove(task_id);
+        let submitted = self.composer.submitted_drafts.remove(conversation_id);
         if error.is_some()
             && !had_streamed_reply
             && let Some((prompt, attachments)) = submitted
         {
             let composer = store.conversation().composer();
-            if is_background_task {
-                if !self.persistence.has_task_draft(task_id) {
+            if is_background_conversation {
+                if !self.persistence.has_conversation_draft(conversation_id) {
                     self.persistence
-                        .set_task_draft(task_id, prompt, attachments);
+                        .set_conversation_draft(conversation_id, prompt, attachments);
                     self.persist_drafts_sync();
                 }
             } else if composer.draft_prompt().get_untracked().trim().is_empty()
@@ -1101,33 +1112,37 @@ impl LiliaDesktopApp {
         let mut gen_ids = store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .get_untracked();
-        gen_ids.retain(|id| id != task_id);
+        gen_ids.retain(|id| id != conversation_id);
         let running_count = gen_ids.len();
         let any_still_generating = !gen_ids.is_empty();
         store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .set(gen_ids);
         self.sync_tray_running_count(running_count);
 
-        let is_archived_task =
-            crate::store::task_read_only_reason_untracked(store, task_id).is_some();
-        if is_background_task && !cancelled && !is_archived_task {
+        let is_archived_conversation =
+            crate::store::conversation_read_only_reason_untracked(store, conversation_id).is_some();
+        if is_background_conversation && !cancelled && !is_archived_conversation {
             let mut unread = store
                 .conversation()
                 .live()
-                .unread_task_ids()
+                .unread_conversation_ids()
                 .get_untracked();
-            if !unread.iter().any(|id| id == task_id) {
-                unread.push(task_id.to_owned());
-                store.conversation().live().unread_task_ids().set(unread);
+            if !unread.iter().any(|id| id == conversation_id) {
+                unread.push(conversation_id.to_owned());
+                store
+                    .conversation()
+                    .live()
+                    .unread_conversation_ids()
+                    .set(unread);
             }
         }
 
-        if !is_background_task || !any_still_generating {
+        if !is_background_conversation || !any_still_generating {
             store.tools().terminal().agent_terminal_running().set(false);
             store
                 .tools()
@@ -1158,42 +1173,42 @@ impl LiliaDesktopApp {
         };
         self.publish_desktop_remote_event(
             topic,
-            task_id,
+            conversation_id,
             serde_json::json!({
-                "taskId": task_id,
+                "taskId": conversation_id,
                 "status": status_payload,
                 "error": error,
             }),
         );
         self.publish_desktop_remote_event(
             "task.updated",
-            task_id,
+            conversation_id,
             serde_json::json!({
-                "taskId": task_id,
+                "taskId": conversation_id,
                 "status": status_payload,
             }),
         );
 
-        let sync_task = if active_task.is_empty() {
-            task_id
+        let sync_conversation = if active_conversation.is_empty() {
+            conversation_id
         } else {
-            active_task.as_str()
+            active_conversation.as_str()
         };
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let mut streams = store.conversation().live().live_streams().get_untracked();
-            if !is_background_task && had_live_content && error.is_none() {
-                if let Some(entry) = streams.get_mut(task_id) {
+            if !is_background_conversation && had_live_content && error.is_none() {
+                if let Some(entry) = streams.get_mut(conversation_id) {
                     entry.handing_off = true;
                     entry.status_label.clear();
                 }
             } else {
-                streams.remove(task_id);
+                streams.remove(conversation_id);
             }
             store.conversation().live().live_streams().set(streams);
-            self.spawn_load_task_selection(
+            self.spawn_load_conversation_selection(
                 dispatch_ctx.clone(),
                 (!active_project.is_empty()).then_some(active_project.clone()),
-                Some(sync_task.to_owned()),
+                Some(sync_conversation.to_owned()),
                 None,
             );
             let harness = self.harness_arc();
@@ -1221,11 +1236,11 @@ impl LiliaDesktopApp {
             self.sync_store_from_harness(
                 store,
                 (!active_project.is_empty()).then_some(active_project.as_str()),
-                Some(sync_task),
+                Some(sync_conversation),
                 None,
             )?;
             let mut streams = store.conversation().live().live_streams().get_untracked();
-            streams.remove(task_id);
+            streams.remove(conversation_id);
             store.conversation().live().live_streams().set(streams);
             if let Ok(stats) = self.harness_read().global_usage_stats() {
                 let overview = crate::store::GlobalUsageOverview::from_harness(&stats);
@@ -1235,73 +1250,80 @@ impl LiliaDesktopApp {
             }
         }
 
-        let task_title = store
+        let conversation_title = store
             .shell()
-            .tasks()
+            .conversations()
             .get_untracked()
             .into_iter()
-            .find(|t| t.id == task_id)
+            .find(|t| t.id == conversation_id)
             .map(|t| t.title)
             .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| task_id.to_owned());
+            .unwrap_or_else(|| conversation_id.to_owned());
 
         if (!self.ui.window_focused || self.ui.window_hidden) && !cancelled {
             let notification = if let Some(err_msg) = error.as_deref() {
                 Some((
                     "LiliaCode · 任务失败",
-                    format!("「{task_title}」执行失败：{err_msg}"),
+                    format!("「{conversation_title}」执行失败：{err_msg}"),
                 ))
             } else if status_note.as_deref() == Some("等待工具审批") {
                 Some((
                     "LiliaCode · 需要工具审批",
-                    format!("「{task_title}」等待你的审批"),
+                    format!("「{conversation_title}」等待你的审批"),
                 ))
             } else if status_note.as_deref() == Some("等待用户交互") {
                 Some((
                     "LiliaCode · 等待你的回复",
-                    format!("「{task_title}」等待你的确认"),
+                    format!("「{conversation_title}」等待你的确认"),
                 ))
             } else if completed_cleanly {
                 Some((
                     "LiliaCode · 任务已完成",
-                    format!("「{task_title}」已完成回复"),
+                    format!("「{conversation_title}」已完成回复"),
                 ))
             } else {
                 None
             };
             if let Some((title, body)) = notification {
-                let _ =
-                    lilia_platform::send_desktop_notification_with_tag(title, &body, Some(task_id));
+                let _ = lilia_platform::send_desktop_notification_with_tag(
+                    title,
+                    &body,
+                    Some(conversation_id),
+                );
             }
         }
         self.refresh_global_pending_interactions(window_id, None);
 
-        if is_background_task {
+        if is_background_conversation {
             if cancelled {
-                self.show_toast(store, "info", format!("后台会话「{task_title}」已停止生成"));
+                self.show_toast(
+                    store,
+                    "info",
+                    format!("后台会话「{conversation_title}」已停止生成"),
+                );
             } else if let Some(err_msg) = error {
                 self.show_toast(
                     store,
                     "danger",
-                    format!("后台会话「{task_title}」执行失败：{err_msg}"),
+                    format!("后台会话「{conversation_title}」执行失败：{err_msg}"),
                 );
             } else if status_note.as_deref() == Some("等待工具审批") {
                 self.show_toast(
                     store,
                     "warning",
-                    format!("后台会话「{task_title}」需要工具审批"),
+                    format!("后台会话「{conversation_title}」需要工具审批"),
                 );
             } else if status_note.as_deref() == Some("等待用户交互") {
                 self.show_toast(
                     store,
                     "warning",
-                    format!("后台会话「{task_title}」等待你的确认或回复"),
+                    format!("后台会话「{conversation_title}」等待你的确认或回复"),
                 );
             } else {
                 self.show_toast(
                     store,
                     "success",
-                    format!("后台会话「{task_title}」已完成回复"),
+                    format!("后台会话「{conversation_title}」已完成回复"),
                 );
             }
         } else if cancelled {
@@ -1310,60 +1332,67 @@ impl LiliaDesktopApp {
             self.show_toast(store, "danger", err_msg);
         }
 
-        let steered = self.composer.steer_queued_task_ids.remove(task_id);
+        let steered = self
+            .composer
+            .steer_queued_conversation_ids
+            .remove(conversation_id);
         let has_queued = self
             .persistence
             .queued_prompts()
-            .get(task_id)
+            .get(conversation_id)
             .is_some_and(|queue| !queue.is_empty());
         if ((completed_cleanly && !cancelled) || steered)
             && !has_error
             && has_queued
-            && !is_archived_task
+            && !is_archived_conversation
         {
-            let has_blocking_for_task = if let Ok(parsed_task) = ConversationId::new(task_id) {
-                let guard = self.harness_read();
-                let pending_interactions = guard
-                    .task_pending_interactions(&parsed_task)
-                    .map(|list| !list.is_empty())
-                    .unwrap_or(false);
-                let pending_approvals = guard
-                    .task_trajectory(&parsed_task)
-                    .map(|view| view.pending_approval_count() > 0)
-                    .unwrap_or(false);
-                pending_interactions || pending_approvals
-            } else {
-                false
-            };
-            if !has_blocking_for_task && self.harness_read().has_registered_provider() {
+            let has_blocking_for_conversation =
+                if let Ok(parsed_conversation) = ConversationId::new(conversation_id) {
+                    let guard = self.harness_read();
+                    let pending_interactions = guard
+                        .conversation_pending_interactions(&parsed_conversation)
+                        .map(|list| !list.is_empty())
+                        .unwrap_or(false);
+                    let pending_approvals = guard
+                        .conversation_trajectory(&parsed_conversation)
+                        .map(|view| view.pending_approval_count() > 0)
+                        .unwrap_or(false);
+                    pending_interactions || pending_approvals
+                } else {
+                    false
+                };
+            if !has_blocking_for_conversation && self.harness_read().has_registered_provider() {
                 let next_item = self
                     .persistence
                     .queued_prompts_mut()
-                    .get_mut(task_id)
+                    .get_mut(conversation_id)
                     .and_then(|queue| (!queue.is_empty()).then(|| queue.remove(0)));
                 if self
                     .persistence
                     .queued_prompts()
-                    .get(task_id)
+                    .get(conversation_id)
                     .is_some_and(Vec::is_empty)
                 {
-                    self.persistence.queued_prompts_mut().remove(task_id);
+                    self.persistence
+                        .queued_prompts_mut()
+                        .remove(conversation_id);
                 }
                 if let Some(item) = next_item {
                     self.persist_drafts_sync();
-                    if !is_background_task {
-                        self.sync_active_queued_prompts_to_store(store, &active_task);
+                    if !is_background_conversation {
+                        self.sync_active_queued_prompts_to_store(store, &active_conversation);
                     }
                     if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
                         let _ = self.dispatch_queued_prompt_async(
                             window_id,
                             cx,
                             &dispatch_ctx,
-                            task_id,
+                            conversation_id,
                             item,
                         );
                     } else {
-                        let _ = self.dispatch_queued_prompt_sync(window_id, cx, task_id, item);
+                        let _ =
+                            self.dispatch_queued_prompt_sync(window_id, cx, conversation_id, item);
                     }
                 }
             }
@@ -1435,21 +1464,21 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_task = store.shell().active_task_id().get_untracked();
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
         let mut streams = store.conversation().live().live_streams().get_untracked();
         let mut image_texts = Vec::new();
         let mut changed = false;
-        for (task_id, delta) in pending {
+        for (conversation_id, delta) in pending {
             if delta.is_empty() {
                 continue;
             }
-            if !Self::is_task_generating(store, &task_id) {
+            if !Self::is_conversation_generating(store, &conversation_id) {
                 continue;
             }
             changed = true;
             let entry = streams
-                .entry(task_id.clone())
-                .or_insert_with(|| LiveTaskStreamState::empty(task_id.clone()));
+                .entry(conversation_id.clone())
+                .or_insert_with(|| LiveConversationStreamState::empty(conversation_id.clone()));
             for chunk in delta.chunks {
                 match chunk.kind {
                     crate::app::PendingStreamChunkKind::Reasoning => {
@@ -1457,7 +1486,7 @@ impl LiliaDesktopApp {
                     }
                     crate::app::PendingStreamChunkKind::Reply => {
                         entry.push_reply_delta(&chunk.text);
-                        if task_id == active_task
+                        if conversation_id == active_conversation
                             && entry.reply_text.contains("![")
                             && (chunk.text.contains(')') || chunk.text.contains('\n'))
                         {

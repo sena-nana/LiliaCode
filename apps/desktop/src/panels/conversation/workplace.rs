@@ -143,7 +143,9 @@ pub(crate) fn build_workplace_menu(store: Store<WorkbenchStore>) -> impl IntoVie
                             .on_cx(move |_, _: &Activate, cx| {
                                 cx.dispatch_program_all(DesktopMessage::from(
                                     WorkplaceMsg::EndWorktree {
-                                        task_id: shell.active_task_id().get_untracked(),
+                                        conversation_id: shell
+                                            .active_conversation_id()
+                                            .get_untracked(),
                                         end: WorktreeEnd::Remove,
                                     },
                                 ));

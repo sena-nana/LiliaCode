@@ -66,9 +66,11 @@ fn background_subagent_runs_beside_its_parent_and_reports_before_the_turn_ends()
         }
     });
     let runtime = open(home.path(), workspace.path(), &adapter);
-    let task = runtime.create_task(None, "delegate").unwrap();
+    let conversation = runtime.create_conversation(None, "delegate").unwrap();
 
-    let result = runtime.run_task_prompt(&task.id, "go").unwrap();
+    let result = runtime
+        .run_conversation_prompt(&conversation.id, "go")
+        .unwrap();
 
     assert_eq!(result.status, AgentRunStatus::Completed);
     let requests = adapter.requests();
@@ -120,9 +122,11 @@ fn a_finished_subagent_continues_with_its_earlier_context() {
         }
     });
     let runtime = open(home.path(), workspace.path(), &adapter);
-    let task = runtime.create_task(None, "delegate").unwrap();
+    let conversation = runtime.create_conversation(None, "delegate").unwrap();
 
-    runtime.run_task_prompt(&task.id, "go").unwrap();
+    runtime
+        .run_conversation_prompt(&conversation.id, "go")
+        .unwrap();
 
     let requests = adapter.requests();
     let follow_up = requests
@@ -178,8 +182,10 @@ fn write_through_subagent(decision: PermissionDecisionKind) -> (bool, String) {
         }
         String::new()
     });
-    let task = runtime.create_task(None, "delegate").unwrap();
-    runtime.run_task_prompt(&task.id, "go").unwrap();
+    let conversation = runtime.create_conversation(None, "delegate").unwrap();
+    runtime
+        .run_conversation_prompt(&conversation.id, "go")
+        .unwrap();
     (
         workspace.path().join("note.txt").exists(),
         user.join().unwrap(),
@@ -209,19 +215,23 @@ fn todo_list_survives_a_restart_and_reaches_the_next_turn() {
         ),
         text("ok"),
     ]);
-    let task_id = {
+    let conversation_id = {
         let runtime = open(home.path(), workspace.path(), &adapter);
-        let task = runtime.create_task(None, "plan").unwrap();
-        runtime.run_task_prompt(&task.id, "go").unwrap();
-        task.id
+        let conversation = runtime.create_conversation(None, "plan").unwrap();
+        runtime
+            .run_conversation_prompt(&conversation.id, "go")
+            .unwrap();
+        conversation.id
     };
 
     let runtime = open(home.path(), workspace.path(), &adapter);
-    let todos = runtime.task_todos(&task_id);
+    let todos = runtime.conversation_todos(&conversation_id);
     assert_eq!(todos.len(), 2);
     assert_eq!(todos[1].status, TodoStatus::InProgress);
 
-    runtime.run_task_prompt(&task_id, "continue").unwrap();
+    runtime
+        .run_conversation_prompt(&conversation_id, "continue")
+        .unwrap();
     let request = adapter.requests().pop().unwrap();
     assert!(dump(&request).contains("- [~] fix the bug"));
 }

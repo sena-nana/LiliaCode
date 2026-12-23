@@ -47,11 +47,11 @@ impl Fixture {
     }
 
     fn conversation(&self, title: &str) -> ProductConversation {
-        let task = self.runtime.create_task(None, title).unwrap();
+        let conversation = self.runtime.create_conversation(None, title).unwrap();
         self.runtime
-            .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+            .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
             .unwrap();
-        task
+        conversation
     }
 
     /// Runs one turn that makes `calls` and then answers.
@@ -60,7 +60,7 @@ impl Fixture {
         self.adapter
             .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
         self.runtime
-            .run_task_prompt(&conversation.id, "go")
+            .run_conversation_prompt(&conversation.id, "go")
             .expect("run turn");
     }
 
@@ -205,7 +205,7 @@ fn subagent_changes_belong_to_the_parent_and_ignored_output_is_left_out() {
     });
     fixture
         .runtime
-        .run_task_prompt(&conversation.id, "go")
+        .run_conversation_prompt(&conversation.id, "go")
         .expect("run turn");
 
     for scope in [ChangeScope::Conversation, ChangeScope::LastTurn] {
@@ -214,11 +214,11 @@ fn subagent_changes_belong_to_the_parent_and_ignored_output_is_left_out() {
 
     let checkpoints = fixture
         .runtime
-        .list_task_checkpoints(&conversation.id)
+        .list_conversation_checkpoints(&conversation.id)
         .unwrap();
     fixture
         .runtime
-        .restore_task_checkpoint(&conversation.id, &checkpoints[0].turn_id)
+        .restore_conversation_checkpoint(&conversation.id, &checkpoints[0].turn_id)
         .unwrap();
     assert!(
         !fixture.workspace.path().join("child.txt").exists(),

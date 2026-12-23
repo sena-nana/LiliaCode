@@ -163,7 +163,7 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
         "clamped max inspector width must shrink left split ratio from default 0.56, got {top_ratio}"
     );
 
-    // Ctrl+N creates a new task
+    // Ctrl+N creates a new conversation
     assert!(
         app.handle_key_shortcut(
             WindowId::PRIMARY,
@@ -179,7 +179,7 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
             .expect("session")
             .store
             .shell()
-            .tasks()
+            .conversations()
             .len(),
         1
     );
@@ -646,7 +646,7 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
             .expect("session")
             .store
             .shell()
-            .tasks()
+            .conversations()
             .len(),
         1
     );
@@ -674,14 +674,14 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
 
-    // 1. CLI / single-instance LaunchRequest opens project, switches mode, creates titled task
+    // 1. CLI / single-instance LaunchRequest opens project, switches mode, creates titled conversation
     app.apply_launch_request(
         WindowId::PRIMARY,
         document.context_mut(),
         LaunchRequest {
             project_path: Some(workspace.path().to_path_buf()),
             mode: Some(String::from("code")),
-            new_task_title: Some(String::from("CLI Handoff Task")),
+            new_conversation_title: Some(String::from("CLI Handoff Task")),
             prompt: None,
             import_legacy_path: None,
         },
@@ -689,15 +689,19 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
     .expect("apply launch request");
     document.flush(viewport, &mut shaper).expect("layout");
     assert_eq!(app.harness().active_mode(), LiliaMode::Code);
-    let initial_task_id = {
+    let initial_conversation_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let tasks = session.store.shell().tasks().get_untracked();
-        assert!(tasks.iter().any(|t| t.title == "CLI Handoff Task"));
-        session.store.shell().active_task_id().get_untracked()
+        let conversations = session.store.shell().conversations().get_untracked();
+        assert!(conversations.iter().any(|t| t.title == "CLI Handoff Task"));
+        session
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked()
     };
-    assert!(!initial_task_id.is_empty());
+    assert!(!initial_conversation_id.is_empty());
 
-    // 2. Plan Mode toggle updates both store and harness task state
+    // 2. Plan Mode toggle updates both store and harness conversation state
     app.toggle_plan_mode(WindowId::PRIMARY, document.context_mut())
         .expect("enable plan mode");
     {
@@ -710,8 +714,8 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
                 .plan_mode_enabled()
                 .get_untracked()
         );
-        let tid = lilia_contracts::ConversationId::new(&initial_task_id).expect("task id");
-        assert!(app.harness().is_task_plan_mode(&tid));
+        let tid = lilia_contracts::ConversationId::new(&initial_conversation_id).expect("task id");
+        assert!(app.harness().is_conversation_plan_mode(&tid));
     }
     app.toggle_plan_mode(WindowId::PRIMARY, document.context_mut())
         .expect("disable plan mode");
@@ -725,18 +729,22 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
                 .plan_mode_enabled()
                 .get_untracked()
         );
-        let tid = lilia_contracts::ConversationId::new(&initial_task_id).expect("task id");
-        assert!(!app.harness().is_task_plan_mode(&tid));
+        let tid = lilia_contracts::ConversationId::new(&initial_conversation_id).expect("task id");
+        assert!(!app.harness().is_conversation_plan_mode(&tid));
     }
 
-    // 3. Fork creates a new branch task and switches active task; compact runs cleanly
-    app.fork_task_at_turn(WindowId::PRIMARY, document.context_mut(), None)
+    // 3. Fork creates a new branch conversation and switches active conversation; compact runs cleanly
+    app.fork_conversation_at_turn(WindowId::PRIMARY, document.context_mut(), None)
         .expect("fork task");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let forked_id = session.store.shell().active_task_id().get_untracked();
-        assert_ne!(forked_id, initial_task_id);
-        assert!(session.store.shell().tasks().len() >= 2);
+        let forked_id = session
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked();
+        assert_ne!(forked_id, initial_conversation_id);
+        assert!(session.store.shell().conversations().len() >= 2);
     }
     app.compact_active_session(WindowId::PRIMARY, document.context_mut())
         .expect("compact active session");
@@ -1897,7 +1905,7 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
             session
                 .store
                 .shell()
-                .tasks()
+                .conversations()
                 .get_untracked()
                 .iter()
                 .any(|t| t.title == "Migrated Task")
@@ -1969,8 +1977,8 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
 fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
-    let task = runtime
-        .create_task(None, "Subagent Abort")
+    let conversation = runtime
+        .create_conversation(None, "Subagent Abort")
         .expect("create task");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1405).expect("doc id");
@@ -2001,7 +2009,7 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
     );
     let scope = lilia_harness::BrowserScope {
         project_id: lilia_contracts::ProjectId::new("proj-test").expect("proj id"),
-        task_id: lilia_contracts::ConversationId::new("task-test").expect("task id"),
+        conversation_id: lilia_contracts::ConversationId::new("task-test").expect("task id"),
         tab_id: String::from("tab-1"),
     };
     let _ = app.browser_host_navigate(WindowId::PRIMARY, document.context_mut(), None);
@@ -2025,9 +2033,9 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
             .expect("session")
             .store
             .shell()
-            .active_task_id()
+            .active_conversation_id()
             .get_untracked(),
-        task.id.as_str()
+        conversation.id.as_str()
     );
     app.abort_subagent(WindowId::PRIMARY, document.context_mut(), "sub-nonexistent")
         .expect("abort nonexistent subagent gracefully");
@@ -2439,7 +2447,7 @@ fn settings_wave2_permissions_and_custom_profile_extended_fields() {
 }
 
 #[test]
-fn settings_wave2_memory_task_scope_and_project_filter() {
+fn settings_wave2_memory_conversation_scope_and_project_filter() {
     use lilia_harness::{MemoryScope, MemorySource, SaveMemoryInput};
 
     for stored in ["conversation", "task"] {
@@ -2461,8 +2469,8 @@ fn settings_wave2_memory_task_scope_and_project_filter() {
     let project_b = runtime
         .create_project("Project B", Some(&other_workspace.path().to_string_lossy()))
         .expect("project b");
-    let task_a = runtime
-        .create_task(Some(&project_a.id), "Task A")
+    let conversation_a = runtime
+        .create_conversation(Some(&project_a.id), "Task A")
         .expect("task a");
     runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
 
@@ -2471,7 +2479,7 @@ fn settings_wave2_memory_task_scope_and_project_filter() {
             id: None,
             scope: MemoryScope::Global,
             project_id: None,
-            task_id: None,
+            conversation_id: None,
             title: String::from("global note"),
             content: String::from("global body"),
             tags: Vec::new(),
@@ -2483,7 +2491,7 @@ fn settings_wave2_memory_task_scope_and_project_filter() {
             id: None,
             scope: MemoryScope::Project,
             project_id: Some(project_a.id.to_string()),
-            task_id: None,
+            conversation_id: None,
             title: String::from("proj a note"),
             content: String::from("proj a body"),
             tags: Vec::new(),
@@ -2495,7 +2503,7 @@ fn settings_wave2_memory_task_scope_and_project_filter() {
             id: None,
             scope: MemoryScope::Project,
             project_id: Some(project_b.id.to_string()),
-            task_id: None,
+            conversation_id: None,
             title: String::from("proj b note"),
             content: String::from("proj b body"),
             tags: Vec::new(),
@@ -2518,7 +2526,10 @@ fn settings_wave2_memory_task_scope_and_project_filter() {
             .shell()
             .active_project_id()
             .set(project_a.id.to_string());
-        store.shell().active_task_id().set(task_a.id.to_string());
+        store
+            .shell()
+            .active_conversation_id()
+            .set(conversation_a.id.to_string());
         store
             .settings()
             .draft_memory_scope()

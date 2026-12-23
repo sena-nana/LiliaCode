@@ -239,7 +239,7 @@ pub fn parse_plan_submission(request: &InteractionRequest) -> Option<PlanSubmiss
 
 /// Builds an [`InteractionResolution`] approving a submitted plan.
 ///
-/// Resolving a `submit_plan` interaction with this payload exits Plan Mode for the task
+/// Resolving a `submit_plan` interaction with this payload exits Plan Mode for the conversation
 /// and allows the resumed turn to proceed with normal mode tools.
 pub fn approve_plan_resolution(
     request: &InteractionRequest,
@@ -341,8 +341,8 @@ struct PlanModeState {
     pending_exit_reminders: BTreeSet<String>,
 }
 
-/// Durable, thread-safe state machine tracking tasks in read-only Plan Mode and one-shot
-/// manual exit transitions (`plan_modes.json` persists `active` task IDs only).
+/// Durable, thread-safe state machine tracking conversations in read-only Plan Mode and one-shot
+/// manual exit transitions (`plan_modes.json` persists `active` conversation IDs only).
 pub struct PlanModeRegistry {
     path: Option<PathBuf>,
     state: Mutex<PlanModeState>,
@@ -370,7 +370,7 @@ impl PlanModeRegistry {
         } else {
             BTreeSet::new()
         };
-        // Persisted active Plan Mode tasks from a prior run may already have turns in their
+        // Persisted active Plan Mode conversations from a prior run may already have turns in their
         // session history, so seed `had_active_turn` to preserve manual exit notifications.
         let had_active_turn = active.clone();
         Ok(Self {
@@ -383,24 +383,30 @@ impl PlanModeRegistry {
         })
     }
 
-    pub fn is_enabled(&self, task_id: &ConversationId) -> bool {
+    pub fn is_enabled(&self, conversation_id: &ConversationId) -> bool {
         self.state
             .lock()
-            .map(|guard| guard.active.contains(task_id.as_str()))
+            .map(|guard| guard.active.contains(conversation_id.as_str()))
             .unwrap_or(false)
     }
 
-    /// Marks that `task_id` has executed at least one turn while Plan Mode is active.
-    pub fn mark_active_turn(&self, task_id: &ConversationId) {
+    /// Marks that `conversation_id` has executed at least one turn while Plan Mode is active.
+    pub fn mark_active_turn(&self, conversation_id: &ConversationId) {
         if let Ok(mut guard) = self.state.lock()
-            && guard.active.contains(task_id.as_str())
+            && guard.active.contains(conversation_id.as_str())
         {
-            guard.had_active_turn.insert(task_id.as_str().to_owned());
+            guard
+                .had_active_turn
+                .insert(conversation_id.as_str().to_owned());
         }
     }
 
-    pub fn set_enabled(&self, task_id: &ConversationId, enabled: bool) -> Result<(), HarnessError> {
-        let key = task_id.as_str();
+    pub fn set_enabled(
+        &self,
+        conversation_id: &ConversationId,
+        enabled: bool,
+    ) -> Result<(), HarnessError> {
+        let key = conversation_id.as_str();
         let snapshot = {
             let mut guard = self
                 .state
@@ -422,8 +428,8 @@ impl PlanModeRegistry {
     }
 
     /// Exits Plan Mode via explicit `submit_plan` approval without queuing a manual exit reminder.
-    pub fn approve_and_exit(&self, task_id: &ConversationId) -> Result<(), HarnessError> {
-        let key = task_id.as_str();
+    pub fn approve_and_exit(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
+        let key = conversation_id.as_str();
         let snapshot = {
             let mut guard = self
                 .state
@@ -438,8 +444,8 @@ impl PlanModeRegistry {
     }
 
     /// Restores active Plan Mode state after an aborted/failed plan approval attempt.
-    pub fn restore_active(&self, task_id: &ConversationId) -> Result<(), HarnessError> {
-        let key = task_id.as_str();
+    pub fn restore_active(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
+        let key = conversation_id.as_str();
         let snapshot = {
             let mut guard = self
                 .state
@@ -453,16 +459,23 @@ impl PlanModeRegistry {
         self.persist(&snapshot)
     }
 
-    /// Consumes a pending one-shot manual Plan Mode exit reminder for `task_id`.
-    pub fn take_pending_exit_reminder(&self, task_id: &ConversationId) -> bool {
+    /// Consumes a pending one-shot manual Plan Mode exit reminder for `conversation_id`.
+    pub fn take_pending_exit_reminder(&self, conversation_id: &ConversationId) -> bool {
         self.state
             .lock()
-            .map(|mut guard| guard.pending_exit_reminders.remove(task_id.as_str()))
+            .map(|mut guard| {
+                guard
+                    .pending_exit_reminders
+                    .remove(conversation_id.as_str())
+            })
             .unwrap_or(false)
     }
 
-    pub fn remove_task(&self, task_id: &ConversationId) -> Result<(), HarnessError> {
-        let key = task_id.as_str();
+    pub fn remove_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<(), HarnessError> {
+        let key = conversation_id.as_str();
         let snapshot = {
             let mut guard = self
                 .state

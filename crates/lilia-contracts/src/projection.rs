@@ -211,7 +211,7 @@ impl ProjectionEventId {
 pub struct TimelineProjectionEvent {
     pub id: ProjectionEventId,
     #[serde(rename = "taskId")]
-    pub task_id: ConversationId,
+    pub conversation_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,
     pub turn_id: Option<String>,
@@ -652,7 +652,7 @@ impl TimelineDisplayPayload {
     }
 }
 
-/// Stable keyset cursor for task timeline pagination.
+/// Stable keyset cursor for conversation timeline pagination.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineProjectionCursor {
@@ -660,7 +660,7 @@ pub struct TimelineProjectionCursor {
     pub event_id: String,
 }
 
-/// One chronological task timeline page read from the product projection store.
+/// One chronological conversation timeline page read from the product projection store.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineProjectionPage {
@@ -675,7 +675,7 @@ pub struct TimelineProjectionPage {
 pub struct ArtifactProjection {
     pub id: String,
     #[serde(rename = "taskId")]
-    pub task_id: ConversationId,
+    pub conversation_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,
     pub turn_id: Option<String>,
@@ -697,7 +697,7 @@ pub struct ArtifactProjection {
 pub struct TodoProjection {
     pub id: String,
     #[serde(rename = "taskId")]
-    pub task_id: ConversationId,
+    pub conversation_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,
     pub turn_id: Option<String>,
@@ -723,7 +723,7 @@ pub enum PendingProjectionStatus {
 pub struct PendingProjection {
     pub id: String,
     #[serde(rename = "taskId")]
-    pub task_id: ConversationId,
+    pub conversation_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,
     pub turn_id: Option<String>,

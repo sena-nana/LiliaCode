@@ -280,12 +280,12 @@ impl LiliaTrajectoryView {
 
     pub fn project_timeline_events(
         &self,
-        task_id: &lilia_contracts::ConversationId,
+        conversation_id: &lilia_contracts::ConversationId,
         agent_session: &lilia_contracts::AgentSessionRef,
         messages: &[AgentMessage],
     ) -> Vec<lilia_contracts::TimelineProjectionEvent> {
         crate::timeline_projection::project_trajectory_to_timeline_events(
-            task_id,
+            conversation_id,
             agent_session,
             messages,
             Some(self),

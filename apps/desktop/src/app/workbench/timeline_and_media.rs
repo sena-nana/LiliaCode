@@ -16,15 +16,15 @@ impl LiliaDesktopApp {
                 .insert(row_id.to_owned());
         }
         let store = session.store;
-        let active_task_id = store.shell().active_task_id().get_untracked();
+        let active_conversation_id = store.shell().active_conversation_id().get_untracked();
         let mut reprojected = false;
-        if !active_task_id.is_empty()
-            && let Ok(task_id) = ConversationId::new(&active_task_id)
+        if !active_conversation_id.is_empty()
+            && let Ok(conversation_id) = ConversationId::new(&active_conversation_id)
             && let (Ok(messages), Ok(trajectory)) = {
                 let guard = self.harness_read();
                 (
-                    guard.task_messages(&task_id),
-                    guard.task_trajectory(&task_id),
+                    guard.conversation_messages(&conversation_id),
+                    guard.conversation_trajectory(&conversation_id),
                 )
             }
         {
@@ -35,7 +35,7 @@ impl LiliaDesktopApp {
             );
             let checkpoint_pairs: Vec<(String, usize)> = self
                 .composer
-                .active_task_checkpoints
+                .active_conversation_checkpoints
                 .iter()
                 .map(|cp| (cp.turn_id.clone(), cp.files.len()))
                 .collect();
@@ -91,8 +91,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_task = store.shell().active_task_id().get_untracked();
-        if self.guard_task_writable(window_id, cx, &active_task)? {
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
+        if self.guard_conversation_writable(window_id, cx, &active_conversation)? {
             return Ok(());
         }
         let Some(entry) = store

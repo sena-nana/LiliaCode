@@ -6,7 +6,7 @@ use nana_ui::runtime::{ActionId, DocumentId, KeyContext, LayoutViewport};
 use nana_ui::theme::ThemeAppearance;
 use nana_ui_platform::WindowId;
 
-use crate::actions::{ACTION_MODE_CODE, ACTION_NEW_TASK, build_action_registry};
+use crate::actions::{ACTION_MODE_CODE, ACTION_NEW_CONVERSATION, build_action_registry};
 use crate::app::LiliaDesktopApp;
 use crate::store::{
     BrowserStoreStoreFields, ComposerStoreStoreFields, ConversationOverlaysStoreStoreFields,
@@ -44,7 +44,7 @@ fn reactive_workbench_mounts_and_updates_store_cleanly() {
         "standard"
     );
     assert_eq!(store.shell().projects().len(), 0);
-    assert_eq!(store.shell().tasks().len(), 0);
+    assert_eq!(store.shell().conversations().len(), 0);
     assert_eq!(store.conversation().timeline().timeline_entries().len(), 0);
     assert_eq!(store.conversation().interactions().approvals().len(), 0);
     assert_eq!(store.tools().subagents().trajectory().len(), 0);
@@ -62,7 +62,7 @@ fn reactive_workbench_mounts_and_updates_store_cleanly() {
     let registry = build_action_registry();
     let ctx = KeyContext::new(["workbench"]);
     assert!(registry.is_available(&ActionId::new(ACTION_MODE_CODE), &ctx));
-    assert!(registry.is_available(&ActionId::new(ACTION_NEW_TASK), &ctx));
+    assert!(registry.is_available(&ActionId::new(ACTION_NEW_CONVERSATION), &ctx));
 
     store
         .conversation()
@@ -82,7 +82,7 @@ fn reactive_workbench_mounts_and_updates_store_cleanly() {
 }
 
 #[test]
-fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
+fn desktop_app_persists_projects_conversations_and_syncs_trajectory_across_reopen() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
@@ -105,13 +105,13 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
             session.store.shell().projects().get_untracked()[0].id,
             lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
         );
-        assert_eq!(session.store.shell().tasks().len(), 0);
+        assert_eq!(session.store.shell().conversations().len(), 0);
     }
 
     app.dispatch_window_action(
         WindowId::PRIMARY,
         document.context_mut(),
-        &ActionId::new(ACTION_NEW_TASK),
+        &ActionId::new(ACTION_NEW_CONVERSATION),
     )
     .expect("new task action");
     document.flush(viewport, &mut shaper).expect("layout flush");
@@ -119,7 +119,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(session.store.shell().projects().len(), 1);
-        assert_eq!(session.store.shell().tasks().len(), 1);
+        assert_eq!(session.store.shell().conversations().len(), 1);
         assert_eq!(
             session.store.shell().active_project_id().get_untracked(),
             lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
@@ -138,7 +138,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session.store.shell().active_project_id().get_untracked()
     };
-    app.new_task_in_project(
+    app.new_conversation_in_project(
         WindowId::PRIMARY,
         document.context_mut(),
         &explicit_project_id,
@@ -146,14 +146,18 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
     .expect("new task in project");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
-    let (created_project_id, created_task_id) = {
+    let (created_project_id, created_conversation_id) = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(session.store.shell().projects().len(), 2);
-        assert_eq!(session.store.shell().tasks().len(), 2);
+        assert_eq!(session.store.shell().conversations().len(), 2);
         let project_id = session.store.shell().active_project_id().get_untracked();
-        let task_id = session.store.shell().active_task_id().get_untracked();
+        let conversation_id = session
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked();
         assert!(!project_id.is_empty());
-        assert!(!task_id.is_empty());
+        assert!(!conversation_id.is_empty());
         assert_eq!(
             session
                 .store
@@ -163,7 +167,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
                 .get_untracked(),
             0
         );
-        (project_id, task_id)
+        (project_id, conversation_id)
     };
 
     app.dispatch_window_action(
@@ -200,7 +204,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
         .window_session(WindowId::PRIMARY)
         .expect("reopened session");
     assert_eq!(reopened_session.store.shell().projects().len(), 2);
-    assert_eq!(reopened_session.store.shell().tasks().len(), 2);
+    assert_eq!(reopened_session.store.shell().conversations().len(), 2);
     assert_eq!(
         reopened_session
             .store
@@ -213,29 +217,29 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
         reopened_session
             .store
             .shell()
-            .active_task_id()
+            .active_conversation_id()
             .get_untracked(),
-        created_task_id
+        created_conversation_id
     );
 
     let second_project = reopened_app
         .harness()
         .create_project("Secondary", None)
         .expect("create secondary project");
-    let second_task = reopened_app
+    let second_conversation = reopened_app
         .harness()
-        .create_task(Some(&second_project.id), "Secondary task")
+        .create_conversation(Some(&second_project.id), "Secondary task")
         .expect("create secondary task");
     let _ = reopened_app
         .harness()
-        .ensure_task_session(&second_task.id)
+        .ensure_conversation_session(&second_conversation.id)
         .expect("bind secondary task session");
 
     reopened_app
-        .select_task(
+        .select_conversation(
             WindowId::PRIMARY,
             document2.context_mut(),
-            second_task.id.as_str(),
+            second_conversation.id.as_str(),
         )
         .expect("select second task");
     document2
@@ -251,8 +255,12 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
             second_project.id.as_str()
         );
         assert_eq!(
-            session.store.shell().active_task_id().get_untracked(),
-            second_task.id.as_str()
+            session
+                .store
+                .shell()
+                .active_conversation_id()
+                .get_untracked(),
+            second_conversation.id.as_str()
         );
         assert_eq!(
             session
@@ -289,7 +297,14 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
             session.store.shell().active_project_id().get_untracked(),
             empty_project.id.as_str()
         );
-        assert_eq!(session.store.shell().active_task_id().get_untracked(), "");
+        assert_eq!(
+            session
+                .store
+                .shell()
+                .active_conversation_id()
+                .get_untracked(),
+            ""
+        );
         assert_eq!(session.store.tools().subagents().trajectory().len(), 0);
     }
 }
@@ -310,11 +325,11 @@ fn prompt_submission_with_missing_provider_fails_cleanly_without_corrupting_time
     app.dispatch_window_action(
         WindowId::PRIMARY,
         document.context_mut(),
-        &ActionId::new(ACTION_NEW_TASK),
+        &ActionId::new(ACTION_NEW_CONVERSATION),
     )
     .expect("create task");
 
-    let task_id = {
+    let conversation_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(!session.store.settings().provider_ready().get_untracked());
         session
@@ -323,7 +338,11 @@ fn prompt_submission_with_missing_provider_fails_cleanly_without_corrupting_time
             .composer()
             .draft_prompt()
             .set(String::from("Inspect workspace"));
-        session.store.shell().active_task_id().get_untracked()
+        session
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked()
     };
 
     let err = app
@@ -363,10 +382,10 @@ fn prompt_submission_with_missing_provider_fails_cleanly_without_corrupting_time
             .contains("尚未配置模型服务")
     );
 
-    let parsed_task = ConversationId::new(&task_id).expect("task id");
+    let parsed_conversation = ConversationId::new(&conversation_id).expect("task id");
     assert!(
         app.harness()
-            .task_messages(&parsed_task)
+            .conversation_messages(&parsed_conversation)
             .expect("task messages")
             .is_empty()
     );
@@ -695,8 +714,8 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
             .expect("store entity");
     };
     let project = runtime.create_project("DomainRepo", None).expect("project");
-    let task = runtime
-        .create_task(Some(&project.id), "Inspect domain and subagents")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Inspect domain and subagents")
         .expect("task");
 
     let milestone = ProductMilestone::new(
@@ -730,7 +749,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
 
     let mut memory = ProductArtifact::new(
         ArtifactId::new("mem-desktop-1").expect("artifact id"),
-        task.id,
+        conversation.id,
         AgentSessionRef::new("sess-desktop-1").expect("session ref"),
         "memory:nanaui-borders",
         "text/plain",
@@ -785,7 +804,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
         metadata: Some(serde_json::json!({ "call_id": "call-term-9" })),
         parts: Vec::new(),
     };
-    let terminal_rows = crate::store::terminal_rows_from_task(&[term_msg], None);
+    let terminal_rows = crate::store::terminal_rows_from_conversation(&[term_msg], None);
     assert_eq!(terminal_rows.len(), 1);
     assert_eq!(terminal_rows[0].call_summary, "terminal.exec (call-term-9)");
     assert_eq!(terminal_rows[0].exit_label, "exit 0");
@@ -1093,7 +1112,7 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
     // Verify BrowserSessionManager fails loudly when unavailable and URL redaction + WebSurfaceRequest helper work.
     let sample_scope = BrowserScope {
         project_id: ProjectId::new("proj-1").expect("proj id"),
-        task_id: ConversationId::new("task-1").expect("task id"),
+        conversation_id: ConversationId::new("task-1").expect("task id"),
         tab_id: String::from("tab-main"),
     };
     let unavailable_mgr =
@@ -1325,7 +1344,7 @@ fn target_ids_match_functional_paths() {
         Some(ThemeAppearance::Light)
     );
     assert_eq!(target_ids::project_target_id("p1"), "lilia.project.p1");
-    assert_eq!(target_ids::task_target_id("t1"), "lilia.task.t1");
+    assert_eq!(target_ids::conversation_target_id("t1"), "lilia.task.t1");
     assert_eq!(
         target_ids::remote_revoke_target_id("dev-1"),
         "lilia.settings.remote.revoke.dev-1"
@@ -1556,18 +1575,18 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
     assert_eq!(input_res["ok"], true);
     assert_eq!(input_res["observation"]["draftLength"], 8);
 
-    let new_task_res = crate::agent_debug::handle_sync_request(
+    let new_conversation_res = crate::agent_debug::handle_sync_request(
         &mut app,
         WindowId::PRIMARY,
         document.context_mut(),
         &serde_json::json!({
             "command": "ui-click",
-            "targetId": crate::target_ids::NEW_TASK,
+            "targetId": crate::target_ids::NEW_CONVERSATION,
         }),
     );
-    assert_eq!(new_task_res["ok"], true);
-    assert_eq!(new_task_res["observation"]["projectCount"], 1);
-    assert_eq!(new_task_res["observation"]["taskCount"], 1);
+    assert_eq!(new_conversation_res["ok"], true);
+    assert_eq!(new_conversation_res["observation"]["projectCount"], 1);
+    assert_eq!(new_conversation_res["observation"]["taskCount"], 1);
 
     let toggle_res = crate::agent_debug::handle_sync_request(
         &mut app,
@@ -1841,11 +1860,12 @@ fn performance_fixture_v2_seeds_and_loads_persisted_events() {
         .product_store()
         .create_project(Project::new(project_id.clone(), "Perf").expect("project"))
         .expect("create project");
-    let task_id = ConversationId::new("v2-perf-task").expect("task id");
+    let conversation_id = ConversationId::new("v2-perf-task").expect("task id");
     runtime
         .product_store()
         .create_conversation(
-            ProductConversation::new(task_id.clone(), project_id, "Perf Task").expect("task"),
+            ProductConversation::new(conversation_id.clone(), project_id, "Perf Task")
+                .expect("task"),
         )
         .expect("create task");
     let profile_id = runtime.active_profile().profile_id.clone();
@@ -1853,7 +1873,7 @@ fn performance_fixture_v2_seeds_and_loads_persisted_events() {
         .product_store()
         .record_binding(AgentSessionBinding {
             binding_id: BindingId::new("v2-perf-binding").expect("binding id"),
-            conversation_id: task_id.clone(),
+            conversation_id: conversation_id.clone(),
             agent_session: AgentSessionRef::new("v2-perf-session").expect("session ref"),
             profile_id: Some(profile_id.clone()),
             revision: ProductRevision::INITIAL,
@@ -1912,7 +1932,9 @@ fn performance_fixture_v2_seeds_and_loads_persisted_events() {
     drop(runtime);
 
     let reopened = reopen_runtime(home.path(), LiliaMode::Standard);
-    let trajectory = reopened.task_trajectory(&task_id).expect("trajectory");
+    let trajectory = reopened
+        .conversation_trajectory(&conversation_id)
+        .expect("trajectory");
     assert_eq!(trajectory.total_events, event_count);
 
     let mut app = LiliaDesktopApp::from_harness(reopened).expect("app");
@@ -2040,11 +2062,12 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
         .product_store()
         .create_project(Project::new(project_id.clone(), "Timeline Proj").expect("project"))
         .expect("create project");
-    let task_id = ConversationId::new("task-tl").expect("task id");
+    let conversation_id = ConversationId::new("task-tl").expect("task id");
     runtime
         .product_store()
         .create_conversation(
-            ProductConversation::new(task_id.clone(), project_id, "Timeline Task").expect("task"),
+            ProductConversation::new(conversation_id.clone(), project_id, "Timeline Task")
+                .expect("task"),
         )
         .expect("create task");
     let profile_id = runtime.active_profile().profile_id.clone();
@@ -2052,7 +2075,7 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
         .product_store()
         .record_binding(AgentSessionBinding {
             binding_id: BindingId::new("bind-tl").expect("binding id"),
-            conversation_id: task_id.clone(),
+            conversation_id: conversation_id.clone(),
             agent_session: AgentSessionRef::new("sess-tl").expect("session ref"),
             profile_id: Some(profile_id.clone()),
             revision: ProductRevision::INITIAL,
@@ -2585,7 +2608,7 @@ fn settings_extensions_renders_as_full_center_page_hiding_inspector() {
 }
 
 #[test]
-fn whole_app_project_tree_folder_open_and_task_creation() {
+fn whole_app_project_tree_folder_open_and_conversation_creation() {
     let home = tempfile::tempdir().expect("temp home");
     let workspace = tempfile::tempdir().expect("temp cargo workspace");
     run_git(workspace.path(), &["init"]);
@@ -2664,27 +2687,31 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
         2
     );
 
-    app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &project_id)
+    app.new_conversation_in_project(WindowId::PRIMARY, document.context_mut(), &project_id)
         .expect("create first task in project");
-    let first_task_id = app
+    let first_conversation_id = app
         .window_session(WindowId::PRIMARY)
         .expect("session")
         .store
         .shell()
-        .active_task_id()
+        .active_conversation_id()
         .get_untracked();
-    assert!(!first_task_id.is_empty());
+    assert!(!first_conversation_id.is_empty());
 
     // A session nobody has written in is reused instead of leaving another empty one behind.
-    app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &project_id)
+    app.new_conversation_in_project(WindowId::PRIMARY, document.context_mut(), &project_id)
         .expect("new conversation while the current one is blank");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.shell().active_task_id().get_untracked(),
-            first_task_id
+            session
+                .store
+                .shell()
+                .active_conversation_id()
+                .get_untracked(),
+            first_conversation_id
         );
-        assert_eq!(session.store.shell().tasks().len(), 1);
+        assert_eq!(session.store.shell().conversations().len(), 1);
         session
             .store
             .conversation()
@@ -2693,16 +2720,20 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
             .set(String::from("还没发送的草稿"));
     }
 
-    app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &project_id)
+    app.new_conversation_in_project(WindowId::PRIMARY, document.context_mut(), &project_id)
         .expect("create second task in project");
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let tasks = session.store.shell().tasks().get_untracked();
-        assert_eq!(tasks.len(), 2);
-        assert!(tasks.iter().all(|t| t.project_id == project_id));
-        let active_task = session.store.shell().active_task_id().get_untracked();
-        assert_ne!(active_task, first_task_id);
+        let conversations = session.store.shell().conversations().get_untracked();
+        assert_eq!(conversations.len(), 2);
+        assert!(conversations.iter().all(|t| t.project_id == project_id));
+        let active_conversation = session
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked();
+        assert_ne!(active_conversation, first_conversation_id);
     }
 
     // Verify sidebar search filters cleanly across matching and non-matching queries.
@@ -3418,7 +3449,7 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
     app.delete_provider_profile(WindowId::PRIMARY, document.context_mut(), &unique_id)
         .expect("delete keyed provider");
 
-    // 3. Project & Task rename and delete
+    // 3. Project & Conversation rename and delete
     let explicit_ws = home.path().join("project-rename-ws");
     std::fs::create_dir_all(&explicit_ws).expect("create project dir");
     app.open_project_folder(
@@ -3430,14 +3461,18 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
     app.dispatch_window_action(
         WindowId::PRIMARY,
         document.context_mut(),
-        &ActionId::new(ACTION_NEW_TASK),
+        &ActionId::new(ACTION_NEW_CONVERSATION),
     )
     .expect("new task");
-    let (project_id, task_id) = {
+    let (project_id, conversation_id) = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         (
             session.store.shell().active_project_id().get_untracked(),
-            session.store.shell().active_task_id().get_untracked(),
+            session
+                .store
+                .shell()
+                .active_conversation_id()
+                .get_untracked(),
         )
     };
     app.start_rename_project(WindowId::PRIMARY, document.context_mut(), &project_id)
@@ -3467,7 +3502,7 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
         );
     }
 
-    app.start_rename_task(WindowId::PRIMARY, document.context_mut(), &task_id)
+    app.start_rename_conversation(WindowId::PRIMARY, document.context_mut(), &conversation_id)
         .expect("start rename task");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
@@ -3481,21 +3516,23 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
         .expect("commit task rename");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let tasks = session.store.shell().tasks().get_untracked();
-        let renamed = tasks.iter().find(|task| task.id == task_id);
+        let conversations = session.store.shell().conversations().get_untracked();
+        let renamed = conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id);
         assert_eq!(
-            renamed.map(|task| task.title.as_str()),
+            renamed.map(|conversation| conversation.title.as_str()),
             Some("Renamed Desktop Task")
         );
     }
 
-    app.delete_task(WindowId::PRIMARY, document.context_mut(), &task_id)
+    app.delete_conversation(WindowId::PRIMARY, document.context_mut(), &conversation_id)
         .expect("delete task");
     app.delete_project(WindowId::PRIMARY, document.context_mut(), &project_id)
         .expect("delete project");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        assert_eq!(session.store.shell().tasks().len(), 0);
+        assert_eq!(session.store.shell().conversations().len(), 0);
         assert_eq!(session.store.shell().projects().len(), 1);
         assert_eq!(
             session.store.shell().projects().get_untracked()[0].id,
@@ -3942,7 +3979,7 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         name: String::from("Alpha Project"),
         workspace_path: String::from("G:\\Alpha"),
     }];
-    initial.shell.tasks = vec![crate::store::TaskRow {
+    initial.shell.conversations = vec![crate::store::ConversationRow {
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("Initial Task"),
@@ -3950,14 +3987,14 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         updated_at_ms: 0,
     }];
     initial.shell.active_project_id = String::from("proj-1");
-    initial.shell.active_task_id = String::from("task-1");
-    initial.conversation.live.generating_task_ids = vec![String::from("task-1")];
+    initial.shell.active_conversation_id = String::from("task-1");
+    initial.conversation.live.generating_conversation_ids = vec![String::from("task-1")];
     initial.conversation.live.live_streams.insert(
         String::from("task-1"),
-        crate::store::LiveTaskStreamState {
-            task_id: String::from("task-1"),
+        crate::store::LiveConversationStreamState {
+            conversation_id: String::from("task-1"),
             reply_text: String::from("Streaming chunk 1"),
-            ..crate::store::LiveTaskStreamState::empty("task-1")
+            ..crate::store::LiveConversationStreamState::empty("task-1")
         },
     );
     initial.conversation.composer.draft_prompt = String::from("/");
@@ -4097,7 +4134,7 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         "timeline row title must keep StableNodeId when expanded toggles"
     );
 
-    // 4. Sidebar project and task rename update SidebarRow labels in place without subtree rebuild.
+    // 4. Sidebar project and conversation rename update SidebarRow labels in place without subtree rebuild.
     let proj_row_before = find_entities::<SidebarRow>(document.context(), mounted.roots())
         .into_iter()
         .find(|(_, e)| {
@@ -4107,7 +4144,7 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
                 .unwrap_or(false)
         })
         .expect("Alpha Project SidebarRow");
-    let task_row_before = find_entities::<SidebarRow>(document.context(), mounted.roots())
+    let conversation_row_before = find_entities::<SidebarRow>(document.context(), mounted.roots())
         .into_iter()
         .find(|(_, e)| {
             document
@@ -4122,13 +4159,16 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         name: String::from("Beta Project"),
         workspace_path: String::from("G:\\Alpha"),
     }]);
-    store.shell().tasks().set(vec![crate::store::TaskRow {
-        id: String::from("task-1"),
-        project_id: String::from("proj-1"),
-        title: String::from("Renamed Task"),
-        run_state: lilia_harness::ConversationRunState::Idle,
-        updated_at_ms: 0,
-    }]);
+    store
+        .shell()
+        .conversations()
+        .set(vec![crate::store::ConversationRow {
+            id: String::from("task-1"),
+            project_id: String::from("proj-1"),
+            title: String::from("Renamed Task"),
+            run_state: lilia_harness::ConversationRunState::Idle,
+            updated_at_ms: 0,
+        }]);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
 
@@ -4142,7 +4182,7 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
     assert_eq!(
         document
             .context()
-            .read(task_row_before.1, |r| r.label.to_string())
+            .read(conversation_row_before.1, |r| r.label.to_string())
             .expect("renamed task SidebarRow"),
         "Renamed Task"
     );
@@ -4306,7 +4346,7 @@ fn stage2_flat_composer_textarea_has_no_border_and_uses_auto_grow() {
 }
 
 #[test]
-fn stage2_sidebar_parent_project_stays_idle_when_task_selected() {
+fn stage2_sidebar_parent_project_stays_idle_when_conversation_selected() {
     use nana_ui::runtime::{SidebarRow, SidebarRowState};
 
     let doc_id = DocumentId::new(1087).expect("valid document id");
@@ -4327,7 +4367,7 @@ fn stage2_sidebar_parent_project_stays_idle_when_task_selected() {
             workspace_path: String::from("G:\\Beta"),
         },
     ];
-    initial.shell.tasks = vec![crate::store::TaskRow {
+    initial.shell.conversations = vec![crate::store::ConversationRow {
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("Active Task"),
@@ -4335,7 +4375,7 @@ fn stage2_sidebar_parent_project_stays_idle_when_task_selected() {
         updated_at_ms: 0,
     }];
     initial.shell.active_project_id = String::from("proj-1");
-    initial.shell.active_task_id = String::from("task-1");
+    initial.shell.active_conversation_id = String::from("task-1");
 
     let (mounted, store) =
         mount_workbench_view(document.context_mut(), doc_id, initial).expect("mount");
@@ -4370,7 +4410,7 @@ fn stage2_sidebar_parent_project_stays_idle_when_task_selected() {
         SidebarRowState::Active
     );
 
-    store.shell().active_task_id().set(String::new());
+    store.shell().active_conversation_id().set(String::new());
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
     assert_eq!(
@@ -4829,7 +4869,7 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
     app.dispatch_window_action(
         WindowId::PRIMARY,
         document.context_mut(),
-        &ActionId::new(ACTION_NEW_TASK),
+        &ActionId::new(ACTION_NEW_CONVERSATION),
     )
     .expect("create initial project/task");
     document.context_mut().flush_reactive().expect("flush");
@@ -4901,9 +4941,9 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
     let initial_has_shortcut = document
         .context()
         .read(palette_entity, |p| {
-            p.items
-                .iter()
-                .any(|item| item.action.as_str() == ACTION_NEW_TASK && item.shortcut.is_some())
+            p.items.iter().any(|item| {
+                item.action.as_str() == ACTION_NEW_CONVERSATION && item.shortcut.is_some()
+            })
         })
         .expect("read palette items");
     assert!(
@@ -5109,7 +5149,7 @@ fn stage3_browser_cleanup_and_localized_copy() {
 
     let scope = BrowserScope {
         project_id: ProjectId::new("proj-unbound").expect("pid"),
-        task_id: ConversationId::new("task-1").expect("tid"),
+        conversation_id: ConversationId::new("task-1").expect("tid"),
         tab_id: String::from("tab-1"),
     };
     let download_row = crate::store::BrowserHostRequestRow::from_request(&BrowserHostRequest {
@@ -5161,7 +5201,7 @@ fn stage3_browser_cleanup_and_localized_copy() {
     initial.tools.browser.browser_tabs = vec![crate::store::BrowserTabRow {
         key: String::from("proj-demo:task-demo:tab-1"),
         project_id: String::from("proj-demo"),
-        task_id: String::from("task-demo"),
+        conversation_id: String::from("task-demo"),
         tab_id: String::from("tab-1"),
         control_label: String::from("Agent"),
         is_human_control: false,
@@ -5949,7 +5989,7 @@ fn stage_a_agent_debug_mounted_targets_and_ui_input_generalization() {
         document.context_mut(),
         &serde_json::json!({
             "command": "ui-input",
-            "targetId": crate::target_ids::NEW_TASK,
+            "targetId": crate::target_ids::NEW_CONVERSATION,
             "text": "invalid",
         }),
     );
@@ -5960,19 +6000,19 @@ fn stage_a_agent_debug_mounted_targets_and_ui_input_generalization() {
             .is_some_and(|e| e.contains("does not accept text input"))
     );
 
-    // 3) COMPOSER_STOP mounts and dispatches StopGeneration via ui-click when active task is generating.
+    // 3) COMPOSER_STOP mounts and dispatches StopGeneration via ui-click when active conversation is generating.
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
             .shell()
-            .active_task_id()
+            .active_conversation_id()
             .set(String::from("task-1"));
         session
             .store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .set(vec![String::from("task-1")]);
     }
     document.context_mut().flush_reactive().expect("flush");
@@ -6078,7 +6118,7 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
             .set(vec![crate::store::BrowserTabRow {
                 key: String::from("tab-1"),
                 project_id: String::from("p1"),
-                task_id: String::from("t1"),
+                conversation_id: String::from("t1"),
                 tab_id: String::from("tab-1"),
                 safe_url: String::from("https://example.test"),
                 title: String::from("Preview"),
@@ -6176,7 +6216,7 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
     let events = vec![
         TimelineProjectionEvent {
             id: ProjectionEventId::from_session_sequence("sess-1", 1),
-            task_id: ConversationId::new("task-1").expect("task"),
+            conversation_id: ConversationId::new("task-1").expect("task"),
             agent_session: AgentSessionRef::new("sess-1").expect("session"),
             sequence: 1,
             turn_id: Some(String::from("turn-1")),
@@ -6189,7 +6229,7 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
         },
         TimelineProjectionEvent {
             id: ProjectionEventId::from_session_sequence("sess-1", 2),
-            task_id: ConversationId::new("task-1").expect("task"),
+            conversation_id: ConversationId::new("task-1").expect("task"),
             agent_session: AgentSessionRef::new("sess-1").expect("session"),
             sequence: 2,
             turn_id: Some(String::from("turn-1")),
@@ -6246,7 +6286,7 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
         permission_mode: None,
         cost_limit_cents: None,
         project_id: None,
-        task_id: None,
+        conversation_id: None,
         enabled: false,
         version: 1,
         last_run_at_ms: None,
@@ -6269,7 +6309,7 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
         permission_mode: None,
         cost_limit_cents: None,
         project_id: None,
-        task_id: None,
+        conversation_id: None,
         enabled: true,
         version: 1,
         last_run_at_ms: None,
@@ -6334,18 +6374,22 @@ fn ctrl_v_plain_text_does_not_intercept_or_show_empty_clipboard_toast() {
 }
 
 #[test]
-fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
+fn per_conversation_draft_isolation_and_cancel_edit_restore_draft() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let project = runtime.create_project("DraftProj", None).expect("project");
-    let task_a = runtime
-        .create_task(Some(&project.id), "Task A")
+    let conversation_a = runtime
+        .create_conversation(Some(&project.id), "Task A")
         .expect("task a");
-    let task_b = runtime
-        .create_task(Some(&project.id), "Task B")
+    let conversation_b = runtime
+        .create_conversation(Some(&project.id), "Task B")
         .expect("task b");
-    let _ = runtime.ensure_task_session(&task_a.id).expect("sess a");
-    let _ = runtime.ensure_task_session(&task_b.id).expect("sess b");
+    let _ = runtime
+        .ensure_conversation_session(&conversation_a.id)
+        .expect("sess a");
+    let _ = runtime
+        .ensure_conversation_session(&conversation_b.id)
+        .expect("sess b");
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(1902).expect("doc id");
@@ -6353,10 +6397,10 @@ fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
 
-    app.select_task(
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_a.id.as_str(),
+        conversation_a.id.as_str(),
     )
     .expect("select A");
     {
@@ -6384,11 +6428,11 @@ fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
             }]);
     }
 
-    // Switching to Task B clears draft/attachments for B (no leakage from A).
-    app.select_task(
+    // Switching to Conversation B clears draft/attachments for B (no leakage from A).
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_b.id.as_str(),
+        conversation_b.id.as_str(),
     )
     .expect("select B");
     {
@@ -6418,11 +6462,11 @@ fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
             .set(String::from("Draft for Task B"));
     }
 
-    // Switching back to Task A restores Task A's draft and attachment.
-    app.select_task(
+    // Switching back to Conversation A restores Conversation A's draft and attachment.
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_a.id.as_str(),
+        conversation_a.id.as_str(),
     )
     .expect("select A again");
     {
@@ -6516,7 +6560,7 @@ fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
 }
 
 #[test]
-fn escape_and_stop_generation_do_not_cancel_background_task() {
+fn escape_and_stop_generation_do_not_cancel_background_conversation() {
     use nana_ui_platform::{InputModifiers, KeyInput, KeyState, LogicalKey, PhysicalKey};
     use std::borrow::Cow;
 
@@ -6525,14 +6569,18 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
     let project = runtime
         .create_project("MultiTaskProj", None)
         .expect("project");
-    let task_a = runtime
-        .create_task(Some(&project.id), "Running A")
+    let conversation_a = runtime
+        .create_conversation(Some(&project.id), "Running A")
         .expect("a");
-    let task_b = runtime
-        .create_task(Some(&project.id), "Viewing B")
+    let conversation_b = runtime
+        .create_conversation(Some(&project.id), "Viewing B")
         .expect("b");
-    let _ = runtime.ensure_task_session(&task_a.id).expect("sess a");
-    let _ = runtime.ensure_task_session(&task_b.id).expect("sess b");
+    let _ = runtime
+        .ensure_conversation_session(&conversation_a.id)
+        .expect("sess a");
+    let _ = runtime
+        .ensure_conversation_session(&conversation_b.id)
+        .expect("sess b");
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(1903).expect("doc id");
@@ -6540,25 +6588,25 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
 
-    app.select_task(
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_b.id.as_str(),
+        conversation_b.id.as_str(),
     )
     .expect("select B");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let task_a_id = task_a.id.as_str().to_owned();
+        let conversation_a_id = conversation_a.id.as_str().to_owned();
         session
             .store
             .conversation()
             .live()
-            .generating_task_ids()
-            .set(vec![task_a_id.clone()]);
+            .generating_conversation_ids()
+            .set(vec![conversation_a_id.clone()]);
         let mut streams = std::collections::BTreeMap::new();
-        let mut state = crate::store::LiveTaskStreamState::empty(task_a_id.clone());
+        let mut state = crate::store::LiveConversationStreamState::empty(conversation_a_id.clone());
         state.status_label = String::from("正在生成...");
-        streams.insert(task_a_id, state);
+        streams.insert(conversation_a_id, state);
         session
             .store
             .conversation()
@@ -6589,17 +6637,17 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
                 .live()
                 .live_streams()
                 .get_untracked()
-                .get(task_a.id.as_str())
+                .get(conversation_a.id.as_str())
                 .map(|s| s.status_label.as_str()),
             Some("正在生成...")
         );
     }
 
-    // Switching to Task A allows stopping Task A cleanly.
-    app.select_task(
+    // Switching to Conversation A allows stopping Conversation A cleanly.
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_a.id.as_str(),
+        conversation_a.id.as_str(),
     )
     .expect("select A");
     app.stop_generation(WindowId::PRIMARY, document.context_mut())
@@ -6613,7 +6661,7 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
                 .live()
                 .live_streams()
                 .get_untracked()
-                .get(task_a.id.as_str())
+                .get(conversation_a.id.as_str())
                 .map(|s| s.status_label.as_str()),
             Some("正在停止...")
         );
@@ -6628,12 +6676,12 @@ fn folded_step_group_preserves_child_bodies_and_inspect_actions_when_expanded() 
     };
     use std::collections::HashSet;
 
-    let task_id = ConversationId::new("t-fold").expect("task id");
+    let conversation_id = ConversationId::new("t-fold").expect("task id");
     let session_ref = AgentSessionRef::new("s-fold").expect("sess ref");
     let make_step = |seq: u64, step_kind: &str, title: &str, detail: &str, markdown: &str| {
         TimelineProjectionEvent {
             id: ProjectionEventId::from_session_sequence("s-fold", seq),
-            task_id: task_id.clone(),
+            conversation_id: conversation_id.clone(),
             agent_session: session_ref.clone(),
             sequence: seq,
             turn_id: None,
@@ -6709,7 +6757,7 @@ fn folded_step_group_preserves_child_bodies_and_inspect_actions_when_expanded() 
 }
 
 #[test]
-fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() {
+fn cli_launch_request_project_and_new_conversation_binds_and_workspace_state_persists() {
     let home = tempfile::tempdir().expect("temp home");
     let proj_dir = tempfile::tempdir().expect("temp project");
     std::fs::write(proj_dir.path().join("README.md"), "# Hello\n").expect("write readme");
@@ -6726,7 +6774,7 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
         document.context_mut(),
         lilia_platform::launcher::LaunchRequest {
             project_path: Some(proj_dir.path().to_path_buf()),
-            new_task_title: Some(String::from("CLI Chained Task")),
+            new_conversation_title: Some(String::from("CLI Chained Task")),
             mode: Some(String::from("code")),
             prompt: None,
             import_legacy_path: None,
@@ -6734,23 +6782,27 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
     )
     .expect("apply launch request");
 
-    let (opened_project_id, created_task_id) = {
+    let (opened_project_id, created_conversation_id) = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let pid = session.store.shell().active_project_id().get_untracked();
-        let tid = session.store.shell().active_task_id().get_untracked();
-        assert!(!pid.is_empty());
-        assert!(!tid.is_empty());
-        let task = session
+        let tid = session
             .store
             .shell()
-            .tasks()
+            .active_conversation_id()
+            .get_untracked();
+        assert!(!pid.is_empty());
+        assert!(!tid.is_empty());
+        let conversation = session
+            .store
+            .shell()
+            .conversations()
             .get_untracked()
             .into_iter()
             .find(|t| t.id == tid)
             .expect("created task");
-        assert_eq!(task.title, "CLI Chained Task");
+        assert_eq!(conversation.title, "CLI Chained Task");
         assert_eq!(
-            task.project_id, pid,
+            conversation.project_id, pid,
             "--new-task must bind to the opened CLI project"
         );
         assert_eq!(
@@ -6766,12 +6818,12 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
     };
 
     // Also test permission mode switching, single-select AskUser deselect, and full workspace persistence.
-    app.set_task_permission_mode(WindowId::PRIMARY, document.context_mut(), "full")
+    app.set_conversation_permission_mode(WindowId::PRIMARY, document.context_mut(), "full")
         .expect("set permission mode full");
     {
-        let parsed = ConversationId::new(&created_task_id).expect("tid");
+        let parsed = ConversationId::new(&created_conversation_id).expect("tid");
         assert_eq!(
-            app.harness().task_permission_mode(&parsed),
+            app.harness().conversation_permission_mode(&parsed),
             lilia_harness::AgentPermissionMode::Full
         );
     }
@@ -6829,8 +6881,12 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
         opened_project_id
     );
     assert_eq!(
-        session2.store.shell().active_task_id().get_untracked(),
-        created_task_id
+        session2
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked(),
+        created_conversation_id
     );
     assert_eq!(
         session2.store.shell().active_right_panel().get_untracked(),
@@ -6861,8 +6917,10 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
 }
 
 #[test]
-fn markdown_link_lightbox_and_stale_task_selection_guard() {
-    use crate::messages::{ConversationMsg, DesktopMessage, ShellMsg, TaskSelectionPayload};
+fn markdown_link_lightbox_and_stale_conversation_selection_guard() {
+    use crate::messages::{
+        ConversationMsg, ConversationSelectionPayload, DesktopMessage, ShellMsg,
+    };
 
     let home = tempfile::tempdir().expect("temp home");
     let proj_dir = tempfile::tempdir().expect("temp project");
@@ -6872,10 +6930,18 @@ fn markdown_link_lightbox_and_stale_task_selection_guard() {
     let project = runtime
         .create_project("LinkProj", Some(&proj_dir.path().display().to_string()))
         .expect("project");
-    let task_a = runtime.create_task(Some(&project.id), "Task A").expect("a");
-    let task_b = runtime.create_task(Some(&project.id), "Task B").expect("b");
-    let _ = runtime.ensure_task_session(&task_a.id).expect("sess a");
-    let _ = runtime.ensure_task_session(&task_b.id).expect("sess b");
+    let conversation_a = runtime
+        .create_conversation(Some(&project.id), "Task A")
+        .expect("a");
+    let conversation_b = runtime
+        .create_conversation(Some(&project.id), "Task B")
+        .expect("b");
+    let _ = runtime
+        .ensure_conversation_session(&conversation_a.id)
+        .expect("sess a");
+    let _ = runtime
+        .ensure_conversation_session(&conversation_b.id)
+        .expect("sess b");
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(1906).expect("doc id");
@@ -6969,29 +7035,29 @@ fn markdown_link_lightbox_and_stale_task_selection_guard() {
         );
     }
 
-    // 3) Stale TaskSelectionLoaded (request_seq == 0) cannot overwrite active selection Task B.
-    app.select_task(
+    // 3) Stale ConversationSelectionLoaded (request_seq == 0) cannot overwrite active selection Conversation B.
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_b.id.as_str(),
+        conversation_b.id.as_str(),
     )
     .expect("select B");
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::TaskSelectionLoaded(Box::new(
-            TaskSelectionPayload {
+        DesktopMessage::from(ShellMsg::ConversationSelectionLoaded(Box::new(
+            ConversationSelectionPayload {
                 request_seq: 0,
                 projects: Vec::new(),
-                tasks: Vec::new(),
+                conversations: Vec::new(),
                 project_id: project.id.as_str().to_owned(),
-                task_id: task_a.id.as_str().to_owned(),
+                conversation_id: conversation_a.id.as_str().to_owned(),
                 plan_mode: false,
                 permission_mode: String::from("ask"),
-                task_provider_override: None,
-                task_model_override: None,
-                task_reasoning_effort: String::from("auto"),
+                conversation_provider_override: None,
+                conversation_model_override: None,
+                conversation_reasoning_effort: String::from("auto"),
                 messages: Vec::new(),
                 trajectory: None,
                 subagents: Vec::new(),
@@ -7004,8 +7070,12 @@ fn markdown_link_lightbox_and_stale_task_selection_guard() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert_eq!(
-            session.store.shell().active_task_id().get_untracked(),
-            task_b.id.as_str(),
+            session
+                .store
+                .shell()
+                .active_conversation_id()
+                .get_untracked(),
+            conversation_b.id.as_str(),
             "stale TaskSelectionLoaded must not overwrite newer active task"
         );
     }
@@ -7103,11 +7173,11 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         .save_provider_profile_with_secret(profile, None)
         .expect("register local keyless provider");
     let project = runtime.create_project("QueueProj", None).expect("project");
-    let task_a = runtime
-        .create_task(Some(&project.id), "Task A")
+    let conversation_a = runtime
+        .create_conversation(Some(&project.id), "Task A")
         .expect("task a");
-    let task_b = runtime
-        .create_task(Some(&project.id), "Task B")
+    let conversation_b = runtime
+        .create_conversation(Some(&project.id), "Task B")
         .expect("task b");
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
@@ -7115,22 +7185,22 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
     let mut document = RuntimeDocument::new(doc_id);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
-    app.select_task(
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_a.id.as_str(),
+        conversation_a.id.as_str(),
     )
     .expect("select task A");
 
-    // Simulate active task A currently generating.
+    // Simulate active conversation A currently generating.
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
             .conversation()
             .live()
-            .generating_task_ids()
-            .set(vec![task_a.id.as_str().to_owned()]);
+            .generating_conversation_ids()
+            .set(vec![conversation_a.id.as_str().to_owned()]);
         session
             .store
             .conversation()
@@ -7154,7 +7224,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
             }]);
     }
 
-    // 1) Submitting while active task is generating enqueues instead of rejecting.
+    // 1) Submitting while active conversation is generating enqueues instead of rejecting.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -7224,11 +7294,11 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         queued[1].id.clone()
     };
 
-    // Per-task isolation: switching to Task B shows an empty queue, returning to Task A restores it.
-    app.select_task(
+    // Per-conversation isolation: switching to Conversation B shows an empty queue, returning to Conversation A restores it.
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_b.id.as_str(),
+        conversation_b.id.as_str(),
     )
     .expect("select task B");
     {
@@ -7243,10 +7313,10 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
                 .is_empty()
         );
     }
-    app.select_task(
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_a.id.as_str(),
+        conversation_a.id.as_str(),
     )
     .expect("select task A again");
     {
@@ -7321,7 +7391,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         document.context_mut(),
         None,
         DesktopMessage::from(ConversationMsg::TurnFinished {
-            task_id: task_a.id.as_str().to_owned(),
+            conversation_id: conversation_a.id.as_str().to_owned(),
             status_note: Some(String::from("已停止生成")),
             error: None,
             cancelled: true,
@@ -7351,8 +7421,8 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
             .store
             .conversation()
             .live()
-            .generating_task_ids()
-            .set(vec![task_a.id.as_str().to_owned()]);
+            .generating_conversation_ids()
+            .set(vec![conversation_a.id.as_str().to_owned()]);
         session
             .store
             .conversation()
@@ -7405,7 +7475,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
         document.context_mut(),
         None,
         DesktopMessage::from(ConversationMsg::TurnFinished {
-            task_id: task_a.id.as_str().to_owned(),
+            conversation_id: conversation_a.id.as_str().to_owned(),
             status_note: Some(String::from("本轮回复已完成")),
             error: None,
             cancelled: false,
@@ -7429,7 +7499,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
     }
     let messages = app
         .harness()
-        .task_messages(&task_a.id)
+        .conversation_messages(&conversation_a.id)
         .expect("load task messages");
     assert!(
         messages.iter().any(|m| m.content.contains("Follow-up two")),
@@ -7471,11 +7541,11 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
             Some(&workspace.path().display().to_string()),
         )
         .expect("project");
-    let task = runtime
-        .create_task(Some(&project.id), "Checkpoint Task")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Checkpoint Task")
         .expect("task");
     let session_info = runtime
-        .ensure_task_session(&task.id)
+        .ensure_conversation_session(&conversation.id)
         .expect("ensure session");
     let sandbox = lilia_harness::WorkspaceSandbox::new(workspace.path()).expect("sandbox");
     let cp_store = lilia_harness::WorkspaceCheckpointStore::from_lilia_home(home.path());
@@ -7507,8 +7577,12 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
     let mut document = RuntimeDocument::new(doc_id);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
-    app.select_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
-        .expect("select task");
+    app.select_conversation(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        conversation.id.as_str(),
+    )
+    .expect("select task");
 
     // Request restore opens CheckpointRestoreDialog listing affected files and diff preview.
     app.process_desktop_message(
@@ -7548,7 +7622,7 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
         );
     }
 
-    // Confirm executes restore_task_checkpoint, restores disk state, shows success toast, refreshes files.
+    // Confirm executes restore_conversation_checkpoint, restores disk state, shows success toast, refreshes files.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -7596,26 +7670,26 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
 #[test]
 fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
     use crate::messages::{DesktopMessage, ShellMsg};
-    use crate::panels::left_rail::{format_relative_time_compact, sort_sidebar_tasks};
-    use crate::store::TaskRow;
+    use crate::panels::left_rail::{format_relative_time_compact, sort_sidebar_conversations};
+    use crate::store::ConversationRow;
 
     // 1) Pure sorting and relative timestamp formatting checks.
     let mut rows = vec![
-        TaskRow {
+        ConversationRow {
             id: String::from("t-b"),
             project_id: String::from("p1"),
             title: String::from("Beta"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 1_000,
         },
-        TaskRow {
+        ConversationRow {
             id: String::from("t-a"),
             project_id: String::from("p1"),
             title: String::from("Alpha"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 5_000,
         },
-        TaskRow {
+        ConversationRow {
             id: String::from("t-c"),
             project_id: String::from("p1"),
             title: String::from("Gamma"),
@@ -7623,11 +7697,11 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
             updated_at_ms: 2_000,
         },
     ];
-    sort_sidebar_tasks(&mut rows, &[String::from("t-b")], "recent");
+    sort_sidebar_conversations(&mut rows, &[String::from("t-b")], "recent");
     let ids_recent: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids_recent, vec!["t-b", "t-a", "t-c"]);
 
-    sort_sidebar_tasks(&mut rows, &[String::from("t-c")], "title");
+    sort_sidebar_conversations(&mut rows, &[String::from("t-c")], "title");
     let ids_title: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids_title, vec!["t-c", "t-a", "t-b"]);
 
@@ -7650,11 +7724,11 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let project = runtime.create_project("OrgProj", None).expect("project");
-    let task_1 = runtime
-        .create_task(Some(&project.id), "Pinned Task")
+    let conversation_1 = runtime
+        .create_conversation(Some(&project.id), "Pinned Task")
         .expect("task 1");
-    let task_2 = runtime
-        .create_task(Some(&project.id), "Archived Task")
+    let conversation_2 = runtime
+        .create_conversation(Some(&project.id), "Archived Task")
         .expect("task 2");
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
@@ -7667,21 +7741,25 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::TogglePinTask(task_1.id.as_str().to_owned())),
+        DesktopMessage::from(ShellMsg::TogglePinConversation(
+            conversation_1.id.as_str().to_owned(),
+        )),
     )
     .expect("pin task 1");
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::ToggleArchiveTask(task_2.id.as_str().to_owned())),
+        DesktopMessage::from(ShellMsg::ToggleArchiveConversation(
+            conversation_2.id.as_str().to_owned(),
+        )),
     )
     .expect("archive task 2");
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::ToggleTaskSortMode),
+        DesktopMessage::from(ShellMsg::ToggleConversationSortMode),
     )
     .expect("toggle sort mode to title");
     app.process_desktop_message(
@@ -7706,31 +7784,43 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
         .window_session(WindowId::PRIMARY)
         .expect("reopened session");
     assert_eq!(
-        session.store.shell().pinned_task_ids().get_untracked(),
-        vec![task_1.id.as_str().to_owned()]
+        session
+            .store
+            .shell()
+            .pinned_conversation_ids()
+            .get_untracked(),
+        vec![conversation_1.id.as_str().to_owned()]
     );
     assert_eq!(
-        session.store.shell().archived_task_ids().get_untracked(),
-        vec![task_2.id.as_str().to_owned()]
+        session
+            .store
+            .shell()
+            .archived_conversation_ids()
+            .get_untracked(),
+        vec![conversation_2.id.as_str().to_owned()]
     );
     assert_eq!(
-        session.store.shell().task_sort_mode().get_untracked(),
+        session
+            .store
+            .shell()
+            .conversation_sort_mode()
+            .get_untracked(),
         "title"
     );
     assert!(session.store.shell().close_to_tray().get_untracked());
 }
 
 #[test]
-fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
+fn p2_command_palette_quick_jump_projects_conversations_models_and_profiles() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let proj_a = runtime.create_project("AlphaRepo", None).expect("proj a");
     let proj_b = runtime.create_project("BetaRepo", None).expect("proj b");
-    let task_a = runtime
-        .create_task(Some(&proj_a.id), "Investigate Parser")
+    let conversation_a = runtime
+        .create_conversation(Some(&proj_a.id), "Investigate Parser")
         .expect("task a");
-    let task_b = runtime
-        .create_task(Some(&proj_b.id), "Refactor Renderer")
+    let conversation_b = runtime
+        .create_conversation(Some(&proj_b.id), "Refactor Renderer")
         .expect("task b");
     runtime
         .save_provider_profile_with_secret(
@@ -7783,14 +7873,14 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
     let mut document = RuntimeDocument::new(doc_id);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
-    app.select_task(
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_a.id.as_str(),
+        conversation_a.id.as_str(),
     )
     .expect("select task A");
 
-    // 1) Dynamic search matches Projects, Tasks, Models, and Custom Profiles with category badges.
+    // 1) Dynamic search matches Projects, Conversations, Models, and Custom Profiles with category badges.
     let proj_items =
         app.build_command_palette_items(WindowId::PRIMARY, document.context(), "BetaRepo");
     assert!(proj_items.iter().any(|item| {
@@ -7798,11 +7888,11 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
             && item.action.as_str() == format!("jump.project:{}", proj_b.id.as_str())
     }));
 
-    let task_items =
+    let conversation_items =
         app.build_command_palette_items(WindowId::PRIMARY, document.context(), "Renderer");
-    assert!(task_items.iter().any(|item| {
+    assert!(conversation_items.iter().any(|item| {
         item.category.as_deref() == Some("任务")
-            && item.action.as_str() == format!("jump.task:{}", task_b.id.as_str())
+            && item.action.as_str() == format!("jump.task:{}", conversation_b.id.as_str())
     }));
 
     let model_items =
@@ -7823,7 +7913,7 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        &ActionId::new(format!("jump.task:{}", task_b.id.as_str())),
+        &ActionId::new(format!("jump.task:{}", conversation_b.id.as_str())),
     )
     .expect("jump to task B");
     assert_eq!(
@@ -7831,9 +7921,9 @@ fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
             .expect("session")
             .store
             .shell()
-            .active_task_id()
+            .active_conversation_id()
             .get_untracked(),
-        task_b.id.as_str()
+        conversation_b.id.as_str()
     );
 
     app.select_command_palette_action(
@@ -7976,7 +8066,7 @@ fn p2_close_to_tray_hides_with_one_time_toast_and_confirm_when_disabled() {
             .store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .set(vec![String::from("task-active")]);
     }
     let update = app.handle_close_requested(WindowId::PRIMARY, Some(document.context_mut()));
@@ -7997,7 +8087,7 @@ fn p2_close_to_tray_hides_with_one_time_toast_and_confirm_when_disabled() {
             .store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .set(Vec::new());
     }
 
@@ -8224,7 +8314,7 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
     // 2) Rapid wheel and text coalescing keeps queue bounded without flooding CDP
     let scope = BrowserScope {
         project_id: ProjectId::new("proj-1").expect("project"),
-        task_id: ConversationId::new("task-1").expect("task"),
+        conversation_id: ConversationId::new("task-1").expect("task"),
         tab_id: String::from("tab-1"),
     };
     let mut queue = VecDeque::new();
@@ -8318,7 +8408,7 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
             .set(vec![crate::store::BrowserTabRow {
                 key: String::from("proj-1:task-1:tab-1"),
                 project_id: String::from("proj-1"),
-                task_id: String::from("task-1"),
+                conversation_id: String::from("task-1"),
                 tab_id: String::from("tab-1"),
                 safe_url: String::from("https://example.test"),
                 title: String::from("Surface Test"),
@@ -8438,18 +8528,18 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
 
-    let task_id = {
+    let conversation_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .set(vec![String::from("task-us04")]);
         let mut streams = std::collections::BTreeMap::new();
         streams.insert(
             String::from("task-us04"),
-            crate::store::LiveTaskStreamState::empty("task-us04"),
+            crate::store::LiveConversationStreamState::empty("task-us04"),
         );
         session
             .store
@@ -8460,7 +8550,7 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
         session
             .store
             .shell()
-            .active_task_id()
+            .active_conversation_id()
             .set(String::from("task-us04"));
         String::from("task-us04")
     };
@@ -8470,7 +8560,7 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
         document.context_mut(),
         None,
         DesktopMessage::from(ConversationMsg::StreamStatusNote {
-            task_id: task_id.clone(),
+            conversation_id: conversation_id.clone(),
             note: String::from("已拒绝本次调用，代理将继续调整方案..."),
         }),
     )
@@ -8480,7 +8570,7 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
         document.context_mut(),
         None,
         DesktopMessage::from(ConversationMsg::StreamTextDelta {
-            task_id: task_id.clone(),
+            conversation_id: conversation_id.clone(),
             delta: String::from("好的，改用只读方式完成。"),
         }),
     )
@@ -8493,7 +8583,7 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
                 .store
                 .conversation()
                 .live()
-                .generating_task_ids()
+                .generating_conversation_ids()
                 .get_untracked()
                 .iter()
                 .any(|id| id == "task-us04")
@@ -8516,7 +8606,7 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
         document.context_mut(),
         None,
         DesktopMessage::from(ConversationMsg::TurnFinished {
-            task_id,
+            conversation_id,
             status_note: Some(String::from("本轮回复已完成")),
             error: None,
             cancelled: false,
@@ -8531,7 +8621,7 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
             .store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .get_untracked()
             .is_empty()
     );
@@ -8545,18 +8635,18 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
 #[test]
 fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select() {
     use crate::messages::{ConversationMsg, DesktopMessage};
-    use crate::store::{LiveTaskStreamState, WorkbenchStoreStoreFields};
+    use crate::store::{LiveConversationStreamState, WorkbenchStoreStoreFields};
     use lilia_harness::LiliaMode;
     use nana_ui::runtime::{DocumentId, RuntimeDocument};
 
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let proj = runtime.create_project("proj", None).expect("project");
-    let task_a = runtime
-        .create_task(Some(&proj.id), "Task A")
+    let conversation_a = runtime
+        .create_conversation(Some(&proj.id), "Task A")
         .expect("task a");
-    let task_b = runtime
-        .create_task(Some(&proj.id), "Task B")
+    let conversation_b = runtime
+        .create_conversation(Some(&proj.id), "Task B")
         .expect("task b");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(2110).expect("doc id");
@@ -8564,10 +8654,10 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
 
-    app.select_task(
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_b.id.as_str(),
+        conversation_b.id.as_str(),
     )
     .expect("select B");
 
@@ -8577,19 +8667,19 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
             .store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .set(vec![
-                task_a.id.as_str().to_owned(),
-                task_b.id.as_str().to_owned(),
+                conversation_a.id.as_str().to_owned(),
+                conversation_b.id.as_str().to_owned(),
             ]);
         let mut streams = std::collections::BTreeMap::new();
         streams.insert(
-            task_a.id.as_str().to_owned(),
-            LiveTaskStreamState::empty(task_a.id.as_str().to_owned()),
+            conversation_a.id.as_str().to_owned(),
+            LiveConversationStreamState::empty(conversation_a.id.as_str().to_owned()),
         );
         streams.insert(
-            task_b.id.as_str().to_owned(),
-            LiveTaskStreamState::empty(task_b.id.as_str().to_owned()),
+            conversation_b.id.as_str().to_owned(),
+            LiveConversationStreamState::empty(conversation_b.id.as_str().to_owned()),
         );
         session
             .store
@@ -8599,13 +8689,13 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
             .set(streams);
     }
 
-    // Stream tool + text deltas to both Task A (background) and Task B (active) concurrently.
+    // Stream tool + text deltas to both Conversation A (background) and Conversation B (active) concurrently.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
         DesktopMessage::from(ConversationMsg::StreamToolCallStarted {
-            task_id: task_a.id.as_str().to_owned(),
+            conversation_id: conversation_a.id.as_str().to_owned(),
             call_id: String::from("call-a1"),
             tool_name: String::from("read_file"),
             summary: String::from("read_file: src/main.rs"),
@@ -8617,7 +8707,7 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
         document.context_mut(),
         None,
         DesktopMessage::from(ConversationMsg::StreamTextDelta {
-            task_id: task_b.id.as_str().to_owned(),
+            conversation_id: conversation_b.id.as_str().to_owned(),
             delta: String::from("Reply B"),
         }),
     )
@@ -8627,7 +8717,7 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
         document.context_mut(),
         None,
         DesktopMessage::from(ConversationMsg::TurnFinished {
-            task_id: task_a.id.as_str().to_owned(),
+            conversation_id: conversation_a.id.as_str().to_owned(),
             status_note: Some(String::from("本轮回复已完成")),
             error: None,
             cancelled: false,
@@ -8640,31 +8730,31 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let conv = session.store.conversation();
         assert_eq!(
-            conv.live().generating_task_ids().get_untracked(),
-            vec![task_b.id.as_str().to_owned()]
+            conv.live().generating_conversation_ids().get_untracked(),
+            vec![conversation_b.id.as_str().to_owned()]
         );
         assert!(
             conv.live()
-                .unread_task_ids()
+                .unread_conversation_ids()
                 .get_untracked()
                 .iter()
-                .any(|id| id == task_a.id.as_str())
+                .any(|id| id == conversation_a.id.as_str())
         );
         assert_eq!(
             conv.live()
                 .live_streams()
                 .get_untracked()
-                .get(task_b.id.as_str())
+                .get(conversation_b.id.as_str())
                 .map(|s| s.reply_text.as_str()),
             Some("Reply B")
         );
     }
 
-    // Selecting Task A clears its unread indicator.
-    app.select_task(
+    // Selecting Conversation A clears its unread indicator.
+    app.select_conversation(
         WindowId::PRIMARY,
         document.context_mut(),
-        task_a.id.as_str(),
+        conversation_a.id.as_str(),
     )
     .expect("select A");
     let session = app.window_session(WindowId::PRIMARY).expect("session");
@@ -8673,10 +8763,10 @@ fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select(
             .store
             .conversation()
             .live()
-            .unread_task_ids()
+            .unread_conversation_ids()
             .get_untracked()
             .iter()
-            .any(|id| id == task_a.id.as_str())
+            .any(|id| id == conversation_a.id.as_str())
     );
 }
 
@@ -8749,7 +8839,7 @@ fn conversation_search_and_four_tier_permission_mode_work_cleanly() {
 }
 
 #[test]
-fn wave2_cold_start_guard_and_unscoped_new_task_behavior() {
+fn wave2_cold_start_guard_and_unscoped_new_conversation_behavior() {
     let home = tempfile::tempdir().expect("tempdir");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
@@ -8758,11 +8848,11 @@ fn wave2_cold_start_guard_and_unscoped_new_task_behavior() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
 
-    // No user project opened -> NEW_TASK binds to the built-in default workspace backed by $LILIA_HOME/workspace.
+    // No user project opened -> NEW_CONVERSATION binds to the built-in default workspace backed by $LILIA_HOME/workspace.
     app.dispatch_window_action(
         WindowId::PRIMARY,
         document.context_mut(),
-        &ActionId::new(ACTION_NEW_TASK),
+        &ActionId::new(ACTION_NEW_CONVERSATION),
     )
     .expect("new default-workspace task");
     {
@@ -8776,13 +8866,13 @@ fn wave2_cold_start_guard_and_unscoped_new_task_behavior() {
             session.store.shell().projects().get_untracked()[0].workspace_path,
             home.path().join("workspace").display().to_string()
         );
-        assert_eq!(session.store.shell().tasks().len(), 1);
+        assert_eq!(session.store.shell().conversations().len(), 1);
         assert_eq!(
             session.store.shell().active_project_id().get_untracked(),
             lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
         );
         assert_eq!(
-            session.store.shell().tasks().get_untracked()[0].project_id,
+            session.store.shell().conversations().get_untracked()[0].project_id,
             lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
         );
 
@@ -8853,7 +8943,7 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
     let kept_file = att_dir.join("kept-note.txt");
     let orphan_file = att_dir.join("orphan-temp.txt");
 
-    let task_id = {
+    let conversation_id = {
         let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
         let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
         let doc_id = DocumentId::new(8102).expect("doc id");
@@ -8863,14 +8953,18 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
         app.dispatch_window_action(
             WindowId::PRIMARY,
             document.context_mut(),
-            &ActionId::new(ACTION_NEW_TASK),
+            &ActionId::new(ACTION_NEW_CONVERSATION),
         )
         .expect("new task");
 
         std::fs::write(&kept_file, b"keep me").expect("write kept");
         let tid = {
             let session = app.window_session(WindowId::PRIMARY).expect("session");
-            let tid = session.store.shell().active_task_id().get_untracked();
+            let tid = session
+                .store
+                .shell()
+                .active_conversation_id()
+                .get_untracked();
             session
                 .store
                 .conversation()
@@ -8935,8 +9029,12 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
 
     let session2 = app2.window_session(WindowId::PRIMARY).expect("session2");
     assert_eq!(
-        session2.store.shell().active_task_id().get_untracked(),
-        task_id
+        session2
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked(),
+        conversation_id
     );
     assert_eq!(
         session2
@@ -8970,8 +9068,12 @@ fn an_unreadable_conversation_keeps_its_draft_and_the_attachments_of_its_history
     std::fs::write(&unused, b"unused").expect("unused file");
 
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
-    let task = runtime.create_task(None, "Broken later").expect("task");
-    let session = runtime.ensure_task_session(&task.id).expect("session");
+    let conversation = runtime
+        .create_conversation(None, "Broken later")
+        .expect("task");
+    let session = runtime
+        .ensure_conversation_session(&conversation.id)
+        .expect("session");
     let message = serde_json::from_value(serde_json::json!({
         "role": "user",
         "content": "Read sent-note.txt",
@@ -8982,8 +9084,8 @@ fn an_unreadable_conversation_keeps_its_draft_and_the_attachments_of_its_history
         .append_session_history(&session.session_id, vec![message], Vec::new(), false)
         .expect("history");
     let mut drafts = crate::app::PersistedDraftsState::default();
-    drafts.task_drafts.insert(
-        task.id.as_str().to_owned(),
+    drafts.conversation_drafts.insert(
+        conversation.id.as_str().to_owned(),
         (String::from("half written"), Vec::new()),
     );
     crate::app::write_drafts_to_home(home.path(), &drafts).expect("drafts");
@@ -8994,7 +9096,10 @@ fn an_unreadable_conversation_keeps_its_draft_and_the_attachments_of_its_history
         let app = LiliaDesktopApp::from_harness(runtime).expect("app");
         app.wait_for_attachment_cleanup();
         let drafts = crate::app::read_drafts_from_home(home.path());
-        assert_eq!(drafts.task_drafts[task.id.as_str()].0, "half written");
+        assert_eq!(
+            drafts.conversation_drafts[conversation.id.as_str()].0,
+            "half written"
+        );
         assert!(sent.exists());
         app
     };
@@ -9014,7 +9119,12 @@ fn an_unreadable_conversation_keeps_its_draft_and_the_attachments_of_its_history
     drop(app);
 
     let app = start();
-    assert!(app.harness_read().list_tasks().expect("list").is_empty());
+    assert!(
+        app.harness_read()
+            .list_conversations()
+            .expect("list")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -9029,15 +9139,15 @@ fn wave2_queued_prompt_executes_slash_command_on_dequeue() {
     app.dispatch_window_action(
         WindowId::PRIMARY,
         document.context_mut(),
-        &ActionId::new(ACTION_NEW_TASK),
+        &ActionId::new(ACTION_NEW_CONVERSATION),
     )
     .expect("new task");
-    let task_id = app
+    let conversation_id = app
         .window_session(WindowId::PRIMARY)
         .expect("session")
         .store
         .shell()
-        .active_task_id()
+        .active_conversation_id()
         .get_untracked();
 
     assert!(
@@ -9052,7 +9162,7 @@ fn wave2_queued_prompt_executes_slash_command_on_dequeue() {
     app.dispatch_queued_prompt_sync(
         WindowId::PRIMARY,
         document.context_mut(),
-        &task_id,
+        &conversation_id,
         crate::store::QueuedPromptItem {
             id: String::from("q1"),
             prompt: String::from("/plan"),
@@ -9168,33 +9278,52 @@ fn wave2_streaming_delta_coalescing_batches_tokens_within_frame_budget() {
     app.dispatch_window_action(
         WindowId::PRIMARY,
         document.context_mut(),
-        &ActionId::new(ACTION_NEW_TASK),
+        &ActionId::new(ACTION_NEW_CONVERSATION),
     )
     .expect("new task");
 
-    let task_id = {
+    let conversation_id = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let tid = session.store.shell().active_task_id().get_untracked();
+        let tid = session
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked();
         session
             .store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .set(vec![tid.clone()]);
         tid
     };
 
     // First delta flushes (no prior flush); subsequent rapid deltas within 33ms must coalesce.
-    app.handle_stream_text_delta(WindowId::PRIMARY, document.context_mut(), &task_id, "Hello")
-        .expect("delta 1");
-    app.handle_stream_text_delta(WindowId::PRIMARY, document.context_mut(), &task_id, " ")
-        .expect("delta 2");
-    app.handle_stream_text_delta(WindowId::PRIMARY, document.context_mut(), &task_id, "World")
-        .expect("delta 3");
+    app.handle_stream_text_delta(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &conversation_id,
+        "Hello",
+    )
+    .expect("delta 1");
+    app.handle_stream_text_delta(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &conversation_id,
+        " ",
+    )
+    .expect("delta 2");
+    app.handle_stream_text_delta(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &conversation_id,
+        "World",
+    )
+    .expect("delta 3");
     app.handle_stream_reasoning_delta(
         WindowId::PRIMARY,
         document.context_mut(),
-        &task_id,
+        &conversation_id,
         "think-step",
     )
     .expect("reasoning delta");
@@ -9208,7 +9337,7 @@ fn wave2_streaming_delta_coalescing_batches_tokens_within_frame_budget() {
             .live_streams()
             .get_untracked();
         assert_eq!(
-            streams.get(&task_id).map(|s| s.reply_text.as_str()),
+            streams.get(&conversation_id).map(|s| s.reply_text.as_str()),
             Some("Hello"),
             "rapid tokens within 33ms must stay buffered instead of flushing every token"
         );
@@ -9228,21 +9357,21 @@ fn wave2_streaming_delta_coalescing_batches_tokens_within_frame_budget() {
             .live()
             .live_streams()
             .get_untracked();
-        let state = streams.get(&task_id).expect("stream state");
+        let state = streams.get(&conversation_id).expect("stream state");
         assert_eq!(state.reply_text, "Hello World");
         assert_eq!(state.reasoning_text, "think-step");
     }
 }
 
 #[test]
-fn wave2_task_pin_archive_move_project_and_project_pin_archive_persist() {
+fn wave2_conversation_pin_archive_move_project_and_project_pin_archive_persist() {
     let home = tempfile::tempdir().expect("tempdir");
     let proj_a_dir = home.path().join("proj-a");
     let proj_b_dir = home.path().join("proj-b");
     std::fs::create_dir_all(&proj_a_dir).expect("mkdir a");
     std::fs::create_dir_all(&proj_b_dir).expect("mkdir b");
 
-    let (proj_a_id, proj_b_id, pinned_task_id, archived_task_id) = {
+    let (proj_a_id, proj_b_id, pinned_conversation_id, archived_conversation_id) = {
         let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
         let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
         let doc_id = DocumentId::new(8106).expect("doc id");
@@ -9276,37 +9405,42 @@ fn wave2_task_pin_archive_move_project_and_project_pin_archive_persist() {
             .shell()
             .active_project_id()
             .get_untracked();
-        app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &pa)
+        app.new_conversation_in_project(WindowId::PRIMARY, document.context_mut(), &pa)
             .expect("task 1 in a");
         let tid_pinned = app
             .window_session(WindowId::PRIMARY)
             .unwrap()
             .store
             .shell()
-            .active_task_id()
+            .active_conversation_id()
             .get_untracked();
         app.harness_read()
-            .rename_task(
+            .rename_conversation(
                 &ConversationId::new(&tid_pinned).expect("task id"),
                 "Pinned task",
             )
             .expect("name task 1");
-        app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &pa)
+        app.new_conversation_in_project(WindowId::PRIMARY, document.context_mut(), &pa)
             .expect("task 2 in a");
         let tid_archived = app
             .window_session(WindowId::PRIMARY)
             .unwrap()
             .store
             .shell()
-            .active_task_id()
+            .active_conversation_id()
             .get_untracked();
 
-        app.toggle_pin_task(WindowId::PRIMARY, document.context_mut(), &tid_pinned)
+        app.toggle_pin_conversation(WindowId::PRIMARY, document.context_mut(), &tid_pinned)
             .expect("pin task");
-        app.toggle_archive_task(WindowId::PRIMARY, document.context_mut(), &tid_archived)
+        app.toggle_archive_conversation(WindowId::PRIMARY, document.context_mut(), &tid_archived)
             .expect("archive task");
-        app.move_task_to_project(WindowId::PRIMARY, document.context_mut(), &tid_pinned, &pb)
-            .expect("move task to b");
+        app.move_conversation_to_project(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            &tid_pinned,
+            &pb,
+        )
+        .expect("move task to b");
         app.toggle_pin_project(WindowId::PRIMARY, document.context_mut(), &pb)
             .expect("pin project b");
         app.toggle_archive_project(WindowId::PRIMARY, document.context_mut(), &pa)
@@ -9327,15 +9461,15 @@ fn wave2_task_pin_archive_move_project_and_project_pin_archive_persist() {
         .shell();
     assert!(
         shell2
-            .pinned_task_ids()
+            .pinned_conversation_ids()
             .get_untracked()
-            .contains(&pinned_task_id)
+            .contains(&pinned_conversation_id)
     );
     assert!(
         shell2
-            .archived_task_ids()
+            .archived_conversation_ids()
             .get_untracked()
-            .contains(&archived_task_id)
+            .contains(&archived_conversation_id)
     );
     assert!(
         shell2
@@ -9349,17 +9483,17 @@ fn wave2_task_pin_archive_move_project_and_project_pin_archive_persist() {
             .get_untracked()
             .contains(&proj_a_id)
     );
-    let moved_task = shell2
-        .tasks()
+    let moved_conversation = shell2
+        .conversations()
         .get_untracked()
         .into_iter()
-        .find(|t| t.id == pinned_task_id)
+        .find(|t| t.id == pinned_conversation_id)
         .expect("task exists");
-    assert_eq!(moved_task.project_id, proj_b_id);
+    assert_eq!(moved_conversation.project_id, proj_b_id);
 }
 
 #[test]
-fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_history() {
+fn wave2_cross_conversation_message_search_markdown_export_system_theme_and_prompt_history() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
     let addr = listener.local_addr().expect("local addr");
     let server_handle = std::thread::spawn(move || {
@@ -9459,15 +9593,15 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
     app.dispatch_window_action(
         WindowId::PRIMARY,
         document.context_mut(),
-        &ActionId::new(ACTION_NEW_TASK),
+        &ActionId::new(ACTION_NEW_CONVERSATION),
     )
     .expect("new task");
-    let task_id = app
+    let conversation_id = app
         .window_session(WindowId::PRIMARY)
         .unwrap()
         .store
         .shell()
-        .active_task_id()
+        .active_conversation_id()
         .get_untracked();
     app.window_session(WindowId::PRIMARY)
         .unwrap()
@@ -9479,10 +9613,12 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
     app.submit_prompt(WindowId::PRIMARY, document.context_mut())
         .expect("submit initial turn");
 
-    let hits =
-        crate::app::workbench::search_messages_across_tasks(&app.harness(), "photon_flux_42");
+    let hits = crate::app::workbench::search_messages_across_conversations(
+        &app.harness(),
+        "photon_flux_42",
+    );
     assert!(
-        hits.contains_key(&task_id),
+        hits.contains_key(&conversation_id),
         "cross-task search must match message body"
     );
 
@@ -9509,10 +9645,10 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
         crate::messages::ConversationMsg::TimelineRetry(retry_row_id).into(),
     )
     .expect("timeline retry");
-    let parsed_tid = lilia_harness::ConversationId::new(&task_id).unwrap();
+    let parsed_tid = lilia_harness::ConversationId::new(&conversation_id).unwrap();
     let msgs = app
         .harness()
-        .task_messages(&parsed_tid)
+        .conversation_messages(&parsed_tid)
         .expect("task messages");
     let user_msg_count = msgs
         .iter()
@@ -10613,8 +10749,8 @@ fn p0_1_attachment_created_via_prepare_file_attachment_survives_restart() {
                 None,
             )
             .expect("save provider");
-        let task = runtime
-            .create_task(None, "Attachment Turn")
+        let conversation = runtime
+            .create_conversation(None, "Attachment Turn")
             .expect("create task");
         let prepared = runtime
             .prepare_file_attachment(&src_file)
@@ -10625,7 +10761,11 @@ fn p0_1_attachment_created_via_prepare_file_attachment_survives_restart() {
         let row = crate::store::ComposerAttachmentRow::from_prepared(&prepared);
         let parts = crate::composer::attachments_to_content_parts(std::slice::from_ref(&row));
         runtime
-            .run_task_prompt_with_parts(&task.id, "please inspect attachment", parts)
+            .run_conversation_prompt_with_parts(
+                &conversation.id,
+                "please inspect attachment",
+                parts,
+            )
             .expect("submit turn with attachment parts");
 
         let att_dir = lilia_harness::attachments_dir(home.path());
@@ -10846,7 +10986,7 @@ fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
     app.submit_prompt(WindowId::PRIMARY, document.context_mut())
         .expect("queue submit while initializing");
     assert!(
-        store.shell().tasks().len() == 0,
+        store.shell().conversations().len() == 0,
         "submit must wait in pending queue before provider init finishes"
     );
 
@@ -11125,15 +11265,21 @@ fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
             None,
         )
         .expect("save provider");
-    let task = runtime.create_task(None, "Unicode Search").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Unicode Search")
+        .expect("task");
     // Turkish dotted capital 'İ' expands from 2 bytes to 3 bytes on to_lowercase()
     runtime
-        .run_task_prompt(&task.id, "İİİİİİİİİİ prefix before 中文target_token suffix")
+        .run_conversation_prompt(
+            &conversation.id,
+            "İİİİİİİİİİ prefix before 中文target_token suffix",
+        )
         .expect("run unicode prompt");
     let _ = server_handle.join();
 
-    let hits = crate::app::workbench::search_messages_across_tasks(&runtime, "中文target_token");
-    let snippet = hits.get(task.id.as_str()).expect("must match task");
+    let hits =
+        crate::app::workbench::search_messages_across_conversations(&runtime, "中文target_token");
+    let snippet = hits.get(conversation.id.as_str()).expect("must match task");
     assert!(
         snippet.contains("中文target_token"),
         "got snippet: {snippet}"
@@ -11264,7 +11410,7 @@ fn p1_15_automation_edit_loads_and_clears_timezone() {
 }
 
 #[test]
-fn p2_parse_unified_diff_rejects_plain_prose_bullets_and_select_task_exits_settings() {
+fn p2_parse_unified_diff_rejects_plain_prose_bullets_and_select_conversation_exits_settings() {
     let prose = "- first bullet item\n+ second bullet item\nnormal text\n";
     assert!(
         crate::app::turn::parse_unified_diff_to_hunks(prose).is_empty(),
@@ -11278,7 +11424,9 @@ fn p2_parse_unified_diff_rejects_plain_prose_bullets_and_select_task_exits_setti
 
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
-    let task = runtime.create_task(None, "Pending Task").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Pending Task")
+        .expect("task");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(9200).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -11291,8 +11439,12 @@ fn p2_parse_unified_diff_rejects_plain_prose_bullets_and_select_task_exits_setti
         crate::store::WorkbenchTab::Settings,
     )
     .expect("open settings");
-    app.select_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
-        .expect("select task from settings");
+    app.select_conversation(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        conversation.id.as_str(),
+    )
+    .expect("select task from settings");
     let store = app
         .window_session(WindowId::PRIMARY)
         .expect("session")
@@ -11395,7 +11547,7 @@ fn wave1_parity_redesign_slash_commands_thinking_and_draft_preservation() {
         Some(crate::store::WorkbenchTab::Files)
     );
 
-    // Unsaved new-task draft is preserved across select_task and delete back to empty state
+    // Unsaved new-conversation draft is preserved across select_conversation and delete back to empty state
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
@@ -11408,18 +11560,28 @@ fn wave1_parity_redesign_slash_commands_thinking_and_draft_preservation() {
         .window_session(WindowId::PRIMARY)
         .expect("session")
         .store;
-    assert!(store.shell().active_task_id().get_untracked().is_empty());
+    assert!(
+        store
+            .shell()
+            .active_conversation_id()
+            .get_untracked()
+            .is_empty()
+    );
     store
         .conversation()
         .composer()
         .draft_prompt()
         .set(String::from("Unsaved new task prompt"));
-    let task = app
+    let conversation = app
         .harness_read()
-        .create_task(None, "Existing Task")
+        .create_conversation(None, "Existing Task")
         .expect("task");
-    app.select_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
-        .expect("select existing task");
+    app.select_conversation(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        conversation.id.as_str(),
+    )
+    .expect("select existing task");
     assert_eq!(
         store
             .conversation()
@@ -11428,9 +11590,19 @@ fn wave1_parity_redesign_slash_commands_thinking_and_draft_preservation() {
             .get_untracked(),
         ""
     );
-    app.delete_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
-        .expect("delete task returns to empty draft state");
-    assert!(store.shell().active_task_id().get_untracked().is_empty());
+    app.delete_conversation(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        conversation.id.as_str(),
+    )
+    .expect("delete task returns to empty draft state");
+    assert!(
+        store
+            .shell()
+            .active_conversation_id()
+            .get_untracked()
+            .is_empty()
+    );
     assert_eq!(
         store
             .conversation()
@@ -11447,7 +11619,9 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
 
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
-    let task = runtime.create_task(None, "Attention Task").expect("task");
+    let conversation = runtime
+        .create_conversation(None, "Attention Task")
+        .expect("task");
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(9202).expect("doc id");
@@ -11457,8 +11631,12 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
 
     let session = app.window_session(WindowId::PRIMARY).expect("session");
     let store = session.store;
-    app.select_task(WindowId::PRIMARY, document.context_mut(), task.id.as_str())
-        .expect("select task");
+    app.select_conversation(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        conversation.id.as_str(),
+    )
+    .expect("select task");
     app.toggle_right_panel(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -11491,7 +11669,7 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
         crate::store::WorkbenchTab::Terminal
     ));
 
-    // MCP elicitation on the active task must elevate the sidebar task row to Warning tone.
+    // MCP elicitation on the active conversation must elevate the sidebar conversation row to Warning tone.
     store
         .settings()
         .mcp_elicitations()
@@ -11502,7 +11680,7 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
             message: String::from("Confirm"),
             schema_preview: String::from("{}"),
             fields: Vec::new(),
-            target_task_id: task.id.as_str().to_owned(),
+            target_conversation_id: conversation.id.as_str().to_owned(),
             received_at_ms: 1,
         }]);
     document.context_mut().flush_reactive().expect("flush");
@@ -11545,7 +11723,7 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
         .set(vec![crate::store::BrowserTabRow {
             key: String::from("p:t:tab-1"),
             project_id: String::from("p"),
-            task_id: String::from("t"),
+            conversation_id: String::from("t"),
             tab_id: String::from("tab-1"),
             control_label: String::from("Agent"),
             is_human_control: false,
@@ -12606,11 +12784,11 @@ fn closing_primary_window_via_runtime_application_persists_layout_and_drafts_wit
     let saved_drafts = crate::app::read_drafts_from_home(&home_path);
     assert!(
         saved_drafts
-            .task_drafts
+            .conversation_drafts
             .values()
             .any(|(text, _)| text == "unsaved before immediate close"),
         "expected unsent draft to be flushed on window close, got {:?}",
-        saved_drafts.task_drafts
+        saved_drafts.conversation_drafts
     );
 
     // Reopening from the same home must restore both layout preferences and the unsent draft.
@@ -12701,7 +12879,7 @@ fn tray_quit_and_confirm_close_persist_layout_and_drafts_on_window_closed() {
     let drafts1 = crate::app::read_drafts_from_home(&home1);
     assert!(
         drafts1
-            .task_drafts
+            .conversation_drafts
             .values()
             .any(|(text, _)| text == "draft via tray quit")
     );
@@ -12734,7 +12912,7 @@ fn tray_quit_and_confirm_close_persist_layout_and_drafts_on_window_closed() {
         store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .set(vec![String::from("active-task")]);
         program
             .state
@@ -12776,7 +12954,7 @@ fn tray_quit_and_confirm_close_persist_layout_and_drafts_on_window_closed() {
     let drafts2 = crate::app::read_drafts_from_home(&home2);
     assert!(
         drafts2
-            .task_drafts
+            .conversation_drafts
             .values()
             .any(|(text, _)| text == "draft via confirm close")
     );
@@ -12797,9 +12975,9 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
 
     let long_project = "这是一个非常非常长的项目名称用于测试侧边栏项目行在窄宽度下绝对不会自动换行而应保持单行省略显示_0123456789";
     let short_project = "ShortProj";
-    let long_task = "这是一个非常非常长的会话标题用于测试侧边栏会话行在窄宽度下绝对不会自动换行且背景从图标位置开始缩进_0123456789";
-    let short_task = "ShortTask";
-    let temp_task = "TempChat";
+    let long_conversation = "这是一个非常非常长的会话标题用于测试侧边栏会话行在窄宽度下绝对不会自动换行且背景从图标位置开始缩进_0123456789";
+    let short_conversation = "ShortTask";
+    let temp_conversation = "TempChat";
 
     let mut initial = populated_sample_store();
     initial.shell.sidebar_visible = true;
@@ -12821,31 +12999,31 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
             workspace_path: String::from("G:\\ShortProj"),
         },
     ];
-    initial.shell.tasks = vec![
-        crate::store::TaskRow {
+    initial.shell.conversations = vec![
+        crate::store::ConversationRow {
             id: String::from("task-long"),
             project_id: String::from("proj-long"),
-            title: String::from(long_task),
+            title: String::from(long_conversation),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
         },
-        crate::store::TaskRow {
+        crate::store::ConversationRow {
             id: String::from("task-short"),
             project_id: String::from("proj-short"),
-            title: String::from(short_task),
+            title: String::from(short_conversation),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
         },
-        crate::store::TaskRow {
+        crate::store::ConversationRow {
             id: String::from("task-temp"),
             project_id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
-            title: String::from(temp_task),
+            title: String::from(temp_conversation),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
         },
     ];
     initial.shell.active_project_id = String::from("proj-long");
-    initial.shell.active_task_id = String::from("task-long");
+    initial.shell.active_conversation_id = String::from("task-long");
     initial.shell.remote_host_enabled = true;
     initial.shell.remote_state_label = String::from("connected");
     initial.tools.git.git_is_repo = true;
@@ -12915,9 +13093,9 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
 
     let long_proj_box = row_box(long_project);
     let short_proj_box = row_box(short_project);
-    let long_task_box = row_box(long_task);
-    let short_task_box = row_box(short_task);
-    let temp_task_box = row_box(temp_task);
+    let long_conversation_box = row_box(long_conversation);
+    let short_conversation_box = row_box(short_conversation);
+    let temp_conversation_box = row_box(temp_conversation);
 
     assert!(
         (long_proj_box.height - short_proj_box.height).abs() < 0.5,
@@ -12926,31 +13104,33 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
         short_proj_box.height
     );
     assert!(
-        (long_task_box.height - short_task_box.height).abs() < 0.5,
+        (long_conversation_box.height - short_conversation_box.height).abs() < 0.5,
         "long session row must stay single-line (long={}, short={})",
-        long_task_box.height,
-        short_task_box.height
+        long_conversation_box.height,
+        short_conversation_box.height
     );
 
     let expected_indent = (sidebar_row_depth_inset(1) - space::MD).max(0.0);
     assert!(
-        ((long_task_box.x - long_proj_box.x) - expected_indent).abs() < 0.5,
+        ((long_conversation_box.x - long_proj_box.x) - expected_indent).abs() < 0.5,
         "child session row background box must indent by {expected_indent}px to icon edge (proj_x={}, task_x={})",
         long_proj_box.x,
-        long_task_box.x
+        long_conversation_box.x
     );
     assert!(
-        ((long_task_box.x + long_task_box.width) - (long_proj_box.x + long_proj_box.width)).abs()
+        ((long_conversation_box.x + long_conversation_box.width)
+            - (long_proj_box.x + long_proj_box.width))
+            .abs()
             < 0.5,
         "child session row right edge must stay aligned with project row right edge (proj_right={}, task_right={})",
         long_proj_box.x + long_proj_box.width,
-        long_task_box.x + long_task_box.width
+        long_conversation_box.x + long_conversation_box.width
     );
     assert!(
-        ((temp_task_box.x - long_proj_box.x) - expected_indent).abs() < 0.5,
+        ((temp_conversation_box.x - long_proj_box.x) - expected_indent).abs() < 0.5,
         "default workspace session row must indent by {expected_indent}px (proj_x={}, temp_x={})",
         long_proj_box.x,
-        temp_task_box.x
+        temp_conversation_box.x
     );
 
     let status_bars = find_entities::<StatusBar>(document.context(), mounted.roots());
@@ -13144,12 +13324,12 @@ fn settings_telemetry_syncs_prompt_assembly_and_toggles_preview() {
         .expect("layout expanded");
     assert!(settings.prompt_preview_expanded().get_untracked());
 
-    // Create a task and toggle Plan Mode via UI message: static prefix hash must stay invariant
+    // Create a conversation and toggle Plan Mode via UI message: static prefix hash must stay invariant
     // while `prompt_plan_mode_active` flips and the Trailing `plan_mode` layer appears.
     app.dispatch_window_action(
         WindowId::PRIMARY,
         document.context_mut(),
-        &ActionId::new(ACTION_NEW_TASK),
+        &ActionId::new(ACTION_NEW_CONVERSATION),
     )
     .expect("create new task");
     app.process_desktop_message(
@@ -13497,7 +13677,7 @@ fn footer_menus_have_no_hints_and_model_reasoning_slider_works() {
                 .store
                 .conversation()
                 .composer()
-                .task_reasoning_effort()
+                .conversation_reasoning_effort()
                 .get_untracked();
             assert_eq!(effort, "high");
         }
@@ -13967,7 +14147,7 @@ fn desktop_inline_provider_editor_keeps_selection_and_discards_changes() {
 }
 
 #[test]
-fn sidebar_hides_archived_header_folder_buttons_and_task_leading_icons() {
+fn sidebar_hides_archived_header_folder_buttons_and_conversation_leading_icons() {
     use nana_ui::runtime::{ListItemVisual, SidebarFrame, SidebarRow, SidebarSection, Text};
 
     let doc_id = DocumentId::new(1215).expect("valid document id");
@@ -13994,29 +14174,29 @@ fn sidebar_hides_archived_header_folder_buttons_and_task_leading_icons() {
             workspace_path: String::from("/tmp/archived-project"),
         },
     ];
-    initial.shell.tasks = vec![
-        crate::store::TaskRow {
+    initial.shell.conversations = vec![
+        crate::store::ConversationRow {
             id: String::from("task-proj-active"),
             project_id: String::from("proj-active"),
             title: String::from("Visible Project Task"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 2_000,
         },
-        crate::store::TaskRow {
+        crate::store::ConversationRow {
             id: String::from("task-proj-archived"),
             project_id: String::from("proj-active"),
             title: String::from("Archived Project Task"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 1_900,
         },
-        crate::store::TaskRow {
+        crate::store::ConversationRow {
             id: String::from("task-temp-active"),
             project_id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
             title: String::from("Visible Default Workspace Task"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 1_800,
         },
-        crate::store::TaskRow {
+        crate::store::ConversationRow {
             id: String::from("task-temp-archived"),
             project_id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
             title: String::from("Archived Temp Task"),
@@ -14025,12 +14205,12 @@ fn sidebar_hides_archived_header_folder_buttons_and_task_leading_icons() {
         },
     ];
     initial.shell.archived_project_ids = vec![String::from("proj-archived")];
-    initial.shell.archived_task_ids = vec![
+    initial.shell.archived_conversation_ids = vec![
         String::from("task-proj-archived"),
         String::from("task-temp-archived"),
     ];
     initial.shell.active_project_id = String::from("proj-active");
-    initial.shell.active_task_id = String::from("task-proj-active");
+    initial.shell.active_conversation_id = String::from("task-proj-active");
 
     let handles =
         crate::view::mount_workbench_view_with_handles(document.context_mut(), doc_id, initial)
@@ -14146,7 +14326,7 @@ fn sidebar_hides_archived_header_folder_buttons_and_task_leading_icons() {
 
     assert_sidebar_state(&document);
 
-    // Searching for an archived item must still keep all archived projects and tasks hidden.
+    // Searching for an archived item must still keep all archived projects and conversations hidden.
     handles
         .store
         .shell()
@@ -14172,7 +14352,7 @@ fn sidebar_hides_archived_header_folder_buttons_and_task_leading_icons() {
 }
 
 #[test]
-fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
+fn sidebar_context_menu_project_and_conversation_actions_and_workspace_settings() {
     use nana_ui::runtime::{ActionMenuItem, Entity, SidebarRow};
 
     use crate::{DesktopMessage, PendingConfirmAction, ShellMsg};
@@ -14190,20 +14370,20 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
     let proj_b = runtime
         .create_project("Beta", Some(proj_b_dir.to_str().unwrap()))
         .expect("create proj b");
-    let task_1 = runtime
-        .create_task(Some(&proj_a.id), "First Conversation")
+    let conversation_1 = runtime
+        .create_conversation(Some(&proj_a.id), "First Conversation")
         .expect("create task 1");
     let _ = runtime
-        .ensure_task_session(&task_1.id)
+        .ensure_conversation_session(&conversation_1.id)
         .expect("bind session 1");
-    let task_2 = runtime
-        .create_task(Some(&proj_a.id), "Second Conversation")
+    let conversation_2 = runtime
+        .create_conversation(Some(&proj_a.id), "Second Conversation")
         .expect("create task 2");
     let _ = runtime
-        .ensure_task_session(&task_2.id)
+        .ensure_conversation_session(&conversation_2.id)
         .expect("bind session 2");
-    let default_task = runtime
-        .create_task(
+    let default_conversation = runtime
+        .create_conversation(
             Some(&lilia_harness::default_workspace_project_id()),
             "Default Workspace Conversation",
         )
@@ -14267,12 +14447,12 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
 
         let mounted_targets = session.targets.mounted_targets(document.context().world());
         for expected in [
-            crate::target_ids::project_menu_new_task_target_id(proj_a.id.as_str()),
+            crate::target_ids::project_menu_new_conversation_target_id(proj_a.id.as_str()),
             crate::target_ids::project_pin_target_id(proj_a.id.as_str()),
             crate::target_ids::project_rename_target_id(proj_a.id.as_str()),
             crate::target_ids::project_settings_target_id(proj_a.id.as_str()),
             crate::target_ids::project_open_dir_target_id(proj_a.id.as_str()),
-            crate::target_ids::project_archive_all_tasks_target_id(proj_a.id.as_str()),
+            crate::target_ids::project_archive_all_conversations_target_id(proj_a.id.as_str()),
             crate::target_ids::project_delete_target_id(proj_a.id.as_str()),
         ] {
             assert!(
@@ -14329,14 +14509,14 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
                 lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
             ))
         );
-        assert!(
-            mounted_targets.contains(&crate::target_ids::project_archive_all_tasks_target_id(
+        assert!(mounted_targets.contains(
+            &crate::target_ids::project_archive_all_conversations_target_id(
                 lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
-            ))
-        );
+            )
+        ));
     }
 
-    // 3. Workspace settings dialog saves name & defaults, and new tasks inherit them.
+    // 3. Workspace settings dialog saves name & defaults, and new conversations inherit them.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -14414,34 +14594,40 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::NewTaskInProject(proj_a.id.as_str().to_owned())),
+        DesktopMessage::from(ShellMsg::NewConversationInProject(
+            proj_a.id.as_str().to_owned(),
+        )),
     )
     .expect("create task in configured workspace");
     settle_doc(&mut app, &mut document, &mut shaper);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let created_tid = session.store.shell().active_task_id().get_untracked();
+        let created_tid = session
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked();
         let parsed_tid = lilia_harness::ConversationId::new(&created_tid).expect("task id");
         let guard = app.harness_read();
         assert_eq!(
-            guard.task_lilia_permission_mode(&parsed_tid),
+            guard.conversation_lilia_permission_mode(&parsed_tid),
             lilia_harness::LiliaPermissionMode::AutoEdit
         );
         assert_eq!(
-            guard.task_reasoning_effort(&parsed_tid),
+            guard.conversation_reasoning_effort(&parsed_tid),
             lilia_harness::ReasoningEffort::High
         );
-        assert!(guard.is_task_plan_mode(&parsed_tid));
+        assert!(guard.is_conversation_plan_mode(&parsed_tid));
     }
 
-    // 4. Task context menu on non-active task_1: verify items, Copy ID, Fork, Continue in another workspace, Archive All, Open in New Window.
-    let tid1 = task_1.id.as_str().to_owned();
+    // 4. Conversation context menu on non-active conversation_1: verify items, Copy ID, Fork, Continue in another workspace, Archive All, Open in New Window.
+    let tid1 = conversation_1.id.as_str().to_owned();
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
         DesktopMessage::from(ShellMsg::OpenSidebarContextMenu {
-            kind: crate::store::SidebarMenuKind::Task,
+            kind: crate::store::SidebarMenuKind::Conversation,
             target_id: tid1.clone(),
             anchor: Some((96.0, 210.0)),
         }),
@@ -14452,14 +14638,14 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let mounted_targets = session.targets.mounted_targets(document.context().world());
         for expected in [
-            crate::target_ids::task_pin_target_id(&tid1),
-            crate::target_ids::task_rename_target_id(&tid1),
-            crate::target_ids::task_fork_target_id(&tid1),
-            crate::target_ids::task_continue_workspace_target_id(&tid1),
-            crate::target_ids::task_open_window_target_id(&tid1),
-            crate::target_ids::task_copy_id_target_id(&tid1),
-            crate::target_ids::task_archive_target_id(&tid1),
-            crate::target_ids::task_delete_target_id(&tid1),
+            crate::target_ids::conversation_pin_target_id(&tid1),
+            crate::target_ids::conversation_rename_target_id(&tid1),
+            crate::target_ids::conversation_fork_target_id(&tid1),
+            crate::target_ids::conversation_continue_workspace_target_id(&tid1),
+            crate::target_ids::conversation_open_window_target_id(&tid1),
+            crate::target_ids::conversation_copy_id_target_id(&tid1),
+            crate::target_ids::conversation_archive_target_id(&tid1),
+            crate::target_ids::conversation_delete_target_id(&tid1),
         ] {
             assert!(
                 mounted_targets.contains(&expected),
@@ -14472,7 +14658,7 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
             .targets
             .mounted_node_id(
                 document.context().world(),
-                &crate::target_ids::task_continue_workspace_target_id(&tid1),
+                &crate::target_ids::conversation_continue_workspace_target_id(&tid1),
             )
             .expect("continue item mounted");
         document
@@ -14495,7 +14681,7 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
         let mounted_targets = session.targets.mounted_targets(document.context().world());
         assert!(mounted_targets.contains(crate::target_ids::SIDEBAR_CONTEXT_MENU_BACK));
         assert!(
-            mounted_targets.contains(&crate::target_ids::task_move_project_target_id(
+            mounted_targets.contains(&crate::target_ids::conversation_move_project_target_id(
                 &tid1,
                 proj_b.id.as_str()
             ))
@@ -14528,35 +14714,39 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
         assert!(menu_open);
     }
 
-    // Copy Task ID writes exact task_1 id to clipboard.
+    // Copy Conversation ID writes exact conversation_1 id to clipboard.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::CopyTaskId(tid1.clone())),
+        DesktopMessage::from(ShellMsg::CopyConversationId(tid1.clone())),
     )
     .expect("copy task id");
     let copied =
         nana_ui_platform::read_shared_clipboard(&crate::clipboard::host()).expect("read clipboard");
     assert_eq!(copied.as_deref(), Some(tid1.as_str()));
 
-    // Fork non-active task_1 creates a fork and selects it.
+    // Fork non-active conversation_1 creates a fork and selects it.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::ForkTask(tid1.clone())),
+        DesktopMessage::from(ShellMsg::ForkConversation(tid1.clone())),
     )
     .expect("fork non-active task");
     settle_doc(&mut app, &mut document, &mut shaper);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let active_tid = session.store.shell().active_task_id().get_untracked();
+        let active_tid = session
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked();
         assert_ne!(active_tid, tid1);
         let forked_row = session
             .store
             .shell()
-            .tasks()
+            .conversations()
             .get_untracked()
             .into_iter()
             .find(|t| t.id == active_tid)
@@ -14565,13 +14755,13 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
         assert_eq!(forked_row.project_id, proj_a.id.as_str());
     }
 
-    // Continue task_1 in Beta workspace moves & activates it.
+    // Continue conversation_1 in Beta workspace moves & activates it.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::ContinueTaskInProject {
-            task_id: tid1.clone(),
+        DesktopMessage::from(ShellMsg::ContinueConversationInProject {
+            conversation_id: tid1.clone(),
             project_id: proj_b.id.as_str().to_owned(),
         }),
     )
@@ -14583,16 +14773,23 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
             session.store.shell().active_project_id().get_untracked(),
             proj_b.id.as_str()
         );
-        assert_eq!(session.store.shell().active_task_id().get_untracked(), tid1);
+        assert_eq!(
+            session
+                .store
+                .shell()
+                .active_conversation_id()
+                .get_untracked(),
+            tid1
+        );
     }
 
-    // Archive all conversations in Alpha Studio archives Alpha's remaining tasks without touching Beta or Default.
+    // Archive all conversations in Alpha Studio archives Alpha's remaining conversations without touching Beta or Default.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
         DesktopMessage::from(ShellMsg::RequestConfirm(
-            PendingConfirmAction::ArchiveAllProjectTasks(proj_a.id.as_str().to_owned()),
+            PendingConfirmAction::ArchiveAllProjectConversations(proj_a.id.as_str().to_owned()),
         )),
     )
     .expect("request archive all");
@@ -14606,19 +14803,23 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
     settle_doc(&mut app, &mut document, &mut shaper);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let archived = session.store.shell().archived_task_ids().get_untracked();
-        assert!(archived.contains(&task_2.id.as_str().to_owned()));
+        let archived = session
+            .store
+            .shell()
+            .archived_conversation_ids()
+            .get_untracked();
+        assert!(archived.contains(&conversation_2.id.as_str().to_owned()));
         assert!(!archived.contains(&tid1));
-        assert!(!archived.contains(&default_task.id.as_str().to_owned()));
+        assert!(!archived.contains(&default_conversation.id.as_str().to_owned()));
     }
 
-    // Open task_1 in new window emits WindowCommand::Open, mounts directly onto (proj_b, tid1), and re-focuses on repeat.
+    // Open conversation_1 in new window emits WindowCommand::Open, mounts directly onto (proj_b, tid1), and re-focuses on repeat.
     let cmds = app
         .process_desktop_message(
             WindowId::PRIMARY,
             document.context_mut(),
             None,
-            DesktopMessage::from(ShellMsg::OpenTaskInNewWindow(tid1.clone())),
+            DesktopMessage::from(ShellMsg::OpenConversationInNewWindow(tid1.clone())),
         )
         .expect("open task in new window");
     let new_win_id = cmds
@@ -14645,7 +14846,11 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
             proj_b.id.as_str()
         );
         assert_eq!(
-            sec_session.store.shell().active_task_id().get_untracked(),
+            sec_session
+                .store
+                .shell()
+                .active_conversation_id()
+                .get_untracked(),
             tid1
         );
     }
@@ -14654,7 +14859,7 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
             WindowId::PRIMARY,
             document.context_mut(),
             None,
-            DesktopMessage::from(ShellMsg::OpenTaskInNewWindow(tid1.clone())),
+            DesktopMessage::from(ShellMsg::OpenConversationInNewWindow(tid1.clone())),
         )
         .expect("re-focus existing window");
     assert_eq!(
@@ -14664,7 +14869,7 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
 }
 
 #[test]
-fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast_undo() {
+fn archive_conversation_skips_confirm_when_idle_confirms_when_running_and_supports_toast_undo() {
     use crate::{DesktopMessage, PendingConfirmAction, ShellMsg};
 
     let home = tempfile::tempdir().expect("temp home");
@@ -14674,17 +14879,17 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
     let project = runtime
         .create_project("Archive Project", Some(proj_dir.to_str().unwrap()))
         .expect("project");
-    let idle_task = runtime
-        .create_task(Some(&project.id), "Idle Pinned Task")
+    let idle_conversation = runtime
+        .create_conversation(Some(&project.id), "Idle Pinned Task")
         .expect("idle task");
-    let generating_task = runtime
-        .create_task(Some(&project.id), "Generating Task")
+    let generating_conversation = runtime
+        .create_conversation(Some(&project.id), "Generating Task")
         .expect("generating task");
-    let persisted_running_task = runtime
-        .create_task(Some(&project.id), "Persisted Running Task")
+    let persisted_running_conversation = runtime
+        .create_conversation(Some(&project.id), "Persisted Running Task")
         .expect("persisted running task");
-    let extra_task = runtime
-        .create_task(Some(&project.id), "Extra Pinned Task")
+    let extra_conversation = runtime
+        .create_conversation(Some(&project.id), "Extra Pinned Task")
         .expect("extra task");
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
@@ -14713,34 +14918,34 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
     };
     settle_doc(&mut app, &mut document, &mut shaper);
 
-    let idle_id = idle_task.id.as_str().to_owned();
-    let gen_id = generating_task.id.as_str().to_owned();
-    let running_id = persisted_running_task.id.as_str().to_owned();
-    let extra_id = extra_task.id.as_str().to_owned();
+    let idle_id = idle_conversation.id.as_str().to_owned();
+    let gen_id = generating_conversation.id.as_str().to_owned();
+    let running_id = persisted_running_conversation.id.as_str().to_owned();
+    let extra_id = extra_conversation.id.as_str().to_owned();
 
-    // Pin idle_task and extra_task so Undo restores pinned state too.
+    // Pin idle_conversation and extra_conversation so Undo restores pinned state too.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::TogglePinTask(idle_id.clone())),
+        DesktopMessage::from(ShellMsg::TogglePinConversation(idle_id.clone())),
     )
     .expect("pin idle task");
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::TogglePinTask(extra_id.clone())),
+        DesktopMessage::from(ShellMsg::TogglePinConversation(extra_id.clone())),
     )
     .expect("pin extra task");
     settle_doc(&mut app, &mut document, &mut shaper);
 
-    // 1. Non-running task archives immediately without ConfirmDialog, shows Undo toast, and Undo restores archive + pin.
+    // 1. Non-running conversation archives immediately without ConfirmDialog, shows Undo toast, and Undo restores archive + pin.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::ToggleArchiveTask(idle_id.clone())),
+        DesktopMessage::from(ShellMsg::ToggleArchiveConversation(idle_id.clone())),
     )
     .expect("archive idle task");
     settle_doc(&mut app, &mut document, &mut shaper);
@@ -14751,7 +14956,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
             session
                 .store
                 .shell()
-                .archived_task_ids()
+                .archived_conversation_ids()
                 .get_untracked()
                 .contains(&idle_id)
         );
@@ -14759,7 +14964,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
             !session
                 .store
                 .shell()
-                .pinned_task_ids()
+                .pinned_conversation_ids()
                 .get_untracked()
                 .contains(&idle_id)
         );
@@ -14798,7 +15003,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
             !session
                 .store
                 .shell()
-                .archived_task_ids()
+                .archived_conversation_ids()
                 .get_untracked()
                 .contains(&idle_id),
             "toast Undo must unarchive the task"
@@ -14807,7 +15012,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
             session
                 .store
                 .shell()
-                .pinned_task_ids()
+                .pinned_conversation_ids()
                 .get_untracked()
                 .contains(&idle_id),
             "toast Undo must restore pinned state"
@@ -14819,27 +15024,27 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
         let stored = app
             .harness_read()
             .product_store()
-            .get_conversation(&idle_task.id)
+            .get_conversation(&idle_conversation.id)
             .expect("stored idle task");
         assert!(!stored.archived);
         assert!(stored.pinned);
     }
 
-    // 2. Running task (generating_task_ids) prompts ConfirmDialog; cancel keeps unarchived, confirm archives + Undo restores.
+    // 2. Running conversation (generating_conversation_ids) prompts ConfirmDialog; cancel keeps unarchived, confirm archives + Undo restores.
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .set(vec![gen_id.clone()]);
     }
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::ToggleArchiveTask(gen_id.clone())),
+        DesktopMessage::from(ShellMsg::ToggleArchiveConversation(gen_id.clone())),
     )
     .expect("archive generating task prompts confirm");
     settle_doc(&mut app, &mut document, &mut shaper);
@@ -14858,7 +15063,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
             !session
                 .store
                 .shell()
-                .archived_task_ids()
+                .archived_conversation_ids()
                 .get_untracked()
                 .contains(&gen_id)
         );
@@ -14878,7 +15083,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
             !session
                 .store
                 .shell()
-                .archived_task_ids()
+                .archived_conversation_ids()
                 .get_untracked()
                 .contains(&gen_id)
         );
@@ -14888,7 +15093,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::ToggleArchiveTask(gen_id.clone())),
+        DesktopMessage::from(ShellMsg::ToggleArchiveConversation(gen_id.clone())),
     )
     .expect("reopen confirm for generating task");
     app.process_desktop_message(
@@ -14906,7 +15111,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
             session
                 .store
                 .shell()
-                .archived_task_ids()
+                .archived_conversation_ids()
                 .get_untracked()
                 .contains(&gen_id)
         );
@@ -14937,32 +15142,32 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
             !session
                 .store
                 .shell()
-                .archived_task_ids()
+                .archived_conversation_ids()
                 .get_untracked()
                 .contains(&gen_id)
         );
     }
 
-    // 3. Task with status == "Running" also triggers running confirmation.
+    // 3. Conversation with status == "Running" also triggers running confirmation.
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         session
             .store
             .conversation()
             .live()
-            .generating_task_ids()
+            .generating_conversation_ids()
             .set(Vec::new());
-        let mut tasks = session.store.shell().tasks().get_untracked();
-        if let Some(row) = tasks.iter_mut().find(|t| t.id == running_id) {
+        let mut conversations = session.store.shell().conversations().get_untracked();
+        if let Some(row) = conversations.iter_mut().find(|t| t.id == running_id) {
             row.run_state = lilia_harness::ConversationRunState::Running;
         }
-        session.store.shell().tasks().set(tasks);
+        session.store.shell().conversations().set(conversations);
     }
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::ToggleArchiveTask(running_id.clone())),
+        DesktopMessage::from(ShellMsg::ToggleArchiveConversation(running_id.clone())),
     )
     .expect("archive Running-status task prompts confirm");
     settle_doc(&mut app, &mut document, &mut shaper);
@@ -14973,7 +15178,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
             !session
                 .store
                 .shell()
-                .archived_task_ids()
+                .archived_conversation_ids()
                 .get_untracked()
                 .contains(&running_id)
         );
@@ -14986,13 +15191,13 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
     )
     .expect("cancel Running-status confirm");
 
-    // 4. ArchiveAllProjectTasks shows Undo toast and Undo restores all tasks and their pins.
+    // 4. ArchiveAllProjectConversations shows Undo toast and Undo restores all conversations and their pins.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
         DesktopMessage::from(ShellMsg::RequestConfirm(
-            PendingConfirmAction::ArchiveAllProjectTasks(project.id.as_str().to_owned()),
+            PendingConfirmAction::ArchiveAllProjectConversations(project.id.as_str().to_owned()),
         )),
     )
     .expect("request archive all");
@@ -15006,7 +15211,11 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
     settle_doc(&mut app, &mut document, &mut shaper);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let archived = session.store.shell().archived_task_ids().get_untracked();
+        let archived = session
+            .store
+            .shell()
+            .archived_conversation_ids()
+            .get_untracked();
         assert!(archived.contains(&idle_id));
         assert!(archived.contains(&extra_id));
         assert!(
@@ -15032,12 +15241,20 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
     settle_doc(&mut app, &mut document, &mut shaper);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let archived = session.store.shell().archived_task_ids().get_untracked();
+        let archived = session
+            .store
+            .shell()
+            .archived_conversation_ids()
+            .get_untracked();
         assert!(!archived.contains(&idle_id));
         assert!(!archived.contains(&gen_id));
         assert!(!archived.contains(&running_id));
         assert!(!archived.contains(&extra_id));
-        let pinned = session.store.shell().pinned_task_ids().get_untracked();
+        let pinned = session
+            .store
+            .shell()
+            .pinned_conversation_ids()
+            .get_untracked();
         assert!(pinned.contains(&idle_id));
         assert!(pinned.contains(&extra_id));
     }
@@ -15045,9 +15262,9 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
 
 #[test]
 fn live_stream_segments_preserve_chronological_interleaving_of_user_thinking_tools_and_reply() {
-    use crate::store::{LiveStreamSegmentKind, LiveTaskStreamState};
+    use crate::store::{LiveConversationStreamState, LiveStreamSegmentKind};
 
-    let mut state = LiveTaskStreamState::empty("task-chrono");
+    let mut state = LiveConversationStreamState::empty("task-chrono");
     state.set_pending_user_prompt(String::from("请检查 Cargo.toml"));
     state.push_reasoning_delta("step 1");
     state.push_tool_started("c1", "read_file", "read_file: Cargo.toml");
@@ -15077,7 +15294,7 @@ fn live_stream_renders_user_before_interleaved_thinking_tool_thinking_and_reply_
 {
     use nana_ui::runtime::NativeMarkdown;
 
-    let mut state = crate::store::LiveTaskStreamState::empty("task-1");
+    let mut state = crate::store::LiveConversationStreamState::empty("task-1");
     state.set_pending_user_prompt(String::from("USER_PROMPT_MARKER"));
     state.push_reasoning_delta("THINK_ONE_MARKER");
     state.push_tool_started("call-1", "read_file", "TOOL_SUMMARY_MARKER");
@@ -15091,7 +15308,7 @@ fn live_stream_renders_user_before_interleaved_thinking_tool_thinking_and_reply_
         name: String::from("Proj"),
         workspace_path: String::from("/tmp/proj"),
     }];
-    initial.shell.tasks = vec![crate::store::TaskRow {
+    initial.shell.conversations = vec![crate::store::ConversationRow {
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("Chrono Task"),
@@ -15099,8 +15316,8 @@ fn live_stream_renders_user_before_interleaved_thinking_tool_thinking_and_reply_
         updated_at_ms: 0,
     }];
     initial.shell.active_project_id = String::from("proj-1");
-    initial.shell.active_task_id = String::from("task-1");
-    initial.conversation.live.generating_task_ids = vec![String::from("task-1")];
+    initial.shell.active_conversation_id = String::from("task-1");
+    initial.conversation.live.generating_conversation_ids = vec![String::from("task-1")];
     initial
         .conversation
         .live
@@ -15176,7 +15393,7 @@ fn live_stream_renders_user_before_interleaved_thinking_tool_thinking_and_reply_
 }
 
 #[test]
-fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restart() {
+fn composer_permission_model_and_effort_persist_globally_across_conversations_and_restart() {
     use crate::messages::{ConversationMsg, DesktopMessage, ShellMsg};
 
     let home = tempfile::tempdir().expect("temp home");
@@ -15265,19 +15482,19 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
     };
     settle_doc(&mut app, &mut document, &mut shaper);
 
-    // 1. With no active task, set permission=bypass, then choose non-default provider+model and effort=high.
-    // Switching model when active_task_id is empty MUST NOT wipe out permission_mode="bypass".
+    // 1. With no active conversation, set permission=bypass, then choose non-default provider+model and effort=high.
+    // Switching model when active_conversation_id is empty MUST NOT wipe out permission_mode="bypass".
     for msg in [
-        DesktopMessage::from(ConversationMsg::SetTaskPermissionMode(String::from(
-            "bypass",
-        ))),
-        DesktopMessage::from(ConversationMsg::SetTaskModelOverride {
+        DesktopMessage::from(ConversationMsg::SetConversationPermissionMode(
+            String::from("bypass"),
+        )),
+        DesktopMessage::from(ConversationMsg::SetConversationModelOverride {
             provider_id: Some(String::from("prov-b")),
             model: Some(String::from("model-b2")),
         }),
-        DesktopMessage::from(ConversationMsg::SetTaskReasoningEffort(String::from(
-            "high",
-        ))),
+        DesktopMessage::from(ConversationMsg::SetConversationReasoningEffort(
+            String::from("high"),
+        )),
     ] {
         app.process_desktop_message(WindowId::PRIMARY, document.context_mut(), None, msg)
             .expect("apply global composer settings");
@@ -15287,9 +15504,15 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let composer = session.store.conversation().composer();
         assert_eq!(composer.permission_mode().get_untracked(), "bypass");
-        assert_eq!(composer.task_reasoning_effort().get_untracked(), "high");
-        assert_eq!(composer.task_provider_override().get_untracked(), None);
-        assert_eq!(composer.task_model_override().get_untracked(), None);
+        assert_eq!(
+            composer.conversation_reasoning_effort().get_untracked(),
+            "high"
+        );
+        assert_eq!(
+            composer.conversation_provider_override().get_untracked(),
+            None
+        );
+        assert_eq!(composer.conversation_model_override().get_untracked(), None);
         let providers = session.store.settings().providers().get_untracked();
         let default_prov = providers
             .iter()
@@ -15299,12 +15522,12 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
         assert_eq!(default_prov.model, "model-b2");
     }
 
-    // 2. Creating a new task in a normal workspace inherits global Bypass & High effort.
+    // 2. Creating a new conversation in a normal workspace inherits global Bypass & High effort.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::NewTaskInProject(
+        DesktopMessage::from(ShellMsg::NewConversationInProject(
             proj_default.id.as_str().to_owned(),
         )),
     )
@@ -15312,7 +15535,11 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
     settle_doc(&mut app, &mut document, &mut shaper);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let tid = session.store.shell().active_task_id().get_untracked();
+        let tid = session
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked();
         assert!(!tid.is_empty());
         assert_eq!(
             session
@@ -15328,13 +15555,14 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
                 .store
                 .conversation()
                 .composer()
-                .task_reasoning_effort()
+                .conversation_reasoning_effort()
                 .get_untracked(),
             "high"
         );
         let parsed = lilia_harness::ConversationId::new(&tid).expect("tid");
         assert_eq!(
-            app.harness_read().task_lilia_permission_mode(&parsed),
+            app.harness_read()
+                .conversation_lilia_permission_mode(&parsed),
             lilia_harness::LiliaPermissionMode::Bypass
         );
     }
@@ -15344,7 +15572,7 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::NewTaskInProject(
+        DesktopMessage::from(ShellMsg::NewConversationInProject(
             proj_override.id.as_str().to_owned(),
         )),
     )
@@ -15352,10 +15580,15 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
     settle_doc(&mut app, &mut document, &mut shaper);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let tid = session.store.shell().active_task_id().get_untracked();
+        let tid = session
+            .store
+            .shell()
+            .active_conversation_id()
+            .get_untracked();
         let parsed = lilia_harness::ConversationId::new(&tid).expect("tid");
         assert_eq!(
-            app.harness_read().task_lilia_permission_mode(&parsed),
+            app.harness_read()
+                .conversation_lilia_permission_mode(&parsed),
             lilia_harness::LiliaPermissionMode::ReadOnly
         );
         assert_eq!(
@@ -15604,14 +15837,14 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
     let project = runtime
         .create_project("Archived UI Proj", Some(proj_dir.to_str().unwrap()))
         .expect("project");
-    let task_a = runtime
-        .create_task(Some(&project.id), "Alpha Chat")
+    let conversation_a = runtime
+        .create_conversation(Some(&project.id), "Alpha Chat")
         .expect("task a");
-    let task_b = runtime
-        .create_task(Some(&project.id), "Beta Chat")
+    let conversation_b = runtime
+        .create_conversation(Some(&project.id), "Beta Chat")
         .expect("task b");
-    let task_a_id = task_a.id.as_str().to_owned();
-    let task_b_id = task_b.id.as_str().to_owned();
+    let conversation_a_id = conversation_a.id.as_str().to_owned();
+    let conversation_b_id = conversation_b.id.as_str().to_owned();
     let proj_id = project.id.as_str().to_owned();
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
@@ -15640,8 +15873,12 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
     };
     settle(&mut app, &mut document, &mut shaper);
 
-    app.select_task(WindowId::PRIMARY, document.context_mut(), &task_a_id)
-        .expect("select task a");
+    app.select_conversation(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &conversation_a_id,
+    )
+    .expect("select task a");
     settle(&mut app, &mut document, &mut shaper);
 
     // Before archiving: normal composer mounted, archived UI not mounted, breadcrumb has no archived suffix.
@@ -15678,7 +15915,9 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
         WindowId::PRIMARY,
         document.context_mut(),
         None,
-        DesktopMessage::from(ShellMsg::ToggleArchiveTask(task_a_id.clone())),
+        DesktopMessage::from(ShellMsg::ToggleArchiveConversation(
+            conversation_a_id.clone(),
+        )),
     )
     .expect("archive task a");
     settle(&mut app, &mut document, &mut shaper);
@@ -15688,8 +15927,12 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let world = document.context().world();
         assert_eq!(
-            session.store.shell().active_task_id().get_untracked(),
-            task_a_id
+            session
+                .store
+                .shell()
+                .active_conversation_id()
+                .get_untracked(),
+            conversation_a_id
         );
         let crumbs: Vec<String> = compute_breadcrumb_items(session.store)
             .into_iter()
@@ -15733,12 +15976,12 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
         );
     }
 
-    // Command palette must show （已归档） even when the archived task is active.
+    // Command palette must show （已归档） even when the archived conversation is active.
     let palette_items =
         app.build_command_palette_items(WindowId::PRIMARY, document.context(), "Alpha");
     let alpha_item = palette_items
         .iter()
-        .find(|item| item.action.as_str() == format!("jump.task:{task_a_id}"))
+        .find(|item| item.action.as_str() == format!("jump.task:{conversation_a_id}"))
         .expect("alpha task in command palette");
     assert!(
         alpha_item.label.contains("（已归档）") && alpha_item.label.contains("（当前）"),
@@ -15771,7 +16014,7 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
         );
         assert!(
             app.harness_read()
-                .task_messages(&task_a.id)
+                .conversation_messages(&conversation_a.id)
                 .expect("messages")
                 .is_empty(),
             "no message may be persisted on an archived task"
@@ -15804,7 +16047,10 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
         DesktopMessage::from(ConversationMsg::TogglePlanMode),
     )
     .expect("plan mode blocked via central gate");
-    assert!(!app.harness_read().is_task_plan_mode(&task_a.id));
+    assert!(
+        !app.harness_read()
+            .is_conversation_plan_mode(&conversation_a.id)
+    );
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -15836,9 +16082,9 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
             !session
                 .store
                 .shell()
-                .archived_task_ids()
+                .archived_conversation_ids()
                 .get_untracked()
-                .contains(&task_a_id)
+                .contains(&conversation_a_id)
         );
         let crumbs: Vec<String> = compute_breadcrumb_items(session.store)
             .into_iter()
@@ -15871,7 +16117,7 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
         );
     }
 
-    // Archiving the parent project must also place active tasks into read-only archived UI and restore via CONVERSATION_UNARCHIVE.
+    // Archiving the parent project must also place active conversations into read-only archived UI and restore via CONVERSATION_UNARCHIVE.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
@@ -15939,13 +16185,13 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
         );
     }
 
-    // Archiving all tasks in a project and selecting that project must never auto-select an archived task.
+    // Archiving all conversations in a project and selecting that project must never auto-select an archived conversation.
     app.process_desktop_message(
         WindowId::PRIMARY,
         document.context_mut(),
         None,
         DesktopMessage::from(ShellMsg::RequestConfirm(
-            PendingConfirmAction::ArchiveAllProjectTasks(proj_id.clone()),
+            PendingConfirmAction::ArchiveAllProjectConversations(proj_id.clone()),
         )),
     )
     .expect("request archive all");
@@ -15959,14 +16205,18 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
     settle(&mut app, &mut document, &mut shaper);
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let archived = session.store.shell().archived_task_ids().get_untracked();
-        assert!(archived.contains(&task_a_id));
-        assert!(archived.contains(&task_b_id));
+        let archived = session
+            .store
+            .shell()
+            .archived_conversation_ids()
+            .get_untracked();
+        assert!(archived.contains(&conversation_a_id));
+        assert!(archived.contains(&conversation_b_id));
         assert!(
             session
                 .store
                 .shell()
-                .active_task_id()
+                .active_conversation_id()
                 .get_untracked()
                 .is_empty(),
             "archiving all tasks in a project must not fall back to an archived task"
@@ -15982,7 +16232,7 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
             session
                 .store
                 .shell()
-                .active_task_id()
+                .active_conversation_id()
                 .get_untracked()
                 .is_empty(),
             "selecting a project with only archived tasks must keep active_task_id empty"
@@ -16071,8 +16321,8 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
     );
 }
 
-fn session_row(id: &str, project: &str, title: &str, age: i64) -> crate::store::TaskRow {
-    crate::store::TaskRow {
+fn session_row(id: &str, project: &str, title: &str, age: i64) -> crate::store::ConversationRow {
+    crate::store::ConversationRow {
         id: id.to_owned(),
         project_id: project.to_owned(),
         title: title.to_owned(),
@@ -16083,7 +16333,7 @@ fn session_row(id: &str, project: &str, title: &str, age: i64) -> crate::store::
 
 #[test]
 fn sidebar_folds_long_projects_and_lists_sessions_that_need_attention() {
-    use crate::store::TaskAttention;
+    use crate::store::ConversationAttention;
 
     let doc_id = DocumentId::new(9402).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -16098,20 +16348,21 @@ fn sidebar_folds_long_projects_and_lists_sessions_that_need_attention() {
             workspace_path: format!("/tmp/{id}"),
         })
         .collect();
-    initial.shell.tasks = (0..10)
+    initial.shell.conversations = (0..10)
         .map(|i| session_row(&format!("t{i}"), "p1", &format!("会话 {i}"), i))
         .chain([session_row("other", "p2", "另一个项目的会话", 20)])
         .collect();
     initial.shell.active_project_id = String::from("p1");
-    initial.shell.active_task_id = String::from("t9");
+    initial.shell.active_conversation_id = String::from("t9");
     initial.shell.global_pending_interactions = vec![crate::store::GlobalPendingInteractionRow {
-        task_id: String::from("other"),
-        task_title: String::from("另一个项目的会话"),
+        conversation_id: String::from("other"),
+        conversation_title: String::from("另一个项目的会话"),
         kind_label: String::from("待审批 1"),
         count: 1,
     }];
-    initial.conversation.live.generating_task_ids = vec![String::from("t7"), String::from("t9")];
-    initial.conversation.live.unread_task_ids = vec![String::from("t0")];
+    initial.conversation.live.generating_conversation_ids =
+        vec![String::from("t7"), String::from("t9")];
+    initial.conversation.live.unread_conversation_ids = vec![String::from("t0")];
     let handles =
         crate::view::mount_workbench_view_with_handles(document.context_mut(), doc_id, initial)
             .expect("mount workbench");
@@ -16127,7 +16378,9 @@ fn sidebar_folds_long_projects_and_lists_sessions_that_need_attention() {
     let targets = mounted(&mut document);
     let shown = |targets: &std::collections::HashSet<String>| -> Vec<usize> {
         (0..10)
-            .filter(|i| targets.contains(&crate::target_ids::task_target_id(&format!("t{i}"))))
+            .filter(|i| {
+                targets.contains(&crate::target_ids::conversation_target_id(&format!("t{i}")))
+            })
             .collect()
     };
     assert_eq!(
@@ -16138,16 +16391,17 @@ fn sidebar_folds_long_projects_and_lists_sessions_that_need_attention() {
     assert!(targets.contains(&crate::target_ids::project_show_more_target_id("p1")));
     assert!(!targets.contains(&crate::target_ids::project_show_more_target_id("p2")));
 
-    let activity: Vec<(String, TaskAttention)> = crate::store::background_attention_rows(store)
-        .into_iter()
-        .map(|row| (row.task_id, row.attention))
-        .collect();
+    let activity: Vec<(String, ConversationAttention)> =
+        crate::store::background_attention_rows(store)
+            .into_iter()
+            .map(|row| (row.conversation_id, row.attention))
+            .collect();
     assert_eq!(
         activity,
         vec![
-            (String::from("other"), TaskAttention::NeedsYou),
-            (String::from("t7"), TaskAttention::Running),
-            (String::from("t0"), TaskAttention::Unread),
+            (String::from("other"), ConversationAttention::NeedsYou),
+            (String::from("t7"), ConversationAttention::Running),
+            (String::from("t0"), ConversationAttention::Unread),
         ],
         "the open session is left out and the most urgent comes first"
     );
@@ -16173,12 +16427,12 @@ fn sidebar_folds_long_projects_and_lists_sessions_that_need_attention() {
     store
         .conversation()
         .live()
-        .generating_task_ids()
+        .generating_conversation_ids()
         .set(Vec::new());
     store
         .conversation()
         .live()
-        .unread_task_ids()
+        .unread_conversation_ids()
         .set(Vec::new());
     let targets = mounted(&mut document);
     assert!(!targets.contains(crate::target_ids::SIDEBAR_ACTIVITY));

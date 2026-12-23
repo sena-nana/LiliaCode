@@ -185,7 +185,7 @@ fn actions(wb: Store<WorkbenchStore>, turn_id: &str) -> impl IntoView {
     let undo = when(
         move || {
             active_conversation_capabilities(wb).can_mutate_timeline
-                && !super::is_active_task_generating(wb)
+                && !super::is_active_conversation_generating(wb)
                 && wb
                     .conversation()
                     .timeline()

@@ -47,7 +47,7 @@
 ## 2. 已锁定的关键架构决策
 
 1. **流式与上游 `Mutsuki` 边界**：同步升级上游 `Mutsuki`（`OpenAiCompatibleAdapter` + `AnthropicMessagesAdapter` 真分块 SSE、`ModelGateway` 零 SQLite 开销的瞬时实时事件通道、`ModelGateway` 运行时热注册/切默认/注销、`AgentLoop` 按 Profile 下发工具列表与 `turn_id`），不在 `lilia-harness` 中编写绕过通道。
-2. **多项目工作区工具绑定**：采用**任务级动态沙箱路由（`TaskWorkspaceResolver`）**——`workspace` / `coding` / `terminal` 插件在引擎启动时统一挂载，每次工具调用与上下文采集依据 `session_id -> Task -> Project / Git Worktree`（或当前活跃项目回退）动态解析 `WorkspaceSandbox`。
+2. **多项目工作区工具绑定**：采用**任务级动态沙箱路由（`ConversationWorkspaceResolver`）**——`workspace` / `coding` / `terminal` 插件在引擎启动时统一挂载，每次工具调用与上下文采集依据 `session_id -> Task -> Project / Git Worktree`（或当前活跃项目回退）动态解析 `WorkspaceSandbox`。
 3. **模型服务与凭据策略**：设置页提供密码遮罩输入框直写 OS 钥匙串（`providers.json` 零明文）、支持 `localhost`/`127.0.0.1` 无密钥本地模型、支持只读探测常见环境变量并一键导入钥匙串、保存即热注册 `ModelGateway`、提供测试连接与 Composer 内联切模型。
 4. **可扩展生态与联网能力**：
    - MCP：兼容 `$LILIA_HOME/config/mcp.json` 与项目 `.lilia/mcp.json`，支持 `stdio` 与 Streamable HTTP/SSE。
@@ -70,11 +70,11 @@
   - `mutsuki-agent-adapter-openai` & `mutsuki-agent-adapter-anthropic`：实现分块字节缓冲 SSE 解析（UTF-8 安全、连接+chunk 空闲超时分离）、支持 DeepSeek `reasoning_content` 与 Anthropic `thinking_delta`、支持增量 `tool_calls`/`tool_use` 累积与真实缓存 token 统计，并支持 `localhost` 无密钥访问。
   - `mutsuki-plugin-agent-model-gateway` & `mutsuki-plugin-agent-loop`：`ModelGateway.default_provider` 改为 `Arc<Mutex<String>>` 并增加 `set_default_provider` / `unregister`；新增瞬时实时广播通道 `subscribe_live`；`AgentLoop` 按当前 Profile 传入 `tools` 与 `turn_id` 并持久化汇总 `ReasoningDelta`。
 - **M7.2 任务级动态工作区路由**：
-  - `lilia-plugin-workspace` / `coding` / `terminal` 支持 `WorkspaceResolver`；`lilia-harness` 实现 `TaskWorkspaceResolver`，桌面端启动即挂载全套工具并在打开/切换项目时即时生效。
+  - `lilia-plugin-workspace` / `coding` / `terminal` 支持 `WorkspaceResolver`；`lilia-harness` 实现 `ConversationWorkspaceResolver`，桌面端启动即挂载全套工具并在打开/切换项目时即时生效。
 - **M7.3 Provider 钥匙串直连、本地模型与热生效**：
   - 设置页密码遮罩输入框直写 OS 钥匙串（自动生成 `provider.<id>` 键）；新增 Ollama 本地预设；环境变量只读探测与一键导入；保存立即热更新 `ModelGateway`；支持编辑/删除/设为默认/测试连接与 Composer 内联模型切换。
 - **M7.4 全异步非阻塞执行 + 实时流式 + 停止生成**：
-  - `LiliaHarnessRuntime::turn_executor()` + `subscribe_session_stream()` + `interrupt_task()`；桌面端后台线程执行对话与审批，实时刷新流式思考与正文增量，支持随时点击「停止生成」。
+  - `LiliaHarnessRuntime::turn_executor()` + `subscribe_session_stream()` + `interrupt_conversation()`；桌面端后台线程执行对话与审批，实时刷新流式思考与正文增量，支持随时点击「停止生成」。
 - **M7.5 基础项目/会话生命周期与窗口记忆**：
   - 项目与任务重命名/删除、首轮对话自动命名任务标题、重新生成助手回复、编辑并重发用户消息、主窗口几何由 NanaUI `persist_key("main")` 持久化到 `$LILIA_HOME/view-state/local-storage.bin`（旧 `main-window-state.json` 只读，仅在新存储无记录时作为初始位置与尺寸）。
 

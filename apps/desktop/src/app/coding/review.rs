@@ -27,14 +27,14 @@ impl LiliaDesktopApp {
 
     /// Replaces what the panel shows once the window shows another conversation.
     fn follow_active_conversation(&self, store: Store<WorkbenchStore>) {
-        let active = store.shell().active_task_id().get_untracked();
+        let active = store.shell().active_conversation_id().get_untracked();
         let changes = store.tools().changes();
-        if changes.task_id().get_untracked() != active {
+        if changes.conversation_id().get_untracked() != active {
             let comments = self.persistence.review_comments(&active);
             let mut kept_drafts = changes.kept_drafts().get_untracked();
             if let Some(editing) = changes.editing().get_untracked() {
                 kept_drafts.insert(
-                    changes.task_id().get_untracked(),
+                    changes.conversation_id().get_untracked(),
                     (editing, changes.draft_body().get_untracked()),
                 );
             }
@@ -46,7 +46,7 @@ impl LiliaDesktopApp {
                 draft_body,
                 kept_drafts,
                 view: changes.view().get_untracked(),
-                task_id: active,
+                conversation_id: active,
                 comments,
                 ..ChangesStore::initial()
             });
@@ -99,12 +99,13 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task = ConversationId::new(store.shell().active_task_id().get_untracked())
-            .map_err(HarnessError::from)?;
+        let conversation =
+            ConversationId::new(store.shell().active_conversation_id().get_untracked())
+                .map_err(HarnessError::from)?;
         let latest = self
             .harness_read()
             .workspaces()
-            .latest_conversation_turn(&task)?;
+            .latest_conversation_turn(&conversation)?;
         let view = if latest.as_deref() == Some(turn_id) {
             ChangeView::LastTurn
         } else {
@@ -138,8 +139,8 @@ impl LiliaDesktopApp {
             ChangeView::LastTurn => ChangeScope::LastTurn,
             ChangeView::Conversation | ChangeView::Repository => ChangeScope::Conversation,
         };
-        let task_id = changes.task_id().get_untracked();
-        let task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
+        let conversation_id = changes.conversation_id().get_untracked();
+        let conversation = ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
         let comments = changes.comments().get_untracked();
         let anchors: Vec<LineAnchor> = comments
             .iter()
@@ -157,11 +158,13 @@ impl LiliaDesktopApp {
         let key = TaskKey::window(window_id, "changes.refresh").viewing(project);
         let task = Task::new(window_id, key, Policy::ReplacePrevious, move |_| {
             let result = workspaces
-                .conversation_changes(&task, scope)
+                .conversation_changes(&conversation, scope)
                 .map_err(|error| error.to_string());
-            let lines = workspaces.locate_lines(&task, &anchors).unwrap_or_default();
+            let lines = workspaces
+                .locate_lines(&conversation, &anchors)
+                .unwrap_or_default();
             TaskOutcome::done(CodingMsg::ConversationChangesLoaded {
-                task_id,
+                conversation_id,
                 view,
                 result,
                 located: comments
@@ -177,7 +180,7 @@ impl LiliaDesktopApp {
     pub(super) fn show_conversation_changes(
         &mut self,
         window_id: WindowId,
-        task_id: &str,
+        conversation_id: &str,
         view: ChangeView,
         result: Result<ConversationChanges, String>,
         located: &[(String, Option<u32>)],
@@ -186,7 +189,9 @@ impl LiliaDesktopApp {
             return;
         };
         let changes = session.store.tools().changes();
-        if changes.task_id().get_untracked() != task_id || changes.view().get_untracked() != view {
+        if changes.conversation_id().get_untracked() != conversation_id
+            || changes.view().get_untracked() != view
+        {
             return;
         }
         let (loaded, error) = match result {
@@ -200,7 +205,7 @@ impl LiliaDesktopApp {
         changes.load_error().set(error);
         changes.loaded().set(true);
 
-        let mut comments = self.persistence.review_comments(task_id);
+        let mut comments = self.persistence.review_comments(conversation_id);
         let before = comments.clone();
         for comment in &mut comments {
             if let Some((_, line)) = located.iter().find(|(id, _)| *id == comment.id) {
@@ -209,18 +214,19 @@ impl LiliaDesktopApp {
             }
         }
         if comments != before {
-            self.set_review_comments(task_id, comments);
+            self.set_review_comments(conversation_id, comments);
         }
     }
 
-    fn set_review_comments(&mut self, task_id: &str, comments: Vec<ReviewComment>) {
+    fn set_review_comments(&mut self, conversation_id: &str, comments: Vec<ReviewComment>) {
         for session in self.windows.values() {
             let changes = session.store.tools().changes();
-            if changes.task_id().get_untracked() == task_id {
+            if changes.conversation_id().get_untracked() == conversation_id {
                 changes.comments().set(comments.clone());
             }
         }
-        self.persistence.set_review_comments(task_id, comments);
+        self.persistence
+            .set_review_comments(conversation_id, comments);
         self.persist_drafts_sync();
     }
 
@@ -242,8 +248,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         comment.body = body;
-        let task_id = changes.task_id().get_untracked();
-        let mut comments = self.persistence.review_comments(&task_id);
+        let conversation_id = changes.conversation_id().get_untracked();
+        let mut comments = self.persistence.review_comments(&conversation_id);
         match comments.iter_mut().find(|saved| saved.id == comment.id) {
             // The line may have been followed while the editor was open.
             Some(saved) => saved.body = comment.body,
@@ -259,7 +265,7 @@ impl LiliaDesktopApp {
             }
         }
         changes.editing().set(None);
-        self.set_review_comments(&task_id, comments);
+        self.set_review_comments(&conversation_id, comments);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -274,7 +280,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let changes = session.store.tools().changes();
-        let task_id = changes.task_id().get_untracked();
+        let conversation_id = changes.conversation_id().get_untracked();
         if changes
             .editing()
             .get_untracked()
@@ -282,9 +288,9 @@ impl LiliaDesktopApp {
         {
             changes.editing().set(None);
         }
-        let mut comments = self.persistence.review_comments(&task_id);
+        let mut comments = self.persistence.review_comments(&conversation_id);
         comments.retain(|comment| comment.id != id);
-        self.set_review_comments(&task_id, comments);
+        self.set_review_comments(&conversation_id, comments);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -300,9 +306,11 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task_id = store.tools().changes().task_id().get_untracked();
-        let comments = self.persistence.review_comments(&task_id);
-        if comments.is_empty() || self.guard_task_writable(window_id, cx, &task_id)? {
+        let conversation_id = store.tools().changes().conversation_id().get_untracked();
+        let comments = self.persistence.review_comments(&conversation_id);
+        if comments.is_empty()
+            || self.guard_conversation_writable(window_id, cx, &conversation_id)?
+        {
             return Ok(());
         }
         if has_blocking_interaction_untracked(store) {
@@ -312,16 +320,16 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let prompt = review_prompt(&comments);
-        if !Self::is_task_generating(store, &task_id)
-            && self.hold_for_parallel_work(window_id, cx, store, &task_id, Some(&prompt))
+        if !Self::is_conversation_generating(store, &conversation_id)
+            && self.hold_for_parallel_work(window_id, cx, store, &conversation_id, Some(&prompt))
         {
-            self.set_review_comments(&task_id, Vec::new());
+            self.set_review_comments(&conversation_id, Vec::new());
             cx.flush_reactive()?;
             return Ok(());
         }
-        let id = self.enqueue_prompt(store, &task_id, prompt, Vec::new());
-        self.set_review_comments(&task_id, Vec::new());
-        if Self::is_task_generating(store, &task_id) {
+        let id = self.enqueue_prompt(store, &conversation_id, prompt, Vec::new());
+        self.set_review_comments(&conversation_id, Vec::new());
+        if Self::is_conversation_generating(store, &conversation_id) {
             self.show_toast(store, "info", "已加入待发送队列，当前回复完成后将自动发送");
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
@@ -376,12 +384,13 @@ impl LiliaDesktopApp {
         if message.is_empty() || files.is_empty() {
             return Ok(());
         }
-        let task =
-            ConversationId::new(changes.task_id().get_untracked()).map_err(HarnessError::from)?;
+        let conversation = ConversationId::new(changes.conversation_id().get_untracked())
+            .map_err(HarnessError::from)?;
         self.commit_with_lanes(window_id, cx, context, &message.clone(), move |harness| {
-            let committed = harness
-                .workspaces()
-                .commit_conversation_files(&task, &files, &message)?;
+            let committed =
+                harness
+                    .workspaces()
+                    .commit_conversation_files(&conversation, &files, &message)?;
             Ok(format!(
                 "已提交 {} 个文件：{}",
                 files.len(),
@@ -392,7 +401,11 @@ impl LiliaDesktopApp {
 }
 
 fn shows_conversation_changes(store: Store<WorkbenchStore>) -> bool {
-    !store.shell().active_task_id().get_untracked().is_empty()
+    !store
+        .shell()
+        .active_conversation_id()
+        .get_untracked()
+        .is_empty()
         && store.tools().changes().view().get_untracked() != ChangeView::Repository
         && is_dock_pane_front_untracked(store, WorkbenchTab::Diff)
 }

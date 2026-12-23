@@ -25,27 +25,28 @@ pub fn build_sidebar_context_menu(
             let subview = shell.sidebar_menu_subview().get();
             let projects = shell.projects().get();
             let archived_pids = shell.archived_project_ids().get();
-            let current_task_project = if kind == SidebarMenuKind::Task && !target_id.is_empty() {
-                shell
-                    .tasks()
-                    .get()
-                    .into_iter()
-                    .find(|t| t.id == target_id)
-                    .map(|t| t.project_id)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            let current_conversation_project =
+                if kind == SidebarMenuKind::Conversation && !target_id.is_empty() {
+                    shell
+                        .conversations()
+                        .get()
+                        .into_iter()
+                        .find(|t| t.id == target_id)
+                        .map(|t| t.project_id)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
             (
                 kind,
                 target_id,
                 subview,
                 projects,
                 archived_pids,
-                current_task_project,
+                current_conversation_project,
             )
         },
-        move |(kind, target_id, subview, projects, archived_pids, current_task_project)| {
+        move |(kind, target_id, subview, projects, archived_pids, current_conversation_project)| {
             if *kind == SidebarMenuKind::None || target_id.is_empty() {
                 return ().into_any();
             }
@@ -54,13 +55,13 @@ pub fn build_sidebar_context_menu(
                 SidebarMenuKind::Project => {
                     build_project_context_items(store, target_id).into_any()
                 }
-                SidebarMenuKind::Task => build_task_context_items(
+                SidebarMenuKind::Conversation => build_conversation_context_items(
                     store,
                     target_id,
                     subview,
                     projects,
                     archived_pids,
-                    current_task_project,
+                    current_conversation_project,
                 )
                 .into_any(),
             }
@@ -90,7 +91,7 @@ fn menu_items_column() -> Stack {
 fn build_project_context_items(store: Store<WorkbenchStore>, project_id: &str) -> impl IntoView {
     let shell = store.shell();
     let is_default_workspace = lilia_harness::is_default_workspace_project_id(project_id);
-    let pid_new_task = project_id.to_owned();
+    let pid_new_conversation = project_id.to_owned();
     let pid_pin = project_id.to_owned();
     let pid_pin_check = project_id.to_owned();
     let pid_rename = project_id.to_owned();
@@ -100,15 +101,15 @@ fn build_project_context_items(store: Store<WorkbenchStore>, project_id: &str) -
     let pid_archive_all_check = project_id.to_owned();
     let pid_delete = project_id.to_owned();
 
-    let new_task_item = bind_target(
+    let new_conversation_item = bind_target(
         widget(ActionMenuItem::new("创建新对话").leading(tabler::MESSAGE_PLUS)).on_cx(
             move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::NewTaskInProject(
-                    pid_new_task.clone(),
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::NewConversationInProject(
+                    pid_new_conversation.clone(),
                 )));
             },
         ),
-        target_ids::project_menu_new_task_target_id(project_id),
+        target_ids::project_menu_new_conversation_target_id(project_id),
     );
 
     let pin_item = bind_target(
@@ -174,9 +175,9 @@ fn build_project_context_items(store: Store<WorkbenchStore>, project_id: &str) -
     let archive_all_item = bind_target(
         widget(ActionMenuItem::new("归档全部对话").leading(tabler::ARCHIVE))
             .bind(move |item| {
-                let archived_ids = shell.archived_task_ids().get();
+                let archived_ids = shell.archived_conversation_ids().get();
                 let active_count = shell
-                    .tasks()
+                    .conversations()
                     .get()
                     .iter()
                     .filter(|t| {
@@ -188,15 +189,15 @@ fn build_project_context_items(store: Store<WorkbenchStore>, project_id: &str) -
             })
             .on_cx(move |_, _: &Activate, cx| {
                 cx.dispatch_program_all(DesktopMessage::from(ShellMsg::RequestConfirm(
-                    PendingConfirmAction::ArchiveAllProjectTasks(pid_archive_all.clone()),
+                    PendingConfirmAction::ArchiveAllProjectConversations(pid_archive_all.clone()),
                 )));
             }),
-        target_ids::project_archive_all_tasks_target_id(project_id),
+        target_ids::project_archive_all_conversations_target_id(project_id),
     );
 
     let delete_target = target_ids::project_delete_target_id(project_id);
     widget(menu_items_column()).with(move |col| {
-        col.add(new_task_item);
+        col.add(new_conversation_item);
         col.add(pin_item);
         col.add(rename_item);
         col.add(settings_item);
@@ -222,23 +223,25 @@ fn build_project_context_items(store: Store<WorkbenchStore>, project_id: &str) -
     })
 }
 
-fn build_task_context_items(
+fn build_conversation_context_items(
     store: Store<WorkbenchStore>,
-    task_id: &str,
+    conversation_id: &str,
     subview: &str,
     projects: &[ProjectRow],
     archived_pids: &[String],
-    current_task_project: &str,
+    current_conversation_project: &str,
 ) -> impl IntoView {
     let shell = store.shell();
     let other_projects: Vec<(String, String)> = projects
         .iter()
-        .filter(|p| p.id != current_task_project && !archived_pids.iter().any(|aid| aid == &p.id))
+        .filter(|p| {
+            p.id != current_conversation_project && !archived_pids.iter().any(|aid| aid == &p.id)
+        })
         .map(|p| (p.id.clone(), p.name.clone()))
         .collect();
 
     if subview == "continue-workspace" {
-        let tid = task_id.to_owned();
+        let tid = conversation_id.to_owned();
         return widget(menu_items_column()).with(move |col| {
             col.add(bind_target(
                 widget(
@@ -255,16 +258,18 @@ fn build_task_context_items(
             ));
             col.add(divider());
             for (target_pid, target_pname) in &other_projects {
-                let task_id_owned = tid.clone();
+                let conversation_id_owned = tid.clone();
                 let project_id_owned = target_pid.clone();
-                let target_id =
-                    target_ids::task_move_project_target_id(&task_id_owned, &project_id_owned);
+                let target_id = target_ids::conversation_move_project_target_id(
+                    &conversation_id_owned,
+                    &project_id_owned,
+                );
                 col.add(bind_target(
                     widget(ActionMenuItem::new(target_pname.clone()).leading(tabler::FOLDER))
                         .on_cx(move |_, _: &Activate, cx| {
                             cx.dispatch_program_all(DesktopMessage::from(
-                                ShellMsg::ContinueTaskInProject {
-                                    task_id: task_id_owned.clone(),
+                                ShellMsg::ContinueConversationInProject {
+                                    conversation_id: conversation_id_owned.clone(),
                                     project_id: project_id_owned.clone(),
                                 },
                             ));
@@ -275,21 +280,21 @@ fn build_task_context_items(
         });
     }
 
-    let tid_pin = task_id.to_owned();
-    let tid_pin_check = task_id.to_owned();
-    let tid_rename = task_id.to_owned();
-    let tid_fork = task_id.to_owned();
-    let tid_open_win = task_id.to_owned();
-    let tid_copy_id = task_id.to_owned();
-    let tid_archive = task_id.to_owned();
-    let tid_delete = task_id.to_owned();
-    let continue_target = target_ids::task_continue_workspace_target_id(task_id);
+    let tid_pin = conversation_id.to_owned();
+    let tid_pin_check = conversation_id.to_owned();
+    let tid_rename = conversation_id.to_owned();
+    let tid_fork = conversation_id.to_owned();
+    let tid_open_win = conversation_id.to_owned();
+    let tid_copy_id = conversation_id.to_owned();
+    let tid_archive = conversation_id.to_owned();
+    let tid_delete = conversation_id.to_owned();
+    let continue_target = target_ids::conversation_continue_workspace_target_id(conversation_id);
 
     let pin_item = bind_target(
         widget(ActionMenuItem::new("置顶").leading(tabler::PIN))
             .bind(move |item| {
                 let is_pinned = shell
-                    .pinned_task_ids()
+                    .pinned_conversation_ids()
                     .get()
                     .iter()
                     .any(|id| id == &tid_pin_check);
@@ -301,64 +306,66 @@ fn build_task_context_items(
                 });
             })
             .on_cx(move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::TogglePinTask(
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::TogglePinConversation(
                     tid_pin.clone(),
                 )));
             }),
-        target_ids::task_pin_target_id(task_id),
+        target_ids::conversation_pin_target_id(conversation_id),
     );
 
     let rename_item = bind_target(
         widget(ActionMenuItem::new("重命名").leading(tabler::PENCIL)).on_cx(
             move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::StartRenameTask(
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::StartRenameConversation(
                     tid_rename.clone(),
                 )));
             },
         ),
-        target_ids::task_rename_target_id(task_id),
+        target_ids::conversation_rename_target_id(conversation_id),
     );
 
     let fork_item = bind_target(
         widget(ActionMenuItem::new("分叉").leading(tabler::GIT_BRANCH)).on_cx(
             move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ForkTask(tid_fork.clone())));
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ForkConversation(
+                    tid_fork.clone(),
+                )));
             },
         ),
-        target_ids::task_fork_target_id(task_id),
+        target_ids::conversation_fork_target_id(conversation_id),
     );
 
     let open_window_item = bind_target(
         widget(ActionMenuItem::new("在独立窗口打开").leading(tabler::APP_WINDOW)).on_cx(
             move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::OpenTaskInNewWindow(
-                    tid_open_win.clone(),
-                )));
+                cx.dispatch_program_all(DesktopMessage::from(
+                    ShellMsg::OpenConversationInNewWindow(tid_open_win.clone()),
+                ));
             },
         ),
-        target_ids::task_open_window_target_id(task_id),
+        target_ids::conversation_open_window_target_id(conversation_id),
     );
 
     let copy_id_item = bind_target(
         widget(ActionMenuItem::new("复制 ID").leading(tabler::COPY)).on_cx(
             move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::CopyTaskId(
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::CopyConversationId(
                     tid_copy_id.clone(),
                 )));
             },
         ),
-        target_ids::task_copy_id_target_id(task_id),
+        target_ids::conversation_copy_id_target_id(conversation_id),
     );
 
     let archive_item = bind_target(
         widget(ActionMenuItem::new("归档").leading(tabler::ARCHIVE)).on_cx(
             move |_, _: &Activate, cx| {
-                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleArchiveTask(
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleArchiveConversation(
                     tid_archive.clone(),
                 )));
             },
         ),
-        target_ids::task_archive_target_id(task_id),
+        target_ids::conversation_archive_target_id(conversation_id),
     );
 
     let delete_item = bind_target(
@@ -369,10 +376,10 @@ fn build_task_context_items(
         )
         .on_cx(move |_, _: &Activate, cx| {
             cx.dispatch_program_all(DesktopMessage::from(ShellMsg::RequestConfirm(
-                PendingConfirmAction::DeleteTask(tid_delete.clone()),
+                PendingConfirmAction::DeleteConversation(tid_delete.clone()),
             )));
         }),
-        target_ids::task_delete_target_id(task_id),
+        target_ids::conversation_delete_target_id(conversation_id),
     );
 
     let has_other_projects = !other_projects.is_empty();

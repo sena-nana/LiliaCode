@@ -1724,10 +1724,11 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let spec = self.harness_write().activate_custom_profile(name)?;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if let Ok(task) = ConversationId::new(&task_id) {
-            self.harness_read().set_task_mode_override(&task, None)?;
-            self.sync_session_state(store, &task_id);
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if let Ok(conversation) = ConversationId::new(&conversation_id) {
+            self.harness_read()
+                .set_conversation_mode_override(&conversation, None)?;
+            self.sync_session_state(store, &conversation_id);
         }
         store
             .conversation()

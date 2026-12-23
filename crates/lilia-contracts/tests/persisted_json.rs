@@ -21,7 +21,7 @@ fn conversation_scoped_contracts_keep_their_json() {
         "url": "https://example.test/"
     }));
     assert_eq!(tab.scope.project_id.as_str(), "project-1");
-    assert_eq!(tab.scope.task_id.as_str(), "task-1");
+    assert_eq!(tab.scope.conversation_id.as_str(), "task-1");
     assert_eq!(tab.scope.tab_id, "tab-1");
 
     let reference: ChatConversationReference = load(json!({
@@ -31,7 +31,7 @@ fn conversation_scoped_contracts_keep_their_json() {
         "projectId": "project-1",
         "projectName": "Lilia"
     }));
-    assert_eq!(reference.task_id, "task-1");
+    assert_eq!(reference.conversation_id, "task-1");
     assert_eq!(reference.project_id.as_deref(), Some("project-1"));
 
     let usage: ChatContextUsage = load(json!({
@@ -44,7 +44,7 @@ fn conversation_scoped_contracts_keep_their_json() {
         "updatedAt": 100,
         "unavailableReason": "offline"
     }));
-    assert_eq!(usage.task_id, "task-1");
+    assert_eq!(usage.conversation_id, "task-1");
 
     let injection: MemoryTurnInjection = load(json!({
         "taskId": "task-1",
@@ -53,7 +53,7 @@ fn conversation_scoped_contracts_keep_their_json() {
         "memoryIds": ["memory-1"],
         "baseline": "memory-0"
     }));
-    assert_eq!(injection.task_id, "task-1");
+    assert_eq!(injection.conversation_id, "task-1");
     assert_eq!(injection.turn_id, "turn-1");
 
     let signal: AutomationSignalEnvelope = load(json!({
@@ -67,7 +67,7 @@ fn conversation_scoped_contracts_keep_their_json() {
         "payload": { "ok": true },
         "createdAt": 1
     }));
-    assert_eq!(signal.task_id.as_deref(), Some("task-1"));
+    assert_eq!(signal.conversation_id.as_deref(), Some("task-1"));
     assert_eq!(signal.automation_run_id.as_deref(), Some("run-1"));
 }
 
@@ -86,7 +86,7 @@ fn projections_keep_their_json() {
         "payload": { "text": "Done" },
         "projected": true
     }));
-    assert_eq!(event.task_id.as_str(), "task-1");
+    assert_eq!(event.conversation_id.as_str(), "task-1");
 
     let artifact: ArtifactProjection = load(json!({
         "id": "artifact-row-1",
@@ -104,7 +104,7 @@ fn projections_keep_their_json() {
         "provenance": "tool",
         "status": "available"
     }));
-    assert_eq!(artifact.task_id.as_str(), "task-1");
+    assert_eq!(artifact.conversation_id.as_str(), "task-1");
 
     let todo: TodoProjection = load(json!({
         "id": "todo-row-1",
@@ -116,7 +116,7 @@ fn projections_keep_their_json() {
         "revision": 2,
         "items": [{ "content": "Step" }]
     }));
-    assert_eq!(todo.task_id.as_str(), "task-1");
+    assert_eq!(todo.conversation_id.as_str(), "task-1");
 
     let pending: PendingProjection = load(json!({
         "id": "pending-row-1",
@@ -131,7 +131,7 @@ fn projections_keep_their_json() {
         "actionRevision": 1,
         "payload": { "tool": "terminal.exec" }
     }));
-    assert_eq!(pending.task_id.as_str(), "task-1");
+    assert_eq!(pending.conversation_id.as_str(), "task-1");
 }
 
 #[test]
@@ -140,6 +140,6 @@ fn debug_observations_keep_their_json() {
     stored["activeTaskId"] = json!("task-1");
     stored["taskCount"] = json!(2);
     let observation: AgentDebugObservation = load(stored);
-    assert_eq!(observation.active_task_id, "task-1");
+    assert_eq!(observation.active_conversation_id, "task-1");
     assert_eq!(observation.task_count, 2);
 }

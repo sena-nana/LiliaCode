@@ -97,13 +97,16 @@ impl Desk {
         title: &str,
         files: &[(&str, &str)],
     ) -> String {
-        let task = {
+        let conversation = {
             let harness = self.app.harness_arc();
             let harness = harness.read().unwrap();
             let project = harness.list_projects().unwrap()[0].id.clone();
-            let task = harness.create_task(Some(&project), title).unwrap();
+            let conversation = harness.create_conversation(Some(&project), title).unwrap();
             harness
-                .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+                .set_conversation_lilia_permission_mode(
+                    &conversation.id,
+                    LiliaPermissionMode::Bypass,
+                )
                 .unwrap();
             let mut calls = files
                 .iter()
@@ -117,17 +120,19 @@ impl Desk {
                 .collect::<Vec<_>>()
                 .into_iter();
             adapter.set_script(move |_| calls.next().unwrap_or_else(|| text("完成")));
-            harness.run_task_prompt(&task.id, title).unwrap();
-            task.id.as_str().to_owned()
+            harness
+                .run_conversation_prompt(&conversation.id, title)
+                .unwrap();
+            conversation.id.as_str().to_owned()
         };
-        self.show(&task);
-        task
+        self.show(&conversation);
+        conversation
     }
 
-    pub(super) fn show(&mut self, task: &str) {
+    pub(super) fn show(&mut self, conversation: &str) {
         let cx = self.document.context_mut();
         self.app
-            .select_task(WindowId::PRIMARY, cx, task)
+            .select_conversation(WindowId::PRIMARY, cx, conversation)
             .expect("select conversation");
         self.app
             .open_activity_detail(WindowId::PRIMARY, cx, WorkbenchTab::Diff, None)

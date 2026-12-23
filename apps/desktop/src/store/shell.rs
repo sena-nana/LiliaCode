@@ -143,7 +143,7 @@ pub fn is_dock_pane_front(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> bo
 /// Names the directory the window shows; see [`lilia_harness::WorkspaceRef::parse`].
 pub fn active_workspace_id(store: Store<WorkbenchStore>) -> String {
     let shell = store.shell();
-    match ConversationId::new(shell.worktree_task_id().get_untracked()) {
+    match ConversationId::new(shell.worktree_conversation_id().get_untracked()) {
         Ok(conversation) => WorkspaceRef::Conversation(conversation).key(),
         Err(_) => shell.active_project_id().get_untracked(),
     }
@@ -160,7 +160,7 @@ pub fn is_dock_pane_front_untracked(store: Store<WorkbenchStore>, tab: Workbench
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActiveConversationCapabilities {
-    pub read_only_reason: Option<lilia_harness::TaskReadOnlyReason>,
+    pub read_only_reason: Option<lilia_harness::ConversationReadOnlyReason>,
     pub can_send: bool,
     pub can_mutate_timeline: bool,
     pub show_archived_status: bool,
@@ -168,27 +168,27 @@ pub struct ActiveConversationCapabilities {
     pub show_blocking_interactions: bool,
 }
 
-pub fn active_task_read_only_reason(
+pub fn active_conversation_read_only_reason(
     store: Store<WorkbenchStore>,
-) -> Option<lilia_harness::TaskReadOnlyReason> {
+) -> Option<lilia_harness::ConversationReadOnlyReason> {
     let shell = store.shell();
-    let active_task = shell.active_task_id().get();
-    if active_task.is_empty() {
+    let active_conversation = shell.active_conversation_id().get();
+    if active_conversation.is_empty() {
         return None;
     }
     if shell
-        .archived_task_ids()
+        .archived_conversation_ids()
         .get()
         .iter()
-        .any(|id| id == &active_task)
+        .any(|id| id == &active_conversation)
     {
-        return Some(lilia_harness::TaskReadOnlyReason::TaskArchived);
+        return Some(lilia_harness::ConversationReadOnlyReason::ConversationArchived);
     }
     let project_id = shell
-        .tasks()
+        .conversations()
         .get()
         .into_iter()
-        .find(|t| t.id == active_task)
+        .find(|t| t.id == active_conversation)
         .map(|t| t.project_id)
         .unwrap_or_else(|| shell.active_project_id().get());
     if !project_id.is_empty()
@@ -198,32 +198,32 @@ pub fn active_task_read_only_reason(
             .iter()
             .any(|id| id == &project_id)
     {
-        return Some(lilia_harness::TaskReadOnlyReason::ProjectArchived);
+        return Some(lilia_harness::ConversationReadOnlyReason::ProjectArchived);
     }
     None
 }
 
-pub fn task_read_only_reason_untracked(
+pub fn conversation_read_only_reason_untracked(
     store: Store<WorkbenchStore>,
-    task_id: &str,
-) -> Option<lilia_harness::TaskReadOnlyReason> {
-    if task_id.is_empty() {
+    conversation_id: &str,
+) -> Option<lilia_harness::ConversationReadOnlyReason> {
+    if conversation_id.is_empty() {
         return None;
     }
     let shell = store.shell();
     if shell
-        .archived_task_ids()
+        .archived_conversation_ids()
         .get_untracked()
         .iter()
-        .any(|id| id == task_id)
+        .any(|id| id == conversation_id)
     {
-        return Some(lilia_harness::TaskReadOnlyReason::TaskArchived);
+        return Some(lilia_harness::ConversationReadOnlyReason::ConversationArchived);
     }
     let project_id = shell
-        .tasks()
+        .conversations()
         .get_untracked()
         .into_iter()
-        .find(|t| t.id == task_id)
+        .find(|t| t.id == conversation_id)
         .map(|t| t.project_id)
         .unwrap_or_else(|| shell.active_project_id().get_untracked());
     if !project_id.is_empty()
@@ -233,7 +233,7 @@ pub fn task_read_only_reason_untracked(
             .iter()
             .any(|id| id == &project_id)
     {
-        return Some(lilia_harness::TaskReadOnlyReason::ProjectArchived);
+        return Some(lilia_harness::ConversationReadOnlyReason::ProjectArchived);
     }
     None
 }
@@ -241,7 +241,7 @@ pub fn task_read_only_reason_untracked(
 pub fn active_conversation_capabilities(
     store: Store<WorkbenchStore>,
 ) -> ActiveConversationCapabilities {
-    let read_only_reason = active_task_read_only_reason(store);
+    let read_only_reason = active_conversation_read_only_reason(store);
     let writable = read_only_reason.is_none();
     let shell = store.shell();
     let settings = store.settings();
@@ -260,15 +260,15 @@ pub fn active_conversation_capabilities(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
-pub struct InterruptedTaskRow {
-    pub task_id: String,
+pub struct InterruptedConversationRow {
+    pub conversation_id: String,
     pub title: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct GlobalPendingInteractionRow {
-    pub task_id: String,
-    pub task_title: String,
+    pub conversation_id: String,
+    pub conversation_title: String,
     pub kind_label: String,
     pub count: usize,
 }
@@ -285,7 +285,7 @@ pub struct WorkspaceLayoutPrefs {
     pub active_project_id: String,
     #[serde(default)]
     #[serde(rename = "active_task_id")]
-    pub active_task_id: String,
+    pub active_conversation_id: String,
     #[serde(default)]
     pub active_right_panel: String,
     #[serde(default)]
@@ -296,9 +296,9 @@ pub struct WorkspaceLayoutPrefs {
     pub right_terminal_dock_height_px: Option<u32>,
     #[serde(default)]
     pub active_mode: String,
-    #[serde(default = "default_task_sort_mode")]
+    #[serde(default = "default_conversation_sort_mode")]
     #[serde(rename = "task_sort_mode")]
-    pub task_sort_mode: String,
+    pub conversation_sort_mode: String,
     #[serde(default)]
     pub close_to_tray: bool,
     #[serde(default)]
@@ -309,7 +309,7 @@ fn default_true() -> bool {
     true
 }
 
-fn default_task_sort_mode() -> String {
+fn default_conversation_sort_mode() -> String {
     String::from("recent")
 }
 
@@ -320,13 +320,13 @@ impl Default for WorkspaceLayoutPrefs {
             inspector_visible: false,
             diff_split_layout: false,
             active_project_id: String::new(),
-            active_task_id: String::new(),
+            active_conversation_id: String::new(),
             active_right_panel: String::new(),
             inspector_width_px: None,
             sidebar_width_px: None,
             right_terminal_dock_height_px: None,
             active_mode: String::new(),
-            task_sort_mode: default_task_sort_mode(),
+            conversation_sort_mode: default_conversation_sort_mode(),
             close_to_tray: false,
             browser_allow_localhost: false,
         }
@@ -357,7 +357,7 @@ impl ProjectRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
-pub struct TaskRow {
+pub struct ConversationRow {
     pub id: String,
     pub project_id: String,
     pub title: String,
@@ -365,14 +365,17 @@ pub struct TaskRow {
     pub updated_at_ms: i64,
 }
 
-impl TaskRow {
-    pub fn from_task(task: &ProductConversation, run_states: &ConversationRunStates) -> Self {
+impl ConversationRow {
+    pub fn from_conversation(
+        conversation: &ProductConversation,
+        run_states: &ConversationRunStates,
+    ) -> Self {
         Self {
-            id: task.id.as_str().to_owned(),
-            project_id: task.project_id.as_str().to_owned(),
-            title: task.title.clone(),
-            run_state: run_states.state(&task.id),
-            updated_at_ms: task.updated_at.max(task.created_at),
+            id: conversation.id.as_str().to_owned(),
+            project_id: conversation.project_id.as_str().to_owned(),
+            title: conversation.title.clone(),
+            run_state: run_states.state(&conversation.id),
+            updated_at_ms: conversation.updated_at.max(conversation.created_at),
         }
     }
 }
@@ -409,7 +412,7 @@ pub enum SidebarMenuKind {
     #[default]
     None,
     Project,
-    Task,
+    Conversation,
 }
 
 #[derive(Clone, Debug, PartialEq, Store)]
@@ -419,9 +422,9 @@ pub struct ShellStore {
     pub appearance_settings: AppearanceSettings,
     pub sidebar_visible: bool,
     pub sidebar_search: String,
-    pub pinned_task_ids: Vec<String>,
-    pub archived_task_ids: Vec<String>,
-    pub task_sort_mode: String,
+    pub pinned_conversation_ids: Vec<String>,
+    pub archived_conversation_ids: Vec<String>,
+    pub conversation_sort_mode: String,
     pub close_to_tray: bool,
     pub diff_split_layout: bool,
     pub inspector_visible: bool,
@@ -435,15 +438,15 @@ pub struct ShellStore {
     pub sidebar_search_open: bool,
     pub activity_focus_id: String,
     pub active_project_id: String,
-    pub active_task_id: String,
-    /// The active task when it works in its own worktree, otherwise empty.
-    pub worktree_task_id: String,
+    pub active_conversation_id: String,
+    /// The active conversation when it works in its own worktree, otherwise empty.
+    pub worktree_conversation_id: String,
     /// Every conversation that has a worktree of its own.
-    pub worktree_task_ids: BTreeSet<String>,
+    pub worktree_conversation_ids: BTreeSet<String>,
     pub projects: Vec<ProjectRow>,
-    pub tasks: Vec<TaskRow>,
+    pub conversations: Vec<ConversationRow>,
     pub renaming_project_id: String,
-    pub renaming_task_id: String,
+    pub renaming_conversation_id: String,
     pub rename_draft: String,
     pub toast_message: String,
     pub toast_tone: String,
@@ -467,7 +470,7 @@ pub struct ShellStore {
     pub pinned_project_ids: Vec<String>,
     pub archived_project_ids: Vec<String>,
     pub sidebar_message_matches: BTreeMap<String, String>,
-    pub interrupted_tasks: Vec<InterruptedTaskRow>,
+    pub interrupted_conversations: Vec<InterruptedConversationRow>,
     pub global_pending_interactions: Vec<GlobalPendingInteractionRow>,
     pub sidebar_menu_kind: SidebarMenuKind,
     pub sidebar_menu_target_id: String,
@@ -489,9 +492,9 @@ impl ShellStore {
             appearance_settings: AppearanceSettings::default(),
             sidebar_visible: true,
             sidebar_search: String::new(),
-            pinned_task_ids: Vec::new(),
-            archived_task_ids: Vec::new(),
-            task_sort_mode: default_task_sort_mode(),
+            pinned_conversation_ids: Vec::new(),
+            archived_conversation_ids: Vec::new(),
+            conversation_sort_mode: default_conversation_sort_mode(),
             close_to_tray: false,
             diff_split_layout: false,
             inspector_visible: false,
@@ -505,13 +508,13 @@ impl ShellStore {
             sidebar_search_open: false,
             activity_focus_id: String::new(),
             active_project_id: String::new(),
-            active_task_id: String::new(),
-            worktree_task_id: String::new(),
-            worktree_task_ids: BTreeSet::new(),
+            active_conversation_id: String::new(),
+            worktree_conversation_id: String::new(),
+            worktree_conversation_ids: BTreeSet::new(),
             projects: Vec::new(),
-            tasks: Vec::new(),
+            conversations: Vec::new(),
             renaming_project_id: String::new(),
-            renaming_task_id: String::new(),
+            renaming_conversation_id: String::new(),
             rename_draft: String::new(),
             toast_message: String::new(),
             toast_tone: String::from("info"),
@@ -534,7 +537,7 @@ impl ShellStore {
             pinned_project_ids: Vec::new(),
             archived_project_ids: Vec::new(),
             sidebar_message_matches: BTreeMap::new(),
-            interrupted_tasks: Vec::new(),
+            interrupted_conversations: Vec::new(),
             global_pending_interactions: Vec::new(),
             sidebar_menu_kind: SidebarMenuKind::None,
             sidebar_menu_target_id: String::new(),

@@ -438,9 +438,11 @@ pub(super) fn build_worktrees_card(store: Store<WorkbenchStore>) -> impl IntoVie
             let rows = worktrees
                 .iter()
                 .map(|row| {
-                    let task_id = row.task_id.clone();
-                    let target =
-                        format!("{}{task_id}", target_ids::SETTINGS_WORKTREE_REMOVE_PREFIX);
+                    let conversation_id = row.conversation_id.clone();
+                    let target = format!(
+                        "{}{conversation_id}",
+                        target_ids::SETTINGS_WORKTREE_REMOVE_PREFIX
+                    );
                     group_row_on_line(
                         settings_row(row.title.clone())
                             .hint(format!("{} · {}", row.branch, format_bytes(row.bytes)))
@@ -449,7 +451,7 @@ pub(super) fn build_worktrees_card(store: Store<WorkbenchStore>) -> impl IntoVie
                                     move |_, _: &Activate, cx| {
                                         cx.dispatch_program_all(DesktopMessage::from(
                                             WorkplaceMsg::EndWorktree {
-                                                task_id: task_id.clone(),
+                                                conversation_id: conversation_id.clone(),
                                                 end: WorktreeEnd::Remove,
                                             },
                                         ));

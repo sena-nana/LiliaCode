@@ -37,7 +37,7 @@ use crate::compact::{
     estimate_prompt_overhead_tokens, partition_session_for_compaction_with_budget,
 };
 use crate::conversation_workspace::forked_workspace;
-use crate::engine::{LiliaAgentEngine, ReasoningEffort, TaskStreamHandle};
+use crate::engine::{ConversationStreamHandle, LiliaAgentEngine, ReasoningEffort};
 use crate::mode::{LiliaMode, builtin_profile_id};
 use crate::prompt_engine::ResolvedPromptTarget;
 use crate::permission_mode::{
@@ -58,13 +58,13 @@ use crate::trajectory::LiliaTrajectoryView;
 
 /// Result of phase 1 of a two-phase regenerate or edit-and-resend turn.
 ///
-/// The task binding in `product.db` already points to `session_id`, so callers can call
+/// The conversation binding in `product.db` already points to `session_id`, so callers can call
 /// `subscribe_session_stream(&prepared.session_id)` BEFORE executing `run_prepared_turn(&prepared)`
 /// without losing any live `ReasoningDelta`, `MessageDelta`, or tool events.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PreparedTaskTurn {
+pub struct PreparedConversationTurn {
     #[serde(rename = "task_id")]
-    pub task_id: ConversationId,
+    pub conversation_id: ConversationId,
     pub session_id: String,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -72,26 +72,26 @@ pub struct PreparedTaskTurn {
     pub user_turn_index: usize,
 }
 
-/// Task-first bridge over [`ProductRepository`] (`product.db`) and [`LiliaAgentEngine`] (`sessions.sqlite3`).
+/// Conversation-first bridge over [`ProductRepository`] (`product.db`) and [`LiliaAgentEngine`] (`sessions.sqlite3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskReadOnlyReason {
-    TaskArchived,
+pub enum ConversationReadOnlyReason {
+    ConversationArchived,
     ProjectArchived,
 }
 
-impl TaskReadOnlyReason {
+impl ConversationReadOnlyReason {
     pub const fn user_message(self) -> &'static str {
         match self {
-            Self::TaskArchived => "该对话已归档，无法继续对话，请先取消归档",
+            Self::ConversationArchived => "该对话已归档，无法继续对话，请先取消归档",
             Self::ProjectArchived => "该对话所属工作区已归档，无法继续对话，请先取消归档工作区",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskAccessState {
+pub enum ConversationAccessState {
     Writable,
-    ReadOnly(TaskReadOnlyReason),
+    ReadOnly(ConversationReadOnlyReason),
 }
 
 /// Without knowing where the agent of a conversation works, nothing may run for it.
@@ -129,26 +129,26 @@ pub(crate) fn create_conversation_in(
         }
         None => store.ensure_default_workspace_project(None)?.id,
     };
-    let task_id = ConversationId::new(format!("conv-{}", Uuid::new_v4()))?;
-    let mut task = ProductConversation::new(task_id, resolved_project_id, title)?;
+    let conversation_id = ConversationId::new(format!("conv-{}", Uuid::new_v4()))?;
+    let mut conversation = ProductConversation::new(conversation_id, resolved_project_id, title)?;
     let now = now_unix_ms();
-    task.created_at = now;
-    task.updated_at = now;
+    conversation.created_at = now;
+    conversation.updated_at = now;
     if let Some((source, workspace)) = fork {
-        task.forked_from = Some(source);
-        task.workspace = workspace;
+        conversation.forked_from = Some(source);
+        conversation.workspace = workspace;
     }
-    Ok(store.create_conversation(task)?)
+    Ok(store.create_conversation(conversation)?)
 }
 
-pub struct LiliaTaskBridge<'a> {
+pub struct LiliaConversationBridge<'a> {
     product_store: &'a dyn ProductRepository,
     engine: &'a LiliaAgentEngine,
     default_profile_id: Cow<'a, str>,
     default_permission_mode: LiliaPermissionMode,
 }
 
-impl<'a> LiliaTaskBridge<'a> {
+impl<'a> LiliaConversationBridge<'a> {
     pub fn new(
         product_store: &'a dyn ProductRepository,
         engine: &'a LiliaAgentEngine,
@@ -163,226 +163,266 @@ impl<'a> LiliaTaskBridge<'a> {
         }
     }
 
-    fn effective_profile_id_for_task(&self, task_id: &ConversationId) -> String {
-        match self.task_mode_override(task_id) {
+    fn effective_profile_id_for_conversation(&self, conversation_id: &ConversationId) -> String {
+        match self.conversation_mode_override(conversation_id) {
             Some(mode) => builtin_profile_id(mode),
             None => self.default_profile_id.as_ref().to_owned(),
         }
     }
 
-    pub fn task_mode_override(&self, task_id: &ConversationId) -> Option<LiliaMode> {
-        self.engine.task_overrides().mode_override(task_id.as_str())
+    pub fn conversation_mode_override(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Option<LiliaMode> {
+        self.engine
+            .conversation_overrides()
+            .mode_override(conversation_id.as_str())
     }
 
-    /// Pins `task_id` to a builtin mode, or returns it to the workspace-wide profile with `None`.
-    pub fn set_task_mode_override(
+    /// Pins `conversation_id` to a builtin mode, or returns it to the workspace-wide profile with `None`.
+    pub fn set_conversation_mode_override(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         mode: Option<LiliaMode>,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
         self.engine
-            .task_overrides()
-            .set_mode_override(task_id.as_str(), mode)
+            .conversation_overrides()
+            .set_mode_override(conversation_id.as_str(), mode)
     }
 
-    pub fn task_cost_limit_usd(&self, task_id: &ConversationId) -> Option<f64> {
-        self.engine.task_cost_limit_usd(task_id.as_str())
+    pub fn conversation_cost_limit_usd(&self, conversation_id: &ConversationId) -> Option<f64> {
+        self.engine
+            .conversation_cost_limit_usd(conversation_id.as_str())
     }
 
-    pub fn set_task_cost_limit_usd(
+    pub fn set_conversation_cost_limit_usd(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         limit: Option<f64>,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        self.engine.set_task_cost_limit_usd(task_id.as_str(), limit)
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        self.engine
+            .set_conversation_cost_limit_usd(conversation_id.as_str(), limit)
     }
 
     /// Carries spend recorded by earlier processes into the live cost ledger.
-    fn seed_task_cost(&self, task_id: &ConversationId) {
-        self.engine.seed_task_cost(task_id.as_str(), || {
-            self.task_trajectory(task_id)
-                .ok()
-                .and_then(|view| view.total_cost_usd())
-                .unwrap_or(0.0)
-        });
+    fn seed_conversation_cost(&self, conversation_id: &ConversationId) {
+        self.engine
+            .seed_conversation_cost(conversation_id.as_str(), || {
+                self.conversation_trajectory(conversation_id)
+                    .ok()
+                    .and_then(|view| view.total_cost_usd())
+                    .unwrap_or(0.0)
+            });
     }
 
-    fn effective_permission_mode_for_task(&self, task_id: &ConversationId) -> AgentPermissionMode {
-        if self.is_task_plan_mode(task_id) {
+    fn effective_permission_mode_for_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> AgentPermissionMode {
+        if self.is_conversation_plan_mode(conversation_id) {
             AgentPermissionMode::ReadOnly
         } else {
-            self.task_permission_mode(task_id)
+            self.conversation_permission_mode(conversation_id)
         }
     }
 
     /// Permission mode passed into Mutsuki's `AgentLoop`: routes `AutoEdit`/`Bypass`
     /// through `Ask` + `auto_resolve_session_allowed_approvals` so durable rules and
     /// safe-bypass policies apply uniformly without hitting Mutsuki's `Full` event-queue gap.
-    fn effective_mutsuki_permission_mode_for_task(
+    fn effective_mutsuki_permission_mode_for_conversation(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> AgentPermissionMode {
-        match self.effective_permission_mode_for_task(task_id) {
+        match self.effective_permission_mode_for_conversation(conversation_id) {
             AgentPermissionMode::ReadOnly => AgentPermissionMode::ReadOnly,
             AgentPermissionMode::Ask | AgentPermissionMode::Full => AgentPermissionMode::Ask,
         }
     }
 
-    pub fn effective_lilia_permission_mode_for_task(
+    pub fn effective_lilia_permission_mode_for_conversation(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> LiliaPermissionMode {
-        if self.is_task_plan_mode(task_id) {
+        if self.is_conversation_plan_mode(conversation_id) {
             LiliaPermissionMode::ReadOnly
         } else {
-            self.task_lilia_permission_mode(task_id)
+            self.conversation_lilia_permission_mode(conversation_id)
         }
     }
 
-    pub fn task_permission_mode(&self, task_id: &ConversationId) -> AgentPermissionMode {
-        self.task_lilia_permission_mode(task_id).as_agent_mode()
+    pub fn conversation_permission_mode(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> AgentPermissionMode {
+        self.conversation_lilia_permission_mode(conversation_id)
+            .as_agent_mode()
     }
 
-    pub fn task_lilia_permission_mode(&self, task_id: &ConversationId) -> LiliaPermissionMode {
+    pub fn conversation_lilia_permission_mode(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> LiliaPermissionMode {
         self.engine.effective_lilia_permission_mode(
-            Some(task_id),
-            Some(&self.effective_profile_id_for_task(task_id)),
+            Some(conversation_id),
+            Some(&self.effective_profile_id_for_conversation(conversation_id)),
             self.default_permission_mode,
         )
     }
 
-    pub fn set_task_permission_mode(
+    pub fn set_conversation_permission_mode(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         mode: AgentPermissionMode,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        self.engine.permission_modes().set_mode(task_id, mode)
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        self.engine
+            .permission_modes()
+            .set_mode(conversation_id, mode)
     }
 
-    pub fn set_task_lilia_permission_mode(
+    pub fn set_conversation_lilia_permission_mode(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         mode: LiliaPermissionMode,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        self.engine.permission_modes().set_lilia_mode(task_id, mode)
-    }
-
-    pub fn task_provider_override(&self, task_id: &ConversationId) -> Option<String> {
+        let _ = self.product_store.get_conversation(conversation_id)?;
         self.engine
-            .task_overrides()
-            .provider_override(task_id.as_str())
+            .permission_modes()
+            .set_lilia_mode(conversation_id, mode)
     }
 
-    pub fn set_task_provider_override(
+    pub fn conversation_provider_override(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
+    ) -> Option<String> {
+        self.engine
+            .conversation_overrides()
+            .provider_override(conversation_id.as_str())
+    }
+
+    pub fn set_conversation_provider_override(
+        &self,
+        conversation_id: &ConversationId,
         provider_id: Option<&str>,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
         self.engine
-            .task_overrides()
-            .set_provider_override(task_id.as_str(), provider_id)
+            .conversation_overrides()
+            .set_provider_override(conversation_id.as_str(), provider_id)
     }
 
-    pub fn task_model_override(&self, task_id: &ConversationId) -> Option<String> {
+    pub fn conversation_model_override(&self, conversation_id: &ConversationId) -> Option<String> {
         self.engine
-            .task_overrides()
-            .model_override(task_id.as_str())
+            .conversation_overrides()
+            .model_override(conversation_id.as_str())
     }
 
-    pub fn set_task_model_override(
+    pub fn set_conversation_model_override(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         model: Option<&str>,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
         self.engine
-            .task_overrides()
-            .set_model_override(task_id.as_str(), model)
+            .conversation_overrides()
+            .set_model_override(conversation_id.as_str(), model)
     }
 
-    pub fn task_reasoning_effort(&self, task_id: &ConversationId) -> ReasoningEffort {
-        self.engine
-            .task_overrides()
-            .reasoning_effort(task_id.as_str())
-    }
-
-    pub fn set_task_reasoning_effort(
+    pub fn conversation_reasoning_effort(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
+    ) -> ReasoningEffort {
+        self.engine
+            .conversation_overrides()
+            .reasoning_effort(conversation_id.as_str())
+    }
+
+    pub fn set_conversation_reasoning_effort(
+        &self,
+        conversation_id: &ConversationId,
         effort: ReasoningEffort,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
         self.engine
-            .task_overrides()
-            .set_reasoning_effort(task_id.as_str(), effort)
+            .conversation_overrides()
+            .set_reasoning_effort(conversation_id.as_str(), effort)
     }
 
-    pub fn task_temperature_override(&self, task_id: &ConversationId) -> Option<f32> {
-        self.engine
-            .task_overrides()
-            .temperature_override(task_id.as_str())
-    }
-
-    pub fn set_task_temperature_override(
+    pub fn conversation_temperature_override(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
+    ) -> Option<f32> {
+        self.engine
+            .conversation_overrides()
+            .temperature_override(conversation_id.as_str())
+    }
+
+    pub fn set_conversation_temperature_override(
+        &self,
+        conversation_id: &ConversationId,
         temperature: Option<f32>,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
         self.engine
-            .task_overrides()
-            .set_temperature_override(task_id.as_str(), temperature)
+            .conversation_overrides()
+            .set_temperature_override(conversation_id.as_str(), temperature)
     }
 
-    pub fn task_max_output_tokens_override(&self, task_id: &ConversationId) -> Option<u32> {
-        self.engine
-            .task_overrides()
-            .max_output_tokens_override(task_id.as_str())
-    }
-
-    pub fn set_task_max_output_tokens_override(
+    pub fn conversation_max_output_tokens_override(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
+    ) -> Option<u32> {
+        self.engine
+            .conversation_overrides()
+            .max_output_tokens_override(conversation_id.as_str())
+    }
+
+    pub fn set_conversation_max_output_tokens_override(
+        &self,
+        conversation_id: &ConversationId,
         max_tokens: Option<u32>,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
         self.engine
-            .task_overrides()
-            .set_max_output_tokens_override(task_id.as_str(), max_tokens)
+            .conversation_overrides()
+            .set_max_output_tokens_override(conversation_id.as_str(), max_tokens)
     }
 
-    pub fn task_thinking_budget_override(&self, task_id: &ConversationId) -> Option<u64> {
-        self.engine
-            .task_overrides()
-            .thinking_budget_override(task_id.as_str())
-    }
-
-    pub fn set_task_thinking_budget_override(
+    pub fn conversation_thinking_budget_override(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
+    ) -> Option<u64> {
+        self.engine
+            .conversation_overrides()
+            .thinking_budget_override(conversation_id.as_str())
+    }
+
+    pub fn set_conversation_thinking_budget_override(
+        &self,
+        conversation_id: &ConversationId,
         budget: Option<u64>,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
         self.engine
-            .task_overrides()
-            .set_thinking_budget_override(task_id.as_str(), budget)
+            .conversation_overrides()
+            .set_thinking_budget_override(conversation_id.as_str(), budget)
     }
 
-    fn apply_task_request_overrides(
+    fn apply_conversation_request_overrides(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         profile_id: &str,
         reasoning_effort: ReasoningEffort,
         request: &mut AgentRunRequest,
     ) {
-        let (resolved_provider, resolved_model) =
-            self.engine
-                .resolve_effective_provider_and_model(profile_id, Some(task_id), None, None);
+        let (resolved_provider, resolved_model) = self.engine.resolve_effective_provider_and_model(
+            profile_id,
+            Some(conversation_id),
+            None,
+            None,
+        );
         request.provider_hint = resolved_provider;
         request.model = resolved_model;
         let mut meta = match request.metadata.take() {
@@ -392,7 +432,7 @@ impl<'a> LiliaTaskBridge<'a> {
         if let Some(effort_val) = reasoning_effort.metadata_value() {
             meta.insert("reasoningEffort".into(), serde_json::json!(effort_val));
         }
-        if let Some(temp) = self.task_temperature_override(task_id) {
+        if let Some(temp) = self.conversation_temperature_override(conversation_id) {
             meta.insert("temperature".into(), serde_json::json!(temp));
         }
         if let Some(max_tok) = self
@@ -401,10 +441,10 @@ impl<'a> LiliaTaskBridge<'a> {
         {
             meta.insert("max_output_tokens".into(), serde_json::json!(max_tok));
         }
-        if let Some(max_tok) = self.task_max_output_tokens_override(task_id) {
+        if let Some(max_tok) = self.conversation_max_output_tokens_override(conversation_id) {
             meta.insert("max_output_tokens".into(), serde_json::json!(max_tok));
         }
-        if let Some(budget) = self.task_thinking_budget_override(task_id) {
+        if let Some(budget) = self.conversation_thinking_budget_override(conversation_id) {
             meta.insert("thinking_budget_tokens".into(), serde_json::json!(budget));
         }
         if !meta.is_empty() {
@@ -414,29 +454,29 @@ impl<'a> LiliaTaskBridge<'a> {
 
     pub fn allow_tool_for_session(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         tool_name: &str,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
         self.engine
             .permission_modes()
-            .allow_tool_for_session(task_id, tool_name)
+            .allow_tool_for_session(conversation_id, tool_name)
     }
 
-    pub fn session_allowed_tools(&self, task_id: &ConversationId) -> Vec<String> {
+    pub fn session_allowed_tools(&self, conversation_id: &ConversationId) -> Vec<String> {
         self.engine
             .permission_modes()
-            .session_allowed_tools(task_id)
+            .session_allowed_tools(conversation_id)
     }
 
     pub fn clear_session_allowed_tools(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
         self.engine
             .permission_modes()
-            .clear_session_allowed_tools(task_id)
+            .clear_session_allowed_tools(conversation_id)
     }
 
     pub fn create_project(
@@ -451,7 +491,7 @@ impl<'a> LiliaTaskBridge<'a> {
         Ok(self.product_store.list_projects()?)
     }
 
-    pub fn create_task(
+    pub fn create_conversation(
         &self,
         project_id: Option<&ProjectId>,
         title: &str,
@@ -459,84 +499,93 @@ impl<'a> LiliaTaskBridge<'a> {
         create_conversation_in(self.product_store, project_id, title, None)
     }
 
-    pub fn list_tasks(&self) -> Result<Vec<ProductConversation>, HarnessError> {
+    pub fn list_conversations(&self) -> Result<Vec<ProductConversation>, HarnessError> {
         Ok(self.product_store.list_conversations()?)
     }
 
-    pub fn is_task_plan_mode(&self, task_id: &ConversationId) -> bool {
-        self.engine.plan_modes().is_enabled(task_id)
+    pub fn is_conversation_plan_mode(&self, conversation_id: &ConversationId) -> bool {
+        self.engine.plan_modes().is_enabled(conversation_id)
     }
 
-    pub fn set_task_plan_mode(
+    pub fn set_conversation_plan_mode(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         enabled: bool,
     ) -> Result<(), HarnessError> {
-        let _ = self.require_mutable_task(task_id)?;
-        self.engine.plan_modes().set_enabled(task_id, enabled)?;
+        let _ = self.require_mutable_conversation(conversation_id)?;
+        self.engine
+            .plan_modes()
+            .set_enabled(conversation_id, enabled)?;
         if !self
             .product_store
-            .list_bindings_for_conversation(task_id)?
+            .list_bindings_for_conversation(conversation_id)?
             .is_empty()
         {
-            let _ = self.ensure_task_session(task_id)?;
+            let _ = self.ensure_conversation_session(conversation_id)?;
         }
         Ok(())
     }
 
-    pub fn subscribe_task_stream(
+    pub fn subscribe_conversation_stream(
         &self,
-        task_id: &ConversationId,
-    ) -> Result<TaskStreamHandle, HarnessError> {
-        let session = self.ensure_task_session(task_id)?;
+        conversation_id: &ConversationId,
+    ) -> Result<ConversationStreamHandle, HarnessError> {
+        let session = self.ensure_conversation_session(conversation_id)?;
         let baseline = session.events.last().map_or(0, |e| e.sequence);
+        self.engine.record_conversation_session_binding(
+            conversation_id,
+            &session.session_id,
+            baseline,
+        );
         self.engine
-            .record_task_session_binding(task_id, &session.session_id, baseline);
-        self.engine
-            .subscribe_task_stream(task_id, &session.session_id)
+            .subscribe_conversation_stream(conversation_id, &session.session_id)
     }
 
-    pub fn task_access_state(
+    pub fn conversation_access_state(
         &self,
-        task_id: &ConversationId,
-    ) -> Result<TaskAccessState, HarnessError> {
-        let task = self.product_store.get_conversation(task_id)?;
-        if task.archived {
-            return Ok(TaskAccessState::ReadOnly(TaskReadOnlyReason::TaskArchived));
-        }
-        if let Ok(project) = self.product_store.get_project(&task.project_id)
-            && project.archive == ProjectArchiveState::Archived
-        {
-            return Ok(TaskAccessState::ReadOnly(
-                TaskReadOnlyReason::ProjectArchived,
+        conversation_id: &ConversationId,
+    ) -> Result<ConversationAccessState, HarnessError> {
+        let conversation = self.product_store.get_conversation(conversation_id)?;
+        if conversation.archived {
+            return Ok(ConversationAccessState::ReadOnly(
+                ConversationReadOnlyReason::ConversationArchived,
             ));
         }
-        Ok(TaskAccessState::Writable)
+        if let Ok(project) = self.product_store.get_project(&conversation.project_id)
+            && project.archive == ProjectArchiveState::Archived
+        {
+            return Ok(ConversationAccessState::ReadOnly(
+                ConversationReadOnlyReason::ProjectArchived,
+            ));
+        }
+        Ok(ConversationAccessState::Writable)
     }
 
-    fn require_mutable_task(
+    fn require_mutable_conversation(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<ProductConversation, HarnessError> {
-        let task = self.product_store.get_conversation(task_id)?;
-        match self.task_access_state(task_id)? {
-            TaskAccessState::Writable => {
-                require_readable_workspace(&task)?;
-                Ok(task)
+        let conversation = self.product_store.get_conversation(conversation_id)?;
+        match self.conversation_access_state(conversation_id)? {
+            ConversationAccessState::Writable => {
+                require_readable_workspace(&conversation)?;
+                Ok(conversation)
             }
-            TaskAccessState::ReadOnly(reason) => {
+            ConversationAccessState::ReadOnly(reason) => {
                 Err(HarnessError::Agent(reason.user_message().into()))
             }
         }
     }
 
-    pub fn ensure_task_session(
+    pub fn ensure_conversation_session(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<AgentSession, HarnessError> {
-        let task = self.product_store.get_conversation(task_id)?;
-        let target_profile_id = self.effective_profile_id_for_task(task_id);
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let conversation = self.product_store.get_conversation(conversation_id)?;
+        let target_profile_id = self.effective_profile_id_for_conversation(conversation_id);
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         if let Some(binding) = bindings.first() {
             if let Ok(session) = self.engine.get_session(binding.agent_session.as_str()) {
                 if session.profile_id == target_profile_id {
@@ -547,7 +596,7 @@ impl<'a> LiliaTaskBridge<'a> {
                     .rebind_session_profile(&session.session_id, &target_profile_id)?;
                 let replacement = AgentSessionBinding {
                     binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
-                    conversation_id: task.id.clone(),
+                    conversation_id: conversation.id.clone(),
                     agent_session: AgentSessionRef::new(migrated.session_id.clone())?,
                     profile_id: Some(migrated.profile_id.clone()),
                     revision: ProductRevision::INITIAL,
@@ -555,33 +604,39 @@ impl<'a> LiliaTaskBridge<'a> {
                 self.product_store
                     .replace_binding_for_conversation(replacement)?;
                 let baseline = migrated.events.last().map_or(0, |e| e.sequence);
-                self.engine
-                    .record_task_session_binding(&task.id, &migrated.session_id, baseline);
+                self.engine.record_conversation_session_binding(
+                    &conversation.id,
+                    &migrated.session_id,
+                    baseline,
+                );
                 return Ok(migrated);
             }
             let session = self
                 .engine
-                .create_session(&target_profile_id, Some(task.title.clone()))?;
+                .create_session(&target_profile_id, Some(conversation.title.clone()))?;
             let replacement = AgentSessionBinding {
                 binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
-                conversation_id: task.id.clone(),
+                conversation_id: conversation.id.clone(),
                 agent_session: AgentSessionRef::new(session.session_id.clone())?,
                 profile_id: Some(session.profile_id.clone()),
                 revision: ProductRevision::INITIAL,
             };
             self.product_store
                 .replace_binding_for_conversation(replacement)?;
-            self.engine
-                .record_task_session_binding(&task.id, &session.session_id, 0);
+            self.engine.record_conversation_session_binding(
+                &conversation.id,
+                &session.session_id,
+                0,
+            );
             return Ok(session);
         }
 
         let mut session = self
             .engine
-            .create_session(&target_profile_id, Some(task.title.clone()))?;
+            .create_session(&target_profile_id, Some(conversation.title.clone()))?;
         if let Ok(legacy_msgs) = self
             .product_store
-            .list_legacy_messages_for_conversation(task_id)
+            .list_legacy_messages_for_conversation(conversation_id)
             && !legacy_msgs.is_empty()
         {
             let mut hydrated_messages = Vec::with_capacity(legacy_msgs.len());
@@ -642,12 +697,14 @@ impl<'a> LiliaTaskBridge<'a> {
                 session = updated;
             }
         }
-        if let Some(updated) = self.fire_session_start_hooks(&session.session_id, task_id)? {
+        if let Some(updated) =
+            self.fire_session_start_hooks(&session.session_id, conversation_id)?
+        {
             session = updated;
         }
         let binding = AgentSessionBinding {
             binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
-            conversation_id: task.id.clone(),
+            conversation_id: conversation.id.clone(),
             agent_session: AgentSessionRef::new(session.session_id.clone())?,
             profile_id: Some(session.profile_id.clone()),
             revision: ProductRevision::INITIAL,
@@ -710,13 +767,13 @@ impl<'a> LiliaTaskBridge<'a> {
     fn fire_session_start_hooks(
         &self,
         session_id: &str,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<Option<AgentSession>, HarnessError> {
         let ws = self.engine.resolve_effective_workspace(Some(session_id));
         let hooks = self.engine.hook_engine(ws.as_deref())?;
         let outcome = hooks.run_session_start(
             session_id,
-            serde_json::json!({ "task_id": task_id.as_str() }),
+            serde_json::json!({ "task_id": conversation_id.as_str() }),
         )?;
         let mut notices = normalize_hook_notices(outcome.injected_messages);
         match outcome.decision {
@@ -953,7 +1010,7 @@ impl<'a> LiliaTaskBridge<'a> {
     /// results into the prompt that continues its turn.
     fn background_results_prompt(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         session_id: &str,
     ) -> Option<String> {
         let manager = self.engine.subagent_manager();
@@ -964,7 +1021,7 @@ impl<'a> LiliaTaskBridge<'a> {
         }
         if finished.is_empty() {
             self.engine
-                .push_task_status_note(task_id, "正在等待后台子代理完成...");
+                .push_conversation_status_note(conversation_id, "正在等待后台子代理完成...");
             let cancel_generation = self.engine.session_cancel_generation(session_id);
             let is_cancelled =
                 || self.engine.session_cancel_generation(session_id) != cancel_generation;
@@ -1000,7 +1057,7 @@ impl<'a> LiliaTaskBridge<'a> {
     /// asks for more work, exactly like an uninterrupted turn.
     fn finish_resumed_turn(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         session_id: &str,
         turn_id: &str,
         mut result: AgentRunResult,
@@ -1012,18 +1069,18 @@ impl<'a> LiliaTaskBridge<'a> {
         let (notices, stop_feedback) =
             self.fire_turn_end_hooks_with_stop_feedback(session_id, turn_id, &result.status)?;
         if let Some(feedback) = stop_feedback {
-            let session = self.ensure_task_session(task_id)?;
+            let session = self.ensure_conversation_session(conversation_id)?;
             return self.run_turn_loop(
-                task_id,
+                conversation_id,
                 session,
                 stop_feedback_prompt(&feedback),
                 Vec::new(),
                 1,
             );
         }
-        if let Some(prompt) = self.background_results_prompt(task_id, session_id) {
-            let session = self.ensure_task_session(task_id)?;
-            return self.run_turn_loop(task_id, session, prompt, Vec::new(), 0);
+        if let Some(prompt) = self.background_results_prompt(conversation_id, session_id) {
+            let session = self.ensure_conversation_session(conversation_id)?;
+            return self.run_turn_loop(conversation_id, session, prompt, Vec::new(), 0);
         }
         for notice in notices {
             result.messages.push(AgentMessage::system(notice));
@@ -1031,44 +1088,44 @@ impl<'a> LiliaTaskBridge<'a> {
         Ok(result)
     }
 
-    pub fn run_task_prompt(
+    pub fn run_conversation_prompt(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         prompt: &str,
     ) -> Result<AgentRunResult, HarnessError> {
-        self.run_task_prompt_with_parts(task_id, prompt, Vec::new())
+        self.run_conversation_prompt_with_parts(conversation_id, prompt, Vec::new())
     }
 
     /// Runs a prompt nobody is watching, spending at most `cost_limit_usd` on it.
     pub(crate) fn run_unattended_prompt(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         prompt: &str,
         cost_limit_usd: Option<f64>,
     ) -> Result<AgentRunResult, HarnessError> {
         let _unattended = self
             .engine
             .subagent_manager()
-            .mark_unattended(task_id.as_str());
-        self.seed_task_cost(task_id);
+            .mark_unattended(conversation_id.as_str());
+        self.seed_conversation_cost(conversation_id);
         let _limit = cost_limit_usd.map(|limit| {
             self.engine
-                .limit_run_cost(task_id.as_str(), limit)
+                .limit_run_cost(conversation_id.as_str(), limit)
         });
-        self.run_task_prompt(task_id, prompt)
+        self.run_conversation_prompt(conversation_id, prompt)
     }
 
-    pub fn run_task_prompt_with_parts(
+    pub fn run_conversation_prompt_with_parts(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         prompt: &str,
         parts: Vec<AgentContentPart>,
     ) -> Result<AgentRunResult, HarnessError> {
-        self.require_mutable_task(task_id)?;
+        self.require_mutable_conversation(conversation_id)?;
         if prompt.trim().is_empty() && parts.is_empty() {
             return Err(HarnessError::Agent("task prompt must not be empty".into()));
         }
-        let mut session = self.ensure_task_session(task_id)?;
+        let mut session = self.ensure_conversation_session(conversation_id)?;
         let ws_for_prompt = self
             .engine
             .resolve_effective_workspace(Some(&session.session_id));
@@ -1128,10 +1185,10 @@ impl<'a> LiliaTaskBridge<'a> {
             }
         }
         if !effective_prompt.trim().is_empty() {
-            let _ = self.auto_title_task_if_default(task_id, &effective_prompt);
+            let _ = self.auto_title_conversation_if_default(conversation_id, &effective_prompt);
         }
-        self.track_run(task_id, false, || {
-            self.run_turn_loop(task_id, session, effective_prompt, parts, 0)
+        self.track_run(conversation_id, false, || {
+            self.run_turn_loop(conversation_id, session, effective_prompt, parts, 0)
         })
     }
 
@@ -1139,24 +1196,24 @@ impl<'a> LiliaTaskBridge<'a> {
     /// that already exists; when such an answer is refused, the turn is still what the log says.
     fn track_run(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         resuming: bool,
         run: impl FnOnce() -> Result<AgentRunResult, HarnessError>,
     ) -> Result<AgentRunResult, HarnessError> {
-        self.clear_interruption(task_id);
+        self.clear_interruption(conversation_id);
         let _ = self
             .product_store
-            .touch_conversation(task_id, now_unix_ms());
-        let active = self.engine.run_states().start(task_id);
+            .touch_conversation(conversation_id, now_unix_ms());
+        let active = self.engine.run_states().start(conversation_id);
         let result = run();
         let logged = result
             .is_err()
-            .then(|| self.logged_run_state(task_id))
+            .then(|| self.logged_run_state(conversation_id))
             .flatten();
         // Before the state changes, because that makes the lists refresh.
         let _ = self
             .product_store
-            .touch_conversation(task_id, now_unix_ms());
+            .touch_conversation(conversation_id, now_unix_ms());
         active.finish(match logged {
             Some(ConversationRunState::WaitingUser) => ConversationRunState::WaitingUser,
             Some(state) if resuming && state != ConversationRunState::Running => state,
@@ -1165,19 +1222,21 @@ impl<'a> LiliaTaskBridge<'a> {
         result
     }
 
-    fn clear_interruption(&self, task_id: &ConversationId) {
-        if let Ok(mut task) = self.product_store.get_conversation(task_id)
-            && task.interrupted_at.take().is_some()
+    fn clear_interruption(&self, conversation_id: &ConversationId) {
+        if let Ok(mut conversation) = self.product_store.get_conversation(conversation_id)
+            && conversation.interrupted_at.take().is_some()
         {
-            let expected = task.revision.into();
-            let _ = self.product_store.update_conversation(task, expected);
+            let expected = conversation.revision.into();
+            let _ = self
+                .product_store
+                .update_conversation(conversation, expected);
         }
     }
 
-    fn logged_run_state(&self, task_id: &ConversationId) -> Option<ConversationRunState> {
+    fn logged_run_state(&self, conversation_id: &ConversationId) -> Option<ConversationRunState> {
         let bindings = self
             .product_store
-            .list_bindings_for_conversation(task_id)
+            .list_bindings_for_conversation(conversation_id)
             .ok()?;
         let session = self
             .engine
@@ -1188,35 +1247,39 @@ impl<'a> LiliaTaskBridge<'a> {
 
     fn run_turn_loop(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         mut session: AgentSession,
         mut effective_prompt: String,
         parts: Vec<AgentContentPart>,
         mut stop_continuations: usize,
     ) -> Result<AgentRunResult, HarnessError> {
-        self.seed_task_cost(task_id);
+        self.seed_conversation_cost(conversation_id);
         let incoming_message = AgentMessage::user(&effective_prompt).with_parts(parts.clone());
         let mut effective_parts = parts;
-        let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
-        let reasoning_effort = self.task_reasoning_effort(task_id);
+        let permission_mode =
+            self.effective_mutsuki_permission_mode_for_conversation(conversation_id);
+        let reasoning_effort = self.conversation_reasoning_effort(conversation_id);
         let mut overflow_compaction_attempts = 0usize;
         const MAX_OVERFLOW_COMPACTION_ATTEMPTS: usize = 2;
-        let mut inject_plan_exit_reminder = !self.is_task_plan_mode(task_id)
-            && self.engine.plan_modes().take_pending_exit_reminder(task_id);
+        let mut inject_plan_exit_reminder = !self.is_conversation_plan_mode(conversation_id)
+            && self
+                .engine
+                .plan_modes()
+                .take_pending_exit_reminder(conversation_id);
 
         let _ = self.maybe_auto_compact_before_turn(
-            task_id,
+            conversation_id,
             &mut session,
             Some(&incoming_message),
         )?;
 
         loop {
             let base_prefix_injections = self
-                .base_prefix_injections_for_task(&session, task_id);
+                .base_prefix_injections_for_conversation(&session, conversation_id);
             let mut user_message =
                 AgentMessage::user(&effective_prompt).with_parts(effective_parts.clone());
             let mut prefix_injections = base_prefix_injections;
-            if let Some(reminder) = self.engine.todos().unfinished_reminder(task_id) {
+            if let Some(reminder) = self.engine.todos().unfinished_reminder(conversation_id) {
                 prefix_injections.push(AgentMessageContextInjection {
                     source_kind: CONTEXT_SOURCE_PROMPT.to_owned(),
                     text: reminder,
@@ -1224,8 +1287,8 @@ impl<'a> LiliaTaskBridge<'a> {
                     placement: ContextInjectionPlacement::Trailing,
                 });
             }
-            if self.is_task_plan_mode(task_id) {
-                self.engine.plan_modes().mark_active_turn(task_id);
+            if self.is_conversation_plan_mode(conversation_id) {
+                self.engine.plan_modes().mark_active_turn(conversation_id);
                 prefix_injections.push(AgentMessageContextInjection {
                     source_kind: CONTEXT_SOURCE_PROMPT.to_owned(),
                     text: plan_mode_active_reminder().to_owned(),
@@ -1262,7 +1325,7 @@ impl<'a> LiliaTaskBridge<'a> {
 
             let run_outcome = self
                 .execute_turn_with_retry(
-                    task_id,
+                    conversation_id,
                     &pre_turn_session_id,
                     pre_turn_seq,
                     &profile_id,
@@ -1280,8 +1343,8 @@ impl<'a> LiliaTaskBridge<'a> {
                         request.permission_mode = permission_mode;
                         request.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
                         request.stream = true;
-                        self.apply_task_request_overrides(
-                            task_id,
+                        self.apply_conversation_request_overrides(
+                            conversation_id,
                             &profile_id,
                             reasoning_effort,
                             &mut request,
@@ -1291,7 +1354,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 )
                 .and_then(|result| {
                     self.auto_resolve_session_allowed_approvals(
-                        task_id,
+                        conversation_id,
                         &active_session_id,
                         &profile_id,
                         permission_mode,
@@ -1302,7 +1365,11 @@ impl<'a> LiliaTaskBridge<'a> {
             match run_outcome {
                 Ok(mut result) => {
                     if result.status == AgentRunStatus::Completed {
-                        self.maybe_auto_extract_memories(task_id, &effective_prompt, &result);
+                        self.maybe_auto_extract_memories(
+                            conversation_id,
+                            &effective_prompt,
+                            &result,
+                        );
                     }
                     self.notify_turn_status_if_needed(&active_session_id, &result.status);
                     if result.status == AgentRunStatus::Completed {
@@ -1320,10 +1387,10 @@ impl<'a> LiliaTaskBridge<'a> {
                                 stop_continuations += 1;
                                 effective_prompt = stop_feedback_prompt(&feedback);
                                 effective_parts.clear();
-                                session = self.ensure_task_session(task_id)?;
+                                session = self.ensure_conversation_session(conversation_id)?;
                                 let followup_msg = AgentMessage::user(&effective_prompt);
                                 let _ = self.maybe_auto_compact_before_turn(
-                                    task_id,
+                                    conversation_id,
                                     &mut session,
                                     Some(&followup_msg),
                                 )?;
@@ -1332,14 +1399,14 @@ impl<'a> LiliaTaskBridge<'a> {
                             return Err(HarnessError::Agent(feedback));
                         }
                         if let Some(prompt) =
-                            self.background_results_prompt(task_id, &active_session_id)
+                            self.background_results_prompt(conversation_id, &active_session_id)
                         {
                             effective_prompt = prompt;
                             effective_parts.clear();
-                            session = self.ensure_task_session(task_id)?;
+                            session = self.ensure_conversation_session(conversation_id)?;
                             let followup_msg = AgentMessage::user(&effective_prompt);
                             let _ = self.maybe_auto_compact_before_turn(
-                                task_id,
+                                conversation_id,
                                 &mut session,
                                 Some(&followup_msg),
                             )?;
@@ -1369,8 +1436,8 @@ impl<'a> LiliaTaskBridge<'a> {
                         let committed_side_effects =
                             self.turn_committed_side_effects(&active_session_id, pre_turn_seq, &turn_id);
                         if !committed_side_effects {
-                            let _ = self.rewind_task_session_if_advanced(
-                                task_id,
+                            let _ = self.rewind_conversation_session_if_advanced(
+                                conversation_id,
                                 &pre_turn_session_id,
                                 pre_turn_seq,
                                 &profile_id,
@@ -1381,7 +1448,7 @@ impl<'a> LiliaTaskBridge<'a> {
                         } else {
                             Vec::new()
                         };
-                        let plan = self.budget_plan_for_task(task_id, &profile_id);
+                        let plan = self.budget_plan_for_conversation(conversation_id, &profile_id);
                         let prefer_keep_one =
                             overflow_compaction_attempts == 0 && !committed_side_effects;
                         let tail_budget = if overflow_compaction_attempts == 0 {
@@ -1389,17 +1456,19 @@ impl<'a> LiliaTaskBridge<'a> {
                         } else {
                             Some((plan.tail_token_budget / 2).max(1_024))
                         };
-                        self.engine
-                            .push_task_status_note(task_id, "上下文超出上限，正在自动压缩...");
+                        self.engine.push_conversation_status_note(
+                            conversation_id,
+                            "上下文超出上限，正在自动压缩...",
+                        );
                         match self.compact_for_overflow_recovery(
-                            task_id,
+                            conversation_id,
                             &plan,
                             prefer_keep_one,
                             tail_budget,
                         ) {
                             Ok(report) if report.compacted => {
                                 overflow_compaction_attempts += 1;
-                                session = self.ensure_task_session(task_id)?;
+                                session = self.ensure_conversation_session(conversation_id)?;
                                 if committed_side_effects {
                                     effective_prompt = format_overflow_continuation_prompt(
                                         "Context was automatically compacted mid-turn to free space.",
@@ -1408,8 +1477,8 @@ impl<'a> LiliaTaskBridge<'a> {
                                     );
                                     effective_parts.clear();
                                 }
-                                self.engine.push_task_status_note(
-                                    task_id,
+                                self.engine.push_conversation_status_note(
+                                    conversation_id,
                                     "上下文已自动压缩，正在继续...",
                                 );
                                 continue;
@@ -1435,28 +1504,31 @@ impl<'a> LiliaTaskBridge<'a> {
         }
     }
 
-    fn budget_plan_for_task(
+    fn budget_plan_for_conversation(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         profile_id: &str,
     ) -> ContextBudgetPlan {
         let prompt_target =
             self.engine
-                .resolve_prompt_target(profile_id, Some(task_id), None, None);
+                .resolve_prompt_target(profile_id, Some(conversation_id), None, None);
         self.engine.context_budget_plan_for_provider(
             prompt_target.provider_id.as_deref(),
             Some(&prompt_target.model_id),
         )
     }
 
-    fn base_prefix_injections_for_task(
+    fn base_prefix_injections_for_conversation(
         &self,
         session: &AgentSession,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Vec<AgentMessageContextInjection> {
-        let prompt_target =
-            self.engine
-                .resolve_prompt_target(&session.profile_id, Some(task_id), None, None);
+        let prompt_target = self.engine.resolve_prompt_target(
+            &session.profile_id,
+            Some(conversation_id),
+            None,
+            None,
+        );
         self.engine.profile_system_injections_for_model(
             &session.profile_id,
             Some(&prompt_target.model_id),
@@ -1512,13 +1584,16 @@ impl<'a> LiliaTaskBridge<'a> {
 
     fn maybe_auto_compact_before_turn(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         session: &mut AgentSession,
         incoming: Option<&AgentMessage>,
     ) -> Result<Option<ContextCompactionReport>, HarnessError> {
-        let prompt_target =
-            self.engine
-                .resolve_prompt_target(&session.profile_id, Some(task_id), None, None);
+        let prompt_target = self.engine.resolve_prompt_target(
+            &session.profile_id,
+            Some(conversation_id),
+            None,
+            None,
+        );
         let plan = self.engine.context_budget_plan_for_provider(
             prompt_target.provider_id.as_deref(),
             Some(&prompt_target.model_id),
@@ -1529,14 +1604,14 @@ impl<'a> LiliaTaskBridge<'a> {
             return Ok(None);
         }
         self.engine
-            .push_task_status_note(task_id, "上下文接近上限，正在自动压缩...");
+            .push_conversation_status_note(conversation_id, "上下文接近上限，正在自动压缩...");
         let options = ContextCompactionOptions {
             keep_recent_turns: 2,
             max_summary_chars: plan.max_summary_chars(),
             use_model_summary: true,
         };
-        match self.compact_task_session_internal(
-            task_id,
+        match self.compact_conversation_session_internal(
+            conversation_id,
             options,
             Some(plan.tail_token_budget),
             Some(plan),
@@ -1546,9 +1621,11 @@ impl<'a> LiliaTaskBridge<'a> {
                 if report.compacted
                     && report.compacted_estimated_tokens < report.original_estimated_tokens =>
             {
-                *session = self.ensure_task_session(task_id)?;
-                self.engine
-                    .push_task_status_note(task_id, "上下文已自动压缩，正在继续...");
+                *session = self.ensure_conversation_session(conversation_id)?;
+                self.engine.push_conversation_status_note(
+                    conversation_id,
+                    "上下文已自动压缩，正在继续...",
+                );
                 Ok(Some(report))
             }
             Ok(_) => Ok(None),
@@ -1560,7 +1637,7 @@ impl<'a> LiliaTaskBridge<'a> {
     #[allow(clippy::too_many_arguments)]
     fn execute_turn_with_retry<F>(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         pre_turn_session_id: &str,
         pre_turn_seq: u64,
         profile_id: &str,
@@ -1598,8 +1675,8 @@ impl<'a> LiliaTaskBridge<'a> {
                     }
                     // Rewind the failed attempt's emitted events/messages to `pre_turn_seq`
                     // so retrying with the same user message never duplicates it in history.
-                    if let Ok(rewound) = self.rewind_task_session_if_advanced(
-                        task_id,
+                    if let Ok(rewound) = self.rewind_conversation_session_if_advanced(
+                        conversation_id,
                         pre_turn_session_id,
                         pre_turn_seq,
                         profile_id,
@@ -1613,17 +1690,19 @@ impl<'a> LiliaTaskBridge<'a> {
         }
     }
 
-    /// Rewinds `task_id` back to `(source_session_id, pre_turn_seq)` when a failed turn attempt
+    /// Rewinds `conversation_id` back to `(source_session_id, pre_turn_seq)` when a failed turn attempt
     /// already appended events (such as `UserMessage` / `TurnState`) to the active session.
-    fn rewind_task_session_if_advanced(
+    fn rewind_conversation_session_if_advanced(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         source_session_id: &str,
         pre_turn_seq: u64,
         profile_id: &str,
     ) -> Result<AgentSession, HarnessError> {
-        let task = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let conversation = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let current_binding = bindings.first();
         if let Some(binding) = current_binding
             && let Ok(current) = self.engine.get_session(binding.agent_session.as_str())
@@ -1635,7 +1714,7 @@ impl<'a> LiliaTaskBridge<'a> {
 
         let clean_session = if pre_turn_seq == 0 {
             self.engine
-                .create_session(profile_id, Some(task.title.clone()))?
+                .create_session(profile_id, Some(conversation.title.clone()))?
         } else {
             let target_session_id = format!("sess-{}", Uuid::new_v4());
             self.engine.fork_session_with_profile(
@@ -1647,7 +1726,7 @@ impl<'a> LiliaTaskBridge<'a> {
         };
         let replacement = AgentSessionBinding {
             binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
-            conversation_id: task.id,
+            conversation_id: conversation.id,
             agent_session: AgentSessionRef::new(clean_session.session_id.clone())?,
             profile_id: Some(clean_session.profile_id.clone()),
             revision: ProductRevision::INITIAL,
@@ -1679,7 +1758,7 @@ impl<'a> LiliaTaskBridge<'a> {
     /// What the rules, the session grants and the mode decide about `input`, without a person.
     fn automatic_decision(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         mode: LiliaPermissionMode,
         request: &PermissionRequest,
         input: &serde_json::Value,
@@ -1697,7 +1776,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 let needs_person = runs_shell_command(&request.tool)
                     && !command.as_deref().is_some_and(is_safe_bypass_command);
                 !needs_person
-                    && (modes.is_tool_allowed_for_session(task_id, &request.tool)
+                    && (modes.is_tool_allowed_for_session(conversation_id, &request.tool)
                         || mode == LiliaPermissionMode::Bypass
                         || (mode == LiliaPermissionMode::AutoEdit
                             && request.side_effect == ToolSideEffect::WorkspaceWrite))
@@ -1708,7 +1787,7 @@ impl<'a> LiliaTaskBridge<'a> {
 
     fn auto_resolve_session_allowed_approvals(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         session_id: &str,
         profile_id: &str,
         permission_mode: AgentPermissionMode,
@@ -1717,8 +1796,8 @@ impl<'a> LiliaTaskBridge<'a> {
         if permission_mode == AgentPermissionMode::ReadOnly {
             return Ok(result);
         }
-        let model_override = self.task_model_override(task_id);
-        let reasoning_effort = self.task_reasoning_effort(task_id);
+        let model_override = self.conversation_model_override(conversation_id);
+        let reasoning_effort = self.conversation_reasoning_effort(conversation_id);
         let ws = self.engine.resolve_effective_workspace(Some(session_id));
         let perm_hooks = self.engine.hook_engine(ws.as_deref())?;
 
@@ -1728,7 +1807,7 @@ impl<'a> LiliaTaskBridge<'a> {
             {
                 break;
             }
-            let lilia_mode = self.effective_lilia_permission_mode_for_task(task_id);
+            let lilia_mode = self.effective_lilia_permission_mode_for_conversation(conversation_id);
             let session_opt = self.engine.get_session(session_id).ok();
             let mut decisions = Vec::with_capacity(result.pending_approvals.len());
             let mut staged_denial_reasons: Vec<(String, String)> = Vec::new();
@@ -1743,7 +1822,7 @@ impl<'a> LiliaTaskBridge<'a> {
                     break;
                 };
                 let (rule_decision, mut auto_kind) =
-                    self.automatic_decision(task_id, lilia_mode, req, &tool_input);
+                    self.automatic_decision(conversation_id, lilia_mode, req, &tool_input);
 
                 if rule_decision != Some(PermissionRuleAction::Deny) {
                     let earlier_rewrite = self.engine.pending_modified_input(req);
@@ -1772,8 +1851,12 @@ impl<'a> LiliaTaskBridge<'a> {
                             }
                             HookDecisionKind::Allow => {
                                 if let Some(modified) = outcome.modified_input.or(earlier_rewrite) {
-                                    let (mod_rule, mod_kind) = self
-                                        .automatic_decision(task_id, lilia_mode, req, &modified);
+                                    let (mod_rule, mod_kind) = self.automatic_decision(
+                                        conversation_id,
+                                        lilia_mode,
+                                        req,
+                                        &modified,
+                                    );
                                     if mod_rule == Some(PermissionRuleAction::Deny) {
                                         staged_denial_reasons.push((
                                             req.action_id.clone(),
@@ -1961,15 +2044,15 @@ impl<'a> LiliaTaskBridge<'a> {
 
     fn compact_for_overflow_recovery(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         plan: &ContextBudgetPlan,
         prefer_keep_one_turn: bool,
         tail_budget: Option<u64>,
     ) -> Result<ContextCompactionReport, HarnessError> {
         let max_summary_chars = plan.max_summary_chars();
         if prefer_keep_one_turn {
-            let report = self.compact_task_session_internal(
-                task_id,
+            let report = self.compact_conversation_session_internal(
+                conversation_id,
                 ContextCompactionOptions {
                     keep_recent_turns: 1,
                     max_summary_chars,
@@ -1983,8 +2066,8 @@ impl<'a> LiliaTaskBridge<'a> {
                 return Ok(report);
             }
         }
-        self.compact_task_session_internal(
-            task_id,
+        self.compact_conversation_session_internal(
+            conversation_id,
             ContextCompactionOptions {
                 keep_recent_turns: 0,
                 max_summary_chars,
@@ -2017,9 +2100,13 @@ impl<'a> LiliaTaskBridge<'a> {
 
     pub fn run_prepared_turn(
         &self,
-        prepared: &PreparedTaskTurn,
+        prepared: &PreparedConversationTurn,
     ) -> Result<AgentRunResult, HarnessError> {
-        self.run_task_prompt_with_parts(&prepared.task_id, &prepared.prompt, prepared.parts.clone())
+        self.run_conversation_prompt_with_parts(
+            &prepared.conversation_id,
+            &prepared.prompt,
+            prepared.parts.clone(),
+        )
     }
 
     pub fn rename_project(
@@ -2040,22 +2127,24 @@ impl<'a> LiliaTaskBridge<'a> {
         Ok(self.product_store.delete_project(project_id)?)
     }
 
-    pub fn rename_task(
+    pub fn rename_conversation(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         new_title: &str,
     ) -> Result<ProductConversation, HarnessError> {
         let trimmed = new_title.trim();
         if trimmed.is_empty() {
             return Err(HarnessError::Agent("task title must not be empty".into()));
         }
-        Ok(self.product_store.rename_conversation(task_id, trimmed)?)
+        Ok(self
+            .product_store
+            .rename_conversation(conversation_id, trimmed)?)
     }
 
     /// Chooses where the agent of a conversation works. Refused once the first message was sent,
     /// because the agent has then already seen the files of the old place.
     ///
-    /// A prompt that [`Self::run_task_prompt_with_parts`] is still preparing does not count as
+    /// A prompt that [`Self::run_conversation_prompt_with_parts`] is still preparing does not count as
     /// sent, so its skills and hooks may already have used the old place.
     pub fn set_conversation_workspace(
         &self,
@@ -2063,7 +2152,7 @@ impl<'a> LiliaTaskBridge<'a> {
         workspace: ConversationWorkspace,
         expected: ExpectedRevision,
     ) -> Result<ProductConversation, HarnessError> {
-        self.require_mutable_task(id)?;
+        self.require_mutable_conversation(id)?;
         let refused = || HarnessError::Agent("对话已经开始，不能再更改工作目录。".into());
         if !self
             .product_store
@@ -2089,44 +2178,64 @@ impl<'a> LiliaTaskBridge<'a> {
             .map_err(HarnessError::from)
     }
 
-    pub fn delete_task(&self, task_id: &ConversationId) -> Result<(), HarnessError> {
-        if let Ok(bindings) = self.product_store.list_bindings_for_conversation(task_id) {
+    pub fn delete_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<(), HarnessError> {
+        if let Ok(bindings) = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)
+        {
             for binding in bindings {
                 let _ = self
                     .engine
                     .interrupt_session(binding.agent_session.as_str());
             }
         }
-        self.engine.agent_processes().stop_session(task_id.as_str());
-        let _ = self.engine.todos().replace(task_id, Vec::new());
-        let _ = self.engine.plan_modes().remove_task(task_id);
-        let _ = self.engine.permission_modes().remove_task(task_id);
-        self.product_store.delete_conversation(task_id)?;
-        self.engine.run_states().forget(task_id);
+        self.engine
+            .agent_processes()
+            .stop_session(conversation_id.as_str());
+        let _ = self.engine.todos().replace(conversation_id, Vec::new());
+        let _ = self
+            .engine
+            .plan_modes()
+            .remove_conversation(conversation_id);
+        let _ = self
+            .engine
+            .permission_modes()
+            .remove_conversation(conversation_id);
+        self.product_store.delete_conversation(conversation_id)?;
+        self.engine.run_states().forget(conversation_id);
         Ok(())
     }
 
-    pub fn auto_title_task_if_default(
+    pub fn auto_title_conversation_if_default(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         prompt: &str,
     ) -> Result<Option<ProductConversation>, HarnessError> {
-        let task = self.product_store.get_conversation(task_id)?;
-        if !is_default_task_title(&task.title) {
+        let conversation = self.product_store.get_conversation(conversation_id)?;
+        if !is_default_conversation_title(&conversation.title) {
             return Ok(None);
         }
         let Some(candidate) = summarize_prompt_title(prompt) else {
             return Ok(None);
         };
-        if candidate == task.title {
+        if candidate == conversation.title {
             return Ok(None);
         }
-        self.rename_task(task_id, &candidate).map(Some)
+        self.rename_conversation(conversation_id, &candidate)
+            .map(Some)
     }
 
-    pub fn interrupt_task(&self, task_id: &ConversationId) -> Result<bool, HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+    pub fn interrupt_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<bool, HarnessError> {
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let Some(binding) = bindings.first() else {
             return Ok(false);
         };
@@ -2135,19 +2244,23 @@ impl<'a> LiliaTaskBridge<'a> {
     }
 
     /// Phase 1 of streaming regenerate: forks/creates the target session truncated before
-    /// `user_turn_index` (or the last user turn when `None`) and rebinds `task_id` to it.
+    /// `user_turn_index` (or the last user turn when `None`) and rebinds `conversation_id` to it.
     ///
     /// Callers can subscribe to `prepared.session_id` before running `run_prepared_turn(&prepared)`
     /// so live streaming events are received without loss.
     pub fn prepare_regenerate_session(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         user_turn_index: Option<usize>,
-    ) -> Result<PreparedTaskTurn, HarnessError> {
-        let _ = self.require_mutable_task(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+    ) -> Result<PreparedConversationTurn, HarnessError> {
+        let _ = self.require_mutable_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let binding = bindings.first().ok_or_else(|| {
-            HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+            HarnessError::Agent(format!(
+                "task `{conversation_id}` has no bound agent session"
+            ))
         })?;
         let session = self.engine.get_session(binding.agent_session.as_str())?;
         let user_messages: Vec<(usize, String)> = session
@@ -2182,38 +2295,47 @@ impl<'a> LiliaTaskBridge<'a> {
             .nth(target_idx)
             .map(|msg| msg.parts.clone())
             .unwrap_or_default();
-        self.prepare_edit_session_with_parts(task_id, target_idx, &prompt, original_parts)
+        self.prepare_edit_session_with_parts(conversation_id, target_idx, &prompt, original_parts)
     }
 
     /// Phase 1 of streaming edit-and-resend: forks/creates the target session truncated before
-    /// `user_turn_index` and rebinds `task_id` to it.
+    /// `user_turn_index` and rebinds `conversation_id` to it.
     pub fn prepare_edit_session(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         user_turn_index: usize,
         new_prompt: &str,
-    ) -> Result<PreparedTaskTurn, HarnessError> {
-        self.prepare_edit_session_with_parts(task_id, user_turn_index, new_prompt, Vec::new())
+    ) -> Result<PreparedConversationTurn, HarnessError> {
+        self.prepare_edit_session_with_parts(
+            conversation_id,
+            user_turn_index,
+            new_prompt,
+            Vec::new(),
+        )
     }
 
     pub fn prepare_edit_session_with_parts(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         user_turn_index: usize,
         new_prompt: &str,
         parts: Vec<AgentContentPart>,
-    ) -> Result<PreparedTaskTurn, HarnessError> {
+    ) -> Result<PreparedConversationTurn, HarnessError> {
         let trimmed = new_prompt.trim();
         if trimmed.is_empty() && parts.is_empty() {
             return Err(HarnessError::Agent("task prompt must not be empty".into()));
         }
-        let task = self.require_mutable_task(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let conversation = self.require_mutable_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let binding = bindings.first().ok_or_else(|| {
-            HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+            HarnessError::Agent(format!(
+                "task `{conversation_id}` has no bound agent session"
+            ))
         })?;
         let source = self.engine.get_session(binding.agent_session.as_str())?;
-        let target_profile_id = self.effective_profile_id_for_task(task_id);
+        let target_profile_id = self.effective_profile_id_for_conversation(conversation_id);
 
         let user_turns: Vec<(u64, &str)> = source
             .events
@@ -2262,13 +2384,13 @@ impl<'a> LiliaTaskBridge<'a> {
             }
             None => self
                 .engine
-                .create_session(&target_profile_id, Some(task.title.clone()))?,
+                .create_session(&target_profile_id, Some(conversation.title.clone()))?,
         };
 
         let state = ConversationRunState::from_session(&replacement_session);
         let replacement = AgentSessionBinding {
             binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
-            conversation_id: task.id.clone(),
+            conversation_id: conversation.id.clone(),
             agent_session: AgentSessionRef::new(replacement_session.session_id.clone())?,
             profile_id: Some(replacement_session.profile_id),
             revision: ProductRevision::INITIAL,
@@ -2276,19 +2398,19 @@ impl<'a> LiliaTaskBridge<'a> {
         self.product_store
             .replace_binding_for_conversation(replacement)?;
         let baseline = replacement_session.events.last().map_or(0, |e| e.sequence);
-        self.engine.record_task_session_binding(
-            &task.id,
+        self.engine.record_conversation_session_binding(
+            &conversation.id,
             &replacement_session.session_id,
             baseline,
         );
-        self.clear_interruption(&task.id);
+        self.clear_interruption(&conversation.id);
         let _ = self
             .product_store
-            .touch_conversation(&task.id, now_unix_ms());
-        self.engine.run_states().settle(&task.id, state);
+            .touch_conversation(&conversation.id, now_unix_ms());
+        self.engine.run_states().settle(&conversation.id, state);
 
-        Ok(PreparedTaskTurn {
-            task_id: task.id,
+        Ok(PreparedConversationTurn {
+            conversation_id: conversation.id,
             session_id: replacement_session.session_id,
             prompt: trimmed.to_owned(),
             parts,
@@ -2298,40 +2420,44 @@ impl<'a> LiliaTaskBridge<'a> {
 
     pub fn regenerate_last_reply(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<AgentRunResult, HarnessError> {
-        let prepared = self.prepare_regenerate_session(task_id, None)?;
+        let prepared = self.prepare_regenerate_session(conversation_id, None)?;
         self.run_prepared_turn(&prepared)
     }
 
     pub fn regenerate_from_user_turn(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         user_turn_index: usize,
     ) -> Result<AgentRunResult, HarnessError> {
-        let prepared = self.prepare_regenerate_session(task_id, Some(user_turn_index))?;
+        let prepared = self.prepare_regenerate_session(conversation_id, Some(user_turn_index))?;
         self.run_prepared_turn(&prepared)
     }
 
     pub fn edit_and_resend_user_message(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         user_turn_index: usize,
         new_prompt: &str,
     ) -> Result<AgentRunResult, HarnessError> {
-        let prepared = self.prepare_edit_session(task_id, user_turn_index, new_prompt)?;
+        let prepared = self.prepare_edit_session(conversation_id, user_turn_index, new_prompt)?;
         self.run_prepared_turn(&prepared)
     }
 
     pub fn edit_and_resend_user_message_with_parts(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         user_turn_index: usize,
         new_prompt: &str,
         parts: Vec<AgentContentPart>,
     ) -> Result<AgentRunResult, HarnessError> {
-        let prepared =
-            self.prepare_edit_session_with_parts(task_id, user_turn_index, new_prompt, parts)?;
+        let prepared = self.prepare_edit_session_with_parts(
+            conversation_id,
+            user_turn_index,
+            new_prompt,
+            parts,
+        )?;
         self.run_prepared_turn(&prepared)
     }
 
@@ -2339,16 +2465,18 @@ impl<'a> LiliaTaskBridge<'a> {
     ///
     /// When `at_user_turn_index` is `Some(idx)`, forks through (inclusive of) user turn `idx`.
     /// When `None`, forks the full conversation history.
-    pub fn fork_task(
+    pub fn fork_conversation(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         at_user_turn_index: Option<usize>,
     ) -> Result<ProductConversation, HarnessError> {
-        let source_task = self.product_store.get_conversation(task_id)?;
-        let workspace = forked_workspace(source_task.workspace.clone())?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
-        let source_plan_mode = self.is_task_plan_mode(task_id);
-        let fork_title = format!("{} (Fork)", source_task.title);
+        let source_conversation = self.product_store.get_conversation(conversation_id)?;
+        let workspace = forked_workspace(source_conversation.workspace.clone())?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
+        let source_plan_mode = self.is_conversation_plan_mode(conversation_id);
+        let fork_title = format!("{} (Fork)", source_conversation.title);
 
         let forked_session = if let Some(binding) = bindings.first() {
             let source = self.engine.get_session(binding.agent_session.as_str())?;
@@ -2395,7 +2523,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 }
             };
             let target_session_id = format!("sess-fork-{}", Uuid::new_v4());
-            let target_profile_id = self.effective_profile_id_for_task(task_id);
+            let target_profile_id = self.effective_profile_id_for_conversation(conversation_id);
             Some(self.engine.fork_session_with_profile(
                 &source.session_id,
                 &target_session_id,
@@ -2405,53 +2533,64 @@ impl<'a> LiliaTaskBridge<'a> {
         } else {
             if let Some(idx) = at_user_turn_index {
                 return Err(HarnessError::Agent(format!(
-                    "user turn index {idx} out of bounds (task `{task_id}` has no bound session)"
+                    "user turn index {idx} out of bounds (task `{conversation_id}` has no bound session)"
                 )));
             }
             None
         };
 
-        let new_task = create_conversation_in(
+        let new_conversation = create_conversation_in(
             self.product_store,
-            Some(&source_task.project_id),
+            Some(&source_conversation.project_id),
             &fork_title,
-            Some((source_task.id, workspace)),
+            Some((source_conversation.id, workspace)),
         )?;
         if source_plan_mode {
-            let _ = self.engine.plan_modes().set_enabled(&new_task.id, true);
+            let _ = self
+                .engine
+                .plan_modes()
+                .set_enabled(&new_conversation.id, true);
         }
-        if let Some(lilia_perm) = self.engine.permission_modes().lilia_mode_for(task_id) {
+        if let Some(lilia_perm) = self
+            .engine
+            .permission_modes()
+            .lilia_mode_for(conversation_id)
+        {
             let _ = self
                 .engine
                 .permission_modes()
-                .set_lilia_mode(&new_task.id, lilia_perm);
-        } else if let Some(source_perm) = self.engine.permission_modes().mode_for(task_id) {
+                .set_lilia_mode(&new_conversation.id, lilia_perm);
+        } else if let Some(source_perm) = self.engine.permission_modes().mode_for(conversation_id) {
             let _ = self
                 .engine
                 .permission_modes()
-                .set_mode(&new_task.id, source_perm);
+                .set_mode(&new_conversation.id, source_perm);
         }
-        if let Some(provider_override) = self.task_provider_override(task_id) {
-            let _ = self.set_task_provider_override(&new_task.id, Some(&provider_override));
+        if let Some(provider_override) = self.conversation_provider_override(conversation_id) {
+            let _ = self
+                .set_conversation_provider_override(&new_conversation.id, Some(&provider_override));
         }
-        if let Some(model_override) = self.task_model_override(task_id) {
-            let _ = self.set_task_model_override(&new_task.id, Some(&model_override));
+        if let Some(model_override) = self.conversation_model_override(conversation_id) {
+            let _ =
+                self.set_conversation_model_override(&new_conversation.id, Some(&model_override));
         }
-        let reasoning_effort = self.task_reasoning_effort(task_id);
+        let reasoning_effort = self.conversation_reasoning_effort(conversation_id);
         if reasoning_effort != ReasoningEffort::Auto {
-            let _ = self.set_task_reasoning_effort(&new_task.id, reasoning_effort);
+            let _ = self.set_conversation_reasoning_effort(&new_conversation.id, reasoning_effort);
         }
-        if let Some(mode) = self.task_mode_override(task_id) {
-            let _ = self.set_task_mode_override(&new_task.id, Some(mode));
+        if let Some(mode) = self.conversation_mode_override(conversation_id) {
+            let _ = self.set_conversation_mode_override(&new_conversation.id, Some(mode));
         }
-        if let Some(temp) = self.task_temperature_override(task_id) {
-            let _ = self.set_task_temperature_override(&new_task.id, Some(temp));
+        if let Some(temp) = self.conversation_temperature_override(conversation_id) {
+            let _ = self.set_conversation_temperature_override(&new_conversation.id, Some(temp));
         }
-        if let Some(max_tok) = self.task_max_output_tokens_override(task_id) {
-            let _ = self.set_task_max_output_tokens_override(&new_task.id, Some(max_tok));
+        if let Some(max_tok) = self.conversation_max_output_tokens_override(conversation_id) {
+            let _ = self
+                .set_conversation_max_output_tokens_override(&new_conversation.id, Some(max_tok));
         }
-        if let Some(budget) = self.task_thinking_budget_override(task_id) {
-            let _ = self.set_task_thinking_budget_override(&new_task.id, Some(budget));
+        if let Some(budget) = self.conversation_thinking_budget_override(conversation_id) {
+            let _ =
+                self.set_conversation_thinking_budget_override(&new_conversation.id, Some(budget));
         }
         if let Some(mut session) = forked_session {
             // The turn goes on in the source only.
@@ -2467,56 +2606,69 @@ impl<'a> LiliaTaskBridge<'a> {
             let state = ConversationRunState::from_session(&session);
             let binding = AgentSessionBinding {
                 binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
-                conversation_id: new_task.id.clone(),
+                conversation_id: new_conversation.id.clone(),
                 agent_session: AgentSessionRef::new(session.session_id)?,
                 profile_id: Some(session.profile_id),
                 revision: ProductRevision::INITIAL,
             };
             self.product_store.record_binding(binding)?;
-            self.engine.run_states().settle(&new_task.id, state);
+            self.engine.run_states().settle(&new_conversation.id, state);
         }
-        Ok(new_task)
+        Ok(new_conversation)
     }
 
-    /// Compacts earlier turns of `task_id`'s session into a concise summary message inside a new
+    /// Compacts earlier turns of `conversation_id`'s session into a concise summary message inside a new
     /// forked session while preserving recent turns and leaving the original session intact in
     /// durable storage.
-    pub fn compact_task_session(
+    pub fn compact_conversation_session(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<ContextCompactionReport, HarnessError> {
-        self.compact_task_session_with_options(task_id, ContextCompactionOptions::default())
+        self.compact_conversation_session_with_options(
+            conversation_id,
+            ContextCompactionOptions::default(),
+        )
     }
 
-    pub fn compact_task_session_with_options(
+    pub fn compact_conversation_session_with_options(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         options: ContextCompactionOptions,
     ) -> Result<ContextCompactionReport, HarnessError> {
-        self.compact_task_session_with_force(task_id, options, false)
+        self.compact_conversation_session_with_force(conversation_id, options, false)
     }
 
-    pub fn compact_task_session_with_force(
+    pub fn compact_conversation_session_with_force(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         options: ContextCompactionOptions,
         force_intra_turn: bool,
     ) -> Result<ContextCompactionReport, HarnessError> {
-        self.compact_task_session_internal(task_id, options, None, None, force_intra_turn)
+        self.compact_conversation_session_internal(
+            conversation_id,
+            options,
+            None,
+            None,
+            force_intra_turn,
+        )
     }
 
-    fn compact_task_session_internal(
+    fn compact_conversation_session_internal(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         options: ContextCompactionOptions,
         tail_token_budget: Option<u64>,
         budget_plan: Option<ContextBudgetPlan>,
         force_intra_turn: bool,
     ) -> Result<ContextCompactionReport, HarnessError> {
-        let task = self.require_mutable_task(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let conversation = self.require_mutable_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let binding = bindings.first().ok_or_else(|| {
-            HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+            HarnessError::Agent(format!(
+                "task `{conversation_id}` has no bound agent session"
+            ))
         })?;
         let source = self.engine.get_session(binding.agent_session.as_str())?;
         let original_message_count = source.messages.len();
@@ -2529,7 +2681,7 @@ impl<'a> LiliaTaskBridge<'a> {
         let pre_compact = compact_hooks.run_pre_compact(
             Some(&source.session_id),
             serde_json::json!({
-                "task_id": task_id.as_str(),
+                "task_id": conversation_id.as_str(),
                 "force": force_intra_turn,
                 "original_messages": original_message_count,
                 "original_estimated_tokens": original_estimated_tokens,
@@ -2584,7 +2736,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 .filter(|m| m.role == AgentRole::User)
                 .count();
             return Ok(ContextCompactionReport {
-                task_id: task.id,
+                conversation_id: conversation.id,
                 source_session_id: source.session_id.clone(),
                 compacted_session_id: source.session_id,
                 compacted: false,
@@ -2598,11 +2750,11 @@ impl<'a> LiliaTaskBridge<'a> {
             });
         };
 
-        let target_profile_id = self.effective_profile_id_for_task(task_id);
-        let provider_override = self.task_provider_override(task_id);
-        let model_override = self.task_model_override(task_id);
+        let target_profile_id = self.effective_profile_id_for_conversation(conversation_id);
+        let provider_override = self.conversation_provider_override(conversation_id);
+        let model_override = self.conversation_model_override(conversation_id);
         let plan = budget_plan
-            .unwrap_or_else(|| self.budget_plan_for_task(task_id, &target_profile_id));
+            .unwrap_or_else(|| self.budget_plan_for_conversation(conversation_id, &target_profile_id));
         let summary = if options.use_model_summary && self.engine.has_registered_provider() {
             let prompt = build_model_compaction_prompt_bounded(
                 &split.earlier_messages,
@@ -2650,7 +2802,10 @@ impl<'a> LiliaTaskBridge<'a> {
 
         let compacted_session = self.engine.create_compacted_session(
             &target_profile_id,
-            source.title.clone().or_else(|| Some(task.title.clone())),
+            source
+                .title
+                .clone()
+                .or_else(|| Some(conversation.title.clone())),
             compacted_messages,
             compacted_events,
         )?;
@@ -2662,7 +2817,7 @@ impl<'a> LiliaTaskBridge<'a> {
 
         let replacement = AgentSessionBinding {
             binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
-            conversation_id: task.id.clone(),
+            conversation_id: conversation.id.clone(),
             agent_session: AgentSessionRef::new(compacted_session.session_id.clone())?,
             profile_id: Some(compacted_session.profile_id),
             revision: ProductRevision::INITIAL,
@@ -2670,12 +2825,15 @@ impl<'a> LiliaTaskBridge<'a> {
         self.product_store
             .replace_binding_for_conversation(replacement)?;
         let baseline = compacted_session.events.last().map_or(0, |e| e.sequence);
-        self.engine
-            .record_task_session_binding(&task.id, &compacted_session.session_id, baseline);
+        self.engine.record_conversation_session_binding(
+            &conversation.id,
+            &compacted_session.session_id,
+            baseline,
+        );
         self.engine.clear_session_context_anchor(&source.session_id);
 
         Ok(ContextCompactionReport {
-            task_id: task.id,
+            conversation_id: conversation.id,
             source_session_id: source.session_id,
             compacted_session_id: compacted_session.session_id,
             compacted: true,
@@ -2689,35 +2847,44 @@ impl<'a> LiliaTaskBridge<'a> {
         })
     }
 
-    pub fn submit_task_approval(
+    pub fn submit_conversation_approval(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         turn_id: &str,
         decisions: Vec<PermissionDecision>,
     ) -> Result<AgentRunResult, HarnessError> {
-        self.submit_task_approval_with_reasons(task_id, turn_id, decisions, HashMap::new())
+        self.submit_conversation_approval_with_reasons(
+            conversation_id,
+            turn_id,
+            decisions,
+            HashMap::new(),
+        )
     }
 
-    pub fn submit_task_approval_with_reasons(
+    pub fn submit_conversation_approval_with_reasons(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         turn_id: &str,
         mut decisions: Vec<PermissionDecision>,
         rejection_reasons: HashMap<String, String>,
     ) -> Result<AgentRunResult, HarnessError> {
-        let _ = self.require_mutable_task(task_id)?;
-        self.track_run(task_id, true, || {
-            self.seed_task_cost(task_id);
-            let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let _ = self.require_mutable_conversation(conversation_id)?;
+        self.track_run(conversation_id, true, || {
+            self.seed_conversation_cost(conversation_id);
+            let bindings = self
+                .product_store
+                .list_bindings_for_conversation(conversation_id)?;
             let old_session_id = bindings
                 .first()
                 .ok_or_else(|| {
-                    HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+                    HarnessError::Agent(format!(
+                        "task `{conversation_id}` has no bound agent session"
+                    ))
                 })?
                 .agent_session
                 .as_str()
                 .to_owned();
-            let session = self.ensure_task_session(task_id)?;
+            let session = self.ensure_conversation_session(conversation_id)?;
             let pre_resolve_seq = session.next_event_sequence;
             if session.session_id != old_session_id {
                 for decision in &mut decisions {
@@ -2726,9 +2893,10 @@ impl<'a> LiliaTaskBridge<'a> {
                     }
                 }
             }
-            let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
-            let model_override = self.task_model_override(task_id);
-            let reasoning_effort = self.task_reasoning_effort(task_id);
+            let permission_mode =
+                self.effective_mutsuki_permission_mode_for_conversation(conversation_id);
+            let model_override = self.conversation_model_override(conversation_id);
+            let reasoning_effort = self.conversation_reasoning_effort(conversation_id);
             let last_user_prompt = last_user_prompt_from_session(&session);
             match self.engine.resolve_approval_with_options_and_reasons(
                 &session.session_id,
@@ -2742,17 +2910,21 @@ impl<'a> LiliaTaskBridge<'a> {
             ) {
                 Ok(result) => {
                     let result = self.auto_resolve_session_allowed_approvals(
-                        task_id,
+                        conversation_id,
                         &session.session_id,
                         &session.profile_id,
                         permission_mode,
                         result,
                     )?;
                     if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
-                        self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
+                        self.maybe_auto_extract_memories(
+                            conversation_id,
+                            &last_user_prompt,
+                            &result,
+                        );
                     }
                     self.notify_turn_status_if_needed(&session.session_id, &result.status);
-                    self.finish_resumed_turn(task_id, &session.session_id, turn_id, result)
+                    self.finish_resumed_turn(conversation_id, &session.session_id, turn_id, result)
                 }
                 Err(err @ HarnessError::Cancelled { .. }) => {
                     let _ = self.fire_turn_end_hooks(
@@ -2763,9 +2935,12 @@ impl<'a> LiliaTaskBridge<'a> {
                     Err(err)
                 }
                 Err(err) => {
-                    if let Some(recovered) =
-                        self.recover_resume_overflow(task_id, &session, pre_resolve_seq, &err)?
-                    {
+                    if let Some(recovered) = self.recover_resume_overflow(
+                        conversation_id,
+                        &session,
+                        pre_resolve_seq,
+                        &err,
+                    )? {
                         return Ok(recovered);
                     }
                     self.fire_notification_hook(
@@ -2783,12 +2958,14 @@ impl<'a> LiliaTaskBridge<'a> {
         })
     }
 
-    pub fn task_pending_interactions(
+    pub fn conversation_pending_interactions(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<Vec<InteractionRequest>, HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let Some(binding) = bindings.first() else {
             return Ok(Vec::new());
         };
@@ -2796,20 +2973,24 @@ impl<'a> LiliaTaskBridge<'a> {
             .pending_interactions(binding.agent_session.as_str())
     }
 
-    pub fn submit_task_interaction(
+    pub fn submit_conversation_interaction(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         turn_id: &str,
         mut resolutions: Vec<InteractionResolution>,
     ) -> Result<AgentRunResult, HarnessError> {
-        let _ = self.require_mutable_task(task_id)?;
-        self.track_run(task_id, true, || {
-            self.seed_task_cost(task_id);
-            let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let _ = self.require_mutable_conversation(conversation_id)?;
+        self.track_run(conversation_id, true, || {
+            self.seed_conversation_cost(conversation_id);
+            let bindings = self
+                .product_store
+                .list_bindings_for_conversation(conversation_id)?;
             let old_session_id = bindings
                 .first()
                 .ok_or_else(|| {
-                    HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+                    HarnessError::Agent(format!(
+                        "task `{conversation_id}` has no bound agent session"
+                    ))
                 })?
                 .agent_session
                 .as_str()
@@ -2832,10 +3013,10 @@ impl<'a> LiliaTaskBridge<'a> {
                 }
             }
             if plan_approved {
-                self.engine.plan_modes().approve_and_exit(task_id)?;
+                self.engine.plan_modes().approve_and_exit(conversation_id)?;
             }
 
-            let session = self.ensure_task_session(task_id)?;
+            let session = self.ensure_conversation_session(conversation_id)?;
             let pre_resolve_seq = session.next_event_sequence;
             if session.session_id != old_session_id {
                 for res in &mut resolutions {
@@ -2844,9 +3025,10 @@ impl<'a> LiliaTaskBridge<'a> {
                     }
                 }
             }
-            let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
-            let model_override = self.task_model_override(task_id);
-            let reasoning_effort = self.task_reasoning_effort(task_id);
+            let permission_mode =
+                self.effective_mutsuki_permission_mode_for_conversation(conversation_id);
+            let model_override = self.conversation_model_override(conversation_id);
+            let reasoning_effort = self.conversation_reasoning_effort(conversation_id);
             let last_user_prompt = last_user_prompt_from_session(&session);
             match self.engine.resolve_interaction_with_options(
                 &session.session_id,
@@ -2859,17 +3041,21 @@ impl<'a> LiliaTaskBridge<'a> {
             ) {
                 Ok(result) => {
                     let result = self.auto_resolve_session_allowed_approvals(
-                        task_id,
+                        conversation_id,
                         &session.session_id,
                         &session.profile_id,
                         permission_mode,
                         result,
                     )?;
                     if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
-                        self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
+                        self.maybe_auto_extract_memories(
+                            conversation_id,
+                            &last_user_prompt,
+                            &result,
+                        );
                     }
                     self.notify_turn_status_if_needed(&session.session_id, &result.status);
-                    self.finish_resumed_turn(task_id, &session.session_id, turn_id, result)
+                    self.finish_resumed_turn(conversation_id, &session.session_id, turn_id, result)
                 }
                 Err(err @ HarnessError::Cancelled { .. }) => {
                     if plan_approved
@@ -2879,7 +3065,7 @@ impl<'a> LiliaTaskBridge<'a> {
                             .ok()
                             .is_some_and(|s| s.next_event_sequence == pre_resolve_seq)
                     {
-                        let _ = self.engine.plan_modes().restore_active(task_id);
+                        let _ = self.engine.plan_modes().restore_active(conversation_id);
                     }
                     let _ = self.fire_turn_end_hooks(
                         &session.session_id,
@@ -2896,11 +3082,14 @@ impl<'a> LiliaTaskBridge<'a> {
                             .ok()
                             .is_some_and(|s| s.next_event_sequence == pre_resolve_seq)
                     {
-                        let _ = self.engine.plan_modes().restore_active(task_id);
+                        let _ = self.engine.plan_modes().restore_active(conversation_id);
                     }
-                    if let Some(recovered) =
-                        self.recover_resume_overflow(task_id, &session, pre_resolve_seq, &err)?
-                    {
+                    if let Some(recovered) = self.recover_resume_overflow(
+                        conversation_id,
+                        &session,
+                        pre_resolve_seq,
+                        &err,
+                    )? {
                         return Ok(recovered);
                     }
                     self.fire_notification_hook(
@@ -2920,7 +3109,7 @@ impl<'a> LiliaTaskBridge<'a> {
 
     fn recover_resume_overflow(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         session: &AgentSession,
         pre_resolve_seq: u64,
         err: &HarnessError,
@@ -2938,11 +3127,11 @@ impl<'a> LiliaTaskBridge<'a> {
         }
         let completed_tools =
             self.collect_completed_turn_tool_actions(&session.session_id, pre_resolve_seq);
-        let plan = self.budget_plan_for_task(task_id, &session.profile_id);
+        let plan = self.budget_plan_for_conversation(conversation_id, &session.profile_id);
         self.engine
-            .push_task_status_note(task_id, "上下文超出上限，正在自动压缩...");
+            .push_conversation_status_note(conversation_id, "上下文超出上限，正在自动压缩...");
         let report = self.compact_for_overflow_recovery(
-            task_id,
+            conversation_id,
             &plan,
             true,
             Some(plan.tail_token_budget),
@@ -2951,25 +3140,28 @@ impl<'a> LiliaTaskBridge<'a> {
             return Ok(None);
         }
         self.engine
-            .push_task_status_note(task_id, "上下文已自动压缩，正在继续...");
+            .push_conversation_status_note(conversation_id, "上下文已自动压缩，正在继续...");
         let prompt = format_overflow_continuation_prompt(
             "Context was automatically compacted after resolving the pending action.",
             &completed_tools,
             "without repeating already-finished actions.",
         );
-        self.run_task_prompt(task_id, &prompt).map(Some)
+        self.run_conversation_prompt(conversation_id, &prompt)
+            .map(Some)
     }
 
     pub fn has_registered_provider(&self) -> bool {
         self.engine.has_registered_provider()
     }
 
-    pub fn task_messages(
+    pub fn conversation_messages(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<Vec<AgentMessage>, HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let Some(binding) = bindings.first() else {
             return Ok(Vec::new());
         };
@@ -2979,38 +3171,42 @@ impl<'a> LiliaTaskBridge<'a> {
             .messages)
     }
 
-    pub fn task_trajectory(
+    pub fn conversation_trajectory(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<LiliaTrajectoryView, HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let Some(binding) = bindings.first() else {
             let mut empty = LiliaTrajectoryView::empty(format!(
                 "unbound:{}",
-                task_id.as_str()
+                conversation_id.as_str()
             ));
-            let profile_id = self.effective_profile_id_for_task(task_id);
-            let plan = self.budget_plan_for_task(task_id, &profile_id);
+            let profile_id = self.effective_profile_id_for_conversation(conversation_id);
+            let plan = self.budget_plan_for_conversation(conversation_id, &profile_id);
             empty.context_window = Some(plan.context_window);
             empty.auto_compact_threshold = Some(plan.auto_compact_threshold);
             return Ok(empty);
         };
-        let provider_override = self.task_provider_override(task_id);
-        let model_override = self.task_model_override(task_id);
-        self.engine.trajectory_for_task_target(
+        let provider_override = self.conversation_provider_override(conversation_id);
+        let model_override = self.conversation_model_override(conversation_id);
+        self.engine.trajectory_for_conversation_target(
             binding.agent_session.as_str(),
             provider_override.as_deref(),
             model_override.as_deref(),
         )
     }
 
-    pub fn task_timeline_projection(
+    pub fn conversation_timeline_projection(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<Vec<lilia_contracts::TimelineProjectionEvent>, HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let Some(binding) = bindings.first() else {
             return Ok(Vec::new());
         };
@@ -3019,7 +3215,7 @@ impl<'a> LiliaTaskBridge<'a> {
             LiliaTrajectoryView::from_events(binding.agent_session.as_str(), &session.events);
         Ok(
             crate::timeline_projection::project_trajectory_to_timeline_events(
-                task_id,
+                conversation_id,
                 &binding.agent_session,
                 &session.messages,
                 Some(&trajectory),
@@ -3027,12 +3223,14 @@ impl<'a> LiliaTaskBridge<'a> {
         )
     }
 
-    pub fn task_events(
+    pub fn conversation_events(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<Vec<AgentEventEnvelope>, HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let Some(binding) = bindings.first() else {
             return Ok(Vec::new());
         };
@@ -3042,19 +3240,23 @@ impl<'a> LiliaTaskBridge<'a> {
             .events)
     }
 
-    pub fn task_pending_approvals(
+    pub fn conversation_pending_approvals(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<Vec<PermissionRequest>, HarnessError> {
-        Ok(self.task_trajectory(task_id)?.pending_approvals)
+        Ok(self
+            .conversation_trajectory(conversation_id)?
+            .pending_approvals)
     }
 
-    pub fn task_subagents(
+    pub fn conversation_subagents(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<Vec<SubagentNode>, HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let Some(binding) = bindings.first() else {
             return Ok(Vec::new());
         };
@@ -3063,11 +3265,13 @@ impl<'a> LiliaTaskBridge<'a> {
 
     pub fn abort_subagent(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         subagent_id: &str,
     ) -> Result<bool, HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let Some(binding) = bindings.first() else {
             return Ok(false);
         };
@@ -3077,12 +3281,12 @@ impl<'a> LiliaTaskBridge<'a> {
 
     pub fn spawn_subagent(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         request: SubagentSpawnRequest,
     ) -> Result<SubagentExecutionResult, HarnessError> {
-        require_readable_workspace(&self.product_store.get_conversation(task_id)?)?;
-        let session = self.ensure_task_session(task_id)?;
-        let permission_mode = self.effective_permission_mode_for_task(task_id);
+        require_readable_workspace(&self.product_store.get_conversation(conversation_id)?)?;
+        let session = self.ensure_conversation_session(conversation_id)?;
+        let permission_mode = self.effective_permission_mode_for_conversation(conversation_id);
         self.engine
             .spawn_subagent(&session.session_id, permission_mode, request)
     }
@@ -3107,12 +3311,14 @@ impl<'a> LiliaTaskBridge<'a> {
         self.engine.cleanup_subagent_worktree(subagent_id)
     }
 
-    pub fn list_task_checkpoints(
+    pub fn list_conversation_checkpoints(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<Vec<WorkspaceCheckpointSummary>, HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let Some(binding) = bindings.first() else {
             return Ok(Vec::new());
         };
@@ -3120,17 +3326,19 @@ impl<'a> LiliaTaskBridge<'a> {
             .list_session_checkpoints(binding.agent_session.as_str())
     }
 
-    pub fn preview_task_checkpoint_restore(
+    pub fn preview_conversation_checkpoint_restore(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         turn_id: &str,
     ) -> Result<CheckpointRestorePreview, HarnessError> {
-        let _ = self.product_store.get_conversation(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let _ = self.product_store.get_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let binding = bindings.first().ok_or_else(|| {
             HarnessError::Agent(format!(
                 "task `{}` has no session checkpoints to preview",
-                task_id.as_str()
+                conversation_id.as_str()
             ))
         })?;
         let session_id = binding.agent_session.as_str();
@@ -3139,26 +3347,28 @@ impl<'a> LiliaTaskBridge<'a> {
             .preview_session_checkpoint_restore(session_id, turn_id, &sandbox)
     }
 
-    pub fn restore_task_checkpoint(
+    pub fn restore_conversation_checkpoint(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         turn_id: &str,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
-        self.restore_task_checkpoint_with_options(task_id, turn_id, false)
+        self.restore_conversation_checkpoint_with_options(conversation_id, turn_id, false)
     }
 
-    pub fn restore_task_checkpoint_with_options(
+    pub fn restore_conversation_checkpoint_with_options(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         turn_id: &str,
         rewind_conversation: bool,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
-        let task = self.require_mutable_task(task_id)?;
-        let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
+        let conversation = self.require_mutable_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
         let binding = bindings.first().ok_or_else(|| {
             HarnessError::Agent(format!(
                 "task `{}` has no session checkpoints to restore",
-                task_id.as_str()
+                conversation_id.as_str()
             ))
         })?;
         let session_id = binding.agent_session.as_str().to_owned();
@@ -3194,23 +3404,23 @@ impl<'a> LiliaTaskBridge<'a> {
                 }
                 None => self
                     .engine
-                    .create_session(&source.profile_id, Some(task.title))?,
+                    .create_session(&source.profile_id, Some(conversation.title))?,
             };
             let state = ConversationRunState::from_session(&replacement_session);
             let replacement = AgentSessionBinding {
                 binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
-                conversation_id: task_id.clone(),
+                conversation_id: conversation_id.clone(),
                 agent_session: AgentSessionRef::new(replacement_session.session_id)?,
                 profile_id: Some(replacement_session.profile_id),
                 revision: ProductRevision::INITIAL,
             };
             self.product_store
                 .replace_binding_for_conversation(replacement)?;
-            self.clear_interruption(task_id);
+            self.clear_interruption(conversation_id);
             let _ = self
                 .product_store
-                .touch_conversation(task_id, now_unix_ms());
-            self.engine.run_states().settle(task_id, state);
+                .touch_conversation(conversation_id, now_unix_ms());
+            self.engine.run_states().settle(conversation_id, state);
         }
 
         Ok(restored)
@@ -3218,7 +3428,7 @@ impl<'a> LiliaTaskBridge<'a> {
 
     fn maybe_auto_extract_memories(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         prompt: &str,
         result: &AgentRunResult,
     ) {
@@ -3227,9 +3437,9 @@ impl<'a> LiliaTaskBridge<'a> {
         };
         let project_id = self
             .product_store
-            .get_conversation(task_id)
+            .get_conversation(conversation_id)
             .ok()
-            .map(|task| task.project_id.as_str().to_owned());
+            .map(|conversation| conversation.project_id.as_str().to_owned());
         let assistant_reply = result
             .messages
             .iter()
@@ -3239,7 +3449,7 @@ impl<'a> LiliaTaskBridge<'a> {
             .unwrap_or("");
         let _ = memory_svc.extract_and_persist_from_turn(
             project_id.as_deref(),
-            Some(task_id.as_str()),
+            Some(conversation_id.as_str()),
             prompt,
             assistant_reply,
         );
@@ -3436,12 +3646,12 @@ fn last_user_prompt_from_session(session: &AgentSession) -> String {
 }
 
 /// Title of a session nobody has named or written in yet.
-pub const DEFAULT_TASK_TITLE: &str = "新会话";
+pub const DEFAULT_CONVERSATION_TITLE: &str = "新会话";
 
-pub fn is_default_task_title(title: &str) -> bool {
+pub fn is_default_conversation_title(title: &str) -> bool {
     let trimmed = title.trim();
     trimmed.is_empty()
-        || trimmed == DEFAULT_TASK_TITLE
+        || trimmed == DEFAULT_CONVERSATION_TITLE
         || trimmed.starts_with("Task #")
         || trimmed == "新任务"
         || trimmed.eq_ignore_ascii_case("Untitled Task")

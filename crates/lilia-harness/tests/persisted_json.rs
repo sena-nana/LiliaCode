@@ -2,7 +2,7 @@
 
 use lilia_harness::{
     AutomationRunRecord, AutomationRunStatus, AutomationSpec, ContextCompactionReport,
-    LiliaPermissionMode, MemoryRecord, MemoryScope, MemorySource, PreparedTaskTurn,
+    LiliaPermissionMode, MemoryRecord, MemoryScope, MemorySource, PreparedConversationTurn,
     SaveAutomationInput, SaveMemoryInput,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -33,7 +33,7 @@ fn conversation_scoped_records_keep_their_json() {
         "next_run_at_ms": 20
     }));
     assert_eq!(spec.project_id.as_deref(), Some("project-1"));
-    assert_eq!(spec.task_id.as_deref(), Some("task-1"));
+    assert_eq!(spec.conversation_id.as_deref(), Some("task-1"));
     assert_eq!(spec.permission_mode, Some(LiliaPermissionMode::AutoEdit));
 
     let input: SaveAutomationInput = load(json!({
@@ -48,7 +48,7 @@ fn conversation_scoped_records_keep_their_json() {
         "task_id": "task-1",
         "enabled": false
     }));
-    assert_eq!(input.task_id.as_deref(), Some("task-1"));
+    assert_eq!(input.conversation_id.as_deref(), Some("task-1"));
 
     let run: AutomationRunRecord = load(json!({
         "run_id": "run-1",
@@ -61,7 +61,7 @@ fn conversation_scoped_records_keep_their_json() {
         "summary": "Waiting",
         "error": "none"
     }));
-    assert_eq!(run.task_id.as_deref(), Some("task-1"));
+    assert_eq!(run.conversation_id.as_deref(), Some("task-1"));
     assert_eq!(run.run_status, AutomationRunStatus::WaitingApproval);
 
     let memory: MemoryRecord = load(json!({
@@ -84,7 +84,7 @@ fn conversation_scoped_records_keep_their_json() {
         MemoryScope::Conversation,
         "homes and scripts from before the split"
     );
-    assert_eq!(memory.task_id.as_deref(), Some("task-1"));
+    assert_eq!(memory.conversation_id.as_deref(), Some("task-1"));
     assert_eq!(memory.source, MemorySource::AutoExtracted);
 
     let input: SaveMemoryInput = load(json!({
@@ -97,16 +97,16 @@ fn conversation_scoped_records_keep_their_json() {
         "tags": ["style"],
         "source": "manual"
     }));
-    assert_eq!(input.task_id.as_deref(), Some("task-1"));
+    assert_eq!(input.conversation_id.as_deref(), Some("task-1"));
 
-    let turn: PreparedTaskTurn = load(json!({
+    let turn: PreparedConversationTurn = load(json!({
         "task_id": "task-1",
         "session_id": "session-1",
         "prompt": "Continue",
         "parts": [{ "kind": "text", "text": "Continue" }],
         "user_turn_index": 2
     }));
-    assert_eq!(turn.task_id.as_str(), "task-1");
+    assert_eq!(turn.conversation_id.as_str(), "task-1");
     assert_eq!(turn.parts.len(), 1);
 
     let report: ContextCompactionReport = load(json!({
@@ -122,6 +122,6 @@ fn conversation_scoped_records_keep_their_json() {
         "compacted_estimated_tokens": 400,
         "summary": "Earlier work"
     }));
-    assert_eq!(report.task_id.as_str(), "task-1");
+    assert_eq!(report.conversation_id.as_str(), "task-1");
     assert_eq!(report.compacted_session_id, "session-2");
 }

@@ -36,7 +36,7 @@ pub use agentkit_registry::{
 pub use artifact_policy::{
     ARTIFACT_DEFAULT_COMPAT_UNTIL, ARTIFACT_STATUS_AVAILABLE, ARTIFACT_STATUS_EXPIRED,
     ARTIFACT_STATUS_INACCESSIBLE, ARTIFACT_STATUS_PINNED, ArtifactPolicyDecision,
-    ArtifactRetentionPolicy, apply_retention_for_task, evaluate_artifact, pin_artifact_row,
+    ArtifactRetentionPolicy, apply_retention_for_conversation, evaluate_artifact, pin_artifact_row,
 };
 pub use db::{Db, DbError, Migration, open_owned_for_reading, open_read_only_connection};
 pub use legacy_import::{

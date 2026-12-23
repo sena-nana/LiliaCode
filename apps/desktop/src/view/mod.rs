@@ -179,19 +179,20 @@ pub fn compute_breadcrumb_items(store: Store<WorkbenchStore>) -> Vec<BreadcrumbI
     }
 
     let project_id = shell.active_project_id().get_untracked();
-    let task_id = shell.active_task_id().get_untracked();
+    let conversation_id = shell.active_conversation_id().get_untracked();
     let project_name = shell
         .projects()
         .get_untracked()
         .into_iter()
         .find(|row| row.id == project_id)
         .map(|row| row.name);
-    let is_archived = crate::store::task_read_only_reason_untracked(store, &task_id).is_some();
-    let task_title = shell
-        .tasks()
+    let is_archived =
+        crate::store::conversation_read_only_reason_untracked(store, &conversation_id).is_some();
+    let conversation_title = shell
+        .conversations()
         .get_untracked()
         .into_iter()
-        .find(|row| row.id == task_id)
+        .find(|row| row.id == conversation_id)
         .map(|row| {
             if is_archived {
                 format!("{}（已归档）", row.title)
@@ -200,13 +201,15 @@ pub fn compute_breadcrumb_items(store: Store<WorkbenchStore>) -> Vec<BreadcrumbI
             }
         });
 
-    match (project_name, task_title) {
-        (Some(project), Some(task)) => vec![
+    match (project_name, conversation_title) {
+        (Some(project), Some(conversation)) => vec![
             BreadcrumbItem::new(project).tone(BreadcrumbTone::Parent),
-            BreadcrumbItem::new(task).tone(BreadcrumbTone::Current),
+            BreadcrumbItem::new(conversation).tone(BreadcrumbTone::Current),
         ],
         (Some(project), None) => vec![BreadcrumbItem::new(project).tone(BreadcrumbTone::Current)],
-        (None, Some(task)) => vec![BreadcrumbItem::new(task).tone(BreadcrumbTone::Current)],
+        (None, Some(conversation)) => {
+            vec![BreadcrumbItem::new(conversation).tone(BreadcrumbTone::Current)]
+        }
         (None, None) => vec![BreadcrumbItem::new("新对话").tone(BreadcrumbTone::Current)],
     }
 }

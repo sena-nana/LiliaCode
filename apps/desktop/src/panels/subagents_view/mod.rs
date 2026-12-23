@@ -73,7 +73,7 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             .kind(ButtonKind::Subtle)
                             .size(ControlSize::Small),
                     )
-                    .disabled(move || shell.active_task_id().get().is_empty())
+                    .disabled(move || shell.active_conversation_id().get().is_empty())
                     .on_cx(|_, _: &Activate, cx| {
                         cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                             CodingMsg::ExportTrajectoryJsonl,

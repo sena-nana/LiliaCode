@@ -56,18 +56,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let project = Project::new(project_id.clone(), "Performance Project")?;
     runtime.product_store().create_project(project)?;
 
-    let task_id = ConversationId::new(TASK_ID)?;
-    let mut task = ProductConversation::new(task_id.clone(), project_id, "Performance Task")?;
-    task.created_at = 1_700_000_000_000;
-    task.updated_at = 1_700_000_000_000;
-    runtime.product_store().create_conversation(task)?;
+    let conversation_id = ConversationId::new(TASK_ID)?;
+    let mut conversation =
+        ProductConversation::new(conversation_id.clone(), project_id, "Performance Task")?;
+    conversation.created_at = 1_700_000_000_000;
+    conversation.updated_at = 1_700_000_000_000;
+    runtime.product_store().create_conversation(conversation)?;
 
     let profile_id = runtime.active_profile().profile_id.clone();
     runtime
         .product_store()
         .record_binding(AgentSessionBinding {
             binding_id: BindingId::new(BINDING_ID)?,
-            conversation_id: task_id.clone(),
+            conversation_id: conversation_id.clone(),
             agent_session: AgentSessionRef::new(SESSION_ID)?,
             profile_id: Some(profile_id.clone()),
             revision: ProductRevision::INITIAL,
@@ -146,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let reopened = LiliaHarnessRuntime::open_in_dir(&args.home, LiliaMode::Standard)?;
     let sessions_db = reopened.engine().persistence();
-    let trajectory = reopened.task_trajectory(&task_id)?;
+    let trajectory = reopened.conversation_trajectory(&conversation_id)?;
     if trajectory.total_events != args.events {
         return Err(format!(
             "expected {} trajectory events, found {}",

@@ -1,4 +1,4 @@
-//! The agent's own working checklist for a task, exposed as the `todo.write` tool.
+//! The agent's own working checklist for a conversation, exposed as the `todo.write` tool.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::HarnessError;
-use crate::engine::resolve_task_id_for_session;
+use crate::engine::resolve_conversation_id_for_session;
 
 pub const TODO_WRITE_TOOL_NAME: &str = "todo.write";
 pub const TODO_PLUGIN_ID: &str = "lilia.plugin.todo";
@@ -56,7 +56,7 @@ pub struct TodoItem {
     pub status: TodoStatus,
 }
 
-/// Current checklist per task, persisted so it survives restarts and context compaction.
+/// Current checklist per conversation, persisted so it survives restarts and context compaction.
 pub struct TodoStore {
     path: PathBuf,
     lists: RwLock<BTreeMap<String, Vec<TodoItem>>>,
@@ -76,17 +76,17 @@ impl TodoStore {
         })
     }
 
-    pub fn list(&self, task_id: &ConversationId) -> Vec<TodoItem> {
+    pub fn list(&self, conversation_id: &ConversationId) -> Vec<TodoItem> {
         self.lists
             .read()
             .ok()
-            .and_then(|guard| guard.get(task_id.as_str()).cloned())
+            .and_then(|guard| guard.get(conversation_id.as_str()).cloned())
             .unwrap_or_default()
     }
 
     pub fn replace(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         items: Vec<TodoItem>,
     ) -> Result<(), HarnessError> {
         let mut guard = self
@@ -94,9 +94,9 @@ impl TodoStore {
             .write()
             .map_err(|_| HarnessError::Runtime("todo list lock poisoned".into()))?;
         if items.is_empty() {
-            guard.remove(task_id.as_str());
+            guard.remove(conversation_id.as_str());
         } else {
-            guard.insert(task_id.as_str().to_owned(), items);
+            guard.insert(conversation_id.as_str().to_owned(), items);
         }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -106,8 +106,8 @@ impl TodoStore {
     }
 
     /// Reminder for the next turn while work on the list is unfinished.
-    pub(crate) fn unfinished_reminder(&self, task_id: &ConversationId) -> Option<String> {
-        let items = self.list(task_id);
+    pub(crate) fn unfinished_reminder(&self, conversation_id: &ConversationId) -> Option<String> {
+        let items = self.list(conversation_id);
         if items
             .iter()
             .all(|item| item.status == TodoStatus::Completed)
@@ -208,11 +208,11 @@ impl TodoRunner {
             })
             .filter(|item| !item.content.is_empty())
             .collect();
-        let task_id = request
+        let conversation_id = request
             .session_id
             .as_deref()
             .and_then(|session_id| {
-                resolve_task_id_for_session(
+                resolve_conversation_id_for_session(
                     self.product_store.as_deref(),
                     self.parent_sessions.as_ref(),
                     session_id,
@@ -226,7 +226,7 @@ impl TodoRunner {
             "in_progress": count(TodoStatus::InProgress),
         });
         self.store
-            .replace(&task_id, items)
+            .replace(&conversation_id, items)
             .map_err(|err| AgentError::new("todo.write_failed", err.to_string()))?;
         Ok(summary)
     }

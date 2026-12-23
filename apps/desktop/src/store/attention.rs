@@ -2,14 +2,14 @@ use lilia_harness::ConversationRunState;
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
 
 use super::{
-    ConversationStoreStoreFields, InteractionsStoreStoreFields, LiveStreamStoreStoreFields,
-    SessionStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields, TaskRow,
-    WorkbenchStore, WorkbenchStoreStoreFields,
+    ConversationRow, ConversationStoreStoreFields, InteractionsStoreStoreFields,
+    LiveStreamStoreStoreFields, SessionStoreStoreFields, SettingsStoreStoreFields,
+    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 
 /// What a session currently asks of the user, most urgent first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum TaskAttention {
+pub enum ConversationAttention {
     /// An approval, question, plan or MCP form is waiting for an answer.
     NeedsYou,
     Running,
@@ -22,19 +22,19 @@ pub enum TaskAttention {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AttentionRow {
-    pub task_id: String,
+    pub conversation_id: String,
     pub title: String,
-    pub attention: TaskAttention,
+    pub attention: ConversationAttention,
     pub detail: String,
 }
 
-fn pending_detail(store: Store<WorkbenchStore>, task_id: &str) -> Option<String> {
+fn pending_detail(store: Store<WorkbenchStore>, conversation_id: &str) -> Option<String> {
     let shell = store.shell();
     if let Some(row) = shell
         .global_pending_interactions()
         .get()
         .into_iter()
-        .find(|row| row.task_id == task_id)
+        .find(|row| row.conversation_id == conversation_id)
     {
         return Some(row.kind_label);
     }
@@ -44,11 +44,11 @@ fn pending_detail(store: Store<WorkbenchStore>, task_id: &str) -> Option<String>
         .subagent_approvals()
         .get()
         .iter()
-        .any(|row| row.task_id == task_id)
+        .any(|row| row.conversation_id == conversation_id)
     {
         return Some(String::from("待批准"));
     }
-    let is_active = shell.active_task_id().get() == task_id;
+    let is_active = shell.active_conversation_id().get() == conversation_id;
     let interactions = store.conversation().interactions();
     if is_active
         && (!interactions.approvals().is_empty()
@@ -62,70 +62,79 @@ fn pending_detail(store: Store<WorkbenchStore>, task_id: &str) -> Option<String>
         .mcp_elicitations()
         .get()
         .iter()
-        .any(|row| row.target_task_id == task_id || (row.target_task_id.is_empty() && is_active))
+        .any(|row| {
+            row.target_conversation_id == conversation_id
+                || (row.target_conversation_id.is_empty() && is_active)
+        })
         .then(|| String::from("待填写"))
 }
 
 fn attention_for(
     store: Store<WorkbenchStore>,
-    task_id: &str,
+    conversation_id: &str,
     run_state: ConversationRunState,
-) -> (TaskAttention, String) {
-    if let Some(detail) = pending_detail(store, task_id) {
-        return (TaskAttention::NeedsYou, detail);
+) -> (ConversationAttention, String) {
+    if let Some(detail) = pending_detail(store, conversation_id) {
+        return (ConversationAttention::NeedsYou, detail);
     }
     let live = store.conversation().live();
     if run_state == ConversationRunState::Running
         || live
-            .generating_task_ids()
+            .generating_conversation_ids()
             .get()
             .iter()
-            .any(|id| id == task_id)
+            .any(|id| id == conversation_id)
     {
-        return (TaskAttention::Running, String::from("运行中"));
+        return (ConversationAttention::Running, String::from("运行中"));
     }
-    if live.unread_task_ids().get().iter().any(|id| id == task_id) {
-        return (TaskAttention::Unread, String::from("有新回复"));
+    if live
+        .unread_conversation_ids()
+        .get()
+        .iter()
+        .any(|id| id == conversation_id)
+    {
+        return (ConversationAttention::Unread, String::from("有新回复"));
     }
     if matches!(
         run_state,
         ConversationRunState::WaitingUser | ConversationRunState::Failed
     ) {
-        return (TaskAttention::Stalled, String::from("已中断"));
+        return (ConversationAttention::Stalled, String::from("已中断"));
     }
-    (TaskAttention::Idle, String::new())
+    (ConversationAttention::Idle, String::new())
 }
 
 /// Tracked: re-evaluates when any signal that feeds the session's state changes.
-pub fn task_attention(
+pub fn conversation_attention(
     store: Store<WorkbenchStore>,
-    task_id: &str,
+    conversation_id: &str,
     run_state: ConversationRunState,
-) -> TaskAttention {
-    attention_for(store, task_id, run_state).0
+) -> ConversationAttention {
+    attention_for(store, conversation_id, run_state).0
 }
 
 /// Sessions other than the open one that wait for the user, are running, or have an unseen
 /// reply, most urgent first.
 pub fn background_attention_rows(store: Store<WorkbenchStore>) -> Vec<AttentionRow> {
     let shell = store.shell();
-    let active = shell.active_task_id().get();
-    let archived_tasks = shell.archived_task_ids().get();
+    let active = shell.active_conversation_id().get();
+    let archived_conversations = shell.archived_conversation_ids().get();
     let archived_projects = shell.archived_project_ids().get();
-    let mut tasks: Vec<TaskRow> = shell.tasks().get();
-    tasks.retain(|task| {
-        task.id != active
-            && !archived_tasks.contains(&task.id)
-            && !archived_projects.contains(&task.project_id)
+    let mut conversations: Vec<ConversationRow> = shell.conversations().get();
+    conversations.retain(|conversation| {
+        conversation.id != active
+            && !archived_conversations.contains(&conversation.id)
+            && !archived_projects.contains(&conversation.project_id)
     });
-    tasks.sort_by_key(|task| std::cmp::Reverse(task.updated_at_ms));
-    let mut rows: Vec<AttentionRow> = tasks
+    conversations.sort_by_key(|conversation| std::cmp::Reverse(conversation.updated_at_ms));
+    let mut rows: Vec<AttentionRow> = conversations
         .into_iter()
-        .filter_map(|task| {
-            let (attention, detail) = attention_for(store, &task.id, task.run_state);
-            (attention <= TaskAttention::Unread).then_some(AttentionRow {
-                task_id: task.id,
-                title: task.title,
+        .filter_map(|conversation| {
+            let (attention, detail) =
+                attention_for(store, &conversation.id, conversation.run_state);
+            (attention <= ConversationAttention::Unread).then_some(AttentionRow {
+                conversation_id: conversation.id,
+                title: conversation.title,
                 attention,
                 detail,
             })

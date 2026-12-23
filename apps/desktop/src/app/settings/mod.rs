@@ -705,8 +705,8 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
-            SettingsMsg::OpenAutomationRunTask(task_id) => {
-                self.open_automation_run_task_action(window_id, cx, &task_id)
+            SettingsMsg::OpenAutomationRunConversation(conversation_id) => {
+                self.open_automation_run_conversation_action(window_id, cx, &conversation_id)
             }
             SettingsMsg::EditPermissionRule(rule_id) => {
                 self.edit_permission_rule_action(window_id, cx, &rule_id)
@@ -1252,14 +1252,18 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<(), DesktopError> {
-        let active_task = lilia_harness::ConversationId::new(
-            store.shell().active_task_id().get_untracked().as_str(),
+        let active_conversation = lilia_harness::ConversationId::new(
+            store
+                .shell()
+                .active_conversation_id()
+                .get_untracked()
+                .as_str(),
         )
         .ok();
         let (introspection, prompt_inspection) = {
             let guard = self.harness_read();
             let introspection = guard.inspect_runtime().map_err(DesktopError::from)?;
-            let prompt_inspection = guard.inspect_prompt_assembly(active_task.as_ref());
+            let prompt_inspection = guard.inspect_prompt_assembly(active_conversation.as_ref());
             (introspection, prompt_inspection)
         };
         Self::apply_runtime_introspection(store, &introspection);
@@ -1360,12 +1364,12 @@ impl LiliaDesktopApp {
     ) {
         let settings = store.settings();
         let prev = settings.mcp_elicitations().get_untracked();
-        let running_task = {
-            let active = store.shell().active_task_id().get_untracked();
+        let running_conversation = {
+            let active = store.shell().active_conversation_id().get_untracked();
             let generating = store
                 .conversation()
                 .live()
-                .generating_task_ids()
+                .generating_conversation_ids()
                 .get_untracked();
             if !active.is_empty() && generating.iter().any(|id| id == &active) {
                 active
@@ -1381,9 +1385,9 @@ impl LiliaDesktopApp {
         for row in &mut elicitations {
             if let Some(existing) = prev.iter().find(|p| p.key == row.key) {
                 row.received_at_ms = existing.received_at_ms;
-                row.target_task_id = existing.target_task_id.clone();
-            } else if !running_task.is_empty() && row.target_task_id.is_empty() {
-                row.target_task_id = running_task.clone();
+                row.target_conversation_id = existing.target_conversation_id.clone();
+            } else if !running_conversation.is_empty() && row.target_conversation_id.is_empty() {
+                row.target_conversation_id = running_conversation.clone();
             }
             if row.received_at_ms > 0 && now_ms.saturating_sub(row.received_at_ms) >= 180_000 {
                 timed_out.push((row.server_name.clone(), row.request_id_json.clone()));
@@ -1433,18 +1437,18 @@ impl LiliaDesktopApp {
     }
 
     pub(super) fn sync_telemetry_extras(&self, store: Store<WorkbenchStore>) {
-        let task_id_str = store.shell().active_task_id().get_untracked();
-        let active_task_id = (!task_id_str.trim().is_empty())
-            .then(|| ConversationId::new(task_id_str).ok())
+        let conversation_id_str = store.shell().active_conversation_id().get_untracked();
+        let active_conversation_id = (!conversation_id_str.trim().is_empty())
+            .then(|| ConversationId::new(conversation_id_str).ok())
             .flatten();
-        let view = active_task_id
+        let view = active_conversation_id
             .as_ref()
-            .and_then(|tid| self.harness_read().task_trajectory(tid).ok());
+            .and_then(|tid| self.harness_read().conversation_trajectory(tid).ok());
         crate::app::workbench::apply_conversation_telemetry_to_store(store, view.as_ref());
         let snap = TelemetrySnapshot::from_view(view.as_ref());
         let prompt_inspection = self
             .harness_read()
-            .inspect_prompt_assembly(active_task_id.as_ref());
+            .inspect_prompt_assembly(active_conversation_id.as_ref());
         Self::apply_prompt_assembly_inspection(store, &prompt_inspection);
         let settings = store.settings();
         if settings.estimated_cost_label().get_untracked() != snap.estimated_cost_label {

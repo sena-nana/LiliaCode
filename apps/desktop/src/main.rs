@@ -123,7 +123,7 @@ where
                 if title.is_empty() {
                     return Err("--new-task title cannot be empty".to_string());
                 }
-                request.new_task_title = Some(title);
+                request.new_conversation_title = Some(title);
                 continue;
             }
             if let Some(value) = arg.strip_prefix("--new-task=") {
@@ -131,7 +131,7 @@ where
                 if title.is_empty() {
                     return Err("--new-task title cannot be empty".to_string());
                 }
-                request.new_task_title = Some(title);
+                request.new_conversation_title = Some(title);
                 continue;
             }
             if arg == "--prompt" {
@@ -273,9 +273,11 @@ fn main() -> Result<(), HostedRunError> {
         let trimmed = prompt.trim();
         if !trimmed.is_empty() {
             launch_request.prompt = Some(trimmed.to_owned());
-            if launch_request.new_task_title.is_none() && launch_request.project_path.is_none() {
+            if launch_request.new_conversation_title.is_none()
+                && launch_request.project_path.is_none()
+            {
                 let preview: String = trimmed.chars().take(36).collect();
-                launch_request.new_task_title = Some(preview);
+                launch_request.new_conversation_title = Some(preview);
             }
         }
     }
@@ -358,7 +360,7 @@ mod tests {
         assert!(matches!(first, HomeClaim::Primary(_)));
 
         let request = LaunchRequest {
-            new_task_title: Some("forwarded".to_string()),
+            new_conversation_title: Some("forwarded".to_string()),
             ..LaunchRequest::default()
         };
         assert!(matches!(
@@ -530,7 +532,7 @@ mod tests {
                 request: LaunchRequest {
                     project_path: Some(cwd.join("repo-a")),
                     mode: Some("code".to_string()),
-                    new_task_title: Some("Implement remote SSE".to_string()),
+                    new_conversation_title: Some("Implement remote SSE".to_string()),
                     import_legacy_path: Some(cwd.join("backup/lilia.db")),
                     prompt: None,
                 },
@@ -545,7 +547,7 @@ mod tests {
                 request: LaunchRequest {
                     project_path: Some(cwd.join("repo-open")),
                     mode: None,
-                    new_task_title: None,
+                    new_conversation_title: None,
                     import_legacy_path: None,
                     prompt: None,
                 },
@@ -571,7 +573,7 @@ mod tests {
                 request: LaunchRequest {
                     project_path: Some(cwd.join("-weird-dir")),
                     mode: Some("creator".to_string()),
-                    new_task_title: Some("Build plugin".to_string()),
+                    new_conversation_title: Some("Build plugin".to_string()),
                     import_legacy_path: Some(cwd.join("old.db")),
                     prompt: None,
                 },

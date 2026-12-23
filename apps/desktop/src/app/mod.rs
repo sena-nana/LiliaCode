@@ -81,7 +81,7 @@ pub enum DesktopError {
 
 struct ResolvedSelection {
     project_id: String,
-    task_id: String,
+    conversation_id: String,
     messages: Vec<AgentMessage>,
     trajectory_view: Option<LiliaTrajectoryView>,
     subagents: Vec<SubagentNode>,
@@ -138,7 +138,7 @@ pub struct WindowSession {
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
-pub(super) const NEW_TASK_DRAFT_KEY: &str = "__new__";
+pub(super) const NEW_CONVERSATION_DRAFT_KEY: &str = "__new__";
 const MIN_VALID_WINDOW_EXTENT: f32 = 100.0;
 pub(super) const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_PROMPT_HISTORY_ITEMS: usize = 100;
@@ -233,7 +233,7 @@ impl PendingStreamDelta {
 pub(crate) struct PersistedDraftsState {
     #[serde(default)]
     #[serde(rename = "task_drafts")]
-    pub task_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
+    pub conversation_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     #[serde(default)]
     pub queued_prompts: HashMap<String, Vec<QueuedPromptItem>>,
     #[serde(default)]
@@ -272,13 +272,13 @@ pub(super) fn compute_next_automation_wakeup_from_specs(
 }
 
 pub(in crate::app) enum PendingToastAction {
-    UndoArchiveTasks(Vec<crate::messages::ArchivedTaskUndoItem>),
+    UndoArchiveConversations(Vec<crate::messages::ArchivedConversationUndoItem>),
 }
 
 impl PendingToastAction {
     fn label(&self) -> &'static str {
         match self {
-            Self::UndoArchiveTasks(_) => "撤销",
+            Self::UndoArchiveConversations(_) => "撤销",
         }
     }
 }
@@ -310,7 +310,7 @@ pub(in crate::app) struct WindowUiState {
 
 pub(in crate::app) struct ComposerRuntimeState {
     pub(super) expanded_timeline_ids: HashSet<String>,
-    pub(super) steer_queued_task_ids: HashSet<String>,
+    pub(super) steer_queued_conversation_ids: HashSet<String>,
     /// Windows whose user just allowed the message next to another conversation.
     pub(super) parallel_accepted: BTreeSet<WindowId>,
     /// Conversations whose queue starts once nothing else works in the project directory.
@@ -319,7 +319,7 @@ pub(in crate::app) struct ComposerRuntimeState {
     pub(super) prompt_history: Vec<String>,
     pub(super) prompt_history_cursor: Option<usize>,
     pub(super) prompt_history_stash: String,
-    pub(super) active_task_checkpoints: Vec<crate::messages::TaskCheckpointInfo>,
+    pub(super) active_conversation_checkpoints: Vec<crate::messages::ConversationCheckpointInfo>,
     pub(super) pre_edit_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     /// Queued messages on their way to the agent, with the latest turn before them.
     pub(super) sent_from_queue: BTreeMap<String, (crate::store::QueuedPromptItem, Option<String>)>,
@@ -364,10 +364,10 @@ pub struct LiliaDesktopApp {
     latest_selection_req_seq: AtomicU64,
     next_markdown_texture_seq: AtomicU64,
     pending_window_initial_selection: HashMap<WindowId, (String, String)>,
-    dedicated_task_windows: HashMap<String, WindowId>,
+    dedicated_conversation_windows: HashMap<String, WindowId>,
     remote_bridge: Arc<std::sync::Mutex<Option<RemoteBridgeServer>>>,
     subagent_approvals: Arc<lilia_harness::SubagentApprovalQueue>,
-    watched_process_tasks: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    watched_process_conversations: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     tray: Option<tray::SystemTray>,
     keep_awake_guard: Option<lilia_platform::power::KeepAwakeGuard>,
     persistence: persistence::AppPersistence,
@@ -402,11 +402,12 @@ impl LiliaDesktopApp {
 
     pub fn from_harness(mut harness: LiliaHarnessRuntime) -> Result<Self, DesktopError> {
         // Drafts and attachments of a conversation that cannot be read right now must stay.
-        let existing_task_ids = harness
+        let existing_conversation_ids = harness
             .product_store()
             .conversation_ids()
             .map_err(HarnessError::from)?;
-        let valid_task_ids: HashSet<String> = existing_task_ids.iter().cloned().collect();
+        let valid_conversation_ids: HashSet<String> =
+            existing_conversation_ids.iter().cloned().collect();
         let home = harness.paths().home().to_path_buf();
         let theme_preference = read_theme_preference_from_home(&home);
         let appearance = theme_preference.resolve(None);
@@ -414,7 +415,7 @@ impl LiliaDesktopApp {
         let layout_prefs = read_workspace_layout_prefs_from_home(&home);
         let mut persisted_drafts = read_drafts_from_home(&home);
         let (drafts_mutated, removed_draft_paths) =
-            prune_orphaned_drafts_state(&valid_task_ids, &mut persisted_drafts);
+            prune_orphaned_drafts_state(&valid_conversation_ids, &mut persisted_drafts);
         if drafts_mutated {
             let _ = write_drafts_to_home(&home, &persisted_drafts);
         }
@@ -483,10 +484,10 @@ impl LiliaDesktopApp {
                         Err(poisoned) => poisoned.into_inner(),
                     };
                     let mut collected = Vec::new();
-                    for id in existing_task_ids {
+                    for id in existing_conversation_ids {
                         match ConversationId::new(id.as_str())
                             .map_err(HarnessError::from)
-                            .and_then(|id| guard.task_messages(&id))
+                            .and_then(|id| guard.conversation_messages(&id))
                         {
                             Ok(messages) => collected.extend(messages),
                             Err(err) => {
@@ -518,10 +519,10 @@ impl LiliaDesktopApp {
             latest_selection_req_seq: AtomicU64::new(0),
             next_markdown_texture_seq: AtomicU64::new(1),
             pending_window_initial_selection: HashMap::new(),
-            dedicated_task_windows: HashMap::new(),
+            dedicated_conversation_windows: HashMap::new(),
             remote_bridge: Arc::new(std::sync::Mutex::new(remote_bridge)),
             subagent_approvals,
-            watched_process_tasks: Arc::default(),
+            watched_process_conversations: Arc::default(),
             tray: None,
             keep_awake_guard: None,
             persistence,
@@ -552,14 +553,14 @@ impl LiliaDesktopApp {
             },
             composer: ComposerRuntimeState {
                 expanded_timeline_ids: HashSet::new(),
-                steer_queued_task_ids: HashSet::new(),
+                steer_queued_conversation_ids: HashSet::new(),
                 parallel_accepted: BTreeSet::new(),
                 waiting_for_directory: BTreeMap::new(),
                 next_queued_prompt_seq: AtomicU64::new(max_queue_seq + 1),
                 prompt_history: Vec::new(),
                 prompt_history_cursor: None,
                 prompt_history_stash: String::new(),
-                active_task_checkpoints: Vec::new(),
+                active_conversation_checkpoints: Vec::new(),
                 pre_edit_drafts: HashMap::new(),
                 sent_from_queue: BTreeMap::new(),
                 submitted_drafts: BTreeMap::new(),
@@ -721,7 +722,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let workspace_id = active_workspace_id(store);
-        let active_task = store.shell().active_task_id().get_untracked();
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
         let _ = self.sync_workspace_tree_for_project(window_id, Some(context), true);
         let dispatch_ctx = context.clone();
         let harness = self.harness_arc();
@@ -790,7 +791,7 @@ impl LiliaDesktopApp {
                     crate::messages::ConversationMsg::GlobalUsageLoaded(Box::new(overview)).into(),
                 );
             }
-            let _ = active_task;
+            let _ = active_conversation;
         });
     }
 
@@ -816,17 +817,21 @@ impl LiliaDesktopApp {
     }
 
     pub(super) fn active_draft_key(&self) -> &str {
-        let active_task = &self.persistence.layout_prefs().active_task_id;
-        if active_task.is_empty() {
-            NEW_TASK_DRAFT_KEY
+        let active_conversation = &self.persistence.layout_prefs().active_conversation_id;
+        if active_conversation.is_empty() {
+            NEW_CONVERSATION_DRAFT_KEY
         } else {
-            active_task.as_str()
+            active_conversation.as_str()
         }
     }
 
     pub(super) fn is_editing_active_user_turn(&self) -> bool {
-        let active_task = &self.persistence.layout_prefs().active_task_id;
-        !active_task.is_empty() && self.composer.pre_edit_drafts.contains_key(active_task)
+        let active_conversation = &self.persistence.layout_prefs().active_conversation_id;
+        !active_conversation.is_empty()
+            && self
+                .composer
+                .pre_edit_drafts
+                .contains_key(active_conversation)
     }
 
     pub(super) fn set_active_draft_prompt(
@@ -851,7 +856,7 @@ impl LiliaDesktopApp {
         }
         if !self.is_editing_active_user_turn() {
             let key = self.active_draft_key().to_owned();
-            self.persistence.set_task_draft_prompt(&key, prompt);
+            self.persistence.set_conversation_draft_prompt(&key, prompt);
         }
     }
 
@@ -878,7 +883,7 @@ impl LiliaDesktopApp {
         if !self.is_editing_active_user_turn() {
             let key = self.active_draft_key().to_owned();
             self.persistence
-                .set_task_draft_attachments(&key, attachments);
+                .set_conversation_draft_attachments(&key, attachments);
         }
     }
 
@@ -926,7 +931,7 @@ impl LiliaDesktopApp {
         }
         if !self.is_editing_active_user_turn() {
             let key = self.active_draft_key().to_owned();
-            self.persistence.remove_task_draft(&key);
+            self.persistence.remove_conversation_draft(&key);
         }
     }
 
@@ -959,17 +964,17 @@ impl LiliaDesktopApp {
             self.persistence
                 .sync_initial_layout_prefs(&initial_state, browser_allow_localhost);
         }
-        if !initial_state.shell.active_task_id.is_empty()
-            && let Ok(parsed_task) =
-                lilia_harness::ConversationId::new(&initial_state.shell.active_task_id)
+        if !initial_state.shell.active_conversation_id.is_empty()
+            && let Ok(parsed_conversation) =
+                lilia_harness::ConversationId::new(&initial_state.shell.active_conversation_id)
         {
             let checkpoints = {
                 let guard = self.harness_read();
-                workbench::load_task_checkpoints(&guard, &parsed_task)
+                workbench::load_conversation_checkpoints(&guard, &parsed_conversation)
             };
-            self.composer.active_task_checkpoints = checkpoints;
+            self.composer.active_conversation_checkpoints = checkpoints;
         } else {
-            self.composer.active_task_checkpoints.clear();
+            self.composer.active_conversation_checkpoints.clear();
         }
         let initial_toast = initial_state.shell.toast_visible.then(|| {
             (
@@ -1116,10 +1121,10 @@ impl LiliaDesktopApp {
             })?;
             if let Some(action) = pending.action {
                 match action {
-                    PendingToastAction::UndoArchiveTasks(items) => {
+                    PendingToastAction::UndoArchiveConversations(items) => {
                         cx.on(entity, move |_, _: &ToastAction, view_cx| {
                             view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                ShellMsg::UndoArchiveTasks {
+                                ShellMsg::UndoArchiveConversations {
                                     toast_id,
                                     items: items.clone(),
                                 },
@@ -1246,8 +1251,8 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         action: PendingConfirmAction,
     ) -> Result<(), DesktopError> {
-        if let PendingConfirmAction::DeleteTask(task_id) = &action
-            && self.worktree_needs_check(task_id)
+        if let PendingConfirmAction::DeleteConversation(conversation_id) = &action
+            && self.worktree_needs_check(conversation_id)
         {
             let _ = self.close_sidebar_context_menu(window_id, cx);
             return self.handle_workplace_message(
@@ -1255,7 +1260,7 @@ impl LiliaDesktopApp {
                 cx,
                 None,
                 WorkplaceMsg::EndWorktree {
-                    task_id: task_id.clone(),
+                    conversation_id: conversation_id.clone(),
                     end: WorktreeEnd::Delete,
                 },
             );
@@ -1325,14 +1330,14 @@ impl LiliaDesktopApp {
             PendingConfirmAction::DeleteProject(id) => {
                 self.delete_project(window_id, cx, &id)?;
             }
-            PendingConfirmAction::ArchiveAllProjectTasks(id) => {
-                self.archive_all_project_tasks(window_id, cx, &id)?;
+            PendingConfirmAction::ArchiveAllProjectConversations(id) => {
+                self.archive_all_project_conversations(window_id, cx, &id)?;
             }
-            PendingConfirmAction::ArchiveRunningTask(id) => {
-                self.archive_task_immediately(window_id, cx, &id)?;
+            PendingConfirmAction::ArchiveRunningConversation(id) => {
+                self.archive_conversation_immediately(window_id, cx, &id)?;
             }
-            PendingConfirmAction::DeleteTask(id) => {
-                self.delete_task(window_id, cx, &id)?;
+            PendingConfirmAction::DeleteConversation(id) => {
+                self.delete_conversation(window_id, cx, &id)?;
             }
             PendingConfirmAction::GitDiscardFile(_)
             | PendingConfirmAction::GitRevertHunk { .. }
@@ -1415,9 +1420,11 @@ impl LiliaDesktopApp {
                     CodingMsg::CleanupSubagentWorktree(id),
                 )?;
             }
-            PendingConfirmAction::EndWorktree { task_id, end, left } => {
-                self.end_worktree(window_id, cx, &task_id, end, left)?
-            }
+            PendingConfirmAction::EndWorktree {
+                conversation_id,
+                end,
+                left,
+            } => self.end_worktree(window_id, cx, &conversation_id, end, left)?,
             PendingConfirmAction::DeleteUserPlugin(id) => {
                 let ctx = self.dispatch_context_for(window_id, None);
                 self.handle_settings_message(
@@ -1443,7 +1450,7 @@ impl LiliaDesktopApp {
             !store
                 .conversation()
                 .live()
-                .generating_task_ids()
+                .generating_conversation_ids()
                 .get_untracked()
                 .is_empty()
                 || store.tools().files().selected_file_dirty().get_untracked()
@@ -1702,11 +1709,11 @@ pub(crate) fn read_drafts_from_home(home: &Path) -> PersistedDraftsState {
         .ok()
         .and_then(|raw| serde_json::from_str::<PersistedDraftsState>(&raw).ok())
         .unwrap_or_default();
-    for (_, atts) in state.task_drafts.values_mut() {
+    for (_, atts) in state.conversation_drafts.values_mut() {
         atts.retain(|att| !att.stored_path.is_empty() && Path::new(&att.stored_path).is_file());
     }
     state
-        .task_drafts
+        .conversation_drafts
         .retain(|_, (prompt, atts)| !prompt.is_empty() || !atts.is_empty());
     for queue in state.queued_prompts.values_mut() {
         for item in queue.iter_mut() {
@@ -1820,24 +1827,28 @@ impl HistoryAttachmentRefs {
 }
 
 pub(crate) fn prune_orphaned_drafts_state(
-    valid_task_ids: &HashSet<String>,
+    valid_conversation_ids: &HashSet<String>,
     state: &mut PersistedDraftsState,
 ) -> (bool, Vec<String>) {
     let mut removed_paths = Vec::new();
     let mut mutated = false;
-    state.task_drafts.retain(|task_id, (_, atts)| {
-        if task_id == NEW_TASK_DRAFT_KEY || valid_task_ids.contains(task_id) {
-            true
-        } else {
-            mutated = true;
-            for att in atts.iter() {
-                removed_paths.push(att.stored_path.clone());
+    state
+        .conversation_drafts
+        .retain(|conversation_id, (_, atts)| {
+            if conversation_id == NEW_CONVERSATION_DRAFT_KEY
+                || valid_conversation_ids.contains(conversation_id)
+            {
+                true
+            } else {
+                mutated = true;
+                for att in atts.iter() {
+                    removed_paths.push(att.stored_path.clone());
+                }
+                false
             }
-            false
-        }
-    });
-    state.queued_prompts.retain(|task_id, queue| {
-        if valid_task_ids.contains(task_id) {
+        });
+    state.queued_prompts.retain(|conversation_id, queue| {
+        if valid_conversation_ids.contains(conversation_id) {
             true
         } else {
             mutated = true;
@@ -1852,7 +1863,7 @@ pub(crate) fn prune_orphaned_drafts_state(
     let comments = state.review_comments.len();
     state
         .review_comments
-        .retain(|task_id, _| valid_task_ids.contains(task_id));
+        .retain(|conversation_id, _| valid_conversation_ids.contains(conversation_id));
     mutated |= state.review_comments.len() != comments;
     (mutated, removed_paths)
 }
@@ -1867,7 +1878,7 @@ pub(crate) fn cleanup_orphaned_attachment_files<F>(
     F: Fn(&str) -> bool,
 {
     let still_referenced: HashSet<String> = state
-        .task_drafts
+        .conversation_drafts
         .values()
         .flat_map(|(_, atts)| atts.iter().map(|a| a.stored_path.clone()))
         .chain(state.queued_prompts.values().flat_map(|q| {
@@ -2037,7 +2048,7 @@ impl ApplicationState for LiliaDesktopApp {
         self.windows.remove(&id);
         self.tasks.close_window(id);
         self.pending_window_initial_selection.remove(&id);
-        self.dedicated_task_windows
+        self.dedicated_conversation_windows
             .retain(|_, win_id| *win_id != id);
         self.media.host_textures.remove(&id);
         self.forget_browser_texture_window(id);
@@ -2572,7 +2583,7 @@ impl ApplicationState for LiliaDesktopApp {
                     return;
                 }
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                let hits = workbench::search_messages_across_tasks(&guard, &trimmed);
+                let hits = workbench::search_messages_across_conversations(&guard, &trimmed);
                 drop(guard);
                 if seq_ref.load(Ordering::Acquire) == expected_seq {
                     dispatch_ctx.dispatch(
@@ -2812,17 +2823,17 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             ),
             String::from("删除工作区"),
         ),
-        PendingConfirmAction::ArchiveAllProjectTasks(_) => (
+        PendingConfirmAction::ArchiveAllProjectConversations(_) => (
             String::from("归档全部对话"),
             String::from("确定将该工作区下的全部活跃对话移入归档吗？"),
             String::from("归档全部"),
         ),
-        PendingConfirmAction::ArchiveRunningTask(_) => (
+        PendingConfirmAction::ArchiveRunningConversation(_) => (
             String::from("归档运行中的对话"),
             String::from("该对话正在运行中，确定要将其归档吗？"),
             String::from("仍要归档"),
         ),
-        PendingConfirmAction::DeleteTask(_) => (
+        PendingConfirmAction::DeleteConversation(_) => (
             String::from("删除会话"),
             String::from("确定删除该会话及历史轨迹吗？此操作不可撤销。"),
             String::from("删除会话"),

@@ -265,13 +265,13 @@ impl LiliaDesktopApp {
         store: Store<WorkbenchStore>,
     ) -> Result<BrowserScope, DesktopError> {
         let pid_raw = store.shell().active_project_id().get_untracked();
-        let tid_raw = store.shell().active_task_id().get_untracked();
+        let tid_raw = store.shell().active_conversation_id().get_untracked();
         let project_id = if !pid_raw.is_empty() {
             ProjectId::new(pid_raw).map_err(HarnessError::from)?
         } else {
             ProjectId::new("browser-workspace").map_err(HarnessError::from)?
         };
-        let task_id = if !tid_raw.is_empty() {
+        let conversation_id = if !tid_raw.is_empty() {
             ConversationId::new(tid_raw).map_err(HarnessError::from)?
         } else {
             ConversationId::new("browser-session").map_err(HarnessError::from)?
@@ -279,7 +279,7 @@ impl LiliaDesktopApp {
         let seq = self.next_browser_tab_seq.fetch_add(1, Ordering::Relaxed);
         Ok(BrowserScope {
             project_id,
-            task_id,
+            conversation_id,
             tab_id: format!("tab-{seq}"),
         })
     }
@@ -385,7 +385,7 @@ impl LiliaDesktopApp {
                 format!(
                     "{}:{}:{}",
                     s.project_id.as_str(),
-                    s.task_id.as_str(),
+                    s.conversation_id.as_str(),
                     s.tab_id
                 )
             })
@@ -526,11 +526,11 @@ impl LiliaDesktopApp {
             }
             if let (Ok(pid), Ok(tid)) = (
                 ProjectId::new(&tab.project_id),
-                ConversationId::new(&tab.task_id),
+                ConversationId::new(&tab.conversation_id),
             ) {
                 let scope = BrowserScope {
                     project_id: pid,
-                    task_id: tid,
+                    conversation_id: tid,
                     tab_id: tab.tab_id.clone(),
                 };
                 let excerpt = self
@@ -785,14 +785,14 @@ impl LiliaDesktopApp {
             .iter()
             .find(|t| t.key == active_key)
             .or_else(|| tabs.first())
-            && let (Ok(project_id), Ok(task_id)) = (
+            && let (Ok(project_id), Ok(conversation_id)) = (
                 ProjectId::new(&tab.project_id),
-                ConversationId::new(&tab.task_id),
+                ConversationId::new(&tab.conversation_id),
             )
         {
             return Ok(BrowserScope {
                 project_id,
-                task_id,
+                conversation_id,
                 tab_id: tab.tab_id.clone(),
             });
         }
@@ -1087,10 +1087,10 @@ impl LiliaDesktopApp {
             .find(|t| t.key == active_key)
             .or_else(|| tabs.first())?;
         let project_id = ProjectId::new(&tab.project_id).ok()?;
-        let task_id = ConversationId::new(&tab.task_id).ok()?;
+        let conversation_id = ConversationId::new(&tab.conversation_id).ok()?;
         Some(BrowserScope {
             project_id,
-            task_id,
+            conversation_id,
             tab_id: tab.tab_id.clone(),
         })
     }
@@ -1470,7 +1470,7 @@ impl LiliaDesktopApp {
                 let seq = self.next_browser_tab_seq.fetch_add(1, Ordering::Relaxed);
                 let target_scope = BrowserScope {
                     project_id: req.scope.project_id.clone(),
-                    task_id: req.scope.task_id.clone(),
+                    conversation_id: req.scope.conversation_id.clone(),
                     tab_id: format!("popup-{seq}"),
                 };
                 BrowserHostDecision::NewWindow { target_scope }
@@ -1650,7 +1650,7 @@ impl LiliaDesktopApp {
         let tab_key = format!(
             "{}:{}:{}",
             scope.project_id.as_str(),
-            scope.task_id.as_str(),
+            scope.conversation_id.as_str(),
             scope.tab_id
         );
         let slot = browser_texture_slot_for_tab(&tab_key);
@@ -1736,12 +1736,12 @@ impl LiliaDesktopApp {
         if let Some(tab) = tabs.iter().find(|t| t.key == active_key)
             && let (Ok(pid), Ok(tid)) = (
                 ProjectId::new(&tab.project_id),
-                ConversationId::new(&tab.task_id),
+                ConversationId::new(&tab.conversation_id),
             )
         {
             let scope = BrowserScope {
                 project_id: pid,
-                task_id: tid,
+                conversation_id: tid,
                 tab_id: tab.tab_id.clone(),
             };
             self.sync_browser_logs_for_scope(store, &scope);

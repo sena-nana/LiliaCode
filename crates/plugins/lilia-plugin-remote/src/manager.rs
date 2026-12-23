@@ -304,14 +304,14 @@ impl RemoteControlManager {
     pub fn publish_event(
         &self,
         event_type: impl Into<String>,
-        task_id: Option<String>,
+        conversation_id: Option<String>,
         session_id: Option<String>,
         payload: Value,
     ) -> RemoteBridgeEvent {
         let event = RemoteBridgeEvent {
             id: self.next_event_id.fetch_add(1, Ordering::Relaxed),
             event_type: event_type.into(),
-            task_id,
+            conversation_id,
             session_id,
             timestamp_unix_ms: now_unix_ms(),
             payload,

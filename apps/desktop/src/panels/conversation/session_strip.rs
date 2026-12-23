@@ -260,7 +260,9 @@ pub(super) fn build_subagent_approvals(store: Store<WorkbenchStore>) -> impl Int
                 card
             });
             widget(Stack::column(0.0).min_width(LengthSpec::Px(0.0)))
-                .visible(move || row.task_id().get() == shell.active_task_id().get())
+                .visible(move || {
+                    row.conversation_id().get() == shell.active_conversation_id().get()
+                })
                 .children(card)
         })
         .container(widget(

@@ -1,9 +1,9 @@
 use lilia_harness::{LiliaHarnessRuntime, LiliaMode};
-use liliacode_host::actions::ACTION_NEW_TASK;
+use liliacode_host::actions::ACTION_NEW_CONVERSATION;
 use liliacode_host::app::LiliaDesktopApp;
 use liliacode_host::messages::{DesktopMessage, ShellMsg};
 use liliacode_host::store::{
-    ProjectRow, ShellStoreStoreFields, TaskRow, WorkbenchStore, WorkbenchStoreStoreFields,
+    ConversationRow, ProjectRow, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
     WorkbenchTab,
 };
 use liliacode_host::target_ids;
@@ -29,7 +29,7 @@ fn sample_store(sidebar_visible: bool, sidebar_width_px: u32, tab: WorkbenchTab)
         name: String::from("LiliaCode"),
         workspace_path: String::from("D:/LiliaCode"),
     }];
-    store.shell.tasks = vec![TaskRow {
+    store.shell.conversations = vec![ConversationRow {
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("将顶部面包屑改成对话左对齐并利用左上角空间展示补偿按钮与完整长标题"),
@@ -37,7 +37,7 @@ fn sample_store(sidebar_visible: bool, sidebar_width_px: u32, tab: WorkbenchTab)
         updated_at_ms: 1_700_000_000_000,
     }];
     store.shell.active_project_id = String::from("proj-1");
-    store.shell.active_task_id = String::from("task-1");
+    store.shell.active_conversation_id = String::from("task-1");
     store
 }
 
@@ -176,9 +176,9 @@ fn titlebar_expanded_sidebar_aligns_breadcrumb_with_primary_and_expands_dynamica
         assert!(
             handles
                 .targets
-                .mounted_node_id(world, target_ids::TITLEBAR_NEW_TASK)
+                .mounted_node_id(world, target_ids::TITLEBAR_NEW_CONVERSATION)
                 .is_none(),
-            "expanded sidebar must not mount TITLEBAR_NEW_TASK"
+            "expanded sidebar must not mount TITLEBAR_NEW_CONVERSATION"
         );
         assert!(
             handles
@@ -220,15 +220,15 @@ fn titlebar_collapsed_sidebar_shows_compensation_buttons_and_shifts_breadcrumb()
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
 
-    let (new_task_id, settings_id, breadcrumb_id) = {
+    let (new_conversation_id, settings_id, breadcrumb_id) = {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(!session.store.shell().sidebar_visible().get_untracked());
         let world = document.context().world();
 
-        let new_task_id = session
+        let new_conversation_id = session
             .targets
-            .mounted_node_id(world, target_ids::TITLEBAR_NEW_TASK)
-            .expect("collapsed conversation must mount TITLEBAR_NEW_TASK");
+            .mounted_node_id(world, target_ids::TITLEBAR_NEW_CONVERSATION)
+            .expect("collapsed conversation must mount TITLEBAR_NEW_CONVERSATION");
         let settings_id = session
             .targets
             .mounted_node_id(world, target_ids::TITLEBAR_SETTINGS)
@@ -241,7 +241,7 @@ fn titlebar_collapsed_sidebar_shows_compensation_buttons_and_shifts_breadcrumb()
             "conversation tab must not mount TITLEBAR_SETTINGS_BACK"
         );
 
-        let new_task_box = world.layout_box(new_task_id).expect("new task box");
+        let new_conversation_box = world.layout_box(new_conversation_id).expect("new task box");
         let settings_box = world.layout_box(settings_id).expect("settings box");
         let breadcrumb_id = session.breadcrumb.stable_id();
         let breadcrumb_box = world.layout_box(breadcrumb_id).expect("breadcrumb box");
@@ -252,16 +252,17 @@ fn titlebar_collapsed_sidebar_shows_compensation_buttons_and_shifts_breadcrumb()
         let more_panels_box = world.layout_box(more_panels_id).expect("more panels box");
 
         assert!(
-            new_task_box.y >= 0.0 && new_task_box.y + new_task_box.height <= TITLE_BAR_HEIGHT + 0.5,
-            "TITLEBAR_NEW_TASK must sit in titlebar: {new_task_box:?}"
+            new_conversation_box.y >= 0.0
+                && new_conversation_box.y + new_conversation_box.height <= TITLE_BAR_HEIGHT + 0.5,
+            "TITLEBAR_NEW_CONVERSATION must sit in titlebar: {new_conversation_box:?}"
         );
         assert!(
             settings_box.y >= 0.0 && settings_box.y + settings_box.height <= TITLE_BAR_HEIGHT + 0.5,
             "TITLEBAR_SETTINGS must sit in titlebar: {settings_box:?}"
         );
         assert!(
-            new_task_box.x + new_task_box.width <= settings_box.x + 0.5,
-            "TITLEBAR_NEW_TASK ({new_task_box:?}) must sit to the left of TITLEBAR_SETTINGS ({settings_box:?})"
+            new_conversation_box.x + new_conversation_box.width <= settings_box.x + 0.5,
+            "TITLEBAR_NEW_CONVERSATION ({new_conversation_box:?}) must sit to the left of TITLEBAR_SETTINGS ({settings_box:?})"
         );
         assert!(
             breadcrumb_box.x >= settings_box.x + settings_box.width + 4.0,
@@ -272,36 +273,40 @@ fn titlebar_collapsed_sidebar_shows_compensation_buttons_and_shifts_breadcrumb()
             "breadcrumb ({breadcrumb_box:?}) must not overlap trailing tools ({more_panels_box:?})"
         );
 
-        (new_task_id, settings_id, breadcrumb_id)
+        (new_conversation_id, settings_id, breadcrumb_id)
     };
 
-    // Activate TITLEBAR_NEW_TASK -> verify dispatched action & end-to-end task creation
+    // Activate TITLEBAR_NEW_CONVERSATION -> verify dispatched action & end-to-end conversation creation
     document
         .context_mut()
-        .activate_node(new_task_id)
-        .expect("activate TITLEBAR_NEW_TASK");
+        .activate_node(new_conversation_id)
+        .expect("activate TITLEBAR_NEW_CONVERSATION");
     let msgs = document.context_mut().take_program_messages();
-    let new_task_action = msgs
+    let new_conversation_action = msgs
         .into_iter()
         .filter_map(|boxed| boxed.downcast::<DesktopMessage>().ok())
         .find_map(|msg| match *msg {
             DesktopMessage::Shell(ShellMsg::DispatchAction(action))
-                if action.as_str() == ACTION_NEW_TASK =>
+                if action.as_str() == ACTION_NEW_CONVERSATION =>
             {
                 Some(action)
             }
             _ => None,
         })
-        .expect("activating TITLEBAR_NEW_TASK must dispatch ACTION_NEW_TASK");
+        .expect("activating TITLEBAR_NEW_CONVERSATION must dispatch ACTION_NEW_TASK");
 
-    app.dispatch_window_action(WindowId::PRIMARY, document.context_mut(), &new_task_action)
-        .expect("execute ACTION_NEW_TASK");
+    app.dispatch_window_action(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        &new_conversation_action,
+    )
+    .expect("execute ACTION_NEW_TASK");
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         assert!(
-            !session.store.shell().tasks().is_empty(),
+            !session.store.shell().conversations().is_empty(),
             "ACTION_NEW_TASK must create a task"
         );
         let items = document
@@ -345,9 +350,9 @@ fn titlebar_collapsed_sidebar_shows_compensation_buttons_and_shifts_breadcrumb()
         assert!(
             session
                 .targets
-                .mounted_node_id(world, target_ids::TITLEBAR_NEW_TASK)
+                .mounted_node_id(world, target_ids::TITLEBAR_NEW_CONVERSATION)
                 .is_none(),
-            "Settings tab must unmount TITLEBAR_NEW_TASK"
+            "Settings tab must unmount TITLEBAR_NEW_CONVERSATION"
         );
         assert!(
             session

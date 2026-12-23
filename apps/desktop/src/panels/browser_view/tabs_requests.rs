@@ -95,13 +95,13 @@ pub(super) fn build_tabs_section(store: Store<WorkbenchStore>) -> impl IntoView 
             .keyed(|tab| tab.key.clone())
             .each(move |tab| {
                 let project_id = tab.project_id().get_untracked();
-                let task_id = tab.task_id().get_untracked();
+                let conversation_id = tab.conversation_id().get_untracked();
                 let tab_id = tab.tab_id().get_untracked();
                 let tab_key = tab.key().get_untracked();
                 let active_check_key = tab_key;
                 let visible_tab_id = tab_id.clone();
                 let target_tab_id = tab_id.clone();
-                let scope = parse_scope(&project_id, &task_id, &tab_id);
+                let scope = parse_scope(&project_id, &conversation_id, &tab_id);
                 let takeover_scope = scope.clone();
                 let resume_scope = scope.clone();
                 let close_scope = scope;

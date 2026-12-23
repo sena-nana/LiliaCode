@@ -26,11 +26,14 @@ use crate::target_ids;
 impl Desk {
     fn start_new(&mut self) {
         let project = self.store().shell().active_project_id().get_untracked();
-        self.send(ShellMsg::NewTaskInProject(project));
+        self.send(ShellMsg::NewConversationInProject(project));
     }
 
     fn active(&self) -> String {
-        self.store().shell().active_task_id().get_untracked()
+        self.store()
+            .shell()
+            .active_conversation_id()
+            .get_untracked()
     }
 
     fn type_prompt(&mut self, prompt: &str) {
@@ -53,13 +56,13 @@ impl Desk {
         self.layout();
     }
 
-    fn allow_edits(&self, task: &str) {
+    fn allow_edits(&self, conversation: &str) {
         self.app
             .harness_arc()
             .read()
             .unwrap()
-            .set_task_lilia_permission_mode(
-                &ConversationId::new(task).unwrap(),
+            .set_conversation_lilia_permission_mode(
+                &ConversationId::new(conversation).unwrap(),
                 LiliaPermissionMode::Bypass,
             )
             .unwrap();
@@ -76,22 +79,22 @@ impl Desk {
         self.start_new();
         self.send(WorkplaceMsg::Choose { worktree: true });
         self.send(WorkplaceMsg::SetBranch(branch.to_owned()));
-        let task = self.active();
-        self.allow_edits(&task);
+        let conversation = self.active();
+        self.allow_edits(&conversation);
         write_next(adapter, path, content);
         self.submit("改一个文件");
         assert_eq!(self.kind(), Workplace::Worktree);
-        (task.clone(), self.worktree_of(&task))
+        (conversation.clone(), self.worktree_of(&conversation))
     }
 
-    fn worktree_of(&self, task: &str) -> PathBuf {
+    fn worktree_of(&self, conversation: &str) -> PathBuf {
         let harness = self.app.harness_arc();
         let harness = harness.read().unwrap();
         harness
             .conversation_worktrees()
             .unwrap()
             .into_iter()
-            .find(|(id, _)| id.as_str() == task)
+            .find(|(id, _)| id.as_str() == conversation)
             .map(|(_, worktree)| PathBuf::from(worktree.directory))
             .expect("a worktree")
     }
@@ -115,12 +118,12 @@ impl Desk {
         shell.confirm_message().get_untracked()
     }
 
-    fn set_running(&mut self, tasks: &[&str]) {
+    fn set_running(&mut self, conversations: &[&str]) {
         self.store()
             .conversation()
             .live()
-            .generating_task_ids()
-            .set(tasks.iter().map(|id| (*id).to_owned()).collect());
+            .generating_conversation_ids()
+            .set(conversations.iter().map(|id| (*id).to_owned()).collect());
         self.layout();
     }
 
@@ -159,7 +162,7 @@ fn a_conversation_works_in_its_worktree_until_it_is_merged_from_the_dialog() {
     let base = git(root, &["branch", "--show-current"]).trim().to_owned();
     let (mut desk, adapter) = open(home.path(), root);
 
-    let (task, worktree) =
+    let (conversation, worktree) =
         desk.worktree_conversation(&adapter, "git-entries", "src/a.rs", "changed\n");
     assert_eq!(
         std::fs::read_to_string(root.join("src/a.rs")).unwrap(),
@@ -174,9 +177,9 @@ fn a_conversation_works_in_its_worktree_until_it_is_merged_from_the_dialog() {
     assert!(
         desk.store()
             .shell()
-            .worktree_task_ids()
+            .worktree_conversation_ids()
             .get_untracked()
-            .contains(&task)
+            .contains(&conversation)
     );
 
     // Editing a file by hand stays in the worktree too.
@@ -214,7 +217,7 @@ fn a_conversation_works_in_its_worktree_until_it_is_merged_from_the_dialog() {
         "changed\n"
     );
     assert!(!worktree.exists());
-    assert_eq!(desk.active(), task);
+    assert_eq!(desk.active(), conversation);
     assert_eq!(desk.kind(), Workplace::PlannedWorktree);
     assert_eq!(tools.git().git_branch().get_untracked(), base);
 }
@@ -267,7 +270,8 @@ fn content_that_no_commit_has_keeps_the_worktree_unless_the_user_lets_it_go() {
     let root = repository.path();
     std::fs::write(root.join(".git/info/exclude"), "local/\n").unwrap();
     let (mut desk, adapter) = open(home.path(), root);
-    let (task, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    let (conversation, worktree) =
+        desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
     git(&worktree, &["commit", "-qam", "work"]);
     std::fs::create_dir(worktree.join("local")).unwrap();
     std::fs::write(worktree.join("local/notes.md"), "only here\n").unwrap();
@@ -280,7 +284,7 @@ fn content_that_no_commit_has_keeps_the_worktree_unless_the_user_lets_it_go() {
     assert!(worktree.join("local/notes.md").exists());
 
     desk.send(WorkplaceMsg::EndWorktree {
-        task_id: task,
+        conversation_id: conversation,
         end: WorktreeEnd::Remove,
     });
     assert!(desk.confirm_text().contains("local/"));
@@ -294,13 +298,14 @@ fn a_worktree_that_someone_renamed_is_continued_from_its_branch() {
     let repository = repository();
     let root = repository.path();
     let (mut desk, adapter) = open(home.path(), root);
-    let (task, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    let (conversation, worktree) =
+        desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
     git(&worktree, &["commit", "-qam", "work"]);
     let renamed = worktree.with_file_name("renamed");
     std::fs::rename(&worktree, &renamed).unwrap();
 
     desk.send(WorkplaceMsg::EndWorktree {
-        task_id: task.clone(),
+        conversation_id: conversation.clone(),
         end: WorktreeEnd::Remove,
     });
     assert!(desk.confirm_text().contains("无法检查"));
@@ -308,7 +313,7 @@ fn a_worktree_that_someone_renamed_is_continued_from_its_branch() {
     assert!(renamed.join("src/a.rs").exists());
     write_next(&adapter, "src/b.rs", "more\n");
     desk.submit("继续");
-    let next = desk.worktree_of(&task);
+    let next = desk.worktree_of(&conversation);
     assert_eq!(
         std::fs::read_to_string(next.join("src/a.rs")).unwrap(),
         "changed\n"
@@ -323,16 +328,17 @@ fn a_conversation_can_be_deleted_after_its_repository_moved() {
     let root = parent.path().join("project");
     std::fs::rename(repository.path(), &root).unwrap();
     let (mut desk, adapter) = open(home.path(), &root);
-    let (task, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    let (conversation, worktree) =
+        desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
     std::fs::rename(&root, parent.path().join("moved")).unwrap();
 
-    desk.send(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
-        task.clone(),
-    )));
+    desk.send(ShellMsg::RequestConfirm(
+        PendingConfirmAction::DeleteConversation(conversation.clone()),
+    ));
     assert!(desk.confirm_text().contains("原样保留"));
     desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
-    let tasks = desk.store().shell().tasks().get_untracked();
-    assert!(tasks.iter().all(|row| row.id != task));
+    let conversations = desk.store().shell().conversations().get_untracked();
+    assert!(conversations.iter().all(|row| row.id != conversation));
     assert_eq!(
         std::fs::read_to_string(worktree.join("src/a.rs")).unwrap(),
         "changed\n"
@@ -372,7 +378,7 @@ fn a_second_conversation_in_the_same_directory_is_asked_about_first() {
     assert!(composer.draft_prompt().get_untracked().is_empty());
     desk.set_running(&[]);
     desk.send(ConversationMsg::TurnFinished {
-        task_id: first.clone(),
+        conversation_id: first.clone(),
         status_note: None,
         error: None,
         cancelled: false,
@@ -386,10 +392,10 @@ fn a_second_conversation_in_the_same_directory_is_asked_about_first() {
     desk.submit("归档后发送");
     desk.click(target_ids::PARALLEL_WAIT);
     assert_eq!(adapter.requests().len(), asked + 2);
-    desk.send(ShellMsg::ToggleArchiveTask(first.clone()));
+    desk.send(ShellMsg::ToggleArchiveConversation(first.clone()));
     desk.send(ShellMsg::ConfirmPendingAction);
     assert_eq!(adapter.requests().len(), asked + 3);
-    desk.send(ShellMsg::ToggleArchiveTask(first.clone()));
+    desk.send(ShellMsg::ToggleArchiveConversation(first.clone()));
 
     desk.set_running(&[&first]);
     desk.start_new();
@@ -435,33 +441,39 @@ fn unfinished_work_is_never_dropped_without_saying_so() {
     let home = tempfile::tempdir().unwrap();
     let repository = repository();
     let (mut desk, adapter) = open(home.path(), repository.path());
-    let (task, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    let (conversation, worktree) =
+        desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
 
-    desk.send(ShellMsg::ToggleArchiveTask(task.clone()));
+    desk.send(ShellMsg::ToggleArchiveConversation(conversation.clone()));
     assert!(desk.confirm_text().contains("1 处未提交的改动"));
     desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
     let shell = desk.store().shell();
-    assert!(shell.archived_task_ids().get_untracked().contains(&task));
+    assert!(
+        shell
+            .archived_conversation_ids()
+            .get_untracked()
+            .contains(&conversation)
+    );
     assert!(worktree.exists());
 
-    desk.send(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
-        task.clone(),
-    )));
+    desk.send(ShellMsg::RequestConfirm(
+        PendingConfirmAction::DeleteConversation(conversation.clone()),
+    ));
     assert!(desk.confirm_text().contains("1 处未提交的改动"));
     desk.click(target_ids::CONFIRM_DIALOG_CANCEL);
     assert!(worktree.exists());
 
-    desk.set_running(&[&task]);
-    desk.send(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
-        task.clone(),
-    )));
+    desk.set_running(&[&conversation]);
+    desk.send(ShellMsg::RequestConfirm(
+        PendingConfirmAction::DeleteConversation(conversation.clone()),
+    ));
     assert!(!shell.confirm_open().get_untracked());
     desk.set_running(&[]);
 
     // An edit made while the question is open was not part of it.
-    desk.send(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
-        task.clone(),
-    )));
+    desk.send(ShellMsg::RequestConfirm(
+        PendingConfirmAction::DeleteConversation(conversation.clone()),
+    ));
     std::fs::write(worktree.join("late.txt"), "late\n").unwrap();
     desk.try_send(ShellMsg::ConfirmPendingAction)
         .expect_err("refused");
@@ -469,14 +481,14 @@ fn unfinished_work_is_never_dropped_without_saying_so() {
 
     std::fs::write(repository.path().join(".git/info/exclude"), ".env\n").unwrap();
     std::fs::write(worktree.join(".env"), "local\n").unwrap();
-    desk.send(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
-        task.clone(),
-    )));
+    desk.send(ShellMsg::RequestConfirm(
+        PendingConfirmAction::DeleteConversation(conversation.clone()),
+    ));
     assert!(desk.confirm_text().contains(".env"));
     desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
     assert!(!worktree.exists());
-    let tasks = shell.tasks().get_untracked();
-    assert!(tasks.iter().all(|row| row.id != task));
+    let conversations = shell.conversations().get_untracked();
+    assert!(conversations.iter().all(|row| row.id != conversation));
 }
 
 #[test]
@@ -486,7 +498,8 @@ fn terminals_and_settings_follow_the_worktree_across_a_restart() {
     let root = repository.path().canonicalize().unwrap();
     let (mut desk, adapter) = open(home.path(), &root);
     let plain = desk.conversation(&adapter, "plain", &[]);
-    let (task, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    let (conversation, worktree) =
+        desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
     let worktree = worktree.canonicalize().unwrap();
 
     let cwd = |desk: &Desk| {
@@ -508,12 +521,16 @@ fn terminals_and_settings_follow_the_worktree_across_a_restart() {
         .unwrap();
     assert_eq!(cwd(&desk), worktree);
     desk.app
-        .select_task(WindowId::PRIMARY, desk.document.context_mut(), &plain)
+        .select_conversation(WindowId::PRIMARY, desk.document.context_mut(), &plain)
         .unwrap();
     desk.send(TerminalBrowserMsg::PtyAutoSpawnIfNeeded);
     assert_eq!(cwd(&desk), root);
     desk.app
-        .select_task(WindowId::PRIMARY, desk.document.context_mut(), &task)
+        .select_conversation(
+            WindowId::PRIMARY,
+            desk.document.context_mut(),
+            &conversation,
+        )
         .unwrap();
     desk.send(TerminalBrowserMsg::PtyAutoSpawnIfNeeded);
     assert_eq!(cwd(&desk), worktree);
@@ -530,7 +547,11 @@ fn terminals_and_settings_follow_the_worktree_across_a_restart() {
 
     let (mut desk, _) = open(home.path(), &root);
     desk.app
-        .select_task(WindowId::PRIMARY, desk.document.context_mut(), &task)
+        .select_conversation(
+            WindowId::PRIMARY,
+            desk.document.context_mut(),
+            &conversation,
+        )
         .unwrap();
     desk.layout();
     assert_eq!(desk.kind(), Workplace::Worktree);
@@ -549,7 +570,7 @@ fn terminals_and_settings_follow_the_worktree_across_a_restart() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0].bytes > 0);
     desk.click(&format!(
-        "{}{task}",
+        "{}{conversation}",
         target_ids::SETTINGS_WORKTREE_REMOVE_PREFIX
     ));
     desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
@@ -568,7 +589,7 @@ fn places_and_the_merge_dialog_fit_in_both_themes() {
     desk.start_new();
     desk.submit("统一写入入口");
     let first = desk.active();
-    let (task, worktree) =
+    let (conversation, worktree) =
         desk.worktree_conversation(&adapter, "git-entries", "src/a.rs", "changed\n");
     let remote = tempfile::tempdir().unwrap();
     git(remote.path(), &["init", "-q", "--bare"]);
@@ -609,7 +630,11 @@ fn places_and_the_merge_dialog_fit_in_both_themes() {
         shot(&mut desk, "menu");
         desk.click(target_ids::STATUS_WORKPLACE);
         desk.app
-            .select_task(WindowId::PRIMARY, desk.document.context_mut(), &task)
+            .select_conversation(
+                WindowId::PRIMARY,
+                desk.document.context_mut(),
+                &conversation,
+            )
             .unwrap();
         desk.send(WorkplaceMsg::OpenMerge);
         shot(&mut desk, "merge-uncommitted");
@@ -623,7 +648,7 @@ fn places_and_the_merge_dialog_fit_in_both_themes() {
         desk.send(WorkplaceMsg::CloseMerge);
         git(&worktree, &["reset", "-q", "--soft", "HEAD~1"]);
         desk.send(WorkplaceMsg::EndWorktree {
-            task_id: task.clone(),
+            conversation_id: conversation.clone(),
             end: WorktreeEnd::Remove,
         });
         shot(&mut desk, "remove");

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct ChatContextUsage {
     #[serde(rename = "taskId")]
-    pub task_id: String,
+    pub conversation_id: String,
     pub backend: String,
     pub used_tokens: u64,
     pub limit_tokens: Option<u64>,
@@ -22,7 +22,7 @@ mod tests {
     #[test]
     fn context_usage_matches_the_frontend_wire_format() {
         let usage = ChatContextUsage {
-            task_id: "task-1".to_owned(),
+            conversation_id: "task-1".to_owned(),
             backend: "native-agentkit".to_owned(),
             used_tokens: 4_096,
             limit_tokens: Some(8_192),

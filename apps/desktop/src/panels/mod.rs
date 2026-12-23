@@ -33,13 +33,13 @@ use nana_ui::theme::{
     HAIRLINE, RadiusTier, SpacingStep, SquareSize, ThemeToken, TypeRole, space, type_scale,
 };
 
-use crate::store::TaskAttention;
+use crate::store::ConversationAttention;
 
 pub(crate) const CHAT_CONTENT_MAX_WIDTH: f32 = 760.0;
 /// Trailing mark of a session row: what it waits for, that it runs, or that it has news.
-pub(crate) fn attention_mark(attention: TaskAttention, detail: &str) -> AnyView {
+pub(crate) fn attention_mark(attention: ConversationAttention, detail: &str) -> AnyView {
     match attention {
-        TaskAttention::NeedsYou => {
+        ConversationAttention::NeedsYou => {
             let label = if detail.is_empty() {
                 "待处理"
             } else {
@@ -50,13 +50,13 @@ pub(crate) fn attention_mark(attention: TaskAttention, detail: &str) -> AnyView 
                 .compact(true)
                 .into_any()
         }
-        TaskAttention::Running => widget(
+        ConversationAttention::Running => widget(
             Spinner::new("正在运行")
                 .label_visible(false)
                 .size(type_scale::META),
         )
         .into_any(),
-        TaskAttention::Unread => {
+        ConversationAttention::Unread => {
             let dot = Stack::row(0.0)
                 .shrink(0.0)
                 .surface(SemanticColorRole::Accent)
@@ -67,7 +67,9 @@ pub(crate) fn attention_mark(attention: TaskAttention, detail: &str) -> AnyView 
             let style = dot.node_style().radius(RadiusTier::Full);
             widget(dot.style(style)).into_any()
         }
-        TaskAttention::Stalled | TaskAttention::Idle => widget(Stack::row(0.0)).into_any(),
+        ConversationAttention::Stalled | ConversationAttention::Idle => {
+            widget(Stack::row(0.0)).into_any()
+        }
     }
 }
 

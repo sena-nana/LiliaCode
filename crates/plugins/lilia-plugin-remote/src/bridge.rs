@@ -735,7 +735,7 @@ async fn handle_sse_events<S: AsyncRead + AsyncWrite + Unpin>(
 ) {
     let auth = req.auth_headers();
     let query_device_id = req.query.get("deviceId").cloned();
-    let task_filter = req
+    let conversation_filter = req
         .query
         .get("taskId")
         .map(|s| s.trim().to_string())
@@ -796,7 +796,7 @@ async fn handle_sse_events<S: AsyncRead + AsyncWrite + Unpin>(
     let mut highest_sent_id: u64 = last_event_id.unwrap_or(0);
     if let Some(after_id) = last_event_id {
         for missed in manager.events_since(after_id) {
-            if event_matches_task_filter(&missed, task_filter.as_deref()) {
+            if event_matches_conversation_filter(&missed, conversation_filter.as_deref()) {
                 let frame = format_sse_event_frame(&missed);
                 if stream.write_all(frame.as_bytes()).await.is_err() {
                     return;
@@ -851,7 +851,7 @@ async fn handle_sse_events<S: AsyncRead + AsyncWrite + Unpin>(
                         if ev.id <= highest_sent_id {
                             continue;
                         }
-                        if !event_matches_task_filter(&ev, task_filter.as_deref()) {
+                        if !event_matches_conversation_filter(&ev, conversation_filter.as_deref()) {
                             continue;
                         }
                         let frame = format_sse_event_frame(&ev);
@@ -886,11 +886,14 @@ async fn handle_sse_events<S: AsyncRead + AsyncWrite + Unpin>(
     let _ = write_half.shutdown().await;
 }
 
-fn event_matches_task_filter(event: &RemoteBridgeEvent, task_filter: Option<&str>) -> bool {
-    match (task_filter, event.task_id.as_deref()) {
+fn event_matches_conversation_filter(
+    event: &RemoteBridgeEvent,
+    conversation_filter: Option<&str>,
+) -> bool {
+    match (conversation_filter, event.conversation_id.as_deref()) {
         (None, _) => true,
         (Some(_), None) => true,
-        (Some(target), Some(ev_task)) => target == ev_task,
+        (Some(target), Some(ev_conversation)) => target == ev_conversation,
     }
 }
 

@@ -21,7 +21,7 @@ pub const MODE_CODE: &str = "lilia.workbench.mode.code";
 pub const MODE_MINIMAL: &str = "lilia.workbench.mode.minimal";
 pub const MODE_CREATOR: &str = "lilia.workbench.mode.creator";
 
-pub const TITLEBAR_NEW_TASK: &str = "lilia.workbench.titlebar.new-task";
+pub const TITLEBAR_NEW_CONVERSATION: &str = "lilia.workbench.titlebar.new-task";
 pub const TITLEBAR_SETTINGS: &str = "lilia.workbench.titlebar.settings";
 pub const TITLEBAR_SETTINGS_BACK: &str = "lilia.workbench.titlebar.settings-back";
 pub const TITLEBAR_MORE_PANELS: &str = "lilia.workbench.titlebar.more-panels";
@@ -34,34 +34,34 @@ pub const THEME_LIGHT: &str = "lilia.workbench.theme.light";
 pub const THEME_DARK: &str = "lilia.workbench.theme.dark";
 pub const THEME_TOGGLE: &str = "lilia.workbench.theme.toggle";
 
-pub const NEW_TASK: &str = "lilia.workbench.new-task";
+pub const NEW_CONVERSATION: &str = "lilia.workbench.new-task";
 pub const SIDEBAR_SEARCH_TOGGLE: &str = "lilia.workbench.sidebar.search-toggle";
 pub const SIDEBAR_SEARCH: &str = "lilia.workbench.sidebar.search";
 pub const SIDEBAR_SORT_TOGGLE: &str = "lilia.workbench.sidebar.sort-toggle";
 pub const SIDEBAR_CONTEXT_MENU: &str = "lilia.workbench.sidebar.context-menu";
 pub const SIDEBAR_CONTEXT_MENU_BACK: &str = "lilia.workbench.sidebar.context-menu.back";
 pub const PROJECT_PREFIX: &str = "lilia.project.";
-pub const PROJECT_NEW_TASK_PREFIX: &str = "lilia.project.new-task.";
+pub const PROJECT_NEW_CONVERSATION_PREFIX: &str = "lilia.project.new-task.";
 pub const PROJECT_MENU_PREFIX: &str = "lilia.project.menu.";
-pub const PROJECT_MENU_NEW_TASK_PREFIX: &str = "lilia.project.menu-new-task.";
+pub const PROJECT_MENU_NEW_CONVERSATION_PREFIX: &str = "lilia.project.menu-new-task.";
 pub const PROJECT_SETTINGS_PREFIX: &str = "lilia.project.settings.";
 pub const PROJECT_OPEN_DIR_PREFIX: &str = "lilia.project.open-dir.";
 pub const PROJECT_ARCHIVE_ALL_PREFIX: &str = "lilia.project.archive-all.";
 pub const PROJECT_RENAME_PREFIX: &str = "lilia.project.rename.";
 pub const PROJECT_DELETE_PREFIX: &str = "lilia.project.delete.";
-pub const TASK_PREFIX: &str = "lilia.task.";
-pub const TASK_MENU_PREFIX: &str = "lilia.task.menu.";
-pub const TASK_PIN_PREFIX: &str = "lilia.task.pin.";
-pub const TASK_FORK_PREFIX: &str = "lilia.task.fork.";
-pub const TASK_COPY_ID_PREFIX: &str = "lilia.task.copy-id.";
-pub const TASK_CONTINUE_WORKSPACE_PREFIX: &str = "lilia.task.continue-workspace.";
-pub const TASK_OPEN_WINDOW_PREFIX: &str = "lilia.task.open-window.";
-pub const TASK_ARCHIVE_PREFIX: &str = "lilia.task.archive.";
-pub const TASK_QUICK_ARCHIVE_PREFIX: &str = "lilia.task.quick-archive.";
-pub const TASK_RENAME_PREFIX: &str = "lilia.task.rename.";
-pub const TASK_DELETE_PREFIX: &str = "lilia.task.delete.";
-pub const TASK_UNREAD_DOT_PREFIX: &str = "lilia.task.unread.";
-pub const TASK_STOP_PREFIX: &str = "lilia.task.stop.";
+pub const CONVERSATION_PREFIX: &str = "lilia.task.";
+pub const CONVERSATION_MENU_PREFIX: &str = "lilia.task.menu.";
+pub const CONVERSATION_PIN_PREFIX: &str = "lilia.task.pin.";
+pub const CONVERSATION_FORK_PREFIX: &str = "lilia.task.fork.";
+pub const CONVERSATION_COPY_ID_PREFIX: &str = "lilia.task.copy-id.";
+pub const CONVERSATION_CONTINUE_WORKSPACE_PREFIX: &str = "lilia.task.continue-workspace.";
+pub const CONVERSATION_OPEN_WINDOW_PREFIX: &str = "lilia.task.open-window.";
+pub const CONVERSATION_ARCHIVE_PREFIX: &str = "lilia.task.archive.";
+pub const CONVERSATION_QUICK_ARCHIVE_PREFIX: &str = "lilia.task.quick-archive.";
+pub const CONVERSATION_RENAME_PREFIX: &str = "lilia.task.rename.";
+pub const CONVERSATION_DELETE_PREFIX: &str = "lilia.task.delete.";
+pub const CONVERSATION_UNREAD_DOT_PREFIX: &str = "lilia.task.unread.";
+pub const CONVERSATION_STOP_PREFIX: &str = "lilia.task.stop.";
 pub const SIDEBAR_ACTIVITY: &str = "lilia.sidebar.activity";
 pub const SIDEBAR_ACTIVITY_PREFIX: &str = "lilia.sidebar.activity.";
 pub const PROJECT_SHOW_MORE_PREFIX: &str = "lilia.project.show-more.";
@@ -118,7 +118,7 @@ pub const COMPOSER_MODEL_MENU: &str = "lilia.task-session.composer.model-menu";
 pub const COMPOSER_MODEL_CONFIGURE: &str = "lilia.task-session.composer.model-configure";
 pub const COMPOSER_MODEL_ITEM_PREFIX: &str = "lilia.task-session.composer.model.";
 pub const COMPOSER_MODEL_MANAGE: &str = "lilia.task-session.composer.model-manage";
-pub const COMPOSER_TASK_MODEL_CLEAR: &str = "lilia.task-session.composer.model-clear";
+pub const COMPOSER_CONVERSATION_MODEL_CLEAR: &str = "lilia.task-session.composer.model-clear";
 pub const COMPOSER_REASONING_MENU: &str = "lilia.task-session.composer.reasoning-menu";
 pub const COMPOSER_REASONING_PREFIX: &str = "lilia.task-session.composer.reasoning.";
 pub const COMPOSER_PLAN_TOGGLE: &str = "lilia.task-session.composer.plan-toggle";
@@ -140,7 +140,7 @@ pub const COMPOSER_QUEUE_CANCEL_PREFIX: &str = "lilia.task-session.composer.queu
 pub const COMPOSER_QUEUE_STEER_PREFIX: &str = "lilia.task-session.composer.queue-steer.";
 pub const CONVERSATION_ARCHIVED_BANNER: &str = "lilia.task-session.archived.banner";
 pub const CONVERSATION_UNARCHIVE: &str = "lilia.task-session.archived.unarchive";
-pub const CONVERSATION_ARCHIVED_NEW_TASK: &str = "lilia.task-session.archived.new-task";
+pub const CONVERSATION_ARCHIVED_NEW_CONVERSATION: &str = "lilia.task-session.archived.new-task";
 pub const TIMELINE: &str = "lilia.task-session.timeline";
 pub const TIMELINE_JUMP_BOTTOM: &str = "lilia.task-session.timeline.jump-bottom";
 pub const WELCOME_CONFIGURE_PROVIDER: &str = "lilia.welcome.configure-provider";
@@ -437,7 +437,7 @@ pub const SETTINGS_AUTOMATION_TOGGLE_PREFIX: &str = "lilia.settings.automation.t
 pub const SETTINGS_AUTOMATION_RUN_PREFIX: &str = "lilia.settings.automation.run.";
 pub const SETTINGS_AUTOMATION_EDIT_PREFIX: &str = "lilia.settings.automation.edit.";
 pub const SETTINGS_AUTOMATION_DELETE_PREFIX: &str = "lilia.settings.automation.delete.";
-pub const SETTINGS_AUTOMATION_RUN_OPEN_TASK_PREFIX: &str =
+pub const SETTINGS_AUTOMATION_RUN_OPEN_CONVERSATION_PREFIX: &str =
     "lilia.settings.automation.run-open-task.";
 pub const SETTINGS_REMOTE_TOGGLE: &str = "lilia.settings.remote.toggle";
 pub const SETTINGS_REMOTE_KEEP_AWAKE: &str = "lilia.settings.remote.keep-awake";
@@ -580,7 +580,7 @@ pub const APPROVAL_DENY_REASON_PREFIX: &str = "lilia.approval.deny-reason.";
 pub const APPROVAL_DENY_WITH_REASON_PREFIX: &str = "lilia.approval.deny-with-reason.";
 pub const PROJECT_PIN_PREFIX: &str = "lilia.project.pin.";
 pub const PROJECT_ARCHIVE_PREFIX: &str = "lilia.project.archive.";
-pub const TASK_MOVE_PROJECT_PREFIX: &str = "lilia.task.move-project.";
+pub const CONVERSATION_MOVE_PROJECT_PREFIX: &str = "lilia.task.move-project.";
 pub const STREAMING_TOOL_TOGGLE_PREFIX: &str = "lilia.task-session.streaming-tool.toggle.";
 pub const STREAMING_TOOL_JUMP_PREFIX: &str = "lilia.task-session.streaming-tool.jump.";
 
@@ -752,8 +752,8 @@ pub fn project_target_id(project_id: &str) -> String {
     format!("{PROJECT_PREFIX}{project_id}")
 }
 
-pub fn task_target_id(task_id: &str) -> String {
-    format!("{TASK_PREFIX}{task_id}")
+pub fn conversation_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_PREFIX}{conversation_id}")
 }
 
 pub fn remote_revoke_target_id(device_id: &str) -> String {
@@ -856,16 +856,16 @@ pub fn composer_permission_target_id(mode: &str) -> String {
     format!("{COMPOSER_PERMISSION_PREFIX}{mode}")
 }
 
-pub fn project_new_task_target_id(project_id: &str) -> String {
-    format!("{PROJECT_NEW_TASK_PREFIX}{project_id}")
+pub fn project_new_conversation_target_id(project_id: &str) -> String {
+    format!("{PROJECT_NEW_CONVERSATION_PREFIX}{project_id}")
 }
 
 pub fn project_menu_target_id(project_id: &str) -> String {
     format!("{PROJECT_MENU_PREFIX}{project_id}")
 }
 
-pub fn project_menu_new_task_target_id(project_id: &str) -> String {
-    format!("{PROJECT_MENU_NEW_TASK_PREFIX}{project_id}")
+pub fn project_menu_new_conversation_target_id(project_id: &str) -> String {
+    format!("{PROJECT_MENU_NEW_CONVERSATION_PREFIX}{project_id}")
 }
 
 pub fn project_settings_target_id(project_id: &str) -> String {
@@ -876,7 +876,7 @@ pub fn project_open_dir_target_id(project_id: &str) -> String {
     format!("{PROJECT_OPEN_DIR_PREFIX}{project_id}")
 }
 
-pub fn project_archive_all_tasks_target_id(project_id: &str) -> String {
+pub fn project_archive_all_conversations_target_id(project_id: &str) -> String {
     format!("{PROJECT_ARCHIVE_ALL_PREFIX}{project_id}")
 }
 
@@ -888,44 +888,44 @@ pub fn project_delete_target_id(project_id: &str) -> String {
     format!("{PROJECT_DELETE_PREFIX}{project_id}")
 }
 
-pub fn task_menu_target_id(task_id: &str) -> String {
-    format!("{TASK_MENU_PREFIX}{task_id}")
+pub fn conversation_menu_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_MENU_PREFIX}{conversation_id}")
 }
 
-pub fn task_pin_target_id(task_id: &str) -> String {
-    format!("{TASK_PIN_PREFIX}{task_id}")
+pub fn conversation_pin_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_PIN_PREFIX}{conversation_id}")
 }
 
-pub fn task_fork_target_id(task_id: &str) -> String {
-    format!("{TASK_FORK_PREFIX}{task_id}")
+pub fn conversation_fork_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_FORK_PREFIX}{conversation_id}")
 }
 
-pub fn task_copy_id_target_id(task_id: &str) -> String {
-    format!("{TASK_COPY_ID_PREFIX}{task_id}")
+pub fn conversation_copy_id_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_COPY_ID_PREFIX}{conversation_id}")
 }
 
-pub fn task_continue_workspace_target_id(task_id: &str) -> String {
-    format!("{TASK_CONTINUE_WORKSPACE_PREFIX}{task_id}")
+pub fn conversation_continue_workspace_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_CONTINUE_WORKSPACE_PREFIX}{conversation_id}")
 }
 
-pub fn task_open_window_target_id(task_id: &str) -> String {
-    format!("{TASK_OPEN_WINDOW_PREFIX}{task_id}")
+pub fn conversation_open_window_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_OPEN_WINDOW_PREFIX}{conversation_id}")
 }
 
-pub fn task_archive_target_id(task_id: &str) -> String {
-    format!("{TASK_ARCHIVE_PREFIX}{task_id}")
+pub fn conversation_archive_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_ARCHIVE_PREFIX}{conversation_id}")
 }
 
-pub fn task_quick_archive_target_id(task_id: &str) -> String {
-    format!("{TASK_QUICK_ARCHIVE_PREFIX}{task_id}")
+pub fn conversation_quick_archive_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_QUICK_ARCHIVE_PREFIX}{conversation_id}")
 }
 
-pub fn task_rename_target_id(task_id: &str) -> String {
-    format!("{TASK_RENAME_PREFIX}{task_id}")
+pub fn conversation_rename_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_RENAME_PREFIX}{conversation_id}")
 }
 
-pub fn task_delete_target_id(task_id: &str) -> String {
-    format!("{TASK_DELETE_PREFIX}{task_id}")
+pub fn conversation_delete_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_DELETE_PREFIX}{conversation_id}")
 }
 
 pub fn workspace_settings_permission_target_id(mode: &str) -> String {
@@ -1046,12 +1046,12 @@ pub fn ask_user_submit_target_id(interaction_id: &str) -> String {
     format!("{ASK_USER_SUBMIT_PREFIX}{interaction_id}")
 }
 
-pub fn task_unread_dot_target_id(task_id: &str) -> String {
-    format!("{TASK_UNREAD_DOT_PREFIX}{task_id}")
+pub fn conversation_unread_dot_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_UNREAD_DOT_PREFIX}{conversation_id}")
 }
 
-pub fn task_stop_target_id(task_id: &str) -> String {
-    format!("{TASK_STOP_PREFIX}{task_id}")
+pub fn conversation_stop_target_id(conversation_id: &str) -> String {
+    format!("{CONVERSATION_STOP_PREFIX}{conversation_id}")
 }
 
 pub fn streaming_tool_card_target_id(call_id: &str) -> String {
@@ -1075,12 +1075,12 @@ pub fn approval_allow_durable_target_id(action_id: &str) -> String {
 }
 
 // --- desktop-chat Wave 2 target id helpers ---
-pub fn interrupted_recovery_resume_target_id(task_id: &str) -> String {
-    format!("{INTERRUPTED_RECOVERY_RESUME_PREFIX}{task_id}")
+pub fn interrupted_recovery_resume_target_id(conversation_id: &str) -> String {
+    format!("{INTERRUPTED_RECOVERY_RESUME_PREFIX}{conversation_id}")
 }
 
-pub fn sidebar_activity_target_id(task_id: &str) -> String {
-    format!("{SIDEBAR_ACTIVITY_PREFIX}{task_id}")
+pub fn sidebar_activity_target_id(conversation_id: &str) -> String {
+    format!("{SIDEBAR_ACTIVITY_PREFIX}{conversation_id}")
 }
 
 pub fn project_show_more_target_id(project_id: &str) -> String {
@@ -1111,8 +1111,8 @@ pub fn project_archive_target_id(project_id: &str) -> String {
     format!("{PROJECT_ARCHIVE_PREFIX}{project_id}")
 }
 
-pub fn task_move_project_target_id(task_id: &str, project_id: &str) -> String {
-    format!("{TASK_MOVE_PROJECT_PREFIX}{task_id}.{project_id}")
+pub fn conversation_move_project_target_id(conversation_id: &str, project_id: &str) -> String {
+    format!("{CONVERSATION_MOVE_PROJECT_PREFIX}{conversation_id}.{project_id}")
 }
 
 pub fn streaming_tool_toggle_target_id(call_id: &str) -> String {

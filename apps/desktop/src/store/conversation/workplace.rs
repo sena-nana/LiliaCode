@@ -15,7 +15,7 @@ pub enum Workplace {
 /// Another conversation is at work in the project directory a message was about to go to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParallelWork {
-    pub task_id: String,
+    pub conversation_id: String,
     pub title: String,
 }
 
@@ -75,7 +75,7 @@ pub enum MergeTarget {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Store)]
 pub struct MergeStore {
     pub open: bool,
-    pub task_id: String,
+    pub conversation_id: String,
     pub title: String,
     pub overview: Option<Arc<MergeOverview>>,
     pub target: MergeTarget,
@@ -117,7 +117,7 @@ impl MergeStore {
 /// A worktree on disk, as listed for cleaning up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeRow {
-    pub task_id: String,
+    pub conversation_id: String,
     pub title: String,
     pub branch: String,
     pub bytes: u64,

@@ -1,8 +1,8 @@
 use super::activity::build_activity_section;
-use super::task_row::build_task_row;
+use super::conversation_row::build_conversation_row;
 use super::*;
 
-use crate::store::{TaskAttention, task_attention};
+use crate::store::{ConversationAttention, conversation_attention};
 
 /// Sessions a project lists before the rest folds behind "展开其余".
 const PROJECT_SESSION_LIMIT: usize = 6;
@@ -11,8 +11,8 @@ pub(super) fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoVie
     let shell = store.shell();
     let filtered_projects = computed(move || {
         let query = shell.sidebar_search().get();
-        let tasks = shell.tasks().get();
-        let archived_task_ids = shell.archived_task_ids().get();
+        let conversations = shell.conversations().get();
+        let archived_conversation_ids = shell.archived_conversation_ids().get();
         let pinned_project_ids = shell.pinned_project_ids().get();
         let archived_project_ids = shell.archived_project_ids().get();
         let msg_matches = shell.sidebar_message_matches().get();
@@ -23,11 +23,14 @@ pub(super) fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoVie
             .filter(|project| !archived_project_ids.iter().any(|id| id == &project.id))
             .filter(|project| {
                 matches_search(&project.name, &query)
-                    || tasks.iter().any(|task| {
-                        task.project_id == project.id
-                            && !archived_task_ids.iter().any(|id| id == &task.id)
-                            && (matches_search(&task.title, &query)
-                                || (!query.trim().is_empty() && msg_matches.contains_key(&task.id)))
+                    || conversations.iter().any(|conversation| {
+                        conversation.project_id == project.id
+                            && !archived_conversation_ids
+                                .iter()
+                                .any(|id| id == &conversation.id)
+                            && (matches_search(&conversation.title, &query)
+                                || (!query.trim().is_empty()
+                                    && msg_matches.contains_key(&conversation.id)))
                     })
             })
             .collect();
@@ -124,8 +127,8 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
     let shell = store.shell();
     let select_id = project.id.clone();
     let active_check_id = project.id.clone();
-    let new_task_id = project.id.clone();
-    let tasks_project_id = project.id.clone();
+    let new_conversation_id = project.id.clone();
+    let conversations_project_id = project.id.clone();
 
     let project_item = shell.projects().keyed(|p| p.id.clone()).at(&project.id);
     let project_id_for_rename_check = project.id.clone();
@@ -154,23 +157,24 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
 
                 let select_id = select_id.clone();
                 let active_check_id = active_check_id.clone();
-                let new_task_id = new_task_id.clone();
-                let new_task_target = target_ids::project_new_task_target_id(&project.id);
+                let new_conversation_id = new_conversation_id.clone();
+                let new_conversation_target =
+                    target_ids::project_new_conversation_target_id(&project.id);
                 let menu_target = target_ids::project_menu_target_id(&project.id);
                 let menu_project_id = project.id.clone();
                 let right_click_project_id = project.id.clone();
                 let keep_tools_project_id = project.id.clone();
                 let row_target = target_ids::project_target_id(&project.id);
 
-                let new_task_button = bind_target(
+                let new_conversation_button = bind_target(
                     widget(sidebar_row_tool_button(tabler::PLUS, "在此项目中新建会话")).on_cx(
                         move |_, _: &Activate, cx| {
                             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                ShellMsg::NewTaskInProject(new_task_id.clone()),
+                                ShellMsg::NewConversationInProject(new_conversation_id.clone()),
                             ));
                         },
                     ),
-                    new_task_target,
+                    new_conversation_target,
                 );
 
                 let project_menu = bind_target(
@@ -194,7 +198,7 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                         .align(AlignSpec::Center)
                         .shrink(0.0),
                 )
-                .children((new_task_button, project_menu));
+                .children((new_conversation_button, project_menu));
 
                 bind_target(
                     widget(SidebarRow::new(display_name.clone()).tools_rest(RowToolsRest::Reserve))
@@ -206,13 +210,14 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                                 row.label = Arc::from(next_name);
                             }
                             let active_project = shell.active_project_id().get();
-                            let active_task = shell.active_task_id().get();
-                            row.state =
-                                if active_project == active_check_id && active_task.is_empty() {
-                                    SidebarRowState::Active
-                                } else {
-                                    SidebarRowState::Idle
-                                };
+                            let active_conversation = shell.active_conversation_id().get();
+                            row.state = if active_project == active_check_id
+                                && active_conversation.is_empty()
+                            {
+                                SidebarRowState::Active
+                            } else {
+                                SidebarRowState::Idle
+                            };
                             row.keep_tools = shell.sidebar_menu_kind().get()
                                 == SidebarMenuKind::Project
                                 && shell.sidebar_menu_target_id().get() == keep_tools_project_id;
@@ -239,56 +244,58 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
     );
 
     let show_all = signal(false);
-    let show_more_target = target_ids::project_show_more_target_id(&tasks_project_id);
-    let matching_tasks = computed(move || {
+    let show_more_target = target_ids::project_show_more_target_id(&conversations_project_id);
+    let matching_conversations = computed(move || {
         let query = shell.sidebar_search().get();
-        let pinned_ids = shell.pinned_task_ids().get();
-        let archived_ids = shell.archived_task_ids().get();
-        let sort_mode = shell.task_sort_mode().get();
+        let pinned_ids = shell.pinned_conversation_ids().get();
+        let archived_ids = shell.archived_conversation_ids().get();
+        let sort_mode = shell.conversation_sort_mode().get();
         let msg_matches = shell.sidebar_message_matches().get();
         let project_matches = matches_search(&project_item.name().get(), &query);
-        let mut rows: Vec<TaskRow> = shell
-            .tasks()
+        let mut rows: Vec<ConversationRow> = shell
+            .conversations()
             .get()
             .into_iter()
-            .filter(|task| {
-                task.project_id == tasks_project_id
-                    && !archived_ids.iter().any(|id| id == &task.id)
+            .filter(|conversation| {
+                conversation.project_id == conversations_project_id
+                    && !archived_ids.iter().any(|id| id == &conversation.id)
                     && (project_matches
-                        || matches_search(&task.title, &query)
-                        || (!query.trim().is_empty() && msg_matches.contains_key(&task.id)))
+                        || matches_search(&conversation.title, &query)
+                        || (!query.trim().is_empty() && msg_matches.contains_key(&conversation.id)))
             })
             .collect();
-        sort_sidebar_tasks(&mut rows, &pinned_ids, &sort_mode);
+        sort_sidebar_conversations(&mut rows, &pinned_ids, &sort_mode);
         rows
     });
     // Folding never hides the open session, a pinned one, or one that needs attention, and a
     // search always shows every match.
-    let child_tasks = computed(move || {
-        let mut rows = matching_tasks.get();
+    let child_conversations = computed(move || {
+        let mut rows = matching_conversations.get();
         if !shell.sidebar_search().get().trim().is_empty() {
             return rows;
         }
         if show_all.get() || rows.len() <= PROJECT_SESSION_LIMIT {
             return rows;
         }
-        let active = shell.active_task_id().get();
-        let pinned = shell.pinned_task_ids().get();
+        let active = shell.active_conversation_id().get();
+        let pinned = shell.pinned_conversation_ids().get();
         let mut index = 0;
-        rows.retain(|task| {
+        rows.retain(|conversation| {
             index += 1;
             index <= PROJECT_SESSION_LIMIT
-                || task.id == active
-                || pinned.contains(&task.id)
-                || task_attention(store, &task.id, task.run_state) <= TaskAttention::Unread
+                || conversation.id == active
+                || pinned.contains(&conversation.id)
+                || conversation_attention(store, &conversation.id, conversation.run_state)
+                    <= ConversationAttention::Unread
         });
         rows
     });
     let show_more = when(
         move || {
             shell.sidebar_search().get().trim().is_empty()
-                && matching_tasks.get().len() > PROJECT_SESSION_LIMIT
-                && (show_all.get() || child_tasks.get().len() < matching_tasks.get().len())
+                && matching_conversations.get().len() > PROJECT_SESSION_LIMIT
+                && (show_all.get()
+                    || child_conversations.get().len() < matching_conversations.get().len())
         },
         move || {
             bind_target(
@@ -297,10 +304,10 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                         row.label = if show_all.get() {
                             Arc::from("收起")
                         } else {
-                            let hidden = matching_tasks
+                            let hidden = matching_conversations
                                 .get()
                                 .len()
-                                .saturating_sub(child_tasks.get().len());
+                                .saturating_sub(child_conversations.get().len());
                             Arc::from(format!("展开其余 {hidden} 个会话"))
                         };
                         row.style.foreground = Some(SemanticColorRole::Muted);
@@ -318,9 +325,9 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
     )
     .children((
         each(
-            child_tasks,
-            |task| task.id.clone(),
-            move |task| build_task_row(store, task, 1),
+            child_conversations,
+            |conversation| conversation.id.clone(),
+            move |conversation| build_conversation_row(store, conversation, 1),
         ),
         show_more,
     ));

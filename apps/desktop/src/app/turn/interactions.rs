@@ -43,7 +43,7 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    pub fn set_task_permission_mode(
+    pub fn set_conversation_permission_mode(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
@@ -55,7 +55,7 @@ impl LiliaDesktopApp {
         let store = session.store;
         let mode = parse_lilia_permission_mode(mode_key);
         let normalized_key = lilia_permission_mode_key(mode);
-        let current_task = store.shell().active_task_id().get_untracked();
+        let current_conversation = store.shell().active_conversation_id().get_untracked();
         let was_plan = store
             .conversation()
             .composer()
@@ -64,12 +64,13 @@ impl LiliaDesktopApp {
         {
             let guard = self.harness_read();
             guard.set_global_lilia_permission_mode(mode)?;
-            if !current_task.is_empty() {
-                let parsed_task = ConversationId::new(&current_task).map_err(HarnessError::from)?;
+            if !current_conversation.is_empty() {
+                let parsed_conversation =
+                    ConversationId::new(&current_conversation).map_err(HarnessError::from)?;
                 if was_plan {
-                    let _ = guard.set_task_plan_mode(&parsed_task, false);
+                    let _ = guard.set_conversation_plan_mode(&parsed_conversation, false);
                 }
-                guard.set_task_lilia_permission_mode(&parsed_task, mode)?;
+                guard.set_conversation_lilia_permission_mode(&parsed_conversation, mode)?;
             }
         }
         if was_plan {
@@ -103,11 +104,12 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let current_task = store.shell().active_task_id().get_untracked();
-        if !current_task.is_empty() && !tool.trim().is_empty() {
-            let parsed_task = ConversationId::new(&current_task).map_err(HarnessError::from)?;
+        let current_conversation = store.shell().active_conversation_id().get_untracked();
+        if !current_conversation.is_empty() && !tool.trim().is_empty() {
+            let parsed_conversation =
+                ConversationId::new(&current_conversation).map_err(HarnessError::from)?;
             self.harness_read()
-                .allow_tool_for_session(&parsed_task, tool)?;
+                .allow_tool_for_session(&parsed_conversation, tool)?;
             self.show_toast(store, "success", format!("本会话将自动允许工具 `{tool}`"));
             self.sync_window_toast(window_id, cx)?;
         }
@@ -253,11 +255,11 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if task_id.is_empty() {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if conversation_id.is_empty() {
             return Ok(());
         }
-        if Self::is_task_generating(store, &task_id) {
+        if Self::is_conversation_generating(store, &conversation_id) {
             self.show_toast(store, "warning", "当前会话正在生成回复，请等待完成后再审批");
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
@@ -303,19 +305,23 @@ impl LiliaDesktopApp {
                 window_id,
                 cx,
                 ctx,
-                task_id,
+                conversation_id,
                 "已全部批准，正在继续执行...",
-                move |exec, tid| exec.submit_task_approval(tid, &turn_id, decisions),
+                move |exec, tid| exec.submit_conversation_approval(tid, &turn_id, decisions),
             )
         } else {
-            let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
-            self.harness_read()
-                .submit_task_approval(&parsed_task, &turn_id, decisions)?;
+            let parsed_conversation =
+                ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
+            self.harness_read().submit_conversation_approval(
+                &parsed_conversation,
+                &turn_id,
+                decisions,
+            )?;
             let current_project = store.shell().active_project_id().get_untracked();
             self.sync_store_from_harness(
                 store,
                 (!current_project.is_empty()).then_some(current_project.as_str()),
-                Some(&task_id),
+                Some(&conversation_id),
                 None,
             )?;
             cx.flush_reactive()?;
@@ -344,17 +350,18 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let current_project = store.shell().active_project_id().get_untracked();
-        let current_task = store.shell().active_task_id().get_untracked();
-        if current_task.is_empty() {
+        let current_conversation = store.shell().active_conversation_id().get_untracked();
+        if current_conversation.is_empty() {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                 "当前没有选中用于审批的任务",
             ))));
         }
-        if self.guard_task_writable(window_id, cx, &current_task)? {
+        if self.guard_conversation_writable(window_id, cx, &current_conversation)? {
             return Ok(());
         }
 
-        let parsed_task = ConversationId::new(&current_task).map_err(HarnessError::from)?;
+        let parsed_conversation =
+            ConversationId::new(&current_conversation).map_err(HarnessError::from)?;
         let kind = if resolution.approved {
             PermissionDecisionKind::Approved
         } else {
@@ -386,16 +393,18 @@ impl LiliaDesktopApp {
                 .approval_rejection_reasons()
                 .set(stored_reasons);
         }
-        let result = self.harness_read().submit_task_approval_with_reasons(
-            &parsed_task,
-            &resolution.turn_id,
-            vec![decision],
-            reasons_map,
-        )?;
+        let result = self
+            .harness_read()
+            .submit_conversation_approval_with_reasons(
+                &parsed_conversation,
+                &resolution.turn_id,
+                vec![decision],
+                reasons_map,
+            )?;
         self.sync_store_from_harness(
             store,
             (!current_project.is_empty()).then_some(current_project.as_str()),
-            Some(&current_task),
+            Some(&current_conversation),
             None,
         )?;
         if !resolution.approved {
@@ -421,21 +430,22 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if Self::is_task_generating(store, &task_id) {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if Self::is_conversation_generating(store, &conversation_id) {
             let msg = "当前会话正在生成回复，请等待完成或先点击停止";
             self.show_toast(store, "warning", msg);
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
             return Ok(());
         }
-        if task_id.is_empty() {
+        if conversation_id.is_empty() {
             return Ok(());
         }
-        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_conversation =
+            ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
         let pending = self
             .harness_read()
-            .task_pending_interactions(&parsed_task)?;
+            .conversation_pending_interactions(&parsed_conversation)?;
         let Some(req) = pending
             .into_iter()
             .find(|item| item.interaction_id == interaction_id)
@@ -496,9 +506,9 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             context,
-            task_id,
+            conversation_id,
             "正在提交回答并继续执行...",
-            move |exec, tid| exec.submit_task_interaction(tid, &turn_id, vec![resolution]),
+            move |exec, tid| exec.submit_conversation_interaction(tid, &turn_id, vec![resolution]),
         )
     }
 
@@ -513,21 +523,22 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if Self::is_task_generating(store, &task_id) {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if Self::is_conversation_generating(store, &conversation_id) {
             let msg = "当前会话正在生成回复，请等待完成或先点击停止";
             self.show_toast(store, "warning", msg);
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
             return Ok(());
         }
-        if task_id.is_empty() {
+        if conversation_id.is_empty() {
             return Ok(());
         }
-        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_conversation =
+            ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
         let pending = self
             .harness_read()
-            .task_pending_interactions(&parsed_task)?;
+            .conversation_pending_interactions(&parsed_conversation)?;
         let Some(req) = pending
             .into_iter()
             .find(|item| item.interaction_id == interaction_id)
@@ -563,9 +574,9 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             context,
-            task_id,
+            conversation_id,
             "已批准计划，正在执行...",
-            move |exec, tid| exec.submit_task_interaction(tid, &turn_id, vec![resolution]),
+            move |exec, tid| exec.submit_conversation_interaction(tid, &turn_id, vec![resolution]),
         )
     }
 
@@ -580,8 +591,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if Self::is_task_generating(store, &task_id) {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if Self::is_conversation_generating(store, &conversation_id) {
             let msg = "当前会话正在生成回复，请等待完成或先点击停止";
             self.show_toast(store, "warning", msg);
             self.sync_window_toast(window_id, cx)?;
@@ -601,14 +612,15 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        let task_id = store.shell().active_task_id().get_untracked();
-        if task_id.is_empty() {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if conversation_id.is_empty() {
             return Ok(());
         }
-        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_conversation =
+            ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
         let pending = self
             .harness_read()
-            .task_pending_interactions(&parsed_task)?;
+            .conversation_pending_interactions(&parsed_conversation)?;
         let Some(req) = pending
             .into_iter()
             .find(|item| item.interaction_id == interaction_id)
@@ -638,9 +650,9 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             context,
-            task_id,
+            conversation_id,
             "正在按修改意见修订计划...",
-            move |exec, tid| exec.submit_task_interaction(tid, &turn_id, vec![resolution]),
+            move |exec, tid| exec.submit_conversation_interaction(tid, &turn_id, vec![resolution]),
         )
     }
 
@@ -655,21 +667,22 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if Self::is_task_generating(store, &task_id) {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if Self::is_conversation_generating(store, &conversation_id) {
             let msg = "当前会话正在生成回复，请等待完成或先点击停止";
             self.show_toast(store, "warning", msg);
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
             return Ok(());
         }
-        if task_id.is_empty() {
+        if conversation_id.is_empty() {
             return Ok(());
         }
-        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_conversation =
+            ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
         let pending = self
             .harness_read()
-            .task_pending_interactions(&parsed_task)?;
+            .conversation_pending_interactions(&parsed_conversation)?;
         let Some(req) = pending
             .into_iter()
             .find(|item| item.interaction_id == interaction_id)
@@ -732,9 +745,9 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             context,
-            task_id,
+            conversation_id,
             "正在取消当前交互...",
-            move |exec, tid| exec.submit_task_interaction(tid, &turn_id, vec![resolution]),
+            move |exec, tid| exec.submit_conversation_interaction(tid, &turn_id, vec![resolution]),
         )
     }
 
@@ -749,15 +762,15 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if Self::is_task_generating(store, &task_id) {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if Self::is_conversation_generating(store, &conversation_id) {
             let msg = "当前会话正在生成回复，请等待完成或先点击停止";
             self.show_toast(store, "warning", msg);
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
             return Ok(());
         }
-        if task_id.is_empty() {
+        if conversation_id.is_empty() {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                 "当前没有选中用于交互确认的任务",
             ))));
@@ -804,9 +817,9 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             context,
-            task_id,
+            conversation_id,
             initial_status,
-            move |exec, tid| exec.submit_task_approval(tid, &turn_id, vec![decision]),
+            move |exec, tid| exec.submit_conversation_approval(tid, &turn_id, vec![decision]),
         )
     }
 
@@ -822,15 +835,15 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if Self::is_task_generating(store, &task_id) {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if Self::is_conversation_generating(store, &conversation_id) {
             let msg = "当前会话正在生成回复，请等待完成或先点击停止";
             self.show_toast(store, "warning", msg);
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
             return Ok(());
         }
-        if task_id.is_empty() {
+        if conversation_id.is_empty() {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                 "当前没有选中用于交互确认的任务",
             ))));
@@ -895,10 +908,15 @@ impl LiliaDesktopApp {
             window_id,
             cx,
             context,
-            task_id,
+            conversation_id,
             initial_status,
             move |exec, tid| {
-                exec.submit_task_approval_with_reasons(tid, &turn_id, vec![decision], reasons_map)
+                exec.submit_conversation_approval_with_reasons(
+                    tid,
+                    &turn_id,
+                    vec![decision],
+                    reasons_map,
+                )
             },
         )
     }

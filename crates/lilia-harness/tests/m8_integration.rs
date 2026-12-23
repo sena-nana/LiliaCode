@@ -232,17 +232,17 @@ fn m8_ask_user_structured_questions_multi_select_free_text_and_cancel() {
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "AskUser E2E")
+    let conversation = runtime
+        .create_conversation(None, "AskUser E2E")
         .expect("create task");
 
     let run1 = runtime
-        .run_task_prompt(&task.id, "Set up persistence and telemetry")
+        .run_conversation_prompt(&conversation.id, "Set up persistence and telemetry")
         .expect("run 1");
     assert_eq!(run1.status, AgentRunStatus::WaitingInteraction);
 
     let pending = runtime
-        .task_pending_interactions(&task.id)
+        .conversation_pending_interactions(&conversation.id)
         .expect("pending interactions");
     assert_eq!(pending.len(), 1);
     let req = &pending[0];
@@ -273,33 +273,33 @@ fn m8_ask_user_structured_questions_multi_select_free_text_and_cancel() {
     );
 
     let resumed = runtime
-        .submit_task_interaction(&task.id, &req.turn_id, vec![resolution])
+        .submit_conversation_interaction(&conversation.id, &req.turn_id, vec![resolution])
         .expect("submit interaction");
     assert_eq!(resumed.status, AgentRunStatus::Completed);
     assert!(
         runtime
-            .task_pending_interactions(&task.id)
+            .conversation_pending_interactions(&conversation.id)
             .expect("pending cleared")
             .is_empty()
     );
 
     // Turn 2: cancel interaction cleanly.
     let run2 = runtime
-        .run_task_prompt(&task.id, "Deploy now")
+        .run_conversation_prompt(&conversation.id, "Deploy now")
         .expect("run 2");
     assert_eq!(run2.status, AgentRunStatus::WaitingInteraction);
     let pending2 = runtime
-        .task_pending_interactions(&task.id)
+        .conversation_pending_interactions(&conversation.id)
         .expect("pending 2");
     assert_eq!(pending2.len(), 1);
     let cancel_res = cancel_interaction_resolution(&pending2[0], Some("not ready".into()));
     let cancelled = runtime
-        .submit_task_interaction(&task.id, &pending2[0].turn_id, vec![cancel_res])
+        .submit_conversation_interaction(&conversation.id, &pending2[0].turn_id, vec![cancel_res])
         .expect("cancel interaction");
     assert_eq!(cancelled.status, AgentRunStatus::Cancelled);
     assert!(
         runtime
-            .task_pending_interactions(&task.id)
+            .conversation_pending_interactions(&conversation.id)
             .expect("pending 2 cleared")
             .is_empty()
     );
@@ -480,23 +480,23 @@ fn m8_plan_mode_restricts_writes_handles_revision_feedback_and_exits_on_approval
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Plan Mode E2E")
+    let conversation = runtime
+        .create_conversation(None, "Plan Mode E2E")
         .expect("create task");
-    assert!(!runtime.is_task_plan_mode(&task.id));
+    assert!(!runtime.is_conversation_plan_mode(&conversation.id));
     runtime
-        .set_task_plan_mode(&task.id, true)
+        .set_conversation_plan_mode(&conversation.id, true)
         .expect("enable plan mode");
-    assert!(runtime.is_task_plan_mode(&task.id));
+    assert!(runtime.is_conversation_plan_mode(&conversation.id));
 
     let run1 = runtime
-        .run_task_prompt(&task.id, "Plan adding beta() to lib.rs")
+        .run_conversation_prompt(&conversation.id, "Plan adding beta() to lib.rs")
         .expect("run plan turn");
     assert_eq!(run1.status, AgentRunStatus::WaitingInteraction);
-    assert!(runtime.is_task_plan_mode(&task.id));
+    assert!(runtime.is_conversation_plan_mode(&conversation.id));
 
     let pending1 = runtime
-        .task_pending_interactions(&task.id)
+        .conversation_pending_interactions(&conversation.id)
         .expect("pending plan 1");
     assert_eq!(pending1.len(), 1);
     assert_eq!(pending1[0].kind, InteractionKind::PlanConfirm);
@@ -508,16 +508,16 @@ fn m8_plan_mode_restricts_writes_handles_revision_feedback_and_exits_on_approval
     let revise_res =
         reject_plan_with_feedback_resolution(&pending1[0], "Please include unit tests");
     let run2 = runtime
-        .submit_task_interaction(&task.id, &pending1[0].turn_id, vec![revise_res])
+        .submit_conversation_interaction(&conversation.id, &pending1[0].turn_id, vec![revise_res])
         .expect("submit revision feedback");
     assert_eq!(run2.status, AgentRunStatus::WaitingInteraction);
     assert!(
-        runtime.is_task_plan_mode(&task.id),
+        runtime.is_conversation_plan_mode(&conversation.id),
         "reject with feedback must keep Plan Mode active"
     );
 
     let pending2 = runtime
-        .task_pending_interactions(&task.id)
+        .conversation_pending_interactions(&conversation.id)
         .expect("pending plan 2");
     assert_eq!(pending2.len(), 1);
     let plan2 = parse_plan_submission(&pending2[0]).expect("parse plan 2");
@@ -527,11 +527,11 @@ fn m8_plan_mode_restricts_writes_handles_revision_feedback_and_exits_on_approval
     // Approve plan -> exits Plan Mode and unlocks full Code mode mutating tools!
     let approve_res = approve_plan_resolution(&pending2[0], Some("Looks great".into()));
     let run3 = runtime
-        .submit_task_interaction(&task.id, &pending2[0].turn_id, vec![approve_res])
+        .submit_conversation_interaction(&conversation.id, &pending2[0].turn_id, vec![approve_res])
         .expect("approve plan");
     assert_eq!(run3.status, AgentRunStatus::Completed);
     assert!(
-        !runtime.is_task_plan_mode(&task.id),
+        !runtime.is_conversation_plan_mode(&conversation.id),
         "approving plan must exit Plan Mode"
     );
 
@@ -790,15 +790,15 @@ fn m8_plan_mode_blocks_mutating_tools_at_runtime_and_allows_after_approval() {
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Plan Mode Runtime Guard")
+    let conversation = runtime
+        .create_conversation(None, "Plan Mode Runtime Guard")
         .expect("create task");
     runtime
-        .set_task_plan_mode(&task.id, true)
+        .set_conversation_plan_mode(&conversation.id, true)
         .expect("enable plan mode");
 
     let run1 = runtime
-        .run_task_prompt(&task.id, "Create allowed.txt after planning")
+        .run_conversation_prompt(&conversation.id, "Create allowed.txt after planning")
         .expect("run plan turn");
     assert_eq!(run1.status, AgentRunStatus::WaitingInteraction);
     assert!(
@@ -807,18 +807,18 @@ fn m8_plan_mode_blocks_mutating_tools_at_runtime_and_allows_after_approval() {
     );
 
     let pending = runtime
-        .task_pending_interactions(&task.id)
+        .conversation_pending_interactions(&conversation.id)
         .expect("pending plan");
     assert_eq!(pending.len(), 1);
     let approve_res = approve_plan_resolution(&pending[0], Some("Proceed".into()));
     let run2 = runtime
-        .submit_task_interaction(&task.id, &pending[0].turn_id, vec![approve_res])
+        .submit_conversation_interaction(&conversation.id, &pending[0].turn_id, vec![approve_res])
         .expect("approve plan");
     assert_eq!(run2.status, AgentRunStatus::WaitingApproval);
-    assert!(!runtime.is_task_plan_mode(&task.id));
+    assert!(!runtime.is_conversation_plan_mode(&conversation.id));
 
     let pending_approvals = runtime
-        .task_pending_approvals(&task.id)
+        .conversation_pending_approvals(&conversation.id)
         .expect("pending write approval");
     assert_eq!(pending_approvals.len(), 1);
     assert_eq!(pending_approvals[0].tool, "workspace.write_file");
@@ -830,7 +830,11 @@ fn m8_plan_mode_blocks_mutating_tools_at_runtime_and_allows_after_approval() {
         decision: PermissionDecisionKind::Approved,
     };
     let run3 = runtime
-        .submit_task_approval(&task.id, &pending_approvals[0].turn_id, vec![approve_write])
+        .submit_conversation_approval(
+            &conversation.id,
+            &pending_approvals[0].turn_id,
+            vec![approve_write],
+        )
         .expect("approve write");
     assert_eq!(run3.status, AgentRunStatus::Completed);
     assert_eq!(
@@ -859,7 +863,8 @@ fn m8_plan_mode_blocks_mutating_tools_at_runtime_and_allows_after_approval() {
 }
 
 #[test]
-fn m8_fork_task_at_specific_turn_and_full_history_creates_independent_product_tasks() {
+fn m8_fork_conversation_at_specific_turn_and_full_history_creates_independent_product_conversations()
+ {
     let home = tempfile::tempdir().expect("temp home");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -901,45 +906,59 @@ fn m8_fork_task_at_specific_turn_and_full_history_creates_independent_product_ta
     .expect("open runtime");
 
     let project = runtime.create_project("ForkProj", None).expect("project");
-    let task_a = runtime
-        .create_task(Some(&project.id), "Main Branch")
+    let conversation_a = runtime
+        .create_conversation(Some(&project.id), "Main Branch")
         .expect("task A");
-    runtime.run_task_prompt(&task_a.id, "Turn 0").expect("t0");
-    runtime.run_task_prompt(&task_a.id, "Turn 1").expect("t1");
-    runtime.run_task_prompt(&task_a.id, "Turn 2").expect("t2");
+    runtime
+        .run_conversation_prompt(&conversation_a.id, "Turn 0")
+        .expect("t0");
+    runtime
+        .run_conversation_prompt(&conversation_a.id, "Turn 1")
+        .expect("t1");
+    runtime
+        .run_conversation_prompt(&conversation_a.id, "Turn 2")
+        .expect("t2");
 
     // Fork through turn 1 (inclusive -> keeps Turn 0 & Turn 1, drops Turn 2)
-    let task_b = runtime
-        .fork_task(&task_a.id, Some(1))
+    let conversation_b = runtime
+        .fork_conversation(&conversation_a.id, Some(1))
         .expect("fork at turn 1");
-    assert_ne!(task_b.id, task_a.id);
-    assert_eq!(task_b.project_id, project.id);
-    assert_eq!(task_b.title, "Main Branch (Fork)");
+    assert_ne!(conversation_b.id, conversation_a.id);
+    assert_eq!(conversation_b.project_id, project.id);
+    assert_eq!(conversation_b.title, "Main Branch (Fork)");
 
-    let msgs_b = runtime.task_messages(&task_b.id).expect("msgs B");
+    let msgs_b = runtime
+        .conversation_messages(&conversation_b.id)
+        .expect("msgs B");
     assert_eq!(msgs_b.len(), 4);
     assert_eq!(msgs_b[0].content, "Turn 0");
     assert_eq!(msgs_b[1].content, "Answer 0");
     assert_eq!(msgs_b[2].content, "Turn 1");
     assert_eq!(msgs_b[3].content, "Answer 1");
 
-    // Continue working on forked Task B -> Task A remains untouched!
+    // Continue working on forked Conversation B -> Conversation A remains untouched!
     runtime
-        .run_task_prompt(&task_b.id, "Divergent Turn")
+        .run_conversation_prompt(&conversation_b.id, "Divergent Turn")
         .expect("run divergent");
-    let msgs_a_after = runtime.task_messages(&task_a.id).expect("msgs A");
+    let msgs_a_after = runtime
+        .conversation_messages(&conversation_a.id)
+        .expect("msgs A");
     assert_eq!(msgs_a_after.len(), 6);
     assert!(!msgs_a_after.iter().any(|m| m.content == "Divergent Turn"));
 
-    // Fork full history (`None`) -> Task C contains all 3 turns of Task A
-    let task_c = runtime.fork_task(&task_a.id, None).expect("fork full");
-    let msgs_c = runtime.task_messages(&task_c.id).expect("msgs C");
+    // Fork full history (`None`) -> Conversation C contains all 3 turns of Conversation A
+    let conversation_c = runtime
+        .fork_conversation(&conversation_a.id, None)
+        .expect("fork full");
+    let msgs_c = runtime
+        .conversation_messages(&conversation_c.id)
+        .expect("msgs C");
     assert_eq!(msgs_c.len(), 6);
     assert_eq!(msgs_c[4].content, "Turn 2");
     assert_eq!(msgs_c[5].content, "Answer 2");
 
-    // All 3 tasks exist in product.db
-    assert_eq!(runtime.list_tasks().expect("list tasks").len(), 3);
+    // All 3 conversations exist in product.db
+    assert_eq!(runtime.list_conversations().expect("list tasks").len(), 3);
 
     server.join().expect("server thread");
 
@@ -957,7 +976,7 @@ fn m8_fork_task_at_specific_turn_and_full_history_creates_independent_product_ta
 }
 
 #[test]
-fn m8_compact_task_session_summarizes_earlier_turns_preserves_recent_and_durable_history() {
+fn m8_compact_conversation_session_summarizes_earlier_turns_preserves_recent_and_durable_history() {
     let home = tempfile::tempdir().expect("temp home");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -1008,25 +1027,25 @@ fn m8_compact_task_session_summarizes_earlier_turns_preserves_recent_and_durable
     )
     .expect("open runtime");
 
-    let task = runtime
-        .create_task(None, "Compaction E2E")
+    let conversation = runtime
+        .create_conversation(None, "Compaction E2E")
         .expect("create task");
     runtime
-        .run_task_prompt(&task.id, "Audit module alpha in detail")
+        .run_conversation_prompt(&conversation.id, "Audit module alpha in detail")
         .expect("t0");
     runtime
-        .run_task_prompt(&task.id, "Audit module beta in detail")
+        .run_conversation_prompt(&conversation.id, "Audit module beta in detail")
         .expect("t1");
     runtime
-        .run_task_prompt(&task.id, "Recent question 2")
+        .run_conversation_prompt(&conversation.id, "Recent question 2")
         .expect("t2");
     runtime
-        .run_task_prompt(&task.id, "Recent question 3")
+        .run_conversation_prompt(&conversation.id, "Recent question 3")
         .expect("t3");
 
     let report = runtime
-        .compact_task_session_with_options(
-            &task.id,
+        .compact_conversation_session_with_options(
+            &conversation.id,
             ContextCompactionOptions {
                 keep_recent_turns: 2,
                 max_summary_chars: 600,
@@ -1053,7 +1072,9 @@ fn m8_compact_task_session_summarizes_earlier_turns_preserves_recent_and_durable
     assert_eq!(original_session.messages.len(), 8);
 
     // Verify active compacted session starts with System summary + 2 recent turns verbatim.
-    let active_msgs = runtime.task_messages(&task.id).expect("compacted msgs");
+    let active_msgs = runtime
+        .conversation_messages(&conversation.id)
+        .expect("compacted msgs");
     assert_eq!(active_msgs.len(), 5);
     assert_eq!(active_msgs[0].role, AgentRole::System);
     assert!(active_msgs[0].content.contains("Compacted context"));
@@ -1064,7 +1085,7 @@ fn m8_compact_task_session_summarizes_earlier_turns_preserves_recent_and_durable
 
     // Run Turn 4 on compacted session and verify model receives summary + recent turns!
     let run4 = runtime
-        .run_task_prompt(&task.id, "Follow-up after compaction")
+        .run_conversation_prompt(&conversation.id, "Follow-up after compaction")
         .expect("run 4");
     assert_eq!(run4.status, AgentRunStatus::Completed);
 
@@ -1326,16 +1347,16 @@ fn m8_ecosystem_plugins_wire_mcp_web_skills_and_hooks_end_to_end() {
     assert!(status.connected);
     assert_eq!(status.tool_names, vec!["mcp.demo.echo_note"]);
 
-    let task = runtime
-        .create_task(None, "Ecosystem E2E")
+    let conversation = runtime
+        .create_conversation(None, "Ecosystem E2E")
         .expect("create task");
     let run1 = runtime
-        .run_task_prompt(&task.id, "Call demo MCP echo_note")
+        .run_conversation_prompt(&conversation.id, "Call demo MCP echo_note")
         .expect("run 1");
     assert_eq!(run1.status, AgentRunStatus::WaitingApproval);
 
     let pending = runtime
-        .task_pending_approvals(&task.id)
+        .conversation_pending_approvals(&conversation.id)
         .expect("pending approvals");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].tool, "mcp.demo.echo_note");
@@ -1348,7 +1369,7 @@ fn m8_ecosystem_plugins_wire_mcp_web_skills_and_hooks_end_to_end() {
         decision: PermissionDecisionKind::Approved,
     };
     let run2 = runtime
-        .submit_task_approval(&task.id, &pending[0].turn_id, vec![decision])
+        .submit_conversation_approval(&conversation.id, &pending[0].turn_id, vec![decision])
         .expect("approve mcp call");
     assert_eq!(
         run2.status,
@@ -1357,7 +1378,7 @@ fn m8_ecosystem_plugins_wire_mcp_web_skills_and_hooks_end_to_end() {
         mcp_calls.lock().unwrap(),
         run2.pending_interactions,
         run2.pending_approvals,
-        runtime.task_trajectory(&task.id)
+        runtime.conversation_trajectory(&conversation.id)
     );
 
     runtime
@@ -1570,11 +1591,11 @@ fn m8_pre_and_post_tool_use_hooks_intercept_normal_tool_calls() {
         .upsert_hook(HookScope::Global, post_hook)
         .expect("upsert post hook");
 
-    let task = runtime
-        .create_task(None, "Hooks Normal Tool E2E")
+    let conversation = runtime
+        .create_conversation(None, "Hooks Normal Tool E2E")
         .expect("create task");
     let run = runtime
-        .run_task_prompt(&task.id, "Read secret.txt then list directory")
+        .run_conversation_prompt(&conversation.id, "Read secret.txt then list directory")
         .expect("run turn");
     assert_eq!(run.status, AgentRunStatus::Completed);
 
@@ -1873,11 +1894,11 @@ fn m8_hot_reload_web_search_mcp_auth_skills_custom_profile_and_live_terminal_str
         WebSearchProviderKind::Tavily
     );
 
-    let task = runtime
-        .create_task(None, "Hot Reload E2E")
+    let conversation = runtime
+        .create_conversation(None, "Hot Reload E2E")
         .expect("create task");
     let r1 = runtime
-        .run_task_prompt(&task.id, "Search before hot reload")
+        .run_conversation_prompt(&conversation.id, "Search before hot reload")
         .expect("turn 1");
     assert_eq!(r1.status, AgentRunStatus::Completed);
 
@@ -1899,7 +1920,7 @@ fn m8_hot_reload_web_search_mcp_auth_skills_custom_profile_and_live_terminal_str
     );
 
     let r2 = runtime
-        .run_task_prompt(&task.id, "Search after hot reload")
+        .run_conversation_prompt(&conversation.id, "Search after hot reload")
         .expect("turn 2");
     assert_eq!(r2.status, AgentRunStatus::Completed);
 
@@ -1971,15 +1992,15 @@ fn m8_hot_reload_web_search_mcp_auth_skills_custom_profile_and_live_terminal_str
     let term_sub_runtime = runtime.subscribe_terminal_stream();
     let term_sub_exec = runtime.turn_executor().subscribe_terminal_stream();
 
-    let custom_task = runtime
-        .create_task(None, "Custom Profile + Live Terminal")
+    let custom_conversation = runtime
+        .create_conversation(None, "Custom Profile + Live Terminal")
         .expect("create custom task");
     let r3 = runtime
-        .run_task_prompt(&custom_task.id, "Run echo marker")
+        .run_conversation_prompt(&custom_conversation.id, "Run echo marker")
         .expect("turn 3 waiting approval");
     assert_eq!(r3.status, AgentRunStatus::WaitingApproval);
     let pending = runtime
-        .task_pending_approvals(&custom_task.id)
+        .conversation_pending_approvals(&custom_conversation.id)
         .expect("pending terminal approval");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].tool, "terminal.exec");
@@ -1992,7 +2013,7 @@ fn m8_hot_reload_web_search_mcp_auth_skills_custom_profile_and_live_terminal_str
         decision: PermissionDecisionKind::Approved,
     };
     let r3_done = runtime
-        .submit_task_approval(&custom_task.id, &pending[0].turn_id, vec![approval])
+        .submit_conversation_approval(&custom_conversation.id, &pending[0].turn_id, vec![approval])
         .expect("approve terminal exec");
     assert_eq!(r3_done.status, AgentRunStatus::Completed);
 
@@ -2094,8 +2115,8 @@ fn m8_remote_agent_wire_and_chat_retry_drive_harness_sessions() {
     let project = runtime
         .create_project("Remote Wire", None)
         .expect("project");
-    let task = runtime
-        .create_task(Some(&project.id), "Wire Task")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Wire Task")
         .expect("task");
     let handler = runtime.remote_handler();
 
@@ -2121,7 +2142,7 @@ fn m8_remote_agent_wire_and_chat_retry_drive_harness_sessions() {
             "dev-1",
             json!({
                 "type": "agent.session.open",
-                "taskId": task.id.as_str(),
+                "taskId": conversation.id.as_str(),
             }),
         )
         .expect("agent.session.open");
@@ -2158,7 +2179,7 @@ fn m8_remote_agent_wire_and_chat_retry_drive_harness_sessions() {
             "dev-1",
             json!({
                 "type": "chat.retry",
-                "taskId": task.id.as_str(),
+                "taskId": conversation.id.as_str(),
             }),
         )
         .expect("chat.retry");

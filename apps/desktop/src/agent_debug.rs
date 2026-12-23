@@ -218,9 +218,9 @@ pub fn build_observation_typed(
             .to_owned(),
         theme: shell.theme_name().get_untracked(),
         active_project_id: shell.active_project_id().get_untracked(),
-        active_task_id: shell.active_task_id().get_untracked(),
+        active_conversation_id: shell.active_conversation_id().get_untracked(),
         project_count: shell.projects().len(),
-        task_count: shell.tasks().len(),
+        task_count: shell.conversations().len(),
         timeline_entry_count: conversation.timeline().timeline_entries().len(),
         timeline_event_count: conversation
             .timeline()

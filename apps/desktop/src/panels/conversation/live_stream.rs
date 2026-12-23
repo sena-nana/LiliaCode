@@ -28,7 +28,8 @@ use super::timeline_primitives::{
 };
 use super::timeline_row::BUBBLE_MAX_WIDTH;
 use super::{
-    active_live_stream, active_live_tools, is_active_stream_visible, is_active_task_generating,
+    active_live_stream, active_live_tools, is_active_conversation_generating,
+    is_active_stream_visible,
 };
 
 fn lookup_segment(store: Store<WorkbenchStore>, seg_id: &str) -> Option<LiveStreamSegment> {
@@ -137,7 +138,7 @@ pub(super) fn build_live_streaming_row(store: Store<WorkbenchStore>) -> impl Int
 
             let standalone_status_row = when(
                 move || {
-                    is_active_task_generating(store)
+                    is_active_conversation_generating(store)
                         && active_live_stream(store).is_some_and(|s| {
                             !s.status_label.trim().is_empty()
                                 && s.effective_segments()
@@ -250,7 +251,7 @@ fn build_live_thinking_step(
 
     let tone_fn = move || {
         let settled = lookup_segment(store, &seg_id_tone).is_some_and(|s| s.settled);
-        if !settled && is_active_task_generating(store) {
+        if !settled && is_active_conversation_generating(store) {
             TimelineTone::Running
         } else {
             TimelineTone::Settled
@@ -356,7 +357,7 @@ fn build_live_reply_segment(store: Store<WorkbenchStore>, seg_id: &str) -> impl 
     let seg_id_status = seg_id.to_owned();
     let status_line = when(
         move || {
-            is_active_task_generating(store)
+            is_active_conversation_generating(store)
                 && active_live_stream(store).is_some_and(|s| {
                     !s.status_label.trim().is_empty()
                         && s.effective_segments()

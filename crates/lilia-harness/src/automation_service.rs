@@ -58,7 +58,7 @@ pub struct AutomationSpec {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(rename = "task_id")]
-    pub task_id: Option<String>,
+    pub conversation_id: Option<String>,
     pub enabled: bool,
     pub version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,7 +85,7 @@ pub struct SaveAutomationInput {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(rename = "task_id")]
-    pub task_id: Option<String>,
+    pub conversation_id: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -156,7 +156,7 @@ pub struct AutomationRunRecord {
     pub automation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(rename = "task_id")]
-    pub task_id: Option<String>,
+    pub conversation_id: Option<String>,
     pub status: ProductWorkflowRunStatus,
     #[serde(default)]
     pub run_status: AutomationRunStatus,
@@ -177,7 +177,7 @@ impl AutomationRunRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomationExecutionOutput {
-    pub task_id: Option<ConversationId>,
+    pub conversation_id: Option<ConversationId>,
     pub session_id: Option<String>,
     pub summary: String,
 }
@@ -185,7 +185,7 @@ pub struct AutomationExecutionOutput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomationExecutionOutcome {
     pub status: ProductWorkflowRunStatus,
-    pub task_id: Option<ConversationId>,
+    pub conversation_id: Option<ConversationId>,
     pub session_id: Option<String>,
     pub summary: String,
     pub error: Option<String>,
@@ -211,7 +211,7 @@ struct WorkflowDefinitionPayload {
     project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(rename = "task_id")]
-    task_id: Option<String>,
+    conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_run_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -330,8 +330,8 @@ impl AutomationService {
             .project_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let task_id = input
-            .task_id
+        let conversation_id = input
+            .conversation_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
@@ -363,7 +363,7 @@ impl AutomationService {
                     permission_mode,
                     cost_limit_cents,
                     project_id,
-                    task_id,
+                    conversation_id,
                     last_run_at_ms: prev.last_run_at_ms,
                     next_run_at_ms: if input.enabled {
                         Some(compute_next_run_ms(
@@ -420,7 +420,7 @@ impl AutomationService {
                     permission_mode,
                     cost_limit_cents,
                     project_id,
-                    task_id,
+                    conversation_id,
                     last_run_at_ms: None,
                     next_run_at_ms,
                 };
@@ -519,7 +519,7 @@ impl AutomationService {
                 Ok(AutomationRunRecord {
                     run_id: row.get(0)?,
                     automation_id: row.get(1)?,
-                    task_id: row.get(2)?,
+                    conversation_id: row.get(2)?,
                     status,
                     run_status,
                     started_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
@@ -557,7 +557,7 @@ impl AutomationService {
             let output = execute(spec)?;
             Ok(AutomationExecutionOutcome {
                 status: ProductWorkflowRunStatus::Completed,
-                task_id: output.task_id,
+                conversation_id: output.conversation_id,
                 session_id: output.session_id,
                 summary: output.summary,
                 error: None,
@@ -566,7 +566,7 @@ impl AutomationService {
     }
 
     /// Executes a single automation immediately with explicit status/error reporting (so e.g.
-    /// `WaitingApproval` is recorded as `Failed` with preserved `task_id` rather than `Completed`).
+    /// `WaitingApproval` is recorded as `Failed` with preserved `conversation_id` rather than `Completed`).
     pub fn run_automation_now_with_outcome_executor<F>(
         &self,
         id: &str,
@@ -588,8 +588,8 @@ impl AutomationService {
         let spec = workflow_to_spec(&wf);
         let run_id_raw = format!("run-{}-{}", wf.id.as_str(), Uuid::new_v4());
         let run_id = WorkflowRunId::new(run_id_raw.clone())?;
-        let initial_task_id = spec
-            .task_id
+        let initial_conversation_id = spec
+            .conversation_id
             .as_deref()
             .and_then(|raw| ConversationId::new(raw.to_owned()).ok());
 
@@ -597,7 +597,7 @@ impl AutomationService {
             id: run_id.clone(),
             workflow_id: wf.id.clone(),
             workflow_version: wf.version,
-            conversation_id: initial_task_id.clone(),
+            conversation_id: initial_conversation_id.clone(),
             status: ProductWorkflowRunStatus::Running,
             node_projection_ref: None,
             agent_session: None,
@@ -609,27 +609,28 @@ impl AutomationService {
         let exec_result = execute(&spec);
         let finished_at_ms = now_unix_ms().max(started_at_ms);
 
-        let (final_status, final_task_id, summary, error_text, session_ref) = match exec_result {
-            Ok(outcome) => (
-                outcome.status,
-                outcome.task_id.or(initial_task_id),
-                outcome.summary,
-                outcome.error,
-                outcome
-                    .session_id
-                    .and_then(|sid| AgentSessionRef::new(sid).ok()),
-            ),
-            Err(err) => (
-                ProductWorkflowRunStatus::Failed,
-                initial_task_id,
-                String::new(),
-                Some(err.to_string()),
-                None,
-            ),
-        };
+        let (final_status, final_conversation_id, summary, error_text, session_ref) =
+            match exec_result {
+                Ok(outcome) => (
+                    outcome.status,
+                    outcome.conversation_id.or(initial_conversation_id),
+                    outcome.summary,
+                    outcome.error,
+                    outcome
+                        .session_id
+                        .and_then(|sid| AgentSessionRef::new(sid).ok()),
+                ),
+                Err(err) => (
+                    ProductWorkflowRunStatus::Failed,
+                    initial_conversation_id,
+                    String::new(),
+                    Some(err.to_string()),
+                    None,
+                ),
+            };
 
         let expected_run = ExpectedRevision::new(wf_run.revision.get())?;
-        wf_run.conversation_id = final_task_id.clone();
+        wf_run.conversation_id = final_conversation_id.clone();
         wf_run.status = final_status;
         wf_run.agent_session = session_ref;
         wf_run.revision = wf_run.revision.next();
@@ -657,10 +658,10 @@ impl AutomationService {
         } else {
             None
         };
-        if payload.task_id.is_none()
-            && let Some(ref tid) = final_task_id
+        if payload.conversation_id.is_none()
+            && let Some(ref tid) = final_conversation_id
         {
-            payload.task_id = Some(tid.as_str().to_owned());
+            payload.conversation_id = Some(tid.as_str().to_owned());
         }
         wf.definition_ref = Some(serde_json::to_string(&payload)?);
         wf.revision = wf.revision.next();
@@ -671,7 +672,7 @@ impl AutomationService {
         let record = AutomationRunRecord {
             run_id: run_id_raw,
             automation_id: wf.id.as_str().to_owned(),
-            task_id: final_task_id.map(|t| t.as_str().to_owned()),
+            conversation_id: final_conversation_id.map(|t| t.as_str().to_owned()),
             status: final_status,
             run_status,
             started_at_ms,
@@ -696,7 +697,7 @@ impl AutomationService {
             let output = execute(spec)?;
             Ok(AutomationExecutionOutcome {
                 status: ProductWorkflowRunStatus::Completed,
-                task_id: output.task_id,
+                conversation_id: output.conversation_id,
                 session_id: output.session_id,
                 summary: output.summary,
                 error: None,
@@ -876,7 +877,7 @@ impl AutomationService {
                 params![
                     record.run_id,
                     record.automation_id,
-                    record.task_id.as_deref(),
+                    record.conversation_id.as_deref(),
                     run_status_str(record.status),
                     record.run_status.as_str(),
                     record.started_at_ms as i64,
@@ -992,7 +993,7 @@ fn workflow_to_spec(wf: &ProductWorkflow) -> AutomationSpec {
         permission_mode: payload.permission_mode,
         cost_limit_cents: payload.cost_limit_cents,
         project_id: payload.project_id,
-        task_id: payload.task_id,
+        conversation_id: payload.conversation_id,
         enabled: wf.status == ProductWorkflowStatus::Published,
         version: wf.version,
         last_run_at_ms: payload.last_run_at_ms,
@@ -1744,7 +1745,7 @@ mod tests {
                 permission_mode: Some(LiliaPermissionMode::Bypass),
                 cost_limit_cents: Some(150),
                 project_id: None,
-                task_id: None,
+                conversation_id: None,
                 enabled: true,
             })
             .expect("save automation");
@@ -1757,7 +1758,7 @@ mod tests {
         let due_runs = svc
             .tick_due_automations_with_executor(now, |spec| {
                 Ok(AutomationExecutionOutput {
-                    task_id: None,
+                    conversation_id: None,
                     session_id: Some("sess-auto-1".into()),
                     summary: format!("Ran: {}", spec.prompt),
                 })
@@ -1882,7 +1883,7 @@ mod tests {
             permission_mode: None,
             cost_limit_cents: None,
             project_id: None,
-            task_id: None,
+            conversation_id: None,
             enabled: true,
         })
         .expect("save");
@@ -1901,7 +1902,7 @@ mod tests {
                 );
                 Ok(AutomationExecutionOutcome {
                     status: ProductWorkflowRunStatus::Waiting,
-                    task_id: None,
+                    conversation_id: None,
                     session_id: None,
                     summary: "Paused pending approval".into(),
                     error: None,
@@ -1939,7 +1940,7 @@ mod tests {
             permission_mode: None,
             cost_limit_cents: None,
             project_id: None,
-            task_id: None,
+            conversation_id: None,
             enabled: true,
         })
         .unwrap();
@@ -2029,7 +2030,7 @@ mod tests {
                     permission_mode: None,
             cost_limit_cents: None,
                     project_id: None,
-                    task_id: None,
+                    conversation_id: None,
                     enabled: true,
                 },
                 Some("Asia/Shanghai"),
@@ -2057,7 +2058,7 @@ mod tests {
                     permission_mode: None,
             cost_limit_cents: None,
                     project_id: None,
-                    task_id: None,
+                    conversation_id: None,
                     enabled: true,
                 },
                 None,
@@ -2085,7 +2086,7 @@ mod tests {
         let payload: WorkflowDefinitionPayload = serde_json::from_value(stored.clone()).unwrap();
 
         assert_eq!(payload.project_id.as_deref(), Some("project-1"));
-        assert_eq!(payload.task_id.as_deref(), Some("task-1"));
+        assert_eq!(payload.conversation_id.as_deref(), Some("task-1"));
         assert_eq!(serde_json::to_value(payload).unwrap(), stored);
     }
 }

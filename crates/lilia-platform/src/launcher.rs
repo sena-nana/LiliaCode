@@ -26,7 +26,7 @@ const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
 pub struct LaunchRequest {
     pub project_path: Option<PathBuf>,
     pub mode: Option<String>,
-    pub new_task_title: Option<String>,
+    pub new_conversation_title: Option<String>,
     pub prompt: Option<String>,
     pub import_legacy_path: Option<PathBuf>,
 }
@@ -36,7 +36,7 @@ impl LaunchRequest {
     pub fn is_empty(&self) -> bool {
         self.project_path.is_none()
             && self.mode.is_none()
-            && self.new_task_title.is_none()
+            && self.new_conversation_title.is_none()
             && self.prompt.is_none()
             && self.import_legacy_path.is_none()
     }
@@ -565,7 +565,7 @@ fn encode_ipc_request_line(token: &str, req: &LaunchRequest) -> String {
         json_escape(token),
         encode_opt_str(project_path.as_deref()),
         encode_opt_str(req.mode.as_deref()),
-        encode_opt_str(req.new_task_title.as_deref()),
+        encode_opt_str(req.new_conversation_title.as_deref()),
         encode_opt_str(req.prompt.as_deref()),
         encode_opt_str(import_legacy_path.as_deref()),
     )
@@ -614,7 +614,7 @@ fn parse_ipc_request_line(raw: &str) -> Result<(String, LaunchRequest), ()> {
         Some(JsonScalar::Null) | None => None,
         _ => return Err(()),
     };
-    let new_task_title = match fields.get("new_task_title") {
+    let new_conversation_title = match fields.get("new_task_title") {
         Some(JsonScalar::String(v)) => Some(v.clone()),
         Some(JsonScalar::Null) | None => None,
         _ => return Err(()),
@@ -634,7 +634,7 @@ fn parse_ipc_request_line(raw: &str) -> Result<(String, LaunchRequest), ()> {
         LaunchRequest {
             project_path,
             mode,
-            new_task_title,
+            new_conversation_title,
             prompt,
             import_legacy_path,
         },
@@ -1059,7 +1059,7 @@ mod tests {
         let forwarded_req = LaunchRequest {
             project_path: Some(PathBuf::from(r"C:\Work\Second Repo")),
             mode: Some("code".to_string()),
-            new_task_title: Some("Fix \"quotes\" & \\path\\".to_string()),
+            new_conversation_title: Some("Fix \"quotes\" & \\path\\".to_string()),
             prompt: Some("Review this diff".to_string()),
             import_legacy_path: Some(PathBuf::from(r"C:\Legacy\lilia.db")),
         };
@@ -1159,7 +1159,7 @@ mod tests {
             ..Default::default()
         };
         let r2 = LaunchRequest {
-            new_task_title: Some("Investigate".to_string()),
+            new_conversation_title: Some("Investigate".to_string()),
             ..Default::default()
         };
         set_launch_request_callback(None);

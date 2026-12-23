@@ -339,7 +339,7 @@ mod tests {
     fn test_scope(tab: &str) -> BrowserScope {
         BrowserScope {
             project_id: ProjectId::new("proj-1").expect("project id"),
-            task_id: ConversationId::new("task-1").expect("task id"),
+            conversation_id: ConversationId::new("task-1").expect("task id"),
             tab_id: tab.to_owned(),
         }
     }
@@ -347,7 +347,7 @@ mod tests {
     fn scope_json(scope: &BrowserScope) -> Value {
         json!({
             "projectId": scope.project_id.as_str(),
-            "taskId": scope.task_id.as_str(),
+            "taskId": scope.conversation_id.as_str(),
             "tabId": scope.tab_id,
         })
     }
@@ -2248,7 +2248,7 @@ mod tests {
                 input: json!({
                     "scope": {
                         "projectId": scope.project_id.as_str(),
-                        "taskId": scope.task_id.as_str(),
+                        "taskId": scope.conversation_id.as_str(),
                         "tabId": scope.tab_id.as_str()
                     },
                     "limit": 10

@@ -141,18 +141,18 @@ impl WorkbenchStore {
     pub fn from_persisted(
         mode: LiliaMode,
         projects: &[Project],
-        tasks: &[ProductConversation],
+        conversations: &[ProductConversation],
         run_states: &ConversationRunStates,
         active_project_id: String,
-        active_task_id: String,
+        active_conversation_id: String,
         messages: &[AgentMessage],
         trajectory_view: Option<&LiliaTrajectoryView>,
         provider_ready: bool,
     ) -> Self {
         let project_rows: Vec<ProjectRow> = projects.iter().map(ProjectRow::from_project).collect();
-        let task_rows: Vec<TaskRow> = tasks
+        let conversation_rows: Vec<ConversationRow> = conversations
             .iter()
-            .map(|task| TaskRow::from_task(task, run_states))
+            .map(|conversation| ConversationRow::from_conversation(conversation, run_states))
             .collect();
         let timeline_entries =
             timeline_entries_from_harness(messages, trajectory_view, &HashSet::new());
@@ -162,7 +162,7 @@ impl WorkbenchStore {
         let trajectory = trajectory_view
             .map(trajectory_rows_from_view)
             .unwrap_or_default();
-        let terminal_records = terminal_rows_from_task(messages, trajectory_view);
+        let terminal_records = terminal_rows_from_conversation(messages, trajectory_view);
         let telemetry = TelemetrySnapshot::from_view(trajectory_view);
         let pending_approval_count = trajectory_view
             .map(LiliaTrajectoryView::pending_approval_count)
@@ -171,9 +171,9 @@ impl WorkbenchStore {
 
         let mut shell = ShellStore::initial();
         shell.active_project_id = active_project_id;
-        shell.active_task_id = active_task_id;
+        shell.active_conversation_id = active_conversation_id;
         shell.projects = project_rows;
-        shell.tasks = task_rows;
+        shell.conversations = conversation_rows;
 
         let mut conversation = ConversationStore::initial(mode);
         conversation.interactions.pending_approval_count = pending_approval_count;
@@ -275,14 +275,14 @@ pub fn has_blocking_interaction(store: Store<WorkbenchStore>) -> bool {
         || !interactions.pending_ask_users().get().is_empty()
         || !store.settings().mcp_elicitations().get().is_empty()
         || {
-            let active = store.shell().active_task_id().get();
+            let active = store.shell().active_conversation_id().get();
             store
                 .conversation()
                 .session()
                 .subagent_approvals()
                 .get()
                 .iter()
-                .any(|row| row.task_id == active)
+                .any(|row| row.conversation_id == active)
         }
 }
 
@@ -300,13 +300,13 @@ pub fn has_blocking_interaction_untracked(store: Store<WorkbenchStore>) -> bool 
             .get_untracked()
             .is_empty()
         || {
-            let active = store.shell().active_task_id().get_untracked();
+            let active = store.shell().active_conversation_id().get_untracked();
             store
                 .conversation()
                 .session()
                 .subagent_approvals()
                 .get_untracked()
                 .iter()
-                .any(|row| row.task_id == active)
+                .any(|row| row.conversation_id == active)
         }
 }

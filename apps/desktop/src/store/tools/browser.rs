@@ -36,7 +36,7 @@ pub struct BrowserTargetRow {
 pub struct BrowserTabRow {
     pub key: String,
     pub project_id: String,
-    pub task_id: String,
+    pub conversation_id: String,
     pub tab_id: String,
     pub control_label: String,
     pub is_human_control: bool,
@@ -52,7 +52,7 @@ pub struct BrowserTabRow {
 impl BrowserTabRow {
     pub fn from_state(state: &BrowserState) -> Self {
         let project_id = state.scope.project_id.as_str().to_owned();
-        let task_id = state.scope.task_id.as_str().to_owned();
+        let conversation_id = state.scope.conversation_id.as_str().to_owned();
         let tab_id = state.scope.tab_id.clone();
         let (control_label, is_human_control) = match state.control {
             BrowserControl::Agent => (String::from("代理控制"), false),
@@ -83,9 +83,9 @@ impl BrowserTabRow {
             })
             .collect();
         Self {
-            key: format!("{project_id}:{task_id}:{tab_id}"),
+            key: format!("{project_id}:{conversation_id}:{tab_id}"),
             project_id,
-            task_id,
+            conversation_id,
             tab_id,
             control_label,
             is_human_control,
@@ -115,7 +115,7 @@ impl BrowserHostRequestRow {
         let scope_label = format!(
             "{}:{}:{}",
             request.scope.project_id.as_str(),
-            request.scope.task_id.as_str(),
+            request.scope.conversation_id.as_str(),
             request.scope.tab_id
         );
         let (kind_label, detail) = match &request.kind {

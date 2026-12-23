@@ -259,11 +259,11 @@ fn m3_code_mode_mounts_coding_tools_and_executes_git_status_and_code_index() {
     assert_eq!(git_diff.files.len(), 1);
     assert_eq!(git_diff.files[0].path, "src/lib.rs");
 
-    let task = runtime
-        .create_task(Some(&project.id), "Inspect repo status & symbols")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Inspect repo status & symbols")
         .expect("create task");
     let result = runtime
-        .run_task_prompt(&task.id, "Check git status and index compute_delta")
+        .run_conversation_prompt(&conversation.id, "Check git status and index compute_delta")
         .expect("run task prompt");
     assert_eq!(result.status, AgentRunStatus::Completed);
     assert!(result.events.iter().any(|env| {
@@ -468,11 +468,11 @@ fn m3_subagent_delegation_policy_intersection_and_event_projection() {
 
     let temp = tempfile::tempdir().expect("tempdir");
     let runtime = LiliaHarnessRuntime::open_in_dir(temp.path(), LiliaMode::Code).expect("open");
-    let task = runtime
-        .create_task(None, "Subagent projection task")
+    let conversation = runtime
+        .create_conversation(None, "Subagent projection task")
         .expect("create task");
     let session = runtime
-        .ensure_task_session(&task.id)
+        .ensure_conversation_session(&conversation.id)
         .expect("ensure session");
 
     let mut ev1 = AgentEventEnvelope {
@@ -517,7 +517,9 @@ fn m3_subagent_delegation_policy_intersection_and_event_projection() {
         })
         .expect("append subagent events");
 
-    let nodes = runtime.task_subagents(&task.id).expect("task_subagents");
+    let nodes = runtime
+        .conversation_subagents(&conversation.id)
+        .expect("task_subagents");
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].subagent_id, "sub-reviewer");
     assert_eq!(nodes[0].parent_event_id.as_deref(), Some("evt-parent-turn"));
@@ -604,8 +606,8 @@ fn m3_providers_json_persistence_and_domain_summary_over_product_db() {
             .unwrap();
     };
     let project = runtime.create_project("DomainProj", None).expect("project");
-    let task = runtime
-        .create_task(Some(&project.id), "DomainTask")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "DomainTask")
         .expect("task");
 
     let milestone = ProductMilestone::new(
@@ -635,7 +637,7 @@ fn m3_providers_json_persistence_and_domain_summary_over_product_db() {
 
     let mut memory = ProductArtifact::new(
         ArtifactId::new("art-mem-1").unwrap(),
-        task.id,
+        conversation.id,
         AgentSessionRef::new("sess-mem-1").unwrap(),
         "memory:m3-rule",
         "text/plain",

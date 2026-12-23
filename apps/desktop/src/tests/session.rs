@@ -16,9 +16,10 @@ use crate::actions::action_id_for_mode;
 use crate::app::LiliaDesktopApp;
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, SubagentApprovalChoice};
 use crate::store::{
-    ConversationStoreStoreFields, SessionStoreStoreFields, SettingsStoreStoreFields,
-    ShellStoreStoreFields, SubagentApprovalRow, TaskAttention, WorkbenchStore,
-    WorkbenchStoreStoreFields, effective_mode, has_blocking_interaction_untracked, task_attention,
+    ConversationAttention, ConversationStoreStoreFields, SessionStoreStoreFields,
+    SettingsStoreStoreFields, ShellStoreStoreFields, SubagentApprovalRow, WorkbenchStore,
+    WorkbenchStoreStoreFields, conversation_attention, effective_mode,
+    has_blocking_interaction_untracked,
 };
 
 struct Bench {
@@ -67,15 +68,19 @@ impl Bench {
             .expect("layout");
     }
 
-    fn new_task(&mut self, title: &str) -> String {
+    fn new_conversation(&mut self, title: &str) -> String {
         let project = self.store().shell().active_project_id().get_untracked();
         self.app
-            .new_task_in_project(WindowId::PRIMARY, self.document.context_mut(), &project)
+            .new_conversation_in_project(WindowId::PRIMARY, self.document.context_mut(), &project)
             .expect("new task");
-        let id = self.store().shell().active_task_id().get_untracked();
+        let id = self
+            .store()
+            .shell()
+            .active_conversation_id()
+            .get_untracked();
         self.app
             .harness()
-            .rename_task(&ConversationId::new(&id).expect("id"), title)
+            .rename_conversation(&ConversationId::new(&id).expect("id"), title)
             .expect("rename");
         id
     }
@@ -94,31 +99,31 @@ impl Bench {
 #[test]
 fn mode_belongs_to_the_session_and_carries_into_new_ones() {
     let mut bench = Bench::open(1801);
-    let first = bench.new_task("first");
-    let second = bench.new_task("second");
+    let first = bench.new_conversation("first");
+    let second = bench.new_conversation("second");
     bench.switch_mode(LiliaMode::Code);
     assert!(effective_mode(bench.store()).is_builtin(LiliaMode::Code));
 
     bench
         .app
-        .select_task(WindowId::PRIMARY, bench.document.context_mut(), &first)
+        .select_conversation(WindowId::PRIMARY, bench.document.context_mut(), &first)
         .expect("select first");
     assert!(effective_mode(bench.store()).is_builtin(LiliaMode::Standard));
 
     bench
         .app
-        .select_task(WindowId::PRIMARY, bench.document.context_mut(), &second)
+        .select_conversation(WindowId::PRIMARY, bench.document.context_mut(), &second)
         .expect("select second");
-    bench.new_task("third");
+    bench.new_conversation("third");
     assert!(effective_mode(bench.store()).is_builtin(LiliaMode::Code));
 }
 
 #[test]
 fn cost_limit_is_saved_for_the_open_session_only() {
     let mut bench = Bench::open(1802);
-    let limited = bench.new_task("limited");
+    let limited = bench.new_conversation("limited");
     bench.send(ConversationMsg::SetSessionCostLimit(Some(500)));
-    bench.new_task("free");
+    bench.new_conversation("free");
     assert_eq!(
         bench
             .store()
@@ -132,7 +137,7 @@ fn cost_limit_is_saved_for_the_open_session_only() {
         bench
             .app
             .harness()
-            .task_cost_limit_usd(&ConversationId::new(&limited).expect("id")),
+            .conversation_cost_limit_usd(&ConversationId::new(&limited).expect("id")),
         Some(5.0)
     );
 }
@@ -140,7 +145,7 @@ fn cost_limit_is_saved_for_the_open_session_only() {
 #[test]
 fn deciding_a_subagent_approval_releases_the_waiting_subagent() {
     let mut bench = Bench::open(1803);
-    let task_id = bench.new_task("parent");
+    let conversation_id = bench.new_conversation("parent");
     let queue = bench.app.subagent_approval_queue();
     let request = super::sample_permission_request();
     let waiting = {
@@ -158,19 +163,19 @@ fn deciding_a_subagent_approval_releases_the_waiting_subagent() {
     let id = wait_for_request(&queue);
     let row = SubagentApprovalRow {
         id,
-        task_id: task_id.clone(),
+        conversation_id: conversation_id.clone(),
         tool: "workspace.write_file".into(),
         detail: "{}".into(),
     };
     bench.send(ConversationMsg::SubagentApprovalsSynced(vec![row.clone()]));
     assert!(has_blocking_interaction_untracked(bench.store()));
     assert_eq!(
-        task_attention(
+        conversation_attention(
             bench.store(),
-            &task_id,
+            &conversation_id,
             lilia_harness::ConversationRunState::Running
         ),
-        TaskAttention::NeedsYou
+        ConversationAttention::NeedsYou
     );
 
     bench.send(ConversationMsg::DecideSubagentApproval {
@@ -186,14 +191,14 @@ fn deciding_a_subagent_approval_releases_the_waiting_subagent() {
         bench
             .app
             .harness()
-            .session_allowed_tools(&ConversationId::new(&task_id).expect("id"))
+            .session_allowed_tools(&ConversationId::new(&conversation_id).expect("id"))
             .contains(&"workspace.write_file".to_owned())
     );
 
     // A request of another session does not hold up the open one.
     bench.send(ConversationMsg::SubagentApprovalsSynced(vec![
         SubagentApprovalRow {
-            task_id: "someone-else".into(),
+            conversation_id: "someone-else".into(),
             ..row
         },
     ]));
@@ -299,8 +304,10 @@ fn editing_an_http_hook_keeps_its_headers() {
 #[test]
 fn the_pending_list_only_reads_conversations_that_wait_for_the_user() {
     let home = tempfile::tempdir().expect("home");
-    let ask = |runtime: &lilia_harness::LiliaHarnessRuntime, task_id: &ConversationId| {
-        let session = runtime.ensure_task_session(task_id).expect("session");
+    let ask = |runtime: &lilia_harness::LiliaHarnessRuntime, conversation_id: &ConversationId| {
+        let session = runtime
+            .ensure_conversation_session(conversation_id)
+            .expect("session");
         let mut request = super::sample_permission_request();
         request.session_id = session.session_id.clone();
         let turn_id = request.turn_id.clone();
@@ -336,8 +343,11 @@ fn the_pending_list_only_reads_conversations_that_wait_for_the_user() {
             .expect("append");
     };
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
-    let waiting = runtime.create_task(None, "Waiting").expect("task").id;
-    let quiet = runtime.create_task(None, "Quiet").expect("task").id;
+    let waiting = runtime
+        .create_conversation(None, "Waiting")
+        .expect("task")
+        .id;
+    let quiet = runtime.create_conversation(None, "Quiet").expect("task").id;
     ask(&runtime, &waiting);
     drop(runtime);
 
@@ -347,9 +357,12 @@ fn the_pending_list_only_reads_conversations_that_wait_for_the_user() {
     let rows = crate::app::workbench::collect_global_pending_interactions(
         &runtime,
         &runtime.list_projects().expect("projects"),
-        &runtime.list_tasks().expect("tasks"),
+        &runtime.list_conversations().expect("tasks"),
     );
 
-    let listed: Vec<&str> = rows.iter().map(|row| row.task_id.as_str()).collect();
+    let listed: Vec<&str> = rows
+        .iter()
+        .map(|row| row.conversation_id.as_str())
+        .collect();
     assert_eq!(listed, [waiting.as_str()]);
 }

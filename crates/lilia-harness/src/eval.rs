@@ -105,12 +105,15 @@ impl EvalCase {
                 ..Default::default()
             })?;
         }
-        let task = runtime.create_task(None, &self.id)?;
-        runtime.set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)?;
-        runtime.set_task_cost_limit_usd(&task.id, cost_limit_usd)?;
+        let conversation = runtime.create_conversation(None, &self.id)?;
+        runtime.set_conversation_lilia_permission_mode(
+            &conversation.id,
+            LiliaPermissionMode::Bypass,
+        )?;
+        runtime.set_conversation_cost_limit_usd(&conversation.id, cost_limit_usd)?;
 
         let started = Instant::now();
-        let run = runtime.run_task_prompt(&task.id, &self.prompt);
+        let run = runtime.run_conversation_prompt(&conversation.id, &self.prompt);
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut failures = Vec::new();
         match &run {
@@ -119,8 +122,10 @@ impl EvalCase {
             Err(err) => failures.push(format!("run failed: {err}")),
         }
 
-        let messages = runtime.task_messages(&task.id).unwrap_or_default();
-        let trajectory = runtime.task_trajectory(&task.id)?;
+        let messages = runtime
+            .conversation_messages(&conversation.id)
+            .unwrap_or_default();
+        let trajectory = runtime.conversation_trajectory(&conversation.id)?;
         let reply = messages
             .iter()
             .rev()

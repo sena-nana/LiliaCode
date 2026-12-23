@@ -35,8 +35,8 @@ pub struct LiveStreamSegment {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
-pub struct LiveTaskStreamState {
-    pub task_id: String,
+pub struct LiveConversationStreamState {
+    pub conversation_id: String,
     pub status_label: String,
     pub pending_user_prompt: String,
     pub reasoning_text: String,
@@ -46,10 +46,10 @@ pub struct LiveTaskStreamState {
     pub segments: Vec<LiveStreamSegment>,
 }
 
-impl LiveTaskStreamState {
-    pub fn empty(task_id: impl Into<String>) -> Self {
+impl LiveConversationStreamState {
+    pub fn empty(conversation_id: impl Into<String>) -> Self {
         Self {
-            task_id: task_id.into(),
+            conversation_id: conversation_id.into(),
             status_label: String::new(),
             pending_user_prompt: String::new(),
             reasoning_text: String::new(),
@@ -256,18 +256,18 @@ impl LiveTaskStreamState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct LiveStreamStore {
-    pub generating_task_ids: Vec<String>,
-    pub live_streams: BTreeMap<String, LiveTaskStreamState>,
-    pub unread_task_ids: Vec<String>,
+    pub generating_conversation_ids: Vec<String>,
+    pub live_streams: BTreeMap<String, LiveConversationStreamState>,
+    pub unread_conversation_ids: Vec<String>,
     pub expanded_live_tool_ids: Vec<String>,
 }
 
 impl LiveStreamStore {
     pub fn initial() -> Self {
         Self {
-            generating_task_ids: Vec::new(),
+            generating_conversation_ids: Vec::new(),
             live_streams: BTreeMap::new(),
-            unread_task_ids: Vec::new(),
+            unread_conversation_ids: Vec::new(),
             expanded_live_tool_ids: Vec::new(),
         }
     }

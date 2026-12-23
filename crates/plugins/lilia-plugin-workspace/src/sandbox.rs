@@ -72,7 +72,7 @@ impl WorkspaceError {
     }
 }
 
-/// Resolves a task/session-scoped [`WorkspaceSandbox`] on demand.
+/// Resolves a conversation/session-scoped [`WorkspaceSandbox`] on demand.
 pub trait WorkspaceResolver: Send + Sync {
     fn resolve_workspace(
         &self,

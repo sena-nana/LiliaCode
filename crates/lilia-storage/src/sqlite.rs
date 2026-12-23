@@ -232,12 +232,12 @@ fn pending_status_from_str(value: &str) -> PendingProjectionStatus {
 
 fn map_timeline_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineProjectionEvent> {
     let id: String = row.get(0)?;
-    let task_id: String = row.get(1)?;
+    let conversation_id: String = row.get(1)?;
     let agent_session: String = row.get(2)?;
     let payload: String = row.get(9)?;
     Ok(TimelineProjectionEvent {
         id: ProjectionEventId::new(id),
-        task_id: ConversationId::new(task_id).map_err(invalid_id)?,
+        conversation_id: ConversationId::new(conversation_id).map_err(invalid_id)?,
         agent_session: AgentSessionRef::new(agent_session).map_err(invalid_id)?,
         sequence: row.get::<_, i64>(3)? as u64,
         turn_id: row.get(4)?,
@@ -254,7 +254,7 @@ fn map_artifact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactProject
     let content_ref: Option<String> = row.get(11)?;
     Ok(ArtifactProjection {
         id: row.get(0)?,
-        task_id: ConversationId::new(row.get::<_, String>(1)?).map_err(invalid_id)?,
+        conversation_id: ConversationId::new(row.get::<_, String>(1)?).map_err(invalid_id)?,
         agent_session: AgentSessionRef::new(row.get::<_, String>(2)?).map_err(invalid_id)?,
         sequence: row.get::<_, i64>(3)? as u64,
         turn_id: row.get(4)?,
@@ -274,7 +274,7 @@ fn map_todo_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TodoProjection> {
     let items: String = row.get(7)?;
     Ok(TodoProjection {
         id: row.get(0)?,
-        task_id: ConversationId::new(row.get::<_, String>(1)?).map_err(invalid_id)?,
+        conversation_id: ConversationId::new(row.get::<_, String>(1)?).map_err(invalid_id)?,
         agent_session: AgentSessionRef::new(row.get::<_, String>(2)?).map_err(invalid_id)?,
         sequence: row.get::<_, i64>(3)? as u64,
         turn_id: row.get(4)?,
@@ -289,7 +289,7 @@ fn map_pending_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingProjectio
     let payload: String = row.get(10)?;
     Ok(PendingProjection {
         id: row.get(0)?,
-        task_id: ConversationId::new(row.get::<_, String>(1)?).map_err(invalid_id)?,
+        conversation_id: ConversationId::new(row.get::<_, String>(1)?).map_err(invalid_id)?,
         agent_session: AgentSessionRef::new(row.get::<_, String>(2)?).map_err(invalid_id)?,
         sequence: row.get::<_, i64>(3)? as u64,
         turn_id: row.get(4)?,
@@ -342,7 +342,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                             },
                         )
                         .map_err(db_err)?;
-                    if existing.0 == event.task_id.as_str()
+                    if existing.0 == event.conversation_id.as_str()
                         && existing.1 == event.agent_session.as_str()
                         && existing.2 == event.sequence as i64
                         && existing.3 == event.turn_id
@@ -362,7 +362,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                                projected = ?10
                            WHERE id = ?11"#,
                         params![
-                            event.task_id.as_str(), event.agent_session.as_str(), event.sequence as i64,
+                            event.conversation_id.as_str(), event.agent_session.as_str(), event.sequence as i64,
                             event.turn_id, event.kind, event.status, event.title, event.summary,
                             payload, if event.projected { 1 } else { 0 }, event.id.as_str()
                         ],
@@ -376,7 +376,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"#,
                     params![
                         event.id.as_str(),
-                        event.task_id.as_str(),
+                        event.conversation_id.as_str(),
                         event.agent_session.as_str(),
                         event.sequence as i64,
                         event.turn_id,
@@ -429,7 +429,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                          status=excluded.status"#,
                     params![
                         artifact.id,
-                        artifact.task_id.as_str(),
+                        artifact.conversation_id.as_str(),
                         artifact.agent_session.as_str(),
                         artifact.sequence as i64,
                         artifact.turn_id,
@@ -479,7 +479,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                          items=excluded.items"#,
                     params![
                         todo.id,
-                        todo.task_id.as_str(),
+                        todo.conversation_id.as_str(),
                         todo.agent_session.as_str(),
                         todo.sequence as i64,
                         todo.turn_id,
@@ -529,7 +529,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                          AND excluded.sequence >= pending_projections.sequence"#,
                     params![
                         pending.id,
-                        pending.task_id.as_str(),
+                        pending.conversation_id.as_str(),
                         pending.agent_session.as_str(),
                         pending.sequence as i64,
                         pending.turn_id,
@@ -620,7 +620,10 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
         })
     }
 
-    fn list_for_task(&self, task_id: &ConversationId) -> Vec<TimelineProjectionEvent> {
+    fn list_for_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Vec<TimelineProjectionEvent> {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -632,7 +635,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                 )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![task_id.as_str()], map_timeline_row)
+                .query_map(params![conversation_id.as_str()], map_timeline_row)
                 .map_err(db_err)?;
             let mut out = Vec::new();
             for row in rows {
@@ -666,7 +669,10 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
         .unwrap_or_default()
     }
 
-    fn list_artifacts_for_task(&self, task_id: &ConversationId) -> Vec<ArtifactProjection> {
+    fn list_artifacts_for_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Vec<ArtifactProjection> {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -678,7 +684,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                 )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![task_id.as_str()], map_artifact_row)
+                .query_map(params![conversation_id.as_str()], map_artifact_row)
                 .map_err(db_err)?;
             let mut out = Vec::new();
             for row in rows {
@@ -689,7 +695,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
         .unwrap_or_default()
     }
 
-    fn list_todos_for_task(&self, task_id: &ConversationId) -> Vec<TodoProjection> {
+    fn list_todos_for_conversation(&self, conversation_id: &ConversationId) -> Vec<TodoProjection> {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -700,7 +706,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                 )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![task_id.as_str()], map_todo_row)
+                .query_map(params![conversation_id.as_str()], map_todo_row)
                 .map_err(db_err)?;
             let mut out = Vec::new();
             for row in rows {
@@ -711,7 +717,10 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
         .unwrap_or_default()
     }
 
-    fn list_pending_for_task(&self, task_id: &ConversationId) -> Vec<PendingProjection> {
+    fn list_pending_for_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Vec<PendingProjection> {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -723,7 +732,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                 )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![task_id.as_str()], map_pending_row)
+                .query_map(params![conversation_id.as_str()], map_pending_row)
                 .map_err(db_err)?;
             let mut out = Vec::new();
             for row in rows {
@@ -734,9 +743,9 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
         .unwrap_or_default()
     }
 
-    fn list_task_page_before(
+    fn list_conversation_page_before(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         before: Option<&TimelineProjectionCursor>,
         limit: usize,
     ) -> ProductResult<TimelineProjectionPage> {
@@ -758,7 +767,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                 let rows = stmt
                     .query_map(
                         params![
-                            task_id.as_str(),
+                            conversation_id.as_str(),
                             before.sequence as i64,
                             before.event_id,
                             fetch_limit
@@ -779,7 +788,7 @@ impl TimelineProjectionRepository for SqliteTimelineProjectionStore {
                     )
                     .map_err(db_err)?;
                 let rows = stmt
-                    .query_map(params![task_id.as_str(), fetch_limit], map_timeline_row)
+                    .query_map(params![conversation_id.as_str(), fetch_limit], map_timeline_row)
                     .map_err(db_err)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
             };
@@ -901,7 +910,7 @@ mod tests {
     fn sample_event(session: &str, sequence: u64) -> TimelineProjectionEvent {
         TimelineProjectionEvent {
             id: ProjectionEventId::from_session_sequence(session, sequence),
-            task_id: ConversationId::new("task-sqlite").unwrap(),
+            conversation_id: ConversationId::new("task-sqlite").unwrap(),
             agent_session: AgentSessionRef::new(session).unwrap(),
             sequence,
             turn_id: Some("turn-1".into()),
@@ -952,7 +961,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let session = AgentSessionRef::new("sess-persist").unwrap();
-        let task = ConversationId::new("task-sqlite").unwrap();
+        let conversation = ConversationId::new("task-sqlite").unwrap();
         {
             let store = SqliteTimelineProjectionStore::open(&path).unwrap();
             store
@@ -964,7 +973,7 @@ mod tests {
                 .apply(TimelineProjectionCommand::UpsertArtifact {
                     artifact: ArtifactProjection {
                         id: format!("{}:art", session.as_str()),
-                        task_id: task.clone(),
+                        conversation_id: conversation.clone(),
                         agent_session: session.clone(),
                         sequence: 2,
                         turn_id: Some("turn-1".into()),
@@ -984,7 +993,7 @@ mod tests {
                 .apply(TimelineProjectionCommand::UpsertTodo {
                     todo: TodoProjection {
                         id: format!("{}:todo", session.as_str()),
-                        task_id: task.clone(),
+                        conversation_id: conversation.clone(),
                         agent_session: session.clone(),
                         sequence: 3,
                         turn_id: Some("turn-1".into()),
@@ -998,7 +1007,7 @@ mod tests {
                 .apply(TimelineProjectionCommand::UpsertPending {
                     pending: PendingProjection {
                         id: format!("{}:req", session.as_str()),
-                        task_id: task.clone(),
+                        conversation_id: conversation.clone(),
                         agent_session: session.clone(),
                         sequence: 4,
                         turn_id: Some("turn-1".into()),
@@ -1011,16 +1020,24 @@ mod tests {
                     },
                 })
                 .unwrap();
-            assert_eq!(store.list_for_task(&task).len(), 1);
+            assert_eq!(store.list_for_conversation(&conversation).len(), 1);
             assert_eq!(store.cursor_for_session(&session), Some(4));
         }
 
         // Restart: reopen same file.
         let reopened = SqliteTimelineProjectionStore::open(&path).unwrap();
-        assert_eq!(reopened.list_for_task(&task).len(), 1);
-        assert_eq!(reopened.list_artifacts_for_task(&task).len(), 1);
-        assert_eq!(reopened.list_todos_for_task(&task).len(), 1);
-        assert_eq!(reopened.list_pending_for_task(&task).len(), 1);
+        assert_eq!(reopened.list_for_conversation(&conversation).len(), 1);
+        assert_eq!(
+            reopened
+                .list_artifacts_for_conversation(&conversation)
+                .len(),
+            1
+        );
+        assert_eq!(reopened.list_todos_for_conversation(&conversation).len(), 1);
+        assert_eq!(
+            reopened.list_pending_for_conversation(&conversation).len(),
+            1
+        );
         assert_eq!(reopened.cursor_for_session(&session), Some(4));
 
         let rebuilt = reopened
@@ -1038,15 +1055,19 @@ mod tests {
             .unwrap();
         assert_eq!(rebuilt, 2);
         assert_eq!(reopened.list_for_session(&session).len(), 2);
-        assert!(reopened.list_artifacts_for_task(&task).is_empty());
+        assert!(
+            reopened
+                .list_artifacts_for_conversation(&conversation)
+                .is_empty()
+        );
 
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn sqlite_task_pages_match_chronological_keyset_order() {
+    fn sqlite_conversation_pages_match_chronological_keyset_order() {
         let store = SqliteTimelineProjectionStore::open_in_memory().unwrap();
-        let task = ConversationId::new("task-sqlite").unwrap();
+        let conversation = ConversationId::new("task-sqlite").unwrap();
         for sequence in 1..=5 {
             store
                 .apply(TimelineProjectionCommand::UpsertTimelineEvent {
@@ -1055,7 +1076,9 @@ mod tests {
                 .unwrap();
         }
 
-        let latest = store.list_task_page_before(&task, None, 2).unwrap();
+        let latest = store
+            .list_conversation_page_before(&conversation, None, 2)
+            .unwrap();
         assert_eq!(
             latest
                 .events
@@ -1065,7 +1088,7 @@ mod tests {
             vec![4, 5]
         );
         let middle = store
-            .list_task_page_before(&task, latest.before_cursor.as_ref(), 2)
+            .list_conversation_page_before(&conversation, latest.before_cursor.as_ref(), 2)
             .unwrap();
         assert_eq!(
             middle
@@ -1076,7 +1099,7 @@ mod tests {
             vec![2, 3]
         );
         let oldest = store
-            .list_task_page_before(&task, middle.before_cursor.as_ref(), 2)
+            .list_conversation_page_before(&conversation, middle.before_cursor.as_ref(), 2)
             .unwrap();
         assert_eq!(
             oldest
@@ -1096,9 +1119,11 @@ mod tests {
                 })
                 .unwrap();
         }
-        let tie_latest = tie_store.list_task_page_before(&task, None, 1).unwrap();
+        let tie_latest = tie_store
+            .list_conversation_page_before(&conversation, None, 1)
+            .unwrap();
         let tie_older = tie_store
-            .list_task_page_before(&task, tie_latest.before_cursor.as_ref(), 1)
+            .list_conversation_page_before(&conversation, tie_latest.before_cursor.as_ref(), 1)
             .unwrap();
         assert_eq!(tie_latest.events[0].id.as_str(), "sess-b:7");
         assert_eq!(tie_older.events[0].id.as_str(), "sess-a:7");
@@ -1115,10 +1140,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let store = SqliteTimelineProjectionStore::open(&path).unwrap();
         let session = AgentSessionRef::new("sess-pending-state").unwrap();
-        let task = ConversationId::new("task-pending-state").unwrap();
+        let conversation = ConversationId::new("task-pending-state").unwrap();
         let pending = PendingProjection {
             id: format!("{}:request", session.as_str()),
-            task_id: task.clone(),
+            conversation_id: conversation.clone(),
             agent_session: session.clone(),
             sequence: 1,
             turn_id: Some("turn-1".into()),
@@ -1172,7 +1197,7 @@ mod tests {
                 .unwrap(),
             ProjectionApplyResult::DuplicateIgnored
         );
-        let rows = store.list_pending_for_task(&task);
+        let rows = store.list_pending_for_conversation(&conversation);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, PendingProjectionStatus::Resolved);
         assert!(store.list_open_pending().is_empty());
@@ -1195,14 +1220,14 @@ mod tests {
 
         let store = SqliteTimelineProjectionStore::open(paths.product_projections_db()).unwrap();
         let session = AgentSessionRef::new("sess-nolegacy").unwrap();
-        // sample_event uses task-sqlite — prove projection serves that task without legacy DB.
-        let task = ConversationId::new("task-sqlite").unwrap();
+        // sample_event uses task-sqlite — prove projection serves that conversation without legacy DB.
+        let conversation = ConversationId::new("task-sqlite").unwrap();
         store
             .apply(TimelineProjectionCommand::UpsertTimelineEvent {
                 event: sample_event(session.as_str(), 1),
             })
             .unwrap();
-        assert_eq!(store.list_for_task(&task).len(), 1);
+        assert_eq!(store.list_for_conversation(&conversation).len(), 1);
         assert!(!paths.legacy_desktop_db().exists());
 
         let _ = std::fs::remove_dir_all(&root);

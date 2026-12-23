@@ -339,14 +339,14 @@ fn m5_production_default_browser_backend_fails_loud_without_fake_pages() {
     let home = temp.path().join("home");
     let scope = BrowserScope {
         project_id: ProjectId::new("proj-unavail").expect("project id"),
-        task_id: ConversationId::new("task-unavail").expect("task id"),
+        conversation_id: ConversationId::new("task-unavail").expect("task id"),
         tab_id: "tab-main".to_owned(),
     };
 
     let scope_arg = json!({
         "scope": {
             "projectId": scope.project_id.as_str(),
-            "taskId": scope.task_id.as_str(),
+            "taskId": scope.conversation_id.as_str(),
             "tabId": scope.tab_id,
         }
     })
@@ -451,12 +451,12 @@ fn m5_browser_observe_navigate_takeover_resume_and_screenshot_materialization() 
 
     let scope = BrowserScope {
         project_id: ProjectId::new("proj-browser").expect("project id"),
-        task_id: ConversationId::new("task-browser").expect("task id"),
+        conversation_id: ConversationId::new("task-browser").expect("task id"),
         tab_id: "tab-1".to_owned(),
     };
     let scope_payload = json!({
         "projectId": scope.project_id.as_str(),
-        "taskId": scope.task_id.as_str(),
+        "taskId": scope.conversation_id.as_str(),
         "tabId": scope.tab_id,
     });
 
@@ -786,8 +786,8 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
     let project = runtime
         .create_project("RemoteProj", Some(&workspace.display().to_string()))
         .expect("create project");
-    let task = runtime
-        .create_task(Some(&project.id), "Remote Orchestrated Task")
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Remote Orchestrated Task")
         .expect("create task");
 
     // Configure remote host and start local HTTP bridge.
@@ -888,7 +888,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
     assert_eq!(tasks_list["payload"]["type"], json!("tasks.list"));
     assert_eq!(
         tasks_list["payload"]["tasks"][0]["taskId"],
-        json!(task.id.as_str())
+        json!(conversation.id.as_str())
     );
     assert_eq!(
         tasks_list["payload"]["tasks"][0]["projectName"],
@@ -898,7 +898,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
     // 4. tasks.get & connection.resume
     let (code, task_get) = dispatch(
         "d-2",
-        json!({ "type": "tasks.get", "taskId": task.id.as_str() }),
+        json!({ "type": "tasks.get", "taskId": conversation.id.as_str() }),
     );
     assert_eq!(code, 200);
     assert_eq!(
@@ -943,7 +943,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
         "d-7",
         json!({
             "type": "chat.send",
-            "taskId": task.id.as_str(),
+            "taskId": conversation.id.as_str(),
             "content": "Write remote_note.txt"
         }),
     );
@@ -952,7 +952,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
 
     let (code, pending_res) = dispatch(
         "d-8",
-        json!({ "type": "interaction.pending.read", "taskId": task.id.as_str() }),
+        json!({ "type": "interaction.pending.read", "taskId": conversation.id.as_str() }),
     );
     assert_eq!(code, 200);
     let interactions = pending_res["payload"]["interactions"]
@@ -969,7 +969,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
         json!({
             "type": "interaction.respond",
             "response": {
-                "taskId": task.id.as_str(),
+                "taskId": conversation.id.as_str(),
                 "requestId": req_id,
                 "kind": "permission_approval",
                 "result": { "action": "approve" }
@@ -985,7 +985,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
 
     let (code, snapshot_res) = dispatch(
         "d-10",
-        json!({ "type": "timeline.snapshot", "taskId": task.id.as_str(), "limit": 20 }),
+        json!({ "type": "timeline.snapshot", "taskId": conversation.id.as_str(), "limit": 20 }),
     );
     assert_eq!(code, 200);
     let snapshot_events = snapshot_res["payload"]["events"]
@@ -998,7 +998,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
         "d-11",
         json!({
             "type": "timeline.subscribe",
-            "taskId": task.id.as_str(),
+            "taskId": conversation.id.as_str(),
             "afterEventId": first_event_id
         }),
     );
@@ -1013,7 +1013,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
 
     let (code, traj_res) = dispatch(
         "d-12",
-        json!({ "type": "harness.trajectory.read", "taskId": task.id.as_str() }),
+        json!({ "type": "harness.trajectory.read", "taskId": conversation.id.as_str() }),
     );
     assert_eq!(code, 200);
     assert!(
@@ -1025,7 +1025,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
 
     let (code, subagents_res) = dispatch(
         "d-13",
-        json!({ "type": "harness.subagents.read", "taskId": task.id.as_str() }),
+        json!({ "type": "harness.subagents.read", "taskId": conversation.id.as_str() }),
     );
     assert_eq!(code, 200);
     assert!(subagents_res["payload"]["subagents"].is_array());

@@ -94,7 +94,7 @@ xtask 在构建前后通过完整 `cargo metadata --locked --format-version 1` �
 
 - **Fixture 定义与播种**：
   - `tests/desktop/performance-v2.json` 定义固定 v2 语料契约：`schemaVersion: 2`、`fixtureId: "v2-perf"`、`projectId: "v2-perf-project"`、`taskId: "v2-perf-task"`、`bindingId: "v2-perf-binding"`、`sessionId: "v2-perf-session"`、`events: 1000`。
-  - `xtask/src/performance.rs` 在首轮启动前调用 `cargo run --locked --quiet -p lilia-desktop --example performance_fixture_v2 -- --home <home> --events 1000` 写入 1,000 条持久化会话事件（500 轮 `user_message` + `final_response`）并校验 `task_trajectory` 与 `SqliteSessionPersistence`。
+  - `xtask/src/performance.rs` 在首轮启动前调用 `cargo run --locked --quiet -p lilia-desktop --example performance_fixture_v2 -- --home <home> --events 1000` 写入 1,000 条持久化会话事件（500 轮 `user_message` + `final_response`）并校验 `conversation_trajectory` 与 `SqliteSessionPersistence`。
 - **测量项与默认绝对门禁（写入 `agent-debug-runs/lilia-performance-<timestamp>/performance.json`，`schemaVersion: 2`）**：
   1. `thousandTimelineReadyMs`（阈值 `<= 30000.0` ms）：点击 `lilia.project.v2-perf-project` 与 `lilia.task.v2-perf-task` 至 `timelineEventCount == 1000` 的耗时。
   2. `composerFrameP95Ms`（阈值 `<= 100.0` ms）：30 次串行 `ui-input-frame` 探测的 P95 帧耗时（含离屏 WGPU 渲染帧）。

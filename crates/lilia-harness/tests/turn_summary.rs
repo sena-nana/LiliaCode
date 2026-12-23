@@ -86,11 +86,11 @@ impl Fixture {
     }
 
     fn conversation(&self, mode: LiliaPermissionMode) -> ProductConversation {
-        let task = self.runtime.create_task(None, "summary").unwrap();
+        let conversation = self.runtime.create_conversation(None, "summary").unwrap();
         self.runtime
-            .set_task_lilia_permission_mode(&task.id, mode)
+            .set_conversation_lilia_permission_mode(&conversation.id, mode)
             .unwrap();
-        task
+        conversation
     }
 
     fn script(&self, replies: Vec<Reply>) {
@@ -102,7 +102,7 @@ impl Fixture {
     fn turn(&self, conversation: &ProductConversation, replies: Vec<Reply>) {
         self.script(replies);
         self.runtime
-            .run_task_prompt(&conversation.id, "go")
+            .run_conversation_prompt(&conversation.id, "go")
             .expect("run turn");
     }
 
@@ -276,7 +276,7 @@ fn failed_and_interrupted_turns_keep_what_they_did() {
     assert!(
         fixture
             .runtime
-            .run_task_prompt(&conversation.id, "go")
+            .run_conversation_prompt(&conversation.id, "go")
             .is_err()
     );
     let failed = fixture.only_summary(&conversation);
@@ -288,13 +288,20 @@ fn failed_and_interrupted_turns_keep_what_they_did() {
         "touch started && sleep 30 && ./pytest 0",
     )]);
     std::thread::scope(|scope| {
-        let turn = scope.spawn(|| fixture.runtime.run_task_prompt(&conversation.id, "go"));
+        let turn = scope.spawn(|| {
+            fixture
+                .runtime
+                .run_conversation_prompt(&conversation.id, "go")
+        });
         let deadline = Instant::now() + Duration::from_secs(20);
         while !fixture.workspace.path().join("started").exists() {
             assert!(Instant::now() < deadline, "the command did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
-        fixture.runtime.interrupt_task(&conversation.id).unwrap();
+        fixture
+            .runtime
+            .interrupt_conversation(&conversation.id)
+            .unwrap();
         let _ = turn.join().unwrap();
     });
     let interrupted = fixture.only_summary(&conversation);
@@ -320,11 +327,11 @@ fn a_turn_that_waits_for_approval_is_summed_up_once_it_ends() {
     );
     let pending = fixture
         .runtime
-        .task_pending_approvals(&conversation.id)
+        .conversation_pending_approvals(&conversation.id)
         .unwrap();
     fixture
         .runtime
-        .submit_task_approval(
+        .submit_conversation_approval(
             &conversation.id,
             &pending[0].turn_id,
             vec![PermissionDecision {
@@ -366,7 +373,7 @@ fn subagent_work_counts_for_the_parent_turn() {
     });
     fixture
         .runtime
-        .run_task_prompt(&conversation.id, "go")
+        .run_conversation_prompt(&conversation.id, "go")
         .expect("run turn");
     let summary = fixture.only_summary(&conversation);
     assert_eq!((summary.files_changed, summary.added_lines), (1, 1));
@@ -382,7 +389,7 @@ fn a_fork_takes_along_only_the_turns_it_contains() {
     fixture.turn(&conversation, vec![write_call("a.txt", "one\n")]);
     let fork = fixture
         .runtime
-        .fork_task(&conversation.id, Some(0))
+        .fork_conversation(&conversation.id, Some(0))
         .unwrap();
     assert_eq!(fixture.only_summary(&fork), first);
 }

@@ -17,7 +17,7 @@ fn saving_provider_model_limits_immediately_updates_context_telemetry() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
     runtime
-        .create_task(None, "Context Telemetry")
+        .create_conversation(None, "Context Telemetry")
         .expect("create initial task");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 

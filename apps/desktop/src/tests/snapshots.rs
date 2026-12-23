@@ -324,7 +324,7 @@ fn offscreen_snapshots_render_browser_and_remote_settings_in_light_and_dark_them
             initial.tools.browser.browser_tabs = vec![crate::store::BrowserTabRow {
                 key: String::from("proj-demo:task-demo:tab-1"),
                 project_id: String::from("proj-demo"),
-                task_id: String::from("task-demo"),
+                conversation_id: String::from("task-demo"),
                 tab_id: String::from("tab-1"),
                 control_label: String::from("Agent"),
                 is_human_control: false,
@@ -471,7 +471,7 @@ fn offscreen_snapshots_render_signature_timeline_in_light_and_dark_themes() {
 
     let mut store = WorkbenchStore::initial(LiliaMode::Code);
     store.shell.active_project_id = String::from("proj-sig");
-    store.shell.active_task_id = String::from("task-sig");
+    store.shell.active_conversation_id = String::from("task-sig");
     store.settings.provider_ready = true;
     store.conversation.timeline.timeline_entries = vec![
         TimelineEntryRow::user(
@@ -799,9 +799,10 @@ fn offscreen_snapshots_render_activity_overview_and_detail_modes() {
 #[test]
 fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     use crate::store::{
-        ContextProviderRow, DiffFileRow, DiffHunkRow, DiffLineRow, GitStatusEntryRow, ProjectRow,
-        ProviderProfileRow, RuntimeScopeRow, RuntimeToolRow, SettingsSection, SubagentRow, TaskRow,
-        TerminalRecordRow, UserPluginRow, WorkbenchTab, WorkspaceFileEntryRow,
+        ContextProviderRow, ConversationRow, DiffFileRow, DiffHunkRow, DiffLineRow,
+        GitStatusEntryRow, ProjectRow, ProviderProfileRow, RuntimeScopeRow, RuntimeToolRow,
+        SettingsSection, SubagentRow, TerminalRecordRow, UserPluginRow, WorkbenchTab,
+        WorkspaceFileEntryRow,
     };
     use crate::timeline::{StepKind, TimelineEntryRow, TimelineTone};
 
@@ -816,7 +817,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
 
     let mut overview_base = populated_sample_store();
     overview_base.shell.active_project_id = String::from("proj-lilia");
-    overview_base.shell.active_task_id = String::from("task-layout");
+    overview_base.shell.active_conversation_id = String::from("task-layout");
     overview_base.shell.projects = vec![
         ProjectRow {
             id: String::from("proj-lilia"),
@@ -829,22 +830,22 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             workspace_path: String::from("D:/PROJECT/workspace/NanaUI"),
         },
     ];
-    overview_base.shell.tasks = vec![
-        TaskRow {
+    overview_base.shell.conversations = vec![
+        ConversationRow {
             id: String::from("task-layout"),
             project_id: String::from("proj-lilia"),
             title: String::from("全应用布局与信息架构重构"),
             run_state: lilia_harness::ConversationRunState::Running,
             updated_at_ms: 0,
         },
-        TaskRow {
+        ConversationRow {
             id: String::from("task-diff"),
             project_id: String::from("proj-lilia"),
             title: String::from("接入原生 DiffView 分栏对比"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
         },
-        TaskRow {
+        ConversationRow {
             id: String::from("task-tree"),
             project_id: String::from("proj-nana"),
             title: String::from("优化 TreeView 折叠节点间距"),
@@ -1172,20 +1173,20 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     home_base.shell.providers_initialized = true;
     home_base.settings.provider_ready = true;
     home_base.shell.dock_hidden = crate::store::default_dock_hidden();
-    home_base.shell.active_task_id = String::from("task-new");
+    home_base.shell.active_conversation_id = String::from("task-new");
     let now = home_base.shell.now_unix_ms;
-    let row = |id: &str, project: &str, title: &str, minutes: i64| TaskRow {
+    let row = |id: &str, project: &str, title: &str, minutes: i64| ConversationRow {
         id: id.to_owned(),
         project_id: project.to_owned(),
         title: title.to_owned(),
         run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: now - minutes * 60_000,
     };
-    home_base.shell.tasks = vec![
+    home_base.shell.conversations = vec![
         row(
             "task-new",
             "proj-lilia",
-            lilia_harness::DEFAULT_TASK_TITLE,
+            lilia_harness::DEFAULT_CONVERSATION_TITLE,
             0,
         ),
         row("task-1", "proj-lilia", "全应用布局与信息架构重构", 4),
@@ -1202,11 +1203,11 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
         row("task-7", "proj-lilia", "调查启动变慢", 60 * 24 * 40),
         row("task-8", "proj-nana", "优化 TreeView 折叠节点间距", 12),
     ];
-    home_base.conversation.live.generating_task_ids = vec![String::from("task-1")];
-    home_base.conversation.live.unread_task_ids = vec![String::from("task-2")];
+    home_base.conversation.live.generating_conversation_ids = vec![String::from("task-1")];
+    home_base.conversation.live.unread_conversation_ids = vec![String::from("task-2")];
     home_base.shell.global_pending_interactions = vec![crate::store::GlobalPendingInteractionRow {
-        task_id: String::from("task-8"),
-        task_title: String::from("优化 TreeView 折叠节点间距"),
+        conversation_id: String::from("task-8"),
+        conversation_title: String::from("优化 TreeView 折叠节点间距"),
         kind_label: String::from("待审批 1"),
         count: 1,
     }];
@@ -1239,7 +1240,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     session_dark.conversation.session.subagent_approvals =
         vec![crate::store::SubagentApprovalRow {
             id: 1,
-            task_id: session_dark.shell.active_task_id.clone(),
+            conversation_id: session_dark.shell.active_conversation_id.clone(),
             tool: String::from("terminal.exec"),
             detail: String::from("cargo test --workspace\ncwd: apps/desktop"),
         }];
@@ -1944,7 +1945,7 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     browser_store.tools.browser.browser_tabs = vec![crate::store::BrowserTabRow {
         key: String::from("proj-1:task-1:tab-1"),
         project_id: String::from("proj-1"),
-        task_id: String::from("task-1"),
+        conversation_id: String::from("task-1"),
         tab_id: String::from("tab-1"),
         safe_url: String::from("https://example.org/docs"),
         title: String::from("Example Docs"),
@@ -2557,7 +2558,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
 
     settle_host(&mut host, 12);
 
-    // Open the temporary Git workspace and create a second task so DeleteTask has a clean target
+    // Open the temporary Git workspace and create a second conversation so DeleteConversation has a clean target
     let workspace_str = workspace.path().display().to_string();
     {
         let program = host.program_mut();
@@ -2598,7 +2599,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         program
             .state
             .inner
-            .new_task_in_project(
+            .new_conversation_in_project(
                 WindowId::PRIMARY,
                 window.document.context_mut(),
                 &project_id,
@@ -2611,8 +2612,11 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session")
             .store;
-        let first_task_id = store.shell().active_task_id().get_untracked();
-        store.shell().renaming_task_id().set(first_task_id);
+        let first_conversation_id = store.shell().active_conversation_id().get_untracked();
+        store
+            .shell()
+            .renaming_conversation_id()
+            .set(first_conversation_id);
         store.shell().rename_draft().set(String::from("准备工作区"));
         program
             .state
@@ -2621,7 +2625,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .expect("name initial task");
     }
     settle_host(&mut host, 8);
-    click_registered_target(&mut host, target_ids::NEW_TASK);
+    click_registered_target(&mut host, target_ids::NEW_CONVERSATION);
     {
         let program = host.program_mut();
         let window = program
@@ -2666,7 +2670,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         let world = window.document.context().world();
         let mut stack = vec![session.shell.stable_id()];
         let mut found_project_text = false;
-        let mut found_task_text = false;
+        let mut found_conversation_text = false;
         while let Some(id) = stack.pop() {
             if let Some(node) = world.node(id) {
                 if let Some(a11y) = world.accessibility(id) {
@@ -2684,7 +2688,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
                             Some("新会话"),
                             "sidebar task row must keep visible text label"
                         );
-                        found_task_text = true;
+                        found_conversation_text = true;
                     }
                 }
                 stack.extend(node.children.iter().copied());
@@ -2694,7 +2698,10 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             found_project_text,
             "expected sidebar project row text for {project_label}"
         );
-        assert!(found_task_text, "expected sidebar task row text for 新会话");
+        assert!(
+            found_conversation_text,
+            "expected sidebar task row text for 新会话"
+        );
     }
 
     // b. Composer `/` slash command & `@lib` mention via native TextArea::completions
@@ -2899,8 +2906,8 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         assert!(session.active_toasts.is_empty());
     }
 
-    // d. ConfirmDialog: RequestConfirm(DeleteTask) -> Escape cancel -> re-open -> click CONFIRM
-    let (task_to_delete, initial_task_count) = {
+    // d. ConfirmDialog: RequestConfirm(DeleteConversation) -> Escape cancel -> re-open -> click CONFIRM
+    let (conversation_to_delete, initial_task_count) = {
         let session = host
             .program()
             .state
@@ -2908,8 +2915,12 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         (
-            session.store.shell().active_task_id().get_untracked(),
-            session.store.shell().tasks().len(),
+            session
+                .store
+                .shell()
+                .active_conversation_id()
+                .get_untracked(),
+            session.store.shell().conversations().len(),
         )
     };
     assert!(initial_task_count >= 2);
@@ -2925,7 +2936,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .request_confirm(
                 WindowId::PRIMARY,
                 window.document.context_mut(),
-                PendingConfirmAction::DeleteTask(task_to_delete.clone()),
+                PendingConfirmAction::DeleteConversation(conversation_to_delete.clone()),
             )
             .expect("request confirm delete task");
     }
@@ -2949,7 +2960,10 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         assert!(!session.store.shell().confirm_open().get_untracked());
-        assert_eq!(session.store.shell().tasks().len(), initial_task_count);
+        assert_eq!(
+            session.store.shell().conversations().len(),
+            initial_task_count
+        );
     }
 
     {
@@ -2964,7 +2978,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .request_confirm(
                 WindowId::PRIMARY,
                 window.document.context_mut(),
-                PendingConfirmAction::DeleteTask(task_to_delete),
+                PendingConfirmAction::DeleteConversation(conversation_to_delete),
             )
             .expect("re-open confirm delete task");
     }
@@ -2987,7 +3001,10 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .window_session(WindowId::PRIMARY)
             .expect("session");
         assert!(!session.store.shell().confirm_open().get_untracked());
-        assert_eq!(session.store.shell().tasks().len(), initial_task_count - 1);
+        assert_eq!(
+            session.store.shell().conversations().len(),
+            initial_task_count - 1
+        );
     }
     let (_, _pixels_07, _) = capture_step(&mut host, &out_dir, "07-after-confirm-delete.png");
     host.advance_clock(Duration::from_secs(5));
@@ -3011,7 +3028,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     }
 
     // d2. Sidebar quick archive: single click archives immediately and shows Undo toast
-    let archive_task = host
+    let archive_conversation = host
         .program()
         .state
         .inner
@@ -3019,10 +3036,11 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         .expect("session")
         .store
         .shell()
-        .active_task_id()
+        .active_conversation_id()
         .get_untracked();
-    let task_row_target = target_ids::task_target_id(&archive_task);
-    let quick_archive_target = target_ids::task_quick_archive_target_id(&archive_task);
+    let conversation_row_target = target_ids::conversation_target_id(&archive_conversation);
+    let quick_archive_target =
+        target_ids::conversation_quick_archive_target_id(&archive_conversation);
     let is_archived = |host: &HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>| {
         host.program()
             .state
@@ -3031,12 +3049,12 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .expect("session")
             .store
             .shell()
-            .archived_task_ids()
+            .archived_conversation_ids()
             .get_untracked()
             .iter()
-            .any(|id| id == &archive_task)
+            .any(|id| id == &archive_conversation)
     };
-    hover_registered_target(&mut host, &task_row_target);
+    hover_registered_target(&mut host, &conversation_row_target);
     settle_host(&mut host, 6);
     click_registered_target(&mut host, &quick_archive_target);
     settle_host(&mut host, 12);
@@ -3437,7 +3455,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             .set(vec![crate::store::BrowserTabRow {
                 key: tab_key.clone(),
                 project_id: String::from("proj-1"),
-                task_id: String::from("task-1"),
+                conversation_id: String::from("task-1"),
                 tab_id: String::from("tab-1"),
                 safe_url: String::from("https://example.org/docs"),
                 title: String::from("Example Docs"),
@@ -3792,15 +3810,15 @@ fn offscreen_snapshots_stage1_components_in_light_and_dark_themes() {
 
     // Case 3: AskUser + Streaming NativeMarkdown + Composer Autocomplete Popover
     let mut conv_store = populated_sample_store();
-    conv_store.conversation.live.generating_task_ids = vec![String::from("task-demo")];
+    conv_store.conversation.live.generating_conversation_ids = vec![String::from("task-demo")];
     conv_store.conversation.live.live_streams.insert(
         String::from("task-demo"),
-        crate::store::LiveTaskStreamState {
-            task_id: String::from("task-demo"),
+        crate::store::LiveConversationStreamState {
+            conversation_id: String::from("task-demo"),
             reply_text: String::from(
                 "## 正在生成方案\n\n- 保持 `NativeMarkdown` 节点稳定\n- 选择下方选项继续",
             ),
-            ..crate::store::LiveTaskStreamState::empty("task-demo")
+            ..crate::store::LiveConversationStreamState::empty("task-demo")
         },
     );
     conv_store.conversation.composer.draft_prompt = String::from("/");
@@ -4050,7 +4068,7 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
             last_run_label: String::from("上次执行：今天 09:00"),
         });
 
-    // Case 3: Active Task in Sidebar (parent project stays Idle) + Flat Composer TextArea + InteractionRequestCard
+    // Case 3: Active Conversation in Sidebar (parent project stays Idle) + Flat Composer TextArea + InteractionRequestCard
     let mut conv_stage2 = populated_sample_store();
     conv_stage2.shell.sidebar_visible = true;
     conv_stage2.shell.projects = vec![crate::store::ProjectRow {
@@ -4058,7 +4076,7 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
         name: String::from("LiliaCode"),
         workspace_path: String::from("G:\\LiliaCode"),
     }];
-    conv_stage2.shell.tasks = vec![crate::store::TaskRow {
+    conv_stage2.shell.conversations = vec![crate::store::ConversationRow {
         id: String::from("task-demo"),
         project_id: String::from("proj-demo"),
         title: String::from("Stage 2 Alignment"),
@@ -4066,7 +4084,7 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
         updated_at_ms: 0,
     }];
     conv_stage2.shell.active_project_id = String::from("proj-demo");
-    conv_stage2.shell.active_task_id = String::from("task-demo");
+    conv_stage2.shell.active_conversation_id = String::from("task-demo");
     conv_stage2.conversation.composer.draft_prompt =
         String::from("检查扁平化输入框与无重复标题卡片");
 
@@ -4228,7 +4246,7 @@ fn stage3_offscreen_snapshots_light_and_dark_all_pass() {
     browser_store.tools.browser.browser_tabs = vec![crate::store::BrowserTabRow {
         key: String::from("proj-demo:task-demo:tab-1"),
         project_id: String::from("proj-demo"),
-        task_id: String::from("task-demo"),
+        conversation_id: String::from("task-demo"),
         tab_id: String::from("tab-1"),
         control_label: String::from("Agent"),
         is_human_control: false,
@@ -4480,7 +4498,7 @@ impl nana_ui::ApplicationState for PreseededDesktopApp {
 }
 
 #[test]
-fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
+fn p0_2_resume_interrupted_conversation_works_for_one_turn_and_two_turn_conversations() {
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
@@ -4565,8 +4583,8 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
     });
 
     let home = tempfile::tempdir().expect("temp home");
-    let task_one_id;
-    let task_two_id;
+    let conversation_one_id;
+    let conversation_two_id;
     {
         let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open preseed");
         runtime
@@ -4591,35 +4609,35 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
             .expect("save provider");
 
         let t1 = runtime
-            .create_task(None, "One Turn Interrupted")
+            .create_conversation(None, "One Turn Interrupted")
             .expect("t1");
         runtime
-            .run_task_prompt(&t1.id, "single turn prompt")
+            .run_conversation_prompt(&t1.id, "single turn prompt")
             .expect("t1 turn 1");
         let t2 = runtime
-            .create_task(None, "Two Turn Interrupted")
+            .create_conversation(None, "Two Turn Interrupted")
             .expect("t2");
         runtime
-            .run_task_prompt(&t2.id, "first turn prompt")
+            .run_conversation_prompt(&t2.id, "first turn prompt")
             .expect("t2 turn 1");
         runtime
-            .run_task_prompt(&t2.id, "second turn prompt")
+            .run_conversation_prompt(&t2.id, "second turn prompt")
             .expect("t2 turn 2");
 
         for tid in [&t1.id, &t2.id] {
-            let mut task = runtime
+            let mut conversation = runtime
                 .product_store()
                 .get_conversation(tid)
                 .expect("get task");
-            let expected = task.revision.into();
-            task.interrupted_at = Some(1);
+            let expected = conversation.revision.into();
+            conversation.interrupted_at = Some(1);
             runtime
                 .product_store()
-                .update_conversation(task, expected)
+                .update_conversation(conversation, expected)
                 .expect("mark interrupted");
         }
-        task_one_id = t1.id;
-        task_two_id = t2.id;
+        conversation_one_id = t1.id;
+        conversation_two_id = t2.id;
     }
 
     TEST_HOME_OVERRIDE.with(|slot| {
@@ -4643,7 +4661,7 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
         .window_session(WindowId::PRIMARY)
         .expect("primary session")
         .store;
-    assert_eq!(store.shell().interrupted_tasks().len(), 2);
+    assert_eq!(store.shell().interrupted_conversations().len(), 2);
 
     let wait_until_idle = |host: &mut Host, tid: &lilia_harness::ConversationId| {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -4652,7 +4670,7 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
             let generating = store
                 .conversation()
                 .live()
-                .generating_task_ids()
+                .generating_conversation_ids()
                 .get_untracked()
                 .iter()
                 .any(|id| id == tid.as_str());
@@ -4662,7 +4680,7 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
                     .state
                     .inner
                     .harness_read()
-                    .task_messages(tid)
+                    .conversation_messages(tid)
                     .expect("task_messages");
                 if msgs
                     .last()
@@ -4676,8 +4694,10 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
         panic!("timed out waiting for resumed task {}", tid.as_str());
     };
 
-    host.update(ShellMsg::ResumeInterruptedTask(task_one_id.as_str().to_owned()).into());
-    let t1_msgs = wait_until_idle(&mut host, &task_one_id);
+    host.update(
+        ShellMsg::ResumeInterruptedConversation(conversation_one_id.as_str().to_owned()).into(),
+    );
+    let t1_msgs = wait_until_idle(&mut host, &conversation_one_id);
     assert_eq!(
         t1_msgs.len(),
         2,
@@ -4690,14 +4710,16 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
             .state
             .inner
             .harness_read()
-            .list_interrupted_tasks()
+            .list_interrupted_conversations()
             .expect("list interrupted")
             .iter()
-            .all(|t| t.id != task_one_id)
+            .all(|t| t.id != conversation_one_id)
     );
 
-    host.update(ShellMsg::ResumeInterruptedTask(task_two_id.as_str().to_owned()).into());
-    let t2_msgs = wait_until_idle(&mut host, &task_two_id);
+    host.update(
+        ShellMsg::ResumeInterruptedConversation(conversation_two_id.as_str().to_owned()).into(),
+    );
+    let t2_msgs = wait_until_idle(&mut host, &conversation_two_id);
     assert_eq!(
         t2_msgs.len(),
         4,
@@ -4711,7 +4733,7 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
             .state
             .inner
             .harness_read()
-            .list_interrupted_tasks()
+            .list_interrupted_conversations()
             .expect("list interrupted")
             .is_empty()
     );
@@ -4938,7 +4960,10 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
     base_store.conversation.timeline.telemetry_context_percent = Some(38);
     base_store.settings.cache_hit_label = String::from("82%");
     base_store.conversation.timeline.telemetry_cost_label = String::from("$0.04");
-    base_store.conversation.composer.task_reasoning_effort = String::from("high");
+    base_store
+        .conversation
+        .composer
+        .conversation_reasoning_effort = String::from("high");
 
     let mut theme_pixels = Vec::new();
     for (theme_idx, (theme_name, appearance)) in [
@@ -5119,7 +5144,7 @@ fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_rende
     settle_host(&mut host, 12);
 
     let workspace_str = workspace.path().display().to_string();
-    let (project_id, task_id) = {
+    let (project_id, conversation_id) = {
         let program = host.program_mut();
         let window = program
             .windows
@@ -5150,7 +5175,7 @@ fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_rende
         program
             .state
             .inner
-            .new_task_in_project(WindowId::PRIMARY, window.document.context_mut(), &pid)
+            .new_conversation_in_project(WindowId::PRIMARY, window.document.context_mut(), &pid)
             .expect("create task");
         let tid = program
             .state
@@ -5159,15 +5184,15 @@ fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_rende
             .expect("session")
             .store
             .shell()
-            .active_task_id()
+            .active_conversation_id()
             .get_untracked();
         (pid, tid)
     };
     settle_host(&mut host, 12);
 
     let project_row_target = target_ids::project_target_id(&project_id);
-    let task_row_target = target_ids::task_target_id(&task_id);
-    let task_menu_target = target_ids::task_menu_target_id(&task_id);
+    let conversation_row_target = target_ids::conversation_target_id(&conversation_id);
+    let conversation_menu_target = target_ids::conversation_menu_target_id(&conversation_id);
 
     // 1. Right-click project row and move pointer far outside the row: menu MUST stay open.
     let proj_point = host
@@ -5267,11 +5292,14 @@ fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_rende
         );
     }
 
-    // 2. Hover task row and click its `...` button, then leave row: menu MUST stay open.
-    host.hover_target(WindowId::PRIMARY, &target_for(&host, &task_row_target))
-        .expect("hover task row");
+    // 2. Hover conversation row and click its `...` button, then leave row: menu MUST stay open.
+    host.hover_target(
+        WindowId::PRIMARY,
+        &target_for(&host, &conversation_row_target),
+    )
+    .expect("hover task row");
     settle_host(&mut host, 8);
-    let dots_target = target_for(&host, &task_menu_target);
+    let dots_target = target_for(&host, &conversation_menu_target);
     host.click_target(WindowId::PRIMARY, &dots_target)
         .expect("click task ... menu trigger");
     settle_host(&mut host, 10);
@@ -5298,7 +5326,7 @@ fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_rende
             .expect("primary window");
         assert_eq!(
             session.store.shell().sidebar_menu_kind().get_untracked(),
-            SidebarMenuKind::Task
+            SidebarMenuKind::Conversation
         );
         assert!(
             window
@@ -5310,7 +5338,7 @@ fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_rende
         );
     }
 
-    // Dismiss and verify right-clicking task row in Dark and Light themes renders cleanly and passes accessibility.
+    // Dismiss and verify right-clicking conversation row in Dark and Light themes renders cleanly and passes accessibility.
     host.click(WindowId::PRIMARY, (720.0, 420.0))
         .expect("click outside to dismiss menu");
     settle_host(&mut host, 10);
@@ -5334,10 +5362,13 @@ fn offscreen_headless_sidebar_right_click_menu_persists_on_mouse_leave_and_rende
         }
         settle_host(&mut host, 10);
 
-        let task_point = host
-            .target_point(WindowId::PRIMARY, &target_for(&host, &task_row_target))
+        let conversation_point = host
+            .target_point(
+                WindowId::PRIMARY,
+                &target_for(&host, &conversation_row_target),
+            )
             .expect("task row point");
-        host.click_button(WindowId::PRIMARY, task_point, 2)
+        host.click_button(WindowId::PRIMARY, conversation_point, 2)
             .expect("right-click task row");
         settle_host(&mut host, 10);
 

@@ -102,10 +102,10 @@ struct PersistedPermissionModes {
     default_mode: Option<LiliaPermissionMode>,
     #[serde(default)]
     #[serde(rename = "tasks")]
-    tasks: BTreeMap<String, LiliaPermissionMode>,
+    conversations: BTreeMap<String, LiliaPermissionMode>,
 }
 
-/// Durable global & per-task permission mode registry (`permission_modes.json`), durable rules
+/// Durable global & per-conversation permission mode registry (`permission_modes.json`), durable rules
 /// (`permission_rules.json`), plus in-memory session-scoped tool allow-rules ("Allow for session").
 pub struct PermissionModeRegistry {
     path: Option<PathBuf>,
@@ -186,51 +186,56 @@ impl PermissionModeRegistry {
         self.persist(&snapshot)
     }
 
-    pub fn mode_for(&self, task_id: &ConversationId) -> Option<AgentPermissionMode> {
-        self.lilia_mode_for(task_id)
+    pub fn mode_for(&self, conversation_id: &ConversationId) -> Option<AgentPermissionMode> {
+        self.lilia_mode_for(conversation_id)
             .map(LiliaPermissionMode::as_agent_mode)
     }
 
-    pub fn lilia_mode_for(&self, task_id: &ConversationId) -> Option<LiliaPermissionMode> {
+    pub fn lilia_mode_for(&self, conversation_id: &ConversationId) -> Option<LiliaPermissionMode> {
         self.state
             .lock()
             .ok()
-            .and_then(|guard| guard.tasks.get(task_id.as_str()).copied())
+            .and_then(|guard| guard.conversations.get(conversation_id.as_str()).copied())
     }
 
     pub fn set_mode(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         mode: AgentPermissionMode,
     ) -> Result<(), HarnessError> {
-        self.set_lilia_mode(task_id, LiliaPermissionMode::from_agent_mode(mode))
+        self.set_lilia_mode(conversation_id, LiliaPermissionMode::from_agent_mode(mode))
     }
 
     pub fn set_lilia_mode(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         mode: LiliaPermissionMode,
     ) -> Result<(), HarnessError> {
         let snapshot = {
             let mut guard = self.state.lock().map_err(|_| {
                 HarnessError::Runtime("permission mode registry mutex poisoned".into())
             })?;
-            guard.tasks.insert(task_id.as_str().to_owned(), mode);
+            guard
+                .conversations
+                .insert(conversation_id.as_str().to_owned(), mode);
             guard.clone()
         };
         self.persist(&snapshot)
     }
 
-    pub fn remove_task(&self, task_id: &ConversationId) -> Result<(), HarnessError> {
+    pub fn remove_conversation(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<(), HarnessError> {
         let snapshot = {
             let mut guard = self.state.lock().map_err(|_| {
                 HarnessError::Runtime("permission mode registry mutex poisoned".into())
             })?;
-            guard.tasks.remove(task_id.as_str());
+            guard.conversations.remove(conversation_id.as_str());
             guard.clone()
         };
         if let Ok(mut allowed) = self.session_allowed_tools.lock() {
-            allowed.remove(task_id.as_str());
+            allowed.remove(conversation_id.as_str());
         }
         self.persist(&snapshot)
     }
@@ -377,7 +382,7 @@ impl PermissionModeRegistry {
 
     pub fn allow_tool_for_session(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
         tool_name: &str,
     ) -> Result<(), HarnessError> {
         let trimmed = tool_name.trim();
@@ -389,13 +394,17 @@ impl PermissionModeRegistry {
             .lock()
             .map_err(|_| HarnessError::Runtime("session tool allow-list mutex poisoned".into()))?;
         guard
-            .entry(task_id.as_str().to_owned())
+            .entry(conversation_id.as_str().to_owned())
             .or_default()
             .insert(trimmed.to_owned());
         Ok(())
     }
 
-    pub fn is_tool_allowed_for_session(&self, task_id: &ConversationId, tool_name: &str) -> bool {
+    pub fn is_tool_allowed_for_session(
+        &self,
+        conversation_id: &ConversationId,
+        tool_name: &str,
+    ) -> bool {
         let trimmed = tool_name.trim();
         if trimmed.is_empty() {
             return false;
@@ -403,17 +412,21 @@ impl PermissionModeRegistry {
         self.session_allowed_tools
             .lock()
             .ok()
-            .and_then(|guard| guard.get(task_id.as_str()).map(|set| set.contains(trimmed)))
+            .and_then(|guard| {
+                guard
+                    .get(conversation_id.as_str())
+                    .map(|set| set.contains(trimmed))
+            })
             .unwrap_or(false)
     }
 
-    pub fn session_allowed_tools(&self, task_id: &ConversationId) -> Vec<String> {
+    pub fn session_allowed_tools(&self, conversation_id: &ConversationId) -> Vec<String> {
         self.session_allowed_tools
             .lock()
             .ok()
             .and_then(|guard| {
                 guard
-                    .get(task_id.as_str())
+                    .get(conversation_id.as_str())
                     .map(|set| set.iter().cloned().collect())
             })
             .unwrap_or_default()
@@ -421,13 +434,13 @@ impl PermissionModeRegistry {
 
     pub fn clear_session_allowed_tools(
         &self,
-        task_id: &ConversationId,
+        conversation_id: &ConversationId,
     ) -> Result<(), HarnessError> {
         let mut guard = self
             .session_allowed_tools
             .lock()
             .map_err(|_| HarnessError::Runtime("session tool allow-list mutex poisoned".into()))?;
-        guard.remove(task_id.as_str());
+        guard.remove(conversation_id.as_str());
         Ok(())
     }
 
@@ -463,7 +476,7 @@ fn parse_persisted_permission_modes(raw: &str) -> PersistedPermissionModes {
     {
         return parsed;
     }
-    let tasks = serde_json::from_str::<BTreeMap<String, LiliaPermissionMode>>(raw).unwrap_or_else(
+    let conversations = serde_json::from_str::<BTreeMap<String, LiliaPermissionMode>>(raw).unwrap_or_else(
         |_| {
             serde_json::from_str::<BTreeMap<String, AgentPermissionMode>>(raw)
                 .unwrap_or_default()
@@ -474,7 +487,7 @@ fn parse_persisted_permission_modes(raw: &str) -> PersistedPermissionModes {
     );
     PersistedPermissionModes {
         default_mode: None,
-        tasks,
+        conversations,
     }
 }
 
@@ -1505,35 +1518,43 @@ mod tests {
     fn permission_mode_registry_persists_modes_and_scopes_session_allowlist() {
         let temp = tempfile::tempdir().expect("temp dir");
         let path = temp.path().join("permission_modes.json");
-        let task_id = ConversationId::new("task-perm-1").expect("task id");
+        let conversation_id = ConversationId::new("task-perm-1").expect("task id");
 
         let registry = PermissionModeRegistry::open(&path).expect("open registry");
-        assert_eq!(registry.mode_for(&task_id), None);
+        assert_eq!(registry.mode_for(&conversation_id), None);
 
         registry
-            .set_mode(&task_id, AgentPermissionMode::Full)
+            .set_mode(&conversation_id, AgentPermissionMode::Full)
             .expect("set full");
-        assert_eq!(registry.mode_for(&task_id), Some(AgentPermissionMode::Full));
+        assert_eq!(
+            registry.mode_for(&conversation_id),
+            Some(AgentPermissionMode::Full)
+        );
 
         registry
-            .allow_tool_for_session(&task_id, "terminal.exec")
+            .allow_tool_for_session(&conversation_id, "terminal.exec")
             .expect("allow terminal.exec");
         registry
-            .allow_tool_for_session(&task_id, "workspace.write_file")
+            .allow_tool_for_session(&conversation_id, "workspace.write_file")
             .expect("allow workspace.write_file");
-        assert!(registry.is_tool_allowed_for_session(&task_id, "terminal.exec"));
+        assert!(registry.is_tool_allowed_for_session(&conversation_id, "terminal.exec"));
         assert_eq!(
-            registry.session_allowed_tools(&task_id),
+            registry.session_allowed_tools(&conversation_id),
             vec!["terminal.exec", "workspace.write_file"]
         );
 
         let reopened = PermissionModeRegistry::open(&path).expect("reopen registry");
-        assert_eq!(reopened.mode_for(&task_id), Some(AgentPermissionMode::Full));
+        assert_eq!(
+            reopened.mode_for(&conversation_id),
+            Some(AgentPermissionMode::Full)
+        );
         // Session allow-list is intentionally session-scoped (in-memory only).
-        assert!(reopened.session_allowed_tools(&task_id).is_empty());
+        assert!(reopened.session_allowed_tools(&conversation_id).is_empty());
 
-        reopened.remove_task(&task_id).expect("remove task");
-        assert_eq!(reopened.mode_for(&task_id), None);
+        reopened
+            .remove_conversation(&conversation_id)
+            .expect("remove task");
+        assert_eq!(reopened.mode_for(&conversation_id), None);
     }
 
     #[test]
@@ -1541,18 +1562,21 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let modes_path = temp.path().join("permission_modes.json");
         let rules_path = temp.path().join("permission_rules.json");
-        let task_id = ConversationId::new("task-perm-4mode").expect("task id");
+        let conversation_id = ConversationId::new("task-perm-4mode").expect("task id");
 
         let registry =
             PermissionModeRegistry::open_with_rules(&modes_path, &rules_path).expect("open");
         registry
-            .set_lilia_mode(&task_id, LiliaPermissionMode::Bypass)
+            .set_lilia_mode(&conversation_id, LiliaPermissionMode::Bypass)
             .expect("set bypass");
         assert_eq!(
-            registry.lilia_mode_for(&task_id),
+            registry.lilia_mode_for(&conversation_id),
             Some(LiliaPermissionMode::Bypass)
         );
-        assert_eq!(registry.mode_for(&task_id), Some(AgentPermissionMode::Full));
+        assert_eq!(
+            registry.mode_for(&conversation_id),
+            Some(AgentPermissionMode::Full)
+        );
 
         registry
             .upsert_rule(PermissionRule {
@@ -1578,7 +1602,7 @@ mod tests {
         let reopened =
             PermissionModeRegistry::open_with_rules(&modes_path, &rules_path).expect("reopen");
         assert_eq!(
-            reopened.lilia_mode_for(&task_id),
+            reopened.lilia_mode_for(&conversation_id),
             Some(LiliaPermissionMode::Bypass)
         );
         assert_eq!(
@@ -1768,26 +1792,26 @@ mod tests {
     fn permission_mode_registry_persists_global_default_and_reads_legacy_flat_format() {
         let temp = tempfile::tempdir().expect("temp dir");
         let path = temp.path().join("permission_modes.json");
-        let task_a = ConversationId::new("task-legacy-1").expect("task a");
-        let task_b = ConversationId::new("task-new-2").expect("task b");
+        let conversation_a = ConversationId::new("task-legacy-1").expect("task a");
+        let conversation_b = ConversationId::new("task-new-2").expect("task b");
 
         std::fs::write(&path, r#"{"task-legacy-1":"bypass"}"#).expect("write legacy flat json");
         let registry = PermissionModeRegistry::open(&path).expect("open legacy");
         assert_eq!(registry.global_default(), None);
-        assert_eq!(registry.lilia_mode_for(&task_a), Some(LiliaPermissionMode::Bypass));
+        assert_eq!(registry.lilia_mode_for(&conversation_a), Some(LiliaPermissionMode::Bypass));
 
         registry
             .set_global_default(LiliaPermissionMode::Bypass)
             .expect("set global default");
         registry
-            .set_lilia_mode(&task_b, LiliaPermissionMode::AutoEdit)
+            .set_lilia_mode(&conversation_b, LiliaPermissionMode::AutoEdit)
             .expect("set task b");
 
         let reopened = PermissionModeRegistry::open(&path).expect("reopen envelope");
         assert_eq!(reopened.global_default(), Some(LiliaPermissionMode::Bypass));
-        assert_eq!(reopened.lilia_mode_for(&task_a), Some(LiliaPermissionMode::Bypass));
+        assert_eq!(reopened.lilia_mode_for(&conversation_a), Some(LiliaPermissionMode::Bypass));
         assert_eq!(
-            reopened.lilia_mode_for(&task_b),
+            reopened.lilia_mode_for(&conversation_b),
             Some(LiliaPermissionMode::AutoEdit)
         );
     }
@@ -1834,7 +1858,7 @@ mod tests {
 
         let modes: PersistedPermissionModes = serde_json::from_value(stored.clone()).unwrap();
 
-        assert_eq!(modes.tasks["task-1"], LiliaPermissionMode::Bypass);
+        assert_eq!(modes.conversations["task-1"], LiliaPermissionMode::Bypass);
         assert_eq!(serde_json::to_value(modes).unwrap(), stored);
     }
 }

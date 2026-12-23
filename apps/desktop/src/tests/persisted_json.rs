@@ -28,8 +28,8 @@ fn view_state_files_keep_their_json() {
         "browser_allow_localhost": true
     }));
     assert_eq!(prefs.active_project_id, "project-1");
-    assert_eq!(prefs.active_task_id, "task-1");
-    assert_eq!(prefs.task_sort_mode, "title");
+    assert_eq!(prefs.active_conversation_id, "task-1");
+    assert_eq!(prefs.conversation_sort_mode, "title");
 
     let drafts: PersistedDraftsState = load(json!({
         "task_drafts": { "task-1": ["Unsent text", []] },
@@ -46,6 +46,6 @@ fn view_state_files_keep_their_json() {
             "after": null
         }] }
     }));
-    assert_eq!(drafts.task_drafts["task-1"].0, "Unsent text");
+    assert_eq!(drafts.conversation_drafts["task-1"].0, "Unsent text");
     assert!(drafts.queued_prompts.contains_key("task-1"));
 }

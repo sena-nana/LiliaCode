@@ -41,9 +41,9 @@ impl Fixture {
             },
         )
         .expect("open harness");
-        let conversation = runtime.create_task(None, "approvals").unwrap().id;
+        let conversation = runtime.create_conversation(None, "approvals").unwrap().id;
         runtime
-            .set_task_lilia_permission_mode(&conversation, mode)
+            .set_conversation_lilia_permission_mode(&conversation, mode)
             .unwrap();
         Self {
             _home: home,
@@ -89,18 +89,18 @@ impl Fixture {
 
     fn prompt(&self) -> AgentRunResult {
         self.runtime
-            .run_task_prompt(&self.conversation, "go")
+            .run_conversation_prompt(&self.conversation, "go")
             .unwrap()
     }
 
     fn answer(&self, decision: PermissionDecisionKind) -> AgentRunResult {
         let request = self
             .runtime
-            .task_pending_approvals(&self.conversation)
+            .conversation_pending_approvals(&self.conversation)
             .unwrap()
             .remove(0);
         self.runtime
-            .submit_task_approval(
+            .submit_conversation_approval(
                 &self.conversation,
                 &request.turn_id,
                 vec![PermissionDecision {
@@ -118,10 +118,10 @@ impl Fixture {
     fn look_again(&self) -> AgentRunResult {
         let pending = self
             .runtime
-            .task_pending_approvals(&self.conversation)
+            .conversation_pending_approvals(&self.conversation)
             .unwrap();
         self.runtime
-            .submit_task_approval(&self.conversation, &pending[0].turn_id, Vec::new())
+            .submit_conversation_approval(&self.conversation, &pending[0].turn_id, Vec::new())
             .unwrap()
     }
 
@@ -269,7 +269,7 @@ fn an_input_changed_by_a_hook_is_judged_instead_of_the_original() {
         // Neither does a message that the waiting turn refuses change what the approval runs.
         fixture
             .runtime
-            .run_task_prompt(&fixture.conversation, "go")
+            .run_conversation_prompt(&fixture.conversation, "go")
             .unwrap_err();
         fixture.answer(PermissionDecisionKind::Approved);
         assert!(!fixture.has("keep.txt"), "{label}");
@@ -348,7 +348,7 @@ fn a_notice_from_a_hook_does_not_stop_the_approval() {
         assert!(fixture.has("made.txt"), "{label}");
         let noted = fixture
             .runtime
-            .task_events(&fixture.conversation)
+            .conversation_events(&fixture.conversation)
             .unwrap()
             .into_iter()
             .any(|entry| {

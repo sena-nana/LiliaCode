@@ -21,8 +21,8 @@ impl LiliaDesktopApp {
             return Ok(0);
         };
         let store = session.store;
-        let active_task = store.shell().active_task_id().get_untracked();
-        if self.guard_task_writable(window_id, cx, &active_task)? {
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
+        if self.guard_conversation_writable(window_id, cx, &active_conversation)? {
             return Ok(0);
         }
         let home = self.harness_read().paths().home().to_path_buf();
@@ -107,8 +107,11 @@ impl LiliaDesktopApp {
             return Ok(false);
         };
         let store = session.store;
-        let active_task = store.shell().active_task_id().get_untracked();
-        if self.task_read_only_reason(store, &active_task).is_some() {
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
+        if self
+            .conversation_read_only_reason(store, &active_conversation)
+            .is_some()
+        {
             return Ok(false);
         }
         let clipboard = crate::clipboard::host();
@@ -171,8 +174,8 @@ impl LiliaDesktopApp {
             return Ok(false);
         };
         let store = session.store;
-        let active_task = store.shell().active_task_id().get_untracked();
-        if self.guard_task_writable(window_id, cx, &active_task)? {
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
+        if self.guard_conversation_writable(window_id, cx, &active_conversation)? {
             return Ok(false);
         }
         let home = self.harness_read().paths().home().to_path_buf();
@@ -352,15 +355,15 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let task_id = store.shell().active_task_id().get_untracked();
-        if task_id.is_empty() {
+        let conversation_id = store.shell().active_conversation_id().get_untracked();
+        if conversation_id.is_empty() {
             self.show_toast(store, "warning", "当前没有可导出的活动任务轨迹");
             cx.flush_reactive()?;
             return Ok(());
         }
-        let parsed = lilia_harness::ConversationId::new(&task_id)
+        let parsed = lilia_harness::ConversationId::new(&conversation_id)
             .map_err(lilia_harness::HarnessError::from)?;
-        let safe_task: String = task_id
+        let safe_conversation: String = conversation_id
             .chars()
             .map(|ch| {
                 if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
@@ -377,7 +380,7 @@ impl LiliaDesktopApp {
             std::thread::spawn(move || {
                 let events = {
                     let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                    guard.task_events(&parsed)
+                    guard.conversation_events(&parsed)
                 };
                 let message = match events {
                     Err(err) => CodingMsg::TrajectoryExportCompleted {
@@ -392,7 +395,7 @@ impl LiliaDesktopApp {
                         } else {
                             CodingMsg::TrajectoryExportPrepared {
                                 jsonl,
-                                file_name: format!("{safe_task}.jsonl"),
+                                file_name: format!("{safe_conversation}.jsonl"),
                             }
                         }
                     }
@@ -402,7 +405,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
 
-        let events = self.harness_read().task_events(&parsed)?;
+        let events = self.harness_read().conversation_events(&parsed)?;
         let fallback_rows = store.tools().subagents().trajectory().get_untracked();
         let jsonl = build_trajectory_jsonl(&events, &fallback_rows);
         if jsonl.is_empty() {
@@ -416,7 +419,7 @@ impl LiliaDesktopApp {
             .paths()
             .product_artifacts_root()
             .join("trajectories");
-        let target = dir.join(format!("{safe_task}.jsonl"));
+        let target = dir.join(format!("{safe_conversation}.jsonl"));
         write_atomic_trajectory_file(&target, &jsonl)
             .map_err(|msg| DesktopError::Harness(lilia_harness::HarnessError::Agent(msg)))?;
         let display = target.to_string_lossy().into_owned();
@@ -466,8 +469,8 @@ impl LiliaDesktopApp {
                 | ParsedSlashCommand::Skill { .. }
                 | ParsedSlashCommand::McpPrompt { .. }
         ) {
-            let active_task = store.shell().active_task_id().get_untracked();
-            if self.guard_task_writable(window_id, cx, &active_task)? {
+            let active_conversation = store.shell().active_conversation_id().get_untracked();
+            if self.guard_conversation_writable(window_id, cx, &active_conversation)? {
                 return Ok(true);
             }
         }
@@ -485,7 +488,7 @@ impl LiliaDesktopApp {
         match parsed {
             ParsedSlashCommand::Clear => {
                 let project_id = store.shell().active_project_id().get_untracked();
-                self.new_task_in_project(window_id, cx, &project_id)?;
+                self.new_conversation_in_project(window_id, cx, &project_id)?;
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;
                     self.show_toast(store, "info", "已新建空白会话");
@@ -535,7 +538,7 @@ impl LiliaDesktopApp {
                 Ok(true)
             }
             ParsedSlashCommand::Fork => {
-                self.fork_task_at_turn(window_id, cx, None)?;
+                self.fork_conversation_at_turn(window_id, cx, None)?;
                 Ok(true)
             }
             ParsedSlashCommand::Diff => {
@@ -555,7 +558,7 @@ impl LiliaDesktopApp {
             ParsedSlashCommand::Effort(target) => {
                 let normalized = target.trim().to_ascii_lowercase();
                 if matches!(normalized.as_str(), "auto" | "low" | "medium" | "high") {
-                    self.set_task_reasoning_effort(window_id, cx, &normalized)?;
+                    self.set_conversation_reasoning_effort(window_id, cx, &normalized)?;
                 } else {
                     self.show_toast(store, "warning", "可用推理深度：auto、low、medium、high");
                     cx.flush_reactive()?;
@@ -584,7 +587,7 @@ impl LiliaDesktopApp {
                     normalized.as_str(),
                     "ask" | "full" | "auto" | "auto_edit" | "read_only" | "readonly" | "bypass"
                 ) {
-                    self.set_task_permission_mode(window_id, cx, &normalized)?;
+                    self.set_conversation_permission_mode(window_id, cx, &normalized)?;
                 } else {
                     self.show_toast(
                         store,
@@ -608,7 +611,7 @@ impl LiliaDesktopApp {
                 }
                 if needle == "default" || needle == "reset" || needle == "clear" {
                     return self
-                        .set_task_model_override(window_id, cx, None, None)
+                        .set_conversation_model_override(window_id, cx, None, None)
                         .map(|_| true);
                 }
                 let matched_from_providers = store
@@ -639,7 +642,7 @@ impl LiliaDesktopApp {
                     None
                 };
                 if let Some((pid, model)) = matched_from_providers.or(matched_from_catalog) {
-                    self.set_task_model_override(window_id, cx, pid, model)?;
+                    self.set_conversation_model_override(window_id, cx, pid, model)?;
                 } else {
                     self.show_toast(store, "warning", format!("未找到匹配模型：{query}"));
                     cx.flush_reactive()?;
@@ -796,16 +799,16 @@ impl LiliaDesktopApp {
         };
 
         let active_project_id = store.shell().active_project_id().get_untracked();
-        let active_task_id = store.shell().active_task_id().get_untracked();
+        let active_conversation_id = store.shell().active_conversation_id().get_untracked();
         let projects = store.shell().projects().get_untracked();
-        let tasks = store.shell().tasks().get_untracked();
+        let conversations = store.shell().conversations().get_untracked();
         let providers = store.settings().providers().get_untracked();
         let profiles = store
             .conversation()
             .composer()
             .custom_profiles()
             .get_untracked();
-        let archived_task_ids = store.shell().archived_task_ids().get_untracked();
+        let archived_conversation_ids = store.shell().archived_conversation_ids().get_untracked();
         let archived_project_ids = store.shell().archived_project_ids().get_untracked();
 
         let project_limit = if tokens.is_empty() { 4 } else { 12 };
@@ -833,43 +836,47 @@ impl LiliaDesktopApp {
             }
         }
 
-        let task_limit = if tokens.is_empty() { 5 } else { 15 };
-        let mut added_tasks = 0usize;
-        for task in &tasks {
-            let is_archived = archived_task_ids.iter().any(|id| id == &task.id)
-                || archived_project_ids.iter().any(|id| id == &task.project_id);
+        let conversation_limit = if tokens.is_empty() { 5 } else { 15 };
+        let mut added_conversations = 0usize;
+        for conversation in &conversations {
+            let is_archived = archived_conversation_ids
+                .iter()
+                .any(|id| id == &conversation.id)
+                || archived_project_ids
+                    .iter()
+                    .any(|id| id == &conversation.project_id);
             if tokens.is_empty() && is_archived {
                 continue;
             }
             let project_name = projects
                 .iter()
-                .find(|p| p.id == task.project_id)
+                .find(|p| p.id == conversation.project_id)
                 .map(|p| p.name.as_str())
                 .unwrap_or("");
-            let haystack = format!("任务 会话 task {} {}", task.title, project_name);
+            let haystack = format!("任务 会话 task {} {}", conversation.title, project_name);
             if !matches_query(&haystack) {
                 continue;
             }
             let mut label = if project_name.is_empty() {
-                task.title.clone()
+                conversation.title.clone()
             } else {
-                format!("{} · {}", task.title, project_name)
+                format!("{} · {}", conversation.title, project_name)
             };
             if is_archived {
                 label.push_str("（已归档）");
             }
-            if task.id == active_task_id {
+            if conversation.id == active_conversation_id {
                 label.push_str("（当前）");
             }
             items.push(
                 nana_ui::runtime::CommandPaletteItem::new(
-                    ActionId::new(format!("jump.task:{}", task.id)),
+                    ActionId::new(format!("jump.task:{}", conversation.id)),
                     label,
                 )
                 .category("任务"),
             );
-            added_tasks += 1;
-            if added_tasks >= task_limit {
+            added_conversations += 1;
+            if added_conversations >= conversation_limit {
                 break;
             }
         }
@@ -1083,7 +1090,7 @@ impl LiliaDesktopApp {
             }
             return self.select_project(window_id, cx, project_id);
         }
-        if let Some(task_id) = raw.strip_prefix("jump.task:") {
+        if let Some(conversation_id) = raw.strip_prefix("jump.task:") {
             if let Some(session) = self.windows.get(&window_id)
                 && session
                     .store
@@ -1098,7 +1105,7 @@ impl LiliaDesktopApp {
                     .active_tab()
                     .set(WorkbenchTab::Conversation);
             }
-            return self.select_task(window_id, cx, task_id);
+            return self.select_conversation(window_id, cx, conversation_id);
         }
         if let Some(provider_id) = raw.strip_prefix("jump.provider:") {
             return self.set_default_provider(window_id, cx, provider_id);
@@ -1169,7 +1176,7 @@ impl LiliaDesktopApp {
                 let shell = s.store.shell();
                 if shell.active_tab().get_untracked().is_full_page()
                     || !shell.renaming_project_id().get_untracked().is_empty()
-                    || !shell.renaming_task_id().get_untracked().is_empty()
+                    || !shell.renaming_conversation_id().get_untracked().is_empty()
                 {
                     return false;
                 }
@@ -1231,7 +1238,11 @@ impl LiliaDesktopApp {
                 .renaming_project_id()
                 .get_untracked()
                 .is_empty()
-                || !store.shell().renaming_task_id().get_untracked().is_empty()
+                || !store
+                    .shell()
+                    .renaming_conversation_id()
+                    .get_untracked()
+                    .is_empty()
             {
                 self.cancel_rename(window_id, cx)?;
                 return Ok(true);
@@ -1255,10 +1266,14 @@ impl LiliaDesktopApp {
                 self.cancel_edit_user_message(window_id, cx)?;
                 return Ok(true);
             }
-            let active_task = store.shell().active_task_id().get_untracked();
+            let active_conversation = store.shell().active_conversation_id().get_untracked();
             if has_blocking_interaction_untracked(store)
                 && !modal_open
-                && crate::store::task_read_only_reason_untracked(store, &active_task).is_none()
+                && crate::store::conversation_read_only_reason_untracked(
+                    store,
+                    &active_conversation,
+                )
+                .is_none()
             {
                 if let Some(approval) = store
                     .conversation()
@@ -1314,8 +1329,9 @@ impl LiliaDesktopApp {
                     return Ok(true);
                 }
             }
-            let active_task_generating = Self::is_task_generating(store, &active_task);
-            if !active_task_generating {
+            let active_conversation_generating =
+                Self::is_conversation_generating(store, &active_conversation);
+            if !active_conversation_generating {
                 if store.shell().active_tab().get_untracked() == WorkbenchTab::Settings {
                     self.select_tab(window_id, cx, WorkbenchTab::Conversation)?;
                     return Ok(true);
@@ -1340,9 +1356,9 @@ impl LiliaDesktopApp {
         if !modal_open
             && let Some(store) = self.windows.get(&window_id).map(|s| s.store)
             && has_blocking_interaction_untracked(store)
-            && crate::store::task_read_only_reason_untracked(
+            && crate::store::conversation_read_only_reason_untracked(
                 store,
-                &store.shell().active_task_id().get_untracked(),
+                &store.shell().active_conversation_id().get_untracked(),
             )
             .is_none()
         {
@@ -1643,21 +1659,21 @@ impl LiliaDesktopApp {
             .permission_mode()
             .get_untracked();
         if !plan_on && perm == "ask" {
-            self.set_task_permission_mode(window_id, cx, "full")?;
+            self.set_conversation_permission_mode(window_id, cx, "full")?;
         } else if !plan_on {
             self.toggle_plan_mode(window_id, cx)?;
         } else {
-            let current_task = store.shell().active_task_id().get_untracked();
-            if let Ok(parsed_task) = ConversationId::new(&current_task) {
+            let current_conversation = store.shell().active_conversation_id().get_untracked();
+            if let Ok(parsed_conversation) = ConversationId::new(&current_conversation) {
                 self.harness_read()
-                    .set_task_plan_mode(&parsed_task, false)?;
+                    .set_conversation_plan_mode(&parsed_conversation, false)?;
             }
             store
                 .conversation()
                 .composer()
                 .plan_mode_enabled()
                 .set(false);
-            self.set_task_permission_mode(window_id, cx, "ask")?;
+            self.set_conversation_permission_mode(window_id, cx, "ask")?;
         }
         Ok(())
     }

@@ -10,7 +10,7 @@ pub const ACTION_MODE_STANDARD: &str = "mode.standard";
 pub const ACTION_MODE_CODE: &str = "mode.code";
 pub const ACTION_MODE_MINIMAL: &str = "mode.minimal";
 pub const ACTION_MODE_CREATOR: &str = "mode.creator";
-pub const ACTION_NEW_TASK: &str = "task.new";
+pub const ACTION_NEW_CONVERSATION: &str = "task.new";
 pub const ACTION_OPEN_PROJECT: &str = "project.open";
 pub const ACTION_TOGGLE_SIDEBAR: &str = "view.toggle_sidebar";
 pub const ACTION_TOGGLE_INSPECTOR: &str = "view.toggle_inspector";
@@ -90,7 +90,7 @@ pub const PANEL_TABS: [WorkbenchTab; 5] = [
 fn action_key_bindings() -> Vec<KeyBinding> {
     let primary = |key: &str| CapturedStroke::new(key, KeyModifiers::primary());
     let mut bindings = vec![
-        KeyBinding::new(ACTION_NEW_TASK, primary("n")),
+        KeyBinding::new(ACTION_NEW_CONVERSATION, primary("n")),
         KeyBinding::new(ACTION_OPEN_PROJECT, primary("o")),
         KeyBinding::new(ACTION_FIND_IN_CONVERSATION, primary("f")),
         KeyBinding::new(
@@ -209,7 +209,7 @@ pub fn build_action_registry() -> ActionRegistry {
     let mut registry = ActionRegistry::new();
     registry
         .register(
-            ActionDescriptor::labeled(ACTION_NEW_TASK, "新建会话")
+            ActionDescriptor::labeled(ACTION_NEW_CONVERSATION, "新建会话")
                 .category("会话")
                 .keywords(["task", "new", "chat", "新建", "对话"])
                 .when(ContextPredicate::always().none_of([CONTEXT_MODAL])),

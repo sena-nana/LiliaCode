@@ -6,7 +6,7 @@ use crate::{ConversationId, ProductRevision, ProjectId, TaskId};
 #[serde(rename_all = "camelCase")]
 pub struct ChatConversationReference {
     #[serde(rename = "taskId")]
-    pub task_id: String,
+    pub conversation_id: String,
     pub title: String,
     pub route: String,
     #[serde(default)]
@@ -17,7 +17,7 @@ pub struct ChatConversationReference {
 
 impl ChatConversationReference {
     pub fn reference_text(&self) -> String {
-        format!("[对话引用: {} | {}]", self.title, self.task_id)
+        format!("[对话引用: {} | {}]", self.title, self.conversation_id)
     }
 }
 
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn conversation_reference_matches_the_frontend_wire_format() {
         let reference = ChatConversationReference {
-            task_id: "task-1".to_owned(),
+            conversation_id: "task-1".to_owned(),
             title: "相关设计".to_owned(),
             route: "/projects/project-1/tasks/task-1".to_owned(),
             project_id: Some("project-1".to_owned()),

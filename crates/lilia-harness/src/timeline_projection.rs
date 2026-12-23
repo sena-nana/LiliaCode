@@ -25,7 +25,7 @@ struct TrajItemView<'a> {
 /// Projects harness [`AgentMessage`] transcript + [`LiliaTrajectoryView`] into canonical
 /// [`TimelineProjectionEvent`] rows matching `timeline-contract.json`.
 pub fn project_trajectory_to_timeline_events(
-    task_id: &ConversationId,
+    conversation_id: &ConversationId,
     agent_session: &AgentSessionRef,
     messages: &[AgentMessage],
     trajectory: Option<&LiliaTrajectoryView>,
@@ -133,7 +133,7 @@ pub fn project_trajectory_to_timeline_events(
                         *covered_user.entry(trimmed.to_owned()).or_default() += 1;
                         out.push(build_user_projection(
                             id,
-                            task_id,
+                            conversation_id,
                             agent_session,
                             seq,
                             item.turn_id.map(str::to_owned),
@@ -144,7 +144,7 @@ pub fn project_trajectory_to_timeline_events(
                 }
                 "assistant" => {
                     let entries = project_assistant_group(
-                        task_id,
+                        conversation_id,
                         agent_session,
                         group_idx,
                         &items,
@@ -160,7 +160,7 @@ pub fn project_trajectory_to_timeline_events(
                     }
                     let source_id = group.provenance.as_ref().map(|p| p.source_id.as_str());
                     let steps = project_process_group(
-                        task_id,
+                        conversation_id,
                         agent_session,
                         group_idx,
                         &group.source_kind,
@@ -198,7 +198,7 @@ pub fn project_trajectory_to_timeline_events(
                     let seq = alloc_seq(None);
                     out.push(build_user_projection(
                         format!("msg-user-{index}"),
-                        task_id,
+                        conversation_id,
                         agent_session,
                         seq,
                         None,
@@ -220,7 +220,7 @@ pub fn project_trajectory_to_timeline_events(
                     let empty_memories: &[crate::RecalledMemoryRef] = &[];
                     out.push(build_reply_projection(ReplyProjectionArgs {
                         id: format!("msg-reply-{index}"),
-                        task_id,
+                        conversation_id,
                         agent_session,
                         sequence: seq,
                         turn_id: None,
@@ -251,7 +251,7 @@ pub fn project_trajectory_to_timeline_events(
                 let seq = alloc_seq(None);
                 out.push(build_step_projection(StepProjectionArgs {
                     id: format!("msg-tool-{index}"),
-                    task_id,
+                    conversation_id,
                     agent_session,
                     sequence: seq,
                     turn_id: None,
@@ -279,7 +279,7 @@ pub fn project_trajectory_to_timeline_events(
                 let seq = alloc_seq(None);
                 out.push(build_step_projection(StepProjectionArgs {
                     id: format!("msg-system-{index}"),
-                    task_id,
+                    conversation_id,
                     agent_session,
                     sequence: seq,
                     turn_id: None,
@@ -370,7 +370,7 @@ fn stable_item_id(
 
 fn build_user_projection(
     id: String,
-    task_id: &ConversationId,
+    conversation_id: &ConversationId,
     agent_session: &AgentSessionRef,
     sequence: u64,
     turn_id: Option<String>,
@@ -397,7 +397,7 @@ fn build_user_projection(
 
     TimelineProjectionEvent {
         id: ProjectionEventId::new(id),
-        task_id: task_id.clone(),
+        conversation_id: conversation_id.clone(),
         agent_session: agent_session.clone(),
         sequence,
         turn_id,
@@ -412,7 +412,7 @@ fn build_user_projection(
 
 struct ReplyProjectionArgs<'a> {
     id: String,
-    task_id: &'a ConversationId,
+    conversation_id: &'a ConversationId,
     agent_session: &'a AgentSessionRef,
     sequence: u64,
     turn_id: Option<String>,
@@ -424,7 +424,7 @@ struct ReplyProjectionArgs<'a> {
 fn build_reply_projection(args: ReplyProjectionArgs<'_>) -> TimelineProjectionEvent {
     let ReplyProjectionArgs {
         id,
-        task_id,
+        conversation_id,
         agent_session,
         sequence,
         turn_id,
@@ -458,7 +458,7 @@ fn build_reply_projection(args: ReplyProjectionArgs<'_>) -> TimelineProjectionEv
 
     TimelineProjectionEvent {
         id: ProjectionEventId::new(id),
-        task_id: task_id.clone(),
+        conversation_id: conversation_id.clone(),
         agent_session: agent_session.clone(),
         sequence,
         turn_id,
@@ -473,7 +473,7 @@ fn build_reply_projection(args: ReplyProjectionArgs<'_>) -> TimelineProjectionEv
 
 struct StepProjectionArgs<'a> {
     id: String,
-    task_id: &'a ConversationId,
+    conversation_id: &'a ConversationId,
     agent_session: &'a AgentSessionRef,
     sequence: u64,
     turn_id: Option<String>,
@@ -523,7 +523,7 @@ fn build_step_projection(args: StepProjectionArgs<'_>) -> TimelineProjectionEven
 
     TimelineProjectionEvent {
         id: ProjectionEventId::new(args.id),
-        task_id: args.task_id.clone(),
+        conversation_id: args.conversation_id.clone(),
         agent_session: args.agent_session.clone(),
         sequence: args.sequence,
         turn_id: args.turn_id,
@@ -538,7 +538,7 @@ fn build_step_projection(args: StepProjectionArgs<'_>) -> TimelineProjectionEven
 }
 
 fn project_assistant_group(
-    task_id: &ConversationId,
+    conversation_id: &ConversationId,
     agent_session: &AgentSessionRef,
     group_idx: usize,
     items: &[TrajItemView<'_>],
@@ -575,7 +575,7 @@ fn project_assistant_group(
                 .unwrap_or(&[]);
             return vec![build_reply_projection(ReplyProjectionArgs {
                 id,
-                task_id,
+                conversation_id,
                 agent_session,
                 sequence: seq,
                 turn_id: last.1.turn_id.map(str::to_owned),
@@ -600,7 +600,7 @@ fn project_assistant_group(
                 .unwrap_or(&[]);
             build_reply_projection(ReplyProjectionArgs {
                 id,
-                task_id,
+                conversation_id,
                 agent_session,
                 sequence: seq,
                 turn_id: item.turn_id.map(str::to_owned),
@@ -614,7 +614,7 @@ fn project_assistant_group(
 
 #[allow(clippy::too_many_arguments)]
 fn project_process_group(
-    task_id: &ConversationId,
+    conversation_id: &ConversationId,
     agent_session: &AgentSessionRef,
     group_idx: usize,
     source_kind: &str,
@@ -683,7 +683,7 @@ fn project_process_group(
         }
         out.push(build_step_projection(StepProjectionArgs {
             id,
-            task_id,
+            conversation_id,
             agent_session,
             sequence: seq,
             turn_id,
@@ -938,7 +938,7 @@ mod tests {
 
     #[test]
     fn projects_trajectory_and_merges_tool_calls_to_contract_events() {
-        let task_id = ConversationId::new("task-1").unwrap();
+        let conversation_id = ConversationId::new("task-1").unwrap();
         let session = AgentSessionRef::new("sess-1").unwrap();
         let events = vec![
             AgentEventEnvelope {
@@ -1001,8 +1001,12 @@ mod tests {
             AgentMessage::user("Check files"),
             AgentMessage::assistant("Done"),
         ];
-        let projected =
-            project_trajectory_to_timeline_events(&task_id, &session, &messages, Some(&view));
+        let projected = project_trajectory_to_timeline_events(
+            &conversation_id,
+            &session,
+            &messages,
+            Some(&view),
+        );
 
         assert_eq!(projected.len(), 4);
         assert_eq!(projected[0].kind, "user_message");
@@ -1018,13 +1022,14 @@ mod tests {
 
     #[test]
     fn projects_fallback_messages_when_trajectory_is_absent() {
-        let task_id = ConversationId::new("task-2").unwrap();
+        let conversation_id = ConversationId::new("task-2").unwrap();
         let session = AgentSessionRef::new("sess-2").unwrap();
         let messages = vec![
             AgentMessage::user("Hello"),
             AgentMessage::assistant("Hi there"),
         ];
-        let projected = project_trajectory_to_timeline_events(&task_id, &session, &messages, None);
+        let projected =
+            project_trajectory_to_timeline_events(&conversation_id, &session, &messages, None);
         assert_eq!(projected.len(), 2);
         assert!(!projected[0].projected);
         assert_eq!(projected[0].kind, "user_message");
@@ -1033,7 +1038,7 @@ mod tests {
 
     #[test]
     fn projects_recalled_memories_from_memory_context_injection() {
-        let task_id = ConversationId::new("task-mem").unwrap();
+        let conversation_id = ConversationId::new("task-mem").unwrap();
         let session = AgentSessionRef::new("sess-mem").unwrap();
         let events = vec![
             AgentEventEnvelope {
@@ -1075,7 +1080,7 @@ mod tests {
         ];
         let view = LiliaTrajectoryView::from_events("sess-mem", &events);
         let projected = project_trajectory_to_timeline_events(
-            &task_id,
+            &conversation_id,
             &session,
             &[
                 AgentMessage::user("Check WAL settings"),
@@ -1095,7 +1100,7 @@ mod tests {
 
     #[test]
     fn filters_internal_context_assembly_and_keeps_chronological_thinking_order() {
-        let task_id = ConversationId::new("task-chrono").unwrap();
+        let conversation_id = ConversationId::new("task-chrono").unwrap();
         let session = AgentSessionRef::new("sess-chrono").unwrap();
         let events = vec![
             AgentEventEnvelope {
@@ -1205,7 +1210,7 @@ mod tests {
 
         let view = LiliaTrajectoryView::from_events("sess-chrono", &events);
         let projected = project_trajectory_to_timeline_events(
-            &task_id,
+            &conversation_id,
             &session,
             &[
                 AgentMessage::user("Check Cargo.toml"),
@@ -1228,7 +1233,7 @@ mod tests {
 
     #[test]
     fn keeps_attachment_only_user_message_before_thinking_and_reply() {
-        let task_id = ConversationId::new("task-attach").unwrap();
+        let conversation_id = ConversationId::new("task-attach").unwrap();
         let session = AgentSessionRef::new("sess-attach").unwrap();
         let events = vec![
             AgentEventEnvelope {
@@ -1268,15 +1273,19 @@ mod tests {
             }]),
             AgentMessage::assistant("Done inspecting."),
         ];
-        let projected =
-            project_trajectory_to_timeline_events(&task_id, &session, &messages, Some(&view));
+        let projected = project_trajectory_to_timeline_events(
+            &conversation_id,
+            &session,
+            &messages,
+            Some(&view),
+        );
         let kinds: Vec<&str> = projected.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(kinds, vec!["user_message", "thinking", "assistant_message"]);
     }
 
     #[test]
     fn hoists_same_turn_user_message_before_pre_turn_visible_context_without_moving_compaction() {
-        let task_id = ConversationId::new("task-hoist").unwrap();
+        let conversation_id = ConversationId::new("task-hoist").unwrap();
         let session = AgentSessionRef::new("sess-hoist").unwrap();
         let events = vec![
             AgentEventEnvelope {
@@ -1328,7 +1337,7 @@ mod tests {
         ];
         let view = LiliaTrajectoryView::from_events("sess-hoist", &events);
         let projected = project_trajectory_to_timeline_events(
-            &task_id,
+            &conversation_id,
             &session,
             &[AgentMessage::user("Question")],
             Some(&view),

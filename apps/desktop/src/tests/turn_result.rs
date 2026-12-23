@@ -60,25 +60,30 @@ impl Desk {
     }
 
     fn new_conversation(&mut self, workspace: &Path) -> String {
-        let task = {
+        let conversation = {
             let harness = self.app.harness_arc();
             let harness = harness.read().unwrap();
             let project = harness
                 .create_project("demo", Some(&workspace.display().to_string()))
                 .unwrap();
-            let task = harness.create_task(Some(&project.id), "summary").unwrap();
-            harness
-                .set_task_lilia_permission_mode(&task.id, LiliaPermissionMode::Bypass)
+            let conversation = harness
+                .create_conversation(Some(&project.id), "summary")
                 .unwrap();
-            task.id.as_str().to_owned()
+            harness
+                .set_conversation_lilia_permission_mode(
+                    &conversation.id,
+                    LiliaPermissionMode::Bypass,
+                )
+                .unwrap();
+            conversation.id.as_str().to_owned()
         };
-        self.show(&task);
-        task
+        self.show(&conversation);
+        conversation
     }
 
-    fn show(&mut self, task: &str) {
+    fn show(&mut self, conversation: &str) {
         self.app
-            .select_task(WindowId::PRIMARY, self.document.context_mut(), task)
+            .select_conversation(WindowId::PRIMARY, self.document.context_mut(), conversation)
             .expect("select conversation");
         self.layout(Size::new(1100, 800));
     }
@@ -165,7 +170,7 @@ fn the_card_closes_turns_that_did_something_and_survives_later_edits_and_a_resta
     std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
     let adapter = ScriptedAdapter::new(vec![text("完成")]);
     let mut desk = Desk::open(home.path(), root, &adapter);
-    let task = desk.new_conversation(root);
+    let conversation = desk.new_conversation(root);
 
     desk.turn(&adapter, "只是提问", Vec::new());
     assert!(desk.results().is_empty());
@@ -186,7 +191,7 @@ fn the_card_closes_turns_that_did_something_and_survives_later_edits_and_a_resta
 
     std::fs::write(root.join("a.txt"), "edited by hand\n").unwrap();
     let mut desk = Desk::open(home.path(), root, &adapter);
-    desk.show(&task);
+    desk.show(&conversation);
     assert!(desk.results().contains(&first));
     assert!(desk.mounted(&card).is_some());
 }

@@ -298,7 +298,7 @@ pub struct RemoteBridgeEvent {
     pub event_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "taskId")]
-    pub task_id: Option<String>,
+    pub conversation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub timestamp_unix_ms: u64,
@@ -578,7 +578,7 @@ mod tests {
 
         let event: RemoteBridgeEvent = serde_json::from_value(sent.clone()).unwrap();
 
-        assert_eq!(event.task_id.as_deref(), Some("task-1"));
+        assert_eq!(event.conversation_id.as_deref(), Some("task-1"));
         assert_eq!(event.session_id.as_deref(), Some("session-1"));
         assert_eq!(serde_json::to_value(event).unwrap(), sent);
     }
