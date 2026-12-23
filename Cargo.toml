@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/lilia-contracts",
     "crates/lilia-storage",
+    "crates/lilia-product",
     "crates/lilia-platform",
     "crates/lilia-harness",
     "crates/plugins/lilia-plugin-workspace",
@@ -59,6 +60,7 @@ mdns-sd = { version = "0.23", default-features = false }
 # LiliaCode v2 crates
 lilia-contracts = { path = "crates/lilia-contracts" }
 lilia-storage = { path = "crates/lilia-storage" }
+lilia-product = { path = "crates/lilia-product" }
 lilia-platform = { path = "crates/lilia-platform" }
 lilia-harness = { path = "crates/lilia-harness" }
 lilia-plugin-browser = { path = "crates/plugins/lilia-plugin-browser" }

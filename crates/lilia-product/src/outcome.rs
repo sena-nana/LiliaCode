@@ -1,0 +1,81 @@
+use lilia_contracts::{
+    ProductEntity, ProductEntityKind, ProductError, ProductEvent, ProductTask, TaskId,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub type CommandResult = Result<CommandOutcome, CommandError>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandOutcome {
+    pub value: CommandValue,
+    /// One for each entity whose revision rose or that is gone, the one the command names first.
+    /// Empty if everything already was as the command wants it.
+    pub events: Vec<ProductEvent>,
+    /// The command ran before under this key. `value` is what it left then, not the current state.
+    pub duplicate: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandValue {
+    Entity(Box<ProductEntity>),
+    Deleted { kind: ProductEntityKind, id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum CommandError {
+    /// The entity changed since the caller read it. Nothing was written.
+    #[error(
+        "{} `{}` is at revision {} by now",
+        current.kind().as_str(), current.id(), current.revision().get()
+    )]
+    Stale { current: Box<ProductEntity> },
+    /// Each task depends on the next one and the last one on the first.
+    #[error("the dependencies would form a cycle: {}", describe_cycle(tasks))]
+    DependencyCycle { tasks: Vec<TaskName> },
+    #[error(transparent)]
+    Product(#[from] ProductError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskName {
+    pub id: TaskId,
+    pub title: String,
+}
+
+impl CommandOutcome {
+    /// The task as the command left it, if it was about a task that still exists.
+    pub fn task(&self) -> Option<&ProductTask> {
+        match &self.value {
+            CommandValue::Entity(entity) => as_task(entity),
+            CommandValue::Deleted { .. } => None,
+        }
+    }
+}
+
+impl CommandError {
+    /// The task as it is now, if that is what made the command stale.
+    pub fn current_task(&self) -> Option<&ProductTask> {
+        match self {
+            Self::Stale { current } => as_task(current),
+            _ => None,
+        }
+    }
+}
+
+fn as_task(entity: &ProductEntity) -> Option<&ProductTask> {
+    match entity {
+        ProductEntity::Task(task) => Some(task),
+        _ => None,
+    }
+}
+
+fn describe_cycle(tasks: &[TaskName]) -> String {
+    let titles: Vec<&str> = tasks
+        .iter()
+        .chain(tasks.first())
+        .map(|task| task.title.as_str())
+        .collect();
+    titles.join(" → ")
+}

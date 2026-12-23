@@ -1,0 +1,239 @@
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lilia_contracts::{
+    Actor, ConflictKind, Page, PageRequest, ProductCommandMeta, ProductConversation,
+    ProductEntityKind, ProductError, ProductEvent, ProductEventSequence, ProductResult,
+    ProductRevision, ProductTask, ProjectId, TaskId,
+};
+use lilia_storage::{NewProductEvent, ProductTx, SqliteProductStore, UnreadableTask};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::notify::Subscribers;
+use crate::{
+    CommandError, CommandOutcome, CommandResult, CommandValue, ProductCommand, Subscription, task,
+};
+
+/// Subscribers hear only of the commands of their own service, so a store must have one service.
+pub struct ProductService {
+    store: Arc<SqliteProductStore>,
+    subscribers: Subscribers,
+}
+
+/// What every rule needs to know besides the command.
+pub(crate) struct Context<'a> {
+    pub actor: &'a Actor,
+    pub now: i64,
+}
+
+/// What a command did. `events` has one entry for each entity whose revision rose or that is gone.
+pub(crate) struct Applied {
+    pub value: CommandValue,
+    pub events: Vec<AppliedEvent>,
+}
+
+pub(crate) struct AppliedEvent {
+    pub entity: ProductEntityKind,
+    pub entity_id: String,
+    pub action: &'static str,
+    pub revision: Option<ProductRevision>,
+}
+
+/// Kept under the idempotency key. `request` tells whether a repeated key is a repeated command.
+#[derive(Serialize, Deserialize)]
+struct StoredResult {
+    request: Value,
+    value: CommandValue,
+    events: Vec<ProductEvent>,
+}
+
+impl ProductService {
+    pub fn new(store: Arc<SqliteProductStore>) -> Self {
+        Self {
+            store,
+            subscribers: Subscribers::default(),
+        }
+    }
+
+    /// Runs a command completely or not at all.
+    ///
+    /// `meta.actor` is required and must come from the host. The same idempotency key with the same
+    /// actor and command returns the first result again, with another one it is an error. A key is
+    /// remembered for the next 4096 successful commands; after that it counts as unused.
+    pub fn execute(&self, meta: &ProductCommandMeta, command: &ProductCommand) -> CommandResult {
+        let actor = meta
+            .actor
+            .as_ref()
+            .ok_or_else(|| ProductError::InvalidInput {
+                field: "actor".into(),
+                message: "the host must say who gives the command".into(),
+            })?;
+        let context = Context {
+            actor,
+            now: unix_ms(),
+        };
+        let request = serde_json::to_value((actor, command)).map_err(unusable)?;
+        let outcome = self
+            .store
+            .transact(|tx| run(tx, meta, command, &context, request))?;
+        if let Some(last) = outcome.events.last()
+            && !outcome.duplicate
+        {
+            self.subscribers.announce(last.sequence);
+        }
+        Ok(outcome)
+    }
+
+    /// The events after `cursor`, oldest first. The numbers may have gaps. Continue from the last
+    /// event of the page; `next` is set while more follow.
+    pub fn events_after(
+        &self,
+        cursor: ProductEventSequence,
+        limit: u32,
+    ) -> ProductResult<Page<ProductEvent>> {
+        self.store.events_after(&PageRequest {
+            after: Some(cursor),
+            limit,
+        })
+    }
+
+    /// The end of the event log. To follow the data: take this cursor, read, then subscribe to
+    /// what comes after it.
+    pub fn cursor(&self) -> ProductResult<ProductEventSequence> {
+        self.store.last_event_sequence()
+    }
+
+    /// Follows the events after `cursor`:
+    ///
+    /// ```no_run
+    /// # fn follow(service: std::sync::Arc<lilia_product::ProductService>)
+    /// # -> lilia_contracts::ProductResult<()> {
+    /// let mut subscription = service.subscribe(service.cursor()?);
+    /// std::thread::spawn(move || {
+    ///     while let Some(news) = subscription.next() {
+    ///         // `news.service` answers what the events are about. Do not capture `service`:
+    ///         // this thread would keep it alive and never end.
+    ///     }
+    /// });
+    /// # Ok(()) }
+    /// ```
+    pub fn subscribe(self: &Arc<Self>, cursor: ProductEventSequence) -> Subscription {
+        self.subscribers.subscribe(Arc::downgrade(self), cursor)
+    }
+
+    pub fn task(&self, id: &TaskId) -> ProductResult<ProductTask> {
+        self.store.get_task(id)
+    }
+
+    /// In their order within each status, archived ones included. Tasks that cannot be read are
+    /// only in [`Self::unreadable_tasks_in_project`].
+    pub fn tasks_in_project(&self, project_id: &ProjectId) -> ProductResult<Vec<ProductTask>> {
+        self.store.list_project_tasks(project_id)
+    }
+
+    /// [`crate::TaskChange::Delete`] is the only change they accept.
+    pub fn unreadable_tasks_in_project(
+        &self,
+        project_id: &ProjectId,
+    ) -> ProductResult<Vec<UnreadableTask>> {
+        self.store.list_unreadable_project_tasks(project_id)
+    }
+
+    /// Archived ones included.
+    pub fn conversations_of_task(&self, id: &TaskId) -> ProductResult<Vec<ProductConversation>> {
+        let mut conversations = self.store.list_conversations()?;
+        conversations.retain(|conversation| conversation.task_id.as_ref() == Some(id));
+        Ok(conversations)
+    }
+}
+
+fn run(
+    tx: &ProductTx<'_>,
+    meta: &ProductCommandMeta,
+    command: &ProductCommand,
+    context: &Context<'_>,
+    request: Value,
+) -> CommandResult {
+    if let Some(stored) = tx.command_result(&meta.idempotency_key)? {
+        let stored: StoredResult = serde_json::from_str(&stored).map_err(unusable)?;
+        if stored.request != request {
+            return Err(CommandError::Product(ProductError::Conflict {
+                conflict: ConflictKind::DuplicateIdempotency,
+                message: "the idempotency key was used for another command".into(),
+            }));
+        }
+        return Ok(CommandOutcome {
+            value: stored.value,
+            events: stored.events,
+            duplicate: true,
+        });
+    }
+
+    let applied = match command {
+        ProductCommand::CreateTask(new) => {
+            expect_nothing(meta)?;
+            task::create(tx, context, new)?
+        }
+        ProductCommand::ChangeTask { id, change } => {
+            task::change(tx, context, id, meta.expected_revision, change)?
+        }
+    };
+
+    let events = applied
+        .events
+        .iter()
+        .map(|event| {
+            tx.append_event(NewProductEvent {
+                command_id: &meta.command_id,
+                entity: event.entity,
+                entity_id: &event.entity_id,
+                action: event.action,
+                revision: event.revision,
+                actor: context.actor,
+                occurred_at: context.now,
+                caused_by_run: match context.actor {
+                    Actor::Workflow { run } => Some(run),
+                    _ => None,
+                },
+            })
+        })
+        .collect::<ProductResult<_>>()?;
+    let stored = StoredResult {
+        request,
+        value: applied.value,
+        events,
+    };
+    tx.store_command_result(
+        &meta.idempotency_key,
+        &meta.command_id,
+        &serde_json::to_string(&stored).map_err(unusable)?,
+    )?;
+    Ok(CommandOutcome {
+        value: stored.value,
+        events: stored.events,
+        duplicate: false,
+    })
+}
+
+fn expect_nothing(meta: &ProductCommandMeta) -> ProductResult<()> {
+    if meta.expected_revision.is_some() {
+        return Err(ProductError::InvalidInput {
+            field: "expected_revision".into(),
+            message: "something new has no revision to expect".into(),
+        });
+    }
+    Ok(())
+}
+
+fn unusable(error: serde_json::Error) -> ProductError {
+    ProductError::Unavailable {
+        message: format!("stored command result: {error}"),
+    }
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
