@@ -343,6 +343,7 @@ fn a_conversation_changes_its_workspace_only_before_the_first_message() {
     let adapter = ScriptedAdapter::new(vec![text("hello")]);
     let runtime = open(home.path(), workspace.path(), &adapter);
     let tree = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tree.path().join(".git")).unwrap();
     let directory = tree.path().display().to_string();
     let worktree = |branch: &str| {
         ConversationWorkspace::Worktree(ConversationWorktree {

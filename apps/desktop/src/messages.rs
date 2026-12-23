@@ -52,10 +52,12 @@ pub enum PendingConfirmAction {
     EndWorktree {
         task_id: String,
         end: WorktreeEnd,
-        /// What would be left behind or lost.
-        unfinished: Option<Box<lilia_harness::WorktreeUnfinished>>,
+        left: WorktreeLeft,
     },
 }
+
+/// What would be left behind or lost with a worktree, or why that cannot be told.
+pub type WorktreeLeft = Result<Option<Box<lilia_harness::WorktreeUnfinished>>, String>;
 
 /// Why a worktree is looked at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,11 +121,13 @@ pub enum WorkplaceMsg {
     WorktreeChecked {
         task_id: String,
         end: WorktreeEnd,
-        unfinished: Option<Box<lilia_harness::WorktreeUnfinished>>,
+        left: WorktreeLeft,
     },
     WorktreeRemoved {
         task_id: String,
         end: WorktreeEnd,
+        /// The files and the branch were kept.
+        left_behind: bool,
     },
     LoadWorktrees,
     WorktreesLoaded(Vec<crate::store::WorktreeRow>),

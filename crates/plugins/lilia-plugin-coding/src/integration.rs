@@ -17,12 +17,13 @@ use thiserror::Error;
 use crate::CodingError;
 use crate::git::{
     BoundedProcessOutput, DEFAULT_GIT_TIMEOUT_MS, DEFAULT_MAX_GIT_OUTPUT_BYTES, check_git_success,
-    ensure_git_repo, git_worktree_add_under, git_worktree_remove_under, is_inside_work_tree,
-    read_bounded, run_git_bounded, run_git_bounded_with_timeout, run_git_with_stdin,
-    run_git_with_stdin_timeout, validate_branch_name, validate_remote_name,
+    ensure_git_repo, git_worktree_add_under, is_inside_work_tree, read_bounded, run_git_bounded,
+    run_git_bounded_with_timeout, run_git_with_stdin, run_git_with_stdin_timeout,
+    validate_branch_name, validate_remote_name,
 };
 
 const MAX_PATH_LIST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INDEX_LIST_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FILE_COMPARE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BRANCH_SLUG_CHARS: usize = 48;
 /// Killing git while it updates the target directory leaves `index.lock` behind, so this limit only
@@ -46,6 +47,8 @@ pub enum WorktreeUnavailable {
     ProjectNotCommitted,
     #[error("分支 `{branch}` 已存在")]
     BranchExists { branch: String },
+    #[error("分支名 `{branch}` 在 Windows 上无法使用")]
+    BranchNameReserved { branch: String },
 }
 
 impl WorktreeUnavailable {
@@ -56,6 +59,7 @@ impl WorktreeUnavailable {
             Self::DetachedHead => "coding.worktree_detached_head",
             Self::ProjectNotCommitted => "coding.worktree_project_not_committed",
             Self::BranchExists { .. } => "coding.worktree_branch_exists",
+            Self::BranchNameReserved { .. } => "coding.worktree_branch_name_reserved",
         }
     }
 }
@@ -127,8 +131,9 @@ pub struct WorktreeUnfinished {
     /// Staged, unstaged and untracked paths. A fully untracked directory is one entry ending in
     /// `/`.
     pub uncommitted_files: Vec<String>,
-    /// Single ignored files, such as a local `.env`. Directories that are ignored as a whole hold
-    /// dependencies and build output and are left out.
+    /// What Git does not report as a change although only the worktree has it: ignored files,
+    /// directories that are ignored as a whole (ending in `/`), edits of files that Git was told to
+    /// overlook, and submodules with a repository of their own (also ending in `/`).
     pub ignored_files: Vec<String>,
     /// Commits not contained in the base branch; `None` when the base branch no longer exists, in
     /// which case nothing proves that the commits are kept elsewhere.
@@ -138,7 +143,8 @@ pub struct WorktreeUnfinished {
 }
 
 impl WorktreeUnfinished {
-    /// True only when removing the worktree and its branch loses neither edits nor commits.
+    /// True only when removing the worktree and its branch loses neither edits nor commits. Says
+    /// nothing about [`Self::ignored_files`], which cannot be told apart from build output.
     pub fn is_finished(&self) -> bool {
         self.uncommitted_files.is_empty() && self.unmerged_commits == Some(0)
     }
@@ -245,14 +251,21 @@ fn branch_slug(title: &str) -> String {
     if !slug.chars().any(char::is_alphanumeric) {
         return "session".to_owned();
     }
-    // `HEAD` is ambiguous as a branch; the others cannot be file names on Windows.
-    let device_with_digit = slug.len() == 4
-        && (slug.starts_with("com") || slug.starts_with("lpt"))
-        && slug.ends_with(|c: char| c.is_ascii_digit());
-    if matches!(slug, "head" | "con" | "prn" | "aux" | "nul") || device_with_digit {
+    // `HEAD` is ambiguous as a branch.
+    if slug == "head" || is_device_name(slug) {
         return format!("session-{slug}");
     }
     slug.to_owned()
+}
+
+/// Whether Windows takes `name` for a device, with or without an extension, and never for a file.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    let numbered = stem
+        .strip_prefix("com")
+        .or_else(|| stem.strip_prefix("lpt"))
+        .is_some_and(|rest| rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit());
+    numbered || matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
 }
 
 /// Reports what a session worktree would be based on, or why the project cannot have one.
@@ -295,6 +308,9 @@ pub fn create_session_worktree(
         }
     }
     let branch = checked_branch_name(sandbox, branch)?;
+    if branch.split('/').any(is_device_name) {
+        return Err(WorktreeUnavailable::BranchNameReserved { branch }.into());
+    }
     if !worktrees_dir.is_absolute() {
         return Err(CodingError::InvalidInput(
             "worktrees directory must be absolute".into(),
@@ -340,8 +356,19 @@ pub fn create_session_worktree(
             base_commit: base.commit,
         }),
         Err(error) => {
-            let _ = git_worktree_remove_under(sandbox, worktrees_dir, &path, true);
-            let _ = run_git_bounded(sandbox, &["worktree", "prune"], 1024);
+            // Given twice because an interrupted `worktree add` leaves its entry locked.
+            let _ = run_git_bounded_with_timeout(
+                sandbox,
+                [
+                    OsString::from("worktree"),
+                    OsString::from("remove"),
+                    OsString::from("--force"),
+                    OsString::from("--force"),
+                    path.into_os_string(),
+                ],
+                1024,
+                CHECKOUT_TIMEOUT,
+            );
             let _ = run_git_bounded(
                 sandbox,
                 &["update-ref", "-d", &branch_ref, &start_commit],
@@ -395,7 +422,8 @@ pub fn worktree_unfinished(
         .iter()
         .map(display_path)
         .collect();
-    let ignored_files = ignored_files(worktree)?;
+    let mut ignored_files = ignored_files(worktree)?;
+    ignored_files.extend(overlooked_content(worktree)?);
 
     let base_ref = format!("refs/heads/{base_branch}");
     let base_exists = resolve_commit(worktree, &base_ref)?.is_some();
@@ -424,6 +452,68 @@ pub fn worktree_unfinished(
         unmerged_commits,
         commits_off_branch: count_commits(worktree, &off_branch)?,
     })
+}
+
+/// What is left of a session whose worktree directory is gone: the commits on its branch.
+pub fn branch_unfinished(
+    repository: &WorkspaceSandbox,
+    branch: &str,
+    base_branch: &str,
+) -> Result<WorktreeUnfinished, CodingError> {
+    ensure_git_repo(repository)?;
+    let branch_ref = format!("refs/heads/{}", checked_branch_name(repository, branch)?);
+    let base_ref = format!(
+        "refs/heads/{}",
+        checked_branch_name(repository, base_branch)?
+    );
+    let unmerged_commits = if resolve_commit(repository, &branch_ref)?.is_none() {
+        Some(0)
+    } else if resolve_commit(repository, &base_ref)?.is_none() {
+        None
+    } else {
+        Some(count_commits(
+            repository,
+            &["rev-list", "--count", &branch_ref, "--not", &base_ref, "--"],
+        )?)
+    };
+    Ok(WorktreeUnfinished {
+        uncommitted_files: Vec::new(),
+        ignored_files: Vec::new(),
+        unmerged_commits,
+        commits_off_branch: 0,
+    })
+}
+
+/// Commits of `base_branch` itself that pushing `branch` would bring to `remote` with it, as far as
+/// known from the last contact with `remote`.
+pub fn unpublished_base_commits(
+    repository: &WorkspaceSandbox,
+    branch: &str,
+    base_branch: &str,
+    remote: &str,
+) -> Result<usize, CodingError> {
+    let branch_ref = format!("refs/heads/{}", checked_branch_name(repository, branch)?);
+    let base_branch = checked_branch_name(repository, base_branch)?;
+    let remote = validate_remote_name(remote)?;
+    let base_ref = format!("refs/heads/{base_branch}");
+    if resolve_commit(repository, &base_ref)?.is_none() {
+        return Ok(0);
+    }
+    let remote_base = format!("refs/remotes/{remote}/{base_branch}");
+    let published = if resolve_commit(repository, &remote_base)?.is_some() {
+        remote_base
+    } else {
+        format!("--remotes={remote}")
+    };
+    let count = |hidden: &[&str]| {
+        let mut args = vec!["rev-list", "--count", &branch_ref, "--not"];
+        args.extend(hidden);
+        args.push("--");
+        count_commits(repository, &args)
+    };
+    let all = count(&[&published])?;
+    let own = count(&[&published, &base_ref])?;
+    Ok(all.saturating_sub(own))
 }
 
 /// Reports what merging `source_branch` into the directory that has `base_branch` checked out would
@@ -1121,15 +1211,77 @@ fn ignored_files(root: &WorkspaceSandbox) -> Result<Vec<String>, CodingError> {
             "--ignored",
             "--exclude-standard",
             "--directory",
+            "--no-empty-directory",
         ],
         MAX_PATH_LIST_BYTES,
     )?;
     let raw = complete_stdout(output, "git ls-files --ignored", MAX_PATH_LIST_BYTES)?;
     Ok(raw
         .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty() && !path.ends_with(b"/"))
+        .filter(|path| !path.is_empty())
         .map(display_path)
         .collect())
+}
+
+/// Submodules with a repository of their own, and files that differ from the index although Git was
+/// told not to look at them (`assume-unchanged` and `skip-worktree`).
+fn overlooked_content(root: &WorkspaceSandbox) -> Result<Vec<String>, CodingError> {
+    let output = run_git_bounded(root, &["ls-files", "-v", "-s", "-z"], MAX_INDEX_LIST_BYTES)?;
+    let raw = complete_stdout(output, "git ls-files -v -s", MAX_INDEX_LIST_BYTES)?;
+    let mut found = Vec::new();
+    let mut to_hash = Vec::new();
+    for entry in raw.split(|byte| *byte == 0) {
+        // `<tag> <mode> <object> <stage>\t<path>`; a lower case tag means `assume-unchanged`.
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let (head, path) = (String::from_utf8_lossy(&entry[..tab]), &entry[tab + 1..]);
+        let mut head = head.split(' ');
+        let (Some(tag), Some(mode), Some(object)) = (head.next(), head.next(), head.next()) else {
+            continue;
+        };
+        if mode == "160000" {
+            if std::fs::symlink_metadata(disk_path(root, path).join(".git")).is_ok() {
+                found.push(format!("{}/", display_path(path)));
+            }
+            continue;
+        }
+        let overlooked =
+            tag.eq_ignore_ascii_case("s") || tag.bytes().all(|b| b.is_ascii_lowercase());
+        if !overlooked {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(disk_path(root, path)) else {
+            continue;
+        };
+        let hashable = metadata.is_file()
+            && mode != "120000"
+            && !path.contains(&b'\n')
+            && !path.starts_with(b"\"");
+        if hashable {
+            to_hash.push((path, object.to_owned()));
+        } else {
+            found.push(display_path(path));
+        }
+    }
+    if to_hash.is_empty() {
+        return Ok(found);
+    }
+    let mut input = Vec::new();
+    for (path, _) in &to_hash {
+        input.extend_from_slice(path);
+        input.push(b'\n');
+    }
+    let output = run_git_with_stdin(root, &["hash-object", "--stdin-paths"], &input)?;
+    check_git_success(&output, "git hash-object --stdin-paths")?;
+    let hashes = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut hashes = hashes.lines();
+    for (path, object) in to_hash {
+        if hashes.next() != Some(object.as_str()) {
+            found.push(display_path(path));
+        }
+    }
+    Ok(found)
 }
 
 fn complete_stdout(
@@ -1496,6 +1648,7 @@ fn run_gh(
 
 #[cfg(test)]
 mod tests {
+    use crate::git::git_worktree_remove_under;
     use std::fs;
 
     use tempfile::{TempDir, tempdir};
@@ -1873,7 +2026,24 @@ mod tests {
         write(&session.path, ".gitignore", "target/\n.env\n");
         write(&session.path, "target/out", "built\n");
         write(&session.path, ".env", "KEY=1\n");
-        assert_eq!(check().ignored_files, [".env"]);
+        assert_eq!(check().ignored_files, [".env", "target/"]);
+        git(&session.path, &["update-index", "--skip-worktree", "a.txt"]);
+        git(
+            &session.path,
+            &["update-index", "--assume-unchanged", "other.txt", "b.txt"],
+        );
+        assert_eq!(check().ignored_files, [".env", "target/"]);
+        write(&session.path, "a.txt", "overlooked\n");
+        write(&session.path, "other.txt", "overlooked\n");
+        assert_eq!(
+            check().ignored_files,
+            [".env", "target/", "a.txt", "other.txt"]
+        );
+        git(
+            &session.path,
+            &["update-index", "--no-skip-worktree", "a.txt"],
+        );
+        git(&session.path, &["checkout", "--", "a.txt"]);
 
         git(&session.path, &["checkout", "--detach", "main"]);
         assert_eq!(check().unmerged_commits, Some(1));
@@ -1902,6 +2072,80 @@ mod tests {
         assert_eq!(second.base_commit, first.base_commit);
         assert_eq!(second.base_branch, "main");
         assert_eq!(start("third", "gone").base_commit, moved);
+    }
+
+    #[test]
+    fn worktrees_of_the_user_stay_registered_when_a_session_worktree_goes() {
+        let project = Project::new();
+        let own = project.home.path().join("own");
+        git(
+            project.dir(),
+            &["worktree", "add", "-b", "own", own.to_str().unwrap()],
+        );
+        let away = project.home.path().join("unplugged");
+        std::fs::rename(&own, &away).unwrap();
+        let session = project.worktree("session");
+        let root = project.home.path().join("wt");
+        git_worktree_remove_under(&project.sandbox(), &root, &session.path, false).unwrap();
+        // One whose directory someone else deleted can still be cleared away.
+        let gone = project.worktree("gone");
+        std::fs::remove_dir_all(&gone.path).unwrap();
+        git_worktree_remove_under(&project.sandbox(), &root, &gone.path, false).unwrap();
+
+        std::fs::rename(&away, &own).unwrap();
+        assert_eq!(git(&own, &["branch", "--show-current"]).trim(), "own");
+        let listed = git(project.dir(), &["worktree", "list"]);
+        assert_eq!(listed.lines().count(), 2, "{listed}");
+    }
+
+    #[test]
+    fn commits_of_the_base_that_a_push_would_carry_are_counted() {
+        let project = Project::new();
+        let remote = tempdir().unwrap();
+        git(remote.path(), &["init", "--bare"]);
+        git(
+            project.dir(),
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        git(project.dir(), &["push", "origin", "main"]);
+        commit(project.dir(), "private.txt", "not pushed\n");
+        let session = project.worktree("session");
+        commit(&session.path, "a.txt", "a\n");
+        commit(project.dir(), "later.txt", "not part of the session\n");
+        let carried =
+            || unpublished_base_commits(&project.sandbox(), "session", "main", "origin").unwrap();
+        assert_eq!(carried(), 1);
+        git(project.dir(), &["push", "origin", "main"]);
+        assert_eq!(carried(), 0);
+    }
+
+    #[test]
+    fn a_repository_inside_the_worktree_is_named_before_it_goes() {
+        let project = Project::new();
+        let module = tempdir().unwrap();
+        git(module.path(), &["init", "-b", "main"]);
+        git(module.path(), &["config", "user.name", "Lilia Test"]);
+        git(
+            module.path(),
+            &["config", "user.email", "lilia@example.com"],
+        );
+        commit(module.path(), "lib.txt", "lib\n");
+        let allow = "protocol.file.allow=always";
+        let url = module.path().to_str().unwrap();
+        git(
+            project.dir(),
+            &["-c", allow, "submodule", "add", url, "lib"],
+        );
+        git(project.dir(), &["commit", "-m", "lib"]);
+        let session = project.worktree("session");
+        let sandbox = WorkspaceSandbox::new(&session.path).unwrap();
+        let check = || worktree_unfinished(&sandbox, "session", "main").unwrap();
+        assert!(check().ignored_files.is_empty());
+        git(
+            &session.path,
+            &["-c", allow, "submodule", "update", "--init"],
+        );
+        assert_eq!(check().ignored_files, ["lib/"]);
     }
 
     #[test]
@@ -1959,6 +2203,17 @@ mod tests {
             }
         );
         assert!(created.path.join("shared.txt").is_file());
+        assert_eq!(
+            reason(create_session_worktree(
+                &project.sandbox(),
+                &worktrees,
+                "feat/Aux",
+                None
+            )),
+            WorktreeUnavailable::BranchNameReserved {
+                branch: "feat/Aux".into()
+            }
+        );
         git(project.dir(), &["checkout", "--detach"]);
         assert_eq!(
             reason(create_session_worktree(

@@ -536,7 +536,8 @@ fn git_worktree_add_internal(
     })
 }
 
-/// Removes a linked git worktree at `worktree_path` and runs `git worktree prune` safely.
+/// Removes a linked git worktree at `worktree_path`. Other worktrees stay registered, also when their
+/// directory cannot be found right now, for example on a disk that is not mounted.
 pub fn git_worktree_remove(
     sandbox: &WorkspaceSandbox,
     worktree_path: &Path,
@@ -585,15 +586,7 @@ fn git_worktree_remove_internal(
     };
 
     let output = run_git_on_worktree(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
-    check_git_success(&output, &cmd_label)?;
-
-    // Prune any stale worktree administrative metadata without failing removal.
-    let _ = run_git_bounded(
-        sandbox,
-        &["worktree", "prune"],
-        DEFAULT_MAX_GIT_OUTPUT_BYTES,
-    );
-    Ok(())
+    check_git_success(&output, &cmd_label)
 }
 
 /// Collects a bounded unified diff for staged (index vs `HEAD`) changes.

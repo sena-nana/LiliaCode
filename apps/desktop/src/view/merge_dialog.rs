@@ -314,6 +314,16 @@ fn options(store: Store<WorkbenchStore>, overview: &MergeOverview) -> impl IntoV
             target_ids::MERGE_TARGET_BASE,
         ),
         publish,
+        (overview.unpublished_base_commits > 0).then(|| {
+            let carried = format!(
+                "{} 上还有 {} 个没有推送的提交，会一起推送。",
+                overview.base_branch, overview.unpublished_base_commits
+            );
+            when(
+                move || merge.target().get() != MergeTarget::BaseBranch,
+                move || callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, carried.clone()),
+            )
+        }),
         when(
             move || merge.target().get() == MergeTarget::PullRequest,
             move || {

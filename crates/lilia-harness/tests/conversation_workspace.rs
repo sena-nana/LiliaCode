@@ -118,6 +118,7 @@ impl Fixture {
 
     fn changed_paths(&self, conversation: &ProductConversation) -> Vec<String> {
         self.runtime
+            .workspaces()
             .conversation_changes(&conversation.id, ChangeScope::Conversation)
             .unwrap()
             .files
@@ -171,10 +172,12 @@ fn two_worktrees_and_the_project_directory_do_not_see_each_other() {
     // Committed work stays part of what the conversation changed.
     fixture
         .runtime
+        .workspaces()
         .commit_conversation_files(&first.id, &["a.txt".into()], "first")
         .unwrap();
     let changes = fixture
         .runtime
+        .workspaces()
         .conversation_changes(&first.id, ChangeScope::Conversation)
         .unwrap();
     assert_eq!(changes.files.len(), 1);
@@ -223,16 +226,29 @@ fn work_is_merged_back_and_only_finished_worktrees_disappear() {
 
     let unfinished = workspaces.unfinished(&conversation.id).unwrap();
     assert_eq!(unfinished.unwrap().uncommitted_files, ["app/a.txt"]);
-    for removal in [WorktreeRemoval::Finished, WorktreeRemoval::KeepBranch] {
+    for removal in [
+        WorktreeRemoval::Finished {
+            ignored: Vec::new(),
+        },
+        WorktreeRemoval::KeepBranch {
+            ignored: Vec::new(),
+        },
+    ] {
         assert!(matches!(
             remove(removal),
             Err(HarnessError::WorktreeUnfinished)
         ));
     }
     runtime
+        .workspaces()
         .commit_conversation_files(&conversation.id, &["a.txt".into()], "feature")
         .unwrap();
-    assert!(remove(WorktreeRemoval::Finished).is_err());
+    assert!(
+        remove(WorktreeRemoval::Finished {
+            ignored: Vec::new()
+        })
+        .is_err()
+    );
 
     // The project directory has its own edit of the same file.
     std::fs::write(fixture.project_dir().join("a.txt"), "mine\n").unwrap();
@@ -250,7 +266,10 @@ fn work_is_merged_back_and_only_finished_worktrees_disappear() {
     let shown = runtime
         .conversation_workspace_ref(&conversation.id)
         .unwrap();
-    remove(WorktreeRemoval::Finished).unwrap();
+    remove(WorktreeRemoval::Finished {
+        ignored: Vec::new(),
+    })
+    .unwrap();
     assert!(!directory.exists());
     // A view that still shows the worktree must not reach the project directory through it.
     assert!(runtime.workspace_sandbox(&shown).is_err());
@@ -300,6 +319,7 @@ fn a_fork_builds_on_the_commits_of_the_worktree_it_came_from() {
     fixture.write(&source, "a.txt", "committed\n");
     fixture
         .runtime
+        .workspaces()
         .commit_conversation_files(&source.id, &["a.txt".into()], "step")
         .unwrap();
     let fork = fixture.runtime.fork_task(&source.id, None).unwrap();
@@ -337,6 +357,7 @@ fn a_worktree_outlives_its_project_but_does_not_move_to_another() {
     runtime.delete_project(&conversation.project_id).unwrap();
     fixture.write(&conversation, "b.txt", "later\n");
     runtime
+        .workspaces()
         .commit_conversation_files(&conversation.id, &["a.txt".into(), "b.txt".into()], "work")
         .unwrap();
     let workspaces = runtime.workspaces();
@@ -381,6 +402,116 @@ fn a_worktree_in_use_or_changed_since_it_was_looked_at_is_not_removed() {
     assert!(!directory.exists());
 }
 
+#[test]
+fn ignored_files_go_only_when_they_were_named() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.repository.path().join(".git/info/exclude"),
+        "local/\n",
+    )
+    .unwrap();
+    let conversation = fixture.conversation("notes", true);
+    fixture.write(&conversation, "local/notes.md", "only here\n");
+    let directory = fixture.directory(&conversation);
+    let workspaces = fixture.runtime.workspaces();
+    let overview = workspaces.merge_overview(&conversation.id).unwrap();
+    assert_eq!(overview.ignored_files, ["app/local/"]);
+    let remove =
+        |ignored| workspaces.remove(&conversation.id, WorktreeRemoval::Finished { ignored });
+    assert!(matches!(
+        remove(Vec::new()),
+        Err(HarnessError::WorktreeChanged)
+    ));
+    assert_eq!(read(&directory, "local/notes.md"), "only here\n");
+    remove(overview.ignored_files).unwrap();
+    assert!(!directory.exists());
+}
+
+#[test]
+fn commits_outlive_a_worktree_directory_that_someone_deleted() {
+    let fixture = Fixture::new();
+    let conversation = fixture.conversation("gone", true);
+    fixture.write(&conversation, "a.txt", "changed\n");
+    let workspaces = fixture.runtime.workspaces();
+    workspaces
+        .commit_conversation_files(&conversation.id, &["a.txt".into()], "work")
+        .unwrap();
+    let directory = fixture.directory(&conversation);
+    std::fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+
+    let left = workspaces.unfinished(&conversation.id).unwrap().unwrap();
+    assert_eq!(left.unmerged_commits, Some(1));
+    assert!(matches!(
+        workspaces.remove(
+            &conversation.id,
+            WorktreeRemoval::Finished {
+                ignored: Vec::new()
+            }
+        ),
+        Err(HarnessError::WorktreeUnfinished)
+    ));
+    workspaces
+        .remove(
+            &conversation.id,
+            WorktreeRemoval::KeepBranch {
+                ignored: Vec::new(),
+            },
+        )
+        .unwrap();
+    let subject = ["log", "-1", "--format=%s", "gone"];
+    assert_eq!(git(fixture.repository.path(), &subject), "work\n");
+}
+
+#[test]
+fn a_directory_that_is_no_worktree_any_more_is_not_taken_for_the_repository_around_it() {
+    let fixture = Fixture::new();
+    git(fixture.home.path(), &["init", "-q", "-b", "outer"]);
+    let conversation = fixture.conversation("lost", true);
+    fixture.write(&conversation, "a.txt", "changed\n");
+    let workspaces = fixture.runtime.workspaces();
+    assert!(matches!(
+        workspaces.remove(&conversation.id, WorktreeRemoval::LeaveBehind),
+        Err(HarnessError::WorktreeChanged)
+    ));
+    let directory = fixture.directory(&conversation);
+    std::fs::remove_file(directory.parent().unwrap().join(".git")).unwrap();
+
+    let workspace = WorkspaceRef::Conversation(conversation.id.clone());
+    assert!(fixture.runtime.workspace_git_status(&workspace).is_err());
+    assert!(matches!(
+        fixture.runtime.run_task_prompt(&conversation.id, "go on"),
+        Err(HarnessError::WorktreeMissing(_))
+    ));
+    assert!(workspaces.unfinished(&conversation.id).is_err());
+    workspaces
+        .remove(&conversation.id, WorktreeRemoval::LeaveBehind)
+        .unwrap();
+    assert_eq!(read(&directory, "a.txt"), "changed\n");
+    fixture.runtime.delete_task(&conversation.id).unwrap();
+}
+
+#[test]
+fn a_branch_name_typed_while_the_worktree_is_created_does_not_replace_it() {
+    let fixture = Fixture::new();
+    for round in 0..10 {
+        let conversation = fixture.conversation(&format!("race {round}"), true);
+        let runtime = &fixture.runtime;
+        std::thread::scope(|scope| {
+            let typing = scope.spawn(|| {
+                for key in 0..200 {
+                    let _ = runtime
+                        .name_planned_branch(&conversation.id, &format!("typed-{round}-{key}"));
+                }
+            });
+            runtime
+                .prepare_conversation_workspace(&conversation.id, "go")
+                .unwrap();
+            typing.join().unwrap();
+        });
+        assert!(fixture.directory(&conversation).exists());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_test_result_no_longer_counts_after_later_changes() {
@@ -401,7 +532,8 @@ fn a_test_result_no_longer_counts_after_later_changes() {
     let overview = || {
         fixture
             .runtime
-            .conversation_merge_overview(&conversation.id)
+            .workspaces()
+            .merge_overview(&conversation.id)
             .unwrap()
     };
     fixture.write(&conversation, "a.txt", "changed\n");

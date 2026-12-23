@@ -11,6 +11,7 @@ use std::time::Duration;
 use lilia_contracts::ConversationId;
 use lilia_plugin_coding::{DiffLine, git_ignored_paths, parse_unified_diff};
 use lilia_plugin_terminal::{TerminalExecOutput, TerminalExecRequest};
+use lilia_storage::SqliteProductStore;
 use mutsuki_agent_contracts::{
     AgentEvent, AgentEventEnvelope, AgentRunRequest, AgentRunResult, AgentRunStatus, AgentUsage,
 };
@@ -552,15 +553,19 @@ impl LiliaHarnessRuntime {
         &self,
         conversation: &ConversationId,
     ) -> Result<BTreeMap<String, TurnSummary>, HarnessError> {
-        let bindings = self
-            .product_store()
-            .list_bindings_for_conversation(conversation)?;
-        match bindings.first() {
-            Some(binding) => self
-                .engine()
-                .checkpoint_store()
-                .turn_summaries(binding.agent_session.as_str()),
-            None => Ok(BTreeMap::new()),
-        }
+        turn_summaries(self.product_store(), self.engine(), conversation)
+    }
+}
+
+pub(crate) fn turn_summaries(
+    store: &SqliteProductStore,
+    engine: &LiliaAgentEngine,
+    conversation: &ConversationId,
+) -> Result<BTreeMap<String, TurnSummary>, HarnessError> {
+    match store.list_bindings_for_conversation(conversation)?.first() {
+        Some(binding) => engine
+            .checkpoint_store()
+            .turn_summaries(binding.agent_session.as_str()),
+        None => Ok(BTreeMap::new()),
     }
 }

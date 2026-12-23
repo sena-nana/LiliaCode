@@ -19,7 +19,7 @@ use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use super::{DesktopError, LiliaDesktopApp};
 use crate::messages::{
     CodingMsg, DesktopMessage, MergeDone, ParallelChoice, PendingConfirmAction, ShellMsg,
-    WorkplaceMsg, WorktreeEnd,
+    WorkplaceMsg, WorktreeEnd, WorktreeLeft,
 };
 use crate::store::{
     ChangeView, ComposerStoreStoreFields, ConversationStoreStoreFields, GitStoreStoreFields,
@@ -74,10 +74,10 @@ pub(crate) fn ignored_files_note(files: &[String]) -> Option<String> {
         .join("、");
     match files.len() {
         0 => None,
-        count if count > NAMED_IGNORED_FILES => {
-            Some(format!("被忽略的文件会一起删除：{named} 等 {count} 个。"))
-        }
-        _ => Some(format!("被忽略的文件会一起删除：{named}。")),
+        count if count > NAMED_IGNORED_FILES => Some(format!(
+            "这些内容没有纳入 Git，会一起删除：{named} 等 {count} 处。"
+        )),
+        _ => Some(format!("这些内容没有纳入 Git，会一起删除：{named}。")),
     }
 }
 
@@ -145,7 +145,7 @@ impl LiliaDesktopApp {
                 merge.target().set(target);
                 merge
                     .remove_worktree()
-                    .set(target == MergeTarget::BaseBranch);
+                    .set(merge.get_untracked().removes_by_default());
                 merge.error().set(String::new());
             }
             WorkplaceMsg::SetMergeRemovesWorktree(remove) => merge.remove_worktree().set(remove),
@@ -191,21 +191,26 @@ impl LiliaDesktopApp {
             WorkplaceMsg::EndWorktree { task_id, end } => {
                 self.check_worktree(window_id, cx, context, &task_id, end)?;
             }
-            WorkplaceMsg::WorktreeChecked {
-                task_id,
-                end,
-                unfinished,
-            } => {
+            WorkplaceMsg::WorktreeChecked { task_id, end, left } => {
                 // The user has turned to another question since.
                 if !store.shell().confirm_open().get_untracked() {
-                    self.end_checked_worktree(window_id, cx, &task_id, end, unfinished)?;
+                    self.end_checked_worktree(window_id, cx, &task_id, end, left)?;
                 }
             }
-            WorkplaceMsg::WorktreeRemoved { task_id, end } => {
+            WorkplaceMsg::WorktreeRemoved {
+                task_id,
+                end,
+                left_behind,
+            } => {
                 if end == WorktreeEnd::Delete {
                     self.delete_task(window_id, cx, &task_id)?;
                 } else {
-                    self.show_toast(store, "success", "已删除工作树");
+                    let done = if left_behind {
+                        "已不再使用该工作树"
+                    } else {
+                        "已删除工作树"
+                    };
+                    self.show_toast(store, "success", done);
                     self.reload_after_place_change(window_id, context, &task_id)?;
                 }
                 if store.settings().worktrees().get_untracked().is_some() {
@@ -664,7 +669,6 @@ impl LiliaDesktopApp {
             task_id: task.as_str().to_owned(),
             pull_request_title: title.clone(),
             title,
-            remove_worktree: true,
             ..MergeStore::default()
         });
         self.load_merge_overview(window_id, cx, context, task)
@@ -677,17 +681,13 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         task: ConversationId,
     ) -> Result<(), DesktopError> {
-        let harness = self.harness_arc();
+        let workspaces = self.harness_read().workspaces();
         let key = TaskKey::window(window_id, "workplace.merge.load");
         self.run_task(
             cx,
             context,
             Task::new(window_id, key, Policy::ReplacePrevious, move |_| {
-                let (overview, workspaces) = {
-                    let guard = harness.read().expect("harness lock poisoned");
-                    (guard.conversation_merge_overview(&task), guard.workspaces())
-                };
-                let overview = overview.map(|mut overview| {
+                let overview = workspaces.merge_overview(&task).map(|mut overview| {
                     if let Some(remote) = &overview.remote {
                         overview.pull_request = workspaces.supports_pull_request(&task, remote);
                     }
@@ -739,9 +739,6 @@ impl LiliaDesktopApp {
         let task = ConversationId::new(&request.task_id).map_err(HarnessError::from)?;
         let key = self.repository_key(&task)?;
         let workspaces = self.harness_read().workspaces();
-        if request.remove_worktree {
-            self.release_worktree(&task)?;
-        }
         self.run_task(
             cx,
             context,
@@ -804,7 +801,7 @@ impl LiliaDesktopApp {
         ConversationId::new(task_id).is_ok_and(|task| {
             matches!(
                 self.harness_read().conversation_workspace(&task),
-                Ok(ConversationWorkspace::Worktree(worktree)) if Path::new(&worktree.path).exists()
+                Ok(ConversationWorkspace::Worktree(_))
             )
         })
     }
@@ -832,19 +829,16 @@ impl LiliaDesktopApp {
         self.run_task(
             cx,
             context,
-            Task::new(
-                window_id,
-                key,
-                Policy::ReplacePrevious,
-                move |_| match workspaces.unfinished(&task) {
-                    Ok(unfinished) => TaskOutcome::done(WorkplaceMsg::WorktreeChecked {
-                        task_id,
-                        end,
-                        unfinished: unfinished.map(Box::new),
-                    }),
-                    Err(error) => TaskOutcome::failed(error),
-                },
-            ),
+            Task::new(window_id, key, Policy::ReplacePrevious, move |_| {
+                TaskOutcome::done(WorkplaceMsg::WorktreeChecked {
+                    left: workspaces
+                        .unfinished(&task)
+                        .map(|left| left.map(Box::new))
+                        .map_err(|error| error.to_string()),
+                    task_id,
+                    end,
+                })
+            }),
         )
     }
 
@@ -854,9 +848,10 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         task_id: &str,
         end: WorktreeEnd,
-        unfinished: Option<Box<WorktreeUnfinished>>,
+        left: WorktreeLeft,
     ) -> Result<(), DesktopError> {
-        let finished = unfinished.as_ref().is_none_or(|left| left.is_finished());
+        let finished =
+            matches!(&left, Ok(left) if left.as_ref().is_none_or(|left| left.is_finished()));
         if end == WorktreeEnd::Archive && finished {
             return self.archive_task_immediately(window_id, cx, task_id);
         }
@@ -866,29 +861,35 @@ impl LiliaDesktopApp {
             PendingConfirmAction::EndWorktree {
                 task_id: task_id.to_owned(),
                 end,
-                unfinished,
+                left,
             },
         )
     }
 
-    /// Also removes what is `unfinished`, as the user was told.
+    /// Also removes what is `left`, as the user was told.
     pub(super) fn end_worktree(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
         task_id: &str,
         end: WorktreeEnd,
-        unfinished: Option<Box<WorktreeUnfinished>>,
+        left: WorktreeLeft,
     ) -> Result<(), DesktopError> {
         if end == WorktreeEnd::Archive {
             return self.archive_task_immediately(window_id, cx, task_id);
         }
         let task = ConversationId::new(task_id).map_err(HarnessError::from)?;
-        let removal = match unfinished {
-            Some(unfinished) if !unfinished.is_finished() => WorktreeRemoval::Discard(*unfinished),
-            _ => WorktreeRemoval::Finished,
+        let removal = match left {
+            Ok(Some(left)) if left.is_finished() => WorktreeRemoval::Finished {
+                ignored: left.ignored_files,
+            },
+            Ok(Some(left)) => WorktreeRemoval::Discard(*left),
+            Ok(None) => WorktreeRemoval::Finished {
+                ignored: Vec::new(),
+            },
+            Err(_) => WorktreeRemoval::LeaveBehind,
         };
-        self.release_worktree(&task)?;
+        let left_behind = removal == WorktreeRemoval::LeaveBehind;
         let key = self.repository_key(&task)?;
         let task_id = task_id.to_owned();
         let workspaces = self.harness_read().workspaces();
@@ -897,35 +898,16 @@ impl LiliaDesktopApp {
             None,
             Task::new(window_id, key, Policy::Queue, move |_| {
                 match workspaces.remove(&task, removal) {
-                    Ok(()) => TaskOutcome::done(WorkplaceMsg::WorktreeRemoved { task_id, end }),
+                    Ok(()) => TaskOutcome::done(WorkplaceMsg::WorktreeRemoved {
+                        task_id,
+                        end,
+                        left_behind,
+                    }),
                     Err(error) => TaskOutcome::failed(error),
                 }
             })
             .slow(true),
         )
-    }
-
-    /// Ends the terminals and background processes in the worktree of `task`. Windows does not
-    /// remove a directory that a process works in.
-    fn release_worktree(&self, task: &ConversationId) -> Result<(), DesktopError> {
-        let guard = self.harness_read();
-        let ConversationWorkspace::Worktree(worktree) = guard.conversation_workspace(task)? else {
-            return Ok(());
-        };
-        guard.agent_processes().stop_session(task.as_str());
-        let Ok(root) = Path::new(&worktree.path).canonicalize() else {
-            return Ok(());
-        };
-        let terminals = guard.terminal_service();
-        for terminal in terminals.list_sessions() {
-            if Path::new(&terminal.cwd)
-                .canonicalize()
-                .is_ok_and(|cwd| cwd.starts_with(&root))
-            {
-                let _ = terminals.close_session(&terminal.session_id);
-            }
-        }
-        Ok(())
     }
 
     fn load_worktree_rows(
@@ -982,9 +964,15 @@ fn show_overview(store: Store<WorkbenchStore>, result: Result<Box<MergeOverview>
             };
             if gone {
                 merge.target().set(MergeTarget::BaseBranch);
-                merge.remove_worktree().set(true);
             }
+            let shown = merge.overview().get_untracked();
+            let known = shown.is_some_and(|shown| shown.ignored_files == overview.ignored_files);
             merge.overview().set(Some(Arc::new(*overview)));
+            if gone || !known {
+                merge
+                    .remove_worktree()
+                    .set(merge.get_untracked().removes_by_default());
+            }
         }
         Err(error) => merge.error().set(error),
     }
@@ -1003,6 +991,7 @@ fn carry_out(
         workspaces.push(task, remote).map_err(text)?;
         Ok::<_, String>(remote)
     };
+    let ignored = overview.ignored_files.clone();
     let (message, pull_request, removal) = match request.target {
         MergeTarget::BaseBranch => {
             let preflight = overview.preflight.as_ref().map_err(|_| missing())?;
@@ -1010,7 +999,7 @@ fn carry_out(
             (
                 format!("已合入 {}", overview.base_branch),
                 None,
-                WorktreeRemoval::Finished,
+                WorktreeRemoval::Finished { ignored },
             )
         }
         MergeTarget::PullRequest => {
@@ -1026,7 +1015,7 @@ fn carry_out(
             (
                 String::from(message),
                 Some(pull_request.url),
-                WorktreeRemoval::KeepBranch,
+                WorktreeRemoval::KeepBranch { ignored },
             )
         }
         MergeTarget::Push => {
@@ -1034,7 +1023,7 @@ fn carry_out(
             (
                 format!("已推送 {}", overview.branch),
                 None,
-                WorktreeRemoval::KeepBranch,
+                WorktreeRemoval::KeepBranch { ignored },
             )
         }
     };

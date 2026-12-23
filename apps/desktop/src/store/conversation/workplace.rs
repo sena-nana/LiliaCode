@@ -86,6 +86,15 @@ pub struct MergeStore {
 }
 
 impl MergeStore {
+    /// Only once merged, and never when something would go that no commit contains.
+    pub fn removes_by_default(&self) -> bool {
+        self.target == MergeTarget::BaseBranch
+            && self
+                .overview
+                .as_ref()
+                .is_some_and(|overview| overview.ignored_files.is_empty())
+    }
+
     /// Whether the chosen way out is open right now.
     pub fn can_confirm(&self) -> bool {
         !self.busy

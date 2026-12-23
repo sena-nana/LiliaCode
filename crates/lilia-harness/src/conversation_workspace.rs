@@ -4,21 +4,25 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, TryLockError};
 
-use lilia_contracts::{ConversationId, ConversationWorkspace, ConversationWorktree, ProjectId};
+use lilia_contracts::{
+    ConversationId, ConversationWorkspace, ConversationWorktree, ProductError, ProjectId,
+};
 use lilia_plugin_coding::{
     CodingError, GhCli, MergeOutcome, MergePreflight, MergeRequest, PullRequest, PullRequestDraft,
-    PullRequestSupport, SessionWorktreeBase, WorktreeUnfinished, create_session_worktree,
-    git_branch_delete, git_default_remote, git_push, git_worktree_remove_under, merge_execute,
-    merge_preflight, session_worktree_base, suggest_branch_name, worktree_unfinished,
+    PullRequestSupport, SessionWorktreeBase, WorktreeUnfinished, branch_unfinished,
+    create_session_worktree, git_branch_delete, git_default_remote, git_push,
+    git_worktree_remove_under, merge_execute, merge_preflight, session_worktree_base,
+    suggest_branch_name, unpublished_base_commits, worktree_unfinished,
 };
 use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::SqliteProductStore;
 
 use crate::runtime::project_workspace_sandbox_for_store;
 use crate::task_bridge::is_default_task_title;
+use crate::turn_summary::turn_summaries;
 use crate::{
-    ChangeScope, CheckKind, CheckOutcome, ConversationRunState, ConversationRunStates,
-    HarnessError, LiliaHarnessRuntime,
+    ChangeScope, CheckKind, CheckOutcome, ConversationRunState, HarnessError, LiliaAgentEngine,
+    LiliaHarnessRuntime,
 };
 
 const CONVERSATION_PREFIX: &str = "conversation:";
@@ -69,9 +73,11 @@ pub struct MergeOverview {
     /// The error says why the project directory cannot take the merge at all.
     pub preflight: Result<MergePreflight, String>,
     pub tests: Option<CheckOutcome>,
-    /// Files that no commit contains and that go away with the worktree.
+    /// See [`WorktreeUnfinished::ignored_files`].
     pub ignored_files: Vec<String>,
     pub remote: Option<String>,
+    /// Commits of the base branch that `remote` lacks and that pushing the branch brings along.
+    pub unpublished_base_commits: usize,
     /// A pull request can be opened on `remote`; see [`ConversationWorkspaces::supports_pull_request`].
     pub pull_request: bool,
 }
@@ -86,13 +92,42 @@ pub struct MergeFile {
 /// What becomes of the branch when its worktree is removed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeRemoval {
-    /// Refuses when edits or commits would be lost.
-    Finished,
-    /// Refuses when edits would be lost; the commits stay on the branch.
-    KeepBranch,
+    /// Refuses when edits or commits would be lost, or ignored files other than these.
+    Finished { ignored: Vec<String> },
+    /// Refuses when edits would be lost, or ignored files other than these; the commits stay on
+    /// the branch.
+    KeepBranch { ignored: Vec<String> },
     /// Removes the worktree and the branch with everything in them, provided that this is still
     /// all there is to lose.
     Discard(WorktreeUnfinished),
+    /// Only gives up the worktree and keeps its files and its branch where they are. For one that
+    /// Git cannot look into, for example because the repository was moved.
+    LeaveBehind,
+}
+
+impl WorktreeRemoval {
+    fn check(&self, left: &WorktreeUnfinished) -> Result<(), HarnessError> {
+        let nothing_but = |seen: &[String]| {
+            if left.ignored_files.iter().all(|path| seen.contains(path)) {
+                Ok(())
+            } else {
+                Err(HarnessError::WorktreeChanged)
+            }
+        };
+        match self {
+            Self::Finished { ignored } if left.is_finished() => nothing_but(ignored),
+            Self::KeepBranch { ignored }
+                if left.uncommitted_files.is_empty() && left.commits_off_branch == 0 =>
+            {
+                nothing_but(ignored)
+            }
+            Self::Finished { .. } | Self::KeepBranch { .. } => {
+                Err(HarnessError::WorktreeUnfinished)
+            }
+            Self::Discard(seen) if seen == left => Ok(()),
+            Self::Discard(_) | Self::LeaveBehind => Err(HarnessError::WorktreeChanged),
+        }
+    }
 }
 
 /// One lock for each conversation, so that its directory is not removed while it is prepared.
@@ -122,16 +157,17 @@ macro_rules! hold_directory {
     };
 }
 
-/// Work on conversation worktrees that may take long, such as pushing. It does not need the
+/// What a conversation changed and work on its worktree, which may take long. It does not need the
 /// runtime, so a host can run it without keeping the runtime locked.
 #[derive(Clone)]
 pub struct ConversationWorkspaces {
-    store: Arc<SqliteProductStore>,
-    run_states: Arc<ConversationRunStates>,
+    pub(crate) store: Arc<SqliteProductStore>,
+    pub(crate) engine: Arc<LiliaAgentEngine>,
 }
 
 impl ConversationWorkspaces {
-    /// What would be lost with the worktree of `conversation`; `None` when it has none on disk.
+    /// What would be lost with the worktree of `conversation`; `None` when it has none. Of one whose
+    /// directory was deleted, the commits are left.
     pub fn unfinished(
         &self,
         conversation: &ConversationId,
@@ -140,9 +176,6 @@ impl ConversationWorkspaces {
         else {
             return Ok(None);
         };
-        if !Path::new(&worktree.path).exists() {
-            return Ok(None);
-        }
         Ok(Some(unfinished(&worktree)?))
     }
 
@@ -155,46 +188,50 @@ impl ConversationWorkspaces {
     ) -> Result<(), HarnessError> {
         hold_directory!(conversation);
         if matches!(
-            self.run_states.state(conversation),
+            self.engine.run_states().state(conversation),
             ConversationRunState::Running | ConversationRunState::WaitingUser
         ) {
             return Err(HarnessError::ConversationRunning);
         }
         let worktree = self.worktree_of(conversation)?;
-        let sandbox = open_project_directory(&worktree)?;
-        let discard = matches!(removal, WorktreeRemoval::Discard(_));
-        let path = Path::new(&worktree.path);
-        if path.exists() {
-            let unfinished = unfinished(&worktree)?;
-            match &removal {
-                WorktreeRemoval::Finished if !unfinished.is_finished() => {
-                    return Err(HarnessError::WorktreeUnfinished);
-                }
-                WorktreeRemoval::KeepBranch
-                    if !unfinished.uncommitted_files.is_empty()
-                        || unfinished.commits_off_branch > 0 =>
-                {
-                    return Err(HarnessError::WorktreeUnfinished);
-                }
-                WorktreeRemoval::Discard(seen) if *seen != unfinished => {
-                    return Err(HarnessError::WorktreeChanged);
-                }
-                _ => {}
+        if removal == WorktreeRemoval::LeaveBehind {
+            if unfinished(&worktree).is_ok() {
+                return Err(HarnessError::WorktreeChanged);
             }
-            // Refuses edits made since the check above unless they are to be discarded.
-            git_worktree_remove_under(&sandbox, path.parent().unwrap_or(path), path, discard)?;
+            self.end_processes(conversation, &worktree);
+        } else {
+            removal.check(&unfinished(&worktree)?)?;
+            self.end_processes(conversation, &worktree);
+            delete_worktree(&worktree, &removal)?;
         }
-        if removal != WorktreeRemoval::KeepBranch {
-            // The branch may be gone or have moved; the worktree is what counts here.
-            let _ = git_branch_delete(&sandbox, &worktree.branch, discard);
-        }
-        self.save_workspace(
+        replace_workspace(
+            &self.store,
             conversation,
+            &ConversationWorkspace::Worktree(worktree),
             ConversationWorkspace::PlannedWorktree {
                 branch: None,
                 from: None,
             },
         )
+    }
+
+    /// Windows does not remove a directory that a process works in.
+    fn end_processes(&self, conversation: &ConversationId, worktree: &ConversationWorktree) {
+        self.engine
+            .agent_processes()
+            .stop_session(conversation.as_str());
+        let Ok(root) = Path::new(&worktree.path).canonicalize() else {
+            return;
+        };
+        let terminals = self.engine.terminal_service();
+        for terminal in terminals.list_sessions() {
+            if Path::new(&terminal.cwd)
+                .canonicalize()
+                .is_ok_and(|cwd| cwd.starts_with(&root))
+            {
+                let _ = terminals.close_session(&terminal.session_id);
+            }
+        }
     }
 
     pub fn preflight_merge(
@@ -277,21 +314,13 @@ impl ConversationWorkspaces {
             _ => Err(HarnessError::NoWorktree),
         }
     }
-
-    fn save_workspace(
-        &self,
-        conversation: &ConversationId,
-        workspace: ConversationWorkspace,
-    ) -> Result<(), HarnessError> {
-        save_workspace(&self.store, conversation, workspace)
-    }
 }
 
 impl LiliaHarnessRuntime {
     pub fn workspaces(&self) -> ConversationWorkspaces {
         ConversationWorkspaces {
             store: self.shared_product_store(),
-            run_states: Arc::clone(self.run_states()),
+            engine: self.shared_engine(),
         }
     }
 
@@ -365,7 +394,7 @@ impl LiliaHarnessRuntime {
         };
         if planned {
             // Started or not, nothing has worked in a directory that does not exist yet.
-            return self.save_workspace(conversation, workspace);
+            return replace_workspace(self.product_store(), conversation, &current, workspace);
         }
         let expected = self
             .product_store()
@@ -399,8 +428,10 @@ impl LiliaHarnessRuntime {
             .move_conversation(conversation, project)?;
         match workspace {
             ConversationWorkspace::ProjectDirectory => Ok(()),
-            _ => self.save_workspace(
+            _ => replace_workspace(
+                self.product_store(),
                 conversation,
+                &workspace,
                 ConversationWorkspace::PlannedWorktree {
                     branch: None,
                     from: None,
@@ -431,14 +462,6 @@ impl LiliaHarnessRuntime {
         )
     }
 
-    fn save_workspace(
-        &self,
-        conversation: &ConversationId,
-        workspace: ConversationWorkspace,
-    ) -> Result<(), HarnessError> {
-        save_workspace(self.product_store(), conversation, workspace)
-    }
-
     /// Every conversation that has a worktree of its own.
     pub fn conversation_worktrees(
         &self,
@@ -460,28 +483,36 @@ impl LiliaHarnessRuntime {
         conversation: &ConversationId,
         branch: &str,
     ) -> Result<(), HarnessError> {
-        match self.conversation_workspace(conversation)? {
-            ConversationWorkspace::PlannedWorktree { from, .. } => self.save_workspace(
-                conversation,
-                ConversationWorkspace::PlannedWorktree {
-                    branch: chosen_branch(branch),
-                    from,
-                },
-            ),
-            _ => Err(HarnessError::WorkspaceFixed),
-        }
+        hold_directory!(conversation, or HarnessError::ConversationRunning);
+        let current = self.conversation_workspace(conversation)?;
+        let ConversationWorkspace::PlannedWorktree { from, .. } = &current else {
+            return Err(HarnessError::WorkspaceFixed);
+        };
+        let named = ConversationWorkspace::PlannedWorktree {
+            branch: chosen_branch(branch),
+            from: from.clone(),
+        };
+        replace_workspace(self.product_store(), conversation, &current, named)
     }
+}
 
+impl ConversationWorkspaces {
     /// Everything to decide on before the work of `conversation` leaves its worktree.
-    pub fn conversation_merge_overview(
+    pub fn merge_overview(
         &self,
         conversation: &ConversationId,
     ) -> Result<MergeOverview, HarnessError> {
-        let worktree = self.workspaces().worktree_of(conversation)?;
+        let worktree = self.worktree_of(conversation)?;
         let sandbox = open_worktree(&worktree)?;
         let changes = self.conversation_changes(conversation, ChangeScope::Conversation)?;
         let remote = git_default_remote(&sandbox)?;
         let unfinished = unfinished(&worktree)?;
+        let unpublished_base_commits = match &remote {
+            Some(remote) => {
+                unpublished_base_commits(&sandbox, &worktree.branch, &worktree.base_branch, remote)?
+            }
+            None => 0,
+        };
         Ok(MergeOverview {
             files: changes
                 .files
@@ -495,13 +526,13 @@ impl LiliaHarnessRuntime {
             uncommitted_files: unfinished.uncommitted_files,
             ignored_files: unfinished.ignored_files,
             preflight: self
-                .workspaces()
                 .preflight_merge(conversation)
                 .map_err(|error| error.to_string()),
             tests: self.latest_test_outcome(conversation)?,
             branch: worktree.branch,
             base_branch: worktree.base_branch,
             remote,
+            unpublished_base_commits,
             pull_request: false,
         })
     }
@@ -511,7 +542,7 @@ impl LiliaHarnessRuntime {
         &self,
         conversation: &ConversationId,
     ) -> Result<Option<CheckOutcome>, HarnessError> {
-        let summaries = self.turn_summaries(conversation)?;
+        let summaries = turn_summaries(&self.store, &self.engine, conversation)?;
         for turn in self.conversation_turns(conversation)?.iter().rev() {
             let Some(summary) = summaries.get(turn) else {
                 continue;
@@ -562,7 +593,8 @@ pub(crate) fn prepare_workspace(
 ) -> Result<PreparedWorkspace, HarnessError> {
     hold_directory!(conversation);
     let task = store.get_conversation(conversation)?;
-    let (branch, from) = match load_workspace(store, conversation)? {
+    let planned = load_workspace(store, conversation)?;
+    let (branch, from) = match planned.clone() {
         ConversationWorkspace::ProjectDirectory => {
             return Ok(PreparedWorkspace {
                 directory: project_workspace_sandbox_for_store(store, &task.project_id)
@@ -596,7 +628,7 @@ pub(crate) fn prepare_workspace(
         base_branch: created.base_branch,
         base_commit: created.base_commit,
     });
-    if let Err(error) = save_workspace(store, conversation, workspace) {
+    if let Err(error) = replace_workspace(store, conversation, &planned, workspace) {
         let _ = git_worktree_remove_under(&sandbox, &root, &created.path, true);
         let _ = git_branch_delete(&sandbox, &created.branch, true);
         return Err(error);
@@ -616,14 +648,29 @@ pub(crate) fn worktrees_dir(home: &Path, project: &ProjectId) -> PathBuf {
     home.join("worktrees").join(name)
 }
 
-fn save_workspace(
+/// Fails when the place is no longer the one that was `seen`. Other changes to the conversation,
+/// such as a new title, do not matter.
+fn replace_workspace(
     store: &SqliteProductStore,
     conversation: &ConversationId,
+    seen: &ConversationWorkspace,
     workspace: ConversationWorkspace,
 ) -> Result<(), HarnessError> {
-    let expected = store.get_conversation(conversation)?.revision.into();
-    store.set_conversation_workspace(conversation, workspace, expected)?;
-    Ok(())
+    loop {
+        let current = store.get_conversation(conversation)?;
+        if current.workspace != *seen {
+            return Err(HarnessError::WorktreeChanged);
+        }
+        let saved = store.set_conversation_workspace(
+            conversation,
+            workspace.clone(),
+            current.revision.into(),
+        );
+        match saved {
+            Err(ProductError::Conflict { .. }) => {}
+            saved => return Ok(saved.map(|_| ())?),
+        }
+    }
 }
 
 pub(crate) fn load_workspace(
@@ -651,23 +698,20 @@ pub(crate) fn has_worktree_on_disk(
     ))
 }
 
-/// Gives `fork` a worktree of its own when `source` has one, starting from the same commits.
-pub(crate) fn inherit_workspace(
-    store: &SqliteProductStore,
-    source: &ConversationId,
-    fork: &ConversationId,
-) -> Result<(), HarnessError> {
-    let from = match load_workspace(store, source)? {
-        ConversationWorkspace::ProjectDirectory => return Ok(()),
+/// Where a fork of a conversation in `source` works: in a worktree of its own when the source has
+/// one, starting from the same commits.
+pub(crate) fn forked_workspace(
+    source: ConversationWorkspace,
+) -> Result<ConversationWorkspace, HarnessError> {
+    let from = match source {
+        ConversationWorkspace::ProjectDirectory => {
+            return Ok(ConversationWorkspace::ProjectDirectory);
+        }
         ConversationWorkspace::PlannedWorktree { from, .. } => from,
         ConversationWorkspace::Worktree(worktree) => Some(worktree.branch),
         ConversationWorkspace::Unreadable => return Err(HarnessError::WorkspaceUnreadable),
     };
-    save_workspace(
-        store,
-        fork,
-        ConversationWorkspace::PlannedWorktree { branch: None, from },
-    )
+    Ok(ConversationWorkspace::PlannedWorktree { branch: None, from })
 }
 
 /// Bytes below `path`, without following links.
@@ -685,9 +729,48 @@ pub fn directory_size(path: &Path) -> u64 {
         .sum()
 }
 
-fn open_worktree(worktree: &ConversationWorktree) -> Result<WorkspaceSandbox, HarnessError> {
+/// Whether the worktree still is one. Git would otherwise go on in a repository further up, such as
+/// one that the data directory lies in.
+pub(crate) fn is_worktree(worktree: &ConversationWorktree) -> bool {
+    Path::new(&worktree.path).join(".git").exists()
+}
+
+pub(crate) fn open_worktree(
+    worktree: &ConversationWorktree,
+) -> Result<WorkspaceSandbox, HarnessError> {
     WorkspaceSandbox::new(&worktree.directory)
-        .map_err(|_| HarnessError::WorktreeMissing(worktree.directory.clone()))
+        .ok()
+        .filter(|_| is_worktree(worktree))
+        .ok_or_else(|| HarnessError::WorktreeMissing(worktree.directory.clone()))
+}
+
+fn delete_worktree(
+    worktree: &ConversationWorktree,
+    removal: &WorktreeRemoval,
+) -> Result<(), HarnessError> {
+    // A process that just ended may have written something.
+    let left = unfinished(worktree)?;
+    removal.check(&left)?;
+    let sandbox = open_project_directory(worktree)?;
+    let discard = matches!(removal, WorktreeRemoval::Discard(_));
+    let path = Path::new(&worktree.path);
+    let remove =
+        |force| git_worktree_remove_under(&sandbox, path.parent().unwrap_or(path), path, force);
+    let present = path.exists();
+    if let Err(error) = remove(discard)
+        && present
+    {
+        // Git also refuses worktrees that merely contain submodules.
+        if discard || unfinished(worktree)? != left {
+            return Err(error.into());
+        }
+        remove(true)?;
+    }
+    if !matches!(removal, WorktreeRemoval::KeepBranch { .. }) {
+        // The branch may be gone or have moved; the worktree is what counts here.
+        let _ = git_branch_delete(&sandbox, &worktree.branch, discard);
+    }
+    Ok(())
 }
 
 fn open_project_directory(
@@ -697,6 +780,13 @@ fn open_project_directory(
 }
 
 fn unfinished(worktree: &ConversationWorktree) -> Result<WorktreeUnfinished, HarnessError> {
+    if !Path::new(&worktree.path).exists() {
+        return Ok(branch_unfinished(
+            &open_project_directory(worktree)?,
+            &worktree.branch,
+            &worktree.base_branch,
+        )?);
+    }
     let root = WorkspaceSandbox::new(&worktree.path).map_err(CodingError::from)?;
     Ok(worktree_unfinished(
         &root,

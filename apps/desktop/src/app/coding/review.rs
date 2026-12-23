@@ -101,7 +101,10 @@ impl LiliaDesktopApp {
         let store = session.store;
         let task = ConversationId::new(store.shell().active_task_id().get_untracked())
             .map_err(HarnessError::from)?;
-        let latest = self.harness_read().latest_conversation_turn(&task)?;
+        let latest = self
+            .harness_read()
+            .workspaces()
+            .latest_conversation_turn(&task)?;
         let view = if latest.as_deref() == Some(turn_id) {
             ChangeView::LastTurn
         } else {
@@ -150,14 +153,13 @@ impl LiliaDesktopApp {
             })
             .collect();
         let project = active_workspace_id(store);
-        let harness = self.harness_arc();
+        let workspaces = self.harness_read().workspaces();
         let key = TaskKey::window(window_id, "changes.refresh").viewing(project);
         let task = Task::new(window_id, key, Policy::ReplacePrevious, move |_| {
-            let guard = harness.read().expect("harness lock poisoned");
-            let result = guard
+            let result = workspaces
                 .conversation_changes(&task, scope)
                 .map_err(|error| error.to_string());
-            let lines = guard.locate_lines(&task, &anchors).unwrap_or_default();
+            let lines = workspaces.locate_lines(&task, &anchors).unwrap_or_default();
             TaskOutcome::done(CodingMsg::ConversationChangesLoaded {
                 task_id,
                 view,
@@ -377,7 +379,9 @@ impl LiliaDesktopApp {
         let task =
             ConversationId::new(changes.task_id().get_untracked()).map_err(HarnessError::from)?;
         self.commit_with_lanes(window_id, cx, context, &message.clone(), move |harness| {
-            let committed = harness.commit_conversation_files(&task, &files, &message)?;
+            let committed = harness
+                .workspaces()
+                .commit_conversation_files(&task, &files, &message)?;
             Ok(format!(
                 "已提交 {} 个文件：{}",
                 files.len(),

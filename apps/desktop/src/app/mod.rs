@@ -1414,11 +1414,9 @@ impl LiliaDesktopApp {
                     CodingMsg::CleanupSubagentWorktree(id),
                 )?;
             }
-            PendingConfirmAction::EndWorktree {
-                task_id,
-                end,
-                unfinished,
-            } => self.end_worktree(window_id, cx, &task_id, end, unfinished)?,
+            PendingConfirmAction::EndWorktree { task_id, end, left } => {
+                self.end_worktree(window_id, cx, &task_id, end, left)?
+            }
             PendingConfirmAction::DeleteUserPlugin(id) => {
                 let ctx = self.dispatch_context_for(window_id, None);
                 self.handle_settings_message(
@@ -2738,6 +2736,28 @@ impl LiliaDesktopApp {
     }
 }
 
+/// For a worktree that cannot be looked into, so that nothing in it may be deleted.
+fn leave_worktree_copy(end: WorktreeEnd, error: &str) -> (String, String, String) {
+    let (title, effect, action) = match end {
+        WorktreeEnd::Archive => ("归档会话", "归档后工作树会原样保留。", "归档"),
+        WorktreeEnd::Delete => (
+            "删除会话",
+            "会话和历史轨迹会被删除，无法恢复；工作树的文件和分支会原样保留。",
+            "删除会话",
+        ),
+        WorktreeEnd::Remove => (
+            "不再使用工作树",
+            "会话记录会保留，继续发送消息时会新建工作树；现有的文件和分支会原样保留。",
+            "不再使用",
+        ),
+    };
+    (
+        String::from(title),
+        format!("无法检查工作树中的内容：{error}。{effect}"),
+        String::from(action),
+    )
+}
+
 fn end_worktree_copy(
     end: WorktreeEnd,
     unfinished: Option<&lilia_harness::WorktreeUnfinished>,
@@ -2764,7 +2784,7 @@ fn end_worktree_copy(
         ),
         (WorktreeEnd::Remove, None) => (
             "删除工作树",
-            String::from("工作树中的内容都已合入。会话记录会保留。"),
+            String::from("提交都已合入。会话记录会保留。"),
             "删除工作树",
         ),
         (WorktreeEnd::Remove, Some(left)) => (
@@ -2806,9 +2826,10 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("确定删除该会话及历史轨迹吗？此操作不可撤销。"),
             String::from("删除会话"),
         ),
-        PendingConfirmAction::EndWorktree {
-            end, unfinished, ..
-        } => end_worktree_copy(*end, unfinished.as_deref()),
+        PendingConfirmAction::EndWorktree { end, left, .. } => match left {
+            Ok(unfinished) => end_worktree_copy(*end, unfinished.as_deref()),
+            Err(error) => leave_worktree_copy(*end, error),
+        },
         PendingConfirmAction::GitDiscardFile(path) => (
             String::from("放弃文件更改"),
             format!("确定放弃 `{path}` 的未暂存修改吗？该文件中的未提交改动将永久丢失。"),

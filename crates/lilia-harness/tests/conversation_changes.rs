@@ -70,6 +70,7 @@ impl Fixture {
         scope: ChangeScope,
     ) -> Vec<ConversationChange> {
         self.runtime
+            .workspaces()
             .conversation_changes(&conversation.id, scope)
             .expect("changes")
             .files
@@ -256,6 +257,7 @@ fn committing_conversation_files_leaves_other_staged_work_alone() {
     let commit = |message: &str| {
         fixture
             .runtime
+            .workspaces()
             .commit_conversation_files(&conversation.id, &files, message)
     };
 
@@ -323,6 +325,7 @@ fn commented_lines_are_followed_or_reported_as_gone_but_never_guessed() {
     let locate = || {
         fixture
             .runtime
+            .workspaces()
             .locate_lines(&conversation.id, &anchors)
             .unwrap()
     };

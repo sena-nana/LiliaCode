@@ -12,7 +12,8 @@ use lilia_plugin_workspace::WorkspaceSandbox;
 use mutsuki_agent_contracts::{AgentEvent, AgentEventEnvelope};
 
 use crate::checkpoint::{MAX_CHECKPOINT_FILE_BYTES, render_unified_diff};
-use crate::{HarnessError, LiliaHarnessRuntime, WorkspaceRef};
+use crate::conversation_workspace::{load_workspace, open_worktree};
+use crate::{ConversationWorkspaces, HarnessError};
 
 const MAX_WORKTREE_DIFF_BYTES: usize = 8 * 1024 * 1024;
 
@@ -65,7 +66,7 @@ pub struct LineAnchor {
     pub after: Option<String>,
 }
 
-impl LiliaHarnessRuntime {
+impl ConversationWorkspaces {
     pub fn conversation_changes(
         &self,
         conversation: &ConversationId,
@@ -76,11 +77,11 @@ impl LiliaHarnessRuntime {
         };
         if scope == ChangeScope::Conversation
             && let ConversationWorkspace::Worktree(worktree) =
-                self.conversation_workspace(conversation)?
+                load_workspace(&self.store, conversation)?
         {
-            return self.worktree_changes(conversation, &worktree);
+            return worktree_changes(&worktree);
         }
-        let engine = self.engine();
+        let engine = &self.engine;
         let sandbox = engine.resolve_workspace_sandbox(Some(&session_id))?;
         let turn = match scope {
             ChangeScope::Conversation => None,
@@ -137,42 +138,6 @@ impl LiliaHarnessRuntime {
         Ok(ConversationChanges { files, incomplete })
     }
 
-    fn worktree_changes(
-        &self,
-        conversation: &ConversationId,
-        worktree: &ConversationWorktree,
-    ) -> Result<ConversationChanges, HarnessError> {
-        let sandbox = self.workspace_sandbox(WorkspaceRef::Conversation(conversation.clone()))?;
-        let tracked = git_diff_since(&sandbox, &worktree.base_commit, MAX_WORKTREE_DIFF_BYTES)?;
-        let mut incomplete = tracked.truncated;
-        let mut files: Vec<ConversationChange> = tracked
-            .files
-            .into_iter()
-            .map(|diff| {
-                let kind = match (&diff.old_path, &diff.new_path) {
-                    (None, _) => ChangeKind::Added,
-                    (_, None) => ChangeKind::Deleted,
-                    _ => ChangeKind::Modified,
-                };
-                change(kind, diff)
-            })
-            .collect();
-        let status = git_uncommitted_paths(&sandbox)?;
-        for path in &status.untracked {
-            match read_current(&sandbox, path) {
-                Ok(Some(after)) => {
-                    let diff = diff_file(path, None, Some(&after));
-                    files.push(change(ChangeKind::Added, diff));
-                }
-                Ok(None) => {}
-                Err(_) => incomplete = true,
-            }
-        }
-        files.sort_by(|a, b| a.diff.path.cmp(&b.diff.path));
-        mark_uncommitted(&mut files, &status);
-        Ok(ConversationChanges { files, incomplete })
-    }
-
     /// The turn [`ChangeScope::LastTurn`] covers.
     pub fn latest_conversation_turn(
         &self,
@@ -181,7 +146,7 @@ impl LiliaHarnessRuntime {
         let Some(session_id) = self.bound_session(conversation)? else {
             return Ok(None);
         };
-        let events = self.engine().get_session(&session_id)?.events;
+        let events = self.engine.get_session(&session_id)?.events;
         Ok(events.iter().rev().find_map(turn_of).map(str::to_owned))
     }
 
@@ -193,7 +158,7 @@ impl LiliaHarnessRuntime {
         let Some(session_id) = self.bound_session(conversation)? else {
             return Ok(Vec::new());
         };
-        let events = self.engine().get_session(&session_id)?.events;
+        let events = self.engine.get_session(&session_id)?.events;
         let mut turns: Vec<String> = Vec::new();
         for turn in events.iter().filter_map(turn_of) {
             if !turns.iter().any(|seen| seen == turn) {
@@ -212,7 +177,7 @@ impl LiliaHarnessRuntime {
     ) -> Result<Vec<Option<u32>>, HarnessError> {
         let session_id = self.bound_session(conversation)?;
         let sandbox = self
-            .engine()
+            .engine
             .resolve_workspace_sandbox(session_id.as_deref())?;
         // Old line numbers differ between the two scopes, and the anchor may stem from either.
         let old_sides = if anchors.iter().any(|anchor| anchor.removed) {
@@ -254,7 +219,7 @@ impl LiliaHarnessRuntime {
     ) -> Result<GitCommitResult, HarnessError> {
         let session_id = self.bound_session(conversation)?;
         let sandbox = self
-            .engine()
+            .engine
             .resolve_workspace_sandbox(session_id.as_deref())?;
         git_commit_paths(&sandbox, paths, message)
             .map_err(|error| HarnessError::Agent(error.to_string()))
@@ -262,7 +227,7 @@ impl LiliaHarnessRuntime {
 
     fn bound_session(&self, conversation: &ConversationId) -> Result<Option<String>, HarnessError> {
         Ok(self
-            .product_store()
+            .store
             .list_bindings_for_conversation(conversation)?
             .first()
             .map(|binding| binding.agent_session.as_str().to_owned()))
@@ -280,11 +245,11 @@ impl LiliaHarnessRuntime {
         let Some(&since) = first_touch_at.values().min() else {
             return Ok(shared);
         };
-        let engine = self.engine();
+        let engine = &self.engine;
         let store = engine.checkpoint_store();
         // A forked conversation starts with copies of these turns.
         let own_turns = store.touched_since(own_session, 0)?;
-        for other in self.product_store().list_conversations()? {
+        for other in self.store.list_conversations()? {
             if other.id == *conversation {
                 continue;
             }
@@ -311,6 +276,38 @@ impl LiliaHarnessRuntime {
         }
         Ok(shared)
     }
+}
+
+fn worktree_changes(worktree: &ConversationWorktree) -> Result<ConversationChanges, HarnessError> {
+    let sandbox = open_worktree(worktree)?;
+    let tracked = git_diff_since(&sandbox, &worktree.base_commit, MAX_WORKTREE_DIFF_BYTES)?;
+    let mut incomplete = tracked.truncated;
+    let mut files: Vec<ConversationChange> = tracked
+        .files
+        .into_iter()
+        .map(|diff| {
+            let kind = match (&diff.old_path, &diff.new_path) {
+                (None, _) => ChangeKind::Added,
+                (_, None) => ChangeKind::Deleted,
+                _ => ChangeKind::Modified,
+            };
+            change(kind, diff)
+        })
+        .collect();
+    let status = git_uncommitted_paths(&sandbox)?;
+    for path in &status.untracked {
+        match read_current(&sandbox, path) {
+            Ok(Some(after)) => {
+                let diff = diff_file(path, None, Some(&after));
+                files.push(change(ChangeKind::Added, diff));
+            }
+            Ok(None) => {}
+            Err(_) => incomplete = true,
+        }
+    }
+    files.sort_by(|a, b| a.diff.path.cmp(&b.diff.path));
+    mark_uncommitted(&mut files, &status);
+    Ok(ConversationChanges { files, incomplete })
 }
 
 fn change(kind: ChangeKind, diff: DiffFile) -> ConversationChange {

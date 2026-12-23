@@ -261,6 +261,58 @@ fn a_conflict_becomes_a_message_for_the_conversation_and_push_needs_a_remote() {
 }
 
 #[test]
+fn content_that_no_commit_has_keeps_the_worktree_unless_the_user_lets_it_go() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    std::fs::write(root.join(".git/info/exclude"), "local/\n").unwrap();
+    let (mut desk, adapter) = open(home.path(), root);
+    let (task, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    git(&worktree, &["commit", "-qam", "work"]);
+    std::fs::create_dir(worktree.join("local")).unwrap();
+    std::fs::write(worktree.join("local/notes.md"), "only here\n").unwrap();
+
+    desk.send(WorkplaceMsg::OpenMerge);
+    let merge = desk.store().conversation().workplace().merge();
+    assert!(!merge.remove_worktree().get_untracked());
+    desk.click(target_ids::MERGE_CONFIRM);
+    assert!(!merge.open().get_untracked());
+    assert!(worktree.join("local/notes.md").exists());
+
+    desk.send(WorkplaceMsg::EndWorktree {
+        task_id: task,
+        end: WorktreeEnd::Remove,
+    });
+    assert!(desk.confirm_text().contains("local/"));
+    desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
+    assert!(!worktree.exists());
+}
+
+#[test]
+fn a_conversation_can_be_deleted_after_its_repository_moved() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = parent.path().join("project");
+    std::fs::rename(repository.path(), &root).unwrap();
+    let (mut desk, adapter) = open(home.path(), &root);
+    let (task, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    std::fs::rename(&root, parent.path().join("moved")).unwrap();
+
+    desk.send(ShellMsg::RequestConfirm(PendingConfirmAction::DeleteTask(
+        task.clone(),
+    )));
+    assert!(desk.confirm_text().contains("原样保留"));
+    desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
+    let tasks = desk.store().shell().tasks().get_untracked();
+    assert!(tasks.iter().all(|row| row.id != task));
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("src/a.rs")).unwrap(),
+        "changed\n"
+    );
+}
+
+#[test]
 fn a_second_conversation_in_the_same_directory_is_asked_about_first() {
     let home = tempfile::tempdir().unwrap();
     let repository = repository();
@@ -491,6 +543,13 @@ fn places_and_the_merge_dialog_fit_in_both_themes() {
     let first = desk.active();
     let (task, worktree) =
         desk.worktree_conversation(&adapter, "git-entries", "src/a.rs", "changed\n");
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare"]);
+    let address = remote.path().display().to_string();
+    git(root, &["remote", "add", "origin", &address]);
+    std::fs::write(root.join(".git/info/exclude"), "local/\n").unwrap();
+    std::fs::create_dir(worktree.join("local")).unwrap();
+    std::fs::write(worktree.join("local/notes.md"), "only here\n").unwrap();
     let mut snapshots = OffscreenSnapshots::new().unwrap();
     for (name, theme) in [
         ("dark", ThemeAppearance::Dark),
@@ -532,6 +591,8 @@ fn places_and_the_merge_dialog_fit_in_both_themes() {
         git(&worktree, &["commit", "-qm", "work", "--allow-empty"]);
         desk.send(WorkplaceMsg::OpenMerge);
         shot(&mut desk, "merge");
+        desk.click(target_ids::MERGE_TARGET_PUSH);
+        shot(&mut desk, "merge-push");
         desk.send(WorkplaceMsg::CloseMerge);
         git(&worktree, &["reset", "-q", "--soft", "HEAD~1"]);
         desk.send(WorkplaceMsg::EndWorktree {

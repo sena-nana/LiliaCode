@@ -1117,7 +1117,8 @@ impl LiliaDesktopApp {
 
     fn latest_turn(&self, task_id: &str) -> Option<String> {
         let task = ConversationId::new(task_id).ok()?;
-        self.harness_read().latest_conversation_turn(&task).ok()?
+        let workspaces = self.harness_read().workspaces();
+        workspaces.latest_conversation_turn(&task).ok()?
     }
 
     pub(in crate::app) fn put_back_queued_prompt(

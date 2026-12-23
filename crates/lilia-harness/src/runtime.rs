@@ -85,7 +85,7 @@ use crate::checkpoint::{
 };
 use crate::compact::{ContextCompactionOptions, ContextCompactionReport};
 use crate::conversation_workspace::{
-    PreparedWorkspace, WorkspaceRef, has_worktree_on_disk, inherit_workspace, load_workspace,
+    PreparedWorkspace, WorkspaceRef, has_worktree_on_disk, load_workspace, open_worktree,
     prepare_workspace,
 };
 use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
@@ -175,7 +175,7 @@ pub enum HarnessError {
     WorkspaceUnreadable,
     #[error("会话没有独立工作树")]
     NoWorktree,
-    #[error("独立工作树的目录已不存在：{0}")]
+    #[error("独立工作树的目录已不存在或不再属于仓库：{0}")]
     WorktreeMissing(String),
     #[error("独立工作树中还有未提交或未合入的内容")]
     WorktreeUnfinished,
@@ -346,6 +346,7 @@ impl WorkspaceResolver for TaskWorkspaceResolver {
                 match load_workspace(&self.product_store, &task_id) {
                     Ok(ConversationWorkspace::ProjectDirectory) => {}
                     Ok(ConversationWorkspace::Worktree(worktree)) => {
+                        open_worktree(&worktree).map_err(|_| WorkspaceError::Unbound)?;
                         return WorkspaceSandbox::with_max_read_bytes(
                             &worktree.directory,
                             self.max_read_bytes,
@@ -812,6 +813,10 @@ impl LiliaHarnessRuntime {
 
     pub(crate) fn shared_product_store(&self) -> Arc<SqliteProductStore> {
         Arc::clone(&self.product_store)
+    }
+
+    pub(crate) fn shared_engine(&self) -> Arc<LiliaAgentEngine> {
+        Arc::clone(&self.engine)
     }
 
     pub fn engine(&self) -> &LiliaAgentEngine {
@@ -2011,9 +2016,7 @@ impl LiliaHarnessRuntime {
         task_id: &ConversationId,
         at_user_turn_index: Option<usize>,
     ) -> Result<ProductConversation, HarnessError> {
-        let fork = self.task_bridge().fork_task(task_id, at_user_turn_index)?;
-        inherit_workspace(&self.product_store, task_id, &fork.id)?;
-        Ok(fork)
+        self.task_bridge().fork_task(task_id, at_user_turn_index)
     }
 
     pub fn compact_task_session(
@@ -4072,9 +4075,7 @@ impl LiliaTurnExecutor {
         task_id: &ConversationId,
         at_user_turn_index: Option<usize>,
     ) -> Result<ProductConversation, HarnessError> {
-        let fork = self.task_bridge().fork_task(task_id, at_user_turn_index)?;
-        inherit_workspace(&self.product_store, task_id, &fork.id)?;
-        Ok(fork)
+        self.task_bridge().fork_task(task_id, at_user_turn_index)
     }
 
     pub fn compact_task_session(
