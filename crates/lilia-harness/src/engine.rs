@@ -1090,6 +1090,8 @@ impl std::fmt::Debug for TerminalStreamSubscription {
     }
 }
 
+/// Inputs that hooks changed, by the approval request they wait on.
+type PendingModifiedInputs = Arc<Mutex<Vec<(PermissionRequest, Value)>>>;
 type ProfilePromptMetaMap = Arc<RwLock<BTreeMap<String, (LiliaMode, Vec<String>)>>>;
 
 /// Single source of truth for resolving active provider, model, protocol family,
@@ -1369,7 +1371,7 @@ pub struct LiliaAgentEngine {
     provider_bridges: Mutex<BTreeMap<String, Arc<LocalProxyBridge>>>,
     retired_bridges: Mutex<Vec<Arc<LocalProxyBridge>>>,
     pending_denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
-    pending_modified_inputs: Arc<Mutex<HashMap<(String, String), Value>>>,
+    pending_modified_inputs: PendingModifiedInputs,
     active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
     _skill_watcher: Option<SkillDirectoryWatcher>,
     task_overrides: Arc<TaskModelSettingsRegistry>,
@@ -1813,8 +1815,7 @@ impl LiliaAgentEngine {
         let hook_messages = ScopedHookMessageBuffer::new();
         let active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let pending_modified_inputs: Arc<Mutex<HashMap<(String, String), Value>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_modified_inputs = PendingModifiedInputs::default();
         let deferred = Arc::new(DeferredHostClient::new("lilia.harness.agent"));
         let client: RuntimeClientRef = deferred.clone();
         let extensions = ExtensionSources {
@@ -2599,15 +2600,26 @@ impl LiliaAgentEngine {
 
     pub(crate) fn record_pending_modified_input(
         &self,
-        session_id: &str,
-        action_id: &str,
+        request: &PermissionRequest,
         modified_input: Value,
     ) {
         if let Ok(mut guard) = self.pending_modified_inputs.lock() {
-            guard.insert(
-                (session_id.to_owned(), action_id.to_owned()),
-                modified_input,
-            );
+            guard.retain(|(pending, _)| pending != request);
+            guard.push((request.clone(), modified_input));
+        }
+    }
+
+    pub(crate) fn pending_modified_input(&self, request: &PermissionRequest) -> Option<Value> {
+        let guard = self.pending_modified_inputs.lock().ok()?;
+        guard
+            .iter()
+            .find(|(pending, _)| pending == request)
+            .map(|(_, input)| input.clone())
+    }
+
+    fn discard_modified_inputs(&self, ended: impl Fn(&PermissionRequest) -> bool) {
+        if let Ok(mut guard) = self.pending_modified_inputs.lock() {
+            guard.retain(|(request, _)| !ended(request));
         }
     }
 
@@ -3818,6 +3830,10 @@ impl LiliaAgentEngine {
         if let Ok(ref result) = parsed
             && let Some(sid) = session_id_for_cancel.as_deref()
         {
+            // Kept when a run fails: its approvals may still be waiting for an answer.
+            self.discard_modified_inputs(|request| {
+                request.session_id == sid && !result.pending_approvals.contains(request)
+            });
             self.finalize_turn_session_anchor(sid, &result.status);
         }
         parsed
@@ -3926,6 +3942,9 @@ impl LiliaAgentEngine {
         live_partial: Option<String>,
     ) -> Option<String> {
         let sid = session_id?;
+        self.discard_modified_inputs(|request| {
+            request.session_id == sid && request.turn_id == turn_id
+        });
         let session = self.get_session(sid).ok()?;
 
         let mut partial = String::new();
@@ -4435,13 +4454,6 @@ impl LiliaAgentEngine {
         );
         let run_res = self.run_turn(request);
         if let Ok(mut guard) = self.pending_denial_reasons.lock() {
-            for key in &decision_keys {
-                guard.remove(key);
-            }
-        }
-        if run_res.is_err()
-            && let Ok(mut guard) = self.pending_modified_inputs.lock()
-        {
             for key in &decision_keys {
                 guard.remove(key);
             }
@@ -6773,7 +6785,7 @@ struct HookInterceptingToolRunner {
     permission_modes: Arc<PermissionModeRegistry>,
     tool_registry: ToolRegistry,
     active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
-    pending_modified_inputs: Arc<Mutex<HashMap<(String, String), Value>>>,
+    pending_modified_inputs: PendingModifiedInputs,
     product_store: Option<Arc<SqliteProductStore>>,
     subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
     in_flight: HashMap<RuntimeTaskId, PendingToolHookContext>,
@@ -6795,7 +6807,7 @@ impl HookInterceptingToolRunner {
         permission_modes: Arc<PermissionModeRegistry>,
         tool_registry: ToolRegistry,
         active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
-        pending_modified_inputs: Arc<Mutex<HashMap<(String, String), Value>>>,
+        pending_modified_inputs: PendingModifiedInputs,
         product_store: Option<Arc<SqliteProductStore>>,
         subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
     ) -> Self {
@@ -6981,10 +6993,12 @@ impl Runner for HookInterceptingToolRunner {
                     .approval
                     .as_ref()
                     .is_some_and(|app| app.decision.decision == PermissionDecisionKind::Approved);
-                if let Some(sid) = req.session_id.as_deref()
-                    && let Some(call_id) = req.call_id.as_deref()
+                if let Some(approval) = &req.approval
                     && let Ok(mut guard) = self.pending_modified_inputs.lock()
-                    && let Some(staged_mod) = guard.remove(&(sid.to_owned(), call_id.to_owned()))
+                    && let Some(index) = guard
+                        .iter()
+                        .position(|(request, _)| *request == approval.request)
+                    && let (_, staged_mod) = guard.remove(index)
                     && staged_mod != req.input
                 {
                     req.input = staged_mod;

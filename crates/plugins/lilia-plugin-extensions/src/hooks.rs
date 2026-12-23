@@ -1763,9 +1763,7 @@ pub(crate) fn parse_hook_stdout_decision(
 ) -> Result<(HookCommandDecision, bool), serde_json::Error> {
     let val: Value = serde_json::from_str(stdout_text)?;
     let mut decision_struct: HookCommandDecision = serde_json::from_value(val.clone())?;
-    let mut explicit = val.get("decision").is_some()
-        || val.get("permissionDecision").is_some()
-        || val.get("hookSpecificOutput").is_some();
+    let mut explicit = val.get("decision").is_some();
 
     if let Some(perm) = val
         .get("permissionDecision")
@@ -1776,10 +1774,12 @@ pub(crate) fn parse_hook_stdout_decision(
         explicit = true;
     }
     if let Some(specific) = val.get("hookSpecificOutput").and_then(Value::as_object) {
+        // `PermissionRequest` hooks may answer with an object that also holds the input and reason.
+        let nested = specific.get("decision").and_then(Value::as_object);
         if let Some(perm) = specific
             .get("permissionDecision")
             .or_else(|| specific.get("decision"))
-            .and_then(Value::as_str)
+            .and_then(|decision| decision.get("behavior").unwrap_or(decision).as_str())
             .and_then(parse_hook_decision_str)
         {
             decision_struct.decision = perm;
@@ -1789,6 +1789,7 @@ pub(crate) fn parse_hook_stdout_decision(
             decision_struct.reason = specific
                 .get("permissionDecisionReason")
                 .or_else(|| specific.get("reason"))
+                .or_else(|| nested?.get("message"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
         }
@@ -1796,6 +1797,7 @@ pub(crate) fn parse_hook_stdout_decision(
             decision_struct.modified_input = specific
                 .get("updatedInput")
                 .or_else(|| specific.get("modified_input"))
+                .or_else(|| nested?.get("updatedInput"))
                 .cloned();
         }
         if decision_struct.injected_message.is_none() {
@@ -1812,7 +1814,7 @@ pub(crate) fn parse_hook_stdout_decision(
 
 fn parse_hook_decision_str(raw: &str) -> Option<HookDecisionKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "allow" => Some(HookDecisionKind::Allow),
+        "allow" | "approve" => Some(HookDecisionKind::Allow),
         "deny" | "block" => Some(HookDecisionKind::Deny),
         "ask" => Some(HookDecisionKind::Ask),
         _ => None,
@@ -2220,6 +2222,28 @@ const fn default_global_scope() -> HookScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nested_decision_object_is_read() {
+        let (denied, explicit) = parse_hook_stdout_decision(
+            r#"{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"no"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(denied.decision, HookDecisionKind::Deny);
+        assert_eq!(denied.reason.as_deref(), Some("no"));
+        assert!(explicit);
+
+        let (allowed, explicit) = parse_hook_stdout_decision(
+            r#"{"hookSpecificOutput":{"decision":{"behavior":"allow","updatedInput":{"command":"ls"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(allowed.decision, HookDecisionKind::Allow);
+        assert_eq!(
+            allowed.modified_input,
+            Some(serde_json::json!({ "command": "ls" }))
+        );
+        assert!(explicit);
+    }
 
     #[test]
     fn large_payload_hook_does_not_deadlock_stdin_and_respects_timeout() {

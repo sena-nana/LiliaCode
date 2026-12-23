@@ -198,7 +198,7 @@ impl HarnessRemoteCommandHandler {
                             .map(|req| {
                                 json!({
                                     "taskId": task_id.as_str(),
-                                    "requestId": req.action_id,
+                                    "requestId": remote_request_id(&req.turn_id, &req.action_id, req.version),
                                     "toolName": req.tool,
                                     "summary": req.summary,
                                     "turnId": req.turn_id,
@@ -591,7 +591,7 @@ impl HarnessRemoteCommandHandler {
                     .map(|req| {
                         json!({
                             "taskId": task_id.as_str(),
-                            "requestId": req.action_id,
+                            "requestId": remote_request_id(&req.turn_id, &req.action_id, req.version),
                             "kind": "permission_approval",
                             "backend": "mutsuki-harness",
                             "payload": {
@@ -628,11 +628,10 @@ impl HarnessRemoteCommandHandler {
         let (session_id_for_relay, events) = self
             .bound_session_events(&task_id)?
             .ok_or_else(|| RemoteError::not_found(format!("task `{task_id}` has no session")))?;
-        let pending = pending_approvals_from_events(&events);
-        if let Some(approval_req) = pending.into_iter().find(|req| {
-            req.action_id == request_id
-                || format!("{}:{}:{}", req.turn_id, req.action_id, req.version) == request_id
-        }) {
+        if let Some(approval_req) = pending_approvals_from_events(&events)
+            .into_iter()
+            .find(|req| remote_request_id(&req.turn_id, &req.action_id, req.version) == request_id)
+        {
             let approve = parse_interaction_approval(payload)?;
             let decision = PermissionDecision {
                 session_id: approval_req.session_id.clone(),
@@ -683,9 +682,7 @@ impl HarnessRemoteCommandHandler {
         let interaction_req = pending_interactions_from_events(&events)
             .into_iter()
             .find(|req| {
-                req.interaction_id == request_id
-                    || format!("{}:{}:{}", req.turn_id, req.interaction_id, req.version)
-                        == request_id
+                remote_request_id(&req.turn_id, &req.interaction_id, req.version) == request_id
             })
             .ok_or_else(|| {
                 RemoteError::not_found(format!(
@@ -1808,6 +1805,11 @@ fn optional_non_empty_str(obj: &Value, field: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What a client answers with. The id alone may name another request by the time the answer arrives.
+fn remote_request_id(turn_id: &str, id: &str, version: u64) -> String {
+    format!("{turn_id}:{id}:{version}")
+}
+
 fn project_pending_interaction_json(
     task_id: &ConversationId,
     req: &mutsuki_agent_contracts::InteractionRequest,
@@ -1827,7 +1829,7 @@ fn project_pending_interaction_json(
         .unwrap_or_else(|| req.prompt.as_str());
     json!({
         "taskId": task_id.as_str(),
-        "requestId": req.interaction_id,
+        "requestId": remote_request_id(&req.turn_id, &req.interaction_id, req.version),
         "interactionId": req.interaction_id,
         "turnId": req.turn_id,
         "version": req.version,

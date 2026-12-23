@@ -303,32 +303,31 @@ pub fn pending_approvals_from_events(events: &[AgentEventEnvelope]) -> Vec<Permi
         return Vec::new();
     };
 
-    let completed_calls: BTreeSet<&str> = events
-        .iter()
-        .filter_map(|env| match &env.event {
+    // A turn may repeat a call id, so only a completion that follows the request answers it.
+    let mut completed_later = BTreeSet::new();
+    let mut pending = Vec::new();
+    for env in events.iter().rev() {
+        match &env.event {
             AgentEvent::ToolCallCompleted {
                 turn_id, call_id, ..
             }
             | AgentEvent::ToolResult {
                 turn_id, call_id, ..
-            } if turn_id == active_turn_id => Some(call_id.as_str()),
-            _ => None,
-        })
-        .collect();
-
-    events
-        .iter()
-        .filter_map(|env| match &env.event {
+            } if turn_id == active_turn_id => {
+                completed_later.insert(call_id.as_str());
+            }
             AgentEvent::ApprovalRequest { request }
                 if (request.turn_id == active_turn_id
                     || env.meta.turn_id.as_deref() == Some(active_turn_id))
-                    && !completed_calls.contains(request.action_id.as_str()) =>
+                    && !completed_later.contains(request.action_id.as_str()) =>
             {
-                Some(request.clone())
+                pending.push(request.clone());
             }
-            _ => None,
-        })
-        .collect()
+            _ => {}
+        }
+    }
+    pending.reverse();
+    pending
 }
 
 fn turn_settlement_from_events(

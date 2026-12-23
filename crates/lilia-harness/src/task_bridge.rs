@@ -14,14 +14,15 @@ use mutsuki_agent_contracts::{
     AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AGENT_MESSAGE_CONTEXT_PLACEMENT_META, AgentContentPart,
     AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage, AgentMessageContextInjection,
     AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult, AgentRunStatus, AgentSession,
-    AgentToolListRequest, ApprovalDenialPolicy, CONTEXT_SOURCE_PROMPT, ContextInjectionPlacement,
-    ContextProvenance, InteractionRequest, InteractionResolution, PermissionDecision,
-    PermissionDecisionKind, PermissionRequest, ToolSideEffect,
+    AgentToolCall, AgentToolListRequest, ApprovalDenialPolicy, CONTEXT_SOURCE_PROMPT,
+    ContextInjectionPlacement, ContextProvenance, InteractionRequest, InteractionResolution,
+    PermissionDecision, PermissionDecisionKind, PermissionRequest, ToolSideEffect,
 };
 
 const DEFAULT_CODING_MAX_STEPS: u32 = 24;
 const MAX_TRANSIENT_TURN_RETRIES: usize = 2;
 const MAX_SESSION_AUTO_APPROVAL_ROUNDS: usize = 128;
+const PERMISSION_REQUEST_LABEL: &str = "PermissionRequest";
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -673,7 +674,10 @@ impl<'a> LiliaTaskBridge<'a> {
             hook_msg.metadata = Some(serde_json::json!({
                 AGENT_MESSAGE_CONTEXT_PLACEMENT_META: ContextInjectionPlacement::Trailing.as_str(),
             }));
-            messages.push(hook_msg);
+            // A turn can only resume while the call it waits for is the last message.
+            if event_label != PERMISSION_REQUEST_LABEL {
+                messages.push(hook_msg);
+            }
             events.push(AgentEventEnvelope {
                 session_id: session_id.to_owned(),
                 sequence: seq,
@@ -1669,6 +1673,36 @@ impl<'a> LiliaTaskBridge<'a> {
         self.engine.session_cancel_generation(session_id) == initial_cancel_gen
     }
 
+    /// What the rules, the session grants and the mode decide about `input`, without a person.
+    fn automatic_decision(
+        &self,
+        task_id: &ConversationId,
+        mode: LiliaPermissionMode,
+        request: &PermissionRequest,
+        input: &serde_json::Value,
+    ) -> (Option<PermissionRuleAction>, Option<PermissionDecisionKind>) {
+        let modes = self.engine.permission_modes();
+        let (command, paths) = extract_command_and_paths_from_args(input);
+        let rule = modes.evaluate_rule_for_paths(&request.tool, command.as_deref(), &paths);
+        let approved = match rule {
+            Some(PermissionRuleAction::Deny) => {
+                return (rule, Some(PermissionDecisionKind::Rejected));
+            }
+            Some(PermissionRuleAction::Allow) => true,
+            Some(PermissionRuleAction::Ask) => false,
+            None => {
+                let needs_person = runs_shell_command(&request.tool)
+                    && !command.as_deref().is_some_and(is_safe_bypass_command);
+                !needs_person
+                    && (modes.is_tool_allowed_for_session(task_id, &request.tool)
+                        || mode == LiliaPermissionMode::Bypass
+                        || (mode == LiliaPermissionMode::AutoEdit
+                            && request.side_effect == ToolSideEffect::WorkspaceWrite))
+            }
+        };
+        (rule, approved.then_some(PermissionDecisionKind::Approved))
+    }
+
     fn auto_resolve_session_allowed_approvals(
         &self,
         task_id: &ConversationId,
@@ -1695,60 +1729,34 @@ impl<'a> LiliaTaskBridge<'a> {
             let session_opt = self.engine.get_session(session_id).ok();
             let mut decisions = Vec::with_capacity(result.pending_approvals.len());
             let mut staged_denial_reasons: Vec<(String, String)> = Vec::new();
-            let mut staged_modified_inputs: Vec<(String, serde_json::Value)> = Vec::new();
             let mut needs_interactive_prompt = false;
 
             for req in &result.pending_approvals {
-                let tool_input = session_opt
+                let Some(tool_input) = session_opt
                     .as_ref()
-                    .and_then(|sess| find_tool_call_input_in_session(sess, &req.action_id))
-                    .unwrap_or(serde_json::Value::Null);
-                let (cmd, paths) = extract_command_and_paths_from_args(&tool_input);
-                let rule_decision = self.engine.permission_modes().evaluate_rule_for_paths(
-                    &req.tool,
-                    cmd.as_deref(),
-                    &paths,
-                );
-                let session_allowed = self
-                    .engine
-                    .permission_modes()
-                    .is_tool_allowed_for_session(task_id, &req.tool);
-                let mut auto_kind = match rule_decision {
-                    Some(PermissionRuleAction::Deny) => Some(PermissionDecisionKind::Rejected),
-                    Some(PermissionRuleAction::Allow) => Some(PermissionDecisionKind::Approved),
-                    Some(PermissionRuleAction::Ask) => None,
-                    None => {
-                        if runs_shell_command(&req.tool)
-                            && !cmd.as_deref().is_some_and(is_safe_bypass_command)
-                        {
-                            None
-                        } else if session_allowed {
-                            Some(PermissionDecisionKind::Approved)
-                        } else if lilia_mode == LiliaPermissionMode::AutoEdit {
-                            (req.side_effect == ToolSideEffect::WorkspaceWrite)
-                                .then_some(PermissionDecisionKind::Approved)
-                        } else if lilia_mode == LiliaPermissionMode::Bypass {
-                            Some(PermissionDecisionKind::Approved)
-                        } else {
-                            None
-                        }
-                    }
+                    .and_then(|session| pending_call_input(session, req))
+                else {
+                    needs_interactive_prompt = true;
+                    break;
                 };
+                let (rule_decision, mut auto_kind) =
+                    self.automatic_decision(task_id, lilia_mode, req, &tool_input);
 
                 if rule_decision != Some(PermissionRuleAction::Deny) {
+                    let earlier_rewrite = self.engine.pending_modified_input(req);
                     let outcome = perm_hooks.run_permission_request(
                         Some(session_id),
                         Some(&req.turn_id),
                         &req.tool,
                         tool_input,
                     )?;
-                    if !outcome.hook_results.is_empty() {
+                    if !outcome.hook_results.is_empty() || earlier_rewrite.is_some() {
                         let notices = normalize_hook_notices(outcome.injected_messages);
                         if !notices.is_empty() {
                             let _ = self.record_hook_notices_in_session(
                                 session_id,
                                 &req.turn_id,
-                                "PermissionRequest",
+                                PERMISSION_REQUEST_LABEL,
                                 notices,
                             );
                         }
@@ -1760,45 +1768,29 @@ impl<'a> LiliaTaskBridge<'a> {
                                 auto_kind = Some(PermissionDecisionKind::Rejected);
                             }
                             HookDecisionKind::Allow => {
-                                if let Some(modified) = outcome.modified_input {
-                                    let (mod_cmd, mod_paths) =
-                                        extract_command_and_paths_from_args(&modified);
-                                    let mod_rule =
-                                        self.engine.permission_modes().evaluate_rule_for_paths(
-                                            &req.tool,
-                                            mod_cmd.as_deref(),
-                                            &mod_paths,
-                                        );
-                                    match mod_rule {
-                                        Some(PermissionRuleAction::Deny) => {
-                                            staged_denial_reasons.push((
-                                                req.action_id.clone(),
-                                                format!(
-                                                    "denied by durable permission rule after hook input modification for `{}`",
-                                                    req.tool
-                                                ),
-                                            ));
-                                            auto_kind = Some(PermissionDecisionKind::Rejected);
-                                        }
-                                        Some(PermissionRuleAction::Ask) => {
-                                            staged_modified_inputs
-                                                .push((req.action_id.clone(), modified));
-                                            auto_kind = None;
-                                        }
-                                        Some(PermissionRuleAction::Allow) | None => {
-                                            staged_modified_inputs
-                                                .push((req.action_id.clone(), modified));
-                                            let bypass_unsafe = lilia_mode
-                                                == LiliaPermissionMode::Bypass
-                                                && runs_shell_command(&req.tool)
-                                                && mod_rule != Some(PermissionRuleAction::Allow)
-                                                && !mod_cmd
-                                                    .as_deref()
-                                                    .is_some_and(is_safe_bypass_command);
-                                            if outcome.decision_explicit && !bypass_unsafe {
-                                                auto_kind = Some(PermissionDecisionKind::Approved);
-                                            }
-                                        }
+                                if let Some(modified) = outcome.modified_input.or(earlier_rewrite) {
+                                    let (mod_rule, mod_kind) = self
+                                        .automatic_decision(task_id, lilia_mode, req, &modified);
+                                    if mod_rule == Some(PermissionRuleAction::Deny) {
+                                        staged_denial_reasons.push((
+                                            req.action_id.clone(),
+                                            format!(
+                                                "denied by durable permission rule after hook input modification for `{}`",
+                                                req.tool
+                                            ),
+                                        ));
+                                        auto_kind = mod_kind;
+                                    } else {
+                                        self.engine.record_pending_modified_input(req, modified);
+                                        auto_kind = if !outcome.decision_explicit {
+                                            auto_kind.and(mod_kind)
+                                        } else if mod_rule.is_none()
+                                            && lilia_mode != LiliaPermissionMode::Bypass
+                                        {
+                                            Some(PermissionDecisionKind::Approved)
+                                        } else {
+                                            mod_kind
+                                        };
                                     }
                                 } else if outcome.decision_explicit {
                                     auto_kind = Some(PermissionDecisionKind::Approved);
@@ -1822,11 +1814,6 @@ impl<'a> LiliaTaskBridge<'a> {
                     version: req.version,
                     decision,
                 });
-            }
-
-            for (action_id, modified) in staged_modified_inputs {
-                self.engine
-                    .record_pending_modified_input(session_id, &action_id, modified);
             }
 
             if needs_interactive_prompt || decisions.is_empty() {
@@ -3366,35 +3353,23 @@ pub(crate) fn parse_retry_after_duration(message: &str) -> Option<Duration> {
     None
 }
 
-fn find_tool_call_input_in_session(
+/// The input of the call `request` asks about: exactly one call of the batch the session waits on.
+/// Providers may repeat call ids, so an id alone does not tell which call is meant.
+fn pending_call_input(
     session: &AgentSession,
-    call_id: &str,
+    request: &PermissionRequest,
 ) -> Option<serde_json::Value> {
-    for env in session.events.iter().rev() {
-        if let AgentEvent::ToolCallStarted {
-            call_id: ev_call_id,
-            input,
-            ..
-        } = &env.event
-            && ev_call_id == call_id
-        {
-            return Some(input.clone());
-        }
+    let metadata = session.messages.last()?.metadata.as_ref()?;
+    let pending = Vec::<PermissionRequest>::deserialize(metadata.get("pending_approvals")?).ok()?;
+    if !pending.contains(request) {
+        return None;
     }
-    for msg in session.messages.iter().rev() {
-        if let Some(meta) = &msg.metadata
-            && let Some(calls) = meta.get("tool_calls").and_then(serde_json::Value::as_array)
-        {
-            for call in calls {
-                if call.get("call_id").and_then(serde_json::Value::as_str) == Some(call_id)
-                    && let Some(input) = call.get("input")
-                {
-                    return Some(input.clone());
-                }
-            }
-        }
-    }
-    None
+    let calls = Vec::<AgentToolCall>::deserialize(metadata.get("tool_calls")?).ok()?;
+    let mut same_id = calls
+        .into_iter()
+        .filter(|call| call.call_id == request.action_id);
+    let call = same_id.next()?;
+    (call.name == request.tool && same_id.next().is_none()).then_some(call.input)
 }
 
 pub(crate) fn is_context_overflow_error(err: &HarnessError) -> bool {
