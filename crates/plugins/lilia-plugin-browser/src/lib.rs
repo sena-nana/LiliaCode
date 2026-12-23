@@ -1332,6 +1332,32 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_that_fails_to_start_reports_its_own_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().expect("tempdir");
+        let exe = dir.path().join("browser");
+        std::fs::write(
+            &exe,
+            "#!/bin/sh\necho 'FATAL: no usable sandbox' >&2\necho trailing >&2\nexit 3\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut cfg = CdpBrowserConfig::new();
+        cfg.executable_path = Some(exe);
+        let manager = BrowserSessionManager::with_artifacts_root(
+            Arc::new(CdpBrowserBackend::new(cfg)) as _,
+            dir.path(),
+        );
+        let error = manager
+            .open_scope(&test_scope("cdp-broken"))
+            .expect_err("the browser does not start")
+            .to_string();
+        assert!(error.contains("no usable sandbox"), "{error}");
+    }
+
     #[test]
     fn cdp_backend_end_to_end_navigation_dom_click_type_key_scroll_back_forward_reload_and_screenshot()
      {

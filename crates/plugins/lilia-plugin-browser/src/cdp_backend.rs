@@ -106,6 +106,17 @@ impl CdpBrowserConfig {
     }
 }
 
+/// The line of the browser's error output that best explains why it did not start.
+fn startup_failure_reason(stderr_file: &Path) -> Option<String> {
+    const MAX_CHARS: usize = 400;
+    let output = String::from_utf8_lossy(&fs::read(stderr_file).ok()?).into_owned();
+    let lines = || output.lines().map(str::trim).filter(|line| !line.is_empty());
+    lines()
+        .find(|line| line.contains("FATAL"))
+        .or_else(|| lines().next_back())
+        .map(|line| line.chars().take(MAX_CHARS).collect())
+}
+
 /// Auto-discovers a local Microsoft Edge, Google Chrome, or Chromium executable.
 pub fn discover_chromium_executable() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("LILIA_BROWSER_BIN") {
@@ -2023,6 +2034,7 @@ fn spawn_cdp_browser(
 
     let port_file = profile_dir.join("DevToolsActivePort");
     let _ = fs::remove_file(&port_file);
+    let stderr_file = profile_dir.join("lilia-startup.log");
 
     let mut cmd = Command::new(exe);
     if config.headless {
@@ -2051,7 +2063,7 @@ fn spawn_cdp_browser(
     cmd.arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(fs::File::create(&stderr_file).map_or_else(|_| Stdio::null(), Stdio::from));
 
     #[cfg(target_os = "windows")]
     if config.headless {
@@ -2076,11 +2088,14 @@ fn spawn_cdp_browser(
     let deadline = Instant::now() + Duration::from_millis(STARTUP_TIMEOUT_MS);
     let (port, ws_path) = loop {
         if let Ok(Some(status)) = child.try_wait() {
+            let reason = startup_failure_reason(&stderr_file)
+                .map(|line| format!(": {line}"))
+                .unwrap_or_default();
             if let Some(dir) = &owned_profile_dir {
                 let _ = fs::remove_dir_all(dir);
             }
             return Err(BrowserError::BackendFailure(format!(
-                "browser process exited early during startup with status {status}"
+                "browser process exited early during startup with status {status}{reason}"
             )));
         }
         if let Ok(content) = fs::read_to_string(&port_file) {

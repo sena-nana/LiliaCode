@@ -51,9 +51,12 @@ fn verify() -> Result {
         "cargo metadata",
     )?;
     lilia_xtask::run(
-        lilia_xtask::command("cargo")
-            .current_dir(&root)
-            .args(["test", "--locked", "--workspace"]),
+        lilia_xtask::command("cargo").current_dir(&root).args([
+            "test",
+            "--locked",
+            "--workspace",
+            "--no-fail-fast",
+        ]),
         "workspace Rust tests",
     )?;
     lilia_xtask::run(
