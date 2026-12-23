@@ -862,11 +862,11 @@ fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
     })
 }
 
-const TASK_COLUMNS: &str = "id, project_id, title, description, status, priority, assignment_id, \
-     completion_criteria_json, milestone_id, workflow_id, agent_profile_id, blocked_reason, \
-     sort_order, archived, tags_json, created_at, updated_at, revision";
+pub(crate) const TASK_COLUMNS: &str = "id, project_id, title, description, status, priority, \
+     assignment_id, completion_criteria_json, milestone_id, workflow_id, agent_profile_id, \
+     blocked_reason, sort_order, archived, tags_json, created_at, updated_at, revision";
 
-fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductTask> {
+pub(crate) fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductTask> {
     let status: String = row.get(4)?;
     let priority: String = row.get(5)?;
     let assignment_id: Option<String> = row.get(6)?;
@@ -906,7 +906,7 @@ fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductTask> {
     })
 }
 
-fn load_deps(conn: &Connection, task_id: &str) -> ProductResult<Vec<TaskId>> {
+pub(crate) fn load_deps(conn: &Connection, task_id: &str) -> ProductResult<Vec<TaskId>> {
     let mut stmt = conn
         .prepare(
             "SELECT depends_on_id FROM task_dependencies WHERE task_id = ?1 ORDER BY depends_on_id",
@@ -1030,7 +1030,7 @@ mod tests {
         let stored = ProductConversation {
             id: ConversationId::new("c1").unwrap(),
             project_id: project.id.clone(),
-            task_id: Some(TaskId::new("task-1").unwrap()),
+            task_id: None,
             title: "hello".into(),
             pinned: true,
             sort_order: 4,
@@ -1051,7 +1051,14 @@ mod tests {
             updated_at: 2,
             revision: ProductRevision::INITIAL,
         };
-        store.create_conversation(stored.clone()).unwrap();
+        let linked = ProductConversation {
+            task_id: Some(TaskId::new("task-1").unwrap()),
+            ..stored.clone()
+        };
+        assert!(store.create_conversation(linked.clone()).is_err());
+        store.create_conversation(stored).unwrap();
+        link(&store, "c1", "task-1");
+        let stored = linked;
 
         assert_eq!(store.get_project(&project.id).unwrap(), project);
         assert_eq!(store.get_conversation(&stored.id).unwrap(), stored);
@@ -1252,6 +1259,61 @@ mod tests {
             .unwrap();
     }
 
+    fn link(store: &SqliteProductStore, conversation: &str, task: &str) {
+        store
+            .db()
+            .lock()
+            .execute(
+                "UPDATE conversations SET task_id = ?2 WHERE id = ?1",
+                params![conversation, task],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_linked_conversation_stays_with_its_task() {
+        let store = SqliteProductStore::open_in_memory().unwrap();
+        for id in ["p-1", "p-2"] {
+            let project = Project::new(ProjectId::new(id).unwrap(), id).unwrap();
+            store.upsert_project(&project).unwrap();
+        }
+        let [first, second] = ["p-1", "p-2"].map(|id| ProjectId::new(id).unwrap());
+        let id = conversation(&store, "chat").id;
+        store.move_conversation(&id, &first).unwrap();
+        insert_task(&store, "task-1", "p-1");
+        link(&store, "chat", "task-1");
+        let linked = store.get_conversation(&id).unwrap();
+
+        assert!(matches!(
+            store.move_conversation(&id, &second),
+            Err(ProductError::InvalidState { .. })
+        ));
+        assert_eq!(store.move_conversation(&id, &first).unwrap(), linked);
+        let elsewhere = ProductConversation {
+            project_id: second,
+            task_id: None,
+            title: "Renamed".into(),
+            ..linked.clone()
+        };
+        let updated = store
+            .update_conversation(elsewhere, linked.revision.into())
+            .unwrap();
+        assert_eq!(
+            updated,
+            ProductConversation {
+                title: "Renamed".into(),
+                revision: linked.revision.next(),
+                ..linked
+            }
+        );
+
+        store.delete_project(&first).unwrap();
+        let moved = store.get_conversation(&id).unwrap();
+        let task = store.get_task(&TaskId::new("task-1").unwrap()).unwrap();
+        assert_eq!(moved.project_id, task.project_id);
+        assert_eq!(moved.task_id, Some(task.id));
+    }
+
     #[test]
     fn conversations_can_be_pinned_archived_and_moved() {
         let store = SqliteProductStore::open_in_memory().unwrap();
@@ -1326,11 +1388,11 @@ mod tests {
     #[test]
     fn deleting_a_task_keeps_its_conversation() {
         let store = SqliteProductStore::open_in_memory().unwrap();
-        let mut working = conversation(&store, "working");
+        let working = conversation(&store, "working");
         insert_task(&store, "task-1", working.project_id.as_str());
-        working.task_id = Some(TaskId::new("task-1").unwrap());
-        let revision = working.revision.into();
-        let working = store.update_conversation(working, revision).unwrap();
+        link(&store, "working", "task-1");
+        let working = store.get_conversation(&working.id).unwrap();
+        assert!(working.task_id.is_some());
 
         store
             .db()

@@ -1,0 +1,19 @@
+//! The product rules of LiliaCode and the only way to change product data under them.
+//!
+//! A caller hands [`ProductService::execute`] a [`ProductCommand`], which says what to do and not
+//! what to store. The rules, the change, its event and the stored result share one transaction.
+//! Whoever follows the changes reads the events through a [`Subscription`] and the data itself.
+
+mod command;
+mod notify;
+mod outcome;
+mod query;
+mod service;
+mod task;
+
+pub use command::{NewTask, ProductCommand, TaskChange, TaskPatch};
+pub use notify::{News, Subscription};
+pub use outcome::{CommandError, CommandOutcome, CommandResult, CommandValue, TaskName};
+pub use query::{Readiness, readiness};
+pub use service::ProductService;
+pub use task::allowed_statuses;

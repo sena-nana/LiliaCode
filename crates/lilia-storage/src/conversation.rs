@@ -24,6 +24,7 @@ pub struct UnreadableConversation {
 }
 
 impl SqliteProductStore {
+    /// The conversation has no task yet: only the commands of `lilia-product` link one.
     pub fn create_conversation(
         &self,
         conversation: ProductConversation,
@@ -39,6 +40,12 @@ impl SqliteProductStore {
             }
             if conversation.workspace == ConversationWorkspace::Unreadable {
                 return Err(no_workspace());
+            }
+            if conversation.task_id.is_some() {
+                return Err(ProductError::InvalidInput {
+                    field: "task_id".into(),
+                    message: "a new conversation cannot be linked to a task yet".into(),
+                });
             }
             store_on(
                 conn,
@@ -108,18 +115,19 @@ impl SqliteProductStore {
         })
     }
 
-    /// Stores every field of `conversation` if the stored one still has the revision `expected`. An
-    /// unreadable workspace stays as it is stored.
+    /// Stores `conversation` if the stored one still has the revision `expected`. Its project and
+    /// task stay as they are stored, and so does an unreadable workspace.
     pub fn update_conversation(
         &self,
         conversation: ProductConversation,
         expected: ExpectedRevision,
     ) -> ProductResult<ProductConversation> {
         self.change_conversation(&conversation.id.clone(), Some(expected), |_, stored| {
-            let unreadable = stored.workspace == ConversationWorkspace::Unreadable;
-            *stored = conversation;
-            if unreadable {
-                stored.workspace = ConversationWorkspace::Unreadable;
+            let before = std::mem::replace(stored, conversation);
+            stored.project_id = before.project_id;
+            stored.task_id = before.task_id;
+            if before.workspace == ConversationWorkspace::Unreadable {
+                stored.workspace = before.workspace;
             }
             Ok(())
         })
@@ -167,6 +175,7 @@ impl SqliteProductStore {
         })
     }
 
+    /// Refused while the conversation is linked to a task, which stays in its project.
     pub fn move_conversation(
         &self,
         id: &ConversationId,
@@ -184,6 +193,11 @@ impl SqliteProductStore {
                 });
             }
             if &conversation.project_id != project_id {
+                if conversation.task_id.is_some() {
+                    return Err(ProductError::InvalidState {
+                        message: "该对话已关联任务，请先解除关联再移动".into(),
+                    });
+                }
                 conversation.project_id = project_id.clone();
                 conversation.updated_at = current_unix_ms_i64();
             }

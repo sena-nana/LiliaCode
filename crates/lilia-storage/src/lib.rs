@@ -15,6 +15,7 @@ mod legacy_import;
 mod paths;
 mod product;
 mod product_schema;
+mod product_tx;
 mod repository;
 mod runtime_state;
 mod sqlite;
@@ -50,6 +51,9 @@ pub use paths::{
 pub use conversation::UnreadableConversation;
 pub use product::{LegacySessionProvenance, SqliteProductStore};
 pub use product_schema::{PRODUCT_SCHEMA_VERSION, ensure_product_schema_supported};
+pub use product_tx::{
+    ConversationLink, NewProductEvent, ProductTx, TaskDependencies, UnreadableTask, Unreferenced,
+};
 pub use repository::{ProductRepository, ensure_expected_revision};
 pub use runtime_state::SqliteAgentRuntimeStateStore;
 pub use sqlite::SqliteTimelineProjectionStore;

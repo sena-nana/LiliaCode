@@ -125,8 +125,7 @@ pub use sidebar::{
     SidebarNavigationContributionSet, SidebarNavigationIcon, SidebarNavigationTarget,
 };
 pub use task::{
-    AGENT_TODO_PROMOTION_REQUIRED, CompletionCriterion, ProductTask, ProductTaskPriority,
-    ProductTaskStatus, TaskDependencyGraph, TaskDependencyRule,
+    CompletionCriterion, ProductTask, ProductTaskPriority, ProductTaskStatus,
 };
 pub use terminal::{
     TERMINAL_GRID_CONTRACT_JSON, TerminalCellColor, TerminalCursorShape, TerminalGridCell,
