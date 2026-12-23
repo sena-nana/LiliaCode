@@ -289,6 +289,33 @@ fn content_that_no_commit_has_keeps_the_worktree_unless_the_user_lets_it_go() {
 }
 
 #[test]
+fn a_worktree_that_someone_renamed_is_continued_from_its_branch() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    let (mut desk, adapter) = open(home.path(), root);
+    let (task, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    git(&worktree, &["commit", "-qam", "work"]);
+    let renamed = worktree.with_file_name("renamed");
+    std::fs::rename(&worktree, &renamed).unwrap();
+
+    desk.send(WorkplaceMsg::EndWorktree {
+        task_id: task.clone(),
+        end: WorktreeEnd::Remove,
+    });
+    assert!(desk.confirm_text().contains("无法检查"));
+    desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
+    assert!(renamed.join("src/a.rs").exists());
+    write_next(&adapter, "src/b.rs", "more\n");
+    desk.submit("继续");
+    let next = desk.worktree_of(&task);
+    assert_eq!(
+        std::fs::read_to_string(next.join("src/a.rs")).unwrap(),
+        "changed\n"
+    );
+}
+
+#[test]
 fn a_conversation_can_be_deleted_after_its_repository_moved() {
     let home = tempfile::tempdir().unwrap();
     let parent = tempfile::tempdir().unwrap();

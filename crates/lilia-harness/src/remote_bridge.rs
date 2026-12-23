@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::HarnessError;
 use crate::ask_user::{parse_ask_user_form, pending_interactions_from_events};
-use crate::conversation_workspace::{has_worktree_on_disk, prepare_workspace};
+use crate::conversation_workspace::{has_worktree, prepare_workspace};
 use crate::engine::LiliaAgentEngine;
 use crate::mode::LiliaMode;
 use crate::permission_mode::LiliaPermissionMode;
@@ -1112,7 +1112,7 @@ impl HarnessRemoteCommandHandler {
 
     fn handle_project_delete_task(&self, request: &Value) -> Result<Value, RemoteError> {
         let task_id = parse_task_id(request, "taskId")?;
-        if has_worktree_on_disk(&self.product_store, &task_id).map_err(harness_to_remote_error)? {
+        if has_worktree(&self.product_store, &task_id).map_err(harness_to_remote_error)? {
             return Err(harness_to_remote_error(HarnessError::WorktreeInUse));
         }
         let mode = self.current_mode()?;

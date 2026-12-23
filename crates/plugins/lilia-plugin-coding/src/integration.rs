@@ -454,36 +454,6 @@ pub fn worktree_unfinished(
     })
 }
 
-/// What is left of a session whose worktree directory is gone: the commits on its branch.
-pub fn branch_unfinished(
-    repository: &WorkspaceSandbox,
-    branch: &str,
-    base_branch: &str,
-) -> Result<WorktreeUnfinished, CodingError> {
-    ensure_git_repo(repository)?;
-    let branch_ref = format!("refs/heads/{}", checked_branch_name(repository, branch)?);
-    let base_ref = format!(
-        "refs/heads/{}",
-        checked_branch_name(repository, base_branch)?
-    );
-    let unmerged_commits = if resolve_commit(repository, &branch_ref)?.is_none() {
-        Some(0)
-    } else if resolve_commit(repository, &base_ref)?.is_none() {
-        None
-    } else {
-        Some(count_commits(
-            repository,
-            &["rev-list", "--count", &branch_ref, "--not", &base_ref, "--"],
-        )?)
-    };
-    Ok(WorktreeUnfinished {
-        uncommitted_files: Vec::new(),
-        ignored_files: Vec::new(),
-        unmerged_commits,
-        commits_off_branch: 0,
-    })
-}
-
 /// Commits of `base_branch` itself that pushing `branch` would bring to `remote` with it, as far as
 /// known from the last contact with `remote`.
 pub fn unpublished_base_commits(

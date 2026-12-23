@@ -85,7 +85,7 @@ use crate::checkpoint::{
 };
 use crate::compact::{ContextCompactionOptions, ContextCompactionReport};
 use crate::conversation_workspace::{
-    PreparedWorkspace, WorkspaceRef, has_worktree_on_disk, load_workspace, open_worktree,
+    PreparedWorkspace, WorkspaceRef, has_worktree, load_workspace, open_worktree,
     prepare_workspace,
 };
 use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
@@ -1891,9 +1891,9 @@ impl LiliaHarnessRuntime {
             .set_conversation_workspace(id, workspace, expected)
     }
 
-    /// Fails for a conversation with a worktree on disk; remove that first.
+    /// Fails for a conversation with a worktree, also a missing one; remove that first.
     pub fn delete_task(&self, task_id: &ConversationId) -> Result<(), HarnessError> {
-        if has_worktree_on_disk(&self.product_store, task_id)? {
+        if has_worktree(&self.product_store, task_id)? {
             return Err(HarnessError::WorktreeInUse);
         }
         self.task_bridge().delete_task(task_id)

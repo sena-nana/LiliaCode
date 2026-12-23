@@ -42,7 +42,7 @@ pub use index::{
 pub use integration::{
     GhCli, MergeKind, MergeOutcome, MergePreflight, MergeRejection, MergeRequest, PullRequest, PullRequestDraft,
     PullRequestSupport, SessionWorktree, SessionWorktreeBase, WorktreeUnavailable,
-    WorktreeUnfinished, branch_unfinished, create_session_worktree, merge_execute, merge_preflight,
+    WorktreeUnfinished, create_session_worktree, merge_execute, merge_preflight,
     session_worktree_base, suggest_branch_name, unpublished_base_commits, worktree_unfinished,
 };
 pub use lsp::{

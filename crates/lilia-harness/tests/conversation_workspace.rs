@@ -439,27 +439,23 @@ fn commits_outlive_a_worktree_directory_that_someone_deleted() {
     let directory = fixture.directory(&conversation);
     std::fs::remove_dir_all(directory.parent().unwrap()).unwrap();
 
-    let left = workspaces.unfinished(&conversation.id).unwrap().unwrap();
-    assert_eq!(left.unmerged_commits, Some(1));
     assert!(matches!(
-        workspaces.remove(
-            &conversation.id,
-            WorktreeRemoval::Finished {
-                ignored: Vec::new()
-            }
-        ),
-        Err(HarnessError::WorktreeUnfinished)
+        workspaces.unfinished(&conversation.id),
+        Err(HarnessError::WorktreeMissing(_))
+    ));
+    assert!(matches!(
+        fixture.runtime.delete_task(&conversation.id),
+        Err(HarnessError::WorktreeInUse)
     ));
     workspaces
-        .remove(
-            &conversation.id,
-            WorktreeRemoval::KeepBranch {
-                ignored: Vec::new(),
-            },
-        )
+        .remove(&conversation.id, WorktreeRemoval::LeaveBehind)
         .unwrap();
-    let subject = ["log", "-1", "--format=%s", "gone"];
-    assert_eq!(git(fixture.repository.path(), &subject), "work\n");
+    fixture.write(&conversation, "b.txt", "later\n");
+    assert_eq!(
+        read(&fixture.directory(&conversation), "a.txt"),
+        "changed\n"
+    );
+    assert_eq!(fixture.changed_paths(&conversation), ["a.txt", "b.txt"]);
 }
 
 #[test]

@@ -2747,7 +2747,7 @@ fn leave_worktree_copy(end: WorktreeEnd, error: &str) -> (String, String, String
         ),
         WorktreeEnd::Remove => (
             "不再使用工作树",
-            "会话记录会保留，继续发送消息时会新建工作树；现有的文件和分支会原样保留。",
+            "现有的文件、分支和会话记录会原样保留，继续发送消息时会从原来的分支新建工作树。",
             "不再使用",
         ),
     };
