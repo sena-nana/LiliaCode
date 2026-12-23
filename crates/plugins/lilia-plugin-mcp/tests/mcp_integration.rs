@@ -1710,11 +1710,19 @@ for line in sys.stdin:
     assert_eq!(status.resources[0].uri, "file:///readme.md");
     assert_eq!(status.prompts.len(), 1);
     assert_eq!(status.prompts[0].name, "review");
-    assert!(
-        status.stderr_tail.iter().any(|l| l.contains("boot-line-1")),
-        "expected stderr_tail to include boot lines: {:?}",
-        status.stderr_tail
-    );
+    // stderr is read on its own thread, so it can arrive after the connection is up.
+    let boot_line_seen = (0..100).any(|_| {
+        let servers = manager.list_servers().expect("list servers");
+        let seen = servers[0]
+            .stderr_tail
+            .iter()
+            .any(|line| line.contains("boot-line-1"));
+        if !seen {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        seen
+    });
+    assert!(boot_line_seen, "expected stderr_tail to include boot lines");
     assert_eq!(status.tool_names, vec!["mcp.dyn-stdio.alpha"]);
 
     let call_out = manager
