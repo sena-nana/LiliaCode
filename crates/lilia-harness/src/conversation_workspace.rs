@@ -9,10 +9,10 @@ use lilia_contracts::{
 };
 use lilia_plugin_coding::{
     CodingError, GhCli, MergeOutcome, MergePreflight, MergeRequest, PullRequest, PullRequestDraft,
-    PullRequestSupport, SessionWorktreeBase, WorktreeUnfinished, create_session_worktree,
-    git_branch_delete, git_default_remote, git_push, git_worktree_remove_under, merge_execute,
-    merge_preflight, session_worktree_base, suggest_branch_name, unpublished_base_commits,
-    worktree_unfinished,
+    PullRequestSupport, SessionWorktreeBase, WorktreeUnavailable, WorktreeUnfinished,
+    create_session_worktree, git_branch_delete, git_default_remote, git_push,
+    git_worktree_remove_under, merge_execute, merge_preflight, session_worktree_base,
+    suggest_branch_name, unpublished_base_commits, worktree_unfinished,
 };
 use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::SqliteProductStore;
@@ -613,6 +613,7 @@ pub(crate) fn prepare_workspace(
         ConversationWorkspace::Unreadable => return Err(HarnessError::WorkspaceUnreadable),
     };
     let sandbox = project_workspace_sandbox_for_store(store, &stored.project_id)?;
+    let named = branch.clone();
     let branch = match branch {
         Some(branch) => branch,
         None if is_default_conversation_title(&stored.title) => {
@@ -621,7 +622,18 @@ pub(crate) fn prepare_workspace(
         None => suggest_branch_name(&sandbox, &stored.title)?,
     };
     let root = worktrees_dir(home, &stored.project_id);
-    let created = create_session_worktree(&sandbox, &root, &branch, from.as_deref())?;
+    let created = match create_session_worktree(&sandbox, &root, &branch, from.as_deref()) {
+        Err(error @ CodingError::WorktreeUnavailable(WorktreeUnavailable::StartMissing { .. })) => {
+            // Told once; the next message starts from the project's branch.
+            let fresh = ConversationWorkspace::PlannedWorktree {
+                branch: named,
+                from: None,
+            };
+            replace_workspace(store, conversation, &planned, fresh)?;
+            return Err(error.into());
+        }
+        created => created?,
+    };
     let workspace = ConversationWorkspace::Worktree(ConversationWorktree {
         path: created.path.display().to_string(),
         directory: created.directory.display().to_string(),

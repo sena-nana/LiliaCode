@@ -95,7 +95,7 @@ pub enum WorkplaceMsg {
     /// Another window changed where this conversation works.
     PlaceChanged(String),
     SetBranch(String),
-    WorktreeCreated(String),
+    PlaceSettled(String),
     Parallel(ParallelChoice),
     ParallelReady(String),
     OpenMerge,

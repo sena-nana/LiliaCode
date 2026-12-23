@@ -19,6 +19,7 @@ use crate::panels::conversation::build_workplace_menu;
 use crate::store::{
     ConversationStoreStoreFields, LiveStreamStoreStoreFields, SettingsStoreStoreFields,
     ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkplaceStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -27,96 +28,11 @@ pub fn build_composer_footer_bar(
     trailing_pickers: AnyView,
 ) -> impl IntoView {
     let shell = store.shell();
-    let project_control = dynamic(
-        move || shell.projects().get(),
-        move |projects| {
-            if projects.is_empty() {
-                return bind_target(
-                    widget(
-                        Button::new("绑定本地项目")
-                            .kind(ButtonKind::Ghost)
-                            .size(ControlSize::Small)
-                            .icon(tabler::FOLDER_PLUS),
-                    )
-                    .on_cx(|_, _: &Activate, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            ShellMsg::PickProjectFolder,
-                        ));
-                    }),
-                    target_ids::STATUS_PROJECT_OPEN,
-                )
-                .into_any();
-            }
-
-            let label_projects = projects.clone();
-            let compute_label = move || {
-                let active_id = shell.active_project_id().get();
-                label_projects
-                    .iter()
-                    .find(|project| project.id == active_id)
-                    .map(|project| project.name.clone())
-                    .unwrap_or_else(|| String::from("选择本地项目"))
-            };
-            let trigger_label_for_menu = compute_label.clone();
-
-            let mut trigger_style = NodeStyle {
-                foreground: Some(SemanticColorRole::Muted),
-                ..Default::default()
-            };
-            {
-                let layout = trigger_style.layout_mut();
-                layout.min_width = Some(LengthSpec::Px(0.0));
-                layout.max_width = Some(LengthSpec::Px(220.0));
-                layout.flex_shrink = Some(1.0);
-            }
-
-            bind_target(
-                widget(
-                    ActionMenu::new()
-                        .picker_trigger(Some(tabler::FOLDER), "选择本地项目")
-                        .trigger_kind(ButtonKind::Ghost)
-                        .placement(PopoverPlacement::Top)
-                        .alignment(PopoverAlignment::Start)
-                        .width(216.0)
-                        .trigger_style(trigger_style),
-                )
-                .label(move || Arc::<str>::from(trigger_label_for_menu()))
-                .accessible_name(move || Arc::<str>::from(format!("切换项目：{}", compute_label())))
-                .with(|menu| {
-                    for project in projects {
-                        let id = project.id.clone();
-                        let active_check_id = id.clone();
-                        let item_target = target_ids::status_project_item_target_id(&id);
-                        menu.add(bind_target(
-                            widget(ActionMenuItem::new(project.name.clone()))
-                                .bind(move |item| {
-                                    item.mark = MenuItemMark::Radio(
-                                        shell.active_project_id().get() == active_check_id,
-                                    );
-                                })
-                                .on_cx(move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        ShellMsg::SelectProject(id.clone()),
-                                    ));
-                                }),
-                            item_target,
-                        ));
-                    }
-                    menu.add(divider());
-                    menu.add(bind_target(
-                        widget(ActionMenuItem::new("打开本地项目...").leading(tabler::FOLDER_PLUS))
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    ShellMsg::PickProjectFolder,
-                                ));
-                            }),
-                        target_ids::STATUS_PROJECT_OPEN,
-                    ));
-                }),
-                target_ids::STATUS_PROJECT_PICKER,
-            )
-            .into_any()
-        },
+    let place = store.conversation().workplace();
+    // A conversation that has started stays in its project.
+    let project_control = when(
+        move || !place.started().get() || shell.active_conversation_id().get().is_empty(),
+        move || build_project_control(store),
     );
 
     let remote_indicator = when(
@@ -214,6 +130,101 @@ pub fn build_composer_footer_bar(
                 }),
         )
         .children((left_group, widget(Stack::spacer()), right_group)),
+    )
+}
+
+fn build_project_control(store: Store<WorkbenchStore>) -> impl IntoView {
+    let shell = store.shell();
+    dynamic(
+        move || shell.projects().get(),
+        move |projects| {
+            if projects.is_empty() {
+                return bind_target(
+                    widget(
+                        Button::new("绑定本地项目")
+                            .kind(ButtonKind::Ghost)
+                            .size(ControlSize::Small)
+                            .icon(tabler::FOLDER_PLUS),
+                    )
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            ShellMsg::PickProjectFolder,
+                        ));
+                    }),
+                    target_ids::STATUS_PROJECT_OPEN,
+                )
+                .into_any();
+            }
+
+            let label_projects = projects.clone();
+            let compute_label = move || {
+                let active_id = shell.active_project_id().get();
+                label_projects
+                    .iter()
+                    .find(|project| project.id == active_id)
+                    .map(|project| project.name.clone())
+                    .unwrap_or_else(|| String::from("选择本地项目"))
+            };
+            let trigger_label_for_menu = compute_label.clone();
+
+            let mut trigger_style = NodeStyle {
+                foreground: Some(SemanticColorRole::Muted),
+                ..Default::default()
+            };
+            {
+                let layout = trigger_style.layout_mut();
+                layout.min_width = Some(LengthSpec::Px(0.0));
+                layout.max_width = Some(LengthSpec::Px(220.0));
+                layout.flex_shrink = Some(1.0);
+            }
+
+            bind_target(
+                widget(
+                    ActionMenu::new()
+                        .picker_trigger(Some(tabler::FOLDER), "选择本地项目")
+                        .trigger_kind(ButtonKind::Ghost)
+                        .placement(PopoverPlacement::Top)
+                        .alignment(PopoverAlignment::Start)
+                        .width(216.0)
+                        .trigger_style(trigger_style),
+                )
+                .label(move || Arc::<str>::from(trigger_label_for_menu()))
+                .accessible_name(move || Arc::<str>::from(format!("切换项目：{}", compute_label())))
+                .with(|menu| {
+                    for project in projects {
+                        let id = project.id.clone();
+                        let active_check_id = id.clone();
+                        let item_target = target_ids::status_project_item_target_id(&id);
+                        menu.add(bind_target(
+                            widget(ActionMenuItem::new(project.name.clone()))
+                                .bind(move |item| {
+                                    item.mark = MenuItemMark::Radio(
+                                        shell.active_project_id().get() == active_check_id,
+                                    );
+                                })
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::SelectProject(id.clone()),
+                                    ));
+                                }),
+                            item_target,
+                        ));
+                    }
+                    menu.add(divider());
+                    menu.add(bind_target(
+                        widget(ActionMenuItem::new("打开本地项目...").leading(tabler::FOLDER_PLUS))
+                            .on_cx(|_, _: &Activate, cx| {
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::PickProjectFolder,
+                                ));
+                            }),
+                        target_ids::STATUS_PROJECT_OPEN,
+                    ));
+                }),
+                target_ids::STATUS_PROJECT_PICKER,
+            )
+            .into_any()
+        },
     )
 }
 

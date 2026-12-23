@@ -13610,14 +13610,12 @@ fn footer_menus_have_no_hints_and_model_reasoning_slider_works() {
         .collect();
     assert!(targets.contains(&crate::target_ids::STATUS_CONTEXT_RING));
     assert!(targets.contains(&crate::target_ids::COMPOSER_MODE_MENU));
-    assert!(targets.contains(&crate::target_ids::COMPOSER_PERMISSION_MENU));
     assert!(targets.contains(&crate::target_ids::COMPOSER_MODEL_MENU));
 
     // Open each bottom menu in turn and confirm zero ActionMenuItem hints exist.
     for menu_target in [
         crate::target_ids::COMPOSER_QUICK_ACTIONS,
         crate::target_ids::COMPOSER_MODE_MENU,
-        crate::target_ids::COMPOSER_PERMISSION_MENU,
         crate::target_ids::COMPOSER_MODEL_MENU,
     ] {
         let open_res = crate::agent_debug::handle_sync_request(
@@ -16332,9 +16330,7 @@ fn session_row(id: &str, project: &str, title: &str, age: i64) -> crate::store::
 }
 
 #[test]
-fn sidebar_folds_long_projects_and_lists_sessions_that_need_attention() {
-    use crate::store::ConversationAttention;
-
+fn sidebar_folds_long_projects_and_lists_sessions_that_wait_for_the_user() {
     let doc_id = DocumentId::new(9402).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
     let mut shaper = NanaTextShaper::default();
@@ -16391,23 +16387,13 @@ fn sidebar_folds_long_projects_and_lists_sessions_that_need_attention() {
     assert!(targets.contains(&crate::target_ids::project_show_more_target_id("p1")));
     assert!(!targets.contains(&crate::target_ids::project_show_more_target_id("p2")));
 
-    let activity: Vec<(String, ConversationAttention)> =
-        crate::store::background_attention_rows(store)
-            .into_iter()
-            .map(|row| (row.conversation_id, row.attention))
-            .collect();
-    assert_eq!(
-        activity,
-        vec![
-            (String::from("other"), ConversationAttention::NeedsYou),
-            (String::from("t7"), ConversationAttention::Running),
-            (String::from("t0"), ConversationAttention::Unread),
-        ],
-        "the open session is left out and the most urgent comes first"
+    let listed = |id| targets.contains(&crate::target_ids::sidebar_activity_target_id(id));
+    assert!(
+        listed("other"),
+        "a session waiting for the user is listed on top"
     );
-    for id in ["other", "t7", "t0"] {
-        assert!(targets.contains(&crate::target_ids::sidebar_activity_target_id(id)));
-    }
+    assert!(!listed("t7"), "a running one is only marked in its project");
+    assert!(!listed("t0"), "so is an unread one");
 
     let show_more = handles
         .targets

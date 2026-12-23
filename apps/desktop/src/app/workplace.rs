@@ -35,11 +35,12 @@ pub(super) fn prepare_directory(
     prompt: &str,
     context: &RuntimeProgramContext<DesktopMessage>,
 ) -> Result<Option<PathBuf>, HarnessError> {
-    let prepared = executor.prepare_conversation_workspace(conversation, prompt)?;
-    if prepared.created {
-        context.dispatch(WorkplaceMsg::WorktreeCreated(conversation.as_str().to_owned()).into());
+    let prepared = executor.prepare_conversation_workspace(conversation, prompt);
+    // A failure may have changed the plan too.
+    if prepared.as_ref().map_or(true, |prepared| prepared.created) {
+        context.dispatch(WorkplaceMsg::PlaceSettled(conversation.as_str().to_owned()).into());
     }
-    Ok(prepared.directory)
+    Ok(prepared?.directory)
 }
 
 /// Says what is still only in the worktree; `None` when nothing is.
@@ -127,7 +128,7 @@ impl LiliaDesktopApp {
                 self.harness_read()
                     .name_planned_branch(&conversation, &branch)?;
             }
-            WorkplaceMsg::WorktreeCreated(conversation_id) => {
+            WorkplaceMsg::PlaceSettled(conversation_id) => {
                 self.reload_after_place_change(window_id, context, &conversation_id)?;
             }
             WorkplaceMsg::Parallel(choice) => {
