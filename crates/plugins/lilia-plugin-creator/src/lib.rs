@@ -870,6 +870,59 @@ mod tests {
     }
 
     #[test]
+    fn process_scaffold_returns_description_verbatim_without_executing_it() {
+        let descriptions = [
+            "x'$(touch PWNED; echo hi)'y",
+            "x' + (New-Item PWNED) + 'y",
+            "x\u{2019} + (New-Item PWNED) + \u{2018}y",
+            "`touch PWNED` $(touch PWNED) $HOME",
+            "Don't stop",
+            "100% done %s %n",
+            r"literal \n and \ backslash",
+            r#"say "hi" \" end"#,
+            "line one\nline two\ttabbed",
+            "中文描述 🚀",
+        ];
+        let temp = tempdir().expect("tempdir");
+        for (index, description) in descriptions.into_iter().enumerate() {
+            let plugin_id = format!("quoted-{index}");
+            let scaffold = scaffold_user_plugin(
+                temp.path(),
+                &ScaffoldPluginRequest::new(&plugin_id, "It's $(touch PWNED)", description)
+                    .with_kind(UserPluginKind::Process),
+            )
+            .expect("scaffold process plugin");
+            let plugin_dir = std::path::Path::new(&scaffold.plugin_dir);
+            let entrypoint = scaffold.manifest.entrypoint.as_ref().expect("entrypoint");
+            let client = ProcessPluginClient::spawn(&plugin_id, plugin_dir, entrypoint)
+                .expect("spawn plugin");
+
+            let tools = client.list_tools().expect("tools/list");
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].name, scaffold.manifest.tools[0]);
+            assert_eq!(tools[0].description, description);
+
+            let handshake = client.handshake().expect("plugin/handshake");
+            assert_eq!(handshake.plugin_id, plugin_id);
+            assert_eq!(handshake.tools[0].description, description);
+
+            client
+                .call_tool(&tools[0].name, json!({}))
+                .expect("tools/call");
+            client.shutdown();
+
+            let mut files: Vec<String> = fs::read_dir(plugin_dir)
+                .expect("read plugin dir")
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            files.sort();
+            let mut expected = scaffold.files_created.clone();
+            expected.sort();
+            assert_eq!(files, expected, "running {description:?} created files");
+        }
+    }
+
+    #[test]
     fn user_plugin_runner_enforces_read_only_and_approval_binding_for_privileged_tools() {
         let dir = tempdir().expect("tempdir");
         let plugins_root = dir.path().join("plugins");

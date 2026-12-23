@@ -3,7 +3,7 @@ use std::path::Path;
 
 use lilia_plugin_workspace::WorkspaceSandbox;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::CreatorError;
 use crate::manifest::{
@@ -191,6 +191,53 @@ pub fn scaffold_user_plugin(
     })
 }
 
+/// JSON-RPC `result` payloads that a scaffolded process plugin returns verbatim.
+struct ProcessPluginResults {
+    handshake: Value,
+    tools_list: Value,
+}
+
+impl ProcessPluginResults {
+    fn new(plugin_id: &str, protocol_id: &str, tool_name: &str, description: &str) -> Self {
+        let tools = json!([{
+            "name": tool_name,
+            "description": description,
+            "input_schema": { "type": "object", "additionalProperties": true }
+        }]);
+        Self {
+            handshake: json!({
+                "plugin_id": plugin_id,
+                "version": "0.1.0",
+                "protocol_id": protocol_id,
+                "tools": tools
+            }),
+            tools_list: json!({ "tools": tools }),
+        }
+    }
+}
+
+/// Renders JSON as a PowerShell single-quoted literal.
+///
+/// Non-ASCII characters become `\uXXXX`: PowerShell also accepts typographic quotes (U+2018..U+201B)
+/// as string delimiters, and Windows PowerShell decodes BOM-less scripts with the ANSI code page.
+#[cfg(windows)]
+fn powershell_json_literal(value: &Value) -> String {
+    let mut ascii = String::new();
+    for unit in value.to_string().encode_utf16() {
+        match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii() => ascii.push(char::from(byte)),
+            _ => ascii.push_str(&format!("\\u{unit:04x}")),
+        }
+    }
+    format!("'{}'", ascii.replace('\'', "''"))
+}
+
+/// Renders JSON as a POSIX shell single-quoted word.
+#[cfg(not(windows))]
+fn shell_json_literal(value: &Value) -> String {
+    format!("'{}'", value.to_string().replace('\'', r"'\''"))
+}
+
 #[cfg(windows)]
 fn render_process_plugin_script(
     plugin_id: &str,
@@ -198,7 +245,9 @@ fn render_process_plugin_script(
     tool_name: &str,
     description: &str,
 ) -> (&'static str, UserPluginEntrypoint, String) {
-    let escaped_desc = description.replace('\'', "''");
+    let results = ProcessPluginResults::new(plugin_id, protocol_id, tool_name, description);
+    let handshake = powershell_json_literal(&results.handshake);
+    let tools_list = powershell_json_literal(&results.tools_list);
     let body = format!(
         r#"$ErrorActionPreference = 'Stop'
 while ($true) {{
@@ -209,34 +258,11 @@ while ($true) {{
   $id = $req.id
   $method = $req.method
   if ($method -eq 'plugin/handshake') {{
-    $resp = @{{
-      jsonrpc = '2.0'
-      id = $id
-      result = @{{
-        plugin_id = '{plugin_id}'
-        version = '0.1.0'
-        protocol_id = '{protocol_id}'
-        tools = @(@{{
-          name = '{tool_name}'
-          description = '{escaped_desc}'
-          input_schema = @{{ type = 'object'; additionalProperties = $true }}
-        }})
-      }}
-    }} | ConvertTo-Json -Depth 10 -Compress
+    $resp = '{{"jsonrpc":"2.0","id":' + (ConvertTo-Json -InputObject $id -Compress) + ',"result":' + {handshake} + '}}'
     [Console]::Out.WriteLine($resp)
     [Console]::Out.Flush()
   }} elseif ($method -eq 'tools/list') {{
-    $resp = @{{
-      jsonrpc = '2.0'
-      id = $id
-      result = @{{
-        tools = @(@{{
-          name = '{tool_name}'
-          description = '{escaped_desc}'
-          input_schema = @{{ type = 'object'; additionalProperties = $true }}
-        }})
-      }}
-    }} | ConvertTo-Json -Depth 10 -Compress
+    $resp = '{{"jsonrpc":"2.0","id":' + (ConvertTo-Json -InputObject $id -Compress) + ',"result":' + {tools_list} + '}}'
     [Console]::Out.WriteLine($resp)
     [Console]::Out.Flush()
   }} elseif ($method -eq 'tools/call') {{
@@ -287,7 +313,12 @@ fn render_process_plugin_script(
     tool_name: &str,
     description: &str,
 ) -> (&'static str, UserPluginEntrypoint, String) {
-    let escaped_desc = description.replace('"', "\\\"");
+    let results = ProcessPluginResults::new(plugin_id, protocol_id, tool_name, description);
+    let handshake = shell_json_literal(&results.handshake);
+    let tools_list = shell_json_literal(&results.tools_list);
+    let tools_call = shell_json_literal(&json!({
+        "output": { "plugin_id": plugin_id, "version": "0.1.0", "tool": tool_name }
+    }));
     let body = format!(
         r#"#!/bin/sh
 while IFS= read -r line; do
@@ -295,13 +326,13 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"plugin/handshake"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"plugin_id":"{plugin_id}","version":"0.1.0","protocol_id":"{protocol_id}","tools":[{{"name":"{tool_name}","description":"{escaped_desc}","input_schema":{{"type":"object"}}}}]}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" {handshake}
       ;;
     *'"method":"tools/list"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"{tool_name}","description":"{escaped_desc}","input_schema":{{"type":"object"}}}}]}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" {tools_list}
       ;;
     *'"method":"tools/call"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"output":{{"plugin_id":"{plugin_id}","version":"0.1.0","tool":"{tool_name}"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" {tools_call}
       ;;
     *)
       printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown method"}}}}\n' "$id"
