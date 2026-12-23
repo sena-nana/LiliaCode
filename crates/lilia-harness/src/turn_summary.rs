@@ -1,0 +1,571 @@
+//! What a turn left behind, fixed at its end. See `docs/design/v1-product-plan.md` section 3.4.
+
+mod commands;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::time::Duration;
+
+use lilia_contracts::ConversationId;
+use lilia_plugin_coding::{DiffLine, git_ignored_paths, parse_unified_diff};
+use lilia_plugin_terminal::{TerminalExecOutput, TerminalExecRequest};
+use lilia_storage::SqliteProductStore;
+use mutsuki_agent_contracts::{
+    AgentEvent, AgentEventEnvelope, AgentRunRequest, AgentRunResult, AgentRunStatus, AgentUsage,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::checkpoint::{
+    WorkspaceCheckpointStore, render_unified_diff, sha256_hex, write_file_atomic,
+};
+use crate::conversation_changes::read_current;
+use crate::engine::LiliaAgentEngine;
+use crate::pricing::{estimate_usage_cost_usd_for_protocol, lookup_model_spec};
+use crate::subagent::project_subagent_tree;
+use crate::todo::TodoStatus;
+use crate::{HarnessError, LiliaHarnessRuntime};
+
+const RECORD_FILE_NAME: &str = "summary.json";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnSummary {
+    pub turn_id: String,
+    /// Time the turn was running, without waiting for the user.
+    pub duration_ms: u64,
+    /// `None` when the usage or a price is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub files_changed: usize,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    /// Some files could not be compared, so more may have changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    /// Test and check commands in the order they ran. A repeated command keeps its newest result.
+    pub checks: Vec<TurnCheck>,
+    pub unfinished_todos: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheck {
+    pub command: String,
+    pub kind: CheckKind,
+    pub outcome: CheckOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<TestCount>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    Tests,
+    /// Linting, type checking or building.
+    Checks,
+    TestsAndChecks,
+    /// A task of the project such as `verify`, which may include tests.
+    Composite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOutcome {
+    Passed,
+    Failed,
+    /// Stopped, timed out or still running when the turn ended.
+    Unfinished,
+    /// It ended, but its exit code does not tell the result, as in `cargo test | tail`.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestCount {
+    pub passed: u64,
+    pub failed: u64,
+}
+
+/// Kept from the first command on, so a turn that waits for the user survives a restart.
+#[derive(Default, Serialize, Deserialize)]
+struct TurnRecord {
+    turn_id: String,
+    active_ms: u64,
+    commands: Vec<CommandRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<TurnSummary>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CommandRecord {
+    call: String,
+    /// The same for a repeated command.
+    identity: String,
+    running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    process_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check: Option<TurnCheck>,
+    success_is_proof: bool,
+    failure_is_proof: bool,
+}
+
+impl CommandRecord {
+    fn finish(&mut self, exit_code: Option<i32>, output: Option<&str>) {
+        self.running = false;
+        let Some(check) = &mut self.check else {
+            return;
+        };
+        let count = output
+            .filter(|_| matches!(check.kind, CheckKind::Tests | CheckKind::TestsAndChecks))
+            .and_then(commands::test_count);
+        let failure_is_proof = count.is_some_and(|count| count.failed > 0)
+            || (self.failure_is_proof && !output.is_some_and(commands::cannot_change_directory));
+        // A filter that matches nothing also succeeds.
+        let ran_nothing = count.is_some_and(|count| count.passed + count.failed == 0);
+        check.outcome = match exit_code {
+            None => CheckOutcome::Unfinished,
+            Some(0) if ran_nothing => CheckOutcome::Unknown,
+            Some(0) if self.success_is_proof => CheckOutcome::Passed,
+            Some(code) if code != 0 && failure_is_proof => CheckOutcome::Failed,
+            Some(_) => CheckOutcome::Unknown,
+        };
+        check.count = count.filter(|count| match check.outcome {
+            CheckOutcome::Passed => count.failed == 0,
+            CheckOutcome::Failed => count.failed > 0,
+            CheckOutcome::Unfinished | CheckOutcome::Unknown => false,
+        });
+    }
+}
+
+impl WorkspaceCheckpointStore {
+    /// `call` identifies the tool call until [`Self::record_command_end`].
+    pub(crate) fn record_command_start(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        call: &str,
+        tool_name: &str,
+        input: &Value,
+    ) {
+        if !matches!(tool_name, "terminal.exec" | "terminal.start") {
+            return;
+        }
+        // The two tools share these fields and differ in others.
+        let field = |name: &str| input.get(name).cloned().unwrap_or_default();
+        let request = TerminalExecRequest {
+            args: serde_json::from_value(field("args")).unwrap_or_default(),
+            ..TerminalExecRequest::new(field("program").as_str().unwrap_or_default())
+        };
+        let identity = Value::from(vec![field("program"), field("args"), field("cwd")]);
+        let recognized = commands::recognize(&request);
+        let command = CommandRecord {
+            call: call.to_owned(),
+            identity: sha256_hex(identity.to_string().as_bytes()),
+            running: true,
+            process_id: None,
+            success_is_proof: recognized.as_ref().is_some_and(|c| c.success_is_proof),
+            failure_is_proof: recognized.as_ref().is_some_and(|c| c.failure_is_proof),
+            check: recognized.map(|recognized| TurnCheck {
+                command: commands::display(&request),
+                kind: recognized.kind,
+                outcome: CheckOutcome::Unfinished,
+                count: None,
+            }),
+        };
+        self.update_record(session_id, turn_id, |record| {
+            record.commands.push(command);
+            true
+        });
+    }
+
+    /// `output` is `None` when the tool failed, which means that the command did not run.
+    pub(crate) fn record_command_end(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        call: &str,
+        tool_name: &str,
+        output: Option<&Value>,
+    ) {
+        if !matches!(
+            tool_name,
+            "terminal.exec" | "terminal.start" | "terminal.read" | "terminal.stop"
+        ) {
+            return;
+        }
+        let text = |name: &str| output.and_then(|o| o.get(name)).and_then(Value::as_str);
+        let flag = |name: &str| {
+            output
+                .and_then(|o| o.get(name))
+                .is_some_and(|value| value == true)
+        };
+        let process_id = text("process_id");
+        self.update_record(session_id, turn_id, |record| {
+            let Some(index) = record.commands.iter().rposition(|command| {
+                command.running
+                    && match tool_name {
+                        "terminal.read" | "terminal.stop" => {
+                            process_id.is_some() && command.process_id.as_deref() == process_id
+                        }
+                        _ => command.call == call,
+                    }
+            }) else {
+                return false;
+            };
+            let Some(output) = output else {
+                record.commands.remove(index);
+                return true;
+            };
+            let command = &mut record.commands[index];
+            if tool_name == "terminal.exec" {
+                match TerminalExecOutput::deserialize(output) {
+                    Ok(done) => command.finish(
+                        done.exit_code
+                            .filter(|_| !done.timed_out && !done.cancelled),
+                        (!done.truncated)
+                            .then(|| format!("{}\n{}", done.stdout, done.stderr))
+                            .as_deref(),
+                    ),
+                    Err(_) => command.finish(None, None),
+                }
+            } else {
+                command.process_id = process_id.map(str::to_owned);
+                if !flag("running") {
+                    let exit_code = output
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .and_then(|code| i32::try_from(code).ok());
+                    command.finish(exit_code.filter(|_| !flag("stopped")), None);
+                }
+            }
+            true
+        });
+    }
+
+    fn update_record(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        change: impl FnOnce(&mut TurnRecord) -> bool,
+    ) {
+        let Ok(dir) = self.turn_dir(session_id, turn_id) else {
+            return;
+        };
+        let Ok(_guard) = self.lock_io() else {
+            return;
+        };
+        let path = dir.join(RECORD_FILE_NAME);
+        let mut record = read_record(&path).unwrap_or_else(|| TurnRecord {
+            turn_id: turn_id.to_owned(),
+            ..TurnRecord::default()
+        });
+        if change(&mut record)
+            && let Ok(encoded) = serde_json::to_vec(&record)
+            && fs::create_dir_all(&dir).is_ok()
+        {
+            // The turn must not fail because its summary cannot be written.
+            let _ = write_file_atomic(&path, &encoded);
+        }
+    }
+
+    fn turn_summaries(
+        &self,
+        session_id: &str,
+    ) -> Result<BTreeMap<String, TurnSummary>, HarnessError> {
+        let session_dir = self.session_dir(session_id)?;
+        let entries = match fs::read_dir(&session_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut summaries = BTreeMap::new();
+        for entry in entries {
+            if let Some(summary) =
+                read_record(&entry?.path().join(RECORD_FILE_NAME)).and_then(|record| record.summary)
+            {
+                summaries.insert(summary.turn_id.clone(), summary);
+            }
+        }
+        Ok(summaries)
+    }
+}
+
+/// Copies the record of one turn. The caller holds the store lock.
+pub(crate) fn clone_turn_record(
+    store: &WorkspaceCheckpointStore,
+    source_turn_dir: &Path,
+    target_session_id: &str,
+    allowed_turn_ids: Option<&BTreeSet<String>>,
+) -> Result<(), HarnessError> {
+    let source = source_turn_dir.join(RECORD_FILE_NAME);
+    let Some(record) = read_record(&source) else {
+        return Ok(());
+    };
+    if allowed_turn_ids.is_some_and(|allowed| !allowed.contains(&record.turn_id)) {
+        return Ok(());
+    }
+    let target_dir = store.turn_dir(target_session_id, &record.turn_id)?;
+    let target = target_dir.join(RECORD_FILE_NAME);
+    if !target.exists() {
+        fs::create_dir_all(&target_dir)?;
+        write_file_atomic(&target, &fs::read(source)?)?;
+    }
+    Ok(())
+}
+
+fn read_record(path: &Path) -> Option<TurnRecord> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+#[derive(Default)]
+struct TurnChangeTotals {
+    files: usize,
+    added_lines: usize,
+    removed_lines: usize,
+    incomplete: bool,
+}
+
+impl LiliaAgentEngine {
+    /// Runs when `run_turn` returns. A turn that waits for the user has not ended yet.
+    pub(crate) fn settle_turn_summary(
+        &self,
+        request: &AgentRunRequest,
+        ran_for: Duration,
+        result: &Result<AgentRunResult, HarnessError>,
+    ) {
+        let (Some(session_id), Some(turn_id)) =
+            (request.session_id.as_deref(), request.turn_id.as_deref())
+        else {
+            return;
+        };
+        let waits_for_user = result.as_ref().is_ok_and(|run| {
+            matches!(
+                run.status,
+                AgentRunStatus::WaitingApproval | AgentRunStatus::WaitingInteraction
+            )
+        });
+        let changes = if waits_for_user {
+            TurnChangeTotals::default()
+        } else {
+            self.turn_change_totals(session_id, turn_id)
+                .unwrap_or(TurnChangeTotals {
+                    incomplete: true,
+                    ..TurnChangeTotals::default()
+                })
+        };
+        // Usage of the last request is missing when the turn was cut short.
+        let cost_usd = match result {
+            Ok(run)
+                if matches!(
+                    run.status,
+                    AgentRunStatus::Completed | AgentRunStatus::BudgetExceeded
+                ) =>
+            {
+                self.turn_cost_usd(request, session_id, turn_id)
+            }
+            _ => None,
+        };
+        let ran_ms = u64::try_from(ran_for.as_millis()).unwrap_or(u64::MAX);
+        self.checkpoint_store()
+            .update_record(session_id, turn_id, |record| {
+                record.active_ms = record.active_ms.saturating_add(ran_ms);
+                if waits_for_user {
+                    return true;
+                }
+                if changes.files == 0 && !changes.incomplete && record.commands.is_empty() {
+                    return false;
+                }
+                let mut checks: Vec<(&str, TurnCheck)> = Vec::new();
+                for command in &record.commands {
+                    if let Some(check) = &command.check {
+                        checks.retain(|(identity, _)| *identity != command.identity);
+                        checks.push((&command.identity, check.clone()));
+                    }
+                }
+                let checks = checks.into_iter().map(|(_, check)| check).collect();
+                record.summary = Some(TurnSummary {
+                    turn_id: turn_id.to_owned(),
+                    duration_ms: record.active_ms,
+                    cost_usd,
+                    files_changed: changes.files,
+                    added_lines: changes.added_lines,
+                    removed_lines: changes.removed_lines,
+                    incomplete: changes.incomplete,
+                    checks,
+                    unfinished_todos: self.unfinished_todos(session_id),
+                });
+                true
+            });
+    }
+
+    /// Files that differ from before the turn, with their added and removed lines.
+    fn turn_change_totals(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<TurnChangeTotals, HarnessError> {
+        let (touches, mut incomplete) = self
+            .checkpoint_store()
+            .first_touches(session_id, Some(turn_id))?;
+        if touches.is_empty() {
+            return Ok(TurnChangeTotals {
+                incomplete,
+                ..TurnChangeTotals::default()
+            });
+        }
+        let sandbox = self.resolve_workspace_sandbox(Some(session_id))?;
+        let mut changed = Vec::new();
+        for (path, touch) in touches {
+            match read_current(&sandbox, &path) {
+                Ok(after) if touch.before != after => changed.push((path, touch.before, after)),
+                Ok(_) => {}
+                Err(_) => incomplete = true,
+            }
+        }
+        let created = changed
+            .iter()
+            .filter(|(_, before, _)| before.is_none())
+            .map(|(path, ..)| path.as_str());
+        let ignored = git_ignored_paths(&sandbox, created).unwrap_or_default();
+        changed.retain(|(path, ..)| !ignored.contains(path));
+
+        let (mut added, mut removed) = (0, 0);
+        for (path, before, after) in &changed {
+            let diff = render_unified_diff(path, before.as_deref(), after.as_deref());
+            for line in parse_unified_diff(&diff)
+                .iter()
+                .flat_map(|file| &file.hunks)
+                .flat_map(|hunk| &hunk.lines)
+            {
+                match line {
+                    DiffLine::Added(_) => added += 1,
+                    DiffLine::Removed(_) => removed += 1,
+                    _ => {}
+                }
+            }
+        }
+        Ok(TurnChangeTotals {
+            files: changed.len(),
+            added_lines: added,
+            removed_lines: removed,
+            incomplete,
+        })
+    }
+
+    fn unfinished_todos(&self, session_id: &str) -> Vec<String> {
+        self.task_id_for_session(session_id)
+            .map(|task| self.todos().list(&task))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| item.status != TodoStatus::Completed)
+            .map(|item| item.content)
+            .collect()
+    }
+
+    fn turn_cost_usd(
+        &self,
+        request: &AgentRunRequest,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Option<f64> {
+        let events = self.get_session(session_id).ok()?.events;
+        let task = self.task_id_for_session(session_id);
+        let (provider, model) = self.resolve_effective_provider_and_model(
+            &request.profile_id,
+            task.as_ref(),
+            request.provider_hint.as_deref(),
+            request.model.as_deref(),
+        );
+        let protocol = provider
+            .as_deref()
+            .and_then(|provider| self.protocol_for_provider(provider));
+        let mut cost = priced(
+            protocol.as_deref(),
+            model.as_deref(),
+            usage_by_turn(&events).get(turn_id)?,
+        )?;
+
+        let (own, other): (Vec<_>, Vec<_>) = events
+            .into_iter()
+            .filter(|envelope| matches!(envelope.event, AgentEvent::SubAgentStatus { .. }))
+            .partition(|envelope| {
+                matches!(&envelope.event, AgentEvent::SubAgentStatus { turn_id: turn, .. }
+                    if turn == turn_id)
+            });
+        let children = |events: &[AgentEventEnvelope]| -> BTreeSet<Option<String>> {
+            project_subagent_tree(events)
+                .into_iter()
+                .map(|node| node.child_session_id)
+                .collect()
+        };
+        let earlier = children(&other);
+        for child in children(&own) {
+            // Which part of a continued subagent belongs to this turn is not recorded.
+            if earlier.contains(&child) {
+                return None;
+            }
+            let child = self.get_session(&child?).ok()?;
+            let complete = !child.events.iter().any(|envelope| {
+                matches!(
+                    envelope.event,
+                    AgentEvent::Failed { .. } | AgentEvent::Cancelled { .. }
+                )
+            });
+            let usage = usage_by_turn(&child.events);
+            if usage.is_empty() || !complete {
+                return None;
+            }
+            let child_model = self
+                .effective_model_for_profile(&child.profile_id)
+                .or_else(|| model.clone());
+            let child_protocol = self
+                .effective_protocol_for_profile(&child.profile_id)
+                .or_else(|| protocol.clone());
+            for usage in usage.values() {
+                cost += priced(child_protocol.as_deref(), child_model.as_deref(), usage)?;
+            }
+        }
+        Some(cost)
+    }
+}
+
+/// A resumed turn reports its usage again including the earlier part, so the last report counts.
+fn usage_by_turn(events: &[AgentEventEnvelope]) -> BTreeMap<&str, &AgentUsage> {
+    events
+        .iter()
+        .filter_map(|envelope| match &envelope.event {
+            AgentEvent::Usage { turn_id, usage } => Some((turn_id.as_str(), usage)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn priced(protocol: Option<&str>, model: Option<&str>, usage: &AgentUsage) -> Option<f64> {
+    lookup_model_spec(model?)?;
+    let cost = estimate_usage_cost_usd_for_protocol(protocol, model, usage);
+    (cost > 0.0).then_some(cost)
+}
+
+impl LiliaHarnessRuntime {
+    /// Summaries of the turns of `conversation` that changed files or ran commands, by turn.
+    pub fn turn_summaries(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<BTreeMap<String, TurnSummary>, HarnessError> {
+        turn_summaries(self.product_store(), self.engine(), conversation)
+    }
+}
+
+pub(crate) fn turn_summaries(
+    store: &SqliteProductStore,
+    engine: &LiliaAgentEngine,
+    conversation: &ConversationId,
+) -> Result<BTreeMap<String, TurnSummary>, HarnessError> {
+    match store.list_bindings_for_conversation(conversation)?.first() {
+        Some(binding) => engine
+            .checkpoint_store()
+            .turn_summaries(binding.agent_session.as_str()),
+        None => Ok(BTreeMap::new()),
+    }
+}

@@ -4,7 +4,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lilia_plugin_coding::LspManager;
 use lilia_plugin_workspace::WorkspaceSandbox;
@@ -16,7 +16,9 @@ pub const CHECKPOINTS_DIR_NAME: &str = "checkpoints";
 const MANIFEST_FILE_NAME: &str = "manifest.json";
 const BLOBS_DIR_NAME: &str = "blobs";
 const MANIFEST_VERSION: u32 = 1;
-const MAX_CHECKPOINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// A coarser diff is acceptable beyond this; blocking the caller is not.
+const DIFF_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const MAX_CHECKPOINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 static CHECKPOINT_MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -99,6 +101,12 @@ pub enum StagedPreState {
     DidNotExist,
     ExistedDir,
     DidNotExistDir,
+}
+
+pub(crate) struct FirstTouch {
+    /// `None` when the file did not exist.
+    pub(crate) before: Option<Vec<u8>>,
+    pub(crate) at_unix_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +423,81 @@ impl WorkspaceCheckpointStore {
                 truncated_files: manifest.truncated_files,
             })
             .collect())
+    }
+
+    /// Files that `turn_id`, or every turn, of `session_id` touched, each with its content before
+    /// the first touch, plus whether some files were too large or too many to follow.
+    pub(crate) fn first_touches(
+        &self,
+        session_id: &str,
+        turn_id: Option<&str>,
+    ) -> Result<(BTreeMap<String, FirstTouch>, bool), HarnessError> {
+        let session_id = validate_id("session_id", session_id)?;
+        let _guard = self.lock_io()?;
+        let manifests = self
+            .load_sorted_session_manifests(session_id)?
+            .into_iter()
+            .filter(|manifest| turn_id.is_none_or(|turn| turn == manifest.turn_id));
+
+        let mut touches = BTreeMap::new();
+        let mut incomplete = false;
+        for manifest in manifests {
+            incomplete |= !manifest.truncated_files.is_empty();
+            let turn_dir = self.turn_dir(&manifest.session_id, &manifest.turn_id)?;
+            for (path, state) in manifest.files {
+                if touches.contains_key(&path) {
+                    continue;
+                }
+                let before = match state {
+                    PreTurnFileState::Existed { bytes_blob, sha256 } => {
+                        let bytes = fs::read(resolve_blob_path(&turn_dir, &bytes_blob)?)?;
+                        if !sha256_hex(&bytes).eq_ignore_ascii_case(&sha256) {
+                            return Err(HarnessError::Agent(format!(
+                                "checkpoint blob digest mismatch for `{path}`"
+                            )));
+                        }
+                        Some(bytes)
+                    }
+                    PreTurnFileState::DidNotExist => None,
+                    PreTurnFileState::ExistedDir | PreTurnFileState::DidNotExistDir => continue,
+                };
+                validate_checkpoint_rel_path(&path)?;
+                touches.insert(
+                    path,
+                    FirstTouch {
+                        before,
+                        at_unix_ms: manifest.created_at_unix_ms,
+                    },
+                );
+            }
+        }
+        Ok((touches, incomplete))
+    }
+
+    /// Files that turns of `session_id` recorded at or after `since_unix_ms`, by turn.
+    pub(crate) fn touched_since(
+        &self,
+        session_id: &str,
+        since_unix_ms: u64,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>, HarnessError> {
+        let session_dir = self.session_dir(validate_id("session_id", session_id)?)?;
+        let _guard = self.lock_io()?;
+        let mut touched = BTreeMap::new();
+        if !session_dir.is_dir() {
+            return Ok(touched);
+        }
+        let since = UNIX_EPOCH + Duration::from_millis(since_unix_ms);
+        for entry in fs::read_dir(&session_dir)? {
+            let turn_dir = entry?.path();
+            // Reading only recent manifests keeps projects with many conversations cheap.
+            let recent = fs::metadata(turn_dir.join(MANIFEST_FILE_NAME))
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| modified >= since);
+            if recent && let Ok(Some(manifest)) = read_manifest_if_exists(&turn_dir) {
+                touched.insert(manifest.turn_id, manifest.files.into_keys().collect());
+            }
+        }
+        Ok(touched)
     }
 
     /// Generates a dry-run unified diff preview of restoring `session_id` back to before `turn_id`
@@ -1060,6 +1143,12 @@ impl WorkspaceCheckpointStore {
             if !src_turn_dir.is_dir() {
                 continue;
             }
+            crate::turn_summary::clone_turn_record(
+                self,
+                &src_turn_dir,
+                target_session_id,
+                allowed_turn_ids,
+            )?;
             let Ok(Some(mut manifest)) = read_manifest_if_exists(&src_turn_dir) else {
                 continue;
             };
@@ -1093,24 +1182,35 @@ impl WorkspaceCheckpointStore {
             }
             manifest.session_id = target_session_id.to_owned();
             let encoded = serde_json::to_vec_pretty(&manifest)?;
-            write_file_atomic(&dst_turn_dir.join(MANIFEST_FILE_NAME), &encoded)?;
+            let target = dst_turn_dir.join(MANIFEST_FILE_NAME);
+            write_file_atomic(&target, &encoded)?;
+            // `touched_since` reads the time of the last change from the file.
+            let modified = fs::metadata(src_turn_dir.join(MANIFEST_FILE_NAME))?.modified()?;
+            fs::File::options()
+                .write(true)
+                .open(&target)?
+                .set_modified(modified)?;
             cloned += 1;
         }
         Ok(cloned)
     }
 
-    fn lock_io(&self) -> Result<std::sync::MutexGuard<'_, ()>, HarnessError> {
+    pub(crate) fn lock_io(&self) -> Result<std::sync::MutexGuard<'_, ()>, HarnessError> {
         self.io_lock
             .lock()
             .map_err(|_| HarnessError::Runtime("checkpoint store mutex poisoned".into()))
     }
 
-    fn session_dir(&self, session_id: &str) -> Result<PathBuf, HarnessError> {
+    pub(crate) fn session_dir(&self, session_id: &str) -> Result<PathBuf, HarnessError> {
         let seg = safe_dir_segment(session_id)?;
         Ok(self.root_dir.join(seg))
     }
 
-    fn turn_dir(&self, session_id: &str, turn_id: &str) -> Result<PathBuf, HarnessError> {
+    pub(crate) fn turn_dir(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<PathBuf, HarnessError> {
         let session_seg = safe_dir_segment(session_id)?;
         let turn_seg = safe_dir_segment(turn_id)?;
         Ok(self.root_dir.join(session_seg).join(turn_seg))
@@ -1273,7 +1373,7 @@ fn is_windows_reserved_name(name: &str) -> bool {
     )
 }
 
-fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), HarnessError> {
+pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), HarnessError> {
     let parent = target
         .parent()
         .ok_or_else(|| HarnessError::Agent("target path has no parent directory".into()))?;
@@ -1399,7 +1499,8 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-fn render_unified_diff(
+/// Unified diff with three context lines; empty when both sides are equal.
+pub(crate) fn render_unified_diff(
     rel_path: &str,
     old_bytes: Option<&[u8]>,
     new_bytes: Option<&[u8]>,
@@ -1425,24 +1526,13 @@ fn render_unified_diff(
     let new_text = new_bytes
         .and_then(|b| std::str::from_utf8(b).ok())
         .unwrap_or("");
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
-    let mut out = format!(
-        "--- {old_label}\n+++ {new_label}\n@@ -1,{} +1,{} @@\n",
-        old_lines.len(),
-        new_lines.len()
-    );
-    for line in &old_lines {
-        out.push('-');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in &new_lines {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
+    let diff = similar::TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(old_text, new_text);
+    diff.unified_diff()
+        .context_radius(3)
+        .header(&old_label, &new_label)
+        .to_string()
 }
 
 #[cfg(test)]

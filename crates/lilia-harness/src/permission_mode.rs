@@ -960,11 +960,37 @@ fn is_dangerous_segment(tokens: &[String]) -> bool {
     if cmd == "git"
         && let Some((sub, sub_args)) = extract_git_subcommand(args)
     {
+        let has_short = |flags: &[char]| {
+            sub_args
+                .iter()
+                .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(flags))
+        };
+        let forces = has_short(&['f']) || sub_args.iter().any(|a| a.starts_with("--force"));
+        // Rewrites or removes what others may have fetched. A refspec does so with `+` or `:`.
         if sub == "push"
-            && sub_args.iter().any(|a| {
-                matches!(a.as_str(), "-f" | "--force" | "--force-with-lease") || a.starts_with('+')
-            })
+            && (forces
+                || has_short(&['d'])
+                || sub_args.iter().any(|a| {
+                    matches!(a.as_str(), "--delete" | "--mirror" | "--prune")
+                        || a.starts_with(['+', ':'])
+                }))
         {
+            return true;
+        }
+        // Letter case is gone here, so deleting only merged branches (`-d`) counts as well.
+        if sub == "branch"
+            && (forces || has_short(&['d']) || sub_args.iter().any(|a| a == "--delete"))
+        {
+            return true;
+        }
+        if sub == "stash"
+            && sub_args
+                .first()
+                .is_some_and(|a| matches!(a.as_str(), "drop" | "clear"))
+        {
+            return true;
+        }
+        if sub == "worktree" && forces && sub_args.iter().any(|a| a == "remove") {
             return true;
         }
         if sub == "reset" && sub_args.iter().any(|a| a == "--hard") {
@@ -1683,6 +1709,9 @@ mod tests {
         assert!(!is_safe_bypass_command("git -C /tmp push -f origin main"));
         assert!(is_safe_bypass_command("git -C /tmp --no-pager status"));
         assert!(is_safe_bypass_command("cargo test || echo ok"));
+        assert!(is_safe_bypass_command("git push -u origin feature"));
+        assert!(is_safe_bypass_command("git branch --format '%(refname)'"));
+        assert!(is_safe_bypass_command("git stash push -m drop"));
 
         // Linear DP glob matching handles pathological wildcard patterns quickly.
         let started = std::time::Instant::now();
@@ -1719,6 +1748,13 @@ mod tests {
             "ls | xargs rm",
             "powershell -enc ZQBjAGgAbwA=",
             "git checkout -- .",
+            "git push -uf origin main",
+            "git push --force-with-lease=main origin main",
+            "git push origin :old",
+            "git push origin --delete old",
+            "git branch -D old",
+            "git stash drop",
+            "git worktree remove --force ../old",
         ] {
             assert!(
                 !is_safe_bypass_command(dangerous),

@@ -13,8 +13,8 @@ use nana_ui_platform::WindowId;
 use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::messages::{CodingMsg, DesktopMessage};
 use crate::store::{
-    FilesStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStoreStoreFields,
-    WorkspaceFileEntryRow, WorkspaceTreeSnapshot,
+    FilesStoreStoreFields, ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkspaceFileEntryRow,
+    WorkspaceTreeSnapshot, active_workspace_id,
 };
 
 use super::files::{
@@ -331,7 +331,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         Self::sync_active_tab_into_open_files(store);
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         Self::sync_open_files_project_tabs(store, &active_project);
 
         let root = self.active_workspace_root(store)?;
@@ -547,7 +547,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
 
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let root = self.active_workspace_root(store)?;
         let (entries, truncated) = match root.as_deref() {
             Some(dir) if dir.is_dir() => self
@@ -589,7 +589,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let expanded = store.tools().files().files_expanded_dirs().get_untracked();
         let dirs_to_reload = store.tools().files().workspace_tree().with(|snap| {
             let mut loaded_keys: Vec<String> = Vec::new();
@@ -684,7 +684,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let root = self.active_workspace_root(store)?;
         self.schedule_flat_workspace_index_refresh(
             window_id,
@@ -705,7 +705,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let Some(root) = self.active_workspace_root(store)? else {
             return Ok(());
         };
@@ -784,7 +784,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let store = session.store;
-        if store.shell().active_project_id().get_untracked() != project_id {
+        if active_workspace_id(store) != project_id {
             return Ok(());
         }
         let mut snap = Arc::unwrap_or_clone(store.tools().files().workspace_tree().get_untracked());
@@ -820,7 +820,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let store = session.store;
-        if store.shell().active_project_id().get_untracked() != project_id {
+        if active_workspace_id(store) != project_id {
             return Ok(());
         }
         let current_trimmed = store
@@ -1014,7 +1014,7 @@ impl LiliaDesktopApp {
             return;
         };
         let store = session.store;
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let tracked_tabs: Vec<(String, bool, u64, bool)> = store
             .tools()
             .files()

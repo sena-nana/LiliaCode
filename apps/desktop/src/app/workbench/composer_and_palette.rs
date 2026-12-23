@@ -1609,6 +1609,9 @@ impl LiliaDesktopApp {
                     cx.flush_reactive()?;
                 }
             }
+            ModalSurface::MergeConversation => {
+                self.handle_workplace_message(window_id, cx, context, WorkplaceMsg::CloseMerge)?;
+            }
             ModalSurface::Confirm => return Ok(false),
             ModalSurface::SettingsEditor => {
                 self.handle_settings_message(window_id, cx, context, SettingsMsg::CloseEditor)?;

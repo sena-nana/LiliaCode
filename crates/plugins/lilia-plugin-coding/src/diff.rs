@@ -97,12 +97,19 @@ struct PendingFile {
     old_path: Option<String>,
     new_path: Option<String>,
     fallback_path: Option<String>,
+    created: bool,
+    deleted: bool,
     is_binary: bool,
     hunks: Vec<DiffHunk>,
 }
 
 impl PendingFile {
-    fn into_diff_file(self) -> Option<DiffFile> {
+    fn into_diff_file(mut self) -> Option<DiffFile> {
+        // Binary and empty files have no lines that name each side.
+        if self.old_path.is_none() && self.new_path.is_none() {
+            self.old_path = self.fallback_path.clone().filter(|_| !self.created);
+            self.new_path = self.fallback_path.clone().filter(|_| !self.deleted);
+        }
         let path = self
             .new_path
             .clone()
@@ -193,6 +200,13 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
                 rem_new = rem_new.saturating_sub(1);
                 continue;
             }
+        }
+
+        if current_hunk.is_none()
+            && let Some(file) = current_file.as_mut()
+        {
+            file.created |= line.starts_with("new file mode ");
+            file.deleted |= line.starts_with("deleted file mode ");
         }
 
         if let Some(old_spec) = line.strip_prefix("--- ") {
@@ -388,6 +402,14 @@ pub fn extract_single_hunk_patch_from_raw(raw_diff: &str, hunk_index: usize) -> 
 
 fn parse_diff_git_header(line: &str) -> Option<(Option<String>, Option<String>)> {
     let rest = line.strip_prefix("diff --git ")?;
+    // Without renames both sides name the same path, which may contain spaces.
+    if let Some(both) = rest.strip_prefix("a/")
+        && both.len() % 2 == 1
+        && let Some((first, second)) = both.split_at_checked((both.len() - 3) / 2)
+        && second.strip_prefix(" b/") == Some(first)
+    {
+        return Some((Some(first.to_owned()), Some(first.to_owned())));
+    }
     let mut parts = split_git_diff_paths(rest)?;
     let second = parts.pop().and_then(|p| normalize_git_path(&p, "b/"));
     let first = parts.pop().and_then(|p| normalize_git_path(&p, "a/"));
@@ -404,21 +426,16 @@ fn split_git_diff_paths(rest: &str) -> Option<Vec<String>> {
         }
         if ch == '"' {
             chars.next();
-            let mut token = String::new();
+            let mut quoted = String::new();
             let mut escaped = false;
             for (_, c) in chars.by_ref() {
-                if escaped {
-                    token.push(c);
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
+                if c == '"' && !escaped {
                     break;
-                } else {
-                    token.push(c);
                 }
+                escaped = c == '\\' && !escaped;
+                quoted.push(c);
             }
-            out.push(token);
+            out.push(unquote(&quoted));
         } else {
             let start = idx;
             let mut end = rest.len();
@@ -436,11 +453,48 @@ fn split_git_diff_paths(rest: &str) -> Option<Vec<String>> {
 
 fn parse_header_path(raw: &str, git_prefix: &str) -> Option<String> {
     let without_ts = raw.split('\t').next().unwrap_or(raw).trim();
-    let unquoted = without_ts
+    match without_ts
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(without_ts);
-    normalize_git_path(unquoted, git_prefix)
+    {
+        Some(quoted) => normalize_git_path(&unquote(quoted), git_prefix),
+        None => normalize_git_path(without_ts, git_prefix),
+    }
+}
+
+/// Reverses the C-style quoting git uses for paths with special characters.
+fn unquote(quoted: &str) -> String {
+    let mut bytes = Vec::with_capacity(quoted.len());
+    let mut rest = quoted.bytes().peekable();
+    while let Some(byte) = rest.next() {
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        let Some(escaped) = rest.next() else {
+            break;
+        };
+        bytes.push(match escaped {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            b'0'..=b'7' => {
+                let mut value = u32::from(escaped - b'0');
+                for _ in 0..2 {
+                    if let Some(digit) = rest.next_if(|byte| matches!(byte, b'0'..=b'7')) {
+                        value = value * 8 + u32::from(digit - b'0');
+                    }
+                }
+                value as u8
+            }
+            other => other,
+        });
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn normalize_git_path(raw: &str, git_prefix: &str) -> Option<String> {

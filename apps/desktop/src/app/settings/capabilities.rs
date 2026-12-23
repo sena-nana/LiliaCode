@@ -522,7 +522,7 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<(), DesktopError> {
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let guard = self.harness_read();
         guard.set_active_workspace_root(workspace);
         let mcp_servers = collect_mcp_server_rows(&guard);
@@ -588,7 +588,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
 
         let name = settings.draft_mcp_name().get_untracked();
         let trimmed_name = name.trim();
@@ -923,7 +923,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let parsed_scope = parse_mcp_scope(scope);
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
@@ -996,7 +996,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let parsed_scope = parse_mcp_scope(scope);
         let clear_draft = settings.draft_mcp_editing_name().get_untracked() == name
             && settings.draft_mcp_editing_scope().get_untracked() == scope;
@@ -1083,7 +1083,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         self.harness_read().set_active_workspace_root(workspace);
 
         let id = settings.draft_hook_id().get_untracked();
@@ -1264,7 +1264,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let id = {
             let raw = settings.draft_hook_id().get_untracked();
             let trimmed = raw.trim();
@@ -1411,7 +1411,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let scope = parse_hook_scope(&settings.draft_hook_scope().get_untracked());
         let custom_path = settings.draft_hook_import_path().get_untracked();
         let path = if !custom_path.trim().is_empty() {
@@ -1476,7 +1476,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         self.harness_read().set_active_workspace_root(workspace);
         self.harness_read()
             .set_hook_enabled(parse_hook_scope(scope), id, enabled)?;
@@ -1506,7 +1506,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         self.harness_read().set_active_workspace_root(workspace);
         self.harness_read()
             .remove_hook(parse_hook_scope(scope), id)?;
@@ -1544,7 +1544,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let name = settings.draft_skill_name().get_untracked();
         let trimmed_name = name.trim().to_owned();
         let desc = settings.draft_skill_description().get_untracked();
@@ -1667,7 +1667,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let guard = self.harness_read();
         guard.set_active_workspace_root(workspace);
         let skills = guard.discover_skills_with_report()?.all_skills;
@@ -1707,7 +1707,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let guard = self.harness_read();
         guard.set_active_workspace_root(workspace);
         guard.set_skill_enabled(name, enabled)?;
@@ -1750,7 +1750,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let guard = self.harness_read();
         guard.set_active_workspace_root(workspace);
         let skills = guard.discover_skills_with_report()?.all_skills;
@@ -1814,7 +1814,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let parsed_scope = parse_mcp_scope(scope);
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             self.show_toast(
                 store,
@@ -2015,7 +2015,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
-            let workspace = self.active_workspace_root(store)?;
+            let workspace = self.active_project_root(store)?;
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
@@ -2061,7 +2061,7 @@ impl LiliaDesktopApp {
             });
             return Ok(());
         }
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let guard = self.harness_read();
         guard.set_active_workspace_root(workspace);
         let outcome = guard.connect_mcp_server(&name_trimmed);
@@ -2134,7 +2134,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let target_scope = parse_skill_scope_opt(source).unwrap_or(SkillScope::Global);
         let guard = self.harness_read();
         guard.set_active_workspace_root(workspace);
@@ -2176,7 +2176,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_workspace_root(store)?;
+        let workspace = self.active_project_root(store)?;
         let scope = parse_mcp_scope(&settings.draft_mcp_scope().get_untracked());
         let custom_path = settings.draft_mcp_import_path().get_untracked();
         let path = if !custom_path.trim().is_empty() {

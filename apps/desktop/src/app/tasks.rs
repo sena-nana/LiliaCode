@@ -9,13 +9,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use lilia_harness::HarnessError;
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
-use nana_ui::runtime::view::StorePath;
 use nana_ui_platform::WindowId;
 use nana_ui_platform::host::WindowCommand;
 
 use super::{DesktopError, LiliaDesktopApp};
 use crate::messages::DesktopMessage;
-use crate::store::{ShellStoreStoreFields, WorkbenchStoreStoreFields};
+use crate::store::active_workspace_id;
 
 const MAX_WORKERS: usize = 8;
 /// Leaves workers free for short tasks while transfers and model requests run.
@@ -519,9 +518,12 @@ impl LiliaDesktopApp {
             let wanted = state == LIVE
                 && finished.entry.window == window_id
                 && self.windows.get(&window_id).is_some_and(|session| {
-                    finished.entry.key.project.as_ref().is_none_or(|project| {
-                        session.store.shell().active_project_id().get_untracked() == *project
-                    })
+                    finished
+                        .entry
+                        .key
+                        .project
+                        .as_ref()
+                        .is_none_or(|project| active_workspace_id(session.store) == *project)
                 });
             let mut handled = false;
             match finished.outcome.filter(|_| wanted) {

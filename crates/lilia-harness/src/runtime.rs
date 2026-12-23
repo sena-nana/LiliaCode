@@ -84,6 +84,10 @@ use crate::checkpoint::{
     CheckpointRestorePreview, CheckpointRestoreResult, WorkspaceCheckpointSummary,
 };
 use crate::compact::{ContextCompactionOptions, ContextCompactionReport};
+use crate::conversation_workspace::{
+    PreparedWorkspace, WorkspaceRef, has_worktree, load_workspace, open_worktree,
+    prepare_workspace,
+};
 use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
 use crate::engine::{
     DEFAULT_MAX_WORKSPACE_READ_BYTES, DEFAULT_TURN_TIMEOUT_SECS, LiliaAgentEngine,
@@ -163,6 +167,24 @@ pub enum HarnessError {
     Web(#[from] lilia_plugin_web::WebError),
     #[error("extensions plugin error: {0}")]
     Extensions(#[from] lilia_plugin_extensions::ExtensionsError),
+    #[error(transparent)]
+    Coding(#[from] lilia_plugin_coding::CodingError),
+    #[error("会话已经开始，不能再更改工作位置")]
+    WorkspaceFixed,
+    #[error("无法识别该对话的工作目录，暂时不能继续对话，请升级 LiliaCode 后再试")]
+    WorkspaceUnreadable,
+    #[error("会话没有独立工作树")]
+    NoWorktree,
+    #[error("独立工作树的目录已不存在或不再属于仓库：{0}")]
+    WorktreeMissing(String),
+    #[error("独立工作树中还有未提交或未合入的内容")]
+    WorktreeUnfinished,
+    #[error("独立工作树的内容刚刚发生了变化，请重新确认")]
+    WorktreeChanged,
+    #[error("会话还有独立工作树，请先合入或删除工作树")]
+    WorktreeInUse,
+    #[error("会话正在运行，请先停止")]
+    ConversationRunning,
 }
 
 impl HarnessError {
@@ -321,6 +343,23 @@ impl WorkspaceResolver for TaskWorkspaceResolver {
             if let Some(task_id) = self.resolve_bound_task_session(sid)
                 && let Ok(task) = self.product_store.get_conversation(&task_id)
             {
+                match load_workspace(&self.product_store, &task_id) {
+                    Ok(ConversationWorkspace::ProjectDirectory) => {}
+                    Ok(ConversationWorkspace::Worktree(worktree)) => {
+                        open_worktree(&worktree).map_err(|_| WorkspaceError::Unbound)?;
+                        return WorkspaceSandbox::with_max_read_bytes(
+                            &worktree.directory,
+                            self.max_read_bytes,
+                        );
+                    }
+                    Ok(
+                        ConversationWorkspace::PlannedWorktree { .. }
+                        | ConversationWorkspace::Unreadable,
+                    )
+                    | Err(_) => {
+                        return Err(WorkspaceError::Unbound);
+                    }
+                }
                 if let Ok(project) = self.product_store.get_project(&task.project_id) {
                     let bound = project
                         .git_workspace
@@ -770,6 +809,14 @@ impl LiliaHarnessRuntime {
 
     pub fn product_store(&self) -> &SqliteProductStore {
         &self.product_store
+    }
+
+    pub(crate) fn shared_product_store(&self) -> Arc<SqliteProductStore> {
+        Arc::clone(&self.product_store)
+    }
+
+    pub(crate) fn shared_engine(&self) -> Arc<LiliaAgentEngine> {
+        Arc::clone(&self.engine)
     }
 
     pub fn engine(&self) -> &LiliaAgentEngine {
@@ -1463,6 +1510,7 @@ impl LiliaHarnessRuntime {
             engine: Arc::clone(&self.engine),
             shared_mode: Arc::clone(&self.shared_mode),
             automation_service: Arc::clone(&self.automation_service),
+            home: self.paths.home().to_path_buf(),
         }
     }
 
@@ -1509,6 +1557,7 @@ impl LiliaHarnessRuntime {
         task_id: &ConversationId,
         prompt: &str,
     ) -> Result<AgentRunResult, HarnessError> {
+        self.prepare_conversation_workspace(task_id, prompt)?;
         self.task_bridge().run_task_prompt(task_id, prompt)
     }
 
@@ -1518,6 +1567,7 @@ impl LiliaHarnessRuntime {
         prompt: &str,
         parts: Vec<AgentContentPart>,
     ) -> Result<AgentRunResult, HarnessError> {
+        self.prepare_conversation_workspace(task_id, prompt)?;
         self.task_bridge()
             .run_task_prompt_with_parts(task_id, prompt, parts)
     }
@@ -1526,6 +1576,7 @@ impl LiliaHarnessRuntime {
         &self,
         prepared: &PreparedTaskTurn,
     ) -> Result<AgentRunResult, HarnessError> {
+        self.prepare_conversation_workspace(&prepared.task_id, &prepared.prompt)?;
         self.task_bridge().run_prepared_turn(prepared)
     }
 
@@ -1840,7 +1891,11 @@ impl LiliaHarnessRuntime {
             .set_conversation_workspace(id, workspace, expected)
     }
 
+    /// Fails for a conversation with a worktree, also a missing one; remove that first.
     pub fn delete_task(&self, task_id: &ConversationId) -> Result<(), HarnessError> {
+        if has_worktree(&self.product_store, task_id)? {
+            return Err(HarnessError::WorktreeInUse);
+        }
         self.task_bridge().delete_task(task_id)
     }
 
@@ -2167,380 +2222,380 @@ impl LiliaHarnessRuntime {
 
     pub fn workspace_git_status(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_status(&sandbox)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_diff(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<GitDiffResult, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_diff(&sandbox).map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_diff_staged(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<GitDiffResult, HarnessError> {
-        self.workspace_git_diff_staged_with_limit(project_id, DEFAULT_MAX_DIFF_BYTES)
+        self.workspace_git_diff_staged_with_limit(workspace, DEFAULT_MAX_DIFF_BYTES)
     }
 
     pub fn workspace_git_diff_staged_with_limit(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         max_bytes: usize,
     ) -> Result<GitDiffResult, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_diff_staged(&sandbox, max_bytes)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_diff_unstaged(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<GitDiffResult, HarnessError> {
-        self.workspace_git_diff_unstaged_with_limit(project_id, DEFAULT_MAX_DIFF_BYTES)
+        self.workspace_git_diff_unstaged_with_limit(workspace, DEFAULT_MAX_DIFF_BYTES)
     }
 
     pub fn workspace_git_diff_unstaged_with_limit(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         max_bytes: usize,
     ) -> Result<GitDiffResult, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_diff_unstaged(&sandbox, max_bytes)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_show_commit(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         rev: &str,
         max_bytes: usize,
     ) -> Result<(String, bool), HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_show_commit(&sandbox, rev, max_bytes)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_stage_file(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         path: &str,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_stage_file(&sandbox, path)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_unstage_file(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         path: &str,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_unstage_file(&sandbox, path)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_discard_file(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         path: &str,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_discard_file(&sandbox, path)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_stage_hunk(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         path: &str,
         hunk: &lilia_plugin_coding::ShownHunk,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_stage_hunk(&sandbox, path, hunk)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_unstage_hunk(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         path: &str,
         hunk: &lilia_plugin_coding::ShownHunk,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_unstage_hunk(&sandbox, path, hunk)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_revert_hunk(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         path: &str,
         hunk: &lilia_plugin_coding::ShownHunk,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_revert_hunk(&sandbox, path, hunk)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_commit(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         message: &str,
     ) -> Result<GitCommitResult, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_commit(&sandbox, message)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_stage_all(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_stage_all(&sandbox)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_unstage_all(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_unstage_all(&sandbox)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_list_branches(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<Vec<GitBranchInfo>, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_list_branches(&sandbox)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_checkout_branch(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         branch: &str,
         create: bool,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_checkout_branch(&sandbox, branch, create)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_fetch(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         remote: Option<&str>,
         prune: bool,
     ) -> Result<GitTransferResult, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_fetch(&sandbox, remote, prune)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_pull(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         remote: Option<&str>,
         branch: Option<&str>,
         rebase: bool,
     ) -> Result<GitTransferResult, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_pull(&sandbox, remote, branch, rebase)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_push(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         remote: Option<&str>,
         branch: Option<&str>,
         set_upstream: bool,
     ) -> Result<GitTransferResult, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_push(&sandbox, remote, branch, set_upstream)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_stash_push(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         message: Option<&str>,
         include_untracked: bool,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_stash_push(&sandbox, message, include_untracked)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_stash_pop(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         index: Option<usize>,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_stash_pop(&sandbox, index)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_stash_list(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<Vec<GitStashEntry>, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_stash_list(&sandbox)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_status_detailed(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<GitDetailedStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_status_detailed(&sandbox)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_resolve_conflict(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         path: &str,
         side: GitConflictSide,
     ) -> Result<GitDetailedStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_resolve_conflict(&sandbox, path, side)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_merge_abort(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<GitDetailedStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_merge_abort(&sandbox)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_rebase_continue(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<GitDetailedStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_rebase_continue(&sandbox)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_branch_delete(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         branch: &str,
         force: bool,
     ) -> Result<Vec<GitBranchInfo>, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_branch_delete(&sandbox, branch, force)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_list_remote_branches(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         remote: Option<&str>,
     ) -> Result<Vec<GitRemoteBranchInfo>, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_list_remote_branches(&sandbox, remote)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_list_branch_details(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<Vec<GitBranchDetail>, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_list_branch_details(&sandbox)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_commit_with_options(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         message: &str,
         amend: bool,
     ) -> Result<GitCommitResult, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_commit_with_options(&sandbox, message, amend)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_stash_apply(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         index: Option<usize>,
     ) -> Result<GitStatusSnapshot, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_stash_apply(&sandbox, index)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_stash_drop(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         index: Option<usize>,
     ) -> Result<Vec<GitStashEntry>, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_stash_drop(&sandbox, index)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_stash_show(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         index: Option<usize>,
         max_bytes: usize,
     ) -> Result<GitDiffResult, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_stash_show(&sandbox, index, max_bytes)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_log(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         limit: usize,
         branch: Option<&str>,
     ) -> Result<Vec<GitLogEntry>, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_log(&sandbox, limit, branch)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_worktree_list(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
     ) -> Result<Vec<WorktreeInfo>, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_worktree_list(&sandbox)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
     pub fn workspace_git_worktree_add_under(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         approved_root: &Path,
         worktree_path: &Path,
         branch_name: Option<&str>,
     ) -> Result<GitWorktreeCreated, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_worktree_add_under(
             &sandbox,
             approved_root,
@@ -2552,12 +2607,12 @@ impl LiliaHarnessRuntime {
 
     pub fn workspace_git_worktree_remove_under(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         approved_root: &Path,
         worktree_path: &Path,
         force: bool,
     ) -> Result<(), HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         lilia_plugin_coding::git_worktree_remove_under(
             &sandbox,
             approved_root,
@@ -2569,10 +2624,10 @@ impl LiliaHarnessRuntime {
 
     pub fn workspace_create_dir(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         rel_path: &str,
     ) -> Result<PathBuf, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         sandbox
             .create_dir(rel_path)
             .map_err(|err| HarnessError::Agent(err.to_string()))
@@ -2580,11 +2635,11 @@ impl LiliaHarnessRuntime {
 
     pub fn workspace_rename_path(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         from_rel: &str,
         to_rel: &str,
     ) -> Result<PathBuf, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         sandbox
             .rename_path(from_rel, to_rel)
             .map_err(|err| HarnessError::Agent(err.to_string()))
@@ -2592,11 +2647,11 @@ impl LiliaHarnessRuntime {
 
     pub fn workspace_delete_dir(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         rel_path: &str,
         recursive: bool,
     ) -> Result<(), HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         sandbox
             .delete_dir(rel_path, recursive)
             .map_err(|err| HarnessError::Agent(err.to_string()))
@@ -3419,10 +3474,10 @@ impl LiliaHarnessRuntime {
 
     pub fn notify_project_file_saved(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         rel_path: &str,
     ) -> Result<(), HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         self.engine
             .lsp_manager()
             .notify_document_saved(&sandbox, rel_path)
@@ -3432,10 +3487,10 @@ impl LiliaHarnessRuntime {
 
     pub fn project_lsp_diagnostics(
         &self,
-        project_id: &ProjectId,
+        workspace: impl Into<WorkspaceRef>,
         rel_path: Option<&str>,
     ) -> Result<Vec<LspFileDiagnostics>, HarnessError> {
-        let sandbox = self.project_workspace_sandbox(project_id)?;
+        let sandbox = self.workspace_sandbox(workspace)?;
         self.engine
             .lsp_manager()
             .diagnostics(&sandbox, rel_path)
@@ -3444,13 +3499,6 @@ impl LiliaHarnessRuntime {
 
     pub fn creator_plugin_runtime(&self) -> Arc<CreatorPluginRuntime> {
         self.engine.creator_plugin_runtime()
-    }
-
-    fn project_workspace_sandbox(
-        &self,
-        project_id: &ProjectId,
-    ) -> Result<WorkspaceSandbox, HarnessError> {
-        project_workspace_sandbox_for_store(self.product_store.as_ref(), project_id)
     }
 
     pub fn scope_snapshots(&self) -> Vec<ScopeSnapshot> {
@@ -3590,9 +3638,20 @@ pub struct LiliaTurnExecutor {
     engine: Arc<LiliaAgentEngine>,
     shared_mode: Arc<Mutex<SharedHarnessMode>>,
     automation_service: Arc<AutomationService>,
+    home: PathBuf,
 }
 
 impl LiliaTurnExecutor {
+    /// See [`LiliaHarnessRuntime::prepare_conversation_workspace`]. Sending a message does this as
+    /// well; call it first when the directory is needed before that.
+    pub fn prepare_conversation_workspace(
+        &self,
+        conversation: &ConversationId,
+        prompt: &str,
+    ) -> Result<PreparedWorkspace, HarnessError> {
+        prepare_workspace(&self.product_store, &self.home, conversation, prompt)
+    }
+
     fn task_bridge(&self) -> LiliaTaskBridge<'_> {
         let (profile_id, permission_mode) = self
             .shared_mode
@@ -3681,6 +3740,7 @@ impl LiliaTurnExecutor {
         task_id: &ConversationId,
         prompt: &str,
     ) -> Result<AgentRunResult, HarnessError> {
+        self.prepare_conversation_workspace(task_id, prompt)?;
         self.task_bridge().run_task_prompt(task_id, prompt)
     }
 
@@ -3690,6 +3750,7 @@ impl LiliaTurnExecutor {
         prompt: &str,
         parts: Vec<AgentContentPart>,
     ) -> Result<AgentRunResult, HarnessError> {
+        self.prepare_conversation_workspace(task_id, prompt)?;
         self.task_bridge()
             .run_task_prompt_with_parts(task_id, prompt, parts)
     }
@@ -3698,6 +3759,7 @@ impl LiliaTurnExecutor {
         &self,
         prepared: &PreparedTaskTurn,
     ) -> Result<AgentRunResult, HarnessError> {
+        self.prepare_conversation_workspace(&prepared.task_id, &prepared.prompt)?;
         self.task_bridge().run_prepared_turn(prepared)
     }
 

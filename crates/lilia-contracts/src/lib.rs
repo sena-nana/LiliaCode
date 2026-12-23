@@ -78,7 +78,9 @@ pub use command::{
     ProductEvent, ProductEventSequence, SortDirection,
 };
 pub use context::ChatContextUsage;
-pub use conversation::{ChatConversationReference, ConversationWorkspace, ProductConversation};
+pub use conversation::{
+    ChatConversationReference, ConversationWorkspace, ConversationWorktree, ProductConversation,
+};
 pub use entity::{ProductEntity, ProductEntityKind};
 pub use error::{ConflictKind, ProductError, ProductResult};
 pub use execution::ExecutionPermission;

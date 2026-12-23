@@ -11,13 +11,15 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{SpacingRole, SpacingStep};
 
-use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
+use crate::messages::{
+    DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg, WorkplaceMsg, WorktreeEnd,
+};
 use crate::panels::{nowrap_text, surface_item_card, truncating_text};
 use crate::store::{
     ComposerStoreStoreFields, ContextProviderRowStoreFields, ConversationStoreStoreFields,
     MigrationRunRowStoreFields, PromptLayerRowStoreFields, RemoteDeviceRowStoreFields,
     RuntimeScopeRowStoreFields, RuntimeToolRowStoreFields, SettingsStoreStoreFields,
-    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, mode_label_zh,
+    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, format_bytes, mode_label_zh,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -411,6 +413,56 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
     ));
 
     widget(settings_section_column()).children((host_card, pairing_card, devices_section))
+}
+
+pub(super) fn build_worktrees_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let settings = store.settings();
+    dynamic(
+        move || settings.worktrees().get(),
+        |worktrees| {
+            let title = Some(String::from("会话的独立工作树"));
+            let Some(worktrees) = worktrees else {
+                return settings_group(
+                    title,
+                    vec![group_row_on_line(settings_row("正在计算占用空间…"))],
+                )
+                .into_any();
+            };
+            if worktrees.is_empty() {
+                return settings_group(
+                    title,
+                    vec![group_row_on_line(settings_row("没有会话使用独立工作树"))],
+                )
+                .into_any();
+            }
+            let rows = worktrees
+                .iter()
+                .map(|row| {
+                    let task_id = row.task_id.clone();
+                    let target =
+                        format!("{}{task_id}", target_ids::SETTINGS_WORKTREE_REMOVE_PREFIX);
+                    group_row_on_line(
+                        settings_row(row.title.clone())
+                            .hint(format!("{} · {}", row.branch, format_bytes(row.bytes)))
+                            .control(bind_target_dynamic(
+                                subtle_small_button("删除工作树…").on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            WorkplaceMsg::EndWorktree {
+                                                task_id: task_id.clone(),
+                                                end: WorktreeEnd::Remove,
+                                            },
+                                        ));
+                                    },
+                                ),
+                                target,
+                            )),
+                    )
+                })
+                .collect();
+            settings_group(title, rows).into_any()
+        },
+    )
 }
 
 pub(super) fn build_legacy_import_card(store: Store<WorkbenchStore>) -> impl IntoView {

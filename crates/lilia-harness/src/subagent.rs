@@ -1043,10 +1043,8 @@ impl SubagentManager {
         &self,
         parent_session_id: &str,
     ) -> Option<WorkspaceSandbox> {
-        if let Some(resolver) = &self.workspace_resolver
-            && let Ok(sandbox) = resolver.resolve_workspace(Some(parent_session_id))
-        {
-            return Some(sandbox);
+        if let Some(resolver) = &self.workspace_resolver {
+            return resolver.resolve_workspace(Some(parent_session_id)).ok();
         }
         self.workspace_root
             .as_deref()

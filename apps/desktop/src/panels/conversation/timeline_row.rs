@@ -32,6 +32,7 @@ use super::timeline_primitives::{
     StepHeaderProps, build_rail_row, build_step_header, render_markdown_content, row_action,
     timeline_body_column, title_weight_for_role,
 };
+use super::turn_result::build_turn_result;
 
 /// Widest a user bubble grows before it wraps.
 pub(crate) const BUBBLE_MAX_WIDTH: f32 = 620.0;
@@ -139,7 +140,8 @@ where
     );
 
     let ring_row_id = row.id().get_untracked();
-    widget(
+    let result_row_id = ring_row_id.clone();
+    let entry = widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0))
@@ -160,7 +162,13 @@ where
         let style = stack.node_style_mut();
         *style = style.clone().ring(SemanticColorRole::Accent, ring_width);
     })
-    .children((match_badge, inner))
+    .children((match_badge, inner));
+    widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((entry, build_turn_result(wb, result_row_id)))
 }
 
 fn extract_search_excerpt(markdown: &str, query: &str) -> Option<(String, String, String)> {

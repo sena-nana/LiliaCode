@@ -1,14 +1,16 @@
 mod files;
 mod git;
 mod lsp;
+mod review;
 mod tree_controller;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use lilia_contracts::ConversationWorkspace;
 use lilia_harness::{
     ConversationId, GitConflictSide, GitDiffResult, HarnessError, LiliaHarnessRuntime, Project,
-    ProjectId, ShownHunk, SubagentNode, WorkspaceSandbox, WorkspaceSearchOptions,
+    ShownHunk, SubagentNode, WorkspaceRef, WorkspaceSandbox, WorkspaceSearchOptions,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -19,27 +21,26 @@ use crate::messages::{
     CodingMsg, DesktopMessage, GitRefreshPayload, PendingConfirmAction, ShellMsg,
 };
 use crate::store::{
-    DiffFileRow, FileOutlineRow, FilesStoreStoreFields, GitBranchDetailRow, GitConflictEntryRow,
-    GitLogEntryRow, GitRemoteBranchRow, GitStashEntryRow, GitStatusEntryRow, GitStoreStoreFields,
-    GitWorktreeRow, LspCompletionOptionRow, LspDiagnosticRow, LspLocationRow, OpenFileTab,
-    ShellStoreStoreFields, StashedProjectTabs, SubagentsStoreStoreFields, ToolsStoreStoreFields,
-    WORKSPACE_SEARCH_MAX_FILE_BYTES, WORKSPACE_SEARCH_PAGE_SIZE, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkspaceFileEntryRow, WorkspaceSearchHitRow,
-    diff_file_rows_from_result_with_truncated, extract_subagent_role_from_summary,
-    git_detailed_status_entries_from_snapshot_with_truncated, git_detailed_status_summary_text,
-    parse_unified_diff_to_rows, trajectory_rows_from_view,
+    ChangesStoreStoreFields, DiffFileRow, FileOutlineRow, FilesStoreStoreFields,
+    GitBranchDetailRow, GitConflictEntryRow, GitLogEntryRow, GitRemoteBranchRow, GitStashEntryRow,
+    GitStatusEntryRow, GitStoreStoreFields, GitWorktreeRow, LspCompletionOptionRow,
+    LspDiagnosticRow, LspLocationRow, OpenFileTab, ShellStoreStoreFields, StashedProjectTabs,
+    SubagentsStoreStoreFields, ToolsStoreStoreFields, WORKSPACE_SEARCH_MAX_FILE_BYTES,
+    WORKSPACE_SEARCH_PAGE_SIZE, WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceFileEntryRow,
+    WorkspaceSearchHitRow, diff_file_rows_from_result_with_truncated,
+    extract_subagent_role_from_summary, git_detailed_status_entries_from_snapshot_with_truncated,
+    git_detailed_status_summary_text, parse_unified_diff_to_rows, trajectory_rows_from_view,
 };
 
 use super::file_dialog::FileDialogPurpose;
-use super::{DesktopError, LiliaDesktopApp, has_bound_workspace};
+use super::{DesktopError, LiliaDesktopApp};
+use crate::store::active_workspace_id;
 
 pub(in crate::app) use files::reveal_path_in_system_file_manager;
 pub(super) use files::{
     MAX_WORKSPACE_FILE_ENTRIES, collect_workspace_files, project_workspace_root,
 };
-#[cfg(test)]
-pub(super) use git::Lanes;
-pub(super) use git::{GitTarget, compute_git_refresh_payload};
+pub(super) use git::{GitTarget, Lanes, compute_git_refresh_payload, repository_dir};
 pub(super) use lsp::{
     collect_lsp_diagnostic_rows, compute_file_outline_rows, describe_lsp_status,
     lsp_file_diagnostics_to_rows,
@@ -62,6 +63,58 @@ impl LiliaDesktopApp {
             }
             CodingMsg::RefreshWorkspaceFiles => {
                 self.refresh_workspace_files_with_ctx(window_id, cx, context)
+            }
+            CodingMsg::SetChangeView(view) => self.set_change_view(window_id, cx, context, view),
+            CodingMsg::OpenTurnChanges { turn_id } => {
+                self.open_turn_changes(window_id, cx, &turn_id)
+            }
+            CodingMsg::RefreshConversationChanges => {
+                self.refresh_conversation_changes(window_id, cx, context)
+            }
+            CodingMsg::ConversationChangesLoaded {
+                task_id,
+                view,
+                result,
+                located,
+            } => {
+                self.show_conversation_changes(window_id, &task_id, view, result, &located);
+                cx.flush_reactive()?;
+                Ok(())
+            }
+            CodingMsg::ShowFullChange(path) => self.update_changes(window_id, cx, |store| {
+                store.tools().changes().full_path().set(path)
+            }),
+            CodingMsg::EditReviewComment(comment) => {
+                // Whatever was being written stays as a comment.
+                self.save_review_comment(window_id, cx)?;
+                self.update_changes(window_id, cx, |store| {
+                    let changes = store.tools().changes();
+                    changes.draft_body().set(comment.body.clone());
+                    changes.editing().set(Some(comment));
+                })
+            }
+            CodingMsg::CancelReviewComment => self.update_changes(window_id, cx, |store| {
+                store.tools().changes().editing().set(None)
+            }),
+            CodingMsg::SaveReviewComment => self.save_review_comment(window_id, cx),
+            CodingMsg::DeleteReviewComment(id) => self.delete_review_comment(window_id, cx, &id),
+            CodingMsg::SendReviewComments => self.send_review_comments(window_id, cx, context),
+            CodingMsg::ToggleConversationCommit => self.update_changes(window_id, cx, |store| {
+                let changes = store.tools().changes();
+                let open = !changes.commit_open().get_untracked();
+                changes.commit_excluded().set(Default::default());
+                changes.commit_open().set(open);
+            }),
+            CodingMsg::ToggleCommitFile(path) => self.update_changes(window_id, cx, |store| {
+                let changes = store.tools().changes();
+                let mut excluded = changes.commit_excluded().get_untracked();
+                if !excluded.remove(&path) {
+                    excluded.insert(path);
+                }
+                changes.commit_excluded().set(excluded);
+            }),
+            CodingMsg::CommitConversationFiles => {
+                self.commit_conversation_files(window_id, cx, context)
             }
             CodingMsg::RefreshDiff => self.refresh_diff_with_ctx(window_id, cx, context),
             CodingMsg::MarkWorkspaceFileDirty => self.mark_workspace_file_dirty(window_id, cx),
@@ -112,7 +165,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     store.tools().git().untracked_preview_path().set(rel_path);
                     store.tools().git().untracked_preview_lines().set(lines);
                     store
@@ -181,7 +234,7 @@ impl LiliaDesktopApp {
                             .draft_new_dir_path()
                             .set(String::new());
                         store.tools().files().new_dir_form_open().set(false);
-                        if store.shell().active_project_id().get_untracked() == project_id {
+                        if active_workspace_id(store) == project_id {
                             let changed = affected_dirs_for_paths(&[rel_path.as_str()]);
                             self.invalidate_workspace_tree_dirs(
                                 window_id,
@@ -241,7 +294,7 @@ impl LiliaDesktopApp {
                             .rename_path_target()
                             .set(String::new());
                         store.tools().files().draft_rename_path().set(String::new());
-                        if store.shell().active_project_id().get_untracked() == project_id {
+                        if active_workspace_id(store) == project_id {
                             Self::update_paths_after_rename(store, &from_rel, &to_rel, is_dir);
                             if is_dir {
                                 self.prune_workspace_tree_prefix(window_id, &from_rel);
@@ -284,7 +337,7 @@ impl LiliaDesktopApp {
                 let store = session.store;
                 match result {
                     Ok(()) => {
-                        if store.shell().active_project_id().get_untracked() == project_id {
+                        if active_workspace_id(store) == project_id {
                             Self::clear_paths_under_deleted_dir(store, &rel_path);
                             self.prune_workspace_tree_prefix(window_id, &rel_path);
                             let changed = affected_dirs_for_paths(&[rel_path.as_str()]);
@@ -381,7 +434,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 }
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     let truncated = files.len() >= MAX_WORKSPACE_FILE_ENTRIES;
                     if store
                         .tools()
@@ -445,7 +498,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     let (mtime_nanos, content_hash) =
                         self.read_workspace_file_mtime_and_hash(store, &rel_path);
                     let mut tabs = store.tools().files().open_files().get_untracked();
@@ -529,7 +582,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     Self::sync_active_tab_into_open_files(store);
                     let (mtime_nanos, content_hash) =
                         self.read_workspace_file_mtime_and_hash(store, &rel_path);
@@ -643,7 +696,7 @@ impl LiliaDesktopApp {
                 let store = session.store;
                 match result {
                     Ok(()) => {
-                        if store.shell().active_project_id().get_untracked() == project_id {
+                        if active_workspace_id(store) == project_id {
                             let (mtime_nanos, content_hash) =
                                 self.read_workspace_file_mtime_and_hash(store, &rel_path);
                             let mut tabs = store.tools().files().open_files().get_untracked();
@@ -708,7 +761,7 @@ impl LiliaDesktopApp {
                             .draft_new_file_path()
                             .set(String::new());
                         store.tools().files().new_file_form_open().set(false);
-                        if store.shell().active_project_id().get_untracked() == project_id {
+                        if active_workspace_id(store) == project_id {
                             let changed = affected_dirs_for_paths(&[rel_path.as_str()]);
                             self.invalidate_workspace_tree_dirs(
                                 window_id,
@@ -747,7 +800,7 @@ impl LiliaDesktopApp {
                 let store = session.store;
                 match result {
                     Ok(()) => {
-                        if store.shell().active_project_id().get_untracked() == project_id {
+                        if active_workspace_id(store) == project_id {
                             Self::remove_tab_from_open_files(store, &rel_path);
                             let changed = affected_dirs_for_paths(&[rel_path.as_str()]);
                             self.invalidate_workspace_tree_dirs(
@@ -780,7 +833,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     match result {
                         Ok(payload) => Self::apply_git_payload(store, *payload),
                         Err(err) => Self::clear_git_state(store, err),
@@ -800,7 +853,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     match git {
                         Ok(payload) => {
                             if toast_tone == "success"
@@ -854,7 +907,8 @@ impl LiliaDesktopApp {
                     draft.set(String::new());
                 }
                 store.tools().git().git_commit_amend().set(false);
-                if store.shell().active_project_id().get_untracked() == project_id {
+                store.tools().changes().commit_open().set(false);
+                if active_workspace_id(store) == project_id {
                     match git {
                         Ok(payload) => Self::apply_git_payload(store, *payload),
                         Err(err) => Self::clear_git_state(store, err),
@@ -863,7 +917,7 @@ impl LiliaDesktopApp {
                 self.show_toast(store, toast_tone, toast_msg);
                 cx.flush_reactive()?;
                 self.sync_window_toast(window_id, cx)?;
-                Ok(())
+                self.refresh_conversation_changes(window_id, cx, context)
             }
             CodingMsg::SetFilesSidebarMode(mode) => {
                 if let Some(session) = self.windows.get(&window_id) {
@@ -986,7 +1040,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     match result {
                         Ok(rows) => store.tools().git().git_stashes().set(rows),
                         Err(err) => {
@@ -1003,7 +1057,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     match result {
                         Ok(rows) => store.tools().git().git_log_entries().set(rows),
                         Err(err) => {
@@ -1020,7 +1074,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     match result {
                         Ok(rows) => store.tools().git().git_worktrees().set(rows),
                         Err(err) => {
@@ -1361,7 +1415,7 @@ impl LiliaDesktopApp {
             } => {
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;
-                    if store.shell().active_project_id().get_untracked() == project_id
+                    if active_workspace_id(store) == project_id
                         && store.tools().files().selected_file_path().get_untracked() == path
                     {
                         store.tools().files().lsp_completions_path().set(path);
@@ -1406,7 +1460,7 @@ impl LiliaDesktopApp {
             } => {
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;
-                    if store.shell().active_project_id().get_untracked() == project_id {
+                    if active_workspace_id(store) == project_id {
                         store.tools().git().diff_files().set(files);
                         store.tools().git().git_diff_truncated().set(truncated);
                         store.tools().git().staged_diff_files().set(staged_files);
@@ -1433,7 +1487,7 @@ impl LiliaDesktopApp {
             } => {
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;
-                    if store.shell().active_project_id().get_untracked() == project_id {
+                    if active_workspace_id(store) == project_id {
                         if let Some(err) = error {
                             self.show_toast(store, "warning", format!("读取提交详情失败：{err}"));
                         } else {
@@ -1602,7 +1656,7 @@ impl LiliaDesktopApp {
             } => {
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;
-                    if store.shell().active_project_id().get_untracked() == project_id {
+                    if active_workspace_id(store) == project_id {
                         store.tools().files().lsp_status_label().set(status_label);
                         if let Some(rows) = diagnostics
                             && store.tools().files().lsp_diagnostics().get_untracked() != rows
@@ -1667,7 +1721,7 @@ impl LiliaDesktopApp {
                 };
                 let store = session.store;
                 store.tools().git().git_commit_generating().set(false);
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     match result {
                         Ok(msg) => {
                             store.tools().git().draft_commit_message().set(msg);
@@ -1718,7 +1772,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     if let Some(err) = error {
                         self.show_toast(store, "error", err);
                         self.sync_window_toast(window_id, cx)?;
@@ -1746,7 +1800,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     match git {
                         Ok(payload) => Self::apply_git_payload(store, *payload),
                         Err(err) => Self::clear_git_state(store, err),
@@ -1782,7 +1836,7 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if store.shell().active_project_id().get_untracked() == project_id {
+                if active_workspace_id(store) == project_id {
                     match git {
                         Ok(payload) => Self::apply_git_payload(store, *payload),
                         Err(err) => Self::clear_git_state(store, err),
@@ -1887,19 +1941,21 @@ impl LiliaDesktopApp {
         }
     }
 
+    /// The directory the window shows: the worktree of the active conversation, or the project's.
     pub(in crate::app) fn active_workspace_root(
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<Option<PathBuf>, DesktopError> {
-        let active_project_id = store.shell().active_project_id().get_untracked();
-        if active_project_id.is_empty() {
-            return Ok(None);
-        }
-        let projects = self.harness_read().list_projects()?;
-        Ok(projects
-            .iter()
-            .find(|project| project.id.as_str() == active_project_id)
-            .and_then(project_workspace_root))
+        workspace_root(&self.harness_read(), &active_workspace_id(store))
+    }
+
+    /// The directory of the active project, which its settings and MCP servers belong to.
+    pub(in crate::app) fn active_project_root(
+        &self,
+        store: Store<WorkbenchStore>,
+    ) -> Result<Option<PathBuf>, DesktopError> {
+        let project = store.shell().active_project_id().get_untracked();
+        workspace_root(&self.harness_read(), &project)
     }
 
     pub(in crate::app) fn sync_subagents_live_state_from_store(
@@ -2162,4 +2218,28 @@ impl LiliaDesktopApp {
             },
         )
     }
+}
+
+/// `None` when nothing is shown or the project is not bound to a directory. A missing worktree is
+/// still named, so that nothing falls back to the project directory.
+pub(in crate::app) fn workspace_root(
+    harness: &LiliaHarnessRuntime,
+    workspace_id: &str,
+) -> Result<Option<PathBuf>, DesktopError> {
+    if workspace_id.is_empty() {
+        return Ok(None);
+    }
+    Ok(match WorkspaceRef::parse(workspace_id)? {
+        WorkspaceRef::Conversation(conversation) => {
+            match harness.conversation_workspace(&conversation)? {
+                ConversationWorkspace::Worktree(worktree) => Some(worktree.directory.into()),
+                _ => None,
+            }
+        }
+        WorkspaceRef::Project(id) => harness
+            .list_projects()?
+            .iter()
+            .find(|project| project.id == id)
+            .and_then(project_workspace_root),
+    })
 }

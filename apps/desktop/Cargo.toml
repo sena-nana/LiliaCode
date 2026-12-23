@@ -41,6 +41,8 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 keyring-core = { workspace = true }
+mutsuki-agent-adapter-api = { workspace = true }
+mutsuki-agent-contracts = { workspace = true }
 nana-ui-devtools = { workspace = true }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }

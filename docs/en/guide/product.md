@@ -1,8 +1,14 @@
 # Product Positioning
 
-LiliaCode is the software engineering workbench in the Lilia family. It does not wrap official agent CLIs into a chat window. Instead, it organizes projects, **tasks**, permissions, and process state on top of the **Lilia product protocol implemented by Mutsuki AgentKit**.
+LiliaCode is a local workbench for one developer running several agents on their projects: hand over work, let it progress in parallel, review the results, and merge the code. It is for individual developers and does not provide multi-person collaboration.
 
-Users work with manageable **tasks**, not traditional chat sessions. Agent execution details, pending interactions, and key context are saved as local task state; AgentKit sessions stay invisible and attach only through product bindings. This underpins task trees, automatic orchestration, and multi-agent collaboration.
+LiliaCode does not wrap official agent CLIs into a chat window. It organizes projects, conversations, tasks, permissions, and execution on top of the **Lilia product protocol implemented by Mutsuki AgentKit**.
+
+- A **conversation** is a dialogue with an agent and the everyday entry point.
+- A **task** is something to get done, with a status the user controls. It can have no conversation or several.
+- A **milestone** groups tasks under one goal and date.
+
+Separating tasks from conversations, milestones, and the review flow are in progress. See [feature status](features.md) for what works today and the [v1.0 product plan](../../design/v1-product-plan.md) (Chinese) for scope and order.
 
 ## The Lilia Family
 
@@ -26,12 +32,12 @@ See [Provider · Model · Lilia Protocol](../../design/lilia-agent-interface.md)
 
 | Capability | Description |
 | --- | --- |
-| Task as primary object | Manage conversations as tasks; sessions are an implementation detail, not the user work model. |
+| Conversation first | Hand over and advance work in conversations; tasks and milestones plan it, and a quick question needs no task. |
 | Local engineering state | Record projects, tasks, todos, process details, and key interactions for recovery. |
 | Observable process | Show reasoning, tool calls, commands, file changes, and replies in a timeline. |
 | Non-interruptive interaction | Move permission requests, plan confirmations, and agent questions into a pending area. |
-| Collaboration-ready structure | Shared shape for task trees, dependencies, orchestration, and helper agents. |
+| Review to finish | See the changes of each conversation, ask for revisions, then commit or merge (in progress for v1.0). |
 
 ## Storage Boundary
 
-LiliaCode owns its recoverable **task structure** and local task timeline as the primary working model. AgentKit sessions/checkpoints follow Mutsuki semantics; the product only stores bindings such as `AgentSessionBinding`. Product SQLite does not copy official CLI history formats and no longer ships Claude/Codex history importers.
+LiliaCode owns its projects, conversations, tasks, and local timeline. AgentKit sessions/checkpoints follow Mutsuki semantics; the product only stores bindings such as `AgentSessionBinding`. Product SQLite does not copy official CLI history formats and no longer ships Claude/Codex history importers.

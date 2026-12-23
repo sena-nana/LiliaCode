@@ -80,7 +80,27 @@ pub const WORKSPACE_SETTINGS_CANCEL: &str = "lilia.dialog.workspace-settings.can
 pub const STATUS_PROJECT_PICKER: &str = "lilia.status-bar.project-picker";
 pub const STATUS_PROJECT_ITEM_PREFIX: &str = "lilia.status-bar.project.";
 pub const STATUS_PROJECT_OPEN: &str = "lilia.status-bar.project-open";
-pub const STATUS_BRANCH_BUTTON: &str = "lilia.status-bar.branch";
+pub const STATUS_WORKPLACE: &str = "lilia.status.workplace";
+pub const WORKPLACE_DIRECTORY: &str = "lilia.workplace.directory";
+pub const WORKPLACE_WORKTREE: &str = "lilia.workplace.worktree";
+pub const WORKPLACE_SHOW_CHANGES: &str = "lilia.workplace.show-changes";
+pub const WORKPLACE_MERGE: &str = "lilia.workplace.merge";
+pub const WORKPLACE_REMOVE_WORKTREE: &str = "lilia.workplace.remove-worktree";
+pub const WORKPLACE_PLANNED: &str = "lilia.workplace.planned";
+pub const WORKPLACE_BRANCH: &str = "lilia.workplace.branch";
+pub const PARALLEL_USE_WORKTREE: &str = "lilia.parallel.use-worktree";
+pub const PARALLEL_USE_DIRECTORY: &str = "lilia.parallel.use-directory";
+pub const PARALLEL_WAIT: &str = "lilia.parallel.wait";
+pub const MERGE_DIALOG: &str = "lilia.merge.dialog";
+pub const MERGE_TARGET_BASE: &str = "lilia.merge.target.base";
+pub const MERGE_TARGET_PULL_REQUEST: &str = "lilia.merge.target.pull-request";
+pub const MERGE_TARGET_PUSH: &str = "lilia.merge.target.push";
+pub const MERGE_PULL_REQUEST_TITLE: &str = "lilia.merge.pull-request-title";
+pub const MERGE_REMOVE_WORKTREE: &str = "lilia.merge.remove-worktree";
+pub const MERGE_COMMIT_FIRST: &str = "lilia.merge.commit-first";
+pub const MERGE_RESOLVE_CONFLICTS: &str = "lilia.merge.resolve-conflicts";
+pub const MERGE_CANCEL: &str = "lilia.merge.cancel";
+pub const MERGE_CONFIRM: &str = "lilia.merge.confirm";
 pub const STATUS_CONTEXT_RING: &str = "lilia.status-bar.context-ring";
 
 pub const COMPOSER_INPUT: &str = "lilia.task-session.composer.input";
@@ -153,6 +173,9 @@ pub const TIMELINE_RETRY_PREFIX: &str = "lilia.timeline.retry.";
 pub const TIMELINE_REGENERATE_PREFIX: &str = "lilia.timeline.regenerate.";
 pub const TIMELINE_FORK_PREFIX: &str = "lilia.timeline.fork.";
 pub const TIMELINE_RESTORE_CHECKPOINT_PREFIX: &str = "lilia.timeline.restore-checkpoint.";
+pub const TURN_RESULT_PREFIX: &str = "lilia.turn-result.card.";
+pub const TURN_RESULT_CHANGES_PREFIX: &str = "lilia.turn-result.changes.";
+pub const TURN_RESULT_UNDO_PREFIX: &str = "lilia.turn-result.undo.";
 pub const PLAN_FEEDBACK_PREFIX: &str = "lilia.plan.feedback.";
 pub const PLAN_CANCEL_PREFIX: &str = "lilia.plan.cancel.";
 pub const PLAN_REVISE_PREFIX: &str = "lilia.plan.revise.";
@@ -167,6 +190,18 @@ pub const INSPECTOR_TOGGLE: &str = "lilia.task-session.inspector.toggle";
 pub const INSPECTOR_CLOSE: &str = "lilia.task-session.inspector.close";
 
 pub const DIFF_REFRESH: &str = "lilia.diff.refresh";
+pub const DIFF_SCOPE_CONVERSATION: &str = "lilia.diff.scope.conversation";
+pub const DIFF_SCOPE_LAST_TURN: &str = "lilia.diff.scope.last-turn";
+pub const DIFF_SCOPE_REPOSITORY: &str = "lilia.diff.scope.repository";
+pub const DIFF_CHANGE_PREFIX: &str = "lilia.diff.change.";
+pub const DIFF_CHANGE_FULL: &str = "lilia.diff.change.full";
+pub const DIFF_COMMENT_INPUT: &str = "lilia.diff.comment.input";
+pub const DIFF_COMMENT_SAVE: &str = "lilia.diff.comment.save";
+pub const DIFF_COMMENT_CANCEL: &str = "lilia.diff.comment.cancel";
+pub const DIFF_COMMENT_EDIT_PREFIX: &str = "lilia.diff.comment.edit.";
+pub const DIFF_COMMENT_DELETE_PREFIX: &str = "lilia.diff.comment.delete.";
+pub const DIFF_COMMENTS_SEND: &str = "lilia.diff.comments.send";
+pub const DIFF_CHANGES_COMMIT_TOGGLE: &str = "lilia.diff.changes.commit";
 pub const DIFF_VIEW_UNSTAGED: &str = "lilia.diff.view.unstaged";
 pub const DIFF_VIEW_STAGED: &str = "lilia.diff.view.staged";
 pub const DIFF_COMMIT_INPUT: &str = "lilia.diff.commit.input";
@@ -463,6 +498,8 @@ pub const SETTINGS_ADVANCED_SUBTAB_PROFILES: &str = "lilia.settings.advanced.pro
 pub const SETTINGS_ADVANCED_SUBTAB_HOOKS: &str = "lilia.settings.advanced.hooks";
 pub const SETTINGS_ADVANCED_SUBTAB_EXTENSIONS: &str = "lilia.settings.advanced.extensions";
 pub const SETTINGS_ADVANCED_SUBTAB_TELEMETRY: &str = "lilia.settings.advanced.telemetry";
+pub const SETTINGS_ADVANCED_SUBTAB_WORKTREES: &str = "lilia.settings.advanced.worktrees";
+pub const SETTINGS_WORKTREE_REMOVE_PREFIX: &str = "lilia.settings.worktree-remove.";
 pub const SETTINGS_ADVANCED_SUBTAB_DATA_IMPORT: &str = "lilia.settings.advanced.data-import";
 pub const SETTINGS_PROVIDER_LABEL: &str = "lilia.settings.provider.label";
 pub const SETTINGS_PROVIDER_ADVANCED_TOGGLE: &str = "lilia.settings.provider.advanced-toggle";
@@ -963,6 +1000,18 @@ pub fn timeline_fork_target_id(row_id: &str) -> String {
 
 pub fn timeline_restore_checkpoint_target_id(row_id: &str) -> String {
     format!("{TIMELINE_RESTORE_CHECKPOINT_PREFIX}{row_id}")
+}
+
+pub fn turn_result_target_id(turn_id: &str) -> String {
+    format!("{TURN_RESULT_PREFIX}{turn_id}")
+}
+
+pub fn turn_result_changes_target_id(turn_id: &str) -> String {
+    format!("{TURN_RESULT_CHANGES_PREFIX}{turn_id}")
+}
+
+pub fn turn_result_undo_target_id(turn_id: &str) -> String {
+    format!("{TURN_RESULT_UNDO_PREFIX}{turn_id}")
 }
 
 pub fn plan_feedback_target_id(interaction_id: &str) -> String {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::active_workspace_id;
 
 impl LiliaDesktopApp {
     pub fn pty_spawn_tab(
@@ -70,7 +71,7 @@ impl LiliaDesktopApp {
         let store = session.store;
         self.ensure_available_shells_loaded(store);
         let project_key = {
-            let pid = store.shell().active_project_id().get_untracked();
+            let pid = active_workspace_id(store);
             if pid.trim().is_empty() {
                 String::from("__default__")
             } else {
@@ -92,10 +93,54 @@ impl LiliaDesktopApp {
             .terminal()
             .pty_auto_spawned_for_project()
             .set(project_key);
-        if store.tools().terminal().pty_tabs().is_empty() {
-            let _ = self.pty_spawn_tab_with_shell(window_id, cx, context, None)?;
-        } else {
+        let tabs = store.tools().terminal().pty_tabs().get_untracked();
+        let Some(root) = self
+            .active_workspace_root(store)?
+            .filter(|dir| dir.is_dir())
+        else {
+            if tabs.is_empty() {
+                self.pty_spawn_tab_with_shell(window_id, cx, context, None)?;
+            }
             cx.flush_reactive()?;
+            return Ok(());
+        };
+        let root = root.canonicalize().unwrap_or(root);
+        let here = |tab: &PtyTabRow| {
+            tab.alive
+                && std::path::Path::new(&tab.cwd)
+                    .canonicalize()
+                    .is_ok_and(|cwd| cwd == root)
+        };
+        let active = store.tools().terminal().active_pty_id().get_untracked();
+        let at_root: Vec<&PtyTabRow> = tabs.iter().filter(|tab| here(tab)).collect();
+        if at_root.iter().any(|tab| tab.session_id == active) {
+            cx.flush_reactive()?;
+        } else if let Some(tab) = at_root.first() {
+            self.pty_select_tab(window_id, cx, &tab.session_id)?;
+        } else {
+            self.pty_spawn_tab_with_shell(window_id, cx, context, None)?;
+        }
+        Ok(())
+    }
+
+    /// Keeps an open terminal in the directory the window shows.
+    pub(in crate::app) fn terminal_follows_workspace(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let open = self.windows.get(&window_id).is_some_and(|session| {
+            let store = session.store;
+            store
+                .tools()
+                .terminal()
+                .right_terminal_dock_open()
+                .get_untracked()
+                || store.shell().active_tab().get_untracked() == WorkbenchTab::Terminal
+        });
+        if open {
+            self.pty_auto_spawn_if_needed(window_id, cx, context)?;
         }
         Ok(())
     }

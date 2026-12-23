@@ -1,8 +1,15 @@
+mod desk;
+mod git_entries;
 mod m8_m10;
 mod persisted_json;
+mod review;
 mod session;
 mod snapshots;
+#[path = "../../../../crates/lilia-harness/tests/support/mod.rs"]
+mod support;
+mod turn_result;
 mod workbench;
+mod workplace;
 
 use lilia_contracts::{TerminalCellColor, TerminalGridCell, TerminalGridSnapshot};
 use lilia_harness::{AgentMessage, LiliaMode, LiliaTrajectoryView, PermissionRequest};

@@ -384,6 +384,8 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     .children((
         super::session_strip::build_todo_strip(store),
         build_queued_prompts_strip(store),
+        super::workplace::build_planned_worktree_strip(store),
+        super::workplace::build_parallel_card(store),
         card,
         build_composer_footer_bar(store, picker_controls.into_any()),
     ))

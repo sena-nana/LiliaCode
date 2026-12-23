@@ -949,7 +949,7 @@ mod tests {
 
     use super::*;
     use crate::WriterRole;
-    use lilia_contracts::{AgentSessionRef, GitWorkspaceRef, ProjectAssetId};
+    use lilia_contracts::{AgentSessionRef, ConversationWorktree, GitWorkspaceRef, ProjectAssetId};
 
     fn conversation(store: &SqliteProductStore, id: &str) -> ProductConversation {
         let project = store.ensure_default_workspace_project(None).unwrap();
@@ -1037,12 +1037,14 @@ mod tests {
             archived: true,
             labels: vec!["product-core".into()],
             forked_from: Some(ConversationId::new("c0").unwrap()),
-            workspace: ConversationWorkspace::Worktree {
+            workspace: ConversationWorkspace::Worktree(ConversationWorktree {
                 path: "/tmp/wt".into(),
+                directory: "/tmp/wt".into(),
+                project_directory: "/project".into(),
                 branch: "topic".into(),
                 base_branch: "main".into(),
                 base_commit: "abc".into(),
-            },
+            }),
             interrupted_at: Some(42),
             legacy_source: Some("codex".into()),
             created_at: 1,
@@ -1077,12 +1079,14 @@ mod tests {
     fn the_workspace_changes_only_from_the_expected_revision_and_never_falls_back() {
         let store = SqliteProductStore::open_in_memory().unwrap();
         let (moved, other) = (conversation(&store, "moved"), conversation(&store, "other"));
-        let worktree = ConversationWorkspace::Worktree {
+        let worktree = ConversationWorkspace::Worktree(ConversationWorktree {
             path: "/tmp/wt".into(),
+            directory: "/tmp/wt".into(),
+            project_directory: "/project".into(),
             branch: "topic".into(),
             base_branch: "main".into(),
             base_commit: "abc".into(),
-        };
+        });
         let first = ExpectedRevision::from(moved.revision);
 
         let changed = store

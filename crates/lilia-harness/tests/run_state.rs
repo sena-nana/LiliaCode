@@ -3,7 +3,7 @@ mod support;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 
-use lilia_contracts::{ConversationWorkspace, ExpectedRevision};
+use lilia_contracts::{ConversationWorkspace, ConversationWorktree, ExpectedRevision};
 use lilia_harness::{
     AgentRunStatus, ConversationId, ConversationRunState, LiliaHarnessOptions, LiliaHarnessRuntime,
     LiliaHomeReader, LiliaMode, PermissionDecision, PermissionDecisionKind, ProductConversation,
@@ -342,11 +342,18 @@ fn a_conversation_changes_its_workspace_only_before_the_first_message() {
     let workspace = tempfile::tempdir().unwrap();
     let adapter = ScriptedAdapter::new(vec![text("hello")]);
     let runtime = open(home.path(), workspace.path(), &adapter);
-    let worktree = |branch: &str| ConversationWorkspace::Worktree {
-        path: "/work/tree".into(),
-        branch: branch.into(),
-        base_branch: "main".into(),
-        base_commit: "0123abc".into(),
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tree.path().join(".git")).unwrap();
+    let directory = tree.path().display().to_string();
+    let worktree = |branch: &str| {
+        ConversationWorkspace::Worktree(ConversationWorktree {
+            path: directory.clone(),
+            directory: directory.clone(),
+            project_directory: "/project".into(),
+            branch: branch.into(),
+            base_branch: "main".into(),
+            base_commit: "0123abc".into(),
+        })
     };
     let created = runtime.create_task(None, "Chat").unwrap();
     // Opening it creates a session, which is not a message.

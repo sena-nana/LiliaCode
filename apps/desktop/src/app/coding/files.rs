@@ -66,7 +66,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let trimmed = rel_path.trim().replace('\\', "/");
         if trimmed.is_empty() {
             Self::clear_selected_file_fields(store);
@@ -288,9 +288,9 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<(), DesktopError> {
-        let projects = self.harness_read().list_projects()?;
-        let active_project_id = store.shell().active_project_id().get_untracked();
-        self.sync_workspace_files_with_projects(store, &projects, &active_project_id);
+        let workspace_id = active_workspace_id(store);
+        let root = self.active_workspace_root(store)?;
+        self.sync_workspace_files(store, &workspace_id, root);
         Ok(())
     }
 
@@ -372,18 +372,14 @@ impl LiliaDesktopApp {
         }
     }
 
-    pub(in crate::app) fn sync_workspace_files_with_projects(
+    fn sync_workspace_files(
         &self,
         store: Store<WorkbenchStore>,
-        projects: &[Project],
         active_project_id: &str,
+        root: Option<PathBuf>,
     ) {
         Self::sync_open_files_project_tabs(store, active_project_id);
 
-        let root = projects
-            .iter()
-            .find(|project| project.id.as_str() == active_project_id)
-            .and_then(project_workspace_root);
         let needs_root_sync = store.tools().files().workspace_tree().with(|snap| {
             snap.project_id != active_project_id || !snap.dir_children.contains_key("")
         });
@@ -520,7 +516,7 @@ impl LiliaDesktopApp {
             .files()
             .selected_file_content()
             .get_untracked();
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         let expected_hash = store
             .tools()
             .files()
@@ -627,12 +623,12 @@ impl LiliaDesktopApp {
             .files()
             .selected_file_disk_conflict()
             .set(false);
-        if let Ok(project_id) = ProjectId::new(&active_project) {
+        if let Ok(project_id) = WorkspaceRef::parse(&active_project) {
             let _ = self
                 .harness_read()
                 .notify_project_file_saved(&project_id, &rel_path);
         }
-        let _ = self.sync_git_passive(store, &active_project);
+        let _ = self.sync_git_passive(store);
         let msg = format!("已保存文件：{rel_path}");
         self.show_toast(store, "success", msg);
         cx.flush_reactive()?;
@@ -789,7 +785,7 @@ impl LiliaDesktopApp {
                 "请输入合法的工作区相对目录路径",
             ))));
         }
-        let project_id = self.active_project_id_parsed(store)?;
+        let project_id = self.active_workspace_ref(store)?;
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
@@ -800,7 +796,7 @@ impl LiliaDesktopApp {
                 };
                 dispatch_ctx.dispatch(
                     CodingMsg::WorkspaceDirCreated {
-                        project_id: project_id.as_str().to_owned(),
+                        project_id: project_id.key(),
                         rel_path,
                         result,
                     }
@@ -825,7 +821,7 @@ impl LiliaDesktopApp {
             .set(rel_path.clone());
         let changed = affected_dirs_for_paths(&[rel_path.as_str()]);
         self.invalidate_workspace_tree_dirs(window_id, cx, None, Some(changed), true)?;
-        let _ = self.sync_git_passive(store, project_id.as_str());
+        let _ = self.sync_git_passive(store);
         self.show_toast(store, "success", format!("已新建文件夹：{rel_path}"));
         cx.flush_reactive()?;
         Ok(())
@@ -890,7 +886,7 @@ impl LiliaDesktopApp {
                         .is_some_and(|e| e.is_dir)
                 })
             });
-        let project_id = self.active_project_id_parsed(store)?;
+        let project_id = self.active_workspace_ref(store)?;
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
@@ -901,7 +897,7 @@ impl LiliaDesktopApp {
                 };
                 dispatch_ctx.dispatch(
                     CodingMsg::WorkspacePathRenamed {
-                        project_id: project_id.as_str().to_owned(),
+                        project_id: project_id.key(),
                         from_rel,
                         to_rel,
                         is_dir,
@@ -927,7 +923,7 @@ impl LiliaDesktopApp {
         }
         let changed = affected_dirs_for_paths(&[from_rel.as_str(), to_rel.as_str()]);
         self.invalidate_workspace_tree_dirs(window_id, cx, None, Some(changed), true)?;
-        let _ = self.sync_git_passive(store, project_id.as_str());
+        let _ = self.sync_git_passive(store);
         self.show_toast(store, "success", format!("已重命名：{from_rel} → {to_rel}"));
         cx.flush_reactive()?;
         Ok(())
@@ -947,7 +943,7 @@ impl LiliaDesktopApp {
         if trimmed.is_empty() {
             return Ok(());
         }
-        let project_id = self.active_project_id_parsed(store)?;
+        let project_id = self.active_workspace_ref(store)?;
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
@@ -958,7 +954,7 @@ impl LiliaDesktopApp {
                 };
                 dispatch_ctx.dispatch(
                     CodingMsg::WorkspaceDirDeleted {
-                        project_id: project_id.as_str().to_owned(),
+                        project_id: project_id.key(),
                         rel_path: trimmed,
                         result,
                     }
@@ -974,7 +970,7 @@ impl LiliaDesktopApp {
         self.prune_workspace_tree_prefix(window_id, &trimmed);
         let changed = affected_dirs_for_paths(&[trimmed.as_str()]);
         self.invalidate_workspace_tree_dirs(window_id, cx, None, Some(changed), true)?;
-        let _ = self.sync_git_passive(store, project_id.as_str());
+        let _ = self.sync_git_passive(store);
         self.show_toast(store, "info", format!("已删除文件夹：{trimmed}"));
         cx.flush_reactive()?;
         Ok(())
@@ -1108,7 +1104,7 @@ impl LiliaDesktopApp {
                 "请先打开一个本地项目工作区",
             ))));
         };
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
                 let result = match WorkspaceSandbox::new(&root) {
@@ -1161,7 +1157,7 @@ impl LiliaDesktopApp {
         store.tools().files().new_file_form_open().set(false);
         let changed = affected_dirs_for_paths(&[rel_path.as_str()]);
         self.invalidate_workspace_tree_dirs(window_id, cx, None, Some(changed), true)?;
-        let _ = self.sync_git_passive(store, &active_project);
+        let _ = self.sync_git_passive(store);
         self.select_workspace_file(window_id, cx, &rel_path)?;
         if let Some(session) = self.windows.get(&window_id) {
             let store = session.store;
@@ -1190,7 +1186,7 @@ impl LiliaDesktopApp {
                 "未绑定项目工作区",
             ))));
         };
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             std::thread::spawn(move || {
                 let result = match WorkspaceSandbox::new(&root)
@@ -1244,7 +1240,7 @@ impl LiliaDesktopApp {
         Self::remove_tab_from_open_files(store, &trimmed);
         let changed = affected_dirs_for_paths(&[trimmed.as_str()]);
         self.invalidate_workspace_tree_dirs(window_id, cx, None, Some(changed), true)?;
-        let _ = self.sync_git_passive(store, &active_project);
+        let _ = self.sync_git_passive(store);
         let msg = format!("已删除文件：{trimmed}");
         self.show_toast(store, "info", msg);
         cx.flush_reactive()?;
@@ -1704,7 +1700,7 @@ impl LiliaDesktopApp {
             return self.select_workspace_file_with_ctx(window_id, cx, context, rel_path);
         };
         Self::load_tab_into_selected_fields(store, &tab);
-        let active_project = store.shell().active_project_id().get_untracked();
+        let active_project = active_workspace_id(store);
         if !tab.is_image
             && let Some(root) = self.active_workspace_root(store)?
             && let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context)
@@ -1863,7 +1859,7 @@ impl LiliaDesktopApp {
                             "保存文件失败 {rel_path}: {err}"
                         )))
                     })?;
-                if let Ok(project_id) = self.active_project_id_parsed(store) {
+                if let Ok(project_id) = self.active_workspace_ref(store) {
                     let _ = self
                         .harness_read()
                         .notify_project_file_saved(&project_id, rel_path);
@@ -2036,7 +2032,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if store.shell().active_project_id().get_untracked() != project_id {
+        if active_workspace_id(store) != project_id {
             return Ok(());
         }
         let image_slot = if is_image && !image_rgba.is_empty() {
@@ -2090,7 +2086,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if store.shell().active_project_id().get_untracked() != project_id {
+        if active_workspace_id(store) != project_id {
             return Ok(());
         }
         let mut tabs = store.tools().files().open_files().get_untracked();

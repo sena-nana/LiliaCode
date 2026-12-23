@@ -31,17 +31,36 @@ pub enum ConversationWorkspace {
     /// The working directory of the project the conversation belongs to.
     #[default]
     ProjectDirectory,
-    /// A Git worktree of its own.
-    Worktree {
-        path: String,
-        branch: String,
-        base_branch: String,
-        base_commit: String,
+    /// The worktree is created when the next message is sent. Nothing may run before that.
+    PlannedWorktree {
+        /// A branch name the user typed; otherwise one is derived from the title.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        /// The branch of the conversation this one was forked from, whose commits it builds on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
+    /// A Git worktree of its own.
+    Worktree(ConversationWorktree),
     /// What is stored cannot be read by this version, so the agent must not work anywhere. Only
     /// reading produces this; the stored text stays as it is.
     #[serde(skip_deserializing)]
     Unreadable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationWorktree {
+    /// Root of the repository checkout.
+    pub path: String,
+    /// The project directory inside `path`; the same as `path` unless the project is a
+    /// subdirectory of its repository.
+    pub directory: String,
+    /// The project directory the worktree was made from, which its branch is merged back into.
+    pub project_directory: String,
+    pub branch: String,
+    pub base_branch: String,
+    pub base_commit: String,
 }
 
 /// One conversation with an agent. Whether it is running, waiting or idle follows from its session
@@ -127,18 +146,31 @@ mod tests {
             conversation
         );
 
-        conversation.workspace = ConversationWorkspace::Worktree {
+        conversation.workspace = ConversationWorkspace::Worktree(ConversationWorktree {
             path: "/work/feature".into(),
+            directory: "/work/feature".into(),
+            project_directory: "/project".into(),
             branch: "feature".into(),
             base_branch: "main".into(),
             base_commit: "abc".into(),
+        });
+        let planned = ConversationWorkspace::PlannedWorktree {
+            branch: Some("typed".into()),
+            from: None,
         };
+        let text = serde_json::to_string(&planned).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ConversationWorkspace>(&text).unwrap(),
+            planned
+        );
         let stored = serde_json::to_value(&conversation).unwrap();
         assert_eq!(
             stored["workspace"],
             serde_json::json!({
                 "kind": "worktree",
                 "path": "/work/feature",
+                "directory": "/work/feature",
+                "projectDirectory": "/project",
                 "branch": "feature",
                 "baseBranch": "main",
                 "baseCommit": "abc"

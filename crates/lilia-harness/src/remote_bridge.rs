@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::HarnessError;
 use crate::ask_user::{parse_ask_user_form, pending_interactions_from_events};
+use crate::conversation_workspace::{has_worktree, prepare_workspace};
 use crate::engine::LiliaAgentEngine;
 use crate::mode::LiliaMode;
 use crate::permission_mode::LiliaPermissionMode;
@@ -731,6 +732,7 @@ impl HarnessRemoteCommandHandler {
         &self,
         task_id: &ConversationId,
         session_id: &str,
+        prompt: &str,
         run_fn: F,
     ) -> Result<crate::AgentRunResult, RemoteError>
     where
@@ -758,7 +760,9 @@ impl HarnessRemoteCommandHandler {
         );
 
         let relay = self.spawn_session_sse_relay(task_id, session_id);
-        let result = run_fn().map_err(harness_to_remote_error);
+        let result = prepare_workspace(&self.product_store, self.paths.home(), task_id, prompt)
+            .and_then(|_| run_fn())
+            .map_err(harness_to_remote_error);
         if let Some((stop, join)) = relay {
             stop.store(true, Ordering::Release);
             let _ = join.join();
@@ -776,7 +780,7 @@ impl HarnessRemoteCommandHandler {
         let session = bridge
             .ensure_task_session(&task_id)
             .map_err(harness_to_remote_error)?;
-        let result = self.execute_task_turn(&task_id, &session.session_id, || {
+        let result = self.execute_task_turn(&task_id, &session.session_id, &content, || {
             bridge.run_task_prompt(&task_id, &content)
         })?;
 
@@ -796,9 +800,10 @@ impl HarnessRemoteCommandHandler {
         let prepared = bridge
             .prepare_regenerate_session(&task_id, None)
             .map_err(harness_to_remote_error)?;
-        let result = self.execute_task_turn(&task_id, &prepared.session_id, || {
-            bridge.run_prepared_turn(&prepared)
-        })?;
+        let result =
+            self.execute_task_turn(&task_id, &prepared.session_id, &prepared.prompt, || {
+                bridge.run_prepared_turn(&prepared)
+            })?;
 
         Ok(json!({
             "type": "chat.retry",
@@ -881,7 +886,7 @@ impl HarnessRemoteCommandHandler {
                     })?;
                 let mode = self.current_mode()?;
                 let bridge = self.task_bridge(&mode);
-                self.execute_task_turn(&task_id, &session_id, || {
+                self.execute_task_turn(&task_id, &session_id, &content, || {
                     bridge.run_task_prompt(&task_id, &content)
                 })?;
                 Ok(json!({
@@ -1104,6 +1109,9 @@ impl HarnessRemoteCommandHandler {
 
     fn handle_project_delete_task(&self, request: &Value) -> Result<Value, RemoteError> {
         let task_id = parse_task_id(request, "taskId")?;
+        if has_worktree(&self.product_store, &task_id).map_err(harness_to_remote_error)? {
+            return Err(harness_to_remote_error(HarnessError::WorktreeInUse));
+        }
         let mode = self.current_mode()?;
         self.task_bridge(&mode)
             .delete_task(&task_id)

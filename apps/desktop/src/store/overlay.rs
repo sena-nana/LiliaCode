@@ -2,8 +2,9 @@ use nana_ui::runtime::view::{Store, StorePath};
 
 use super::{
     BrowserStoreStoreFields, ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields,
-    SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    MergeStoreStoreFields, SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields,
+    SubagentsStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkplaceStoreStoreFields,
 };
 
 /// Every surface that takes the workbench out of keyboard and pointer reach while open.
@@ -18,13 +19,14 @@ pub enum ModalSurface {
     ArtifactPreview,
     CheckpointRestore,
     SubagentWorktreeDiff,
+    MergeConversation,
     Confirm,
     SettingsEditor,
 }
 
 impl ModalSurface {
     /// Front-most first: `Escape` closes the first open entry.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::CommandPalette,
         Self::WorkspaceSettings,
         Self::MarkdownLightbox,
@@ -32,6 +34,7 @@ impl ModalSurface {
         Self::ArtifactPreview,
         Self::CheckpointRestore,
         Self::SubagentWorktreeDiff,
+        Self::MergeConversation,
         Self::Confirm,
         Self::SettingsEditor,
     ];
@@ -52,6 +55,12 @@ impl ModalSurface {
             Self::SubagentWorktreeDiff => tools
                 .subagents()
                 .subagent_worktree_diff_open()
+                .get_untracked(),
+            Self::MergeConversation => store
+                .conversation()
+                .workplace()
+                .merge()
+                .open()
                 .get_untracked(),
             Self::Confirm => shell.confirm_open().get_untracked(),
             Self::SettingsEditor => {

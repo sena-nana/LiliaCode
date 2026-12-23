@@ -10,6 +10,7 @@ LiliaCode 是面向代码工程的 Native Agent 协同桌面客户端，将 Lili
 - [功能状态](guide/features.md)
 - [开发与发布](guide/development.md)
 - [路线图](guide/roadmap.md)
+- [v1.0 产品计划](design/v1-product-plan.md)
 - [设计文档](design/nanaui-native-ide-architecture.md)
 - [dsh × Claude Desktop 全链路整改与界面重设计](design/dsh-claude-parity-redesign.md)
 - [桌面工作台整体检查](design/workbench-review.md)

@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use crate::store::{ComposerAttachmentRow, QueuedPromptItem, WorkbenchStore, WorkspaceLayoutPrefs};
+use crate::store::{
+    ComposerAttachmentRow, QueuedPromptItem, ReviewComment, WorkbenchStore, WorkspaceLayoutPrefs,
+};
 
 use super::{PersistedDraftsState, write_drafts_to_home, write_workspace_layout_prefs_to_home};
 
@@ -102,6 +104,7 @@ pub(crate) struct AppPersistence {
     layout_prefs_dirty: bool,
     task_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     queued_prompts: HashMap<String, Vec<QueuedPromptItem>>,
+    review_comments: HashMap<String, Vec<ReviewComment>>,
     drafts_dirty: bool,
     worker: Option<PersistWorker>,
 }
@@ -118,6 +121,7 @@ impl AppPersistence {
             layout_prefs_dirty: false,
             task_drafts: drafts.task_drafts,
             queued_prompts: drafts.queued_prompts,
+            review_comments: drafts.review_comments,
             drafts_dirty: false,
             worker: None,
         }
@@ -259,6 +263,10 @@ impl AppPersistence {
         self.set_task_draft(key, prompt, attachments);
     }
 
+    pub(crate) fn has_task_draft(&self, key: &str) -> bool {
+        self.task_drafts.contains_key(key)
+    }
+
     pub(crate) fn remove_task_draft(&mut self, key: &str) -> bool {
         let removed = self.task_drafts.remove(key).is_some();
         if removed {
@@ -276,11 +284,32 @@ impl AppPersistence {
         &mut self.queued_prompts
     }
 
-    pub(crate) fn flush_drafts_sync(&mut self) {
-        let state = PersistedDraftsState {
+    pub(crate) fn review_comments(&self, task_id: &str) -> Vec<ReviewComment> {
+        self.review_comments
+            .get(task_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn set_review_comments(&mut self, task_id: &str, comments: Vec<ReviewComment>) {
+        if comments.is_empty() {
+            self.review_comments.remove(task_id);
+        } else {
+            self.review_comments.insert(task_id.to_owned(), comments);
+        }
+        self.drafts_dirty = true;
+    }
+
+    fn drafts_state(&self) -> PersistedDraftsState {
+        PersistedDraftsState {
             task_drafts: self.task_drafts.clone(),
             queued_prompts: self.queued_prompts.clone(),
-        };
+            review_comments: self.review_comments.clone(),
+        }
+    }
+
+    pub(crate) fn flush_drafts_sync(&mut self) {
+        let state = self.drafts_state();
         if let Some(worker) = &self.worker
             && worker.send(PersistCommand::WriteDrafts(state.clone()))
             && worker.flush_barrier()
@@ -299,10 +328,7 @@ impl AppPersistence {
                 self.layout_prefs_dirty = false;
             }
             if self.drafts_dirty {
-                let _ = worker.send(PersistCommand::WriteDrafts(PersistedDraftsState {
-                    task_drafts: self.task_drafts.clone(),
-                    queued_prompts: self.queued_prompts.clone(),
-                }));
+                let _ = worker.send(PersistCommand::WriteDrafts(self.drafts_state()));
                 self.drafts_dirty = false;
             }
             worker.shutdown();
@@ -313,10 +339,7 @@ impl AppPersistence {
             self.layout_prefs_dirty = false;
         }
         if self.drafts_dirty {
-            let state = PersistedDraftsState {
-                task_drafts: self.task_drafts.clone(),
-                queued_prompts: self.queued_prompts.clone(),
-            };
+            let state = self.drafts_state();
             let _ = write_drafts_to_home(&self.home, &state);
             self.drafts_dirty = false;
         }

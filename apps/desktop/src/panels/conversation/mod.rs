@@ -6,11 +6,14 @@ mod session_strip;
 mod timeline;
 mod timeline_primitives;
 pub(crate) mod timeline_row;
+mod turn_result;
 mod usage;
+mod workplace;
 
 #[cfg(test)]
 pub(crate) use composer::{reasoning_effort_to_step, step_to_reasoning_effort};
 pub use timeline_row::build_timeline_row;
+pub(crate) use workplace::build_workplace_menu;
 
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;

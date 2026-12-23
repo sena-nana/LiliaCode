@@ -33,7 +33,18 @@ fn view_state_files_keep_their_json() {
 
     let drafts: PersistedDraftsState = load(json!({
         "task_drafts": { "task-1": ["Unsent text", []] },
-        "queued_prompts": { "task-1": [] }
+        "queued_prompts": { "task-1": [] },
+        "review_comments": { "task-1": [{
+            "id": "1",
+            "path": "a.txt",
+            "line": 3,
+            "removed": false,
+            "quote": "text",
+            "body": "why",
+            "moved": false,
+            "before": "above",
+            "after": null
+        }] }
     }));
     assert_eq!(drafts.task_drafts["task-1"].0, "Unsent text");
     assert!(drafts.queued_prompts.contains_key("task-1"));

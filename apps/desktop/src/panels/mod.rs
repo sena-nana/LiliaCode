@@ -30,7 +30,7 @@ use nana_ui::runtime::{
     StatusTone, Text, Toolbar,
 };
 use nana_ui::theme::{
-    HAIRLINE, RadiusTier, SpacingStep, SquareSize, ThemeToken, space, type_scale,
+    HAIRLINE, RadiusTier, SpacingStep, SquareSize, ThemeToken, TypeRole, space, type_scale,
 };
 
 use crate::store::TaskAttention;
@@ -151,6 +151,16 @@ pub(crate) fn nowrap_text(value: impl IntoProp<String>) -> El<Text> {
     widget(Text::new("").nowrap(true))
         .flex_shrink(0.0)
         .value(value)
+}
+
+pub(crate) fn line_count(text: String, color: SemanticColorRole) -> El<Text> {
+    widget(
+        Text::new(text)
+            .role(TypeRole::Hint)
+            .color(color)
+            .nowrap(true),
+    )
+    .flex_shrink(0.0)
 }
 
 pub(crate) fn composer_card_with_focus(focused: bool) -> Card {

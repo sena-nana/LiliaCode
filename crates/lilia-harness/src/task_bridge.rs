@@ -36,6 +36,7 @@ use crate::compact::{
     build_model_compaction_prompt_bounded, estimate_messages_tokens,
     estimate_prompt_overhead_tokens, partition_session_for_compaction_with_budget,
 };
+use crate::conversation_workspace::forked_workspace;
 use crate::engine::{LiliaAgentEngine, ReasoningEffort, TaskStreamHandle};
 use crate::mode::{LiliaMode, builtin_profile_id};
 use crate::prompt_engine::ResolvedPromptTarget;
@@ -95,9 +96,7 @@ pub enum TaskAccessState {
 /// Without knowing where the agent of a conversation works, nothing may run for it.
 fn require_readable_workspace(conversation: &ProductConversation) -> Result<(), HarnessError> {
     if conversation.workspace == ConversationWorkspace::Unreadable {
-        return Err(HarnessError::Agent(
-            "无法识别该对话的工作目录，暂时不能继续对话，请升级 LiliaCode 后再试".into(),
-        ));
+        return Err(HarnessError::WorkspaceUnreadable);
     }
     Ok(())
 }
@@ -120,7 +119,7 @@ pub(crate) fn create_conversation_in(
     store: &dyn ProductRepository,
     project_id: Option<&ProjectId>,
     title: &str,
-    forked_from: Option<ConversationId>,
+    fork: Option<(ConversationId, ConversationWorkspace)>,
 ) -> Result<ProductConversation, HarnessError> {
     let resolved_project_id = match project_id {
         Some(pid) => {
@@ -134,7 +133,10 @@ pub(crate) fn create_conversation_in(
     let now = now_unix_ms();
     task.created_at = now;
     task.updated_at = now;
-    task.forked_from = forked_from;
+    if let Some((source, workspace)) = fork {
+        task.forked_from = Some(source);
+        task.workspace = workspace;
+    }
     Ok(store.create_conversation(task)?)
 }
 
@@ -2342,7 +2344,7 @@ impl<'a> LiliaTaskBridge<'a> {
         at_user_turn_index: Option<usize>,
     ) -> Result<ProductConversation, HarnessError> {
         let source_task = self.product_store.get_conversation(task_id)?;
-        require_readable_workspace(&source_task)?;
+        let workspace = forked_workspace(source_task.workspace.clone())?;
         let bindings = self.product_store.list_bindings_for_conversation(task_id)?;
         let source_plan_mode = self.is_task_plan_mode(task_id);
         let fork_title = format!("{} (Fork)", source_task.title);
@@ -2412,7 +2414,7 @@ impl<'a> LiliaTaskBridge<'a> {
             self.product_store,
             Some(&source_task.project_id),
             &fork_title,
-            Some(source_task.id),
+            Some((source_task.id, workspace)),
         )?;
         if source_plan_mode {
             let _ = self.engine.plan_modes().set_enabled(&new_task.id, true);
