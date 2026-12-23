@@ -81,7 +81,7 @@ pub(super) fn build_task_row(
                 );
 
                 let attention = computed(move || {
-                    task_attention(store, &attention_id, &task_item.status().get())
+                    task_attention(store, &attention_id, task_item.run_state().get())
                 });
                 let running_spinner = when(
                     move || attention.get() == TaskAttention::Running,

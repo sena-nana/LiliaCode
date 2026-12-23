@@ -370,7 +370,11 @@ fn m1_non_blocking_approval_writes_only_when_approved_and_continues_on_rejection
         .into_iter()
         .find(|t| t.id == task.id)
         .expect("task present");
-    assert_eq!(refreshed_task.status, ProductTaskStatus::Done);
+    assert_eq!(refreshed_task.status, ProductTaskStatus::Draft);
+    assert_eq!(
+        runtime.run_states().state(&task.id),
+        lilia_harness::ConversationRunState::Idle
+    );
 
     // Rejection flow
     let reject_task = runtime
@@ -1055,7 +1059,8 @@ fn a_home_stays_owned_while_anything_from_its_runtime_can_still_write() {
     fn keep<T: Send + 'static>(value: T) -> Box<dyn std::any::Any + Send> {
         Box::new(value)
     }
-    let handles: [(&str, fn(&LiliaHarnessRuntime) -> Box<dyn std::any::Any + Send>); 4] = [
+    type Take = fn(&LiliaHarnessRuntime) -> Box<dyn std::any::Any + Send>;
+    let handles: [(&str, Take); 4] = [
         ("turn executor", |runtime| keep(runtime.turn_executor())),
         ("remote handler", |runtime| keep(runtime.remote_handler())),
         ("database handle", |runtime| keep(runtime.product_store().db())),

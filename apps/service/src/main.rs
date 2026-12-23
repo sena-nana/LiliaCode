@@ -1499,14 +1499,24 @@ mod tests {
         let task = desktop
             .create_task(Some(&project.id), "Running")
             .expect("task");
-        desktop.ensure_task_session(&task.id).expect("session");
-        // A real runtime would treat this as a crash and mark the task blocked.
-        let mut running = desktop.product_store().get_task(&task.id).expect("task");
-        running.status = lilia_harness::ProductTaskStatus::Running;
+        let session = desktop.ensure_task_session(&task.id).expect("session");
+        // A real runtime would treat this turn as cut off by a crash.
         desktop
-            .product_store()
-            .upsert_task(&running)
-            .expect("mark running");
+            .engine()
+            .append_session_history(
+                &session.session_id,
+                Vec::new(),
+                vec![
+                    serde_json::from_value(serde_json::json!({
+                        "session_id": session.session_id,
+                        "sequence": 1,
+                        "event": { "type": "turn_state", "turn_id": "turn-1", "status": "running" },
+                    }))
+                    .expect("event"),
+                ],
+                false,
+            )
+            .expect("running turn");
         let before = desktop.product_store().list_tasks().expect("tasks");
 
         for read in [
@@ -1530,6 +1540,8 @@ mod tests {
         }
         let status = execute_cli(&argv(&["--status"]), paths.clone()).expect("status");
         assert_eq!(status["task_count"], 1);
+        let tasks = execute_cli(&argv(&["--list-tasks"]), paths.clone()).expect("tasks");
+        assert_eq!(tasks["tasks"][0]["status"], "running");
 
         // Each waits for the desktop to quit before it gives up, so they run side by side.
         std::thread::scope(|scope| {

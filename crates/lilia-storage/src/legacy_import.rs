@@ -1733,4 +1733,22 @@ mod tests {
         assert_eq!(report.imported, LegacyImportCounts::default());
         assert_eq!(list_migration_runs(&store).expect("runs").len(), 1);
     }
+
+    #[test]
+    fn imported_messages_keep_their_stored_json() {
+        let stored = serde_json::json!({
+            "id": "message-1",
+            "conversationId": "conversation-1",
+            "taskId": "task-1",
+            "role": "user",
+            "content": "Hello",
+            "createdAt": 1
+        });
+
+        let message: LegacyImportedMessage = serde_json::from_value(stored.clone()).unwrap();
+
+        assert_eq!(message.conversation_id.as_deref(), Some("conversation-1"));
+        assert_eq!(message.task_id.as_deref(), Some("task-1"));
+        assert_eq!(serde_json::to_value(message).unwrap(), stored);
+    }
 }

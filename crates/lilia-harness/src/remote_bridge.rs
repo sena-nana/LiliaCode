@@ -330,6 +330,30 @@ impl HarnessRemoteCommandHandler {
         Ok(Some((session.session_id, session.events)))
     }
 
+    fn task_status(&self, task: &ProductTask) -> &'static str {
+        task_status_str(self.engine.run_states().reported_status(task))
+    }
+
+    fn serialize_task_summary(
+        &self,
+        task: &ProductTask,
+        project_names: &BTreeMap<String, String>,
+    ) -> Value {
+        let project_name = project_names.get(task.project_id.as_str()).cloned();
+        json!({
+            "taskId": task.id.as_str(),
+            "id": task.id.as_str(),
+            "projectId": task.project_id.as_str(),
+            "projectName": project_name,
+            "title": task.title,
+            "status": self.task_status(task),
+            "dependsOn": task.depends_on.iter().map(|d| d.as_str()).collect::<Vec<_>>(),
+            "createdAt": task.created_at,
+            "updatedAt": task.updated_at,
+            "pinned": task.pinned,
+        })
+    }
+
     fn handle_tasks_list(&self, request: &Value) -> Result<Value, RemoteError> {
         let limit = request
             .get("limit")
@@ -345,7 +369,7 @@ impl HarnessRemoteCommandHandler {
             .iter()
             .filter(|task| !task.archived)
             .take(limit)
-            .map(|task| serialize_task_summary(task, &project_names))
+            .map(|task| self.serialize_task_summary(task, &project_names))
             .collect();
         Ok(json!({
             "type": "tasks.list",
@@ -366,15 +390,15 @@ impl HarnessRemoteCommandHandler {
                 let phase = if !pending_approvals_from_events(&events).is_empty() {
                     "waiting_approval"
                 } else {
-                    task_status_str(task.status)
+                    self.task_status(&task)
                 };
                 (phase, Some(session_id))
             }
-            None => (task_status_str(task.status), None),
+            None => (self.task_status(&task), None),
         };
         Ok(json!({
             "type": "tasks.get",
-            "task": serialize_task_summary(&task, &project_names),
+            "task": self.serialize_task_summary(&task, &project_names),
             "runtime": {
                 "phase": phase,
                 "processSessionId": process_session_id,
@@ -1063,7 +1087,7 @@ impl HarnessRemoteCommandHandler {
             .create_task(project_id.as_ref(), &title)
             .map_err(harness_to_remote_error)?;
         let project_names = self.project_names()?;
-        let summary = serialize_task_summary(&task, &project_names);
+        let summary = self.serialize_task_summary(&task, &project_names);
         self.emit_event(
             "task.created",
             Some(task.id.as_str()),
@@ -1072,7 +1096,7 @@ impl HarnessRemoteCommandHandler {
         );
         Ok(json!({
             "type": "project.create_task",
-            "task": serialize_task_summary(&task, &project_names),
+            "task": self.serialize_task_summary(&task, &project_names),
         }))
     }
 
@@ -1748,22 +1772,6 @@ fn project_remote_timeline_events(events: &[AgentEventEnvelope]) -> Vec<RemoteTi
         }
     }
     out
-}
-
-fn serialize_task_summary(task: &ProductTask, project_names: &BTreeMap<String, String>) -> Value {
-    let project_name = project_names.get(task.project_id.as_str()).cloned();
-    json!({
-        "taskId": task.id.as_str(),
-        "id": task.id.as_str(),
-        "projectId": task.project_id.as_str(),
-        "projectName": project_name,
-        "title": task.title,
-        "status": task_status_str(task.status),
-        "dependsOn": task.depends_on.iter().map(|d| d.as_str()).collect::<Vec<_>>(),
-        "createdAt": task.created_at,
-        "updatedAt": task.updated_at,
-        "pinned": task.pinned,
-    })
 }
 
 fn task_status_str(status: ProductTaskStatus) -> &'static str {

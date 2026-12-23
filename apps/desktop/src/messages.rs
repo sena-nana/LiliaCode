@@ -205,6 +205,8 @@ pub enum ShellMsg {
     ApplyPendingCliPrompt(String),
     DismissInterruptedTasksBanner,
     ResumeInterruptedTask(String),
+    /// A conversation started or stopped working, possibly from the phone or an automation.
+    RunStatesChanged,
     GlobalPendingRefreshed(Vec<crate::store::GlobalPendingInteractionRow>),
     OpenSidebarContextMenu {
         kind: crate::store::SidebarMenuKind,

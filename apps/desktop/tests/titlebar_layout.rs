@@ -33,7 +33,7 @@ fn sample_store(sidebar_visible: bool, sidebar_width_px: u32, tab: WorkbenchTab)
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("将顶部面包屑改成对话左对齐并利用左上角空间展示补偿按钮与完整长标题"),
-        status: String::from("Waiting"),
+        run_state: lilia_harness::ConversationRunState::WaitingUser,
         updated_at_ms: 1_700_000_000_000,
     }];
     store.shell.active_project_id = String::from("proj-1");

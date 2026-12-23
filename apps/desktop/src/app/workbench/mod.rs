@@ -433,6 +433,9 @@ impl LiliaDesktopApp {
             ShellMsg::ResumeInterruptedTask(task_id) => {
                 self.resume_interrupted_task(window_id, cx, context, &task_id)?;
             }
+            ShellMsg::RunStatesChanged => {
+                self.sync_run_states(window_id, cx)?;
+            }
             ShellMsg::GlobalPendingRefreshed(rows) => {
                 if let Some(session) = self.windows.get(&window_id)
                     && session
@@ -811,7 +814,7 @@ impl LiliaDesktopApp {
             .into_iter()
             .filter(|task| {
                 task.project_id == *project_id
-                    && task.status == lilia_harness::ProductTaskStatus::Draft
+                    && guard.run_states().is_unused(&task.id)
                     && !task.archived
                     && !task.pinned
                     && lilia_harness::is_default_task_title(&task.title)
@@ -965,6 +968,7 @@ impl LiliaDesktopApp {
             guard.active_mode(),
             &projects,
             &tasks,
+            guard.run_states(),
             active_project_id.clone(),
             active_task_id.clone(),
             &messages,
@@ -1883,7 +1887,13 @@ impl LiliaDesktopApp {
             store.shell().projects().set(project_rows);
         }
 
-        let task_rows: Vec<TaskRow> = tasks.iter().map(TaskRow::from_task).collect();
+        let task_rows: Vec<TaskRow> = {
+            let guard = self.harness_read();
+            tasks
+                .iter()
+                .map(|task| TaskRow::from_task(task, guard.run_states()))
+                .collect()
+        };
         if store.shell().tasks().get_untracked() != task_rows {
             store.shell().tasks().set(task_rows);
         }
@@ -2438,6 +2448,45 @@ impl LiliaDesktopApp {
 
     // === M10 Subagent Abort, Memories, Automations, Legacy Import, System Tray ===
 
+    fn sync_run_states(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        if window_id == WindowId::PRIMARY {
+            for (id, session) in &self.windows {
+                if *id != window_id
+                    && let Some(other) = &session.program_context
+                {
+                    other.dispatch(ShellMsg::RunStatesChanged.into());
+                }
+            }
+        }
+        if let Some(session) = self.windows.get(&window_id) {
+            let current = session.store.shell().tasks().get_untracked();
+            let mut rows = current.clone();
+            {
+                let guard = self.harness_read();
+                for row in &mut rows {
+                    let Ok(task_id) = TaskId::new(&row.id) else {
+                        continue;
+                    };
+                    let state = guard.run_states().state(&task_id);
+                    if row.run_state != state {
+                        row.run_state = state;
+                        row.updated_at_ms = crate::store::current_unix_ms();
+                    }
+                }
+            }
+            if rows != current {
+                session.store.shell().tasks().set(rows);
+                cx.flush_reactive()?;
+            }
+        }
+        self.refresh_global_pending_interactions(window_id, None);
+        Ok(())
+    }
+
     pub(in crate::app) fn refresh_global_pending_interactions(
         &mut self,
         window_id: WindowId,
@@ -2784,11 +2833,8 @@ pub(crate) fn collect_global_pending_interactions(
     let mut rows = Vec::new();
     for task in tasks {
         if !is_task_actively_selectable(task, projects)
-            || matches!(
-                task.status,
-                lilia_harness::ProductTaskStatus::Done
-                    | lilia_harness::ProductTaskStatus::Cancelled
-            )
+            || harness.run_states().state(&task.id)
+                != lilia_harness::ConversationRunState::WaitingUser
         {
             continue;
         }

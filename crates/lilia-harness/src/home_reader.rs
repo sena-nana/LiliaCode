@@ -1,5 +1,6 @@
 //! Reading a `LILIA_HOME` that another process may be writing.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use lilia_contracts::{ProductTask, Project, ProjectId, TaskId};
@@ -17,6 +18,7 @@ use crate::HarnessError;
 use crate::mode::LiliaMode;
 use crate::profile_store::load_profile_spec;
 use crate::provider_config::{LiliaProviderProfile, load_provider_profiles};
+use crate::run_state::{ConversationRunState, imported_state, reported_status};
 use crate::runtime::project_workspace_sandbox_for_store;
 use crate::session_store::SqliteSessionPersistence;
 use crate::subagent::{SubagentNode, project_subagent_tree};
@@ -66,7 +68,7 @@ impl LiliaHomeReader {
             active_mode: mode,
             profile_id: profile.profile_id,
             project_count: self.list_projects()?.len(),
-            task_count: self.list_tasks()?.len(),
+            task_count: self.product_store.list_tasks()?.len(),
         })
     }
 
@@ -74,8 +76,35 @@ impl LiliaHomeReader {
         Ok(self.product_store.list_projects()?)
     }
 
+    /// Each `status` comes from the session log. A turn whose process died reads as running until a
+    /// runtime opens the home.
     pub fn list_tasks(&self) -> Result<Vec<ProductTask>, HarnessError> {
-        Ok(self.product_store.list_tasks()?)
+        let mut tasks = self.product_store.list_tasks()?;
+        let mut sessions = HashMap::new();
+        for binding in self.product_store.list_all_bindings()? {
+            sessions
+                .entry(binding.task_id)
+                .or_insert(binding.agent_session);
+        }
+        let store = if sessions.is_empty() {
+            None
+        } else {
+            Some(SqliteSessionPersistence::open_read_only(&self.paths)?)
+        };
+        for task in &mut tasks {
+            if task.interrupted_at.is_some() {
+                task.status = reported_status(Some(ConversationRunState::Failed));
+                continue;
+            }
+            // One unreadable session does not hide the other conversations.
+            let logged = store
+                .as_ref()
+                .zip(sessions.get(&task.id))
+                .and_then(|(store, session)| store.load_session(session.as_str()).ok()?)
+                .and_then(|session| ConversationRunState::from_session(&session));
+            task.status = reported_status(logged.or_else(|| imported_state(task)));
+        }
+        Ok(tasks)
     }
 
     pub fn list_migration_runs(&self) -> Result<Vec<MigrationRunRecord>, HarnessError> {

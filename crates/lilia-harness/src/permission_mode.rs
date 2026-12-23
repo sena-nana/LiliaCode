@@ -1784,4 +1784,17 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn stored_permission_modes_keep_their_json() {
+        let stored = serde_json::json!({
+            "default_mode": "auto_edit",
+            "tasks": { "task-1": "bypass" }
+        });
+
+        let modes: PersistedPermissionModes = serde_json::from_value(stored.clone()).unwrap();
+
+        assert_eq!(modes.tasks["task-1"], LiliaPermissionMode::Bypass);
+        assert_eq!(serde_json::to_value(modes).unwrap(), stored);
+    }
 }

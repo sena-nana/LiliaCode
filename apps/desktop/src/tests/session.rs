@@ -165,7 +165,11 @@ fn deciding_a_subagent_approval_releases_the_waiting_subagent() {
     bench.send(ConversationMsg::SubagentApprovalsSynced(vec![row.clone()]));
     assert!(has_blocking_interaction_untracked(bench.store()));
     assert_eq!(
-        task_attention(bench.store(), &task_id, "Running"),
+        task_attention(
+            bench.store(),
+            &task_id,
+            lilia_harness::ConversationRunState::Running
+        ),
         TaskAttention::NeedsYou
     );
 
@@ -290,4 +294,62 @@ fn editing_an_http_hook_keeps_its_headers() {
             allowed_env_vars: Vec::new(),
         }
     );
+}
+
+#[test]
+fn the_pending_list_only_reads_conversations_that_wait_for_the_user() {
+    let home = tempfile::tempdir().expect("home");
+    let ask = |runtime: &lilia_harness::LiliaHarnessRuntime, task_id: &TaskId| {
+        let session = runtime.ensure_task_session(task_id).expect("session");
+        let mut request = super::sample_permission_request();
+        request.session_id = session.session_id.clone();
+        let turn_id = request.turn_id.clone();
+        let event = |offset: u64, event: serde_json::Value| {
+            serde_json::from_value(serde_json::json!({
+                "session_id": session.session_id,
+                "sequence": session.next_event_sequence + offset,
+                "event": event,
+            }))
+            .expect("event")
+        };
+        runtime
+            .engine()
+            .append_session_history(
+                &session.session_id,
+                Vec::new(),
+                vec![
+                    event(
+                        1,
+                        serde_json::json!({ "type": "approval_request", "request": request }),
+                    ),
+                    event(
+                        2,
+                        serde_json::json!({
+                            "type": "turn_state",
+                            "turn_id": turn_id,
+                            "status": "waiting_approval",
+                        }),
+                    ),
+                ],
+                false,
+            )
+            .expect("append");
+    };
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
+    let waiting = runtime.create_task(None, "Waiting").expect("task").id;
+    let quiet = runtime.create_task(None, "Quiet").expect("task").id;
+    ask(&runtime, &waiting);
+    drop(runtime);
+
+    let runtime = super::reopen_runtime(home.path(), LiliaMode::Standard);
+    // Behind the index's back: the list would show this conversation if it read its log.
+    ask(&runtime, &quiet);
+    let rows = crate::app::workbench::collect_global_pending_interactions(
+        &runtime,
+        &runtime.list_projects().expect("projects"),
+        &runtime.list_tasks().expect("tasks"),
+    );
+
+    let listed: Vec<&str> = rows.iter().map(|row| row.task_id.as_str()).collect();
+    assert_eq!(listed, [waiting.as_str()]);
 }

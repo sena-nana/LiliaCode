@@ -3933,7 +3933,7 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("Initial Task"),
-        status: String::from("idle"),
+        run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: 0,
     }];
     initial.shell.active_project_id = String::from("proj-1");
@@ -4113,7 +4113,7 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("Renamed Task"),
-        status: String::from("idle"),
+        run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: 0,
     }]);
     document.context_mut().flush_reactive().expect("flush");
@@ -4318,7 +4318,7 @@ fn stage2_sidebar_parent_project_stays_idle_when_task_selected() {
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("Active Task"),
-        status: String::from("idle"),
+        run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: 0,
     }];
     initial.shell.active_project_id = String::from("proj-1");
@@ -7590,21 +7590,21 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
             id: String::from("t-b"),
             project_id: String::from("p1"),
             title: String::from("Beta"),
-            status: String::from("Draft"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 1_000,
         },
         TaskRow {
             id: String::from("t-a"),
             project_id: String::from("p1"),
             title: String::from("Alpha"),
-            status: String::from("Draft"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 5_000,
         },
         TaskRow {
             id: String::from("t-c"),
             project_id: String::from("p1"),
             title: String::from("Gamma"),
-            status: String::from("Draft"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 2_000,
         },
     ];
@@ -12746,21 +12746,21 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
             id: String::from("task-long"),
             project_id: String::from("proj-long"),
             title: String::from(long_task),
-            status: String::from("idle"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
         },
         crate::store::TaskRow {
             id: String::from("task-short"),
             project_id: String::from("proj-short"),
             title: String::from(short_task),
-            status: String::from("idle"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
         },
         crate::store::TaskRow {
             id: String::from("task-temp"),
             project_id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
             title: String::from(temp_task),
-            status: String::from("idle"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
         },
     ];
@@ -13919,28 +13919,28 @@ fn sidebar_hides_archived_header_folder_buttons_and_task_leading_icons() {
             id: String::from("task-proj-active"),
             project_id: String::from("proj-active"),
             title: String::from("Visible Project Task"),
-            status: String::from("Draft"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 2_000,
         },
         crate::store::TaskRow {
             id: String::from("task-proj-archived"),
             project_id: String::from("proj-active"),
             title: String::from("Archived Project Task"),
-            status: String::from("Done"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 1_900,
         },
         crate::store::TaskRow {
             id: String::from("task-temp-active"),
             project_id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
             title: String::from("Visible Default Workspace Task"),
-            status: String::from("Draft"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 1_800,
         },
         crate::store::TaskRow {
             id: String::from("task-temp-archived"),
             project_id: String::from(lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID),
             title: String::from("Archived Temp Task"),
-            status: String::from("Done"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 1_700,
         },
     ];
@@ -14874,7 +14874,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
             .set(Vec::new());
         let mut tasks = session.store.shell().tasks().get_untracked();
         if let Some(row) = tasks.iter_mut().find(|t| t.id == running_id) {
-            row.status = String::from("Running");
+            row.run_state = lilia_harness::ConversationRunState::Running;
         }
         session.store.shell().tasks().set(tasks);
     }
@@ -15015,7 +15015,7 @@ fn live_stream_renders_user_before_interleaved_thinking_tool_thinking_and_reply_
         id: String::from("task-1"),
         project_id: String::from("proj-1"),
         title: String::from("Chrono Task"),
-        status: String::from("running"),
+        run_state: lilia_harness::ConversationRunState::Running,
         updated_at_ms: 0,
     }];
     initial.shell.active_project_id = String::from("proj-1");
@@ -15996,7 +15996,7 @@ fn session_row(id: &str, project: &str, title: &str, age: i64) -> crate::store::
         id: id.to_owned(),
         project_id: project.to_owned(),
         title: title.to_owned(),
-        status: String::from("Done"),
+        run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: 1_000_000 - age,
     }
 }

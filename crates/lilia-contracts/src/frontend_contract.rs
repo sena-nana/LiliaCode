@@ -86,11 +86,11 @@ mod tests {
         let mut workflow =
             ProductWorkflow::new(WorkflowId::new("workflow-1").unwrap(), "Workflow").unwrap();
         workflow.publish();
+        let mut task = ProductTask::new(task_id.clone(), project_id.clone(), "Task").unwrap();
+        task.interrupted_at = Some(1);
         vec![
             ProductEntity::Project(Project::new(project_id.clone(), "Project").unwrap()),
-            ProductEntity::Task(
-                ProductTask::new(task_id.clone(), project_id.clone(), "Task").unwrap(),
-            ),
+            ProductEntity::Task(task),
             ProductEntity::Conversation(
                 ProductConversation::new(
                     conversation_id.clone(),

@@ -519,12 +519,9 @@ impl LiliaDesktopApp {
                 .windows
                 .values()
                 .any(|session| Self::is_task_generating(session.store, task_id))
-                || store
-                    .shell()
-                    .tasks()
-                    .get_untracked()
-                    .iter()
-                    .any(|t| t.id == task_id && t.status == "Running"))
+                || store.shell().tasks().get_untracked().iter().any(|t| {
+                    t.id == task_id && t.run_state == lilia_harness::ConversationRunState::Running
+                }))
     }
 
     fn persist_archive_tasks(
@@ -1017,7 +1014,6 @@ impl LiliaDesktopApp {
                     },
                     |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
                 )?;
-                let _ = self.harness_read().clear_interrupted_task(&parsed_task);
                 return Ok(());
             }
         }

@@ -49,6 +49,10 @@ pub struct ProductTask {
     pub workflow_id: Option<WorkflowId>,
     pub agent_profile_id: Option<String>,
     pub blocked_reason: Option<String>,
+    /// When the program was found to have exited in the middle of a turn, in Unix epoch
+    /// milliseconds. Cleared by the next turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_at: Option<i64>,
     pub depends_on: Vec<TaskId>,
     pub parent_id: Option<TaskId>,
     pub pinned: bool,
@@ -58,7 +62,8 @@ pub struct ProductTask {
     /// Unix epoch milliseconds. Hosts set this through their clock port.
     #[serde(default)]
     pub created_at: i64,
-    /// Unix epoch milliseconds. Updated by the application command boundary.
+    /// Last activity in Unix epoch milliseconds: an edit, or a turn that started or stopped. Turns
+    /// do not raise the revision.
     #[serde(default)]
     pub updated_at: i64,
     pub revision: ProductRevision,
@@ -161,6 +166,7 @@ impl ProductTask {
             workflow_id: None,
             agent_profile_id: None,
             blocked_reason: None,
+            interrupted_at: None,
             depends_on: Vec::new(),
             parent_id: None,
             pinned: false,

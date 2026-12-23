@@ -23,6 +23,7 @@ pub mod prompt_engine;
 pub mod provider_config;
 pub mod proxy_bridge;
 pub mod remote_bridge;
+mod run_state;
 pub mod runtime;
 pub mod session_store;
 pub mod subagent;
@@ -214,9 +215,10 @@ pub use provider_config::{
 pub use home_editor::LiliaHomeEditor;
 pub use home_reader::{LiliaHomeReader, LiliaHomeStatus};
 pub use remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer};
+pub use run_state::{ConversationRunState, ConversationRunStates};
 pub use runtime::{
-    HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaHarnessStatus, LiliaTurnExecutor,
-    UserPluginLoadDiagnostic, ensure_home_schema_supported,
+    ConversationRecoveryDiagnostic, HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime,
+    LiliaHarnessStatus, LiliaTurnExecutor, UserPluginLoadDiagnostic, ensure_home_schema_supported,
 };
 pub use session_store::SqliteSessionPersistence;
 pub use subagent::{

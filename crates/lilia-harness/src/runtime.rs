@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use lilia_contracts::{
     BrowserHostDecision, BrowserHostRequest, BrowserScope, BrowserState, ExpectedRevision,
-    ProductEntity, ProductTask, ProductTaskStatus, ProductWorkflowRunStatus, Project, ProjectId,
-    TaskId, TimelineProjectionEvent,
+    ProductEntity, ProductTask, ProductWorkflowRunStatus, Project, ProjectId, TaskId,
+    TimelineProjectionEvent,
 };
 use lilia_plugin_browser::{
     BrowserBackend, BrowserConsoleLogEntry, BrowserHostDecisionReceipt, BrowserNetworkLogEntry,
@@ -115,6 +115,7 @@ use crate::provider_config::{
     store_provider_secret_with_rotation, test_provider_connection as probe_provider_connection,
 };
 use crate::remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer, SharedHarnessMode};
+use crate::run_state::{ConversationRunState, ConversationRunStates};
 use crate::session_store::ensure_session_schema_supported;
 use crate::subagent::{
     SessionWorkspaceOverrides, SubagentApprovalBroker, SubagentExecutionResult,
@@ -217,6 +218,13 @@ pub struct UserPluginLoadDiagnostic {
     pub error: String,
 }
 
+/// A stored conversation, or the whole list if `session_id` is absent, that could not be recovered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationRecoveryDiagnostic {
+    pub session_id: Option<String>,
+    pub error: String,
+}
+
 /// Product Harness authority backed by Mutsuki `PluginScopeManager`, [`SqliteProductStore`], and [`LiliaAgentEngine`].
 pub struct LiliaHarnessRuntime {
     paths: LiliaDataPaths,
@@ -234,8 +242,8 @@ pub struct LiliaHarnessRuntime {
     memory_service: Arc<MemoryService>,
     automation_service: Arc<AutomationService>,
     remote_manager: Arc<RemoteControlManager>,
-    interrupted_task_ids: Mutex<Vec<TaskId>>,
     user_plugin_load_diagnostics: Mutex<Vec<UserPluginLoadDiagnostic>>,
+    conversation_recovery_diagnostics: Vec<ConversationRecoveryDiagnostic>,
 }
 
 struct TaskWorkspaceResolver {
@@ -477,7 +485,7 @@ impl LiliaHarnessRuntime {
             guard.default_permission_mode = perm;
         }
 
-        let runtime = Self {
+        let mut runtime = Self {
             paths,
             default_workspace_dir,
             product_store,
@@ -493,8 +501,8 @@ impl LiliaHarnessRuntime {
             memory_service,
             automation_service,
             remote_manager,
-            interrupted_task_ids: Mutex::new(Vec::new()),
             user_plugin_load_diagnostics: Mutex::new(Vec::new()),
+            conversation_recovery_diagnostics: Vec::new(),
         };
         let _ = runtime.engine.mcp_manager().connect_all_enabled();
         let mut boot_diagnostics = Vec::new();
@@ -568,7 +576,7 @@ impl LiliaHarnessRuntime {
             *guard = boot_diagnostics;
         }
         let _ = runtime.sync_mcp_tools_into_profiles();
-        runtime.run_startup_crash_recovery();
+        runtime.conversation_recovery_diagnostics = runtime.recover_conversations();
         Ok(runtime)
     }
 
@@ -580,129 +588,92 @@ impl LiliaHarnessRuntime {
             .unwrap_or_default()
     }
 
-    fn run_startup_crash_recovery(&self) {
-        let mut recovered_task_ids = Vec::new();
-        let mut seen = HashSet::new();
-        let reason = "Interrupted by unexpected application exit".to_owned();
+    /// Fills the run states from the session logs, and remembers which conversations an unexpected
+    /// exit cut off until the user continues them. A conversation that cannot be recovered does not
+    /// keep the others from opening.
+    fn recover_conversations(&self) -> Vec<ConversationRecoveryDiagnostic> {
+        let mut diagnostics = Vec::new();
+        let mut report = |session_id: Option<&str>, error: String| {
+            diagnostics.push(ConversationRecoveryDiagnostic {
+                session_id: session_id.map(str::to_owned),
+                error,
+            });
+        };
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-
-        if let Ok(recovered_sessions) = self.engine.recover_interrupted_sessions() {
-            for sid in recovered_sessions {
-                if let Ok(Some(task_id)) = self.product_store.find_task_id_by_session(&sid)
-                    && seen.insert(task_id.clone())
-                    && let Ok(mut task) = self.product_store.get_task(&task_id)
-                    && !matches!(
-                        task.status,
-                        ProductTaskStatus::Done | ProductTaskStatus::Cancelled
-                    )
-                {
-                    if let Ok(expected) = ExpectedRevision::new(task.revision.get()) {
-                        task.status = ProductTaskStatus::Blocked;
-                        task.blocked_reason = Some(reason.clone());
-                        task.updated_at = now_ms;
-                        let _ = self
-                            .product_store
-                            .update_entity(ProductEntity::Task(task), expected);
-                    }
-                    recovered_task_ids.push(task_id);
-                }
-            }
-        }
-
-        if let Ok(tasks) = self.product_store.list_tasks() {
-            for mut task in tasks {
-                if task.status == ProductTaskStatus::Running && seen.insert(task.id.clone()) {
-                    let task_id = task.id.clone();
-                    if let Ok(expected) = ExpectedRevision::new(task.revision.get()) {
-                        task.status = ProductTaskStatus::Blocked;
-                        task.blocked_reason = Some(reason.clone());
-                        task.updated_at = now_ms;
-                        let _ = self
-                            .product_store
-                            .update_entity(ProductEntity::Task(task), expected);
-                    }
-                    recovered_task_ids.push(task_id);
-                }
-            }
-        }
-
-        if let Ok(mut guard) = self.interrupted_task_ids.lock() {
-            *guard = recovered_task_ids;
-        }
-    }
-
-    /// Scans sessions for un-finalized turns / dangling tool calls and repairs them cleanly.
-    pub fn recover_interrupted_sessions(&self) -> Result<Vec<String>, HarnessError> {
-        self.engine.recover_interrupted_sessions()
-    }
-
-    /// Returns tasks whose sessions or active run state were interrupted by an unexpected exit.
-    pub fn list_interrupted_tasks(&self) -> Result<Vec<ProductTask>, HarnessError> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        if let Ok(guard) = self.interrupted_task_ids.lock() {
-            for task_id in guard.iter() {
-                if seen.insert(task_id.clone())
-                    && let Ok(task) = self.product_store.get_task(task_id)
-                    && !task.archived
-                    && !matches!(
-                        task.status,
-                        ProductTaskStatus::Done | ProductTaskStatus::Cancelled
-                    )
-                {
-                    out.push(task);
-                }
-            }
-        }
-        for task in self.product_store.list_tasks()? {
-            if !task.archived
-                && task.status == ProductTaskStatus::Blocked
-                && task
-                    .blocked_reason
-                    .as_deref()
-                    .is_some_and(|r| r.contains("Interrupted by unexpected application exit"))
-                && seen.insert(task.id.clone())
-            {
-                out.push(task);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Clears a task's interrupted state (removing it from the in-memory interrupted set and
-    /// clearing any startup crash-recovery blocker on the persisted task).
-    pub fn clear_interrupted_task(&self, task_id: &TaskId) -> Result<bool, HarnessError> {
-        let mut cleared = false;
-        if let Ok(mut guard) = self.interrupted_task_ids.lock() {
-            let before = guard.len();
-            guard.retain(|id| id != task_id);
-            if guard.len() < before {
-                cleared = true;
-            }
-        }
-        if let Ok(mut task) = self.product_store.get_task(task_id)
-            && task.status == ProductTaskStatus::Blocked
-            && task
-                .blocked_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("Interrupted by unexpected application exit"))
-            && let Ok(expected) = ExpectedRevision::new(task.revision.get())
-        {
-            task.status = ProductTaskStatus::Waiting;
-            task.blocked_reason = None;
-            task.updated_at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let _ = self
+        let sessions = self.engine.scan_sessions().unwrap_or_else(|err| {
+            report(None, err.to_string());
+            Vec::new()
+        });
+        for session in sessions {
+            let session_id = session.session_id.as_str();
+            let task_id = self
                 .product_store
-                .update_entity(ProductEntity::Task(task), expected);
-            cleared = true;
+                .find_task_id_by_session(session_id)
+                .unwrap_or_else(|err| {
+                    report(Some(session_id), err.to_string());
+                    None
+                });
+            let interrupted = !session.open_turns.is_empty();
+            // Marked before the turns are closed, so that an exit in between loses nothing.
+            if interrupted
+                && let Some(task_id) = &task_id
+                && let Err(err) = self.mark_interrupted(task_id, now_ms)
+            {
+                report(Some(session_id), err.to_string());
+            }
+            self.engine.close_turns(
+                session_id,
+                &session.open_turns,
+                "Interrupted by unexpected application exit.",
+            );
+            if let Some(task_id) = &task_id {
+                let state = if interrupted {
+                    Some(ConversationRunState::Failed)
+                } else {
+                    session.state
+                };
+                self.engine.run_states().settle(task_id, state);
+            }
         }
-        Ok(cleared)
+        match self.product_store.list_tasks() {
+            Ok(tasks) => {
+                for task in tasks.iter().filter(|task| task.interrupted_at.is_some()) {
+                    self.engine
+                        .run_states()
+                        .settle(&task.id, Some(ConversationRunState::Failed));
+                }
+            }
+            Err(err) => report(None, err.to_string()),
+        }
+        diagnostics
+    }
+
+    fn mark_interrupted(&self, task_id: &TaskId, at_ms: i64) -> Result<(), HarnessError> {
+        let mut task = self.product_store.get_task(task_id)?;
+        let expected = ExpectedRevision::new(task.revision.get())?;
+        task.interrupted_at = Some(at_ms);
+        self.product_store
+            .update_entity(ProductEntity::Task(task), expected)?;
+        Ok(())
+    }
+
+    /// What went wrong while the conversations were recovered at startup.
+    pub fn conversation_recovery_diagnostics(&self) -> &[ConversationRecoveryDiagnostic] {
+        &self.conversation_recovery_diagnostics
+    }
+
+    /// Conversations that an unexpected exit cut off and nobody continued since.
+    pub fn list_interrupted_tasks(&self) -> Result<Vec<ProductTask>, HarnessError> {
+        let mut tasks = self.product_store.list_tasks()?;
+        tasks.retain(|task| task.interrupted_at.is_some() && !task.archived);
+        Ok(tasks)
+    }
+
+    pub fn run_states(&self) -> &Arc<ConversationRunStates> {
+        self.engine.run_states()
     }
 
     pub fn set_active_workspace_root(&self, path: Option<PathBuf>) {
