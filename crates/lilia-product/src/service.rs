@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lilia_contracts::{
     Actor, ConflictKind, Page, PageRequest, ProductCommandMeta, ProductConversation,
     ProductEntityKind, ProductError, ProductEvent, ProductEventSequence, ProductResult,
-    ProductRevision, ProductTask, ProjectId, TaskId,
+    ProductRevision, ProductTask, Project, ProjectId, TaskId,
 };
 use lilia_storage::{NewProductEvent, ProductTx, SqliteProductStore, UnreadableTask};
 use serde::{Deserialize, Serialize};
@@ -120,6 +120,10 @@ impl ProductService {
     /// ```
     pub fn subscribe(self: &Arc<Self>, cursor: ProductEventSequence) -> Subscription {
         self.subscribers.subscribe(Arc::downgrade(self), cursor)
+    }
+
+    pub fn project(&self, id: &ProjectId) -> ProductResult<Project> {
+        self.store.get_project(id)
     }
 
     pub fn task(&self, id: &TaskId) -> ProductResult<ProductTask> {

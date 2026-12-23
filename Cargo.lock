@@ -2675,6 +2675,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lilia-plugin-project"
+version = "0.1.0"
+dependencies = [
+ "lilia-contracts",
+ "lilia-product",
+ "lilia-storage",
+ "mutsuki-agent-contracts",
+ "mutsuki-agent-sdk",
+ "mutsuki-runtime-contracts",
+ "mutsuki-runtime-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lilia-plugin-ptc"
 version = "0.1.0"
 dependencies = [

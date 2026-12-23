@@ -15,6 +15,7 @@ use crate::{CommandError, CommandValue, NewTask, TaskChange};
 pub use rules::allowed_statuses;
 
 const DEPENDENCIES_CHANGED: &str = "dependencies_changed";
+const STATUS_CHANGED: &str = "status_changed";
 const LINKED: &str = "linked_to_task";
 const UNLINKED: &str = "unlinked_from_task";
 
@@ -107,10 +108,7 @@ pub(crate) fn change(
             blocked_reason,
         } => {
             rules::set_status(&mut task, *status, blocked_reason.as_deref())?;
-            if task.status != stored.status {
-                task.sort_order = tx.next_sort_order(&task.project_id, task.status)?;
-            }
-            "status_changed"
+            STATUS_CHANGED
         }
         TaskChange::AddCriterion { text } => {
             task.completion_criteria.push(new_criterion(text)?);
@@ -131,6 +129,38 @@ pub(crate) fn change(
                 "criterion_checked"
             } else {
                 "criterion_unchecked"
+            }
+        }
+        TaskChange::SetProgress {
+            check,
+            uncheck,
+            status,
+            blocked_reason,
+        } => {
+            if let Some(id) = check.iter().find(|id| uncheck.contains(id)) {
+                return Err(invalid(
+                    "uncheck",
+                    &format!("criterion `{id}` is also to be checked"),
+                ));
+            }
+            for (ids, checked) in [(check, true), (uncheck, false)] {
+                for id in ids {
+                    rules::set_checked(&mut task, id, checked, context.actor, context.now)?;
+                }
+            }
+            match status {
+                Some(status) => {
+                    rules::set_status(&mut task, *status, blocked_reason.as_deref())?;
+                }
+                None if blocked_reason.is_some() => {
+                    return Err(invalid("blocked_reason", "goes with a status only"));
+                }
+                None => {}
+            }
+            if task.status == stored.status {
+                "progress_changed"
+            } else {
+                STATUS_CHANGED
             }
         }
         TaskChange::SetDependencies(depends_on) => {
@@ -158,6 +188,9 @@ pub(crate) fn change(
             return Ok(applied(stored, events));
         }
     };
+    if task.status != stored.status {
+        task.sort_order = tx.next_sort_order(&task.project_id, task.status)?;
+    }
     // A task can move and keep its number, if others shared it.
     if task == stored && !moved {
         return Ok(applied(stored, Vec::new()));

@@ -83,6 +83,15 @@ pub enum TaskChange {
         id: String,
         checked: bool,
     },
+    /// Checks criteria and sets the status in one step: either all of it happens or nothing.
+    SetProgress {
+        check: Vec<String>,
+        uncheck: Vec<String>,
+        /// `None` keeps it, also when all criteria are checked.
+        status: Option<ProductTaskStatus>,
+        /// Only with [`ProductTaskStatus::Blocked`].
+        blocked_reason: Option<String>,
+    },
     /// Replaces all dependencies.
     SetDependencies(Vec<TaskId>),
     /// Moves the task behind `after`, which has the same status, or to the front.

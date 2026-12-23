@@ -16,6 +16,7 @@ members = [
     "crates/plugins/lilia-plugin-mcp",
     "crates/plugins/lilia-plugin-web",
     "crates/plugins/lilia-plugin-extensions",
+    "crates/plugins/lilia-plugin-project",
     "apps/desktop",
     "apps/service",
     "xtask",
@@ -68,6 +69,7 @@ lilia-plugin-coding = { path = "crates/plugins/lilia-plugin-coding" }
 lilia-plugin-creator = { path = "crates/plugins/lilia-plugin-creator" }
 lilia-plugin-extensions = { path = "crates/plugins/lilia-plugin-extensions" }
 lilia-plugin-mcp = { path = "crates/plugins/lilia-plugin-mcp" }
+lilia-plugin-project = { path = "crates/plugins/lilia-plugin-project" }
 lilia-plugin-ptc = { path = "crates/plugins/lilia-plugin-ptc" }
 lilia-plugin-remote = { path = "crates/plugins/lilia-plugin-remote" }
 lilia-plugin-terminal = { path = "crates/plugins/lilia-plugin-terminal" }

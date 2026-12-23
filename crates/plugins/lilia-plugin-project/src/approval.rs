@@ -1,0 +1,351 @@
+//! What a person reads before deciding about a write.
+
+use lilia_contracts::{
+    CompletionCriterion, ProductTask, ProductTaskPriority, ProductTaskStatus, TaskId,
+};
+use lilia_product::allowed_statuses;
+use mutsuki_agent_contracts::{AgentError, AgentResult, PermissionRequest};
+use serde_json::Value;
+
+use crate::input::{CreateInput, ProgressInput, UpdateAction, WriteInput};
+use crate::scope::{product_error, resolve, task_in_scope};
+use crate::text::line;
+use crate::tools::{TaskTools, WRITE_TOOLS};
+use crate::view::checked;
+use crate::write::criterion;
+
+/// Longer than anything the tools accept, so only an old value is ever cut.
+const MAX_SHOWN: usize = 8_000;
+const OUTDATED: &str = "任务刚刚有了新的修改，批准后也不会写入。";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalDescription {
+    /// The question, for example `完成任务“统一写入入口”？`.
+    pub title: String,
+    pub note: Option<String>,
+    pub changes: Vec<ApprovalChange>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalChange {
+    Check(String),
+    Uncheck(String),
+    /// `None` stands for no value.
+    Set {
+        label: &'static str,
+        before: Option<String>,
+        after: Option<String>,
+    },
+}
+
+impl ApprovalDescription {
+    fn new(title: String) -> Self {
+        Self {
+            title,
+            note: None,
+            changes: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, label: &'static str, before: Option<String>, after: Option<String>) {
+        let shown = |text: Option<String>| {
+            text.filter(|text| !text.is_empty())
+                .map(|text| shortened(&text))
+        };
+        let (before, after) = (shown(before), shown(after));
+        if before != after {
+            self.changes.push(ApprovalChange::Set {
+                label,
+                before,
+                after,
+            });
+        }
+    }
+
+    /// For places that show plain text.
+    pub fn to_text(&self) -> String {
+        let mut lines = vec![self.title.clone()];
+        lines.extend(self.note.clone());
+        lines.extend(self.changes.iter().map(|change| match change {
+            ApprovalChange::Check(text) => format!("勾选条件「{text}」"),
+            ApprovalChange::Uncheck(text) => format!("取消勾选条件「{text}」"),
+            ApprovalChange::Set {
+                label,
+                before: None,
+                after: Some(after),
+            } => format!("{label}：{}", indented(after)),
+            ApprovalChange::Set {
+                label,
+                before,
+                after,
+            } => format!(
+                "{label}\n  原来：{}\n  改为：{}",
+                before.as_deref().map_or("无".into(), indented),
+                after.as_deref().map_or("无".into(), indented),
+            ),
+        }));
+        lines.join("\n")
+    }
+}
+
+/// Describes the call behind `request`, whose arguments are `input`, against the task as it is now.
+/// `None` for a tool of another plugin. A call that cannot be described would fail if approved.
+pub fn describe_approval(
+    tools: &TaskTools,
+    request: &PermissionRequest,
+    input: &Value,
+) -> AgentResult<Option<ApprovalDescription>> {
+    if !WRITE_TOOLS.contains(&request.tool.as_str()) {
+        return Ok(None);
+    }
+    let input = WriteInput::parse(&request.tool, input)?;
+    let scope = resolve(&tools.scopes, Some(&request.session_id))?;
+    let siblings = || {
+        tools
+            .service
+            .tasks_in_project(&scope.project_id)
+            .map_err(product_error)
+    };
+    let read_task = |id: &TaskId| task_in_scope(&tools.service, &scope, id);
+    let description = match &input {
+        WriteInput::Create(input) => {
+            let project = tools.service.project(&scope.project_id);
+            let project = line(&project.map_err(product_error)?.name);
+            create(input, &project, &siblings()?)
+        }
+        WriteInput::Update(input) => {
+            let task = read_task(&input.task_id)?;
+            let mut description = ApprovalDescription::new(update_title(&task, &input.action));
+            if input.revision.matches(task.revision) {
+                not_archived(&task)?;
+                update(&mut description, &task, &input.action, &siblings()?)?;
+            } else {
+                description.note = Some(OUTDATED.into());
+            }
+            description
+        }
+        WriteInput::Progress(input) => {
+            let task = read_task(&input.task_id)?;
+            let mut description = ApprovalDescription::new(progress_title(&task, input));
+            if input.revision.matches(task.revision) {
+                not_archived(&task)?;
+                progress(&mut description, &task, input)?;
+            } else {
+                description.note = Some(OUTDATED.into());
+            }
+            description
+        }
+    };
+    Ok(Some(description))
+}
+
+fn not_archived(task: &ProductTask) -> AgentResult<()> {
+    if task.archived {
+        return Err(would_fail("an archived task must be restored first"));
+    }
+    Ok(())
+}
+
+fn would_fail(message: &str) -> AgentError {
+    AgentError::new("task.invalid_state", message)
+}
+
+fn create(input: &CreateInput, project: &str, siblings: &[ProductTask]) -> ApprovalDescription {
+    let mut description =
+        ApprovalDescription::new(format!("在项目“{project}”中新建任务“{}”？", input.title));
+    description.set("说明", None, input.description.clone());
+    if let Some(priority) = input.priority {
+        description.set("优先级", None, Some(priority_name(priority).into()));
+    }
+    description.set("标签", None, tag_names(&input.tags));
+    for text in &input.completion_criteria {
+        description.set("完成条件", None, Some(text.clone()));
+    }
+    description.set("依赖任务", None, task_names(&input.depends_on, siblings));
+    if input.link_conversation {
+        description.set("关联会话", None, Some("当前会话".into()));
+    }
+    description
+}
+
+fn update_title(task: &ProductTask, action: &UpdateAction) -> String {
+    let title = shortened(&task.title);
+    match action {
+        UpdateAction::Edit { .. } => format!("修改任务“{title}”？"),
+        UpdateAction::SetDependencies { .. } => format!("修改任务“{title}”的依赖？"),
+        UpdateAction::AddCriterion { .. } => format!("为任务“{title}”添加完成条件？"),
+        UpdateAction::EditCriterion { .. } => format!("修改任务“{title}”的完成条件？"),
+        UpdateAction::RemoveCriterion { .. } => format!("移除任务“{title}”的完成条件？"),
+        UpdateAction::LinkConversation {} => format!("将当前会话关联到任务“{title}”？"),
+    }
+}
+
+fn update(
+    description: &mut ApprovalDescription,
+    task: &ProductTask,
+    action: &UpdateAction,
+    siblings: &[ProductTask],
+) -> AgentResult<()> {
+    match action {
+        UpdateAction::Edit {
+            title,
+            description: text,
+            priority,
+            tags,
+        } => {
+            if let Some(title) = title {
+                description.set("标题", Some(task.title.clone()), Some(title.clone()));
+            }
+            if let Some(text) = text {
+                description.set("说明", task.description.clone(), Some(text.clone()));
+            }
+            if let Some(priority) = priority {
+                description.set(
+                    "优先级",
+                    Some(priority_name(task.priority).into()),
+                    Some(priority_name(*priority).into()),
+                );
+            }
+            if let Some(tags) = tags {
+                description.set("标签", tag_names(&task.tags), tag_names(tags));
+            }
+        }
+        UpdateAction::SetDependencies { depends_on } => description.set(
+            "依赖任务",
+            task_names(&task.depends_on, siblings),
+            task_names(depends_on, siblings),
+        ),
+        UpdateAction::AddCriterion { text } => {
+            description.set("完成条件", None, Some(text.clone()));
+        }
+        UpdateAction::EditCriterion { criterion_id, text } => {
+            let old = criterion(task, criterion_id)?;
+            description.set("完成条件", Some(old.text.clone()), Some(text.clone()));
+            if is_checked(old) && !description.changes.is_empty() {
+                description.note = Some("修改后需要重新勾选。".into());
+            }
+        }
+        UpdateAction::RemoveCriterion { criterion_id } => {
+            let old = criterion(task, criterion_id)?;
+            description.set("完成条件", Some(old.text.clone()), None);
+        }
+        UpdateAction::LinkConversation {} => {}
+    }
+    Ok(())
+}
+
+fn progress_title(task: &ProductTask, input: &ProgressInput) -> String {
+    let title = shortened(&task.title);
+    match input.status {
+        Some(ProductTaskStatus::Done) => format!("完成任务“{title}”？"),
+        Some(ProductTaskStatus::Cancelled) => format!("取消任务“{title}”？"),
+        Some(status) => format!("将任务“{title}”标为{}？", status_name(status)),
+        None if input.uncheck.is_empty() => format!("勾选任务“{title}”的完成条件？"),
+        None if input.check.is_empty() => format!("取消勾选任务“{title}”的完成条件？"),
+        None => format!("更新任务“{title}”的完成条件？"),
+    }
+}
+
+fn progress(
+    description: &mut ApprovalDescription,
+    task: &ProductTask,
+    input: &ProgressInput,
+) -> AgentResult<()> {
+    let mut open = task.completion_criteria.len() - checked(task);
+    for id in &input.check {
+        let criterion = criterion(task, id)?;
+        if !is_checked(criterion) {
+            open -= 1;
+            let text = shortened(&criterion.text);
+            description.changes.push(ApprovalChange::Check(text));
+        }
+    }
+    for id in &input.uncheck {
+        let criterion = criterion(task, id)?;
+        if is_checked(criterion) {
+            open += 1;
+            let text = shortened(&criterion.text);
+            description.changes.push(ApprovalChange::Uncheck(text));
+        }
+    }
+    if let Some(status) = input.status {
+        if status != task.status && !allowed_statuses(task.status).contains(&status) {
+            return Err(would_fail(
+                "a finished or cancelled task must be reopened first",
+            ));
+        }
+        description.set(
+            "状态",
+            Some(status_name(task.status).into()),
+            Some(status_name(status).into()),
+        );
+        description.set(
+            "受阻原因",
+            task.blocked_reason.clone(),
+            input.blocked_reason.clone(),
+        );
+        if status == ProductTaskStatus::Done {
+            description.note = if open > 0 {
+                Some(format!("还有 {open} 个完成条件没有勾选。"))
+            } else if input.check.is_empty() {
+                None
+            } else {
+                Some("代理认为剩余条件已满足。".into())
+            };
+        }
+    }
+    Ok(())
+}
+
+fn is_checked(criterion: &CompletionCriterion) -> bool {
+    criterion.checked_at.is_some()
+}
+
+fn status_name(status: ProductTaskStatus) -> &'static str {
+    match status {
+        ProductTaskStatus::Todo => "待开始",
+        ProductTaskStatus::InProgress => "进行中",
+        ProductTaskStatus::Blocked => "受阻",
+        ProductTaskStatus::Done => "已完成",
+        ProductTaskStatus::Cancelled => "已取消",
+    }
+}
+
+fn priority_name(priority: ProductTaskPriority) -> &'static str {
+    match priority {
+        ProductTaskPriority::Low => "低",
+        ProductTaskPriority::Normal => "普通",
+        ProductTaskPriority::High => "高",
+        ProductTaskPriority::Urgent => "紧急",
+    }
+}
+
+fn tag_names(tags: &[String]) -> Option<String> {
+    (!tags.is_empty()).then(|| tags.join("、"))
+}
+
+fn task_names(ids: &[TaskId], siblings: &[ProductTask]) -> Option<String> {
+    let names: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            siblings.iter().find(|task| &task.id == id).map_or_else(
+                || line(id.as_str()),
+                |task| format!("“{}”", line(&task.title)),
+            )
+        })
+        .collect();
+    (!names.is_empty()).then(|| names.join("、"))
+}
+
+fn shortened(text: &str) -> String {
+    let length = text.chars().count();
+    if length <= MAX_SHOWN {
+        return text.to_owned();
+    }
+    let start: String = text.chars().take(MAX_SHOWN).collect();
+    format!("{start}…（共 {length} 字，未全部显示）")
+}
+
+fn indented(text: &str) -> String {
+    text.replace('\n', "\n    ")
+}

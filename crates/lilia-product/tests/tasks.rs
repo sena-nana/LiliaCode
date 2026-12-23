@@ -452,6 +452,63 @@ fn criteria_keep_their_ids_and_a_new_text_must_be_checked_again() {
 }
 
 #[test]
+fn progress_happens_as_a_whole_or_not_at_all() {
+    let bench = Bench::new();
+    let mut new = NewTask::new(project_id("p-1"), "Task");
+    new.completion_criteria = vec!["a".into(), "b".into()];
+    let task = bench.create_with(new).unwrap();
+    let ids: Vec<String> = task
+        .completion_criteria
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    let progress = |check: &[&String], uncheck: &[&String], status, reason: Option<&str>| {
+        TaskChange::SetProgress {
+            check: check.iter().map(|id| (*id).clone()).collect(),
+            uncheck: uncheck.iter().map(|id| (*id).clone()).collect(),
+            status,
+            blocked_reason: reason.map(Into::into),
+        }
+    };
+    let done = Some(ProductTaskStatus::Done);
+
+    let all = bench
+        .try_change(&task, progress(&[&ids[0], &ids[1]], &[], done, None))
+        .unwrap();
+    assert_eq!(all.events.len(), 1);
+    let finished = task_of(all);
+    assert_eq!(finished.revision, task.revision.next());
+    assert_eq!(finished.status, ProductTaskStatus::Done);
+    assert!(
+        finished
+            .completion_criteria
+            .iter()
+            .all(|c| c.checked_at.is_some())
+    );
+
+    let blocked = Some(ProductTaskStatus::Blocked);
+    let unknown = "unknown".to_owned();
+    for refused in [
+        progress(&[], &[&ids[0], &unknown], None, None),
+        progress(&[&ids[0]], &[&ids[0]], None, None),
+        progress(&[], &[&ids[0]], blocked, None),
+        progress(&[], &[&ids[0]], None, Some("why")),
+        progress(&[], &[&ids[0]], Some(ProductTaskStatus::Todo), Some("why")),
+    ] {
+        product_error(bench.try_change(&finished, refused));
+        assert_eq!(bench.service.task(&task.id).unwrap(), finished);
+    }
+
+    let unchecked = bench.change(&finished, progress(&[], &[&ids[0]], None, None));
+    assert_eq!(unchecked.status, ProductTaskStatus::Done);
+    assert_eq!(unchecked.completion_criteria[0].checked_at, None);
+    let again = bench
+        .try_change(&unchecked, progress(&[], &[&ids[0]], done, None))
+        .unwrap();
+    assert!(again.events.is_empty());
+}
+
+#[test]
 fn editing_touches_only_the_given_fields_and_needs_a_title() {
     let bench = Bench::new();
     let mut new = NewTask::new(project_id("p-1"), " Task ");
