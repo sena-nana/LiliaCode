@@ -1,3 +1,5 @@
+mod support;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -14,7 +16,6 @@ use lilia_harness::{
     TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE,
     TaskAccessState, TaskReadOnlyReason, is_mutating_tool_blocked_in_plan_mode,
 };
-use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
 use mutsuki_agent_contracts::{AgentRunStatus, CredentialRef};
 use serde_json::{Value, json};
@@ -234,7 +235,7 @@ fn p2_code_checkpoint_records_first_touch_across_write_and_patch_and_restores_at
     });
 
     let mut runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             providers: vec![openai_provider(endpoint)],
@@ -486,7 +487,7 @@ fn p2_parallel_writing_subagents_isolate_in_git_worktrees_without_racing_main_wo
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             providers: vec![openai_provider(endpoint)],
@@ -675,7 +676,7 @@ fn p2_aborted_worktree_subagent_cleans_up_isolated_worktree() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             providers: vec![openai_provider(endpoint)],
@@ -900,7 +901,7 @@ fn p2_workspace_file_ops_mcp_allowlist_browser_and_remote_hmac() {
         .expect("disable require_hmac");
     assert!(!runtime.remote_require_hmac());
     assert!(!runtime.remote_status().expect("remote status").require_hmac);
-    drop(runtime);
+    drop((runtime, executor));
 
     let reopened =
         LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("reopen runtime");
@@ -944,7 +945,7 @@ fn archived_task_blocks_prompt_edit_regenerate_and_compact_but_allows_fork_and_r
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![openai_provider(endpoint)],

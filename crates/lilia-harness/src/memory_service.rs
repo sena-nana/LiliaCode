@@ -2491,7 +2491,12 @@ mod tests {
     #[test]
     fn fts5_bm25_and_hit_count_recency_boost_rank_relevant_memories_higher() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(SqliteProductStore::open(temp.path().join("product.db")).unwrap());
+        let writer = lilia_storage::HomeWriter::acquire(
+            &lilia_storage::LiliaDataPaths::from_home(temp.path()),
+            lilia_storage::WriterRole::Command,
+        )
+        .unwrap();
+        let store = Arc::new(SqliteProductStore::open(&writer).unwrap());
         let svc = MemoryService::new(store).unwrap();
 
         let alpha = svc

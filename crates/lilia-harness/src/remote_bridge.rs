@@ -11,7 +11,7 @@ use lilia_plugin_coding::{
 };
 use lilia_plugin_remote::{
     KeepAwakeBackend, RemoteBridgeEvent, RemoteBridgeHandle, RemoteCommandHandler,
-    RemoteControlManager, RemoteError, advertised_bridge_url, start_bridge,
+    RemoteControlManager, RemoteError, start_bridge,
 };
 use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::{LiliaDataPaths, SqliteProductStore};
@@ -1279,65 +1279,6 @@ impl KeepAwakeBackend for PlatformKeepAwakeBackend {
     }
 }
 
-pub const SERVICE_LOCK_REL_DIR: &str = "run";
-pub const SERVICE_LOCK_FILE_NAME: &str = "service.lock";
-pub const SERVICE_JSON_FILE_NAME: &str = "service.json";
-
-/// Active external `lilia-service --serve` daemon detected via OS lock + `service.json`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AttachedServiceInfo {
-    pub pid: u32,
-    pub bind_addr: String,
-    pub bridge_url: String,
-}
-
-/// Probes `$LILIA_HOME/run/service.lock` and `$LILIA_HOME/run/service.json` to detect whether an
-/// external `lilia-service --serve` daemon is actively running for `lilia_home`.
-pub fn detect_running_lilia_service(lilia_home: &std::path::Path) -> Option<AttachedServiceInfo> {
-    let run_dir = lilia_home.join(SERVICE_LOCK_REL_DIR);
-    let os_lock_path = run_dir.join(SERVICE_LOCK_FILE_NAME);
-    let json_path = run_dir.join(SERVICE_JSON_FILE_NAME);
-    if !os_lock_path.exists() || !json_path.exists() {
-        return None;
-    }
-    let lock_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&os_lock_path)
-        .ok()?;
-    match lock_file.try_lock() {
-        Ok(()) => {
-            drop(lock_file);
-            None
-        }
-        Err(_) => {
-            let raw = std::fs::read_to_string(&json_path).ok()?;
-            let parsed: Value = serde_json::from_str(&raw).ok()?;
-            let bind_addr = parsed
-                .get("bind_addr")
-                .and_then(Value::as_str)?
-                .trim()
-                .to_owned();
-            if bind_addr.is_empty() {
-                return None;
-            }
-            let pid = parsed
-                .get("pid")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(0);
-            let bridge_url = bind_addr
-                .parse::<SocketAddr>()
-                .map(advertised_bridge_url)
-                .unwrap_or_else(|_| format!("http://{bind_addr}"));
-            Some(AttachedServiceInfo {
-                pid,
-                bind_addr,
-                bridge_url,
-            })
-        }
-    }
-}
 
 /// Sync-friendly local HTTP + SSE bridge host wrapping `lilia-plugin-remote`'s
 /// [`RemoteBridgeHandle`] and `lilia_platform::power::KeepAwakeGuard`.
@@ -1515,7 +1456,7 @@ impl RemoteBridgeServer {
     }
 
     /// Starts the loopback HTTP/1.1 JSON + SSE remote bridge bound to
-    /// `127.0.0.1:<configured_port>` (falling back to `:0` only on bind conflict) and
+    /// `127.0.0.1:<configured_port>` (falling back to `:0` if that start fails) and
     /// automatically restarts the listener if `configured_port` changes while running.
     pub fn start_loopback_configured_port(
         manager: Arc<RemoteControlManager>,
@@ -1539,8 +1480,8 @@ impl RemoteBridgeServer {
     }
 
     /// Starts the LAN-accessible HTTPS JSON + SSE remote bridge bound to
-    /// `0.0.0.0:<configured_port>` (default `41478`, falling back to a free ephemeral port only on
-    /// bind conflict), advertising the detected non-loopback LAN IPv4 address.
+    /// `0.0.0.0:<configured_port>` (default `41478`, falling back to a free ephemeral port
+    /// if that start fails), advertising the detected non-loopback LAN IPv4 address.
     pub fn start_lan(
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
@@ -2027,7 +1968,8 @@ fn harness_to_remote_error(err: HarnessError) -> RemoteError {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpStream;
+    use std::net::{Ipv4Addr, TcpStream};
+    use std::sync::atomic::{AtomicU16, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use lilia_platform::power::active_keep_awake_count;
@@ -2045,6 +1987,22 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0)
+    }
+
+    /// A free port below the ephemeral range, checked without ever listening on it: a child process
+    /// forked by a parallel test would keep a probe listener open after it is dropped here.
+    fn unused_port() -> u16 {
+        const FIRST: u16 = 20_000;
+        const COUNT: u16 = 12_000;
+        static OFFSET: AtomicU16 = AtomicU16::new(0);
+        let process_offset = (std::process::id() % 750) as u16 * 16;
+        (0..COUNT)
+            .map(|_| {
+                let offset = OFFSET.fetch_add(1, Ordering::Relaxed);
+                FIRST + (process_offset + offset % COUNT) % COUNT
+            })
+            .find(|port| TcpStream::connect((Ipv4Addr::LOCALHOST, *port)).is_err())
+            .expect("a free port")
     }
 
     fn read_sse_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<String> {
@@ -2278,12 +2236,9 @@ mod tests {
     }
 
     #[test]
-    fn start_lan_uses_configured_port_and_falls_back_only_on_conflict() {
+    fn start_lan_uses_configured_port_and_falls_back_on_conflict() {
         let dir = tempdir().expect("tempdir");
-        let runtime = LiliaHarnessRuntime::open(
-            lilia_storage::LiliaDataPaths::from_home(dir.path()),
-            LiliaMode::Standard,
-        )
+        let runtime = LiliaHarnessRuntime::open_in_dir(dir.path(), LiliaMode::Standard)
         .expect("open runtime");
         let conflict = std::net::TcpListener::bind("0.0.0.0:0").expect("bind ephemeral port");
         let busy_port = conflict.local_addr().expect("busy local addr").port();
@@ -2303,14 +2258,17 @@ mod tests {
         assert_ne!(fallback_bridge.local_addr().port(), busy_port);
         fallback_bridge.shutdown();
 
-        // Once the conflict clears, start_lan binds the persisted configured_port directly.
-        drop(conflict);
+        let free_port = unused_port();
+        runtime
+            .remote_manager()
+            .set_configured_port(free_port)
+            .expect("persist free port");
         let fixed_bridge = super::RemoteBridgeServer::start_lan(
             runtime.remote_manager(),
             runtime.remote_handler(),
         )
         .expect("start_lan configured port");
-        assert_eq!(fixed_bridge.local_addr().port(), busy_port);
+        assert_eq!(fixed_bridge.local_addr().port(), free_port);
 
         // A LAN bridge hands out an encrypted address together with the certificate to pin.
         runtime.remote_set_host_enabled(true).expect("host on");
@@ -2358,10 +2316,7 @@ mod tests {
         assert!(commit.status.success(), "git commit failed");
         std::fs::write(repo_dir.join("hello.txt"), "one\ntwo\n").expect("modify file");
 
-        let runtime = LiliaHarnessRuntime::open(
-            lilia_storage::LiliaDataPaths::from_home(dir.path()),
-            LiliaMode::Code,
-        )
+        let runtime = LiliaHarnessRuntime::open_in_dir(dir.path(), LiliaMode::Code)
         .expect("open runtime");
         runtime
             .save_provider_profile(crate::LiliaProviderProfile {
@@ -2472,18 +2427,11 @@ mod tests {
     #[test]
     fn live_bridge_restarts_when_configured_port_changes() {
         let dir = tempdir().expect("tempdir");
-        let runtime = LiliaHarnessRuntime::open(
-            lilia_storage::LiliaDataPaths::from_home(dir.path()),
-            LiliaMode::Standard,
-        )
+        let runtime = LiliaHarnessRuntime::open_in_dir(dir.path(), LiliaMode::Standard)
         .expect("open runtime");
 
-        let probe1 = std::net::TcpListener::bind("127.0.0.1:0").expect("probe1");
-        let port1 = probe1.local_addr().unwrap().port();
-        drop(probe1);
-        let probe2 = std::net::TcpListener::bind("127.0.0.1:0").expect("probe2");
-        let port2 = probe2.local_addr().unwrap().port();
-        drop(probe2);
+        let port1 = unused_port();
+        let port2 = unused_port();
         assert_ne!(port1, port2);
 
         runtime
@@ -2512,10 +2460,15 @@ mod tests {
             .send()
             .expect("GET /status on restarted port");
         assert_eq!(resp.status().as_u16(), 200);
-        assert!(
-            TcpStream::connect(format!("127.0.0.1:{port1}")).is_err(),
-            "old port must be closed after live restart"
-        );
+        // A child forked by a parallel test can hold the old listener until it execs.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while TcpStream::connect((Ipv4Addr::LOCALHOST, port1)).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "old port must be closed after live restart"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         bridge.shutdown();
     }
 }

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use lilia_harness::LiliaProviderConfig;
+use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
 use mutsuki_agent_adapter_api::{
     ModelAdapterFuture, ModelProtocolAdapter, ModelStreamFuture, ModelStreamSink,
 };
@@ -13,6 +14,16 @@ use mutsuki_agent_contracts::{
     ProtocolError, ProviderInstanceDescriptor,
 };
 use serde_json::Value;
+
+/// Keeps tests away from the keyring of the machine. The store is shared by the whole test process.
+pub fn use_in_memory_credentials() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        lilia_platform::set_credential_store(
+            keyring_core::mock::Store::new().expect("in-memory credential store"),
+        );
+    });
+}
 
 pub type Reply = Result<AgentModelGenerateResult, ProtocolError>;
 
@@ -146,4 +157,15 @@ pub fn tool_call(call_id: &str, name: &str, input: Value) -> Reply {
         }],
         AgentUsage::new(12, 6),
     )
+}
+
+/// The writer of a test home, as a host would acquire it before opening a runtime. The runtime
+/// reads credentials from memory.
+pub fn writer(home: impl AsRef<std::path::Path>) -> HomeWriter {
+    use_in_memory_credentials();
+    HomeWriter::acquire(
+        &LiliaDataPaths::from_home(home.as_ref()),
+        WriterRole::Desktop,
+    )
+    .expect("acquire home writer")
 }

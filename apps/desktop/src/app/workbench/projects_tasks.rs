@@ -129,6 +129,9 @@ impl LiliaDesktopApp {
         }
         let pid = ProjectId::new(project_id).map_err(HarnessError::from)?;
         self.harness_read().delete_project(&pid)?;
+        self.tasks.cancel(&crate::app::tasks::TaskScope::Project(
+            project_id.to_owned(),
+        ));
 
         let active_project = store.shell().active_project_id().get_untracked();
         let active_task = store.shell().active_task_id().get_untracked();

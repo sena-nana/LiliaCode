@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use lilia_storage::LiliaDataPaths;
+use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
 use mutsuki_agent_contracts::{AgentRole, AgentRunStatus};
 use serde::{Deserialize, Serialize};
 
@@ -88,8 +88,9 @@ impl EvalCase {
         let workspace = scratch.join("workspace");
         std::fs::create_dir_all(&workspace)?;
         write_files(&workspace, &self.files)?;
+        let home = LiliaDataPaths::from_home(scratch.join("home"));
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(scratch.join("home")),
+            HomeWriter::acquire(&home, WriterRole::Command)?,
             LiliaMode::Code,
             LiliaHarnessOptions {
                 workspace_root: Some(workspace.clone()),

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,7 +20,6 @@ pub const INSTANCE_LOCK_FILE_NAME: &str = "instance.json";
 const IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const IPC_IO_TIMEOUT: Duration = Duration::from_millis(2_000);
 const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
-const MAX_ACQUIRE_ATTEMPTS: usize = 4;
 
 /// Structured CLI launch / handoff request forwarded to or queued for the primary desktop instance.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,16 +42,7 @@ impl LaunchRequest {
     }
 }
 
-/// Result of attempting to claim single-instance ownership for a `$LILIA_HOME`.
-#[derive(Debug)]
-pub enum SingleInstanceOutcome {
-    /// This process is the primary instance and holds the lock + IPC listener until dropped.
-    Primary(SingleInstanceGuard),
-    /// An already-running primary instance accepted the forwarded [`LaunchRequest`].
-    Forwarded,
-}
-
-/// RAII guard owning the single-instance lock file and local loopback IPC listener.
+/// The published address of this desktop and its loopback IPC listener. Dropping it withdraws both.
 #[derive(Debug)]
 pub struct SingleInstanceGuard {
     lock_path: PathBuf,
@@ -173,158 +163,147 @@ pub fn set_launch_request_callback(callback: Option<Arc<dyn Fn(LaunchRequest) + 
     LaunchHandoffHub::global().set_callback(callback);
 }
 
-/// Claims single-instance ownership for `lilia_home`, or forwards `initial_request` to the
-/// already-running primary instance over local loopback IPC.
-///
-/// Incoming requests (and non-empty `initial_request` on cold start) are delivered to the
-/// process handoff queue readable via [`take_pending_launch_requests`] or
-/// [`set_launch_request_callback`].
-pub fn acquire_single_instance(
-    lilia_home: &Path,
-    initial_request: LaunchRequest,
-) -> PlatformResult<SingleInstanceOutcome> {
-    acquire_single_instance_with_handler(lilia_home, initial_request, enqueue_launch_request)
+fn instance_file(lilia_home: &Path) -> PathBuf {
+    lilia_home
+        .join(INSTANCE_LOCK_REL_DIR)
+        .join(INSTANCE_LOCK_FILE_NAME)
 }
 
-/// Claims single-instance ownership for `lilia_home`, invoking `on_request` for every forwarded
-/// [`LaunchRequest`] (and for a non-empty `initial_request` when becoming primary).
-pub fn acquire_single_instance_with_handler<F>(
-    lilia_home: &Path,
-    initial_request: LaunchRequest,
-    on_request: F,
-) -> PlatformResult<SingleInstanceOutcome>
-where
-    F: Fn(LaunchRequest) + Send + Sync + 'static,
-{
-    let run_dir = lilia_home.join(INSTANCE_LOCK_REL_DIR);
-    fs::create_dir_all(&run_dir).map_err(|error| {
-        PlatformError::new(
-            "single_instance_dir_failed",
-            format!(
-                "failed to create runtime lock directory {}: {error}",
-                run_dir.display()
-            ),
-            true,
-        )
-    })?;
-    let lock_path = run_dir.join(INSTANCE_LOCK_FILE_NAME);
-    let handler: LaunchCallback = Arc::new(on_request);
+/// Hands one launch to the desktop that published its address in `lilia_home`.
+///
+/// It never changes that address: only the holder of the home can tell whether it is out of date.
+pub struct LaunchForwarder<'a> {
+    instance_file: PathBuf,
+    request: &'a LaunchRequest,
+    /// Token of the instance that was sent the request without confirming it. It may still act on
+    /// it, so the request is not sent there twice.
+    unconfirmed: Option<String>,
+}
 
-    for _attempt in 0..MAX_ACQUIRE_ATTEMPTS {
-        if lock_path.exists() {
-            match try_forward_to_existing(&lock_path, &initial_request) {
-                ExistingLockState::Forwarded => return Ok(SingleInstanceOutcome::Forwarded),
-                ExistingLockState::Stale => {
-                    let _ = fs::remove_file(&lock_path);
-                }
-            }
-        }
-
-        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-            .map_err(|error| {
-                PlatformError::new(
-                    "single_instance_bind_failed",
-                    format!("failed to bind single-instance IPC listener: {error}"),
-                    true,
-                )
-            })?;
-        let local_addr = listener.local_addr().map_err(|error| {
-            PlatformError::new(
-                "single_instance_bind_failed",
-                format!("failed to read single-instance listener address: {error}"),
-                true,
-            )
-        })?;
-
-        let pid = std::process::id();
-        let token = generate_ipc_token()?;
-        let record = InstanceLockRecord {
-            pid,
-            port: local_addr.port(),
-            token: token.clone(),
-            started_at_unix_ms: now_unix_ms(),
-        };
-        let encoded = encode_instance_lock_json(&record);
-
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                if let Err(error) = file
-                    .write_all(encoded.as_bytes())
-                    .and_then(|_| file.flush())
-                {
-                    let _ = fs::remove_file(&lock_path);
-                    return Err(PlatformError::new(
-                        "single_instance_lock_write_failed",
-                        format!(
-                            "failed to write single-instance lock {}: {error}",
-                            lock_path.display()
-                        ),
-                        true,
-                    ));
-                }
-                drop(file);
-
-                if !initial_request.is_empty() {
-                    handler(initial_request);
-                }
-
-                let shutdown = Arc::new(AtomicBool::new(false));
-                let shutdown_worker = Arc::clone(&shutdown);
-                let expected_token = token.clone();
-                let worker_handler = Arc::clone(&handler);
-
-                let thread = std::thread::Builder::new()
-                    .name("lilia-single-instance".to_string())
-                    .spawn(move || {
-                        run_ipc_listener(listener, expected_token, shutdown_worker, worker_handler);
-                    })
-                    .map_err(|error| {
-                        let _ = fs::remove_file(&lock_path);
-                        PlatformError::new(
-                            "single_instance_thread_failed",
-                            format!("failed to spawn single-instance IPC thread: {error}"),
-                            true,
-                        )
-                    })?;
-
-                return Ok(SingleInstanceOutcome::Primary(SingleInstanceGuard {
-                    lock_path,
-                    local_addr,
-                    pid,
-                    token,
-                    shutdown,
-                    thread: Some(thread),
-                }));
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                drop(listener);
-                continue;
-            }
-            Err(error) => {
-                return Err(PlatformError::new(
-                    "single_instance_lock_failed",
-                    format!(
-                        "failed to create single-instance lock {}: {error}",
-                        lock_path.display()
-                    ),
-                    true,
-                ));
-            }
+impl<'a> LaunchForwarder<'a> {
+    pub fn new(lilia_home: &Path, request: &'a LaunchRequest) -> Self {
+        Self {
+            instance_file: instance_file(lilia_home),
+            request,
+            unconfirmed: None,
         }
     }
 
-    Err(PlatformError::new(
-        "single_instance_contention",
-        format!(
-            "failed to acquire or forward single-instance lock at {} after {MAX_ACQUIRE_ATTEMPTS} attempts",
-            lock_path.display()
-        ),
-        true,
-    ))
+    /// Returns `true` once a running desktop confirmed the launch. May be called repeatedly.
+    pub fn try_forward(&mut self) -> bool {
+        let Some(record) = fs::read_to_string(&self.instance_file)
+            .ok()
+            .and_then(|raw| parse_instance_lock_json(&raw).ok())
+        else {
+            return false;
+        };
+        if record.port == 0
+            || record.token.is_empty()
+            || self.unconfirmed.as_ref() == Some(&record.token)
+            || !is_process_alive(record.pid)
+        {
+            return false;
+        }
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), record.port);
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, IPC_CONNECT_TIMEOUT) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+
+        let payload = encode_ipc_request_line(&record.token, self.request);
+        self.unconfirmed = Some(record.token);
+        if stream.write_all(payload.as_bytes()).is_err() || stream.flush().is_err() {
+            return false;
+        }
+        let mut response = String::new();
+        BufReader::new(stream)
+            .read_line(&mut response)
+            .is_ok_and(|_| parse_ipc_ack_ok(&response))
+    }
+}
+
+/// Publishes this process as the desktop of `lilia_home` and calls `on_request` for every launch
+/// forwarded to it.
+///
+/// Only the holder of the home's writer lock may call this, and it must keep the lock until the
+/// guard is dropped: an address left behind by a crashed desktop is replaced without asking.
+pub fn publish_instance<F>(lilia_home: &Path, on_request: F) -> PlatformResult<SingleInstanceGuard>
+where
+    F: Fn(LaunchRequest) + Send + Sync + 'static,
+{
+    let failed = |code, action: &str, error: std::io::Error| {
+        PlatformError::new(code, format!("failed to {action}: {error}"), true)
+    };
+    let lock_path = instance_file(lilia_home);
+    if let Some(run_dir) = lock_path.parent() {
+        fs::create_dir_all(run_dir).map_err(|error| {
+            failed(
+                "single_instance_dir_failed",
+                "create the run directory",
+                error,
+            )
+        })?;
+    }
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).map_err(
+        |error| {
+            failed(
+                "single_instance_bind_failed",
+                "bind the IPC listener",
+                error,
+            )
+        },
+    )?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|error| failed("single_instance_bind_failed", "read the IPC address", error))?;
+
+    let pid = std::process::id();
+    let token = generate_ipc_token()?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let thread = std::thread::Builder::new()
+        .name("lilia-single-instance".to_string())
+        .spawn({
+            let token = token.clone();
+            let shutdown = Arc::clone(&shutdown);
+            move || run_ipc_listener(listener, token, shutdown, Arc::new(on_request))
+        })
+        .map_err(|error| {
+            failed(
+                "single_instance_thread_failed",
+                "start the IPC thread",
+                error,
+            )
+        })?;
+    // From here on a failure stops the listener by dropping the guard.
+    let guard = SingleInstanceGuard {
+        lock_path,
+        local_addr,
+        pid,
+        token,
+        shutdown,
+        thread: Some(thread),
+    };
+
+    let record = encode_instance_lock_json(&InstanceLockRecord {
+        pid,
+        port: local_addr.port(),
+        token: guard.token.clone(),
+        started_at_unix_ms: now_unix_ms(),
+    });
+    // Renamed into place, so that no launch can read a half-written address.
+    let tmp = guard.lock_path.with_extension("json.tmp");
+    fs::write(&tmp, record)
+        .and_then(|()| fs::rename(&tmp, &guard.lock_path))
+        .map_err(|error| {
+            failed(
+                "single_instance_lock_write_failed",
+                "publish the address",
+                error,
+            )
+        })?;
+    Ok(guard)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -333,42 +312,6 @@ struct InstanceLockRecord {
     port: u16,
     token: String,
     started_at_unix_ms: u64,
-}
-
-enum ExistingLockState {
-    Forwarded,
-    Stale,
-}
-
-fn try_forward_to_existing(lock_path: &Path, request: &LaunchRequest) -> ExistingLockState {
-    let Ok(raw) = fs::read_to_string(lock_path) else {
-        return ExistingLockState::Stale;
-    };
-    let Ok(record) = parse_instance_lock_json(&raw) else {
-        return ExistingLockState::Stale;
-    };
-    if record.port == 0 || record.token.is_empty() || !is_process_alive(record.pid) {
-        return ExistingLockState::Stale;
-    }
-
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), record.port);
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, IPC_CONNECT_TIMEOUT) else {
-        return ExistingLockState::Stale;
-    };
-    let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
-
-    let payload = encode_ipc_request_line(&record.token, request);
-    if stream.write_all(payload.as_bytes()).is_err() || stream.flush().is_err() {
-        return ExistingLockState::Stale;
-    }
-
-    let mut reader = BufReader::new(stream);
-    let mut response = String::new();
-    match reader.read_line(&mut response) {
-        Ok(n) if n > 0 && parse_ipc_ack_ok(&response) => ExistingLockState::Forwarded,
-        _ => ExistingLockState::Stale,
-    }
 }
 
 fn run_ipc_listener(
@@ -1086,26 +1029,12 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
 
         let (tx, rx) = mpsc::channel::<LaunchRequest>();
-        let initial = LaunchRequest {
-            project_path: Some(PathBuf::from(r"C:\Work\Initial Project")),
-            mode: Some("standard".to_string()),
-            new_task_title: None,
-            prompt: None,
-            import_legacy_path: None,
-        };
-
-        let primary = acquire_single_instance_with_handler(&home, initial.clone(), move |req| {
+        assert!(!LaunchForwarder::new(&home, &LaunchRequest::default()).try_forward());
+        let guard = publish_instance(&home, move |req| {
             let _ = tx.send(req);
         })
-        .expect("acquire primary");
-
-        let guard = match primary {
-            SingleInstanceOutcome::Primary(g) => g,
-            SingleInstanceOutcome::Forwarded => panic!("first instance must become primary"),
-        };
-
+        .expect("publish");
         assert!(guard.lock_path().exists());
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), initial);
 
         // Raw client with wrong token must be rejected and must NOT deliver to handler.
         {
@@ -1127,7 +1056,6 @@ mod tests {
         }
         assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
 
-        // Second invocation with real LaunchRequest must forward cleanly and return Forwarded.
         let forwarded_req = LaunchRequest {
             project_path: Some(PathBuf::from(r"C:\Work\Second Repo")),
             mode: Some("code".to_string()),
@@ -1135,11 +1063,7 @@ mod tests {
             prompt: Some("Review this diff".to_string()),
             import_legacy_path: Some(PathBuf::from(r"C:\Legacy\lilia.db")),
         };
-        let second = acquire_single_instance_with_handler(&home, forwarded_req.clone(), |_| {
-            panic!("second instance handler must not be called when forwarded");
-        })
-        .expect("forward second");
-        assert!(matches!(second, SingleInstanceOutcome::Forwarded));
+        assert!(LaunchForwarder::new(&home, &forwarded_req).try_forward());
 
         let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(received, forwarded_req);
@@ -1155,68 +1079,76 @@ mod tests {
     }
 
     #[test]
-    fn single_instance_recovers_from_stale_dead_pid_and_corrupted_lock_files() {
+    fn an_unusable_address_is_left_alone_until_the_next_instance_replaces_it() {
         let home = std::env::temp_dir().join(format!(
             "lilia-single-instance-stale-{}",
             uuid::Uuid::new_v4()
         ));
-        let run_dir = home.join(INSTANCE_LOCK_REL_DIR);
-        fs::create_dir_all(&run_dir).unwrap();
-        let lock_path = run_dir.join(INSTANCE_LOCK_FILE_NAME);
-
-        // 1. Stale lock pointing to dead PID (u32::MAX - 3 is never a live process).
-        let stale_record = InstanceLockRecord {
-            pid: u32::MAX - 3,
-            port: 1,
-            token: "stale-token".to_string(),
-            started_at_unix_ms: 1,
-        };
-        fs::write(&lock_path, encode_instance_lock_json(&stale_record)).unwrap();
-
-        let (tx, _rx) = mpsc::channel();
-        let outcome =
-            acquire_single_instance_with_handler(&home, LaunchRequest::default(), move |req| {
-                let _ = tx.send(req);
+        let lock_path = instance_file(&home);
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let closed_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port();
+        let record = |pid, port| {
+            encode_instance_lock_json(&InstanceLockRecord {
+                pid,
+                port,
+                token: "stale-token".to_string(),
+                started_at_unix_ms: 1,
             })
-            .expect("recover from stale dead-pid lock");
-        let guard = match outcome {
-            SingleInstanceOutcome::Primary(g) => g,
-            SingleInstanceOutcome::Forwarded => panic!("must recover stale lock as primary"),
         };
-        assert_eq!(guard.pid(), std::process::id());
+
+        // u32::MAX - 3 is never a live process.
+        for stale in [
+            record(u32::MAX - 3, 1),
+            record(std::process::id(), closed_port),
+            "{not valid json".to_string(),
+        ] {
+            fs::write(&lock_path, &stale).unwrap();
+            assert!(!LaunchForwarder::new(&home, &LaunchRequest::default()).try_forward());
+            assert_eq!(fs::read_to_string(&lock_path).unwrap(), stale);
+
+            let guard = publish_instance(&home, |_| {}).expect("replace the stale address");
+            assert!(LaunchForwarder::new(&home, &LaunchRequest::default()).try_forward());
+            drop(guard);
+            assert!(!lock_path.exists());
+        }
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_launch_is_not_sent_twice_to_a_desktop_that_does_not_answer() {
+        let home = std::env::temp_dir().join(format!(
+            "lilia-single-instance-slow-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let lock_path = instance_file(&home);
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let slow = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        slow.set_nonblocking(true).unwrap();
+        fs::write(
+            &lock_path,
+            encode_instance_lock_json(&InstanceLockRecord {
+                pid: std::process::id(),
+                port: slow.local_addr().unwrap().port(),
+                token: "slow".to_string(),
+                started_at_unix_ms: 1,
+            }),
+        )
+        .unwrap();
+
+        let request = LaunchRequest::default();
+        let mut forwarder = LaunchForwarder::new(&home, &request);
+        assert!(!forwarder.try_forward());
+        assert!(!forwarder.try_forward());
+        assert!(slow.accept().is_ok());
+        assert!(slow.accept().is_err(), "the request was sent once");
+
+        let guard = publish_instance(&home, |_| {}).unwrap();
+        assert!(forwarder.try_forward(), "a new desktop gets the request");
         drop(guard);
-
-        // 2. Corrupted JSON lock file must also be cleaned and recovered.
-        fs::write(&lock_path, b"{not valid json").unwrap();
-        let outcome2 =
-            acquire_single_instance_with_handler(&home, LaunchRequest::default(), |_| {})
-                .expect("recover from corrupted lock");
-        let guard2 = match outcome2 {
-            SingleInstanceOutcome::Primary(g) => g,
-            SingleInstanceOutcome::Forwarded => panic!("must recover corrupted lock as primary"),
-        };
-        drop(guard2);
-        assert!(!lock_path.exists());
-
-        // 3. Stale lock with alive PID (current process) but closed/unreachable port must recover.
-        let closed_port = {
-            let tmp = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-                .expect("ephemeral port");
-            tmp.local_addr().unwrap().port()
-        };
-        let unreachable_record = InstanceLockRecord {
-            pid: std::process::id(),
-            port: closed_port,
-            token: "orphan-token".to_string(),
-            started_at_unix_ms: 2,
-        };
-        fs::write(&lock_path, encode_instance_lock_json(&unreachable_record)).unwrap();
-        let outcome3 =
-            acquire_single_instance_with_handler(&home, LaunchRequest::default(), |_| {})
-                .expect("recover from unreachable port lock");
-        assert!(matches!(outcome3, SingleInstanceOutcome::Primary(_)));
-        drop(outcome3);
-
         let _ = fs::remove_dir_all(&home);
     }
 

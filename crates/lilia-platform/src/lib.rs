@@ -4,6 +4,7 @@
 //! project, task or agent is. Product policy — which credential keys may be
 //! imported, which update channel exists — stays with the caller.
 
+pub mod alert;
 pub mod autostart;
 pub mod credential;
 pub mod launcher;
@@ -14,13 +15,15 @@ pub mod update_check;
 
 mod error;
 
+pub use alert::show_error_alert;
 pub use autostart::{
     DEFAULT_AUTOSTART_APP_NAME, LINUX_AUTOSTART_DESKTOP_FILE, MACOS_LAUNCH_AGENT_LABEL,
     is_autostart_enabled, set_autostart_enabled,
 };
 pub use credential::{
-    CredentialEntry, DEFAULT_CREDENTIAL_SERVICE, KeyringStatus, check_keyring_status,
-    check_keyring_status_for, delete_secret, has_secret, has_secret_in, read_secret, store_secret,
+    CREDENTIAL_STORE_UNAVAILABLE, CredentialEntry, DEFAULT_CREDENTIAL_SERVICE, KeyringStatus,
+    check_keyring_status, check_keyring_status_for, delete_secret, has_secret, has_secret_in,
+    read_secret, set_credential_store, store_secret,
 };
 pub use error::{PlatformError, PlatformResult};
 pub use notification::{

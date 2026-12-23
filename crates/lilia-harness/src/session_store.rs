@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lilia_storage::LiliaDataPaths;
+use lilia_storage::{
+    DbError, HomeWriter, LiliaDataPaths, open_owned_for_reading, open_read_only_connection,
+};
 use mutsuki_agent_contracts::{AgentError, AgentEvent, AgentResult, AgentRole, AgentSession};
 use mutsuki_agent_services::SessionPersistence;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -13,6 +15,9 @@ use crate::HarnessError;
 
 const AGENT_DIR_NAME: &str = "agent";
 const SESSIONS_DB_FILE: &str = "sessions.sqlite3";
+/// `PRAGMA user_version` of `sessions.sqlite3`. Every database written so far carries 0; the first
+/// incompatible layout must raise it so that older programs refuse the file.
+const SESSION_SCHEMA_VERSION: i64 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ObservedSessionVersion {
@@ -22,18 +27,23 @@ struct ObservedSessionVersion {
 
 /// Durable SQLite persistence for Mutsuki [`AgentSession`]s under `LILIA_HOME/agent/sessions.sqlite3`.
 ///
-/// Tracks per-session `(next_event_sequence, updated_at)` versions observed by this process so
-/// two processes sharing `$LILIA_HOME` (e.g., Desktop and `lilia-service --serve`) cannot
-/// silently clobber newer session events with a stale in-memory snapshot.
+/// Tracks per-session `(next_event_sequence, updated_at)` versions observed by this store so that a
+/// stale in-memory snapshot cannot silently clobber newer session events.
 pub struct SqliteSessionPersistence {
     path: PathBuf,
     conn: Mutex<Connection>,
     observed_versions: Mutex<HashMap<String, ObservedSessionVersion>>,
+    /// Set when the database is writable. Declared last: the home is released after the file is
+    /// closed.
+    _writer: Option<HomeWriter>,
 }
 
 impl SqliteSessionPersistence {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, HarnessError> {
-        let path = path.as_ref().to_path_buf();
+    /// Opens the session database of the home `writer` owns. The home stays owned for as long as
+    /// the store exists.
+    pub(crate) fn open(writer: &HomeWriter) -> Result<Self, HarnessError> {
+        let path = Self::default_path(writer.paths());
+        ensure_session_schema_supported(writer)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -55,15 +65,24 @@ impl SqliteSessionPersistence {
         )
         .map_err(|err| HarnessError::Persistence(err.to_string()))?;
 
-        Ok(Self {
+        Ok(Self::from_connection(path, conn, Some(writer.clone())))
+    }
+
+    /// Opens the existing session database of `paths` for reading while another process writes it.
+    pub(crate) fn open_read_only(paths: &LiliaDataPaths) -> Result<Self, HarnessError> {
+        let path = Self::default_path(paths);
+        let conn = open_read_only_connection(&path)?;
+        check_schema_version(&conn, &path)?;
+        Ok(Self::from_connection(path, conn, None))
+    }
+
+    fn from_connection(path: PathBuf, conn: Connection, writer: Option<HomeWriter>) -> Self {
+        Self {
             path,
             conn: Mutex::new(conn),
             observed_versions: Mutex::new(HashMap::new()),
-        })
-    }
-
-    pub fn open_under_home(paths: &LiliaDataPaths) -> Result<Self, HarnessError> {
-        Self::open(Self::default_path(paths))
+            _writer: writer,
+        }
     }
 
     pub fn default_path(paths: &LiliaDataPaths) -> PathBuf {
@@ -204,6 +223,31 @@ impl SqliteSessionPersistence {
             .and_then(|guard| guard.get(&session.session_id).copied());
         Ok(observed.is_some_and(|obs| db_updated_at > obs.updated_at))
     }
+}
+
+/// Fails when the session database of the home `writer` owns was written by a newer LiliaCode,
+/// without changing what it contains. A missing file is supported.
+pub(crate) fn ensure_session_schema_supported(writer: &HomeWriter) -> Result<(), HarnessError> {
+    let path = SqliteSessionPersistence::default_path(writer.paths());
+    if !path.exists() {
+        return Ok(());
+    }
+    check_schema_version(&open_owned_for_reading(&path, writer)?, &path)
+}
+
+fn check_schema_version(conn: &Connection, path: &Path) -> Result<(), HarnessError> {
+    let found: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+    if found > SESSION_SCHEMA_VERSION {
+        return Err(DbError::SchemaTooNew {
+            database: path.to_path_buf(),
+            found,
+            supported: SESSION_SCHEMA_VERSION,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// Inspects a persisted [`AgentSession`] and returns all `turn_id`s of un-finalized / crashed
@@ -522,6 +566,8 @@ mod tests {
     use mutsuki_agent_contracts::AgentMessage;
     use mutsuki_agent_sdk::{session_cell_ref, session_resource_ref};
 
+    use lilia_storage::WriterRole;
+
     use super::*;
 
     fn sample_session(id: &str, seq: u64, msg: &str) -> AgentSession {
@@ -540,10 +586,12 @@ mod tests {
     #[test]
     fn concurrent_process_writes_prevent_silent_session_clobber() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let db_path = temp.path().join("sessions.sqlite3");
+        let writer =
+            HomeWriter::acquire(&LiliaDataPaths::from_home(temp.path()), WriterRole::Desktop)
+                .expect("writer");
 
-        let proc_a = SqliteSessionPersistence::open(&db_path).expect("open A");
-        let proc_b = SqliteSessionPersistence::open(&db_path).expect("open B");
+        let proc_a = SqliteSessionPersistence::open(&writer).expect("open A");
+        let proc_b = SqliteSessionPersistence::open(&writer).expect("open B");
 
         let s1 = sample_session("sess-shared", 1, "turn 1");
         proc_a.store(&s1).expect("A stores v1");
@@ -590,6 +638,27 @@ mod tests {
         s3_a.next_event_sequence = 3;
         s3_a.turn_count = 3;
         proc_a.store(&s3_a).expect("A stores v3 after refresh");
+    }
+
+    #[test]
+    fn a_newer_session_schema_is_refused_without_touching_the_file() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let paths = LiliaDataPaths::from_home(home.path());
+        let db_path = SqliteSessionPersistence::default_path(&paths);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE future (id TEXT); PRAGMA user_version = {};",
+                SESSION_SCHEMA_VERSION + 1
+            ))
+            .unwrap();
+        let before = std::fs::read(&db_path).unwrap();
+
+        let writer = HomeWriter::acquire(&paths, WriterRole::Desktop).unwrap();
+        assert!(SqliteSessionPersistence::open(&writer).is_err());
+        assert!(SqliteSessionPersistence::open_read_only(&paths).is_err());
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
     }
 
     #[test]

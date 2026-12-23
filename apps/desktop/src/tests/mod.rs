@@ -8,6 +8,46 @@ use lilia_harness::{AgentMessage, LiliaMode, LiliaTrajectoryView, PermissionRequ
 
 use crate::store::WorkbenchStore;
 
+/// Opens a runtime that keeps credentials in memory, away from the keyring of the machine.
+pub(super) fn open_runtime(
+    home: &std::path::Path,
+    mode: LiliaMode,
+) -> Result<lilia_harness::LiliaHarnessRuntime, lilia_harness::HarnessError> {
+    use_in_memory_credentials();
+    lilia_harness::LiliaHarnessRuntime::open_in_dir(home, mode)
+}
+
+pub(super) fn use_in_memory_credentials() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        lilia_platform::set_credential_store(
+            keyring_core::mock::Store::new().expect("in-memory credential store"),
+        );
+    });
+}
+
+/// Opens a home that a just-dropped app used. Its background threads may keep the runtime, and with
+/// it the home, for a moment longer.
+pub(super) fn reopen_runtime(
+    home: &std::path::Path,
+    mode: LiliaMode,
+) -> lilia_harness::LiliaHarnessRuntime {
+    use lilia_harness::HarnessError;
+    use lilia_storage::HomeWriterError;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match open_runtime(home, mode) {
+            Err(HarnessError::HomeWriter(HomeWriterError::Busy { .. }))
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result.expect("reopen"),
+        }
+    }
+}
+
 pub(super) fn write_sample_png(
     path: &std::path::Path,
     width: u32,

@@ -112,6 +112,18 @@ impl RemoteControlManager {
         })
     }
 
+    /// Reads the stored status without creating or changing any file, so it is safe while another
+    /// process owns the manager. A pairing in progress exists only in that process and is absent.
+    pub fn stored_status(dir: impl Into<PathBuf>) -> Result<RemoteControlStatus, RemoteError> {
+        let persisted = RemoteStore::new(dir).load()?.unwrap_or_else(|| {
+            let mut state = PersistedRemoteState::new_default();
+            // Nothing is stored yet, so this home has no stable identifier to report.
+            state.endpoint_id.clear();
+            state
+        });
+        Ok(stored_state_status(&persisted, None))
+    }
+
     /// Returns the path to the persisted `state.json` file.
     pub fn state_path(&self) -> &Path {
         self.store.state_path()
@@ -1036,33 +1048,39 @@ fn announced_name(state: &PersistedRemoteState) -> Option<String> {
 }
 
 fn build_status(state: &RuntimeState) -> RemoteControlStatus {
-    let status_state = if !state.persisted.host_enabled {
+    stored_state_status(&state.persisted, state.active_pairing.clone())
+}
+
+fn stored_state_status(
+    state: &PersistedRemoteState,
+    active_pairing: Option<PairingTicket>,
+) -> RemoteControlStatus {
+    let status_state = if !state.host_enabled {
         "disabled"
-    } else if state.active_pairing.is_some() {
+    } else if active_pairing.is_some() {
         "pairing"
     } else {
         "ready"
     };
 
     RemoteControlStatus {
-        host_enabled: state.persisted.host_enabled,
+        host_enabled: state.host_enabled,
         state: status_state.to_string(),
-        pc_name: state.persisted.pc_name.clone(),
-        keep_awake_enabled: state.persisted.keep_awake_enabled,
-        require_hmac: state.persisted.require_hmac,
-        configured_port: if state.persisted.configured_port == 0 {
+        pc_name: state.pc_name.clone(),
+        keep_awake_enabled: state.keep_awake_enabled,
+        require_hmac: state.require_hmac,
+        configured_port: if state.configured_port == 0 {
             DEFAULT_REMOTE_PORT
         } else {
-            state.persisted.configured_port
+            state.configured_port
         },
-        endpoint_id: state.persisted.endpoint_id.clone(),
+        endpoint_id: state.endpoint_id.clone(),
         paired_devices: state
-            .persisted
             .paired_devices
             .iter()
             .map(PairedDeviceRecord::summary)
             .collect(),
-        active_pairing: state.active_pairing.clone(),
+        active_pairing,
         capabilities: RemoteCapabilities::default(),
     }
 }

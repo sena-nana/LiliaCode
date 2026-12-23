@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use diff::{
-    DiffFile, DiffHunk, DiffLine, extract_single_hunk_patch_from_raw, parse_unified_diff,
-    render_single_hunk_patch,
+    DiffFile, DiffHunk, DiffLine, ShownHunk, extract_single_hunk_patch_from_raw,
+    parse_unified_diff, render_single_hunk_patch,
 };
 pub use git::{
     DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, DEFAULT_MAX_DIFF_BYTES,
@@ -54,6 +54,8 @@ pub use tools::{
 /// Structured errors produced by coding, git, diff, indexing, LSP, and patch operations.
 #[derive(Debug, Error)]
 pub enum CodingError {
+    #[error("该改动已发生变化，请核对后重试")]
+    HunkChanged,
     #[error(transparent)]
     Workspace(#[from] WorkspaceError),
     #[error("git executable failed to start: {0}")]
@@ -83,7 +85,7 @@ impl CodingError {
             Self::GitSpawn(_) => "coding.git_unavailable",
             Self::GitFailed { .. } => "coding.git_failed",
             Self::OutputTooLarge { .. } => "coding.output_too_large",
-            Self::InvalidPatch { .. } => "coding.invalid_patch",
+            Self::InvalidPatch { .. } | Self::HunkChanged => "coding.invalid_patch",
             Self::Lsp(_) => "coding.lsp_error",
             Self::InvalidInput(_) => "agent.invalid_input",
             Self::Io(_) => "coding.io",
@@ -958,6 +960,47 @@ pub async fn start_engine() {}
         assert_eq!(items[0].provenance.source_id, "coding:git_status");
     }
 
+    fn shown(diff: &GitDiffResult, index: usize) -> ShownHunk {
+        let hunk = &diff.files[0].hunks[index];
+        ShownHunk {
+            header: hunk.header.clone(),
+            lines: hunk
+                .lines
+                .iter()
+                .map(|line| format!("{}{}", line.prefix(), line.as_str()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn identical_hunks_are_told_apart_by_position() {
+        let repo = tempdir().expect("git tempdir");
+        init_temp_git_repo(repo.path());
+        let path = repo.path().join("src/same.txt");
+        let mut lines = vec!["same"; 40];
+        fs::write(&path, lines.join("\n") + "\n").expect("write");
+        run_git(repo.path(), &["add", "src/same.txt"]);
+        run_git(repo.path(), &["commit", "-m", "add same.txt"]);
+        // Each edit adds a line, so that staging the first moves the second.
+        lines[9] = "same\nadded";
+        lines[29] = "same\nadded";
+        fs::write(&path, lines.join("\n") + "\n").expect("edit");
+        let sandbox = WorkspaceSandbox::new(repo.path()).expect("sandbox");
+        let diff = git_diff_unstaged(&sandbox, DEFAULT_MAX_DIFF_BYTES).expect("diff");
+        let (first, second) = (shown(&diff, 0), shown(&diff, 1));
+        assert_eq!(first.lines, second.lines);
+
+        git_stage_hunk(&sandbox, "src/same.txt", &first).expect("stage first");
+        let again = git_revert_hunk(&sandbox, "src/same.txt", &first);
+        assert!(matches!(again, Err(CodingError::HunkChanged)));
+        git_revert_hunk(&sandbox, "src/same.txt", &second).expect("revert second");
+        lines[29] = "same";
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            lines.join("\n") + "\n"
+        );
+    }
+
     #[test]
     fn git_hunk_and_file_review_operations_stage_unstage_revert_and_commit() {
         let repo = tempdir().expect("git tempdir");
@@ -985,7 +1028,8 @@ pub async fn start_engine() {}
         assert_eq!(unstaged_before.files[0].hunks.len(), 2);
 
         // 1. Stage ONLY hunk 0 (top change)
-        let status = git_stage_hunk(&sandbox, "src/multi.txt", 0).expect("stage hunk 0");
+        let status = git_stage_hunk(&sandbox, "src/multi.txt", &shown(&unstaged_before, 0))
+            .expect("stage hunk 0");
         assert!(status.staged.contains(&"src/multi.txt".to_owned()));
         assert!(status.unstaged.contains(&"src/multi.txt".to_owned()));
 
@@ -1001,14 +1045,16 @@ pub async fn start_engine() {}
         assert!(unstaged_after.raw_diff.contains("+line_29_edited_bottom"));
 
         // 2. Unstage ONLY hunk 0 -> staged becomes empty, both hunks back in unstaged
-        let status = git_unstage_hunk(&sandbox, "src/multi.txt", 0).expect("unstage hunk 0");
+        let status = git_unstage_hunk(&sandbox, "src/multi.txt", &shown(&staged_after, 0))
+            .expect("unstage hunk 0");
         assert!(status.staged.is_empty());
         assert_eq!(status.unstaged, vec!["src/multi.txt"]);
         let unstaged_both = git_diff_unstaged(&sandbox, DEFAULT_MAX_DIFF_BYTES).expect("both");
         assert_eq!(unstaged_both.files[0].hunks.len(), 2);
 
         // 3. Revert ONLY hunk 1 (bottom change) -> top change remains, bottom restored
-        git_revert_hunk(&sandbox, "src/multi.txt", 1).expect("revert hunk 1");
+        git_revert_hunk(&sandbox, "src/multi.txt", &shown(&unstaged_both, 1))
+            .expect("revert hunk 1");
         let after_revert = fs::read_to_string(repo.path().join("src/multi.txt")).unwrap();
         assert!(after_revert.contains("line_02_edited_top"));
         assert!(after_revert.contains("line_29_original"));
@@ -1393,12 +1439,20 @@ pub async fn start_engine() {}
             slow_diags[0].diagnostics[0].message,
             "cold-start indexing diagnostic"
         );
-        assert!(
+        // The callback runs on the reader thread, after the diagnostics above become readable.
+        let pushed_slow = || {
             pushed_diags
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|d| d.path.as_deref() == Some("src/slow.rs")),
+                .any(|d| d.path.as_deref() == Some("src/slow.rs"))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pushed_slow() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            pushed_slow(),
             "diagnostics push callback must receive publishDiagnostics events"
         );
 

@@ -1,28 +1,28 @@
 use std::env;
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lilia_harness::{
-    LiliaHarnessRuntime, LiliaMode, LiliaTrajectoryView, ProductWorkflowRunStatus, ProjectId,
-    TaskId,
+    LiliaHarnessRuntime, LiliaHomeEditor, LiliaHomeReader, LiliaMode, LiliaTrajectoryView,
+    ProductWorkflowRunStatus, ProjectId, TaskId,
 };
-use lilia_platform::launcher::{INSTANCE_LOCK_FILE_NAME, INSTANCE_LOCK_REL_DIR};
 use lilia_platform::notification::send_desktop_notification_with_tag;
 use lilia_platform::power::KeepAwakeGuard;
 use lilia_storage::{
-    LiliaDataPaths, SqliteProductStore, execute_legacy_import, list_migration_runs,
-    preview_legacy_import,
+    HomeWriter, HomeWriterError, LiliaDataPaths, SqliteProductStore, WriterRole,
+    execute_legacy_import, preview_legacy_import,
 };
 use serde_json::{Value, json};
 
 const DEFAULT_TICK_INTERVAL_MS: u64 = 5_000;
-const SERVICE_LOCK_FILE_NAME: &str = "service.json";
+/// How long to wait for a desktop that is quitting or for another command.
+const HOME_PATIENCE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ServeOptions {
@@ -396,137 +396,34 @@ fn publish_automation_run_event(
     }
 }
 
-/// RAII lock file (`$LILIA_HOME/run/service.json`) preventing multiple `lilia-service --serve`
-/// daemons from sharing and clobbering the same `$LILIA_HOME`.
-struct ServiceInstanceGuard {
-    lock_path: PathBuf,
-    pid: u32,
-    bind_addr: String,
-    _os_lock: File,
+/// `run/service.json`: the address other programs use to find this daemon. It protects nothing;
+/// the runtime's [`HomeWriter`] does.
+struct PublishedServiceAddress {
+    path: PathBuf,
+    contents: String,
 }
 
-impl ServiceInstanceGuard {
-    fn acquire(
-        paths: &LiliaDataPaths,
-        bind_addr: SocketAddr,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let run_dir = paths.home().join(INSTANCE_LOCK_REL_DIR);
-        fs::create_dir_all(&run_dir)?;
-        let os_lock_path = run_dir.join("service.lock");
-        let os_lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&os_lock_path)?;
-        if let Err(err) = os_lock.try_lock() {
-            let lock_path = run_dir.join(SERVICE_LOCK_FILE_NAME);
-            if let Ok(raw) = fs::read_to_string(&lock_path)
-                && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-                && let Some(existing_addr_str) = parsed.get("bind_addr").and_then(Value::as_str)
-            {
-                let existing_pid = parsed.get("pid").and_then(Value::as_u64).unwrap_or(0);
-                return Err(format!(
-                    "another lilia-service --serve instance (pid={existing_pid}, addr={existing_addr_str}) is already running for `{}`; refusing to start a duplicate daemon",
-                    paths.home().display()
-                )
-                .into());
-            }
-            return Err(format!(
-                "another lilia-service --serve instance holds `{}` ({err}); refusing to start a duplicate daemon",
-                os_lock_path.display()
-            )
-            .into());
-        }
-
-        let lock_path = run_dir.join(SERVICE_LOCK_FILE_NAME);
-        let pid = std::process::id();
-        let bind_addr_str = bind_addr.to_string();
-        let payload = serde_json::to_string_pretty(&json!({
-            "pid": pid,
-            "bind_addr": bind_addr_str,
-        }))?;
-
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                file.write_all(payload.as_bytes())?;
-                file.flush()?;
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                if let Ok(raw) = fs::read_to_string(&lock_path)
-                    && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-                    && let Some(existing_addr_str) = parsed.get("bind_addr").and_then(Value::as_str)
-                    && let Ok(existing_addr) = existing_addr_str.parse::<SocketAddr>()
-                    && TcpStream::connect_timeout(&existing_addr, Duration::from_millis(250))
-                        .is_ok()
-                {
-                    let existing_pid = parsed.get("pid").and_then(Value::as_u64).unwrap_or(0);
-                    return Err(format!(
-                        "another lilia-service --serve instance (pid={existing_pid}, addr={existing_addr}) is already running for `{}`; refusing to start a duplicate daemon",
-                        paths.home().display()
-                    )
-                    .into());
-                }
-                // We hold the OS exclusive `service.lock`, so any existing `service.json` whose
-                // endpoint is unreachable is guaranteed stale and safe to replace atomically via rename
-                // (avoids Windows DELETE_PENDING PermissionDenied if a peer is reading `service.json`).
-                let tmp_path = run_dir.join(format!("{SERVICE_LOCK_FILE_NAME}.{pid}.tmp"));
-                {
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(&tmp_path)?;
-                    file.write_all(payload.as_bytes())?;
-                    file.flush()?;
-                }
-                if let Err(rename_err) = fs::rename(&tmp_path, &lock_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(rename_err.into());
-                }
-            }
-            Err(err) => return Err(err.into()),
-        }
-
-        Ok(Self {
-            lock_path,
-            pid,
-            bind_addr: bind_addr_str,
-            _os_lock: os_lock,
+impl PublishedServiceAddress {
+    fn publish(paths: &LiliaDataPaths, bind_addr: SocketAddr) -> std::io::Result<Self> {
+        let path = paths.home().join("run").join("service.json");
+        let contents = json!({
+            "pid": std::process::id(),
+            "bind_addr": bind_addr.to_string(),
         })
+        .to_string();
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, &contents)?;
+        fs::rename(&tmp_path, &path)?;
+        Ok(Self { path, contents })
     }
 }
 
-impl Drop for ServiceInstanceGuard {
+impl Drop for PublishedServiceAddress {
     fn drop(&mut self) {
-        if let Ok(raw) = fs::read_to_string(&self.lock_path)
-            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-            && parsed.get("pid").and_then(Value::as_u64) == Some(u64::from(self.pid))
-            && parsed.get("bind_addr").and_then(Value::as_str) == Some(self.bind_addr.as_str())
-        {
-            let _ = fs::remove_file(&self.lock_path);
+        if fs::read_to_string(&self.path).is_ok_and(|current| current == self.contents) {
+            let _ = fs::remove_file(&self.path);
         }
     }
-}
-
-/// Checks whether a live LiliaCode Desktop instance currently holds `$LILIA_HOME/run/instance.json`.
-fn detect_running_desktop_instance(paths: &LiliaDataPaths) -> Option<(u64, u16)> {
-    let lock_path = paths
-        .home()
-        .join(INSTANCE_LOCK_REL_DIR)
-        .join(INSTANCE_LOCK_FILE_NAME);
-    let raw = fs::read_to_string(&lock_path).ok()?;
-    let parsed: Value = serde_json::from_str(&raw).ok()?;
-    let port = u16::try_from(parsed.get("port")?.as_u64()?).ok()?;
-    let pid = parsed.get("pid").and_then(Value::as_u64).unwrap_or(0);
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    TcpStream::connect_timeout(&addr, Duration::from_millis(250))
-        .ok()
-        .map(|_| (pid, port))
 }
 
 fn start_service_daemon(
@@ -535,35 +432,8 @@ fn start_service_daemon(
     options: ServeOptions,
     shutdown: Arc<AtomicBool>,
 ) -> Result<ServiceDaemonHandle, Box<dyn std::error::Error>> {
-    // Reject duplicate `--serve` instances before opening SQLite/runtime.
-    let pre_check_lock = paths
-        .home()
-        .join(INSTANCE_LOCK_REL_DIR)
-        .join(SERVICE_LOCK_FILE_NAME);
-    if let Ok(raw) = fs::read_to_string(&pre_check_lock)
-        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-        && let Some(existing_addr_str) = parsed.get("bind_addr").and_then(Value::as_str)
-        && let Ok(existing_addr) = existing_addr_str.parse::<SocketAddr>()
-        && TcpStream::connect_timeout(&existing_addr, Duration::from_millis(250)).is_ok()
-    {
-        let existing_pid = parsed.get("pid").and_then(Value::as_u64).unwrap_or(0);
-        return Err(format!(
-            "another lilia-service --serve instance (pid={existing_pid}, addr={existing_addr}) is already running for `{}`; refusing to start a duplicate daemon",
-            paths.home().display()
-        )
-        .into());
-    }
-
-    let desktop_warning = detect_running_desktop_instance(&paths).map(|(pid, _)| {
-        let msg = format!(
-            "warning: LiliaCode Desktop (pid={pid}) is already using `{}`; concurrent SQLite session write protection is active, avoid editing the same task simultaneously",
-            paths.home().display()
-        );
-        eprintln!("{msg}");
-        msg
-    });
-
-    let runtime = LiliaHarnessRuntime::open(paths.clone(), mode)?;
+    let writer = HomeWriter::acquire_within(&paths, WriterRole::Service, HOME_PATIENCE)?;
+    let runtime = LiliaHarnessRuntime::open(writer, mode)?;
     let remote_status = runtime.remote_status()?;
     let keep_awake_requested = options.keep_awake || remote_status.keep_awake_enabled;
     let keep_awake_guard = if keep_awake_requested {
@@ -580,9 +450,9 @@ fn start_service_daemon(
         )?,
     };
     let local_addr = bridge.local_addr();
-    let service_guard = ServiceInstanceGuard::acquire(&paths, local_addr)?;
+    let published_address = PublishedServiceAddress::publish(&paths, local_addr)?;
     let bridge_url = bridge.bridge_url();
-    let mut startup_info = json!({
+    let startup_info = json!({
         "status": "serving",
         "bridge_url": bridge_url,
         "bind_addr": local_addr.to_string(),
@@ -591,13 +461,7 @@ fn start_service_daemon(
         "home_dir": paths.home().display().to_string(),
         "keep_awake": keep_awake_guard.is_some(),
         "tick_interval_ms": options.tick_interval_ms,
-        "desktop_instance_detected": desktop_warning.is_some(),
     });
-    if let Some(warning) = desktop_warning
-        && let Some(obj) = startup_info.as_object_mut()
-    {
-        obj.insert("warning".into(), Value::String(warning));
-    }
 
     let worker_shutdown = Arc::clone(&shutdown);
     let tick_interval = Duration::from_millis(options.tick_interval_ms.max(50));
@@ -605,10 +469,11 @@ fn start_service_daemon(
     let worker = std::thread::Builder::new()
         .name("lilia-service-daemon".to_owned())
         .spawn(move || {
-            let _keep_awake = keep_awake_guard;
-            let _service_guard = service_guard;
+            // Dropped in reverse order: the home is released only after its address is gone.
             let runtime = runtime;
             let bridge = bridge;
+            let _keep_awake = keep_awake_guard;
+            let _published_address = published_address;
 
             while !worker_shutdown.load(Ordering::Acquire) {
                 if let Ok(runs) = runtime.tick_due_automations() {
@@ -695,86 +560,33 @@ fn execute_cli(
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let parsed = parse_args(args)?;
 
-    match parsed.command {
-        ServiceCommand::ImportLegacy { path, dry_run } => {
-            if dry_run {
-                let preview = preview_legacy_import(&path)?;
-                return Ok(json!({
-                    "mode": "dry_run",
-                    "preview": preview,
-                }));
-            }
-            let store = SqliteProductStore::open(paths.product_db())?;
-            let report = execute_legacy_import(&store, &path)?;
-            return Ok(json!({
-                "mode": "execute",
-                "report": report,
-            }));
-        }
-        ServiceCommand::MigrationRuns => {
-            let store = SqliteProductStore::open(paths.product_db())?;
-            let runs = list_migration_runs(&store)?;
-            return Ok(json!({
-                "migration_runs": runs,
-            }));
-        }
-        ServiceCommand::Serve(options) => {
-            let shutdown = install_ctrl_c_shutdown_flag();
-            let daemon = start_service_daemon(paths, parsed.mode, options, Arc::clone(&shutdown))?;
-            let bridge_url = daemon.bridge_url.clone();
-            let bind_addr = daemon.local_addr.to_string();
-            println!("{}", serde_json::to_string(&daemon.startup_info)?);
-            daemon.wait_until_stopped();
-            return Ok(json!({
-                "status": "stopped",
-                "bridge_url": bridge_url,
-                "bind_addr": bind_addr,
-            }));
-        }
-        _ => {}
-    }
-
-    let runtime = LiliaHarnessRuntime::open(paths, parsed.mode)?;
+    let open_reader = || LiliaHomeReader::open(paths.clone());
+    let acquire_writer = || HomeWriter::acquire_within(&paths, WriterRole::Command, HOME_PATIENCE);
 
     let output = match parsed.command {
-        ServiceCommand::Status => serde_json::to_value(runtime.status()?)?,
+        // Read-only: these work while the desktop or the service holds the home.
+        ServiceCommand::Status => serde_json::to_value(open_reader()?.status(parsed.mode)?)?,
         ServiceCommand::ListProjects => {
-            let projects = runtime.list_projects()?;
-            json!({ "projects": projects })
+            json!({ "projects": open_reader()?.list_projects()? })
         }
         ServiceCommand::ListTasks => {
-            let tasks = runtime.list_tasks()?;
-            json!({ "tasks": tasks })
+            json!({ "tasks": open_reader()?.list_tasks()? })
         }
         ServiceCommand::ListProviders => {
-            let providers = runtime.list_provider_profiles()?;
-            json!({ "providers": providers })
+            json!({ "providers": open_reader()?.list_provider_profiles()? })
         }
-        ServiceCommand::InspectRuntime => serde_json::to_value(runtime.inspect_runtime()?)?,
         ServiceCommand::ListPlugins => {
-            let plugins = runtime.list_user_plugins()?;
-            json!({ "plugins": plugins })
+            json!({ "plugins": open_reader()?.list_user_plugins()? })
         }
         ServiceCommand::ValidatePlugin { plugin_id } => {
-            serde_json::to_value(runtime.validate_user_plugin(&plugin_id)?)?
-        }
-        ServiceCommand::CreateProject { name, root } => {
-            let project = runtime.create_project(&name, Some(&root))?;
-            json!({ "project": project })
-        }
-        ServiceCommand::CreateTask { project_id, title } => {
-            let project_id = ProjectId::new(&project_id)?;
-            let task = runtime.create_task(Some(&project_id), &title)?;
-            json!({ "task": task })
+            serde_json::to_value(open_reader()?.validate_user_plugin(&plugin_id)?)?
         }
         ServiceCommand::Trajectory { task_id } => {
-            let task_id = TaskId::new(&task_id)?;
-            let view = runtime.task_trajectory(&task_id)?;
-            trajectory_json(&view)
+            trajectory_json(&open_reader()?.task_trajectory(&TaskId::new(&task_id)?)?)
         }
         ServiceCommand::GitStatus { project_id } => {
             let project_id = ProjectId::new(&project_id)?;
-            let status = runtime.workspace_git_status(&project_id)?;
+            let status = open_reader()?.workspace_git_status(&project_id)?;
             json!({
                 "project_id": project_id.as_str(),
                 "is_git_repo": status.is_git_repo,
@@ -786,29 +598,73 @@ fn execute_cli(
         }
         ServiceCommand::Subagents { task_id } => {
             let task_id = TaskId::new(&task_id)?;
-            let subagents = runtime.task_subagents(&task_id)?;
             json!({
                 "task_id": task_id.as_str(),
-                "subagents": subagents,
+                "subagents": open_reader()?.task_subagents(&task_id)?,
             })
         }
         ServiceCommand::BrowserStatus => {
+            let browser = open_reader()?.browser_sessions();
             json!({
-                "browser_available": runtime.browser_available(),
-                "browser_backend_name": runtime.browser_backend_name(),
-                "browser_states": runtime.browser_states(),
-                "pending_host_requests": runtime.browser_pending_host_requests(),
+                "browser_available": browser.is_available(),
+                "browser_backend_name": browser.backend_name(),
+                "browser_states": browser.list_states(),
+                "pending_host_requests": browser.pending_host_requests(),
             })
         }
         ServiceCommand::RemoteStatus => {
-            let remote_status = runtime.remote_status()?;
+            json!({ "remote_status": open_reader()?.remote_status()? })
+        }
+        ServiceCommand::MigrationRuns => {
+            json!({ "migration_runs": open_reader()?.list_migration_runs()? })
+        }
+        ServiceCommand::ImportLegacy {
+            path,
+            dry_run: true,
+        } => {
             json!({
-                "remote_status": remote_status,
+                "mode": "dry_run",
+                "preview": preview_legacy_import(&path)?,
             })
         }
-        ServiceCommand::ImportLegacy { .. }
-        | ServiceCommand::MigrationRuns
-        | ServiceCommand::Serve(_) => unreachable!("handled before runtime boot"),
+
+        // Writers: refused while another program holds the home.
+        ServiceCommand::ImportLegacy {
+            path,
+            dry_run: false,
+        } => {
+            let writer = acquire_writer()?;
+            let store = SqliteProductStore::open(&writer)?;
+            json!({
+                "mode": "execute",
+                "report": execute_legacy_import(&store, &path)?,
+            })
+        }
+        // Reports the scopes, tools and providers of a booted runtime, which writes on startup.
+        ServiceCommand::InspectRuntime => {
+            let runtime = LiliaHarnessRuntime::open(acquire_writer()?, parsed.mode)?;
+            serde_json::to_value(runtime.inspect_runtime()?)?
+        }
+        ServiceCommand::CreateProject { name, root } => {
+            json!({ "project": LiliaHomeEditor::open(&acquire_writer()?)?.create_project(&name, Some(&root))? })
+        }
+        ServiceCommand::CreateTask { project_id, title } => {
+            let project_id = ProjectId::new(&project_id)?;
+            json!({ "task": LiliaHomeEditor::open(&acquire_writer()?)?.create_task(Some(&project_id), &title)? })
+        }
+        ServiceCommand::Serve(options) => {
+            let shutdown = install_ctrl_c_shutdown_flag();
+            let daemon = start_service_daemon(paths, parsed.mode, options, Arc::clone(&shutdown))?;
+            let bridge_url = daemon.bridge_url.clone();
+            let bind_addr = daemon.local_addr.to_string();
+            println!("{}", serde_json::to_string(&daemon.startup_info)?);
+            daemon.wait_until_stopped();
+            json!({
+                "status": "stopped",
+                "bridge_url": bridge_url,
+                "bind_addr": bind_addr,
+            })
+        }
     };
 
     Ok(output)
@@ -841,22 +697,62 @@ fn trajectory_json(view: &LiliaTrajectoryView) -> Value {
     })
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let paths = LiliaDataPaths::resolve();
-    let output = execute_cli(&args, paths)?;
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    match execute_cli(&args, LiliaDataPaths::resolve()) {
+        Ok(output) => {
+            println!("{output:#}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            if let Some(HomeWriterError::Busy {
+                home,
+                holder: Some(holder),
+            }) = err.downcast_ref()
+            {
+                eprintln!("数据目录：{}，进程号：{}", home.display(), holder.pid);
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpStream;
+    use std::net::{IpAddr, Ipv4Addr, TcpStream};
 
     fn argv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn open_runtime(paths: &LiliaDataPaths, mode: LiliaMode) -> LiliaHarnessRuntime {
+        let writer = HomeWriter::acquire(paths, WriterRole::Desktop).expect("writer");
+        LiliaHarnessRuntime::open(writer, mode).expect("open runtime")
+    }
+
+    fn start_loopback_daemon(
+        paths: &LiliaDataPaths,
+    ) -> Result<ServiceDaemonHandle, Box<dyn std::error::Error>> {
+        start_service_daemon(
+            paths.clone(),
+            LiliaMode::Standard,
+            ServeOptions {
+                bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+                keep_awake: false,
+                tick_interval_ms: 200,
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn blocking_role<T>(result: Result<T, Box<dyn std::error::Error>>) -> Option<WriterRole> {
+        match result.err()?.downcast_ref()? {
+            HomeWriterError::Busy { holder, .. } => holder.as_ref().map(|holder| holder.role),
+            HomeWriterError::Io { .. } => None,
+        }
     }
 
     #[test]
@@ -1035,15 +931,15 @@ mod tests {
             0
         );
 
-        let runtime = LiliaHarnessRuntime::open(paths.clone(), LiliaMode::Standard).expect("open");
+        let runtime = open_runtime(&paths, LiliaMode::Standard);
         runtime
             .save_provider_profile(lilia_harness::LiliaProviderProfile {
                 id: "openai-main".into(),
                 label: "OpenAI Main".into(),
                 protocol_family: "openai.chat-completions".into(),
-                endpoint: "https://api.openai.com/v1".into(),
+                endpoint: "http://127.0.0.1:1/v1".into(),
                 model: "gpt-4o-mini".into(),
-                credential_key: "provider.openai-main".into(),
+                credential_key: String::new(),
                 is_default: true,
                 ..Default::default()
             })
@@ -1127,7 +1023,7 @@ mod tests {
             0
         );
 
-        let runtime = LiliaHarnessRuntime::open(paths.clone(), LiliaMode::Creator).expect("open");
+        let runtime = open_runtime(&paths, LiliaMode::Creator);
         runtime
             .scaffold_user_plugin(lilia_harness::ScaffoldPluginRequest::new(
                 "demo-helper",
@@ -1170,7 +1066,7 @@ mod tests {
             assert_eq!(browser_backend, "unavailable");
         }
 
-        let runtime = LiliaHarnessRuntime::open(paths.clone(), LiliaMode::Standard).expect("open");
+        let runtime = open_runtime(&paths, LiliaMode::Standard);
         runtime.remote_set_host_enabled(true).expect("enable host");
         let ticket = runtime
             .remote_start_pairing("http://127.0.0.1:41478")
@@ -1354,7 +1250,7 @@ mod tests {
         // Pre-enable remote host, pair a device to obtain an auth token for SSE /events,
         // persist a keyless loopback OpenAI provider, and seed an automation via AutomationService.
         let auth_token = {
-            let rt = LiliaHarnessRuntime::open(paths.clone(), LiliaMode::Standard).expect("open");
+            let rt = open_runtime(&paths, LiliaMode::Standard);
             rt.save_provider_profile(lilia_harness::LiliaProviderProfile {
                 id: "local-daemon-test".into(),
                 label: "Local Loopback Test".into(),
@@ -1439,7 +1335,7 @@ mod tests {
         // to persist at least one Completed AutomationRunRecord.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut completed_runs = 0usize;
-        let store = Arc::new(SqliteProductStore::open(paths.product_db()).expect("reopen store"));
+        let store = Arc::new(SqliteProductStore::open_read_only(&paths).expect("reopen store"));
         let automation_service =
             lilia_harness::AutomationService::new(Arc::clone(&store)).expect("automation service");
         while std::time::Instant::now() < deadline {
@@ -1548,117 +1444,191 @@ mod tests {
     }
 
     #[test]
-    fn serve_rejects_duplicate_daemon_and_warns_when_desktop_instance_is_running() {
+    fn desktop_and_service_exclude_each_other_in_both_directions() {
         let home = tempfile::tempdir().expect("temp home");
         let paths = LiliaDataPaths::from_home(home.path());
 
-        // Simulate a running Desktop instance lock (`run/instance.json` with reachable port).
-        let desktop_listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock desktop ipc");
-        let desktop_port = desktop_listener.local_addr().unwrap().port();
-        let run_dir = paths.home().join(INSTANCE_LOCK_REL_DIR);
-        fs::create_dir_all(&run_dir).expect("create run dir");
-        fs::write(
-            run_dir.join(INSTANCE_LOCK_FILE_NAME),
-            json!({ "pid": 4242, "port": desktop_port, "token": "mock" }).to_string(),
-        )
-        .expect("write desktop instance lock");
-
-        let shutdown1 = Arc::new(AtomicBool::new(false));
-        let daemon1 = start_service_daemon(
-            paths.clone(),
-            LiliaMode::Standard,
-            ServeOptions {
-                bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-                keep_awake: false,
-                tick_interval_ms: 200,
-            },
-            Arc::clone(&shutdown1),
-        )
-        .expect("first daemon starts");
-        assert_eq!(daemon1.startup_info["desktop_instance_detected"], true);
-        assert!(
-            daemon1.startup_info["warning"]
-                .as_str()
-                .is_some_and(|w| w.contains("4242")),
-            "expected warning referencing desktop pid, got: {}",
-            daemon1.startup_info
+        let desktop = open_runtime(&paths, LiliaMode::Standard);
+        assert_eq!(
+            blocking_role(start_loopback_daemon(&paths)),
+            Some(WriterRole::Desktop)
         );
+        drop(desktop);
 
-        // Second `--serve` on the same LILIA_HOME must be rejected cleanly.
-        let shutdown2 = Arc::new(AtomicBool::new(false));
-        let dup_err = match start_service_daemon(
-            paths.clone(),
-            LiliaMode::Standard,
-            ServeOptions {
-                bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-                keep_awake: false,
-                tick_interval_ms: 200,
-            },
-            Arc::clone(&shutdown2),
-        ) {
-            Ok(_) => panic!("duplicate --serve daemon must be rejected"),
-            Err(err) => err,
-        };
-        assert!(
-            dup_err.to_string().contains("already running"),
-            "unexpected duplicate error: {dup_err}"
+        // Left behind by a crashed daemon; it must neither block the start nor survive it.
+        let address_file = paths.home().join("run").join("service.json");
+        fs::write(&address_file, r#"{"pid":999999,"bind_addr":"127.0.0.1:1"}"#).unwrap();
+        let daemon = start_loopback_daemon(&paths).expect("the home is free again");
+        let published: Value =
+            serde_json::from_slice(&fs::read(&address_file).unwrap()).expect("published address");
+        assert_eq!(published["bind_addr"], daemon.local_addr.to_string());
+
+        assert_eq!(
+            blocking_role(start_loopback_daemon(&paths)),
+            Some(WriterRole::Service)
         );
+        assert!(matches!(
+            HomeWriter::acquire(&paths, WriterRole::Desktop),
+            Err(HomeWriterError::Busy { holder: Some(holder), .. })
+                if holder.role == WriterRole::Service
+        ));
 
-        daemon1.shutdown();
-        drop(desktop_listener);
+        daemon.shutdown();
+        assert!(!address_file.exists());
+        HomeWriter::acquire(&paths, WriterRole::Desktop).expect("a stopped daemon frees the home");
     }
 
     #[test]
-    fn service_instance_guard_acquire_is_atomic_and_recovers_stale_locks() {
+    fn a_held_home_serves_read_commands_and_refuses_write_commands() {
+        let home = tempfile::tempdir().expect("temp home");
+        let legacy = home.path().join("legacy.db");
+        rusqlite::Connection::open(&legacy)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, workspace_path TEXT);
+                     CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT, title TEXT);",
+                )
+            })
+            .expect("legacy db");
+        let legacy = legacy.display().to_string();
+        let paths = LiliaDataPaths::from_home(home.path().join("home"));
+        let desktop = open_runtime(&paths, LiliaMode::Standard);
+        let project = desktop
+            .create_project("Held", Some(&home.path().display().to_string()))
+            .expect("project");
+        let task = desktop
+            .create_task(Some(&project.id), "Running")
+            .expect("task");
+        desktop.ensure_task_session(&task.id).expect("session");
+        // A real runtime would treat this as a crash and mark the task blocked.
+        let mut running = desktop.product_store().get_task(&task.id).expect("task");
+        running.status = lilia_harness::ProductTaskStatus::Running;
+        desktop
+            .product_store()
+            .upsert_task(&running)
+            .expect("mark running");
+        let before = desktop.product_store().list_tasks().expect("tasks");
+
+        for read in [
+            vec!["--status"],
+            vec!["--list-projects"],
+            vec!["--list-tasks"],
+            vec!["--list-providers"],
+            vec!["--list-plugins"],
+            vec!["--validate-plugin", "missing"],
+            vec!["--trajectory", task.id.as_str()],
+            vec!["--git-status", project.id.as_str()],
+            vec!["--subagents", task.id.as_str()],
+            vec!["--browser-status"],
+            vec!["--remote-status"],
+            vec!["--migration-runs"],
+            vec!["--import-legacy", &legacy, "--dry-run"],
+        ] {
+            if let Err(err) = execute_cli(&argv(&read), paths.clone()) {
+                panic!("{read:?} must work while the desktop runs: {err}");
+            }
+        }
+        let status = execute_cli(&argv(&["--status"]), paths.clone()).expect("status");
+        assert_eq!(status["task_count"], 1);
+
+        // Each waits for the desktop to quit before it gives up, so they run side by side.
+        std::thread::scope(|scope| {
+            for write in [
+                vec!["--create-project", "Other", "/tmp"],
+                vec!["--create-task", project.id.as_str(), "Other"],
+                vec!["--import-legacy", &legacy],
+                vec!["--inspect-runtime"],
+                vec!["--serve", "--bind", "127.0.0.1:0"],
+            ] {
+                let paths = paths.clone();
+                scope.spawn(move || {
+                    assert_eq!(
+                        blocking_role(execute_cli(&argv(&write), paths)),
+                        Some(WriterRole::Desktop),
+                        "{write:?} must be refused"
+                    );
+                });
+            }
+        });
+        assert_eq!(desktop.product_store().list_tasks().unwrap(), before);
+    }
+
+    #[test]
+    fn creating_projects_and_tasks_does_not_start_mcp_servers() {
         let home = tempfile::tempdir().expect("temp home");
         let paths = LiliaDataPaths::from_home(home.path());
-
-        // Stale lock pointing to an unbound port is recovered atomically.
-        let run_dir = paths.home().join(INSTANCE_LOCK_REL_DIR);
-        fs::create_dir_all(&run_dir).unwrap();
-        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead_addr = dead_listener.local_addr().unwrap();
-        drop(dead_listener);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("silent server");
+        server.set_nonblocking(true).expect("nonblocking");
+        let config = home.path().join("config").join("mcp.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
         fs::write(
-            run_dir.join(SERVICE_LOCK_FILE_NAME),
-            json!({ "pid": 999999, "bind_addr": dead_addr.to_string() }).to_string(),
+            &config,
+            json!({ "mcpServers": { "silent": {
+                "url": format!("http://{}/mcp", server.local_addr().unwrap()),
+                "timeout_ms": 300,
+            }}})
+            .to_string(),
         )
         .unwrap();
 
-        let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let live_addr = live_listener.local_addr().unwrap();
+        let created = execute_cli(&argv(&["--create-project", "Quick", "/tmp"]), paths.clone())
+            .expect("create project");
+        let project_id = created["project"]["id"].as_str().unwrap();
+        execute_cli(&argv(&["--create-task", project_id, "Task"]), paths.clone())
+            .expect("create task");
+        assert!(server.accept().is_err(), "no server may be contacted");
 
-        let barrier = Arc::new(std::sync::Barrier::new(4));
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let p = paths.clone();
-            let b = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                b.wait();
-                ServiceInstanceGuard::acquire(&p, live_addr).map_err(|e| e.to_string())
-            }));
+        execute_cli(&argv(&["--inspect-runtime"]), paths).expect("inspect runtime");
+        assert!(server.accept().is_ok(), "a booted runtime does contact it");
+    }
+
+    #[test]
+    fn a_newer_home_is_refused_with_the_plain_reason() {
+        let home = tempfile::tempdir().expect("temp home");
+        let paths = LiliaDataPaths::from_home(home.path());
+        drop(SqliteProductStore::open(
+            &HomeWriter::acquire(&paths, WriterRole::Desktop).unwrap(),
+        ));
+        rusqlite::Connection::open(paths.product_db())
+            .unwrap()
+            .execute("INSERT INTO schema_migrations(version) VALUES (9999)", [])
+            .unwrap();
+        let reason = SqliteProductStore::open_read_only(&paths)
+            .err()
+            .expect("newer schema")
+            .to_string();
+
+        for command in [
+            vec!["--list-tasks"],
+            vec!["--create-project", "New", "/tmp"],
+            vec!["--import-legacy", "/missing.db"],
+            vec!["--serve", "--bind", "127.0.0.1:0"],
+        ] {
+            let error = execute_cli(&argv(&command), paths.clone()).unwrap_err();
+            assert_eq!(error.to_string(), reason, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn read_commands_leave_an_unused_home_untouched() {
+        let parent = tempfile::tempdir().expect("temp dir");
+        let paths = LiliaDataPaths::from_home(parent.path().join("home"));
+
+        for read in [
+            "--status",
+            "--list-projects",
+            "--list-tasks",
+            "--list-providers",
+            "--list-plugins",
+            "--browser-status",
+            "--remote-status",
+            "--migration-runs",
+        ] {
+            execute_cli(&argv(&[read]), paths.clone())
+                .unwrap_or_else(|err| panic!("{read}: {err}"));
         }
 
-        let mut guards = Vec::new();
-        let mut errors = Vec::new();
-        for h in handles {
-            match h.join().unwrap() {
-                Ok(g) => guards.push(g),
-                Err(e) => errors.push(e.to_string()),
-            }
-        }
-        assert_eq!(
-            guards.len(),
-            1,
-            "exactly one concurrent acquire must win; errors={errors:?}"
-        );
-        assert_eq!(errors.len(), 3, "other 3 racers must fail: {errors:?}");
-        drop(guards);
-        assert!(
-            !run_dir.join(SERVICE_LOCK_FILE_NAME).exists(),
-            "dropping winner guard removes service lock"
-        );
+        assert!(!paths.home().exists());
     }
 
     #[test]
@@ -1666,13 +1636,14 @@ mod tests {
      {
         let home = tempfile::tempdir().expect("temp home");
         let paths = LiliaDataPaths::from_home(home.path());
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe free port");
-        let configured_port = probe.local_addr().expect("probe addr").port();
-        drop(probe);
+        // Below the ephemeral range, so no parallel test can be handed the same port.
+        let first_port = 20_000 + (std::process::id() % 750) as u16 * 16;
+        let configured_port = (first_port..32_768)
+            .find(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_err())
+            .expect("a free port");
 
         {
-            let rt = LiliaHarnessRuntime::open(paths.clone(), LiliaMode::Standard)
-                .expect("open runtime");
+            let rt = open_runtime(&paths, LiliaMode::Standard);
             rt.remote_manager()
                 .set_configured_port(configured_port)
                 .expect("persist configured remote port");

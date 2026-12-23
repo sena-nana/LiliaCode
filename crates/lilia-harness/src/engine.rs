@@ -31,7 +31,7 @@ use lilia_plugin_workspace::{
     CONTEXT_PROVIDER_ID, TREE_CONTEXT_PROVIDER_ID, WorkspaceError, WorkspacePluginConfig,
     WorkspaceResolver, WorkspaceSandbox,
 };
-use lilia_storage::{LiliaDataPaths, SqliteProductStore};
+use lilia_storage::{HomeWriter, LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_adapter_anthropic::AnthropicMessagesAdapter;
 use mutsuki_agent_adapter_api::{
     CredentialBroker, ModelProtocolAdapter,
@@ -634,7 +634,7 @@ impl TaskModelSettingsRegistry {
 
 #[derive(Clone)]
 pub struct LiliaAgentEngineConfig {
-    pub sessions_db_path: PathBuf,
+    writer: HomeWriter,
     pub lilia_home: Option<PathBuf>,
     /// User profile directory whose `.claude` rules, skills and agents are read.
     pub user_home: Option<PathBuf>,
@@ -668,9 +668,9 @@ pub struct LiliaAgentEngineConfig {
 }
 
 impl LiliaAgentEngineConfig {
-    pub fn new(sessions_db_path: impl Into<PathBuf>) -> Self {
+    pub fn new(writer: &HomeWriter) -> Self {
         Self {
-            sessions_db_path: sessions_db_path.into(),
+            writer: writer.clone(),
             lilia_home: None,
             user_home: None,
             workspace_root: None,
@@ -1380,7 +1380,8 @@ pub struct LiliaAgentEngine {
 
 impl LiliaAgentEngine {
     pub fn boot(config: LiliaAgentEngineConfig) -> Result<Self, HarnessError> {
-        let persistence = Arc::new(SqliteSessionPersistence::open(&config.sessions_db_path)?);
+        let persistence = Arc::new(SqliteSessionPersistence::open(&config.writer)?);
+        let sessions_db_path = persistence.path().to_path_buf();
         let sessions = SessionStore::with_persistence(persistence.clone())
             .map_err(|err| HarnessError::Persistence(err.to_string()))?;
 
@@ -1443,11 +1444,11 @@ impl LiliaAgentEngine {
         let lilia_home = config
             .lilia_home
             .clone()
-            .unwrap_or_else(|| default_lilia_home(&config.sessions_db_path));
+            .unwrap_or_else(|| default_lilia_home(&sessions_db_path));
         let browser_artifacts_dir = config
             .browser_artifacts_dir
             .clone()
-            .unwrap_or_else(|| default_browser_artifacts_dir(&config.sessions_db_path));
+            .unwrap_or_else(|| default_browser_artifacts_dir(&sessions_db_path));
         std::fs::create_dir_all(&browser_artifacts_dir)?;
         let browser_sessions = Arc::new(match config.browser_backend.clone() {
             Some(backend) => {
@@ -1508,24 +1509,23 @@ impl LiliaAgentEngine {
         let plan_modes = match config.plan_modes.clone() {
             Some(registry) => registry,
             None => {
-                let plan_modes_path = default_plan_modes_path(&config.sessions_db_path);
+                let plan_modes_path = default_plan_modes_path(&sessions_db_path);
                 Arc::new(PlanModeRegistry::open(plan_modes_path)?)
             }
         };
         let permission_modes = match config.permission_modes.clone() {
             Some(registry) => registry,
             None => {
-                let permission_modes_path = default_permission_modes_path(&config.sessions_db_path);
+                let permission_modes_path = default_permission_modes_path(&sessions_db_path);
                 let permission_rules_path =
-                    default_permission_rules_path(&lilia_home, &config.sessions_db_path);
+                    default_permission_rules_path(&lilia_home, &sessions_db_path);
                 Arc::new(PermissionModeRegistry::open_with_rules(
                     permission_modes_path,
                     permission_rules_path,
                 )?)
             }
         };
-        let task_overrides_path =
-            default_task_overrides_path(&lilia_home, &config.sessions_db_path);
+        let task_overrides_path = default_task_overrides_path(&lilia_home, &sessions_db_path);
         let todos = Arc::new(TodoStore::open(
             task_overrides_path.with_file_name("task_todos.json"),
         )?);
@@ -1989,12 +1989,17 @@ impl LiliaAgentEngine {
         }
 
         let sync_bundle = bundle.clone();
-        let sync_mcp = Arc::clone(&mcp_manager);
-        let sync_creator = Arc::clone(&creator_plugin_runtime);
+        // Both keep this callback, so owning them here would keep the engine's stores alive forever.
+        let sync_mcp = Arc::downgrade(&mcp_manager);
+        let sync_creator = Arc::downgrade(&creator_plugin_runtime);
         let sync_mounted = Arc::clone(&mounted_context_providers);
         let sync_user_providers = Arc::clone(&user_context_providers);
         let sync_home = lilia_home.clone();
         let on_live_reload: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let (Some(sync_mcp), Some(sync_creator)) = (sync_mcp.upgrade(), sync_creator.upgrade())
+            else {
+                return;
+            };
             let mcp_tools: Vec<String> = lilia_plugin_mcp::tool_descriptors(&sync_mcp)
                 .into_iter()
                 .map(|d| d.name)
@@ -7452,12 +7457,14 @@ fn attach_hook_messages_to_output(output: Option<Value>, messages: Vec<String>) 
 mod wave1_tests {
     use super::*;
     use crate::task_bridge::LiliaTaskBridge;
-    use lilia_storage::ProductRepository;
+    use lilia_storage::{ProductRepository, WriterRole};
 
     #[test]
     fn finalize_interrupted_turn_emits_call_id_and_restores_attachment_parts() {
         let home = tempfile::tempdir().expect("temp home");
-        let mut cfg = LiliaAgentEngineConfig::new(home.path().join("sessions.sqlite3"));
+        let paths = lilia_storage::LiliaDataPaths::from_home(home.path());
+        let writer = HomeWriter::acquire(&paths, WriterRole::Command).expect("writer");
+        let mut cfg = LiliaAgentEngineConfig::new(&writer);
         cfg.lilia_home = Some(home.path().to_path_buf());
         let engine = LiliaAgentEngine::boot(cfg).expect("boot engine");
 
@@ -7541,9 +7548,9 @@ mod wave1_tests {
         let ws = home.path().join("ws");
         std::fs::create_dir_all(&ws).expect("ws");
         let paths = lilia_storage::LiliaDataPaths::from_home(home.path());
-        paths.ensure_layout().expect("layout");
-        let store = Arc::new(SqliteProductStore::open(paths.product_db()).expect("store"));
-        let mut cfg = LiliaAgentEngineConfig::new(home.path().join("sessions.sqlite3"));
+        let writer = HomeWriter::acquire(&paths, WriterRole::Command).expect("writer");
+        let store = Arc::new(SqliteProductStore::open(&writer).expect("store"));
+        let mut cfg = LiliaAgentEngineConfig::new(&writer);
         cfg.lilia_home = Some(home.path().to_path_buf());
         cfg.workspace_root = Some(ws);
         cfg.product_store = Some(Arc::clone(&store));

@@ -9,13 +9,12 @@ use lilia_harness::{
     AgentRunStatus, CommandIsolationPrefs, HookDecisionKind, HookEvent, HookRule, HookScope,
     LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, isolation_support,
 };
-use lilia_storage::LiliaDataPaths;
 use serde_json::json;
 use support::{ScriptedAdapter, text, tool_call};
 
 fn open(home: &Path, workspace: &Path, adapter: &Arc<ScriptedAdapter>) -> LiliaHarnessRuntime {
     LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home),
+        support::writer(home),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.to_path_buf()),

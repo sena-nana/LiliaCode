@@ -8,14 +8,13 @@ use lilia_harness::{
     AgentRunStatus, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, PermissionDecisionKind,
     SubagentApprovalQueue, TodoStatus,
 };
-use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_contracts::{AgentRole, ModelGenerateRequest};
 use serde_json::json;
 use support::{ScriptedAdapter, text, tool_call};
 
 fn open(home: &Path, workspace: &Path, adapter: &Arc<ScriptedAdapter>) -> LiliaHarnessRuntime {
     LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home),
+        support::writer(home),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.to_path_buf()),

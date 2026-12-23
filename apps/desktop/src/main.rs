@@ -1,10 +1,12 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use lilia_harness::{HarnessError, ensure_home_schema_supported};
 use lilia_platform::launcher::{
-    LaunchRequest, SingleInstanceOutcome, acquire_single_instance, enqueue_launch_request,
+    LaunchForwarder, LaunchRequest, SingleInstanceGuard, enqueue_launch_request, publish_instance,
 };
-use lilia_storage::LiliaDataPaths;
+use lilia_storage::{DbError, HomeWriter, HomeWriterError, LiliaDataPaths, WriterRole};
 use liliacode_host::LiliaDesktopApp;
 use nana_ui::{
     ApplicationIdentity, DiagnosticsConfig, FileStore, HostedRunError, NanaApplication,
@@ -192,6 +194,65 @@ where
     Ok(CliAction::Launch { request, prompt })
 }
 
+/// How long a launch waits for a desktop that is starting or quitting, or for a short command.
+const HOME_PATIENCE: Duration = Duration::from_secs(3);
+
+enum HomeClaim {
+    /// A running desktop took over this launch.
+    Forwarded,
+    Primary(ClaimedHome),
+}
+
+/// Fields are dropped in order: the address is withdrawn while the home is still owned, because
+/// the next owner publishes its own there.
+struct ClaimedHome {
+    _instance: Option<SingleInstanceGuard>,
+    writer: HomeWriter,
+}
+
+/// Forwards to a running desktop, else becomes the only writer of `paths`.
+fn claim_home(
+    paths: &LiliaDataPaths,
+    launch_request: LaunchRequest,
+) -> Result<HomeClaim, HarnessError> {
+    let mut forwarder = LaunchForwarder::new(paths.home(), &launch_request);
+    let Some(writer) =
+        HomeWriter::acquire_unless(paths, WriterRole::Desktop, HOME_PATIENCE, || {
+            forwarder.try_forward()
+        })?
+    else {
+        return Ok(HomeClaim::Forwarded);
+    };
+    ensure_home_schema_supported(&writer)?;
+
+    if !launch_request.is_empty() {
+        enqueue_launch_request(launch_request);
+    }
+    let instance = publish_instance(paths.home(), enqueue_launch_request)
+        .inspect_err(|err| {
+            eprintln!("warning: later launches cannot be forwarded to this one ({err})");
+        })
+        .ok();
+    Ok(HomeClaim::Primary(ClaimedHome {
+        _instance: instance,
+        writer,
+    }))
+}
+
+/// What the startup dialog says. Details that only help diagnosis go to stderr instead.
+fn startup_refusal(error: &HarnessError) -> String {
+    match error {
+        HarnessError::HomeWriter(HomeWriterError::Busy { .. })
+        | HarnessError::Database(DbError::SchemaTooNew { .. } | DbError::ReadOnlyLocation { .. }) => {
+            error.to_string()
+        }
+        HarnessError::HomeWriter(HomeWriterError::Io { .. }) => {
+            String::from("无法使用数据文件夹。请检查磁盘空间和文件夹权限，再重试。")
+        }
+        _ => String::from("无法读取已保存的数据，数据没有被修改。请重试。"),
+    }
+}
+
 fn main() -> Result<(), HostedRunError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let (mut launch_request, cli_prompt) = match parse_cli_args(std::env::args_os().skip(1), &cwd) {
@@ -217,18 +278,20 @@ fn main() -> Result<(), HostedRunError> {
             }
         }
     }
-    let _single_instance_guard = match acquire_single_instance(paths.home(), launch_request.clone())
-    {
-        Ok(SingleInstanceOutcome::Forwarded) => return Ok(()),
-        Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
+    let claimed = match claim_home(&paths, launch_request) {
+        Ok(HomeClaim::Forwarded) => return Ok(()),
+        Ok(HomeClaim::Primary(claimed)) => claimed,
         Err(err) => {
-            eprintln!("warning: single-instance IPC unavailable ({err}); continuing standalone");
-            if !launch_request.is_empty() {
-                enqueue_launch_request(launch_request);
+            eprintln!("{err}");
+            if let Err(alert) =
+                lilia_platform::show_error_alert("LiliaCode 无法启动", &startup_refusal(&err))
+            {
+                eprintln!("warning: {alert}");
             }
-            None
+            std::process::exit(1);
         }
     };
+    LiliaDesktopApp::set_startup_writer(claimed.writer.clone());
 
     let identity =
         ApplicationIdentity::new("dev.lilia.code", "LiliaCode", env!("CARGO_PKG_VERSION"));
@@ -274,10 +337,134 @@ fn apply_legacy_window_frame(home: &Path, descriptor: &mut WindowDescriptor) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lilia_platform::launcher::acquire_single_instance_with_handler;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::sync::{Arc, Barrier};
+    use std::time::Instant;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_second_desktop_launch_is_forwarded_although_the_first_holds_the_home() {
+        let home = tempdir().unwrap();
+        let paths = LiliaDataPaths::from_home(home.path());
+        let first = claim_home(&paths, LaunchRequest::default()).unwrap();
+        assert!(matches!(first, HomeClaim::Primary(_)));
+
+        let request = LaunchRequest {
+            new_task_title: Some("forwarded".to_string()),
+            ..LaunchRequest::default()
+        };
+        assert!(matches!(
+            claim_home(&paths, request.clone()),
+            Ok(HomeClaim::Forwarded)
+        ));
+        assert!(
+            lilia_platform::launcher::take_pending_launch_requests().contains(&request),
+            "the first desktop receives the launch"
+        );
+    }
+
+    #[test]
+    fn desktop_refuses_a_home_the_service_holds_and_leaves_nothing_claimed() {
+        let home = tempdir().unwrap();
+        let paths = LiliaDataPaths::from_home(home.path());
+        let service = HomeWriter::acquire(&paths, WriterRole::Service).unwrap();
+
+        assert!(matches!(
+            claim_home(&paths, LaunchRequest::default()),
+            Err(HarnessError::HomeWriter(HomeWriterError::Busy { holder: Some(holder), .. }))
+                if holder.role == WriterRole::Service
+        ));
+        assert!(!paths.home().join("run").join("instance.json").exists());
+
+        drop(service);
+        assert!(matches!(
+            claim_home(&paths, LaunchRequest::default()),
+            Ok(HomeClaim::Primary(_))
+        ));
+    }
+
+    #[test]
+    fn simultaneous_launches_leave_one_desktop_that_later_launches_can_reach() {
+        for round in 0..60 {
+            let home = tempdir().unwrap();
+            let paths = LiliaDataPaths::from_home(home.path());
+            if round % 2 == 1 {
+                let run_dir = paths.home().join("run");
+                std::fs::create_dir_all(&run_dir).unwrap();
+                std::fs::write(
+                    run_dir.join("instance.json"),
+                    r#"{"pid":4294967292,"port":1,"token":"crashed","started_at_unix_ms":1}"#,
+                )
+                .unwrap();
+            }
+
+            let start = Arc::new(Barrier::new(4));
+            let launches: Vec<_> = (0..4)
+                .map(|_| {
+                    let (paths, start) = (paths.clone(), Arc::clone(&start));
+                    std::thread::spawn(move || {
+                        start.wait();
+                        claim_home(&paths, LaunchRequest::default())
+                    })
+                })
+                .collect();
+            let mut desktops = Vec::new();
+            for launch in launches {
+                match launch.join().unwrap() {
+                    Ok(HomeClaim::Forwarded) => {}
+                    Ok(HomeClaim::Primary(claimed)) => desktops.push(claimed),
+                    Err(err) => panic!("round {round}: {err}"),
+                }
+            }
+            assert_eq!(desktops.len(), 1, "round {round}");
+            assert!(
+                matches!(
+                    claim_home(&paths, LaunchRequest::default()),
+                    Ok(HomeClaim::Forwarded)
+                ),
+                "round {round}: the desktop is no longer reachable"
+            );
+        }
+    }
+
+    #[test]
+    fn a_desktop_that_does_not_answer_keeps_its_address() {
+        let home = tempdir().unwrap();
+        let paths = LiliaDataPaths::from_home(home.path());
+        let _writer = HomeWriter::acquire(&paths, WriterRole::Desktop).unwrap();
+        let frozen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let instance_file = paths.home().join("run").join("instance.json");
+        let address = format!(
+            r#"{{"pid":{},"port":{},"token":"frozen","started_at_unix_ms":1}}"#,
+            std::process::id(),
+            frozen.local_addr().unwrap().port()
+        );
+        std::fs::write(&instance_file, &address).unwrap();
+
+        let started = Instant::now();
+        assert!(matches!(
+            claim_home(&paths, LaunchRequest::default()),
+            Err(HarnessError::HomeWriter(HomeWriterError::Busy { .. }))
+        ));
+        assert!(started.elapsed() < HOME_PATIENCE * 3);
+        assert_eq!(std::fs::read_to_string(&instance_file).unwrap(), address);
+    }
+
+    #[test]
+    fn a_launch_waits_for_a_command_that_is_about_to_finish() {
+        let home = tempdir().unwrap();
+        let paths = LiliaDataPaths::from_home(home.path());
+        let command = HomeWriter::acquire(&paths, WriterRole::Command).unwrap();
+        let finish = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(command);
+        });
+        assert!(matches!(
+            claim_home(&paths, LaunchRequest::default()),
+            Ok(HomeClaim::Primary(_))
+        ));
+        finish.join().unwrap();
+    }
 
     #[test]
     fn parse_cli_args_handles_help_flags_and_full_launch_options() {
@@ -384,18 +571,10 @@ mod tests {
         let cwd = home.path().to_path_buf();
         let (tx, rx) = mpsc::channel();
 
-        let primary = acquire_single_instance_with_handler(
-            home.path(),
-            LaunchRequest::default(),
-            move |req| {
-                let _ = tx.send(req);
-            },
-        )
+        let _guard = publish_instance(home.path(), move |req| {
+            let _ = tx.send(req);
+        })
         .expect("primary instance");
-        let _guard = match primary {
-            SingleInstanceOutcome::Primary(g) => g,
-            SingleInstanceOutcome::Forwarded => panic!("expected primary"),
-        };
 
         let CliAction::Launch {
             request: cli_req, ..
@@ -408,11 +587,7 @@ mod tests {
             panic!("expected launch action");
         };
 
-        let second = acquire_single_instance_with_handler(home.path(), cli_req.clone(), |_| {
-            panic!("secondary must forward");
-        })
-        .expect("secondary forward");
-        assert!(matches!(second, SingleInstanceOutcome::Forwarded));
+        assert!(LaunchForwarder::new(home.path(), &cli_req).try_forward());
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), cli_req);
     }
 }

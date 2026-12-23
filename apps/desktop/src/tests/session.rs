@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use lilia_contracts::TaskId;
 use lilia_harness::{
-    HookEvent, HookHandler, HookRule, HookScope, LiliaHarnessRuntime, LiliaMode,
-    PermissionDecisionKind, SubagentApprovalBroker, SubagentApprovalQueue,
+    HookEvent, HookHandler, HookRule, HookScope, LiliaMode, PermissionDecisionKind,
+    SubagentApprovalBroker, SubagentApprovalQueue,
 };
 use nana_ui::NanaTextShaper;
 use nana_ui::runtime::host::RuntimeDocument;
@@ -30,8 +30,7 @@ struct Bench {
 impl Bench {
     fn open(id: u64) -> Self {
         let home = tempfile::tempdir().expect("home");
-        let runtime =
-            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+        let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
         let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
         let doc_id = DocumentId::new(id).expect("doc id");
         let mut document = RuntimeDocument::new(doc_id);

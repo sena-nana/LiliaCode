@@ -1,3 +1,5 @@
+mod support;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -15,7 +17,6 @@ use lilia_harness::{
     intersect_delegation_policy,
 };
 use lilia_plugin_terminal::{filter_environment, filtered_environment, is_secret_env_key};
-use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
 use mutsuki_agent_contracts::{
     AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage, AgentPermissionMode,
@@ -182,7 +183,7 @@ fn m3_code_mode_mounts_coding_tools_and_executes_git_status_and_code_index() {
     ]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),
@@ -334,7 +335,7 @@ fn m3_terminal_exec_requires_approval_even_in_full_mode_and_strips_secret_env() 
     ]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),
@@ -527,6 +528,7 @@ fn m3_subagent_delegation_policy_intersection_and_event_projection() {
 
 #[test]
 fn m3_providers_json_persistence_and_domain_summary_over_product_db() {
+    support::use_in_memory_credentials();
     let temp = tempfile::tempdir().expect("tempdir");
     let runtime = LiliaHarnessRuntime::open_in_dir(temp.path(), LiliaMode::Standard).expect("open");
 

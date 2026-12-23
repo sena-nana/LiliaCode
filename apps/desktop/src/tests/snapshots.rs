@@ -2144,8 +2144,7 @@ impl nana_ui::ApplicationState for IsolatedDesktopApp {
         _context: &nana_ui::RuntimeProgramContext<Self::Message>,
     ) -> Result<Self, Self::Error> {
         let home = tempfile::tempdir().expect("isolated temp home");
-        let runtime =
-            lilia_harness::LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)?;
+        let runtime = super::open_runtime(home.path(), LiliaMode::Standard)?;
         let inner = crate::app::LiliaDesktopApp::from_harness(runtime)?;
         Ok(Self { _home: home, inner })
     }
@@ -4386,7 +4385,7 @@ impl nana_ui::ApplicationState for PreseededDesktopApp {
         let home = TEST_HOME_OVERRIDE
             .with(|slot| slot.borrow_mut().take())
             .expect("TEST_HOME_OVERRIDE must be set");
-        let runtime = lilia_harness::LiliaHarnessRuntime::open_in_dir(&home, LiliaMode::Standard)?;
+        let runtime = super::open_runtime(&home, LiliaMode::Standard)?;
         let inner = crate::app::LiliaDesktopApp::from_harness(runtime)?;
         Ok(Self { inner })
     }
@@ -4569,9 +4568,7 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
     let task_one_id;
     let task_two_id;
     {
-        let runtime =
-            lilia_harness::LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)
-                .expect("open preseed");
+        let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open preseed");
         runtime
             .save_provider_profile_with_secret(
                 lilia_harness::LiliaProviderProfile {
