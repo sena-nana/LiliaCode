@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -43,8 +43,7 @@ use lilia_plugin_extensions::{
 use lilia_plugin_mcp::{
     KeyringCredentialResolver, McpConfigScope, McpElicitationRequest, McpError, McpManager,
     McpOAuthConfig, McpOAuthTokenSet, McpServerConfig, McpServerStatus, McpTransportConfig,
-    delete_server_auth_token, has_server_auth_token, run_oauth_pkce_login,
-    store_server_auth_token,
+    delete_server_auth_token, has_server_auth_token, run_oauth_pkce_login, store_server_auth_token,
 };
 use lilia_plugin_remote::{
     ActivePairingView, PairDeviceInput, PairedDeviceSummary, RemoteBridgeHandle,
@@ -88,8 +87,7 @@ use crate::conversation_bridge::{
     ConversationAccessState, LiliaConversationBridge, PreparedConversationTurn,
 };
 use crate::conversation_workspace::{
-    PreparedWorkspace, WorkspaceRef, has_worktree, load_workspace, open_worktree,
-    prepare_workspace,
+    PreparedWorkspace, WorkspaceRef, has_worktree, load_workspace, open_worktree, prepare_workspace,
 };
 use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
 use crate::engine::{
@@ -2152,11 +2150,8 @@ impl LiliaHarnessRuntime {
     ) -> Result<Vec<LiliaProviderProfile>, HarnessError> {
         let trimmed_secret = api_key.map(str::trim).filter(|value| !value.is_empty());
         if let Some(secret) = trimmed_secret {
-            profile.credential_key = store_provider_secret_with_rotation(
-                &profile.id,
-                &profile.credential_key,
-                secret,
-            )?;
+            profile.credential_key =
+                store_provider_secret_with_rotation(&profile.id, &profile.credential_key, secret)?;
         }
         let target_id = profile.id.trim().to_owned();
         let profiles = persist_provider_profile(&self.paths, profile)?;
@@ -2791,6 +2786,12 @@ impl LiliaHarnessRuntime {
                 turn_id,
                 rewind_conversation,
             )
+    }
+
+    /// Files with edits the user has not saved, by path with links resolved. The agent cannot write
+    /// them.
+    pub fn set_unsaved_files(&self, files: BTreeSet<PathBuf>) {
+        self.engine.set_unsaved_files(files);
     }
 
     pub fn lsp_manager(&self) -> Arc<LspManager> {

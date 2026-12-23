@@ -1,5 +1,6 @@
 use super::*;
 use crate::store::WorkspaceTreeSnapshot;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 impl LiliaDesktopApp {
@@ -461,11 +462,63 @@ impl LiliaDesktopApp {
                 store.tools().files().lsp_completions().set(Vec::new());
             }
             Self::sync_active_tab_into_open_files(store);
-            self.timers.lsp_sync_at =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(350));
+            self.schedule_lsp_sync(window_id);
             cx.flush_reactive()?;
         }
         Ok(())
+    }
+
+    /// `content` of `rel_path` is on disk now. What was typed while it was being saved stays unsaved.
+    pub(super) fn mark_file_saved(
+        &mut self,
+        window_id: WindowId,
+        workspace_id: &str,
+        rel_path: &str,
+        content: &str,
+    ) {
+        let Some(session) = self.windows.get(&window_id) else {
+            return;
+        };
+        let files = session.store.tools().files();
+        Self::sync_active_tab_into_open_files(session.store);
+        let mark = |tabs: &mut [OpenFileTab]| {
+            let tab = tabs.iter_mut().find(|tab| tab.path == rel_path)?;
+            tab.dirty = tab.content != content;
+            tab.conflict_detected = false;
+            tab.conflict_disk_content.clear();
+            tab.disk_hash = content_hash(content.as_bytes());
+            Some(tab.dirty)
+        };
+        if files.open_files_project_id().get_untracked() != workspace_id {
+            let mut stashed = files.stashed_open_files().get_untracked();
+            if let Some(stash) = stashed
+                .iter_mut()
+                .find(|stash| stash.project_id == workspace_id)
+            {
+                mark(&mut stash.tabs);
+                files.stashed_open_files().set(stashed);
+            }
+            return;
+        }
+        let mut tabs = files.open_files().get_untracked();
+        let Some(dirty) = mark(&mut tabs) else {
+            return;
+        };
+        files.open_files().set(tabs);
+        if files.selected_file_path().get_untracked() == rel_path {
+            files.selected_file_dirty().set(dirty);
+            files.selected_file_disk_conflict().set(false);
+            if dirty {
+                self.schedule_lsp_sync(window_id);
+            }
+        }
+    }
+
+    fn schedule_lsp_sync(&mut self, window_id: WindowId) {
+        self.timers.lsp_sync_at = Some((
+            window_id,
+            std::time::Instant::now() + std::time::Duration::from_millis(350),
+        ));
     }
 
     pub fn save_workspace_file(
@@ -550,29 +603,37 @@ impl LiliaDesktopApp {
                     );
                     return;
                 }
-                let (result, diagnostics) = match WorkspaceSandbox::new(&root) {
-                    Ok(sandbox) => match sandbox.write_atomic(&rel_path, content.as_bytes()) {
-                        Ok(_) => {
-                            let diags = if !active_project.is_empty() {
-                                collect_lsp_diagnostic_rows(&lsp_manager, &sandbox, &rel_path, true)
-                            } else {
-                                None
-                            };
-                            (Ok(()), diags)
-                        }
-                        Err(err) => (Err(format!("保存文件失败 {rel_path}: {err}")), None),
-                    },
-                    Err(err) => (Err(err.to_string()), None),
+                let sandbox = WorkspaceSandbox::new(&root);
+                let result = match &sandbox {
+                    Ok(sandbox) => sandbox
+                        .write_atomic(&rel_path, content.as_bytes())
+                        .map_err(|err| format!("保存文件失败 {rel_path}: {err}")),
+                    Err(err) => Err(err.to_string()),
                 };
+                let saved = result.is_ok();
                 dispatch_ctx.dispatch(
                     CodingMsg::WorkspaceFileSaved {
-                        project_id: active_project,
-                        rel_path,
-                        diagnostics,
-                        result,
+                        project_id: active_project.clone(),
+                        rel_path: rel_path.clone(),
+                        result: result.map(|_| content),
                     }
                     .into(),
                 );
+                if let Ok(sandbox) = sandbox
+                    && saved
+                {
+                    let diagnostics =
+                        collect_lsp_diagnostic_rows(&lsp_manager, &sandbox, &rel_path, true);
+                    dispatch_ctx.dispatch(
+                        CodingMsg::LspStatusUpdated {
+                            project_id: active_project,
+                            status_label: describe_lsp_status(&lsp_manager, &sandbox, &rel_path),
+                            rel_path,
+                            diagnostics,
+                        }
+                        .into(),
+                    );
+                }
             });
             return Ok(());
         }
@@ -605,24 +666,7 @@ impl LiliaDesktopApp {
                     "保存文件失败 {rel_path}: {err}"
                 )))
             })?;
-        let (mtime_nanos, content_hash) =
-            compute_workspace_file_mtime_and_hash(&root, &rel_path).unwrap_or((0, 0));
-        let mut tabs = store.tools().files().open_files().get_untracked();
-        if let Some(tab) = tabs.iter_mut().find(|t| t.path == rel_path) {
-            tab.content = content;
-            tab.dirty = false;
-            tab.conflict_detected = false;
-            tab.conflict_disk_content.clear();
-            tab.disk_mtime_nanos = mtime_nanos;
-            tab.disk_hash = content_hash;
-            store.tools().files().open_files().set(tabs);
-        }
-        store.tools().files().selected_file_dirty().set(false);
-        store
-            .tools()
-            .files()
-            .selected_file_disk_conflict()
-            .set(false);
+        self.mark_file_saved(window_id, &active_project, &rel_path, &content);
         if let Ok(project_id) = WorkspaceRef::parse(&active_project) {
             let _ = self
                 .harness_read()
@@ -1414,6 +1458,50 @@ impl LiliaDesktopApp {
         self.select_workspace_file_with_ctx(window_id, cx, context, &normalized)
     }
 
+    /// Tells the agent which files have unsaved edits in any window, so that it does not write them.
+    pub(in crate::app) fn sync_unsaved_files(&mut self) {
+        let mut tabs = BTreeSet::new();
+        for session in self.windows.values() {
+            let files = session.store.tools().files();
+            let mut add = |workspace: &str, open: &[OpenFileTab]| {
+                tabs.extend(
+                    open.iter()
+                        .filter(|tab| tab.dirty)
+                        .map(|tab| (workspace.to_owned(), tab.path.clone())),
+                );
+            };
+            add(
+                &files.open_files_project_id().get_untracked(),
+                &files.open_files().get_untracked(),
+            );
+            for stash in files.stashed_open_files().get_untracked() {
+                add(&stash.project_id, &stash.tabs);
+            }
+        }
+        if tabs == self.unsaved_tabs {
+            return;
+        }
+        let harness = self.harness_read();
+        let mut sandboxes = BTreeMap::new();
+        let files = tabs
+            .iter()
+            .filter_map(|(workspace, path)| {
+                sandboxes
+                    .entry(workspace)
+                    .or_insert_with(|| {
+                        let root = workspace_root(&harness, workspace).ok()??;
+                        WorkspaceSandbox::new(&root).ok()
+                    })
+                    .as_ref()?
+                    .resolve_for_write(path)
+                    .ok()
+            })
+            .collect();
+        harness.set_unsaved_files(files);
+        drop(harness);
+        self.unsaved_tabs = tabs;
+    }
+
     pub(super) fn sync_active_tab_into_open_files(store: Store<WorkbenchStore>) {
         let active_path = store.tools().files().selected_file_path().get_untracked();
         if active_path.is_empty() {
@@ -2191,10 +2279,16 @@ pub(super) fn compute_workspace_file_mtime_and_hash(
     let mut file = std::fs::File::open(&target).map_err(|e| e.to_string())?;
     let mut buf = Vec::with_capacity(64 * 1024);
     file.by_ref()
-        .take(512 * 1024 + 1)
+        .take(HASHED_BYTES as u64)
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
-    Ok((mtime_nanos, fnv1a64(&buf)))
+    Ok((mtime_nanos, content_hash(&buf)))
+}
+
+const HASHED_BYTES: usize = 512 * 1024 + 1;
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    fnv1a64(&bytes[..bytes.len().min(HASHED_BYTES)])
 }
 
 pub(super) fn read_workspace_image_payload(
