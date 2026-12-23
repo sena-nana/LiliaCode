@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lilia_harness::{
-    DEFAULT_HOOK_TIMEOUT_MS, HarnessError, HookEvent, HookMatcherKind, HookPayload, HookRule,
-    HookScope, LiliaHarnessRuntime, McpConfigScope, McpOAuthConfig, McpServerConfig,
+    DEFAULT_HOOK_TIMEOUT_MS, HarnessError, HookEvent, HookHandler, HookMatcherKind, HookPayload,
+    HookRule, HookScope, LiliaHarnessRuntime, McpConfigScope, McpOAuthConfig, McpServerConfig,
     McpTransportConfig, ScaffoldPluginRequest, SkillDescriptor, SkillScope, UserPluginKind,
     WorkspaceSandbox,
 };
@@ -21,6 +21,44 @@ use crate::store::{
     SettingsStoreStoreFields, SkillDetailRow, SkillParseWarningRow, WorkbenchStore,
     WorkbenchStoreStoreFields, WorkbenchTab,
 };
+
+/// The form edits only the main field; what it does not show is kept from the saved rule.
+fn draft_hook_handler(store: Store<WorkbenchStore>, existing: Option<&HookHandler>) -> HookHandler {
+    let settings = store.settings();
+    match settings.draft_hook_kind().get_untracked().as_str() {
+        "http" => {
+            let next_url = settings.draft_hook_url().get_untracked().trim().to_owned();
+            match existing.cloned() {
+                Some(HookHandler::Http {
+                    headers,
+                    allowed_env_vars,
+                    ..
+                }) => HookHandler::Http {
+                    url: next_url,
+                    headers,
+                    allowed_env_vars,
+                },
+                _ => HookHandler::Http {
+                    url: next_url,
+                    headers: BTreeMap::new(),
+                    allowed_env_vars: Vec::new(),
+                },
+            }
+        }
+        "prompt" => HookHandler::Prompt {
+            prompt: settings
+                .draft_hook_prompt()
+                .get_untracked()
+                .trim()
+                .to_owned(),
+            model: match existing {
+                Some(HookHandler::Prompt { model, .. }) => model.clone(),
+                _ => None,
+            },
+        },
+        _ => HookHandler::Command,
+    }
+}
 
 impl LiliaDesktopApp {
     pub fn scaffold_plugin(
@@ -400,6 +438,11 @@ impl LiliaDesktopApp {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let env_text = format_kv_lines(&rule.env, '=');
+            let (kind, url, prompt) = match &rule.handler {
+                HookHandler::Command => ("command", String::new(), String::new()),
+                HookHandler::Http { url, .. } => ("http", url.clone(), String::new()),
+                HookHandler::Prompt { prompt, .. } => ("prompt", String::new(), prompt.clone()),
+            };
             extras.insert(
                 key,
                 HookRuleExtra {
@@ -407,13 +450,20 @@ impl LiliaDesktopApp {
                     timeout_ms: rule.timeout_ms,
                     cwd,
                     env_text,
+                    kind: kind.to_owned(),
+                    url,
+                    prompt,
                 },
             );
             rows.push(HookRuleRow {
                 id: rule.id,
                 event: rule.event.as_str().to_owned(),
                 matcher: rule.matcher.unwrap_or_else(|| String::from("*")),
-                command: rule.command,
+                command: match rule.handler {
+                    HookHandler::Command => rule.command,
+                    HookHandler::Http { url, .. } => url,
+                    HookHandler::Prompt { prompt, .. } => prompt,
+                },
                 args_text: format_shell_args(&rule.args),
                 enabled: rule.enabled,
                 scope: scope_str,
@@ -1009,6 +1059,9 @@ impl LiliaDesktopApp {
         settings.draft_hook_event().set(String::from("PreToolUse"));
         settings.draft_hook_matcher().set(String::from("*"));
         settings.draft_hook_matcher_kind().set(String::from("glob"));
+        settings.draft_hook_kind().set(String::from("command"));
+        settings.draft_hook_url().set(String::new());
+        settings.draft_hook_prompt().set(String::new());
         settings.draft_hook_command().set(String::new());
         settings.draft_hook_args().set(String::new());
         settings.draft_hook_cwd().set(String::new());
@@ -1044,12 +1097,12 @@ impl LiliaDesktopApp {
         let matcher = settings.draft_hook_matcher().get_untracked();
         let matcher_kind =
             parse_hook_matcher_kind(&settings.draft_hook_matcher_kind().get_untracked());
-        let command = settings.draft_hook_command().get_untracked();
-        if command.trim().is_empty() {
+        if crate::store::draft_hook_action_missing(store) {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
-                "请输入钩子执行命令",
+                "请先填写钩子要执行的内容",
             ))));
         }
+        let command = settings.draft_hook_command().get_untracked();
         let timeout_ms = parse_positive_timeout_ms(
             &settings.draft_hook_timeout_ms().get_untracked(),
             DEFAULT_HOOK_TIMEOUT_MS,
@@ -1089,6 +1142,7 @@ impl LiliaDesktopApp {
             })
         });
 
+        let handler = draft_hook_handler(store, existing.as_ref().map(|rule| &rule.handler));
         let matcher_opt = {
             let m = matcher.trim();
             (!m.is_empty()).then(|| m.to_owned())
@@ -1109,6 +1163,7 @@ impl LiliaDesktopApp {
             event: event_enum,
             matcher: matcher_opt,
             matcher_kind,
+            handler,
             command: command.trim().to_owned(),
             args,
             timeout_ms,
@@ -1164,6 +1219,9 @@ impl LiliaDesktopApp {
                     timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
                     cwd: String::new(),
                     env_text: String::new(),
+                    kind: String::from("command"),
+                    url: String::new(),
+                    prompt: String::new(),
                 });
             settings.draft_editing_hook_id().set(found.id.clone());
             settings.draft_hook_editing_scope().set(found.scope.clone());
@@ -1173,7 +1231,16 @@ impl LiliaDesktopApp {
             settings.draft_hook_event().set(found.event);
             settings.draft_hook_matcher().set(found.matcher);
             settings.draft_hook_matcher_kind().set(extra.matcher_kind);
-            settings.draft_hook_command().set(found.command);
+            settings
+                .draft_hook_command()
+                .set(if extra.kind == "command" {
+                    found.command
+                } else {
+                    String::new()
+                });
+            settings.draft_hook_kind().set(extra.kind);
+            settings.draft_hook_url().set(extra.url);
+            settings.draft_hook_prompt().set(extra.prompt);
             settings.draft_hook_args().set(found.args_text);
             settings.draft_hook_cwd().set(extra.cwd);
             settings.draft_hook_env().set(extra.env_text);
@@ -1217,12 +1284,12 @@ impl LiliaDesktopApp {
         let matcher = (!matcher_raw.trim().is_empty()).then(|| matcher_raw.trim().to_owned());
         let matcher_kind =
             parse_hook_matcher_kind(&settings.draft_hook_matcher_kind().get_untracked());
-        let command = settings.draft_hook_command().get_untracked();
-        if command.trim().is_empty() {
+        if crate::store::draft_hook_action_missing(store) {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
-                "请输入钩子执行命令后再测试",
+                "请先填写钩子要执行的内容",
             ))));
         }
+        let command = settings.draft_hook_command().get_untracked();
         let timeout_ms = parse_positive_timeout_ms(
             &settings.draft_hook_timeout_ms().get_untracked(),
             DEFAULT_HOOK_TIMEOUT_MS,
@@ -1233,11 +1300,18 @@ impl LiliaDesktopApp {
         let cwd = (!cwd_raw.trim().is_empty()).then(|| PathBuf::from(cwd_raw.trim()));
         let env = parse_kv_lines(&settings.draft_hook_env().get_untracked(), '=');
         let scope = parse_hook_scope(&settings.draft_hook_scope().get_untracked());
+        let editing_id = settings.draft_editing_hook_id().get_untracked();
+        let editing_scope = parse_hook_scope(&settings.draft_hook_editing_scope().get_untracked());
+        let existing = self.harness_read().list_hooks()?.into_iter().find(|rule| {
+            !editing_id.is_empty() && rule.id == editing_id && rule.scope == editing_scope
+        });
+        let handler = draft_hook_handler(store, existing.as_ref().map(|rule| &rule.handler));
         let rule = HookRule {
             id,
             event,
             matcher,
             matcher_kind,
+            handler,
             command: command.trim().to_owned(),
             args,
             timeout_ms,

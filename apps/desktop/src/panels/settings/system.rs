@@ -125,8 +125,8 @@ pub(super) fn build_remote_card(store: Store<WorkbenchStore>) -> impl IntoView {
                     )),
             ),
             group_row_on_line(
-                settings_row("强制远控 HMAC 防重放签名")
-                    .hint("要求已配对移动端请求携带有效 HMAC 签名与时间戳，拒绝未签名或重放请求")
+                settings_row("验证设备请求")
+                    .hint("拒绝无法确认来自已配对设备的请求")
                     .control(bind_target(
                         switch("")
                             .checked(move || settings.remote_require_hmac().get())

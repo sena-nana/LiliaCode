@@ -15,9 +15,10 @@ use crate::memory_service::{
 };
 use crate::permission_mode::{LiliaPermissionMode, glob_matches};
 use crate::plan_mode::SUBMIT_PLAN_TOOL_NAME;
+use crate::todo::{TODO_PLUGIN_ID, TODO_WRITE_TOOL_NAME};
 use crate::subagent::{
     SUBAGENT_CANCEL_TOOL_NAME, SUBAGENT_LIST_TOOL_NAME, SUBAGENT_PLUGIN_ID,
-    SUBAGENT_SPAWN_TOOL_NAME,
+    SUBAGENT_SEND_MESSAGE_TOOL_NAME, SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_WAIT_TOOL_NAME,
 };
 use lilia_plugin_creator::USER_PLUGINS_HOST_PLUGIN_ID;
 use lilia_plugin_extensions::{
@@ -162,6 +163,11 @@ pub struct LiliaProfileSpec {
     pub default_permission_mode: Option<LiliaPermissionMode>,
 }
 
+/// Stable profile id of the builtin profile backing `mode`.
+pub fn builtin_profile_id(mode: LiliaMode) -> String {
+    format!("lilia.profile.{}", mode.as_str())
+}
+
 impl LiliaProfileSpec {
     pub fn default_for_mode(mode: LiliaMode) -> Self {
         // Order context providers from most static -> most dynamic so prompt prefix caching
@@ -199,7 +205,7 @@ impl LiliaProfileSpec {
         };
         Self {
             schema_version: CURRENT_PROFILE_SCHEMA_VERSION,
-            profile_id: format!("lilia.profile.{}", mode.as_str()),
+            profile_id: builtin_profile_id(mode),
             mode,
             runtime_mode: AgentRuntimeMode::Production,
             protocol_family: "openai.chat-completions".to_owned(),
@@ -402,7 +408,18 @@ impl LiliaProfileSpec {
             plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.terminal".to_owned(),
                 generation: 1,
-                tools: vec!["terminal.exec".to_owned()],
+                tools: sort_tool_ids(
+                    [
+                        "terminal.exec",
+                        "terminal.start",
+                        "terminal.read",
+                        "terminal.write",
+                        "terminal.stop",
+                        "terminal.list",
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
+                ),
                 services: vec!["lilia.service.terminal".to_owned()],
             });
         }
@@ -438,7 +455,9 @@ impl LiliaProfileSpec {
                 generation: 1,
                 tools: sort_tool_ids(vec![
                     "browser.act".to_owned(),
+                    "browser.console_logs".to_owned(),
                     "browser.navigate".to_owned(),
+                    "browser.network_logs".to_owned(),
                     "browser.observe".to_owned(),
                 ]),
                 services: vec!["lilia.service.browser".to_owned()],
@@ -497,6 +516,12 @@ impl LiliaProfileSpec {
                 services: Vec::new(),
             });
             plugins.push(AgentProfilePlugin {
+                plugin_id: TODO_PLUGIN_ID.to_owned(),
+                generation: 1,
+                tools: vec![TODO_WRITE_TOOL_NAME.to_owned()],
+                services: Vec::new(),
+            });
+            plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.interaction".to_owned(),
                 generation: 1,
                 tools: sort_tool_ids(vec![
@@ -514,6 +539,8 @@ impl LiliaProfileSpec {
                     SUBAGENT_SPAWN_TOOL_NAME.to_owned(),
                     SUBAGENT_LIST_TOOL_NAME.to_owned(),
                     SUBAGENT_CANCEL_TOOL_NAME.to_owned(),
+                    SUBAGENT_WAIT_TOOL_NAME.to_owned(),
+                    SUBAGENT_SEND_MESSAGE_TOOL_NAME.to_owned(),
                 ]),
                 services: vec!["lilia.service.subagent".to_owned()],
             });

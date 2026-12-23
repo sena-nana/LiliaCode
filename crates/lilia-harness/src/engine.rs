@@ -15,13 +15,14 @@ use lilia_plugin_creator::{
     USER_PLUGIN_TOOL_PROTOCOL,
 };
 use lilia_plugin_extensions::{
-    HookConfigStore, HookDecisionKind, HookEngine, SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
-    SKILLS_CONTEXT_PROVIDER_ID, ScopedHookMessageBuffer, SkillDirectoryWatcher, SkillRegistry,
+    HookDecisionKind, HookEngine, HookPromptEvaluator, SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
+    SKILLS_CONTEXT_PROVIDER_ID, ScopedHookMessageBuffer, SkillDirectoryWatcher, SkillDiscoveryReport,
     SkillsContextConfig,
 };
 use lilia_plugin_mcp::{MCP_TOOL_PROTOCOL, McpConfigStore, McpManager};
 use lilia_plugin_ptc::{PtcError, PtcHookDecision, PtcPluginConfig, PtcToolHook};
 use lilia_plugin_terminal::{
+    AgentProcessManager,
     PtySessionManager, TerminalExecutionTracker, TerminalPluginConfig, TerminalStreamKind,
     TerminalStreamListener,
 };
@@ -33,10 +34,9 @@ use lilia_plugin_workspace::{
 use lilia_storage::{LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_adapter_anthropic::AnthropicMessagesAdapter;
 use mutsuki_agent_adapter_api::{
-    CredentialBroker, ModelAdapterFuture, ModelGenerateRequest, ModelProtocolAdapter,
-    ModelProtocolAdapterDescriptor, ModelStreamFuture, ModelStreamSink,
+    CredentialBroker, ModelProtocolAdapter,
 };
-use mutsuki_agent_adapter_openai::OpenAiCompatibleAdapter;
+use mutsuki_agent_adapter_openai::{OpenAiCompatibleAdapter, OpenAiResponsesAdapter};
 use mutsuki_agent_bundle::{
     AdapterBackedModelProvider, AgentLoop, AgentPluginBundle, AgentRuntimeRunner,
     LiveModelStreamEvent, ModelGateway, ModelStreamSubscription, SessionEventSubscription,
@@ -78,8 +78,7 @@ use crate::checkpoint::{
     WorkspaceCheckpointStore, WorkspaceCheckpointSummary, WorkspaceExecSnapshot,
 };
 use crate::compact::{
-    ContextBudgetPlan, estimate_messages_tokens, estimate_prompt_overhead_tokens,
-    micro_compact_request_messages,
+    ContextBudgetPlan, estimate_messages_tokens,
 };
 use crate::context_cache::LiliaContextPrefixOrder;
 use crate::memory_service::{
@@ -90,19 +89,24 @@ use crate::mode::{LiliaMode, LiliaProfileSpec};
 use crate::permission_mode::{
     LiliaPermissionMode, PermissionModeRegistry, PermissionRuleAction,
     extract_command_and_paths_from_args, is_safe_bypass_command,
+    runs_shell_command,
 };
 use crate::plan_mode::{
     PLAN_PROFILE_SUFFIX, PlanModeRegistry, is_mutating_tool_blocked_in_plan_mode,
     submit_plan_tool_descriptor,
 };
 use crate::pricing::{
-    ResolvedModelLimits, input_tokens_exclude_cache_for_protocol, resolve_model_limits,
+    ResolvedModelLimits, resolve_model_limits,
 };
 use crate::prompt_engine::{
     PromptAssemblyInspection, PromptAssemblyInspectionInput, ResolvedPromptTarget,
     assemble_static_system_segments, build_prompt_assembly_inspection,
     filter_user_custom_instructions,
 };
+use crate::command_isolation::{CommandIsolationPrefs, CommandIsolationStore};
+use crate::extension_sources::{ExtensionSources, model_prompt_evaluator};
+use crate::gemini::{GEMINI_PROTOCOL, GeminiAdapter};
+use crate::model_middleware::{AdapterMiddlewareContext, ToolMediaSources};
 use crate::provider_config::LiliaModelLimits;
 use crate::proxy_bridge::{LocalProxyBridge, is_non_loopback_http_endpoint};
 use crate::session_store::SqliteSessionPersistence;
@@ -113,12 +117,16 @@ use crate::subagent::{
     tool_descriptors as subagent_tool_descriptors, tools_plugin as subagent_tools_plugin,
 };
 use crate::terminal::LiliaPtyTerminalService;
+use crate::todo::{TodoStore, todo_plugin, todo_tool_descriptor};
 use crate::trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
 
 pub const DEFAULT_MAX_WORKSPACE_READ_BYTES: usize = 512 * 1024;
 pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 900;
 const DEFAULT_IDLE_TURN_TIMEOUT_SECS: u64 = 300;
 const TURN_WAIT_SLICE: Duration = Duration::from_secs(2);
+const PROVIDER_TIMEOUT_MS: u64 = 180_000;
+/// Responses are delivered in one piece, so the wait covers the whole generation.
+const RESPONSES_TIMEOUT_MS: u64 = 280_000;
 const INTERNAL_ROUTE_ANCHOR_PREFIX: &str = "__lilia.route.";
 const PTC_HOOK_SCOPE: &str = "ptc";
 const SUBAGENT_HOOK_SCOPE: &str = "subagent";
@@ -138,7 +146,23 @@ pub enum LiliaProviderConfig {
         credentials: Arc<dyn CredentialBroker>,
         set_as_default: bool,
     },
+    OpenAiResponses {
+        provider_id: String,
+        endpoint: String,
+        model: String,
+        credential: CredentialRef,
+        credentials: Arc<dyn CredentialBroker>,
+        set_as_default: bool,
+    },
     Anthropic {
+        provider_id: String,
+        endpoint: String,
+        model: String,
+        credential: CredentialRef,
+        credentials: Arc<dyn CredentialBroker>,
+        set_as_default: bool,
+    },
+    Gemini {
         provider_id: String,
         endpoint: String,
         model: String,
@@ -223,6 +247,8 @@ pub struct TaskModelOverridesState {
     pub thinking_budget_overrides: BTreeMap<String, u64>,
     #[serde(default)]
     pub mode_overrides: BTreeMap<String, LiliaMode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cost_limits_usd: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_reasoning_effort: Option<ReasoningEffort>,
 }
@@ -524,6 +550,40 @@ impl TaskModelSettingsRegistry {
         self.persist(&cloned)
     }
 
+    pub fn cost_limit_usd(&self, task_id: &str) -> Option<f64> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|guard| guard.cost_limits_usd.get(task_id.trim()).copied())
+            .filter(|limit| limit.is_finite() && *limit > 0.0)
+    }
+
+    pub fn set_cost_limit_usd(
+        &self,
+        task_id: &str,
+        limit: Option<f64>,
+    ) -> Result<(), HarnessError> {
+        let key = task_id.trim().to_owned();
+        if key.is_empty() {
+            return Err(HarnessError::Runtime("task_id must not be empty".into()));
+        }
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| HarnessError::Runtime("task overrides lock poisoned".into()))?;
+        match limit.filter(|value| value.is_finite() && *value > 0.0) {
+            Some(value) => {
+                guard.cost_limits_usd.insert(key, value);
+            }
+            None => {
+                guard.cost_limits_usd.remove(&key);
+            }
+        }
+        let cloned = guard.clone();
+        drop(guard);
+        self.persist(&cloned)
+    }
+
     pub fn list_model_overrides(&self) -> BTreeMap<String, String> {
         self.state
             .read()
@@ -544,6 +604,7 @@ impl TaskModelSettingsRegistry {
         let removed_max_tok = guard.max_output_tokens_overrides.remove(key).is_some();
         let removed_budget = guard.thinking_budget_overrides.remove(key).is_some();
         let removed_mode = guard.mode_overrides.remove(key).is_some();
+        let removed_cost = guard.cost_limits_usd.remove(key).is_some();
         if !removed_provider
             && !removed_model
             && !removed_effort
@@ -551,6 +612,7 @@ impl TaskModelSettingsRegistry {
             && !removed_max_tok
             && !removed_budget
             && !removed_mode
+            && !removed_cost
         {
             return Ok(());
         }
@@ -574,6 +636,8 @@ impl TaskModelSettingsRegistry {
 pub struct LiliaAgentEngineConfig {
     pub sessions_db_path: PathBuf,
     pub lilia_home: Option<PathBuf>,
+    /// User profile directory whose `.claude` rules, skills and agents are read.
+    pub user_home: Option<PathBuf>,
     pub workspace_root: Option<PathBuf>,
     pub workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
     pub plugins_root: Option<PathBuf>,
@@ -608,6 +672,7 @@ impl LiliaAgentEngineConfig {
         Self {
             sessions_db_path: sessions_db_path.into(),
             lilia_home: None,
+            user_home: None,
             workspace_root: None,
             workspace_resolver: None,
             plugins_root: None,
@@ -743,7 +808,7 @@ impl TaskSessionTracker {
 }
 
 #[derive(Default)]
-struct TaskLiveStreamHub {
+pub(crate) struct TaskLiveStreamHub {
     trackers: Mutex<HashMap<String, Arc<TaskSessionTracker>>>,
 }
 
@@ -786,7 +851,7 @@ impl TaskLiveStreamHub {
         }
     }
 
-    fn push_status_note(&self, task_id: &str, note: impl Into<String>) {
+    pub(crate) fn push_status_note(&self, task_id: &str, note: impl Into<String>) {
         let tracker = self
             .trackers
             .lock()
@@ -1256,7 +1321,7 @@ pub struct LiliaAgentEngine {
     persistence: Arc<SqliteSessionPersistence>,
     scope_manager: PluginScopeManager,
     root_scope: ScopeId,
-    lilia_home: PathBuf,
+    extensions: ExtensionSources,
     workspace_root: Option<PathBuf>,
     workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
     plugins_root: Option<PathBuf>,
@@ -1265,11 +1330,14 @@ pub struct LiliaAgentEngine {
     lsp_manager: Arc<LspManager>,
     web_search_config: Arc<RwLock<WebSearchConfig>>,
     terminal_execution_tracker: Arc<TerminalExecutionTracker>,
+    agent_processes: AgentProcessManager,
+    command_isolation: Arc<CommandIsolationStore>,
     terminal_stream_broadcaster: Arc<TerminalStreamBroadcaster>,
     pty_sessions: Arc<PtySessionManager>,
     terminal_service: Arc<LiliaPtyTerminalService>,
     creator_plugin_runtime: Arc<CreatorPluginRuntime>,
     subagent_manager: Arc<SubagentManager>,
+    todos: Arc<TodoStore>,
     checkpoint_store: Arc<WorkspaceCheckpointStore>,
     memory_service: Option<Arc<MemoryService>>,
     plan_modes: Arc<PlanModeRegistry>,
@@ -1302,6 +1370,7 @@ pub struct LiliaAgentEngine {
     next_task_seq: AtomicU64,
     session_turn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     task_stream_hub: Arc<TaskLiveStreamHub>,
+    adapter_middleware: AdapterMiddlewareContext,
     active_tasks: Mutex<BTreeMap<String, Vec<TaskHandle>>>,
     active_turn_ids: Arc<Mutex<BTreeMap<String, String>>>,
     active_turn_prompts: Arc<Mutex<BTreeMap<String, String>>>,
@@ -1414,6 +1483,8 @@ impl LiliaAgentEngine {
                 .unwrap_or_else(|_| LspManager::with_defaults()),
         );
         let terminal_execution_tracker = Arc::new(TerminalExecutionTracker::new());
+        let agent_processes = AgentProcessManager::new();
+        let command_isolation = Arc::new(CommandIsolationStore::open(&lilia_home)?);
         let terminal_stream_broadcaster = Arc::new(TerminalStreamBroadcaster::new());
         let pty_sessions = Arc::new(PtySessionManager::new());
         let terminal_service = Arc::new(LiliaPtyTerminalService::new(Arc::clone(&pty_sessions)));
@@ -1423,6 +1494,16 @@ impl LiliaAgentEngine {
             let search = load_web_search_config(&paths).unwrap_or_default();
             WebPluginConfig::new().with_search_config(search)
         });
+        let web_plugin_config =
+            if web_plugin_config.browser_fallback().is_none() && browser_sessions.is_available() {
+                let policy = web_plugin_config.ssrf_policy();
+                let sessions = Arc::clone(&browser_sessions);
+                web_plugin_config.with_browser_fallback(Arc::new(move |url| {
+                    render_page_text_with_browser(&sessions, policy, url)
+                }))
+            } else {
+                web_plugin_config
+            };
         let web_search_config = web_plugin_config.shared_search_config();
         let plan_modes = match config.plan_modes.clone() {
             Some(registry) => registry,
@@ -1445,6 +1526,9 @@ impl LiliaAgentEngine {
         };
         let task_overrides_path =
             default_task_overrides_path(&lilia_home, &config.sessions_db_path);
+        let todos = Arc::new(TodoStore::open(
+            task_overrides_path.with_file_name("task_todos.json"),
+        )?);
         let task_overrides = Arc::new(TaskModelSettingsRegistry::open(task_overrides_path)?);
         let has_workspace = config.workspace_root.is_some() || config.workspace_resolver.is_some();
         let has_memory_context = config.memory_service.is_some() && config.product_store.is_some();
@@ -1512,6 +1596,9 @@ impl LiliaAgentEngine {
                     .map_err(|err| HarnessError::Agent(err.message))?;
             }
         }
+        tools
+            .register(todo_tool_descriptor())
+            .map_err(|err| HarnessError::Agent(err.message))?;
         tools
             .register(ask_user_tool_descriptor())
             .map_err(|err| HarnessError::Agent(err.message))?;
@@ -1674,17 +1761,26 @@ impl LiliaAgentEngine {
         let provider_protocols = Arc::new(Mutex::new(initial_provider_protocols));
         let provider_context_windows = Arc::new(Mutex::new(initial_provider_context_windows));
         let provider_model_limits = Arc::new(Mutex::new(initial_provider_model_limits));
-        let adapter_middleware = AdapterMiddlewareContext {
-            denial_reasons: Arc::clone(&pending_denial_reasons),
-            session_context_anchors: Arc::clone(&session_context_anchors),
-            provider_protocols: Arc::clone(&provider_protocols),
-            provider_context_windows: Arc::clone(&provider_context_windows),
-            provider_model_limits: Arc::clone(&provider_model_limits),
-        };
+        let task_stream_hub = Arc::new(TaskLiveStreamHub::new());
+        let adapter_middleware = AdapterMiddlewareContext::new(
+            Arc::clone(&pending_denial_reasons),
+            Arc::clone(&session_context_anchors),
+            Arc::clone(&provider_protocols),
+            Arc::clone(&provider_context_windows),
+            Arc::clone(&provider_model_limits),
+            Arc::clone(&task_overrides),
+            config.product_store.clone(),
+            config.subagent_parent_sessions.clone(),
+            Arc::clone(&task_stream_hub),
+            ToolMediaSources::new(
+                Arc::clone(&browser_sessions),
+                effective_workspace_resolver.clone(),
+            ),
+        );
         for provider_cfg in &config.providers {
             let (pid, _, _) = provider_meta(provider_cfg);
             let (provider, bridge_opt) =
-                build_model_provider(provider_cfg, &prompt_tools, adapter_middleware.clone())?;
+                build_model_provider(provider_cfg, &prompt_tools, &adapter_middleware)?;
             if let Some(bridge) = bridge_opt {
                 initial_provider_bridges.insert(pid, bridge);
             }
@@ -1714,8 +1810,16 @@ impl LiliaAgentEngine {
             Arc::new(Mutex::new(HashMap::new()));
         let deferred = Arc::new(DeferredHostClient::new("lilia.harness.agent"));
         let client: RuntimeClientRef = deferred.clone();
-        let hook_bridge = Arc::new(HarnessPtcHookBridge {
+        let extensions = ExtensionSources {
             lilia_home: lilia_home.clone(),
+            user_home: config.user_home.clone(),
+            prompt_evaluator: Some(model_prompt_evaluator(
+                bundle.model.clone(),
+                Arc::clone(&provider_models),
+            )),
+        };
+        let hook_bridge = Arc::new(HarnessPtcHookBridge {
+            extensions: extensions.clone(),
             workspace_root: config.workspace_root.clone(),
             workspace_resolver: effective_workspace_resolver.clone(),
             active_turn_ids: Arc::clone(&active_turn_ids),
@@ -1740,7 +1844,7 @@ impl LiliaAgentEngine {
             config.turn_timeout,
         )
         .with_tool_hook(Arc::clone(&hook_bridge) as Arc<dyn SubagentToolHook>)
-        .with_lilia_home(lilia_home.clone())
+        .with_extension_sources(extensions.clone())
         .with_task_context(config.product_store.clone(), Arc::clone(&task_overrides))
         .with_permission_modes(Arc::clone(&permission_modes))
         .with_prompt_resolver(Arc::clone(&prompt_resolver))
@@ -1776,7 +1880,7 @@ impl LiliaAgentEngine {
             let runner = if kind == AgentRuntimeRunner::Tool {
                 Box::new(HookInterceptingToolRunner::new(
                     runner,
-                    lilia_home.clone(),
+                    extensions.clone(),
                     config.workspace_root.clone(),
                     effective_workspace_resolver.clone(),
                     Arc::clone(&active_turn_ids),
@@ -1810,6 +1914,9 @@ impl LiliaAgentEngine {
                 .unwrap_or_else(|| PathBuf::from("."));
             let mut workspace_cfg = WorkspacePluginConfig::new(&root_fallback)
                 .with_max_read_bytes(config.max_read_bytes);
+            if let Some(user_home) = config.user_home.as_ref() {
+                workspace_cfg = workspace_cfg.with_user_home(user_home);
+            }
             if let Some(resolver) = effective_workspace_resolver.as_ref() {
                 workspace_cfg = workspace_cfg.with_resolver(Arc::clone(resolver));
             }
@@ -1839,7 +1946,24 @@ impl LiliaAgentEngine {
             bootstrapper.register_loaded_plugin(coding_ctx_loaded);
 
             let mut terminal_cfg = TerminalPluginConfig::new(&root_fallback)
-                .with_execution_tracker((*terminal_execution_tracker).clone());
+                .with_execution_tracker((*terminal_execution_tracker).clone())
+                .with_process_manager(agent_processes.clone())
+                .with_process_owner_resolver({
+                    let product_store = config.product_store.clone();
+                    let parent_sessions = config.subagent_parent_sessions.clone();
+                    Arc::new(move |session_id| {
+                        resolve_task_id_for_session(
+                            product_store.as_deref(),
+                            parent_sessions.as_ref(),
+                            session_id,
+                        )
+                        .map_or_else(|| session_id.to_owned(), |id| id.as_str().to_owned())
+                    })
+                })
+                .with_isolation_resolver({
+                    let isolation = Arc::clone(&command_isolation);
+                    Arc::new(move |_| isolation.effective())
+                });
             if let Some(resolver) = effective_workspace_resolver.as_ref() {
                 terminal_cfg = terminal_cfg.with_resolver(Arc::clone(resolver));
             }
@@ -2000,6 +2124,9 @@ impl LiliaAgentEngine {
 
         let mut skills_cfg =
             SkillsContextConfig::new(Some(lilia_home.clone()), config.workspace_root.clone());
+        if let Some(user_home) = config.user_home.as_ref() {
+            skills_cfg = skills_cfg.with_user_home(user_home);
+        }
         if let Some(resolver) = effective_workspace_resolver.as_ref() {
             skills_cfg = skills_cfg.with_resolver(Arc::clone(resolver));
         }
@@ -2027,11 +2154,8 @@ impl LiliaAgentEngine {
                 .and_then(|guard| guard.get(trimmed).cloned())
                 .unwrap_or_default()
         }));
-        let skills_watcher_home = lilia_home.clone();
-        let skills_watcher_ws = config.workspace_root.clone();
-        let skills_watcher_res = SkillDirectoryWatcher::watch(
-            Some(&skills_watcher_home),
-            skills_watcher_ws.as_deref(),
+        let skills_watcher_res = SkillDirectoryWatcher::watch_roots(
+            &extensions.skill_roots(config.workspace_root.as_deref()),
             || {},
         )
         .ok();
@@ -2084,6 +2208,15 @@ impl LiliaAgentEngine {
         let subagent_loaded = subagent_tools_plugin(Arc::clone(&subagent_manager)).build();
         enabled_plugins.push(subagent_loaded.manifest.plugin_id.clone());
         bootstrapper.register_loaded_plugin(subagent_loaded);
+
+        let todo_loaded = todo_plugin(
+            Arc::clone(&todos),
+            config.product_store.clone(),
+            config.subagent_parent_sessions.clone(),
+        )
+        .build();
+        enabled_plugins.push(todo_loaded.manifest.plugin_id.clone());
+        bootstrapper.register_loaded_plugin(todo_loaded);
 
         let ptc_sessions = bundle.sessions.clone();
         let ptc_tools = bundle.tools.clone();
@@ -2310,7 +2443,7 @@ impl LiliaAgentEngine {
             persistence,
             scope_manager,
             root_scope,
-            lilia_home,
+            extensions,
             workspace_root: config.workspace_root,
             workspace_resolver: effective_workspace_resolver,
             plugins_root: config.plugins_root,
@@ -2319,11 +2452,14 @@ impl LiliaAgentEngine {
             lsp_manager,
             web_search_config,
             terminal_execution_tracker,
+            agent_processes,
+            command_isolation,
             terminal_stream_broadcaster,
             pty_sessions,
             terminal_service,
             creator_plugin_runtime,
             subagent_manager,
+            todos,
             checkpoint_store,
             memory_service: config.memory_service,
             plan_modes,
@@ -2355,7 +2491,8 @@ impl LiliaAgentEngine {
             turn_timeout: config.turn_timeout,
             next_task_seq: AtomicU64::new(0),
             session_turn_locks: Mutex::new(HashMap::new()),
-            task_stream_hub: Arc::new(TaskLiveStreamHub::new()),
+            task_stream_hub,
+            adapter_middleware,
             active_tasks: Mutex::new(BTreeMap::new()),
             active_turn_ids,
             active_turn_prompts,
@@ -2561,6 +2698,28 @@ impl LiliaAgentEngine {
         }
     }
 
+    /// The task a session, or the subagent session of one, works on.
+    pub fn task_id_for_session(&self, session_id: &str) -> Option<lilia_contracts::TaskId> {
+        resolve_task_id_for_session(
+            self.product_store.as_deref(),
+            self.subagent_parent_sessions.as_ref(),
+            session_id,
+        )
+    }
+
+    /// Long-running processes the agent started, owned by task id.
+    pub fn agent_processes(&self) -> &AgentProcessManager {
+        &self.agent_processes
+    }
+
+    pub fn command_isolation(&self) -> CommandIsolationPrefs {
+        self.command_isolation.prefs()
+    }
+
+    pub fn set_command_isolation(&self, prefs: CommandIsolationPrefs) -> Result<(), HarnessError> {
+        self.command_isolation.set(prefs)
+    }
+
     pub fn terminal_execution_tracker(&self) -> Arc<TerminalExecutionTracker> {
         Arc::clone(&self.terminal_execution_tracker)
     }
@@ -2591,6 +2750,10 @@ impl LiliaAgentEngine {
         names.sort();
         names.dedup();
         names
+    }
+
+    pub fn todos(&self) -> &TodoStore {
+        &self.todos
     }
 
     pub fn subagent_manager(&self) -> Arc<SubagentManager> {
@@ -2648,25 +2811,25 @@ impl LiliaAgentEngine {
         Ok(names)
     }
 
+    pub(crate) fn hook_prompt_evaluator(&self) -> Option<&HookPromptEvaluator> {
+        self.extensions.prompt_evaluator.as_ref()
+    }
+
     pub fn discover_skills(
         &self,
         workspace_root: Option<&Path>,
-    ) -> Result<SkillRegistry, HarnessError> {
+    ) -> Result<SkillDiscoveryReport, HarnessError> {
         let resolved = workspace_root
             .map(Path::to_path_buf)
             .or_else(|| self.resolve_effective_workspace(None));
-        Ok(SkillRegistry::discover(
-            Some(&self.lilia_home),
-            resolved.as_deref(),
-        )?)
+        Ok(self.extensions.discover_skills(resolved.as_deref())?)
     }
 
     pub fn hook_engine(&self, workspace_root: Option<&Path>) -> Result<HookEngine, HarnessError> {
         let resolved = workspace_root
             .map(Path::to_path_buf)
             .or_else(|| self.resolve_effective_workspace(None));
-        let store = HookConfigStore::new(&self.lilia_home, resolved);
-        Ok(HookEngine::from_store(&store)?)
+        Ok(self.extensions.hook_engine(resolved)?)
     }
 
     pub(crate) fn resolve_effective_workspace(&self, session_id: Option<&str>) -> Option<PathBuf> {
@@ -3071,15 +3234,8 @@ impl LiliaAgentEngine {
         let protocol_hint = provider_protocol_hint(&cfg);
         let (_, _, proxy_opt, _, cw_opt, limits) = unwrap_provider_options(&cfg);
         let tools = public_ordered_tools(&self.bundle.tools);
-        let adapter_middleware = AdapterMiddlewareContext {
-            denial_reasons: Arc::clone(&self.pending_denial_reasons),
-            session_context_anchors: Arc::clone(&self.session_context_anchors),
-            provider_protocols: Arc::clone(&self.provider_protocols),
-            provider_context_windows: Arc::clone(&self.provider_context_windows),
-            provider_model_limits: Arc::clone(&self.provider_model_limits),
-        };
         let (provider, bridge_opt) =
-            build_model_provider(&cfg, &tools, adapter_middleware)?;
+            build_model_provider(&cfg, &tools, &self.adapter_middleware)?;
         self.bundle.model.register(provider);
         if let Ok(mut guard) = self.provider_protocols.lock() {
             guard.insert(provider_id.clone(), protocol_hint);
@@ -3143,9 +3299,42 @@ impl LiliaAgentEngine {
         Ok(())
     }
 
+    /// Sets the provider that takes over when `provider_id` is unavailable.
+    pub fn set_provider_fallback(&self, provider_id: &str, fallback: Option<&str>) {
+        self.adapter_middleware
+            .set_fallback(provider_id.trim(), fallback);
+    }
+
+    pub fn task_cost_limit_usd(&self, task_id: &str) -> Option<f64> {
+        self.task_overrides.cost_limit_usd(task_id)
+    }
+
+    pub fn set_task_cost_limit_usd(
+        &self,
+        task_id: &str,
+        limit: Option<f64>,
+    ) -> Result<(), HarnessError> {
+        self.task_overrides.set_cost_limit_usd(task_id, limit)
+    }
+
+    pub(crate) fn limit_run_cost(
+        &self,
+        task_id: &str,
+        limit_usd: f64,
+    ) -> crate::model_middleware::RunLimitGuard {
+        self.adapter_middleware
+            .cost_ledger
+            .limit_run(task_id, limit_usd)
+    }
+
+    pub(crate) fn seed_task_cost(&self, task_id: &str, total_usd: impl FnOnce() -> f64) {
+        self.adapter_middleware.cost_ledger.seed(task_id, total_usd);
+    }
+
     pub fn remove_provider(&self, provider_id: &str) -> Result<bool, HarnessError> {
         let target = provider_id.trim();
         let removed = self.bundle.model.unregister(target);
+        self.adapter_middleware.remove_provider(target);
         if let Ok(mut guard) = self.provider_models.lock() {
             guard.remove(target);
         }
@@ -3435,7 +3624,7 @@ impl LiliaAgentEngine {
         let idle_limit = self
             .turn_timeout
             .min(Duration::from_secs(DEFAULT_IDLE_TURN_TIMEOUT_SECS));
-        let started_at = Instant::now();
+        let mut started_at = Instant::now();
         let mut last_activity = started_at;
         let mut last_event_seq = session_id_for_cancel
             .as_deref()
@@ -3445,7 +3634,9 @@ impl LiliaAgentEngine {
         let mut waited_outcome: Option<TaskOutcome> = None;
         let mut wait_error: Option<HarnessError> = None;
 
+        let mut subagent_sub = self.subagent_manager.subscribe_live();
         loop {
+            let slice_started = Instant::now();
             let elapsed_total = started_at.elapsed();
             let elapsed_idle = last_activity.elapsed();
             if elapsed_total >= hard_ceiling || elapsed_idle >= idle_limit {
@@ -3498,6 +3689,17 @@ impl LiliaAgentEngine {
             {
                 last_event_seq = session.next_event_sequence;
                 progressed = true;
+            }
+            if let Some(sid) = session_id_for_cancel.as_deref() {
+                let (running, awaiting_approval) = self.subagent_manager.activity(sid);
+                if awaiting_approval {
+                    progressed = true;
+                }
+                if running {
+                    // Delegated work has its own limits and must not use up the parent's.
+                    started_at += slice_started.elapsed();
+                    progressed |= subagent_sub.try_recv().is_some();
+                }
             }
             if progressed {
                 last_activity = Instant::now();
@@ -5202,6 +5404,55 @@ fn rewrite_messages_session_id(
         .collect()
 }
 
+/// Renders `url` in a throwaway background tab and returns its visible text.
+fn render_page_text_with_browser(
+    sessions: &BrowserSessionManager,
+    policy: lilia_plugin_web::SsrfPolicy,
+    url: &str,
+) -> Result<String, lilia_plugin_web::WebError> {
+    const SETTLE_POLLS: usize = 12;
+    const SETTLE_INTERVAL: Duration = Duration::from_millis(400);
+    let failed = |message: String| lilia_plugin_web::WebError::Http {
+        status: None,
+        message,
+    };
+    let (Ok(project_id), Ok(task_id)) = (
+        lilia_contracts::ProjectId::new("web-fetch"),
+        lilia_contracts::TaskId::new("web-fetch"),
+    ) else {
+        return Err(failed("invalid render scope".into()));
+    };
+    let scope = lilia_contracts::BrowserScope {
+        project_id,
+        task_id,
+        tab_id: format!("render-{}", uuid::Uuid::new_v4()),
+    };
+    sessions
+        .open_scope(&scope)
+        .map_err(|err| failed(err.to_string()))?;
+    let rendered = (|| {
+        sessions
+            .navigate(&scope, url)
+            .map_err(|err| failed(err.to_string()))?;
+        let mut last = String::new();
+        for _ in 0..SETTLE_POLLS {
+            std::thread::sleep(SETTLE_INTERVAL);
+            let state = sessions
+                .observe(&scope)
+                .map_err(|err| failed(err.to_string()))?;
+            lilia_plugin_web::validate_public_url(&state.page.url, policy)?;
+            let text = sessions.page_text_excerpt(&scope).unwrap_or_default();
+            if !text.trim().is_empty() && text == last {
+                break;
+            }
+            last = text;
+        }
+        Ok(last)
+    })();
+    let _ = sessions.close_scope(&scope);
+    rendered
+}
+
 fn default_browser_artifacts_dir(sessions_db_path: &Path) -> PathBuf {
     sessions_db_path
         .parent()
@@ -5330,7 +5581,9 @@ fn provider_is_real_remote(config: &LiliaProviderConfig) -> bool {
     }
     let endpoint = match current {
         LiliaProviderConfig::OpenAi { endpoint, .. }
-        | LiliaProviderConfig::Anthropic { endpoint, .. } => endpoint.as_str(),
+        | LiliaProviderConfig::OpenAiResponses { endpoint, .. }
+        | LiliaProviderConfig::Anthropic { endpoint, .. }
+        | LiliaProviderConfig::Gemini { endpoint, .. } => endpoint.as_str(),
         LiliaProviderConfig::Adapter { .. } | LiliaProviderConfig::WithOptions { .. } => {
             return false;
         }
@@ -5455,7 +5708,9 @@ fn provider_protocol_hint(config: &LiliaProviderConfig) -> String {
     let (base, ..) = unwrap_provider_options(config);
     match base {
         LiliaProviderConfig::OpenAi { .. } => "openai.chat-completions".to_owned(),
+        LiliaProviderConfig::OpenAiResponses { .. } => "openai.responses".to_owned(),
         LiliaProviderConfig::Anthropic { .. } => "anthropic.messages".to_owned(),
+        LiliaProviderConfig::Gemini { .. } => GEMINI_PROTOCOL.to_owned(),
         LiliaProviderConfig::Adapter {
             descriptor,
             adapter,
@@ -5481,7 +5736,19 @@ fn provider_meta(config: &LiliaProviderConfig) -> (String, Option<String>, bool)
             set_as_default,
             ..
         }
+        | LiliaProviderConfig::OpenAiResponses {
+            provider_id,
+            model,
+            set_as_default,
+            ..
+        }
         | LiliaProviderConfig::Anthropic {
+            provider_id,
+            model,
+            set_as_default,
+            ..
+        }
+        | LiliaProviderConfig::Gemini {
             provider_id,
             model,
             set_as_default,
@@ -5503,15 +5770,6 @@ fn provider_meta(config: &LiliaProviderConfig) -> (String, Option<String>, bool)
         ),
         LiliaProviderConfig::WithOptions { .. } => unreachable!("unwrapped above"),
     }
-}
-
-#[derive(Clone)]
-struct AdapterMiddlewareContext {
-    denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
-    session_context_anchors: Arc<Mutex<HashMap<String, StepContextAnchor>>>,
-    provider_protocols: Arc<Mutex<BTreeMap<String, String>>>,
-    provider_context_windows: Arc<Mutex<BTreeMap<String, u64>>>,
-    provider_model_limits: Arc<Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>>,
 }
 
 fn lookup_provider_model_limits(
@@ -5541,7 +5799,7 @@ fn lookup_provider_model_limits(
         .map(|(_, limits)| *limits)
 }
 
-fn resolve_limits_and_protocol_from_maps(
+pub(crate) fn resolve_limits_and_protocol_from_maps(
     provider_protocols: &Mutex<BTreeMap<String, String>>,
     provider_context_windows: &Mutex<BTreeMap<String, u64>>,
     provider_model_limits: &Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>,
@@ -5572,312 +5830,6 @@ fn resolve_limits_and_protocol_from_maps(
         model_limits.and_then(|l| l.max_output_tokens),
     );
     (resolved, protocol_family)
-}
-
-struct DenialReasonRewritingAdapter {
-    inner: Arc<dyn ModelProtocolAdapter>,
-    middleware: AdapterMiddlewareContext,
-    inject_opencode_session: bool,
-}
-
-impl DenialReasonRewritingAdapter {
-    fn wrap(
-        inner: Arc<dyn ModelProtocolAdapter>,
-        middleware: AdapterMiddlewareContext,
-        inject_opencode_session: bool,
-    ) -> Arc<dyn ModelProtocolAdapter> {
-        Arc::new(Self {
-            inner,
-            middleware,
-            inject_opencode_session,
-        })
-    }
-
-    fn rewrite_provider(
-        &self,
-        mut provider: ProviderInstanceDescriptor,
-        request: &ModelGenerateRequest,
-    ) -> ProviderInstanceDescriptor {
-        if self.inject_opencode_session
-            && !provider
-                .headers
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case("x-opencode-session"))
-        {
-            let value = opencode_session_header_value(
-                request.request.session_id.as_deref(),
-                &provider.provider_id,
-            );
-            provider.headers.insert("x-opencode-session".into(), value);
-        }
-        provider
-    }
-
-    fn rewrite_request(
-        &self,
-        provider_id: &str,
-        mut request: ModelGenerateRequest,
-    ) -> ModelGenerateRequest {
-        if let Some(session_id) = request.request.session_id.as_deref()
-            && let Ok(guard) = self.middleware.denial_reasons.lock()
-            && !guard.is_empty()
-        {
-            for msg in &mut request.request.messages {
-                if msg.role != AgentRole::Tool {
-                    continue;
-                }
-                let call_id = msg
-                    .metadata
-                    .as_ref()
-                    .and_then(|meta| meta.get("call_id").or_else(|| meta.get("tool_call_id")))
-                    .and_then(Value::as_str);
-                let Some(cid) = call_id else {
-                    continue;
-                };
-                let Some(reason) = guard.get(&(session_id.to_owned(), cid.to_owned())) else {
-                    continue;
-                };
-                let trimmed = reason.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let tool_label = msg.name.as_deref().unwrap_or("tool");
-                let enriched_msg =
-                    format!("tool execution denied by user for `{tool_label}`: {trimmed}");
-                let enriched_err = AgentError::new("agent.approval.denied", enriched_msg.clone());
-                msg.content = serde_json::to_string(&enriched_err).unwrap_or(enriched_msg.clone());
-                if let Some(meta) = msg.metadata.as_mut()
-                    && let Some(err_obj) = meta.get_mut("error").and_then(Value::as_object_mut)
-                {
-                    err_obj.insert("message".into(), Value::String(enriched_msg));
-                }
-            }
-        }
-
-        let is_compaction = request
-            .request
-            .metadata
-            .as_ref()
-            .and_then(|meta| meta.get("context_compaction"))
-            .is_some();
-        if let Some(session_id) = request
-            .request
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !is_compaction
-        {
-            let (limits, _) = resolve_limits_and_protocol_from_maps(
-                &self.middleware.provider_protocols,
-                &self.middleware.provider_context_windows,
-                &self.middleware.provider_model_limits,
-                Some(provider_id),
-                Some(&request.request.model),
-            );
-            let plan = ContextBudgetPlan::for_limits(limits.context_window, limits.max_output_tokens);
-            let msg_tokens = estimate_messages_tokens(&request.request.messages);
-            let tool_tokens = estimate_prompt_overhead_tokens(&[], &request.request.tools);
-            let mut current_est = msg_tokens.saturating_add(tool_tokens);
-            let anchor = self
-                .middleware
-                .session_context_anchors
-                .lock()
-                .ok()
-                .and_then(|guard| guard.get(session_id).copied());
-            if let Some(anchor) = anchor
-                && anchor.session_message_count.is_none()
-                && anchor.model_message_count <= request.request.messages.len()
-            {
-                let delta = estimate_messages_tokens(
-                    &request.request.messages[anchor.model_message_count..],
-                );
-                current_est = current_est.max(anchor.input_tokens.saturating_add(delta));
-            }
-            if current_est > plan.intra_turn_guard_threshold {
-                micro_compact_request_messages(
-                    &mut request.request.messages,
-                    current_est,
-                    plan.intra_turn_guard_threshold,
-                    2,
-                );
-            }
-        }
-        request
-    }
-
-    fn record_step_anchor_from_usage(
-        anchors: &Mutex<HashMap<String, StepContextAnchor>>,
-        provider_protocols: &Mutex<BTreeMap<String, String>>,
-        provider_id: &str,
-        session_id: Option<&str>,
-        model_id: &str,
-        sent_msg_count: usize,
-        usage: &mutsuki_agent_contracts::AgentUsage,
-    ) {
-        let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
-            return;
-        };
-        let protocol = provider_protocols
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(provider_id.trim()).cloned());
-        let total_input = if input_tokens_exclude_cache_for_protocol(
-            protocol.as_deref(),
-            Some(model_id),
-            usage,
-        ) {
-            usage
-                .input_tokens
-                .saturating_add(usage.cache_read_tokens)
-                .saturating_add(usage.cache_creation_tokens)
-        } else {
-            usage.input_tokens
-        };
-        if total_input == 0 {
-            return;
-        }
-        if let Ok(mut guard) = anchors.lock() {
-            guard.insert(
-                sid.to_owned(),
-                StepContextAnchor {
-                    input_tokens: total_input,
-                    model_message_count: sent_msg_count,
-                    session_message_count: None,
-                },
-            );
-        }
-    }
-}
-
-impl ModelProtocolAdapter for DenialReasonRewritingAdapter {
-    fn descriptor(&self) -> &ModelProtocolAdapterDescriptor {
-        self.inner.descriptor()
-    }
-
-    fn generate(
-        &self,
-        provider: ProviderInstanceDescriptor,
-        request: ModelGenerateRequest,
-    ) -> ModelAdapterFuture {
-        let rewritten = self.rewrite_request(&provider.provider_id, request);
-        let provider = self.rewrite_provider(provider, &rewritten);
-        let is_compaction = rewritten
-            .request
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("context_compaction"))
-            .is_some();
-        let session_id = (!is_compaction)
-            .then(|| rewritten.request.session_id.clone())
-            .flatten();
-        let model_id = rewritten.request.model.clone();
-        let provider_id = provider.provider_id.clone();
-        let sent_msg_count = rewritten.request.messages.len();
-        let anchors = Arc::clone(&self.middleware.session_context_anchors);
-        let protocols = Arc::clone(&self.middleware.provider_protocols);
-        let fut = self.inner.generate(provider, rewritten);
-        Box::pin(async move {
-            let res = fut.await;
-            if let Ok(ref out) = res {
-                Self::record_step_anchor_from_usage(
-                    &anchors,
-                    &protocols,
-                    &provider_id,
-                    session_id.as_deref(),
-                    &model_id,
-                    sent_msg_count,
-                    &out.usage,
-                );
-            }
-            res
-        })
-    }
-
-    fn stream(
-        &self,
-        provider: ProviderInstanceDescriptor,
-        request: ModelGenerateRequest,
-    ) -> ModelStreamFuture {
-        let rewritten = self.rewrite_request(&provider.provider_id, request);
-        let provider = self.rewrite_provider(provider, &rewritten);
-        let is_compaction = rewritten
-            .request
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("context_compaction"))
-            .is_some();
-        let session_id = (!is_compaction)
-            .then(|| rewritten.request.session_id.clone())
-            .flatten();
-        let model_id = rewritten.request.model.clone();
-        let provider_id = provider.provider_id.clone();
-        let sent_msg_count = rewritten.request.messages.len();
-        let anchors = Arc::clone(&self.middleware.session_context_anchors);
-        let protocols = Arc::clone(&self.middleware.provider_protocols);
-        let fut = self.inner.stream(provider, rewritten);
-        Box::pin(async move {
-            let res = fut.await;
-            if let Ok(ref events) = res
-                && let Some(usage) = events.iter().rev().find_map(|ev| match ev {
-                    ModelStreamEvent::Completed { result, .. } => Some(&result.usage),
-                    ModelStreamEvent::Usage { value, .. } => Some(value),
-                    _ => None,
-                })
-            {
-                Self::record_step_anchor_from_usage(
-                    &anchors,
-                    &protocols,
-                    &provider_id,
-                    session_id.as_deref(),
-                    &model_id,
-                    sent_msg_count,
-                    usage,
-                );
-            }
-            res
-        })
-    }
-
-    fn stream_with_sink(
-        &self,
-        provider: ProviderInstanceDescriptor,
-        request: ModelGenerateRequest,
-        sink: ModelStreamSink,
-    ) -> ModelAdapterFuture {
-        let rewritten = self.rewrite_request(&provider.provider_id, request);
-        let provider = self.rewrite_provider(provider, &rewritten);
-        let is_compaction = rewritten
-            .request
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("context_compaction"))
-            .is_some();
-        let session_id = (!is_compaction)
-            .then(|| rewritten.request.session_id.clone())
-            .flatten();
-        let model_id = rewritten.request.model.clone();
-        let provider_id = provider.provider_id.clone();
-        let sent_msg_count = rewritten.request.messages.len();
-        let anchors = Arc::clone(&self.middleware.session_context_anchors);
-        let protocols = Arc::clone(&self.middleware.provider_protocols);
-        let fut = self.inner.stream_with_sink(provider, rewritten, sink);
-        Box::pin(async move {
-            let res = fut.await;
-            if let Ok(ref out) = res {
-                Self::record_step_anchor_from_usage(
-                    &anchors,
-                    &protocols,
-                    &provider_id,
-                    session_id.as_deref(),
-                    &model_id,
-                    sent_msg_count,
-                    &out.usage,
-                );
-            }
-            res
-        })
-    }
 }
 
 fn maybe_start_proxy_bridge(
@@ -5945,7 +5897,7 @@ fn sanitize_header_id_segment(raw: &str) -> String {
         .collect()
 }
 
-fn opencode_session_header_value(session_id: Option<&str>, provider_id: &str) -> String {
+pub(crate) fn opencode_session_header_value(session_id: Option<&str>, provider_id: &str) -> String {
     if let Some(clean) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
         let sanitized = sanitize_header_id_segment(clean);
         if sanitized.starts_with("ses_") {
@@ -6021,7 +5973,7 @@ fn runtime_error_is_retryable(error: &RuntimeError) -> bool {
 fn build_model_provider(
     config: &LiliaProviderConfig,
     tools: &[mutsuki_agent_contracts::AgentToolDescriptor],
-    middleware: AdapterMiddlewareContext,
+    middleware: &AdapterMiddlewareContext,
 ) -> Result<
     (
         Arc<AdapterBackedModelProvider>,
@@ -6077,9 +6029,16 @@ fn build_model_provider(
             } else {
                 None
             };
-            let wrapped_adapter = DenialReasonRewritingAdapter::wrap(
+            let default_model = merged_descriptor
+                .models
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_default();
+            let wrapped_adapter = middleware.wrap_provider(
+                &merged_descriptor,
+                &default_model,
                 Arc::clone(adapter),
-                middleware,
                 inject_opencode_session,
             );
             let provider =
@@ -6095,27 +6054,65 @@ fn build_model_provider(
             credential,
             credentials,
             ..
+        }
+        | LiliaProviderConfig::OpenAiResponses {
+            provider_id,
+            endpoint,
+            model,
+            credential,
+            credentials,
+            ..
+        }
+        | LiliaProviderConfig::Anthropic {
+            provider_id,
+            endpoint,
+            model,
+            credential,
+            credentials,
+            ..
+        }
+        | LiliaProviderConfig::Gemini {
+            provider_id,
+            endpoint,
+            model,
+            credential,
+            credentials,
+            ..
         } => {
             let (effective_endpoint, bridge) =
                 maybe_start_proxy_bridge(endpoint, proxy_url.as_deref())?;
-            let adapter_desc = OpenAiCompatibleAdapter::default_descriptor();
-            let raw_adapter: Arc<dyn ModelProtocolAdapter> = Arc::new(
-                OpenAiCompatibleAdapter::new(adapter_desc.clone(), Arc::clone(credentials))
-                    .map_err(|err| HarnessError::Agent(err.message))?,
-            );
-            let adapter = DenialReasonRewritingAdapter::wrap(
-                raw_adapter,
-                middleware,
-                endpoint_requires_opencode_session(endpoint),
-            );
-            let mut models = BTreeMap::from([(model.clone(), adapter_desc.capability.clone())]);
-            for m in extra_models {
-                models
-                    .entry(m)
-                    .or_insert_with(|| adapter_desc.capability.clone());
+            let credentials = Arc::clone(credentials);
+            let adapter = match base {
+                LiliaProviderConfig::OpenAiResponses { .. } => OpenAiResponsesAdapter::new(
+                    OpenAiResponsesAdapter::default_descriptor(),
+                    credentials,
+                )
+                .map(|adapter| Arc::new(adapter) as Arc<dyn ModelProtocolAdapter>),
+                LiliaProviderConfig::Anthropic { .. } => AnthropicMessagesAdapter::new(
+                    AnthropicMessagesAdapter::default_descriptor(),
+                    credentials,
+                )
+                .map(|adapter| Arc::new(adapter) as Arc<dyn ModelProtocolAdapter>),
+                LiliaProviderConfig::Gemini { .. } => GeminiAdapter::new(credentials)
+                    .map(|adapter| Arc::new(adapter) as Arc<dyn ModelProtocolAdapter>),
+                _ => OpenAiCompatibleAdapter::new(
+                    OpenAiCompatibleAdapter::default_descriptor(),
+                    credentials,
+                )
+                .map(|adapter| Arc::new(adapter) as Arc<dyn ModelProtocolAdapter>),
             }
+            .map_err(|err| HarnessError::Agent(err.message))?;
+            let capability = adapter.descriptor().capability.clone();
+            let mut models = BTreeMap::from([(model.clone(), capability.clone())]);
+            for extra in extra_models {
+                models.entry(extra).or_insert_with(|| capability.clone());
+            }
+            let timeout_ms = match base {
+                LiliaProviderConfig::OpenAiResponses { .. } => RESPONSES_TIMEOUT_MS,
+                _ => PROVIDER_TIMEOUT_MS,
+            };
             let mut compatibility = BTreeMap::from([
-                ("timeout_ms".into(), json!(180_000)),
+                ("timeout_ms".into(), json!(timeout_ms)),
                 ("max_retries".into(), json!(2)),
             ]);
             if endpoint_supports_prompt_cache_key(endpoint) {
@@ -6129,7 +6126,7 @@ fn build_model_provider(
             );
             let descriptor = ProviderInstanceDescriptor {
                 provider_id: provider_id.clone(),
-                adapter_id: adapter_desc.adapter_id,
+                adapter_id: adapter.descriptor().adapter_id.clone(),
                 endpoint: effective_endpoint,
                 credential: credential.clone(),
                 models,
@@ -6137,59 +6134,11 @@ fn build_model_provider(
                 compatibility,
                 remote_execution_allowed: false,
             };
-            let provider = AdapterBackedModelProvider::new(descriptor, adapter, tools.to_vec())
-                .map_err(|err| HarnessError::Agent(err.message))?;
-            Ok((Arc::new(provider), bridge))
-        }
-        LiliaProviderConfig::Anthropic {
-            provider_id,
-            endpoint,
-            model,
-            credential,
-            credentials,
-            ..
-        } => {
-            let (effective_endpoint, bridge) =
-                maybe_start_proxy_bridge(endpoint, proxy_url.as_deref())?;
-            let adapter_desc = AnthropicMessagesAdapter::default_descriptor();
-            let raw_adapter: Arc<dyn ModelProtocolAdapter> = Arc::new(
-                AnthropicMessagesAdapter::new(adapter_desc.clone(), Arc::clone(credentials))
-                    .map_err(|err| HarnessError::Agent(err.message))?,
-            );
-            let adapter = DenialReasonRewritingAdapter::wrap(
-                raw_adapter,
-                middleware,
-                endpoint_requires_opencode_session(endpoint),
-            );
-            let mut descriptor = mutsuki_agent_adapter_anthropic::provider_descriptor(
-                provider_id.clone(),
-                &effective_endpoint,
-                credential.clone(),
+            let adapter = middleware.wrap_provider(
+                &descriptor,
                 model,
-            );
-            let cap = descriptor
-                .models
-                .values()
-                .next()
-                .cloned()
-                .unwrap_or_else(ModelCapability::default);
-            for m in extra_models {
-                descriptor.models.entry(m).or_insert_with(|| cap.clone());
-            }
-            for (k, v) in custom_headers {
-                descriptor.headers.insert(k, v);
-            }
-            descriptor
-                .compatibility
-                .insert("timeout_ms".into(), json!(180_000));
-            descriptor
-                .compatibility
-                .insert("max_retries".into(), json!(2));
-            apply_context_window_override(
-                &mut descriptor.models,
-                &mut descriptor.compatibility,
-                cw_override,
-                &model_limits,
+                adapter,
+                endpoint_requires_opencode_session(endpoint),
             );
             let provider = AdapterBackedModelProvider::new(descriptor, adapter, tools.to_vec())
                 .map_err(|err| HarnessError::Agent(err.message))?;
@@ -6285,7 +6234,7 @@ fn capture_checkpoints_for_tool_if_first_touch(
 }
 
 struct HarnessPtcHookBridge {
-    lilia_home: PathBuf,
+    extensions: ExtensionSources,
     workspace_root: Option<PathBuf>,
     workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
     active_turn_ids: Arc<Mutex<BTreeMap<String, String>>>,
@@ -6301,7 +6250,7 @@ struct HarnessPtcHookBridge {
 }
 
 fn check_active_skill_tool_policy(
-    lilia_home: &Path,
+    extensions: &ExtensionSources,
     workspace: Option<&Path>,
     active_session_skills: &Mutex<HashMap<String, Vec<String>>>,
     session_id: Option<&str>,
@@ -6318,9 +6267,11 @@ fn check_active_skill_tool_policy(
     if active_skills.is_empty() {
         return Ok(());
     }
-    let registry = SkillRegistry::discover(Some(lilia_home), workspace)
+    let report = extensions
+        .discover_skills(workspace)
         .map_err(|err| format!("failed discovering active skills: {err}"))?;
-    registry
+    report
+        .registry
         .enforce_active_skills_tool(&active_skills, tool_name)
         .map_err(|err| err.to_string())
 }
@@ -6496,7 +6447,7 @@ impl HarnessPtcHookBridge {
 
         let workspace = self.resolve_workspace(session_id);
         if let Err(reason) = check_active_skill_tool_policy(
-            &self.lilia_home,
+            &self.extensions,
             workspace.as_deref(),
             &self.active_session_skills,
             session_id,
@@ -6505,7 +6456,7 @@ impl HarnessPtcHookBridge {
             return Ok(PtcHookDecision::Deny { reason });
         }
 
-        if tool_name == "terminal.exec"
+        if runs_shell_command(tool_name)
             && session_id
                 .and_then(|sid| {
                     resolve_task_id_for_session(
@@ -6525,11 +6476,13 @@ impl HarnessPtcHookBridge {
                 });
             }
         }
-        let store = HookConfigStore::new(&self.lilia_home, workspace);
-        let engine = HookEngine::from_store(&store).map_err(|err| PtcError::HookDenied {
-            tool: tool_name.to_owned(),
-            reason: format!("failed loading hooks: {err}"),
-        })?;
+        let engine =
+            self.extensions
+                .hook_engine(workspace)
+                .map_err(|err| PtcError::HookDenied {
+                    tool: tool_name.to_owned(),
+                    reason: format!("failed loading hooks: {err}"),
+                })?;
         let turn_id = self.active_turn_id(session_id);
         let outcome = engine
             .run_pre_tool_use(session_id, turn_id.as_deref(), tool_name, input.clone())
@@ -6581,7 +6534,7 @@ impl HarnessPtcHookBridge {
                         }
                         Some(PermissionRuleAction::Allow) | None => {}
                     }
-                    if tool_name == "terminal.exec"
+                    if runs_shell_command(tool_name)
                         && session_id
                             .and_then(|sid| {
                                 resolve_task_id_for_session(
@@ -6658,8 +6611,9 @@ impl HarnessPtcHookBridge {
                     .record_staged_snapshot(sid, tid, staged);
             }
         }
-        let store = HookConfigStore::new(&self.lilia_home, self.resolve_workspace(session_id));
-        if let Ok(engine) = HookEngine::from_store(&store)
+        if let Ok(engine) = self
+            .extensions
+            .hook_engine(self.resolve_workspace(session_id))
             && let Ok(outcome) = engine.run_post_tool_use(
                 session_id,
                 turn_id.as_deref(),
@@ -6689,8 +6643,9 @@ impl HarnessPtcHookBridge {
         {
             guard.remove(&(sid.to_owned(), tid.to_owned(), batch_key));
         }
-        let store = HookConfigStore::new(&self.lilia_home, self.resolve_workspace(session_id));
-        if let Ok(engine) = HookEngine::from_store(&store)
+        if let Ok(engine) = self
+            .extensions
+            .hook_engine(self.resolve_workspace(session_id))
             && let Ok(outcome) = engine.run_post_tool_use_failure(
                 session_id,
                 turn_id.as_deref(),
@@ -6792,7 +6747,7 @@ struct PendingToolHookContext {
 /// mutations, and notifies LSP when `workspace.write_file` writes a file.
 struct HookInterceptingToolRunner {
     inner: Box<dyn Runner>,
-    lilia_home: PathBuf,
+    extensions: ExtensionSources,
     workspace_root: Option<PathBuf>,
     workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
     active_turn_ids: Arc<Mutex<BTreeMap<String, String>>>,
@@ -6814,7 +6769,7 @@ impl HookInterceptingToolRunner {
     #[allow(clippy::too_many_arguments)]
     fn new(
         inner: Box<dyn Runner>,
-        lilia_home: PathBuf,
+        extensions: ExtensionSources,
         workspace_root: Option<PathBuf>,
         workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
         active_turn_ids: Arc<Mutex<BTreeMap<String, String>>>,
@@ -6831,7 +6786,7 @@ impl HookInterceptingToolRunner {
     ) -> Self {
         Self {
             inner,
-            lilia_home,
+            extensions,
             workspace_root,
             workspace_resolver,
             active_turn_ids,
@@ -6882,7 +6837,7 @@ impl HookInterceptingToolRunner {
         }
         if check_bypass_safety
             && !already_approved
-            && req.name == "terminal.exec"
+            && runs_shell_command(&req.name)
             && req
                 .session_id
                 .as_deref()
@@ -7055,7 +7010,7 @@ impl Runner for HookInterceptingToolRunner {
 
                 let workspace = self.resolve_workspace(req.session_id.as_deref());
                 if let Err(reason) = check_active_skill_tool_policy(
-                    &self.lilia_home,
+                    &self.extensions,
                     workspace.as_deref(),
                     &self.active_session_skills,
                     req.session_id.as_deref(),
@@ -7067,10 +7022,9 @@ impl Runner for HookInterceptingToolRunner {
                     );
                     continue;
                 }
-                let store = HookConfigStore::new(&self.lilia_home, workspace);
                 let active_turn_id = self.active_turn_id(req.session_id.as_deref());
                 let pre_injected_messages;
-                match HookEngine::from_store(&store) {
+                match self.extensions.hook_engine(workspace) {
                     Ok(engine) => match engine.run_pre_tool_use(
                         req.session_id.as_deref(),
                         active_turn_id.as_deref(),
@@ -7285,8 +7239,7 @@ impl Runner for HookInterceptingToolRunner {
                             .extend(self.drain_ptc_hook_messages(hook_ctx.session_id.as_deref()));
                     }
                     let workspace = self.resolve_workspace(hook_ctx.session_id.as_deref());
-                    let store = HookConfigStore::new(&self.lilia_home, workspace);
-                    let hook_engine = HookEngine::from_store(&store).ok();
+                    let hook_engine = self.extensions.hook_engine(workspace).ok();
 
                     if let Some(runner_res) = entry_completion.result.as_mut()
                         && let Some(output_val) = &runner_res.output
@@ -7633,7 +7586,7 @@ mod wave1_tests {
             .expect("ensure session");
 
         let hook_bridge = HarnessPtcHookBridge {
-            lilia_home: home.path().to_path_buf(),
+            extensions: engine.extensions.clone(),
             workspace_root: engine.workspace_root().map(Path::to_path_buf),
             workspace_resolver: None,
             active_turn_ids: Arc::clone(&engine.active_turn_ids),

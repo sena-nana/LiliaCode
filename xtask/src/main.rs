@@ -1,6 +1,6 @@
 use lilia_xtask::{
-    Result, XtaskError, agent_debug, android, boundary, icons, installer_smoke, performance, pin,
-    release, screenshot,
+    Result, XtaskError, agent_debug, agent_eval, android, boundary, icons, installer_smoke,
+    performance, pin, release, screenshot,
 };
 
 fn main() {
@@ -22,6 +22,7 @@ fn dispatch(arguments: Vec<String>) -> Result {
         "agent-debug" if rest.is_empty() => agent_debug::run(),
         "agent-debug" if rest == ["--no-capture"] => agent_debug::run_with_capture(false),
         "agent-debug" if rest == ["--matrix"] => agent_debug::run_matrix(),
+        "eval" => agent_eval::run(rest),
         "screenshot" => screenshot::run(rest),
         "performance" if rest.is_empty() => performance::run(),
         "performance" if rest == ["--no-capture"] => performance::run_with_capture(false),
@@ -66,6 +67,6 @@ fn verify() -> Result {
 fn usage() -> XtaskError {
     XtaskError::failure(
         "usage",
-        "usage: cargo xtask <verify|boundary-check|pin-check|agent-debug [--no-capture|--matrix]|screenshot [--matrix] [--out-dir <dir>]|performance [--no-capture]|release windows --tag <v...>|installer-smoke --tag <v...> [--path <installer>]|android doctor|android test|android build|android smoke|icons [source]>",
+        "usage: cargo xtask <verify|boundary-check|pin-check|agent-debug [--no-capture|--matrix]|eval [--case <id>] [--model <id>] [--provider-env <name>] [--repeat <n>] [--cost-limit <usd>]|screenshot [--matrix] [--out-dir <dir>]|performance [--no-capture]|release windows --tag <v...>|installer-smoke --tag <v...> [--path <installer>]|android doctor|android test|android build|android smoke|icons [source]>",
     )
 }

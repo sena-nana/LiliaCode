@@ -108,10 +108,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let active_task = store.shell().active_task_id().get_untracked();
-        if self
-            .task_read_only_reason(store, &active_task)
-            .is_some()
-        {
+        if self.task_read_only_reason(store, &active_task).is_some() {
             return Ok(false);
         }
         let clipboard = crate::clipboard::host();
@@ -840,9 +837,7 @@ impl LiliaDesktopApp {
         let mut added_tasks = 0usize;
         for task in &tasks {
             let is_archived = archived_task_ids.iter().any(|id| id == &task.id)
-                || archived_project_ids
-                    .iter()
-                    .any(|id| id == &task.project_id);
+                || archived_project_ids.iter().any(|id| id == &task.project_id);
             if tokens.is_empty() && is_archived {
                 continue;
             }
@@ -1162,36 +1157,12 @@ impl LiliaDesktopApp {
 
         let primary = (key.modifiers.control || key.modifiers.meta) && !key.modifiers.alt;
         let lower = logical.to_ascii_lowercase();
-        let modal_open = self.windows.get(&window_id).is_some_and(|s| {
-            s.store.shell().confirm_open().get_untracked()
-                || s.store.shell().workspace_settings_open().get_untracked()
-                || s.store.shell().command_palette_open().get_untracked()
-                || s.store
-                    .tools()
-                    .browser()
-                    .browser_image_preview_open()
-                    .get_untracked()
-                || s.store
-                    .conversation()
-                    .overlays()
-                    .markdown_lightbox_open()
-                    .get_untracked()
-                || s.store
-                    .conversation()
-                    .overlays()
-                    .artifact_preview_open()
-                    .get_untracked()
-                || s.store
-                    .conversation()
-                    .overlays()
-                    .checkpoint_restore_open()
-                    .get_untracked()
-                || s.store
-                    .tools()
-                    .subagents()
-                    .subagent_worktree_diff_open()
-                    .get_untracked()
-        }) || self.is_command_palette_active(window_id, cx)?;
+        let open_modal = self
+            .windows
+            .get(&window_id)
+            .and_then(|s| active_modal_untracked(s.store));
+        let palette_active = self.is_command_palette_active(window_id, cx)?;
+        let modal_open = open_modal.is_some() || palette_active;
 
         if primary && !key.modifiers.shift && lower == "v" && !modal_open {
             let can_paste_composer = self.windows.get(&window_id).is_some_and(|s| {
@@ -1237,83 +1208,24 @@ impl LiliaDesktopApp {
             && ((!key.modifiers.shift && matches!(lower.as_str(), "k" | "p"))
                 || (key.modifiers.shift && lower == "p"))
         {
+            // The palette replaces whatever overlay is up, which would drop an unsaved form.
+            if modal_open && !palette_active {
+                return Ok(false);
+            }
             return self.toggle_command_palette(window_id, cx);
         }
 
         if logical == "Escape" {
-            if self.is_command_palette_active(window_id, cx)? {
+            if palette_active {
                 return self.close_command_palette(window_id, cx);
             }
-            if self.windows.get(&window_id).is_some_and(|s| {
-                s.store.shell().workspace_settings_open().get_untracked()
-            }) {
-                self.close_workspace_settings(window_id, cx)?;
-                return Ok(true);
-            }
-            if self.windows.get(&window_id).is_some_and(|s| {
-                s.store
-                    .conversation()
-                    .overlays()
-                    .markdown_lightbox_open()
-                    .get_untracked()
-            }) {
-                self.close_markdown_lightbox(window_id, cx)?;
-                return Ok(true);
-            }
-            if self.windows.get(&window_id).is_some_and(|s| {
-                s.store
-                    .tools()
-                    .browser()
-                    .browser_image_preview_open()
-                    .get_untracked()
-            }) {
-                return self.close_browser_image_preview(window_id, cx);
-            }
-            if self.windows.get(&window_id).is_some_and(|s| {
-                s.store
-                    .conversation()
-                    .overlays()
-                    .artifact_preview_open()
-                    .get_untracked()
-            }) {
-                self.close_artifact_preview(window_id, cx)?;
-                return Ok(true);
-            }
-            if self.windows.get(&window_id).is_some_and(|s| {
-                s.store
-                    .conversation()
-                    .overlays()
-                    .checkpoint_restore_open()
-                    .get_untracked()
-            }) {
-                self.close_checkpoint_restore_dialog(window_id, cx)?;
-                return Ok(true);
-            }
-            if self.windows.get(&window_id).is_some_and(|s| {
-                s.store
-                    .tools()
-                    .subagents()
-                    .subagent_worktree_diff_open()
-                    .get_untracked()
-            }) {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .tools()
-                        .subagents()
-                        .subagent_worktree_diff_open()
-                        .set(false);
-                    cx.flush_reactive()?;
-                }
-                return Ok(true);
+            if let Some(surface) = open_modal {
+                return self.close_modal_surface(window_id, cx, context, surface);
             }
             let Some(session) = self.windows.get(&window_id) else {
                 return Ok(false);
             };
             let store = session.store;
-            if store.shell().confirm_open().get_untracked() {
-                return Ok(false);
-            }
             if !store
                 .shell()
                 .renaming_project_id()
@@ -1534,32 +1446,6 @@ impl LiliaDesktopApp {
             }
         }
 
-        if !modal_open
-            && !surface_input_focused
-            && !primary
-            && !key.modifiers.alt
-            && key.modifiers.shift
-            && logical == "Tab"
-        {
-            self.cycle_composer_mode_or_plan(window_id, cx)?;
-            return Ok(true);
-        }
-
-        if !modal_open && primary && !key.modifiers.alt && !key.modifiers.shift {
-            let panel = match lower.as_str() {
-                "1" => Some(WorkbenchTab::Diff),
-                "2" => Some(WorkbenchTab::Files),
-                "3" => Some(WorkbenchTab::Terminal),
-                "4" => Some(WorkbenchTab::Subagents),
-                "5" => Some(WorkbenchTab::Browser),
-                _ => None,
-            };
-            if let Some(tab) = panel {
-                self.toggle_right_panel(window_id, cx, tab)?;
-                return Ok(true);
-            }
-        }
-
         if !modal_open && primary && !key.modifiers.alt {
             let next_zoom = match logical {
                 "=" | "+" => Some(((self.ui.content_zoom + 0.1) * 10.0).round() / 10.0),
@@ -1640,7 +1526,14 @@ impl LiliaDesktopApp {
             };
             match matched {
                 KeymapMatch::Dispatch(action) => {
-                    self.dispatch_window_action(window_id, cx, &action)?;
+                    // A panel's shortcut also puts it away; picking it by name only opens it.
+                    if let Some(tab) =
+                        tab_for_action_id(&action).filter(|tab| tab.is_inspector_detail())
+                    {
+                        self.toggle_right_panel(window_id, cx, tab)?;
+                    } else {
+                        self.dispatch_window_action(window_id, cx, &action)?;
+                    }
                     return Ok(true);
                 }
                 KeymapMatch::Pending => return Ok(true),
@@ -1684,6 +1577,44 @@ impl LiliaDesktopApp {
         }
 
         Ok(false)
+    }
+
+    /// `Escape` on an open modal. `Ok(false)` leaves the key to the overlay itself.
+    fn close_modal_surface(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        surface: ModalSurface,
+    ) -> Result<bool, DesktopError> {
+        match surface {
+            ModalSurface::CommandPalette => return self.close_command_palette(window_id, cx),
+            ModalSurface::WorkspaceSettings => self.close_workspace_settings(window_id, cx)?,
+            ModalSurface::MarkdownLightbox => self.close_markdown_lightbox(window_id, cx)?,
+            ModalSurface::BrowserImagePreview => {
+                return self.close_browser_image_preview(window_id, cx);
+            }
+            ModalSurface::ArtifactPreview => self.close_artifact_preview(window_id, cx)?,
+            ModalSurface::CheckpointRestore => {
+                self.close_checkpoint_restore_dialog(window_id, cx)?;
+            }
+            ModalSurface::SubagentWorktreeDiff => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .tools()
+                        .subagents()
+                        .subagent_worktree_diff_open()
+                        .set(false);
+                    cx.flush_reactive()?;
+                }
+            }
+            ModalSurface::Confirm => return Ok(false),
+            ModalSurface::SettingsEditor => {
+                self.handle_settings_message(window_id, cx, context, SettingsMsg::CloseEditor)?;
+            }
+        }
+        Ok(true)
     }
 
     pub(in crate::app) fn cycle_composer_mode_or_plan(

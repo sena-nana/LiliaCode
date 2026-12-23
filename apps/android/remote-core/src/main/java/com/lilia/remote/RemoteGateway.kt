@@ -29,6 +29,21 @@ class RemoteGateway(
     fun switchActivePc(pc: SavedPc): SavedPc? =
         repository.switchActivePc(pc)
 
+    /** Connects to a paired PC at an address it announced on the local network. */
+    fun relocatePc(pc: SavedPc, discovered: DiscoveredPc): SavedPc? =
+        repository.relocatePc(pc, discovered.bridgeUrl)
+
+    /**
+     * Follows [pc] to its announced address, but only once its saved address stopped answering and
+     * the announced one proved to be the same PC.
+     */
+    suspend fun followMovedPc(pc: SavedPc, discovered: List<DiscoveredPc>): SavedPc? {
+        val moved = movedPc(pc, discovered) ?: return null
+        if (client.bridgeStatus(pc).isSuccess) return null
+        if (client.bridgeStatus(pc.copy(bridgeUrl = moved.bridgeUrl)).isFailure) return null
+        return relocatePc(pc, moved)
+    }
+
     suspend fun pair(ticket: RemotePairingTicket): Result<SavedPc> =
         client.pair(ticket)
 

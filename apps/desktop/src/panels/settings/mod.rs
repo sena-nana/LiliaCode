@@ -283,9 +283,12 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
             let body_view = match section_val {
                 SettingsSection::Appearance => appearance::build_appearance_card(store).into_any(),
                 SettingsSection::Providers => providers::build_providers_card(store).into_any(),
-                SettingsSection::Permissions => {
-                    providers::build_permission_rules_section(store).into_any()
-                }
+                SettingsSection::Permissions => widget(settings_section_column())
+                    .children((
+                        providers::build_command_isolation_section(store),
+                        providers::build_permission_rules_section(store),
+                    ))
+                    .into_any(),
                 SettingsSection::Capabilities => {
                     let subtab_bar = single_line_segmented("能力与扩展子页面").children((
                         bind_target(

@@ -53,6 +53,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -70,13 +73,16 @@ class MainActivity : ComponentActivity() {
     private var pairingIntentUri by mutableStateOf<String?>(null)
     private var foregroundResumeToken by mutableStateOf(0L)
     private var didLeaveForeground = false
+    private var discoveredPcs by mutableStateOf<List<DiscoveredPc>>(emptyList())
+    private val discoveryScope = MainScope()
+    private var discoveryJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val repository = RemoteRepository(applicationContext)
         pairingIntentUri = intent?.dataString
         setContent {
-            LiliaRemoteApp(repository, pairingIntentUri, foregroundResumeToken)
+            LiliaRemoteApp(repository, pairingIntentUri, foregroundResumeToken, discoveredPcs)
         }
     }
 
@@ -86,11 +92,21 @@ class MainActivity : ComponentActivity() {
             didLeaveForeground = false
             foregroundResumeToken += 1
         }
+        discoveryJob = discoveryScope.launch {
+            PcDiscovery(this@MainActivity).nearbyPcs().collect { discoveredPcs = it }
+        }
     }
 
     override fun onStop() {
         didLeaveForeground = true
+        discoveryJob?.cancel()
+        discoveredPcs = emptyList()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        discoveryScope.cancel()
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -105,6 +121,7 @@ fun LiliaRemoteApp(
     repository: RemoteRepository? = null,
     initialPairingUri: String? = null,
     foregroundResumeToken: Long = 0L,
+    discoveredPcs: List<DiscoveredPc> = emptyList(),
 ) {
     val fallbackRepository = remember { repository }
     val gateway = remember(fallbackRepository) { fallbackRepository?.let { RemoteGateway(it) } }
@@ -533,6 +550,15 @@ fun LiliaRemoteApp(
             }
     }
 
+    LaunchedEffect(discoveredPcs, activePc?.endpointId, activePc?.bridgeUrl) {
+        val pc = activePc ?: return@LaunchedEffect
+        val moved = gateway?.followMovedPc(pc, discoveredPcs) ?: return@LaunchedEffect
+        savedPcs = fallbackRepository?.savedPcs() ?: savedPcs
+        if (!shouldIgnorePcResult(activePc, pc)) {
+            activePc = moved
+        }
+    }
+
     LaunchedEffect(activePc?.endpointId, activePc?.bridgeUrl) {
         val pc = activePc ?: return@LaunchedEffect
         val remoteClient = gateway ?: return@LaunchedEffect
@@ -658,6 +684,11 @@ fun LiliaRemoteApp(
                     initialPairingUri = initialPairingUri,
                     busy = pairingBusy,
                     externalError = pairingError,
+                    discoveredPcs = discoveredPcs,
+                    savedPcs = savedPcs,
+                    onConnect = { pc, discovered ->
+                        gateway?.relocatePc(pc, discovered)?.let { acceptPairedPc(it) }
+                    },
                     onPair = { ticket ->
                         pairWithTicket(ticket)
                     },
@@ -794,6 +825,9 @@ private fun PairingScreen(
     initialPairingUri: String?,
     busy: Boolean,
     externalError: String,
+    discoveredPcs: List<DiscoveredPc>,
+    savedPcs: List<SavedPc>,
+    onConnect: (SavedPc, DiscoveredPc) -> Unit,
     onPair: (RemotePairingTicket) -> Unit,
 ) {
     var pairingUri by remember { mutableStateOf(initialPairingUri.orEmpty()) }
@@ -841,14 +875,24 @@ private fun PairingScreen(
                 }
                 StatusPanel(
                     rows = listOf(
-                        "Android 壳" to "Compose 远控客户端",
-                        "传输方式" to "局域网 HTTP 桥接",
-                        "远控协议" to "等待配对",
+                        "连接方式" to "局域网",
+                        "配对状态" to "等待配对",
                     ),
                 )
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                NearbyPcs(
+                    discoveredPcs = discoveredPcs,
+                    savedPcs = savedPcs,
+                    pairingUri = pairingUri,
+                    busy = busy,
+                    onConnect = onConnect,
+                    onUseAddress = {
+                        pairingUri = it
+                        error = ""
+                    },
+                )
                 OutlinedTextField(
                     value = pairingUri,
                     onValueChange = {

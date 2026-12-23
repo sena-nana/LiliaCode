@@ -1,5 +1,11 @@
+use super::activity::build_activity_section;
 use super::task_row::build_task_row;
 use super::*;
+
+use crate::store::{TaskAttention, task_attention};
+
+/// Sessions a project lists before the rest folds behind "展开其余".
+const PROJECT_SESSION_LIMIT: usize = 6;
 
 pub(super) fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
@@ -107,7 +113,11 @@ pub(super) fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoVie
             .gap_step(SpacingStep::Md)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((projects_section, search_empty))
+    .children((
+        build_activity_section(store),
+        projects_section,
+        search_empty,
+    ))
 }
 
 fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> impl IntoView {
@@ -228,7 +238,9 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
         },
     );
 
-    let child_tasks = computed(move || {
+    let show_all = signal(false);
+    let show_more_target = target_ids::project_show_more_target_id(&tasks_project_id);
+    let matching_tasks = computed(move || {
         let query = shell.sidebar_search().get();
         let pinned_ids = shell.pinned_task_ids().get();
         let archived_ids = shell.archived_task_ids().get();
@@ -250,16 +262,67 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
         sort_sidebar_tasks(&mut rows, &pinned_ids, &sort_mode);
         rows
     });
+    // Folding never hides the open session, a pinned one, or one that needs attention, and a
+    // search always shows every match.
+    let child_tasks = computed(move || {
+        let mut rows = matching_tasks.get();
+        if !shell.sidebar_search().get().trim().is_empty() {
+            return rows;
+        }
+        if show_all.get() || rows.len() <= PROJECT_SESSION_LIMIT {
+            return rows;
+        }
+        let active = shell.active_task_id().get();
+        let pinned = shell.pinned_task_ids().get();
+        let mut index = 0;
+        rows.retain(|task| {
+            index += 1;
+            index <= PROJECT_SESSION_LIMIT
+                || task.id == active
+                || pinned.contains(&task.id)
+                || task_attention(store, &task.id, &task.status) <= TaskAttention::Unread
+        });
+        rows
+    });
+    let show_more = when(
+        move || {
+            shell.sidebar_search().get().trim().is_empty()
+                && matching_tasks.get().len() > PROJECT_SESSION_LIMIT
+                && (show_all.get() || child_tasks.get().len() < matching_tasks.get().len())
+        },
+        move || {
+            bind_target(
+                widget(SidebarRow::new("").depth(1))
+                    .bind(move |row| {
+                        row.label = if show_all.get() {
+                            Arc::from("收起")
+                        } else {
+                            let hidden = matching_tasks
+                                .get()
+                                .len()
+                                .saturating_sub(child_tasks.get().len());
+                            Arc::from(format!("展开其余 {hidden} 个会话"))
+                        };
+                        row.style.foreground = Some(SemanticColorRole::Muted);
+                    })
+                    .on(move |_: &Activate| show_all.set(!show_all.get_untracked())),
+                show_more_target.clone(),
+            )
+        },
+    );
 
     let children_col = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xxs)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children(each(
-        child_tasks,
-        |task| task.id.clone(),
-        move |task| build_task_row(store, task, 1),
+    .children((
+        each(
+            child_tasks,
+            |task| task.id.clone(),
+            move |task| build_task_row(store, task, 1),
+        ),
+        show_more,
     ));
 
     widget(

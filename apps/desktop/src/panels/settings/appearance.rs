@@ -16,6 +16,7 @@ use nana_ui::runtime::{
 use nana_ui::settings::{AppearanceEvent, hosted_window_material_modes};
 use nana_ui::theme::{SpacingRole, SpacingStep, ThemeAppearance, ThemeChoice, ThemeId, TypeRole};
 
+use crate::actions::shortcut_reference;
 use crate::messages::{SettingsMsg, ShellMsg};
 use crate::panels::single_line_segmented;
 use crate::store::{
@@ -253,36 +254,12 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
         ],
     );
 
-    const SHORTCUT_ITEMS: &[(&str, &str)] = &[
-        (
-            "打开命令 / 文件快速跳转面板",
-            "Ctrl+K / Ctrl+P / Ctrl+Shift+P",
-        ),
-        ("切换执行模式（询问 / 自动编辑 / 计划）", "Shift+Tab"),
-        (
-            "切换工作台面板（Diff / 文件 / 终端 / 子代理 / 浏览器）",
-            "Ctrl+1 ~ Ctrl+5",
-        ),
-        ("新建会话", "Ctrl+N"),
-        ("打开本地项目", "Ctrl+O"),
-        ("在对话中搜索", "Ctrl+F"),
-        ("切换左侧会话栏", "Ctrl+B"),
-        ("切换右侧工作台面板", "Ctrl+\\"),
-        ("切换终端面板", "Ctrl+J"),
-        ("打开设置", "Ctrl+,"),
-        ("保存当前编辑的文件", "Ctrl+S"),
-        ("终端复制 / 粘贴", "Ctrl+Shift+C / Ctrl+Shift+V"),
-        ("粘贴剪贴板图片附件", "Ctrl+V"),
-        ("发送消息 / 换行", "Enter / Shift+Enter"),
-        ("批准待确认审批或提交交互", "Ctrl+Enter"),
-        ("关闭浮层 / 退出设置 / 拒绝待确认 / 停止生成", "Escape"),
-    ];
     let shortcuts_card = settings_group(
         Some(String::from("快捷键一览")),
-        SHORTCUT_ITEMS
-            .iter()
-            .map(|&(action, keys)| {
-                group_row_on_line(settings_row(action).control(shortcut_keycaps(keys)))
+        shortcut_reference()
+            .into_iter()
+            .map(|(action, keys)| {
+                group_row_on_line(settings_row(action).control(shortcut_keycaps(&keys)))
             })
             .collect(),
     );

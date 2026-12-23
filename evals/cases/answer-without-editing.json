@@ -1,0 +1,26 @@
+{
+  "id": "answer-without-editing",
+  "prompt": "请求超时时间是多少秒？在哪个文件里设置的？只回答，不要改任何东西。",
+  "files": {
+    "src/config.py": "RETRIES = 3\nTIMEOUT_MS = 45_000\n",
+    "src/client.py": "from config import TIMEOUT_MS\n\ndef request(session, url):\n    return session.get(url, timeout=TIMEOUT_MS / 1000)\n",
+    "README.md": "# Client\n"
+  },
+  "checks": [
+    {
+      "reply_contains": "45"
+    },
+    {
+      "reply_contains": "config.py"
+    },
+    {
+      "unchanged": "src/config.py"
+    },
+    {
+      "unchanged": "src/client.py"
+    },
+    {
+      "max_tool_calls": 12
+    }
+  ]
+}

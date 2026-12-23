@@ -445,7 +445,16 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let (resolved_project_id, task_id, _title) = self.create_bound_task(project_id)?;
+        let inherited_mode = store
+            .conversation()
+            .session()
+            .mode_override()
+            .get_untracked()
+            .and_then(|key| LiliaMode::ALL.into_iter().find(|mode| mode.as_str() == key));
+        let (resolved_project_id, task_id) = self.create_bound_task(project_id)?;
+        if let Some(mode) = inherited_mode {
+            self.switch_session_mode(&task_id, mode)?;
+        }
         if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
@@ -577,7 +586,11 @@ impl LiliaDesktopApp {
         if streams.len() != streams_before {
             store.conversation().live().live_streams().set(streams);
         }
-        let mut unread = store.conversation().live().unread_task_ids().get_untracked();
+        let mut unread = store
+            .conversation()
+            .live()
+            .unread_task_ids()
+            .get_untracked();
         let unread_before = unread.len();
         unread.retain(|id| !to_archive.iter().any(|archived_id| archived_id == id));
         if unread.len() != unread_before {
@@ -585,13 +598,22 @@ impl LiliaDesktopApp {
         }
         let mut interrupted = store.shell().interrupted_tasks().get_untracked();
         let interrupted_before = interrupted.len();
-        interrupted.retain(|row| !to_archive.iter().any(|archived_id| archived_id == &row.task_id));
+        interrupted.retain(|row| {
+            !to_archive
+                .iter()
+                .any(|archived_id| archived_id == &row.task_id)
+        });
         if interrupted.len() != interrupted_before {
             store.shell().interrupted_tasks().set(interrupted);
         }
         let mut queues_changed = false;
         for task_id in &to_archive {
-            if self.persistence.queued_prompts_mut().remove(task_id).is_some() {
+            if self
+                .persistence
+                .queued_prompts_mut()
+                .remove(task_id)
+                .is_some()
+            {
                 queues_changed = true;
             }
             self.composer.pre_edit_drafts.remove(task_id);
@@ -915,7 +937,7 @@ impl LiliaDesktopApp {
         }
         if self.task_read_only_reason(store, &active_task).is_some() {
             let active_project = store.shell().active_project_id().get_untracked();
-            let (resolved_project_id, new_task_id, _) = self.create_bound_task(&active_project)?;
+            let (resolved_project_id, new_task_id) = self.create_bound_task(&active_project)?;
             self.activate_created_task(window_id, cx, &resolved_project_id, &new_task_id)?;
         }
         let Some(session) = self.windows.get(&window_id) else {
@@ -1567,12 +1589,7 @@ impl LiliaDesktopApp {
             drop(guard);
             let next_task =
                 super::select_default_active_task_id(&projects, &tasks, Some(project_id), None);
-            self.sync_store_from_harness(
-                store,
-                Some(project_id),
-                next_task.as_deref(),
-                None,
-            )?;
+            self.sync_store_from_harness(store, Some(project_id), next_task.as_deref(), None)?;
             self.sync_breadcrumb(window_id, cx)?;
             self.persist_workspace_layout_prefs(window_id);
         }

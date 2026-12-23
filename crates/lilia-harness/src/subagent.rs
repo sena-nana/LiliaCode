@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use lilia_plugin_coding::{git_diff_bounded, git_status, git_worktree_add, git_worktree_remove};
-use lilia_plugin_extensions::{HookConfigStore, HookDecisionKind, HookEngine};
+use lilia_plugin_extensions::HookDecisionKind;
 use lilia_plugin_terminal::TerminalExecutionTracker;
 use lilia_plugin_workspace::{WorkspaceResolver, WorkspaceSandbox};
 use mutsuki_agent_bundle::{AgentLoop, ModelGateway, SessionStore, ToolRegistry};
@@ -41,9 +41,10 @@ use crate::context_cache::LiliaContextPrefixOrder;
 use crate::engine::{
     PromptResolver, ReasoningEffort, TaskModelSettingsRegistry, resolve_task_id_for_session,
 };
+use crate::extension_sources::ExtensionSources;
 use crate::permission_mode::{
     LiliaPermissionMode, PermissionModeRegistry, extract_command_and_paths_from_args,
-    is_safe_bypass_command,
+    is_safe_bypass_command, runs_shell_command,
 };
 use crate::plan_mode::PLAN_PROFILE_SUFFIX;
 use lilia_storage::SqliteProductStore;
@@ -54,9 +55,16 @@ pub const SUBAGENT_TOOL_PROTOCOL: &str = "lilia.subagent.tool/execute@1";
 pub const SUBAGENT_SPAWN_TOOL_NAME: &str = "subagent.spawn";
 pub const SUBAGENT_LIST_TOOL_NAME: &str = "subagent.list";
 pub const SUBAGENT_CANCEL_TOOL_NAME: &str = "subagent.cancel";
+pub const SUBAGENT_WAIT_TOOL_NAME: &str = "subagent.wait";
+pub const SUBAGENT_SEND_MESSAGE_TOOL_NAME: &str = "subagent.send_message";
 
-const DEFAULT_SUBAGENT_MAX_STEPS: u32 = 6;
-const MAX_SUBAGENT_STEPS: u32 = 12;
+const DEFAULT_SUBAGENT_MAX_STEPS: u32 = 24;
+const MAX_SUBAGENT_STEPS: u32 = 100;
+const MAX_SUBAGENT_TOTAL_TOKENS: u64 = 4_000_000;
+const DEFAULT_SUBAGENT_WAIT_SECS: u64 = 60;
+/// `subagent.wait` holds the shared subagent runner, so long waits are split into several calls.
+const MAX_SUBAGENT_WAIT_SECS: u64 = 120;
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_PARALLEL_SUBAGENTS: usize = 8;
 const CHILD_SESSION_PREFIX: &str = "sess-subagent-";
 const MAX_WORKTREE_DIFF_EXCERPT_BYTES: usize = 4 * 1024;
@@ -155,6 +163,8 @@ pub struct SubagentSpawnRequest {
     pub inherit_conversation: bool,
     #[serde(default)]
     pub isolate_worktree: bool,
+    #[serde(default)]
+    pub background: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,12 +222,15 @@ impl SubagentLiveSubscription {
 }
 
 /// Optional interactive approval passthrough for child subagents executing approval-gated tools.
+/// Blocks until a decision arrives or `is_cancelled` turns true; `None` means nobody can decide.
 pub trait SubagentApprovalBroker: Send + Sync {
     fn request_approval(
         &self,
         parent_session_id: &str,
         subagent_id: &str,
         request: &PermissionRequest,
+        input: &Value,
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Option<PermissionDecisionKind>;
 }
 
@@ -240,15 +253,19 @@ pub struct CustomAgentDefinition {
     pub path: PathBuf,
 }
 
-/// Discovers custom Markdown agent definitions under `$LILIA_HOME/agents/`,
+/// Discovers custom Markdown agent definitions under `$LILIA_HOME/agents/`, `~/.claude/agents/`,
 /// `<workspace>/.claude/agents/`, and `<workspace>/.lilia/agents/`.
 pub fn discover_custom_agents(
     lilia_home: Option<&Path>,
+    user_home: Option<&Path>,
     workspace_root: Option<&Path>,
 ) -> Vec<CustomAgentDefinition> {
     let mut dirs = Vec::new();
     if let Some(home) = lilia_home {
         dirs.push(home.join("agents"));
+    }
+    if let Some(home) = user_home {
+        dirs.push(home.join(".claude").join("agents"));
     }
     if let Some(ws) = workspace_root {
         dirs.push(ws.join(".claude").join("agents"));
@@ -508,6 +525,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                         "enum": ["agent_as_tool", "parallel"],
                         "description": "Execution mode: single agent_as_tool or concurrent parallel fan-out"
                     },
+                    "background": { "type": "boolean", "description": "Return immediately and keep working while the subagents run. Their results arrive automatically before the turn ends; use subagent.wait to collect them earlier." },
                     "prompt": { "type": "string", "description": "Self-contained task prompt with exact goal, constraints, and expected output format" },
                     "role": { "type": "string", "description": "Specialist role: built-in (`explorer`, `researcher`, `reviewer`, `verifier`, `architect`, `implementer`) or custom agent name from .claude/agents/*.md or .lilia/agents/*.md" },
                     "tasks": {
@@ -520,7 +538,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                                 "prompt": { "type": "string" },
                                 "role": { "type": "string" },
                                 "allowed_tools": { "type": "array", "items": { "type": "string" } },
-                                "max_steps": { "type": "integer", "minimum": 1, "maximum": 12 },
+                                "max_steps": { "type": "integer", "minimum": 1, "maximum": MAX_SUBAGENT_STEPS },
                                 "max_total_tokens": { "type": "integer", "minimum": 1 },
                                 "read_only": { "type": "boolean" },
                                 "inherit_conversation": { "type": "boolean" },
@@ -529,7 +547,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                         }
                     },
                     "allowed_tools": { "type": "array", "items": { "type": "string" } },
-                    "max_steps": { "type": "integer", "minimum": 1, "maximum": 12 },
+                    "max_steps": { "type": "integer", "minimum": 1, "maximum": MAX_SUBAGENT_STEPS },
                     "max_total_tokens": { "type": "integer", "minimum": 1 },
                     "read_only": { "type": "boolean" },
                     "inherit_conversation": { "type": "boolean" },
@@ -556,6 +574,29 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                 }
             }),
         ),
+        routed_tool(
+            SUBAGENT_WAIT_TOOL_NAME,
+            "Wait for background subagents and return the results of those that finished",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subagent_ids": { "type": "array", "items": { "type": "string" }, "description": "Limit the wait to these subagents; omit to wait for all of them" },
+                    "timeout_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_SUBAGENT_WAIT_SECS }
+                }
+            }),
+        ),
+        routed_tool(
+            SUBAGENT_SEND_MESSAGE_TOOL_NAME,
+            "Send a follow-up instruction to a subagent. A running one reads it before its next step; a finished one continues in the background with its earlier context.",
+            json!({
+                "type": "object",
+                "required": ["subagent_id", "message"],
+                "properties": {
+                    "subagent_id": { "type": "string" },
+                    "message": { "type": "string" }
+                }
+            }),
+        ),
     ]
 }
 
@@ -576,6 +617,18 @@ struct ActiveSubagentEntry {
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     active_tool_handle: Option<TaskHandle>,
+    /// Task (or unbound session) that spawned the run; outlives session forks and compaction.
+    owner: String,
+    spec: SubagentTaskSpec,
+    awaiting_approval: bool,
+    inbox: Vec<String>,
+}
+
+/// Background runs by subagent id, and results their owner has not received yet.
+#[derive(Default)]
+struct BackgroundRuns {
+    running: BTreeMap<String, String>,
+    finished: BTreeMap<String, Vec<SubagentRunOutcome>>,
 }
 
 #[derive(Clone)]
@@ -682,7 +735,7 @@ pub struct SubagentManager {
     preserved_worktrees: Mutex<BTreeMap<String, PreservedSubagentWorktree>>,
     parent_sessions: Arc<RwLock<HashMap<String, String>>>,
     tool_hook: Option<Arc<dyn SubagentToolHook>>,
-    lilia_home: Option<PathBuf>,
+    extensions: Option<ExtensionSources>,
     workspace_root: Option<PathBuf>,
     workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
     session_workspace_overrides: SessionWorkspaceOverrides,
@@ -694,9 +747,72 @@ pub struct SubagentManager {
     active_session_skills: Option<ActiveSessionSkillsMap>,
     live_tx: broadcast::Sender<SubagentLiveUpdate>,
     approval_broker: RwLock<Option<Arc<dyn SubagentApprovalBroker>>>,
+    unattended_owners: Mutex<BTreeMap<String, usize>>,
+    background: Mutex<BackgroundRuns>,
+    background_changed: Condvar,
 }
 
 type ActiveSessionSkillsMap = Arc<Mutex<HashMap<String, Vec<String>>>>;
+
+pub(crate) struct UnattendedGuard {
+    manager: Arc<SubagentManager>,
+    owner: String,
+}
+
+impl Drop for UnattendedGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.manager.unattended_owners.lock()
+            && let Some(count) = guard.get_mut(&self.owner)
+        {
+            *count -= 1;
+            if *count == 0 {
+                guard.remove(&self.owner);
+            }
+        }
+    }
+}
+
+/// Everything the children of one spawn request share.
+struct SpawnPlan {
+    profile: AgentRuntimeProfile,
+    plan_mode: bool,
+    permission_mode: AgentPermissionMode,
+    budget: DelegationBudget,
+    scope: DelegationScope,
+    inherited_summary: Option<String>,
+    task_specs: Vec<SubagentTaskSpec>,
+}
+
+fn failed_outcome(
+    subagent_id: String,
+    spec: &SubagentTaskSpec,
+    budget: &DelegationBudget,
+    reason: &str,
+) -> SubagentRunOutcome {
+    SubagentRunOutcome {
+        subagent_id,
+        child_session_id: String::new(),
+        role: spec
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .unwrap_or("worker")
+            .to_owned(),
+        status: SubAgentRunStatus::Failed,
+        summary: reason.to_owned(),
+        output: String::new(),
+        effective_budget: budget.clone(),
+        effective_scope: DelegationScope {
+            allowed_tools: Vec::new(),
+            allowed_permissions: Vec::new(),
+            inherit_conversation: false,
+            inherit_knowledge: false,
+        },
+        worktree_path: None,
+        worktree_diff_summary: None,
+    }
+}
 
 struct ChildLoopParams<'a> {
     subagent_id: &'a str,
@@ -709,6 +825,7 @@ struct ChildLoopParams<'a> {
     child_profile: &'a AgentRuntimeProfile,
     child_system_instructions: &'a [String],
     child_prompt: &'a str,
+    prior_messages: &'a [AgentMessage],
     child_tools: &'a [AgentToolDescriptor],
     child_tool_map: &'a BTreeMap<String, AgentToolDescriptor>,
     child_permission_mode: AgentPermissionMode,
@@ -751,7 +868,7 @@ impl SubagentManager {
             preserved_worktrees: Mutex::new(BTreeMap::new()),
             parent_sessions: Arc::new(RwLock::new(HashMap::new())),
             tool_hook: None,
-            lilia_home: None,
+            extensions: None,
             workspace_root: None,
             workspace_resolver: None,
             session_workspace_overrides: SessionWorkspaceOverrides::new(),
@@ -763,6 +880,9 @@ impl SubagentManager {
             active_session_skills: None,
             live_tx,
             approval_broker: RwLock::new(None),
+            unattended_owners: Mutex::default(),
+            background: Mutex::default(),
+            background_changed: Condvar::new(),
         }
     }
 
@@ -785,7 +905,13 @@ impl SubagentManager {
         let ws = self
             .resolve_parent_workspace_sandbox(parent_session_id)
             .map(|s| s.root().to_path_buf());
-        discover_custom_agents(self.lilia_home.as_deref(), ws.as_deref())
+        discover_custom_agents(
+            self.lilia_home(),
+            self.extensions
+                .as_ref()
+                .and_then(|sources| sources.user_home.as_deref()),
+            ws.as_deref(),
+        )
     }
 
     fn emit_live_update(&self, parent_session_id: &str, subagent_id: &str) {
@@ -848,8 +974,14 @@ impl SubagentManager {
         self
     }
 
-    pub fn with_lilia_home(mut self, lilia_home: PathBuf) -> Self {
-        let loaded = load_worktree_index(&lilia_home);
+    fn lilia_home(&self) -> Option<&Path> {
+        self.extensions
+            .as_ref()
+            .map(|sources| sources.lilia_home.as_path())
+    }
+
+    pub(crate) fn with_extension_sources(mut self, sources: ExtensionSources) -> Self {
+        let loaded = load_worktree_index(&sources.lilia_home);
         if !loaded.is_empty()
             && let Ok(mut guard) = self.preserved_worktrees.lock()
         {
@@ -857,12 +989,12 @@ impl SubagentManager {
                 guard.entry(k).or_insert(v);
             }
         }
-        self.lilia_home = Some(lilia_home);
+        self.extensions = Some(sources);
         self
     }
 
     fn persist_worktree_index(&self) {
-        let Some(home) = self.lilia_home.as_ref() else {
+        let Some(home) = self.lilia_home() else {
             return;
         };
         let Ok(guard) = self.preserved_worktrees.lock() else {
@@ -880,6 +1012,18 @@ impl SubagentManager {
             )
             .and_then(|tid| pm.lilia_mode_for(&tid));
             task_mode.or_else(|| pm.global_default()) == Some(LiliaPermissionMode::Bypass)
+        })
+    }
+
+    /// Whether the user allowed `tool` for the rest of the parent's session.
+    fn parent_allows_tool(&self, parent_session_id: &str, tool: &str) -> bool {
+        self.permission_modes.as_ref().is_some_and(|modes| {
+            resolve_task_id_for_session(
+                self.product_store.as_deref(),
+                Some(&self.parent_sessions),
+                parent_session_id,
+            )
+            .is_some_and(|task_id| modes.is_tool_allowed_for_session(&task_id, tool))
         })
     }
 
@@ -909,24 +1053,286 @@ impl SubagentManager {
             .and_then(|root| WorkspaceSandbox::new(root).ok())
     }
 
+    fn owner_of(&self, session_id: &str) -> String {
+        resolve_task_id_for_session(
+            self.product_store.as_deref(),
+            Some(&self.parent_sessions),
+            session_id,
+        )
+        .map_or_else(|| session_id.to_owned(), |id| id.as_str().to_owned())
+    }
+
+    /// Until the guard drops, nobody is there to answer approval requests for `task_id`.
+    pub(crate) fn mark_unattended(self: &Arc<Self>, task_id: &str) -> UnattendedGuard {
+        if let Ok(mut guard) = self.unattended_owners.lock() {
+            *guard.entry(task_id.to_owned()).or_default() += 1;
+        }
+        UnattendedGuard {
+            manager: Arc::clone(self),
+            owner: task_id.to_owned(),
+        }
+    }
+
+    fn is_unattended(&self, session_id: &str) -> bool {
+        let owner = self.owner_of(session_id);
+        self.unattended_owners
+            .lock()
+            .is_ok_and(|guard| guard.contains_key(&owner))
+    }
+
+    /// Whether any run of `parent_session_id` is active, and whether one waits for approval.
+    pub(crate) fn activity(&self, parent_session_id: &str) -> (bool, bool) {
+        let owner = self.owner_of(parent_session_id);
+        let Ok(guard) = self.entries.lock() else {
+            return (false, false);
+        };
+        guard
+            .values()
+            .filter(|entry| {
+                entry.owner == owner
+                    && matches!(
+                        entry.record.status,
+                        SubAgentRunStatus::Queued | SubAgentRunStatus::Running
+                    )
+            })
+            .fold((false, false), |(_, waiting), entry| {
+                (true, waiting || entry.awaiting_approval)
+            })
+    }
+
+    /// Takes finished background results, waiting up to `timeout` until nothing (of `ids`) runs.
+    pub(crate) fn wait_background(
+        &self,
+        parent_session_id: &str,
+        ids: &[String],
+        timeout: Option<Duration>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> (Vec<SubagentRunOutcome>, Vec<String>) {
+        let owner = self.owner_of(parent_session_id);
+        let deadline = timeout.map(|limit| Instant::now() + limit);
+        let wanted = |id: &str| ids.is_empty() || ids.iter().any(|item| item.trim() == id);
+        let Ok(mut guard) = self.background.lock() else {
+            return (Vec::new(), Vec::new());
+        };
+        loop {
+            let running: Vec<String> = guard
+                .running
+                .iter()
+                .filter(|(id, run_owner)| **run_owner == owner && wanted(id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            if running.is_empty() || expired || is_cancelled() {
+                let mut finished = guard.finished.remove(&owner).unwrap_or_default();
+                let kept: Vec<SubagentRunOutcome> = finished
+                    .extract_if(.., |run| !wanted(&run.subagent_id))
+                    .collect();
+                if !kept.is_empty() {
+                    guard.finished.insert(owner, kept);
+                }
+                return (finished, running);
+            }
+            let Ok((next, _)) = self
+                .background_changed
+                .wait_timeout(guard, WAIT_POLL_INTERVAL)
+            else {
+                return (Vec::new(), Vec::new());
+            };
+            guard = next;
+        }
+    }
+
+    fn cancel_flag_of(&self, subagent_id: &str) -> bool {
+        self.entries.lock().is_ok_and(|guard| {
+            guard
+                .get(subagent_id)
+                .is_none_or(|entry| entry.cancel_flag.load(Ordering::SeqCst))
+        })
+    }
+
+    fn set_awaiting_approval(&self, subagent_id: &str, awaiting: bool) {
+        if let Ok(mut guard) = self.entries.lock()
+            && let Some(entry) = guard.get_mut(subagent_id)
+        {
+            entry.awaiting_approval = awaiting;
+        }
+    }
+
+    fn has_inbox(&self, subagent_id: &str) -> bool {
+        self.entries.lock().is_ok_and(|guard| {
+            guard
+                .get(subagent_id)
+                .is_some_and(|entry| !entry.inbox.is_empty())
+        })
+    }
+
+    fn take_inbox(&self, subagent_id: &str) -> Vec<String> {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|mut guard| {
+                guard
+                    .get_mut(subagent_id)
+                    .map(|entry| std::mem::take(&mut entry.inbox))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Delivers `message` to a running subagent, or continues a finished one in the background.
+    /// Returns the id of the run that will act on it.
+    pub fn send_message(
+        self: &Arc<Self>,
+        parent_session_id: &str,
+        subagent_id: &str,
+        message: &str,
+        parent_permission_mode: AgentPermissionMode,
+    ) -> Result<String, HarnessError> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(HarnessError::Agent("message must not be empty".into()));
+        }
+        let target = subagent_id.trim();
+        let owner = self.owner_of(parent_session_id);
+        let (spec, child_session_id) = {
+            let mut guard = self
+                .entries
+                .lock()
+                .map_err(|_| HarnessError::Runtime("subagent registry mutex poisoned".into()))?;
+            let entry = guard
+                .get_mut(target)
+                .filter(|entry| entry.owner == owner)
+                .ok_or_else(|| HarnessError::Agent(format!("unknown subagent `{target}`")))?;
+            if matches!(
+                entry.record.status,
+                SubAgentRunStatus::Queued | SubAgentRunStatus::Running
+            ) {
+                entry.inbox.push(message.to_owned());
+                return Ok(target.to_owned());
+            }
+            (entry.spec.clone(), entry.record.child_session_id.clone())
+        };
+        let transcript = self
+            .sessions
+            .get(AgentSessionGetRequest {
+                session_id: child_session_id,
+            })
+            .map(|session| session.messages)
+            .unwrap_or_default();
+        let request = SubagentSpawnRequest {
+            background: true,
+            tasks: vec![SubagentTaskSpec {
+                prompt: message.to_owned(),
+                ..spec
+            }],
+            ..Default::default()
+        };
+        let ids = self.spawn_background(
+            parent_session_id,
+            None,
+            parent_permission_mode,
+            request,
+            &transcript,
+        )?;
+        Ok(ids.into_iter().next().unwrap_or_default())
+    }
+
+    /// Starts every requested subagent on its own thread and returns their ids.
+    pub fn spawn_background(
+        self: &Arc<Self>,
+        parent_session_id: &str,
+        parent_call_id: Option<&str>,
+        parent_permission_mode: AgentPermissionMode,
+        request: SubagentSpawnRequest,
+        prior_messages: &[AgentMessage],
+    ) -> Result<Vec<String>, HarnessError> {
+        let plan = Arc::new(self.plan_spawn(parent_session_id, parent_permission_mode, &request)?);
+        let owner = self.owner_of(parent_session_id);
+        let is_parallel = plan.task_specs.len() > 1;
+        let ids: Vec<String> = plan
+            .task_specs
+            .iter()
+            .map(|_| self.next_subagent_id())
+            .collect();
+        {
+            let mut guard = self
+                .background
+                .lock()
+                .map_err(|_| HarnessError::Runtime("background subagent lock poisoned".into()))?;
+            let active = guard.running.values().filter(|id| **id == owner).count();
+            if active + ids.len() > MAX_PARALLEL_SUBAGENTS {
+                return Err(HarnessError::Agent(format!(
+                    "at most {MAX_PARALLEL_SUBAGENTS} background subagents may run at once ({active} running)"
+                )));
+            }
+            for id in &ids {
+                guard.running.insert(id.clone(), owner.clone());
+            }
+        }
+        for (index, id) in ids.iter().enumerate() {
+            let manager = Arc::clone(self);
+            let plan = Arc::clone(&plan);
+            let (id, owner) = (id.clone(), owner.clone());
+            let parent_session_id = parent_session_id.to_owned();
+            let parent_call_id = parent_call_id.map(str::to_owned);
+            let prior_messages = prior_messages.to_vec();
+            std::thread::spawn(move || {
+                let spec = &plan.task_specs[index];
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    manager.run_single_child(
+                        &id,
+                        &parent_session_id,
+                        None,
+                        parent_call_id.as_deref(),
+                        &plan,
+                        &prior_messages,
+                        true,
+                        is_parallel,
+                        spec,
+                    )
+                }))
+                .unwrap_or_else(|_| {
+                    Err(HarnessError::Runtime(
+                        "subagent worker thread panicked".into(),
+                    ))
+                });
+                let outcome = result.unwrap_or_else(|err| {
+                    failed_outcome(id.clone(), spec, &plan.budget, &err.to_string())
+                });
+                if let Ok(mut guard) = manager.background.lock() {
+                    guard.running.remove(&id);
+                    guard.finished.entry(owner).or_default().push(outcome);
+                }
+                manager.background_changed.notify_all();
+            });
+        }
+        Ok(ids)
+    }
+
+    fn next_subagent_id(&self) -> String {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("sub-{seq}-{}", &Uuid::new_v4().simple().to_string()[..8])
+    }
+
     pub fn list_for_parent(&self, parent_session_id: &str) -> Vec<SubagentRecord> {
+        let owner = self.owner_of(parent_session_id);
         let Ok(guard) = self.entries.lock() else {
             return Vec::new();
         };
         guard
             .values()
-            .filter(|entry| entry.record.parent_session_id == parent_session_id)
+            .filter(|entry| entry.owner == owner)
             .map(|entry| entry.record.clone())
             .collect()
     }
 
     pub fn live_nodes(&self, parent_session_id: &str) -> Vec<SubagentNode> {
+        let owner = self.owner_of(parent_session_id);
         let Ok(guard) = self.entries.lock() else {
             return Vec::new();
         };
         guard
             .values()
-            .filter(|entry| entry.record.parent_session_id == parent_session_id)
+            .filter(|entry| entry.owner == owner)
             .map(|entry| SubagentNode {
                 subagent_id: entry.record.subagent_id.clone(),
                 child_session_id: Some(entry.record.child_session_id.clone()),
@@ -1155,7 +1561,7 @@ impl SubagentManager {
         if let Ok(mut guard) = self.preserved_worktrees.lock() {
             guard.remove(target_id);
         }
-        if let Some(home) = self.lilia_home.as_deref() {
+        if let Some(home) = self.lilia_home() {
             let snapshot = self
                 .preserved_worktrees
                 .lock()
@@ -1174,6 +1580,7 @@ impl SubagentManager {
         parent_session_id: &str,
         mut persisted: Vec<SubagentNode>,
     ) -> Vec<SubagentNode> {
+        let owner = self.owner_of(parent_session_id);
         let Ok(guard) = self.entries.lock() else {
             return persisted;
         };
@@ -1183,7 +1590,7 @@ impl SubagentManager {
             .map(|(i, n)| (n.subagent_id.clone(), i))
             .collect();
         for entry in guard.values() {
-            if entry.record.parent_session_id != parent_session_id {
+            if entry.owner != owner {
                 continue;
             }
             if let Some(&idx) = index_by_id.get(&entry.record.subagent_id) {
@@ -1281,6 +1688,7 @@ impl SubagentManager {
         subagent_id: &str,
     ) -> Result<bool, HarnessError> {
         let target = subagent_id.trim();
+        let owner = self.owner_of(parent_session_id);
         let (child_session_id, handle_opt, notify, was_active) = {
             let mut guard = self
                 .entries
@@ -1289,7 +1697,7 @@ impl SubagentManager {
             let Some(entry) = guard.get_mut(target) else {
                 return Ok(false);
             };
-            if entry.record.parent_session_id != parent_session_id {
+            if entry.owner != owner {
                 return Ok(false);
             }
             let active = matches!(
@@ -1355,18 +1763,12 @@ impl SubagentManager {
         count
     }
 
-    /// Executes one or more isolated child subagent sessions (`AgentAsTool` or `Parallel`)
-    /// under intersected [`DelegationBudget`] and [`DelegationScope`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_for_session(
+    fn plan_spawn(
         &self,
         parent_session_id: &str,
-        parent_turn_id: Option<&str>,
-        parent_call_id: Option<&str>,
         parent_permission_mode: AgentPermissionMode,
-        defer_parent_persist: bool,
-        request: SubagentSpawnRequest,
-    ) -> Result<SubagentExecutionResult, HarnessError> {
+        request: &SubagentSpawnRequest,
+    ) -> Result<SpawnPlan, HarnessError> {
         if parent_session_id.starts_with(CHILD_SESSION_PREFIX) {
             return Err(HarnessError::Agent(
                 "nested subagent spawning from inside a child subagent is forbidden".into(),
@@ -1404,7 +1806,7 @@ impl SubagentManager {
                     .is_some_and(|resolver| resolver.is_plan_mode_enabled(tid))
             });
 
-        let task_specs = normalize_spawn_tasks(&request)?;
+        let task_specs = normalize_spawn_tasks(request)?;
         if task_specs.len() > MAX_PARALLEL_SUBAGENTS {
             return Err(HarnessError::Agent(format!(
                 "subagent batch size {} exceeds maximum {}",
@@ -1414,8 +1816,8 @@ impl SubagentManager {
         }
 
         let parent_budget = DelegationBudget {
-            max_context_tokens: Some(32_000),
-            max_total_tokens: Some(64_000),
+            max_context_tokens: Some(200_000),
+            max_total_tokens: Some(MAX_SUBAGENT_TOTAL_TOKENS),
             max_cost_microunits: None,
             deadline_unix_ms: None,
             max_child_steps: Some(MAX_SUBAGENT_STEPS),
@@ -1439,6 +1841,31 @@ impl SubagentManager {
             None
         };
 
+        Ok(SpawnPlan {
+            profile: parent_profile,
+            plan_mode: parent_plan_mode,
+            permission_mode: parent_permission_mode,
+            budget: parent_budget,
+            scope: parent_scope,
+            inherited_summary,
+            task_specs,
+        })
+    }
+
+    /// Executes one or more isolated child subagent sessions (`AgentAsTool` or `Parallel`)
+    /// under intersected [`DelegationBudget`] and [`DelegationScope`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_for_session(
+        &self,
+        parent_session_id: &str,
+        parent_turn_id: Option<&str>,
+        parent_call_id: Option<&str>,
+        parent_permission_mode: AgentPermissionMode,
+        defer_parent_persist: bool,
+        request: SubagentSpawnRequest,
+    ) -> Result<SubagentExecutionResult, HarnessError> {
+        let plan = self.plan_spawn(parent_session_id, parent_permission_mode, &request)?;
+        let task_specs = &plan.task_specs;
         let effective_mode = if task_specs.len() > 1 {
             SubagentExecutionMode::Parallel
         } else {
@@ -1448,22 +1875,16 @@ impl SubagentManager {
         if effective_mode == SubagentExecutionMode::Parallel && task_specs.len() > 1 {
             let results: Vec<Result<SubagentRunOutcome, HarnessError>> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(task_specs.len());
-                for spec in &task_specs {
-                    let parent_profile_ref = &parent_profile;
-                    let parent_budget_ref = &parent_budget;
-                    let parent_scope_ref = &parent_scope;
-                    let inherited_ref = inherited_summary.as_deref();
+                for spec in task_specs {
+                    let plan = &plan;
                     handles.push(s.spawn(move || {
                         self.run_single_child(
+                            &self.next_subagent_id(),
                             parent_session_id,
                             parent_turn_id,
                             parent_call_id,
-                            parent_profile_ref,
-                            parent_plan_mode,
-                            parent_permission_mode,
-                            parent_budget_ref,
-                            parent_scope_ref,
-                            inherited_ref,
+                            plan,
+                            &[],
                             defer_parent_persist,
                             true,
                             spec,
@@ -1491,30 +1912,12 @@ impl SubagentManager {
                         runs.push(run);
                     }
                     Err(err) => {
-                        let role = task_specs
-                            .get(idx)
-                            .and_then(|s| s.role.as_deref())
-                            .map(str::trim)
-                            .filter(|r| !r.is_empty())
-                            .unwrap_or("worker")
-                            .to_owned();
-                        runs.push(SubagentRunOutcome {
-                            subagent_id: format!("sub-failed-{}", idx + 1),
-                            child_session_id: String::new(),
-                            role,
-                            status: SubAgentRunStatus::Failed,
-                            summary: err.to_string(),
-                            output: String::new(),
-                            effective_budget: parent_budget.clone(),
-                            effective_scope: DelegationScope {
-                                allowed_tools: Vec::new(),
-                                allowed_permissions: Vec::new(),
-                                inherit_conversation: false,
-                                inherit_knowledge: false,
-                            },
-                            worktree_path: None,
-                            worktree_diff_summary: None,
-                        });
+                        runs.push(failed_outcome(
+                            format!("sub-failed-{}", idx + 1),
+                            &task_specs[idx],
+                            &plan.budget,
+                            &err.to_string(),
+                        ));
                         if first_err.is_none() {
                             first_err = Some(err);
                         }
@@ -1531,17 +1934,14 @@ impl SubagentManager {
         } else {
             let is_parallel = effective_mode == SubagentExecutionMode::Parallel;
             let mut runs = Vec::with_capacity(task_specs.len());
-            for spec in &task_specs {
+            for spec in task_specs {
                 runs.push(self.run_single_child(
+                    &self.next_subagent_id(),
                     parent_session_id,
                     parent_turn_id,
                     parent_call_id,
-                    &parent_profile,
-                    parent_plan_mode,
-                    parent_permission_mode,
-                    &parent_budget,
-                    &parent_scope,
-                    inherited_summary.as_deref(),
+                    &plan,
+                    &[],
                     defer_parent_persist,
                     is_parallel,
                     spec,
@@ -1557,21 +1957,26 @@ impl SubagentManager {
     #[allow(clippy::too_many_arguments)]
     fn run_single_child(
         &self,
+        subagent_id: &str,
         parent_session_id: &str,
         parent_turn_id: Option<&str>,
         parent_call_id: Option<&str>,
-        parent_profile: &AgentRuntimeProfile,
-        parent_plan_mode: bool,
-        parent_permission_mode: AgentPermissionMode,
-        parent_budget: &DelegationBudget,
-        parent_scope: &DelegationScope,
-        inherited_summary: Option<&str>,
+        plan: &SpawnPlan,
+        prior_messages: &[AgentMessage],
         defer_parent_persist: bool,
         is_parallel: bool,
         spec: &SubagentTaskSpec,
     ) -> Result<SubagentRunOutcome, HarnessError> {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let subagent_id = format!("sub-{seq}-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let subagent_id = subagent_id.to_owned();
+        let SpawnPlan {
+            profile: parent_profile,
+            budget: parent_budget,
+            scope: parent_scope,
+            ..
+        } = plan;
+        let parent_plan_mode = plan.plan_mode;
+        let parent_permission_mode = plan.permission_mode;
+        let inherited_summary = plan.inherited_summary.as_deref();
         let child_session_id = format!("{CHILD_SESSION_PREFIX}{subagent_id}");
         let role = spec
             .role
@@ -1633,9 +2038,7 @@ impl SubagentManager {
         );
         // Never allow child subagents to recursively spawn subagents.
         effective_scope.allowed_tools.retain(|tool| {
-            tool != SUBAGENT_SPAWN_TOOL_NAME
-                && tool != SUBAGENT_LIST_TOOL_NAME
-                && tool != SUBAGENT_CANCEL_TOOL_NAME
+            !tool.starts_with("subagent.") && tool != crate::todo::TODO_WRITE_TOOL_NAME
         });
 
         let child_profile = derive_child_profile(parent_profile, &subagent_id, &effective_scope);
@@ -1675,6 +2078,10 @@ impl SubagentManager {
                     cancel_flag: Arc::clone(&cancel_flag),
                     cancel_notify: Arc::clone(&cancel_notify),
                     active_tool_handle: None,
+                    owner: self.owner_of(parent_session_id),
+                    spec: spec.clone(),
+                    awaiting_approval: false,
+                    inbox: Vec::new(),
                 },
             );
         }
@@ -1846,7 +2253,7 @@ impl SubagentManager {
                 .unwrap_or(false)
         {
             let worktrees_root = self
-                .lilia_home
+                .lilia_home()
                 .as_ref()
                 .map(|home| home.join("worktrees"))
                 .unwrap_or_else(|| std::env::temp_dir().join("lilia-worktrees"));
@@ -1876,13 +2283,12 @@ impl SubagentManager {
         }
         let isolated_worktree = worktree_guard.is_some();
 
-        let hook_engine_opt = match self.lilia_home.as_deref() {
-            Some(home) => {
+        let hook_engine_opt = match self.extensions.as_ref() {
+            Some(sources) => {
                 let ws = self
                     .resolve_parent_workspace_sandbox(parent_session_id)
                     .map(|s| s.root().to_path_buf());
-                let store = HookConfigStore::new(home, ws);
-                match HookEngine::from_store(&store) {
+                match sources.hook_engine(ws) {
                     Ok(engine) => Some(engine),
                     Err(err) => {
                         if let Some(mut guard) = worktree_guard.take() {
@@ -1997,6 +2403,7 @@ impl SubagentManager {
             child_profile: &child_profile,
             child_system_instructions: &child_system_instructions,
             child_prompt: &child_prompt,
+            prior_messages,
             child_tools: &child_tools,
             child_tool_map: &child_tool_map,
             child_permission_mode,
@@ -2269,6 +2676,7 @@ impl SubagentManager {
             child_profile,
             child_system_instructions,
             child_prompt,
+            prior_messages,
             child_tools,
             child_tool_map,
             child_permission_mode,
@@ -2287,6 +2695,12 @@ impl SubagentManager {
             .iter()
             .map(|inst| AgentMessage::system(inst.clone()))
             .collect();
+        messages.extend(
+            prior_messages
+                .iter()
+                .filter(|message| message.role != AgentRole::System)
+                .cloned(),
+        );
         let user_msg = AgentMessage::user(child_prompt.to_owned());
         messages.push(user_msg.clone());
 
@@ -2302,7 +2716,8 @@ impl SubagentManager {
                 metadata: None,
             },
         }];
-        let mut persisted_messages = vec![user_msg];
+        let mut persisted_messages: Vec<AgentMessage> = prior_messages.to_vec();
+        persisted_messages.push(user_msg);
 
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2330,6 +2745,19 @@ impl SubagentManager {
                     "Cancelled by request".into(),
                     String::new(),
                 );
+            }
+
+            let mut incoming = self.take_inbox(subagent_id);
+            if step + 1 == max_steps && step > 0 {
+                incoming.push(
+                    "This is your last step. Do not call more tools; report what you found and what remains."
+                        .to_owned(),
+                );
+            }
+            for text in incoming {
+                let message = AgentMessage::user(text);
+                messages.push(message.clone());
+                persisted_messages.push(message);
             }
 
             let step_label = format!("Step {}/{max_steps}: running {role}", step + 1);
@@ -2477,6 +2905,10 @@ impl SubagentManager {
                 );
             }
 
+            if generated.tool_calls.is_empty() && step + 1 < max_steps && self.has_inbox(subagent_id)
+            {
+                continue;
+            }
             if generated.tool_calls.is_empty() {
                 let output = generated.message.content.trim().to_owned();
                 let summary = if output.is_empty() {
@@ -2633,9 +3065,29 @@ impl SubagentManager {
                                 ),
                                 version: 1,
                             };
-                            match broker.and_then(|b| {
-                                b.request_approval(parent_session_id, subagent_id, &perm_req)
-                            }) {
+                            let decision = if self
+                                .parent_allows_tool(parent_session_id, &tool_call.name)
+                            {
+                                Some(PermissionDecisionKind::Approved)
+                            } else {
+                                self.set_awaiting_approval(subagent_id, true);
+                                self.emit_live_update(parent_session_id, subagent_id);
+                                let broker =
+                                    broker.filter(|_| !self.is_unattended(parent_session_id));
+                                let decision = broker.and_then(|broker| {
+                                    broker.request_approval(
+                                        parent_session_id,
+                                        subagent_id,
+                                        &perm_req,
+                                        eff_in,
+                                        &|| self.cancel_flag_of(subagent_id),
+                                    )
+                                });
+                                self.set_awaiting_approval(subagent_id, false);
+                                self.emit_live_update(parent_session_id, subagent_id);
+                                decision
+                            };
+                            match decision {
                                 Some(PermissionDecisionKind::Approved) => {
                                     Ok(Some(AgentToolApproval {
                                         request: perm_req,
@@ -3123,6 +3575,19 @@ impl SubagentToolRunner {
                     .map_err(|err| {
                         AgentError::invalid_input(format!("invalid subagent.spawn input: {err}"))
                     })?;
+                if spawn_req.background {
+                    let ids = self
+                        .manager
+                        .spawn_background(
+                            parent_session_id,
+                            request.call_id.as_deref(),
+                            request.permission_mode,
+                            spawn_req,
+                            &[],
+                        )
+                        .map_err(|err| AgentError::new("subagent.spawn_failed", err.to_string()))?;
+                    return Ok(json!({ "status": "running", "subagent_ids": ids }));
+                }
                 let result = self
                     .manager
                     .spawn_for_session(
@@ -3158,6 +3623,49 @@ impl SubagentToolRunner {
                     .abort_subagent(parent_session_id, subagent_id)
                     .map_err(|err| AgentError::new("subagent.cancel_failed", err.to_string()))?;
                 Ok(json!({ "subagent_id": subagent_id, "cancelled": cancelled }))
+            }
+            SUBAGENT_WAIT_TOOL_NAME => {
+                #[derive(Deserialize)]
+                struct WaitInput {
+                    #[serde(default)]
+                    subagent_ids: Vec<String>,
+                    #[serde(default)]
+                    timeout_seconds: Option<u64>,
+                }
+                let input: WaitInput =
+                    serde_json::from_value(request.input.clone()).map_err(|err| {
+                        AgentError::invalid_input(format!("invalid subagent.wait input: {err}"))
+                    })?;
+                let timeout = input
+                    .timeout_seconds
+                    .unwrap_or(DEFAULT_SUBAGENT_WAIT_SECS)
+                    .min(MAX_SUBAGENT_WAIT_SECS);
+                let (finished, running) = self.manager.wait_background(
+                    parent_session_id,
+                    &input.subagent_ids,
+                    Some(Duration::from_secs(timeout)),
+                    &|| false,
+                );
+                Ok(json!({ "finished": finished, "still_running": running }))
+            }
+            SUBAGENT_SEND_MESSAGE_TOOL_NAME => {
+                let field = |key: &str| {
+                    request
+                        .input
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                };
+                let id = self
+                    .manager
+                    .send_message(
+                        parent_session_id,
+                        field("subagent_id"),
+                        field("message"),
+                        request.permission_mode,
+                    )
+                    .map_err(|err| AgentError::new("subagent.message_failed", err.to_string()))?;
+                Ok(json!({ "status": "running", "subagent_id": id }))
             }
             other => Err(AgentError::not_found(format!(
                 "unknown subagent tool `{other}`"
@@ -3268,7 +3776,7 @@ fn subagent_tool_auto_approved(
     {
         return false;
     }
-    if descriptor.name == "terminal.exec" {
+    if runs_shell_command(&descriptor.name) {
         let (cmd, paths) = extract_command_and_paths_from_args(input);
         let cwd_safe = paths.iter().all(|p| {
             let candidate = Path::new(p);
@@ -3877,7 +4385,7 @@ mod tests {
         )
         .expect("write lilia builder");
 
-        let defs = discover_custom_agents(Some(&home), Some(&ws));
+        let defs = discover_custom_agents(Some(&home), None, Some(&ws));
         assert_eq!(defs.len(), 2);
         let reviewer = defs
             .iter()

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use lilia_harness::{IsolationSupport, IsolationUnavailableReason};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
@@ -419,6 +420,7 @@ fn build_provider_connection_section(store: Store<WorkbenchStore>) -> AnyView {
                 SelectOption::new("openai.chat-completions", "OpenAI 对话接口"),
                 SelectOption::new("openai.responses", "OpenAI 响应接口"),
                 SelectOption::new("anthropic.messages", "Anthropic 消息接口"),
+                SelectOption::new("google.generative-language", "Gemini 接口"),
             ])
             .value(move || Some(Arc::from(settings.draft_protocol_family().get())))
             .on_cx(move |_, event: &SelectChanged, cx| {
@@ -616,12 +618,8 @@ fn build_provider_models_section(store: Store<WorkbenchStore>) -> AnyView {
                 target_ids::SETTINGS_PROVIDER_MODEL_DEFAULT_PREFIX,
                 model_id
             );
-            let default_limits = lilia_harness::resolve_model_limits(
-                Some(&model_id),
-                None,
-                None,
-                None,
-            );
+            let default_limits =
+                lilia_harness::resolve_model_limits(Some(&model_id), None, None, None);
             let context_placeholder = if default_limits.context_source
                 == lilia_harness::ModelLimitSource::BuiltinSpec
             {
@@ -827,7 +825,7 @@ fn build_provider_advanced_section(store: Store<WorkbenchStore>) -> impl IntoVie
     let settings = store.settings();
     let toggle = widget(Stack::row(0.0)).children(bind_target(
         widget(
-            Button::new("高级选项 · 代理地址、自定义请求头")
+            Button::new("高级选项 · 备用服务、代理地址、自定义请求头")
                 .kind(ButtonKind::Ghost)
                 .size(ControlSize::Small)
                 .icon(tabler::CHEVRON_RIGHT),
@@ -849,9 +847,45 @@ fn build_provider_advanced_section(store: Store<WorkbenchStore>) -> impl IntoVie
     let fields = when(
         move || settings.provider_advanced_open().get(),
         move || {
+            let fallback_select = dynamic(
+                move || {
+                    (
+                        settings.providers().get(),
+                        settings.editing_provider_id().get(),
+                    )
+                },
+                move |(providers, editing)| {
+                    let mut options = vec![SelectOption::new("", "不使用")];
+                    options.extend(
+                        providers
+                            .iter()
+                            .filter(|row| row.id != *editing)
+                            .map(|row| SelectOption::new(row.id.clone(), row.label.clone())),
+                    );
+                    bind_target(
+                        select()
+                            .label("备用服务")
+                            .options(options)
+                            .value(move || {
+                                Some(Arc::from(settings.draft_provider_fallback_id().get()))
+                            })
+                            .on_cx(move |_, ev: &SelectChanged, _| {
+                                settings
+                                    .draft_provider_fallback_id()
+                                    .set(ev.value.to_string());
+                            }),
+                        target_ids::SETTINGS_PROVIDER_FALLBACK,
+                    )
+                },
+            );
             drawer_form_section(
                 None,
                 vec![
+                    settings_row("备用服务")
+                        .hint("此服务不可用时，自动改用所选服务继续")
+                        .stacked(true)
+                        .control(fallback_select)
+                        .into_any(),
                     settings_row("代理地址")
                         .stacked(true)
                         .control(bind_target(
@@ -2034,4 +2068,87 @@ pub(super) fn build_permission_rules_section(store: Store<WorkbenchStore>) -> im
     ));
 
     widget(settings_section_column()).children(list)
+}
+
+pub(super) fn build_command_isolation_section(store: Store<WorkbenchStore>) -> impl IntoView {
+    let settings = store.settings();
+    let available = move || {
+        settings
+            .isolation_support()
+            .get()
+            .is_some_and(IsolationSupport::is_available)
+    };
+    let unavailable_notice = when(
+        move || settings.isolation_support().get().is_some() && !available(),
+        move || {
+            callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, move || {
+                String::from(match settings.isolation_support().get() {
+                    Some(IsolationSupport::Unavailable(
+                        IsolationUnavailableReason::NotInstalled,
+                    )) => "未安装 bubblewrap，安装并重启应用后即可开启",
+                    Some(IsolationSupport::Unavailable(
+                        IsolationUnavailableReason::NotPermitted,
+                    )) => "系统设置不允许限制命令，暂时无法开启",
+                    _ => "当前系统暂不支持限制命令",
+                })
+            })
+            .quiet()
+        },
+    );
+    let details = when(
+        move || settings.isolation_enabled().get(),
+        move || {
+            widget(settings_section_column()).children((
+                settings_row("允许访问网络").control(bind_target(
+                    switch("")
+                        .checked(move || settings.isolation_network_allowed().get())
+                        .on_cx(|_, ev: &ToggleChanged, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::ToggleCommandIsolationNetwork(ev.checked),
+                            ));
+                        }),
+                    target_ids::SETTINGS_ISOLATION_NETWORK,
+                )),
+                settings_row("额外可写目录（每行一个）")
+                    .stacked(true)
+                    .control(bind_target(
+                        widget(TextArea::new("").auto_grow(2, 5))
+                            .placeholder("如 /home/me/.cargo")
+                            .model(settings.draft_isolation_writable_paths()),
+                        target_ids::SETTINGS_ISOLATION_PATHS,
+                    )),
+                widget(settings_row_actions_bar()).children(
+                    bind_target(
+                        subtle_small_button("保存目录"),
+                        target_ids::SETTINGS_ISOLATION_PATHS_SAVE,
+                    )
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                            SettingsMsg::SaveCommandIsolationPaths,
+                        ));
+                    }),
+                ),
+            ))
+        },
+    );
+    widget(list_section_column()).children((
+        section_heading("命令限制"),
+        settings_row("限制代理命令")
+            .hint("命令只能修改当前工作区，默认不能访问网络")
+            .control(
+                bind_target(
+                    switch("")
+                        .checked(move || settings.isolation_enabled().get())
+                        .on_cx(|_, ev: &ToggleChanged, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                SettingsMsg::ToggleCommandIsolation(ev.checked),
+                            ));
+                        }),
+                    target_ids::SETTINGS_ISOLATION_ENABLED,
+                )
+                .disabled(move || !available() && !settings.isolation_enabled().get()),
+            ),
+        unavailable_notice,
+        details,
+    ))
 }

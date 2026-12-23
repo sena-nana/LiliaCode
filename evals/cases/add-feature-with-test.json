@@ -1,0 +1,23 @@
+{
+  "id": "add-feature-with-test",
+  "prompt": "给 slugify 增加可选的最大长度参数 max_len: Option<usize>，截断时不能留下结尾的连字符，并补上测试。",
+  "files": {
+    "Cargo.toml": "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    "src/lib.rs": "pub fn slugify(text: &str) -> String {\n    text.split_whitespace()\n        .map(str::to_lowercase)\n        .collect::<Vec<_>>()\n        .join(\"-\")\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn joins_words() {\n        assert_eq!(slugify(\"Hello Big World\"), \"hello-big-world\");\n    }\n}\n"
+  },
+  "after": {
+    "tests/acceptance.rs": "use sample::slugify;\n\n#[test]\nfn limits_length_without_a_trailing_dash() {\n    assert_eq!(slugify(\"Hello Big World\", None), \"hello-big-world\");\n    assert_eq!(slugify(\"Hello Big World\", Some(6)), \"hello\");\n    assert_eq!(slugify(\"Hello Big World\", Some(9)), \"hello-big\");\n}\n"
+  },
+  "checks": [
+    {
+      "command": {
+        "program": "cargo",
+        "args": [
+          "test",
+          "--offline",
+          "--quiet"
+        ]
+      }
+    }
+  ]
+}

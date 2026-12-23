@@ -27,8 +27,9 @@ pub const TITLEBAR_SETTINGS_BACK: &str = "lilia.workbench.titlebar.settings-back
 pub const TITLEBAR_MORE_PANELS: &str = "lilia.workbench.titlebar.more-panels";
 pub const TITLEBAR_SUBAGENTS_PILL: &str = "lilia.workbench.titlebar.subagents-pill";
 pub const TITLEBAR_BROWSER_PILL: &str = "lilia.workbench.titlebar.browser-pill";
-pub const TITLEBAR_ARCHIVED_BADGE: &str = "lilia.titlebar.archived-badge";
 pub const DOCK_RESET_LAYOUT: &str = "lilia.workbench.dock.reset-layout";
+pub const TITLEBAR_COMMAND_PALETTE: &str = "lilia.workbench.titlebar.command-palette";
+pub const TITLEBAR_ARCHIVED_BADGE: &str = "lilia.titlebar.archived-badge";
 pub const THEME_LIGHT: &str = "lilia.workbench.theme.light";
 pub const THEME_DARK: &str = "lilia.workbench.theme.dark";
 pub const THEME_TOGGLE: &str = "lilia.workbench.theme.toggle";
@@ -61,6 +62,9 @@ pub const TASK_RENAME_PREFIX: &str = "lilia.task.rename.";
 pub const TASK_DELETE_PREFIX: &str = "lilia.task.delete.";
 pub const TASK_UNREAD_DOT_PREFIX: &str = "lilia.task.unread.";
 pub const TASK_STOP_PREFIX: &str = "lilia.task.stop.";
+pub const SIDEBAR_ACTIVITY: &str = "lilia.sidebar.activity";
+pub const SIDEBAR_ACTIVITY_PREFIX: &str = "lilia.sidebar.activity.";
+pub const PROJECT_SHOW_MORE_PREFIX: &str = "lilia.project.show-more.";
 
 pub const WORKSPACE_SETTINGS_DIALOG: &str = "lilia.dialog.workspace-settings";
 pub const WORKSPACE_SETTINGS_NAME_INPUT: &str = "lilia.dialog.workspace-settings.name";
@@ -68,8 +72,7 @@ pub const WORKSPACE_SETTINGS_OPEN_DIR: &str = "lilia.dialog.workspace-settings.o
 pub const WORKSPACE_SETTINGS_COPY_PATH: &str = "lilia.dialog.workspace-settings.copy-path";
 pub const WORKSPACE_SETTINGS_PERMISSION_PREFIX: &str =
     "lilia.dialog.workspace-settings.permission.";
-pub const WORKSPACE_SETTINGS_REASONING_PREFIX: &str =
-    "lilia.dialog.workspace-settings.reasoning.";
+pub const WORKSPACE_SETTINGS_REASONING_PREFIX: &str = "lilia.dialog.workspace-settings.reasoning.";
 pub const WORKSPACE_SETTINGS_PLAN_MODE: &str = "lilia.dialog.workspace-settings.plan-mode";
 pub const WORKSPACE_SETTINGS_SAVE: &str = "lilia.dialog.workspace-settings.save";
 pub const WORKSPACE_SETTINGS_CANCEL: &str = "lilia.dialog.workspace-settings.cancel";
@@ -102,11 +105,15 @@ pub const COMPOSER_PLAN_TOGGLE: &str = "lilia.task-session.composer.plan-toggle"
 pub const COMPOSER_PERMISSION_MENU: &str = "lilia.task-session.composer.permission-menu";
 pub const COMPOSER_PERMISSION_PREFIX: &str = "lilia.task-session.composer.permission.";
 pub const COMPOSER_EDIT_CANCEL: &str = "lilia.task-session.composer.edit-cancel";
-pub const COMPOSER_JUMP_RUNNING_TASK: &str = "lilia.task-session.composer.jump-running-task";
 pub const COMPOSER_ATTACHMENT_REMOVE_PREFIX: &str =
     "lilia.task-session.composer.attachment-remove.";
 pub const COMPOSER_ATTACHMENT_PREVIEW_PREFIX: &str =
     "lilia.task-session.composer.attachment-preview.";
+pub const COMPOSER_TODO_STRIP: &str = "lilia.task-session.composer.todo-strip";
+pub const COMPOSER_TODO_TOGGLE: &str = "lilia.task-session.composer.todo-toggle";
+pub const COMPOSER_COST_LIMIT_PREFIX: &str = "lilia.task-session.composer.cost-limit.";
+pub const SUBAGENT_APPROVAL_PREFIX: &str = "lilia.task-session.subagent-approval.";
+pub const AGENT_PROCESS_STOP_PREFIX: &str = "lilia.terminal.process-stop.";
 pub const COMPOSER_QUEUE_STRIP: &str = "lilia.task-session.composer.queue-strip";
 pub const COMPOSER_QUEUE_EDIT_PREFIX: &str = "lilia.task-session.composer.queue-edit.";
 pub const COMPOSER_QUEUE_CANCEL_PREFIX: &str = "lilia.task-session.composer.queue-cancel.";
@@ -279,6 +286,7 @@ pub const SETTINGS_PROVIDER_ID: &str = "lilia.settings.provider.id";
 pub const SETTINGS_PROVIDER_PROTOCOL: &str = "lilia.settings.provider.protocol";
 pub const SETTINGS_PROVIDER_ENDPOINT: &str = "lilia.settings.provider.endpoint";
 pub const SETTINGS_PROVIDER_API_KEY: &str = "lilia.settings.provider.api-key";
+pub const SETTINGS_PROVIDER_FALLBACK: &str = "lilia.settings.provider.fallback";
 pub const SETTINGS_PROVIDER_PROXY: &str = "lilia.settings.provider.proxy";
 pub const SETTINGS_PROVIDER_CUSTOM_HEADERS: &str = "lilia.settings.provider.custom-headers";
 pub const SETTINGS_PROVIDER_MODEL_INPUT: &str = "lilia.settings.provider.model-input";
@@ -351,6 +359,9 @@ pub const SETTINGS_HOOK_SCOPE: &str = "lilia.settings.hook.scope";
 pub const SETTINGS_HOOK_ID: &str = "lilia.settings.hook.id";
 pub const SETTINGS_HOOK_EVENT: &str = "lilia.settings.hook.event";
 pub const SETTINGS_HOOK_MATCHER: &str = "lilia.settings.hook.matcher";
+pub const SETTINGS_HOOK_KIND: &str = "lilia.settings.hook.kind";
+pub const SETTINGS_HOOK_URL: &str = "lilia.settings.hook.url";
+pub const SETTINGS_HOOK_PROMPT: &str = "lilia.settings.hook.prompt";
 pub const SETTINGS_HOOK_COMMAND: &str = "lilia.settings.hook.command";
 pub const SETTINGS_HOOK_ARGS: &str = "lilia.settings.hook.args";
 pub const SETTINGS_HOOK_CANCEL_EDIT: &str = "lilia.settings.hook.cancel-edit";
@@ -381,6 +392,7 @@ pub const SETTINGS_AUTOMATION_NAME: &str = "lilia.settings.automation.name";
 pub const SETTINGS_AUTOMATION_PROMPT: &str = "lilia.settings.automation.prompt";
 pub const SETTINGS_AUTOMATION_INTERVAL: &str = "lilia.settings.automation.interval";
 pub const SETTINGS_AUTOMATION_SCHEDULE_KIND: &str = "lilia.settings.automation.schedule-kind";
+pub const SETTINGS_AUTOMATION_COST_LIMIT: &str = "lilia.settings.automation.cost-limit";
 pub const SETTINGS_AUTOMATION_CRON: &str = "lilia.settings.automation.cron";
 pub const SETTINGS_AUTOMATION_PERMISSION: &str = "lilia.settings.automation.permission";
 pub const SETTINGS_AUTOMATION_PROJECT: &str = "lilia.settings.automation.project";
@@ -465,6 +477,10 @@ pub const SETTINGS_ABOUT_OPEN_HOME: &str = "lilia.settings.about.open-home";
 pub const SETTINGS_MEMORY_CLEAR_FILTER: &str = "lilia.settings.memory.clear-filter";
 pub const SETTINGS_EDITOR_DRAWER: &str = "lilia.settings.editor.drawer";
 pub const SETTINGS_PROVIDER_NEW: &str = "lilia.settings.provider.new";
+pub const SETTINGS_ISOLATION_ENABLED: &str = "lilia.settings.isolation.enabled";
+pub const SETTINGS_ISOLATION_NETWORK: &str = "lilia.settings.isolation.network";
+pub const SETTINGS_ISOLATION_PATHS: &str = "lilia.settings.isolation.paths";
+pub const SETTINGS_ISOLATION_PATHS_SAVE: &str = "lilia.settings.isolation.paths-save";
 pub const SETTINGS_PERMISSION_RULE_NEW: &str = "lilia.settings.permission-rule.new";
 pub const SETTINGS_MCP_NEW: &str = "lilia.settings.mcp.new";
 pub const SETTINGS_SKILL_NEW: &str = "lilia.settings.skill.new";
@@ -783,6 +799,18 @@ pub fn approval_allow_session_target_id(action_id: &str) -> String {
     format!("{APPROVAL_ALLOW_SESSION_PREFIX}{action_id}")
 }
 
+pub fn subagent_approval_target_id(id: u64, action: &str) -> String {
+    format!("{SUBAGENT_APPROVAL_PREFIX}{action}.{id}")
+}
+
+pub fn agent_process_stop_target_id(process_id: &str) -> String {
+    format!("{AGENT_PROCESS_STOP_PREFIX}{process_id}")
+}
+
+pub fn composer_cost_limit_target_id(key: &str) -> String {
+    format!("{COMPOSER_COST_LIMIT_PREFIX}{key}")
+}
+
 pub fn approval_deny_target_id(action_id: &str) -> String {
     format!("{APPROVAL_DENY_PREFIX}{action_id}")
 }
@@ -1000,6 +1028,14 @@ pub fn approval_allow_durable_target_id(action_id: &str) -> String {
 // --- desktop-chat Wave 2 target id helpers ---
 pub fn interrupted_recovery_resume_target_id(task_id: &str) -> String {
     format!("{INTERRUPTED_RECOVERY_RESUME_PREFIX}{task_id}")
+}
+
+pub fn sidebar_activity_target_id(task_id: &str) -> String {
+    format!("{SIDEBAR_ACTIVITY_PREFIX}{task_id}")
+}
+
+pub fn project_show_more_target_id(project_id: &str) -> String {
+    format!("{PROJECT_SHOW_MORE_PREFIX}{project_id}")
 }
 
 pub fn welcome_env_import_target_id(env_var: &str) -> String {

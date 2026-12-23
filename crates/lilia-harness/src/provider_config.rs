@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::HarnessError;
 use crate::engine::LiliaProviderConfig;
+use crate::gemini::GEMINI_PROTOCOL;
 
 pub const PROVIDERS_FILE_NAME: &str = "providers.json";
 pub const CREDENTIAL_SERVICE: &str = DEFAULT_CREDENTIAL_SERVICE;
@@ -62,6 +63,9 @@ pub struct LiliaProviderProfile {
     pub context_window_override: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_limits: BTreeMap<String, LiliaModelLimits>,
+    /// Provider that takes over when this one is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_provider_id: Option<String>,
 }
 
 /// Per-model token limits; unset values fall back to the built-in model table.
@@ -88,6 +92,60 @@ impl LiliaModelLimits {
             max_output_tokens: self.max_output_tokens.filter(|&n| n > 0),
         };
         (limits != Self::default()).then_some(limits)
+    }
+}
+
+/// Wire protocol selected by a profile's `protocol_family`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProviderProtocol {
+    OpenAiChat,
+    OpenAiResponses,
+    Anthropic,
+    Gemini,
+}
+
+impl ProviderProtocol {
+    fn of(protocol_family: &str) -> Self {
+        let family = protocol_family.trim().to_ascii_lowercase();
+        if family.starts_with("anthropic") {
+            Self::Anthropic
+        } else if family.starts_with("google") || family.starts_with("gemini") {
+            Self::Gemini
+        } else if family.starts_with("openai.responses") {
+            Self::OpenAiResponses
+        } else {
+            Self::OpenAiChat
+        }
+    }
+
+    /// Whether loopback endpoints may be used without a key.
+    fn allows_keyless_local(self) -> bool {
+        matches!(self, Self::OpenAiChat | Self::OpenAiResponses)
+    }
+
+    fn models_url(self, endpoint: &str) -> String {
+        match self {
+            Self::Anthropic if !endpoint.ends_with("/v1") => format!("{endpoint}/v1/models"),
+            Self::Gemini => format!("{endpoint}/models?pageSize=200"),
+            _ => format!("{endpoint}/models"),
+        }
+    }
+
+    fn authorize(
+        self,
+        request: reqwest::blocking::RequestBuilder,
+        secret: Option<&str>,
+    ) -> reqwest::blocking::RequestBuilder {
+        let Some(key) = secret else {
+            return request;
+        };
+        match self {
+            Self::Anthropic => request
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01"),
+            Self::Gemini => request.header("x-goog-api-key", key),
+            Self::OpenAiChat | Self::OpenAiResponses => request.bearer_auth(key),
+        }
     }
 }
 
@@ -188,6 +246,10 @@ impl LiliaProviderProfile {
         }
 
         let context_window_override = self.context_window_override.filter(|&n| n > 0);
+        let fallback_provider_id = self
+            .fallback_provider_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty() && *value != id);
 
         let model_limits = self
             .model_limits
@@ -213,6 +275,7 @@ impl LiliaProviderProfile {
             models,
             proxy_url,
             custom_headers,
+            fallback_provider_id,
             context_window_override,
             model_limits,
         })
@@ -671,8 +734,8 @@ const ENV_PROVIDER_SPECS: [EnvProviderSpec; 6] = [
         base_url_env_var: "GEMINI_BASE_URL",
         provider_id: "gemini-env",
         label: "Gemini",
-        protocol_family: "openai.chat-completions",
-        endpoint: "https://generativelanguage.googleapis.com/v1beta/openai",
+        protocol_family: GEMINI_PROTOCOL,
+        endpoint: "https://generativelanguage.googleapis.com/v1beta",
         default_model: "gemini-2.5-flash",
         models: &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
     },
@@ -824,6 +887,7 @@ where
         custom_headers: BTreeMap::new(),
         context_window_override: None,
         model_limits: Default::default(),
+        fallback_provider_id: None,
     };
     Some((profile, trimmed.to_owned()))
 }
@@ -884,9 +948,8 @@ pub fn test_provider_connection(
         });
     }
 
-    let family = profile.protocol_family.to_ascii_lowercase();
-    let is_anthropic = family.starts_with("anthropic");
-    if secret.is_none() && (is_anthropic || !is_local_keyless_endpoint(endpoint)) {
+    let protocol = ProviderProtocol::of(&profile.protocol_family);
+    if secret.is_none() && (!protocol.allows_keyless_local() || !is_local_keyless_endpoint(endpoint)) {
         return Ok(ProviderConnectionTestResult {
             ok: false,
             latency_ms: 0,
@@ -897,26 +960,9 @@ pub fn test_provider_connection(
 
     let client = build_blocking_client(profile)?;
 
-    let probe_url = if is_anthropic {
-        if endpoint.ends_with("/v1") {
-            format!("{endpoint}/models")
-        } else {
-            format!("{endpoint}/v1/models")
-        }
-    } else {
-        format!("{endpoint}/models")
-    };
+    let probe_url = protocol.models_url(endpoint);
 
-    let mut req = client.get(&probe_url);
-    if is_anthropic {
-        if let Some(key) = secret.as_deref() {
-            req = req
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01");
-        }
-    } else if let Some(key) = secret.as_deref() {
-        req = req.bearer_auth(key);
-    }
+    let req = protocol.authorize(client.get(&probe_url), secret.as_deref());
 
     let started = Instant::now();
     match req.send() {
@@ -1043,12 +1089,19 @@ pub fn parse_discovered_models_response_json(
 
     if let Some(items) = body.get("models").and_then(serde_json::Value::as_array) {
         for item in items {
+            let generates_text = item
+                .get("supportedGenerationMethods")
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(|methods| methods.iter().any(|method| method == "generateContent"));
+            if !generates_text {
+                continue;
+            }
             if let Some(name) = item
                 .get("name")
                 .or_else(|| item.get("model"))
                 .or_else(|| item.get("id"))
                 .and_then(serde_json::Value::as_str)
-                .map(str::trim)
+                .map(|name| name.trim().trim_start_matches("models/"))
                 .filter(|s| !s.is_empty())
             {
                 merge_discovered_model(
@@ -1137,36 +1190,18 @@ pub fn list_provider_models_with_metadata(
         return Err(HarnessError::Agent("接口地址不能为空".into()));
     }
 
-    let family = profile.protocol_family.to_ascii_lowercase();
-    let is_anthropic = family.starts_with("anthropic");
-    if secret.is_none() && (is_anthropic || !is_local_keyless_endpoint(endpoint)) {
+    let protocol = ProviderProtocol::of(&profile.protocol_family);
+    if secret.is_none() && (!protocol.allows_keyless_local() || !is_local_keyless_endpoint(endpoint)) {
         return Err(HarnessError::Agent("未配置 API 密钥".into()));
     }
 
     let client = build_blocking_client(profile)?;
 
-    let probe_url = if is_anthropic {
-        if endpoint.ends_with("/v1") {
-            format!("{endpoint}/models")
-        } else {
-            format!("{endpoint}/v1/models")
-        }
-    } else {
-        format!("{endpoint}/models")
-    };
+    let probe_url = protocol.models_url(endpoint);
 
     let fetch_models = |url: &str| -> Result<Vec<DiscoveredProviderModel>, HarnessError> {
-        let mut req = client.get(url);
-        if is_anthropic {
-            if let Some(key) = secret.as_deref() {
-                req = req
-                    .header("x-api-key", key)
-                    .header("anthropic-version", "2023-06-01");
-            }
-        } else if let Some(key) = secret.as_deref() {
-            req = req.bearer_auth(key);
-        }
-        let response = req
+        let response = protocol
+            .authorize(client.get(url), secret.as_deref())
             .send()
             .map_err(|err| HarnessError::Agent(format!("获取模型列表失败: {err}")))?;
         let status = response.status();
@@ -1185,7 +1220,7 @@ pub fn list_provider_models_with_metadata(
     match fetch_models(&probe_url) {
         Ok(models) if !models.is_empty() => Ok(models),
         primary_result => {
-            if !is_anthropic
+            if protocol == ProviderProtocol::OpenAiChat
                 && let Some(tags_url) = ollama_tags_fallback_url(endpoint)
                 && let Ok(models) = fetch_models(&tags_url)
                 && !models.is_empty()
@@ -1212,11 +1247,10 @@ pub fn list_provider_models(
 pub fn profile_to_provider_config(
     profile: &LiliaProviderProfile,
 ) -> Result<Option<LiliaProviderConfig>, HarnessError> {
-    let family = profile.protocol_family.to_ascii_lowercase();
-    let is_anthropic = family.starts_with("anthropic");
+    let protocol = ProviderProtocol::of(&profile.protocol_family);
     let has_secret = has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &profile.credential_key)
         .map_err(|err| HarnessError::Agent(err.to_string()))?;
-    let keyless_local = !is_anthropic && is_local_keyless_endpoint(&profile.endpoint);
+    let keyless_local = protocol.allows_keyless_local() && is_local_keyless_endpoint(&profile.endpoint);
     if !has_secret && !keyless_local {
         return Ok(None);
     }
@@ -1231,27 +1265,91 @@ pub fn profile_to_provider_config(
             revision: 0,
         }
     };
-    let credentials: Arc<dyn CredentialBroker> = Arc::new(KeychainCredentialBroker::default());
-    let base = if is_anthropic {
-        LiliaProviderConfig::Anthropic {
-            provider_id: profile.id.clone(),
-            endpoint: profile.endpoint.clone(),
-            model: profile.model.clone(),
-            credential,
-            credentials,
-            set_as_default: profile.is_default,
-        }
-    } else {
-        LiliaProviderConfig::OpenAi {
-            provider_id: profile.id.clone(),
-            endpoint: profile.endpoint.clone(),
-            model: profile.model.clone(),
-            credential,
-            credentials,
-            set_as_default: profile.is_default,
-        }
+    Ok(Some(provider_config_with(
+        profile,
+        credential,
+        Arc::new(KeychainCredentialBroker::default()),
+    )))
+}
+
+struct StaticCredentialBroker(String);
+
+impl CredentialBroker for StaticCredentialBroker {
+    fn resolve(&self, _credential: CredentialRef) -> CredentialFuture {
+        let secret = self.0.clone();
+        Box::pin(async move { CredentialValue::new(secret) })
+    }
+}
+
+/// The provider whose key is in the environment variable `env_var`, with its id. The key is used
+/// from memory and never stored.
+pub fn env_provider_config(
+    env_var: &str,
+    model: Option<&str>,
+) -> Result<Option<(String, LiliaProviderConfig)>, HarnessError> {
+    let Some((mut profile, secret)) = env_provider_template(env_var) else {
+        return Ok(None);
     };
-    let cfg = if profile.models.is_empty()
+    if let Some(model) = model {
+        profile.model = model.to_owned();
+    }
+    let profile = profile.normalized()?;
+    let config = provider_config_with(
+        &profile,
+        CredentialRef {
+            credential_id: profile.credential_key.clone(),
+            revision: 1,
+        },
+        Arc::new(StaticCredentialBroker(secret)),
+    );
+    Ok(Some((profile.id, config)))
+}
+
+fn provider_config_with(
+    profile: &LiliaProviderProfile,
+    credential: CredentialRef,
+    credentials: Arc<dyn CredentialBroker>,
+) -> LiliaProviderConfig {
+    let protocol = ProviderProtocol::of(&profile.protocol_family);
+    let provider_id = profile.id.clone();
+    let endpoint = profile.endpoint.clone();
+    let model = profile.model.clone();
+    let set_as_default = profile.is_default;
+    let base = match protocol {
+        ProviderProtocol::OpenAiChat => LiliaProviderConfig::OpenAi {
+            provider_id,
+            endpoint,
+            model,
+            credential,
+            credentials,
+            set_as_default,
+        },
+        ProviderProtocol::OpenAiResponses => LiliaProviderConfig::OpenAiResponses {
+            provider_id,
+            endpoint,
+            model,
+            credential,
+            credentials,
+            set_as_default,
+        },
+        ProviderProtocol::Anthropic => LiliaProviderConfig::Anthropic {
+            provider_id,
+            endpoint,
+            model,
+            credential,
+            credentials,
+            set_as_default,
+        },
+        ProviderProtocol::Gemini => LiliaProviderConfig::Gemini {
+            provider_id,
+            endpoint,
+            model,
+            credential,
+            credentials,
+            set_as_default,
+        },
+    };
+    if profile.models.is_empty()
         && profile.proxy_url.is_none()
         && profile.custom_headers.is_empty()
         && profile.context_window_override.is_none()
@@ -1267,8 +1365,7 @@ pub fn profile_to_provider_config(
             context_window_override: profile.context_window_override,
             model_limits: profile.model_limits.clone(),
         }
-    };
-    Ok(Some(cfg))
+    }
 }
 
 #[cfg(test)]
@@ -1293,6 +1390,7 @@ mod tests {
             custom_headers: BTreeMap::from([("X-Org-Id".into(), "org-1".into())]),
             context_window_override: Some(128_000),
             model_limits: Default::default(),
+            ..Default::default()
         };
         let saved = save_provider_profile(&paths, first.clone()).expect("save first");
         assert_eq!(saved, vec![first]);

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 lilia-platform = { workspace = true }
 lilia-storage = { workspace = true }
+lopdf = { version = "0.48", default-features = false }
 mutsuki-agent-contracts = { workspace = true }
 mutsuki-agent-sdk = { workspace = true }
 mutsuki-runtime-contracts = { workspace = true }

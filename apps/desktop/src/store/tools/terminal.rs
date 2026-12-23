@@ -152,7 +152,7 @@ fn extract_terminal_commands_by_call_id(messages: &[AgentMessage]) -> HashMap<St
                 .get("name")
                 .or_else(|| call.get("function").and_then(|f| f.get("name")))
                 .and_then(serde_json::Value::as_str);
-            if name.is_some_and(|n| n != "terminal.exec") {
+            if name.is_some_and(|n| !matches!(n, "terminal.exec" | "terminal.start")) {
                 continue;
             }
             let Some(cid) = call_id else {

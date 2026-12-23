@@ -51,6 +51,9 @@ pub struct AutomationSpec {
     pub timezone: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<LiliaPermissionMode>,
+    /// Most one run may spend, in US cents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_limit_cents: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +77,9 @@ pub struct SaveAutomationInput {
     pub cron_expr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<LiliaPermissionMode>,
+    /// Most one run may spend, in US cents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_limit_cents: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +203,8 @@ struct WorkflowDefinitionPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     permission_mode: Option<LiliaPermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    cost_limit_cents: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_id: Option<String>,
@@ -313,6 +321,7 @@ impl AutomationService {
             }
         };
         let permission_mode = input.permission_mode;
+        let cost_limit_cents = input.cost_limit_cents.filter(|cents| *cents > 0);
         let project_id = input
             .project_id
             .map(|s| s.trim().to_owned())
@@ -348,6 +357,7 @@ impl AutomationService {
                     cron_expr: cron_expr.clone(),
                     timezone: effective_tz.clone(),
                     permission_mode,
+                    cost_limit_cents,
                     project_id,
                     task_id,
                     last_run_at_ms: prev.last_run_at_ms,
@@ -404,6 +414,7 @@ impl AutomationService {
                     cron_expr,
                     timezone: initial_tz,
                     permission_mode,
+                    cost_limit_cents,
                     project_id,
                     task_id,
                     last_run_at_ms: None,
@@ -978,6 +989,7 @@ fn workflow_to_spec(wf: &ProductWorkflow) -> AutomationSpec {
         cron_expr: payload.cron_expr,
         timezone: payload.timezone,
         permission_mode: payload.permission_mode,
+        cost_limit_cents: payload.cost_limit_cents,
         project_id: payload.project_id,
         task_id: payload.task_id,
         enabled: wf.status == ProductWorkflowStatus::Published,
@@ -1729,6 +1741,7 @@ mod tests {
                 interval_secs: 60,
                 cron_expr: None,
                 permission_mode: Some(LiliaPermissionMode::Bypass),
+                cost_limit_cents: Some(150),
                 project_id: None,
                 task_id: None,
                 enabled: true,
@@ -1736,6 +1749,7 @@ mod tests {
             .expect("save automation");
         assert_eq!(saved.id, "auto-nightly");
         assert_eq!(saved.permission_mode, Some(LiliaPermissionMode::Bypass));
+        assert_eq!(saved.cost_limit_cents, Some(150));
         assert!(saved.enabled);
 
         let now = now_unix_ms().saturating_add(1_000);
@@ -1865,6 +1879,7 @@ mod tests {
             interval_secs: 60,
             cron_expr: None,
             permission_mode: None,
+            cost_limit_cents: None,
             project_id: None,
             task_id: None,
             enabled: true,
@@ -1921,6 +1936,7 @@ mod tests {
             interval_secs: 60,
             cron_expr: None,
             permission_mode: None,
+            cost_limit_cents: None,
             project_id: None,
             task_id: None,
             enabled: true,
@@ -2010,6 +2026,7 @@ mod tests {
                     interval_secs: 60,
                     cron_expr: Some("0 9 * * *".into()),
                     permission_mode: None,
+            cost_limit_cents: None,
                     project_id: None,
                     task_id: None,
                     enabled: true,
@@ -2037,6 +2054,7 @@ mod tests {
                     interval_secs: 60,
                     cron_expr: Some("0 9 * * *".into()),
                     permission_mode: None,
+            cost_limit_cents: None,
                     project_id: None,
                     task_id: None,
                     enabled: true,

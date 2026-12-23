@@ -36,10 +36,12 @@ use crate::compact::{
     estimate_prompt_overhead_tokens, partition_session_for_compaction_with_budget,
 };
 use crate::engine::{LiliaAgentEngine, ReasoningEffort, TaskStreamHandle};
+use crate::mode::{LiliaMode, builtin_profile_id};
 use crate::prompt_engine::ResolvedPromptTarget;
 use crate::permission_mode::{
     LiliaPermissionMode, PermissionRuleAction, extract_command_and_paths_from_args,
     is_safe_bypass_command,
+    runs_shell_command,
 };
 use crate::plan_mode::{
     plan_mode_active_reminder, plan_mode_approved_reminder, plan_mode_exited_reminder,
@@ -110,8 +112,52 @@ impl<'a> LiliaTaskBridge<'a> {
         }
     }
 
-    fn effective_profile_id_for_task(&self, _task_id: &TaskId) -> String {
-        self.default_profile_id.as_ref().to_owned()
+    fn effective_profile_id_for_task(&self, task_id: &TaskId) -> String {
+        match self.task_mode_override(task_id) {
+            Some(mode) => builtin_profile_id(mode),
+            None => self.default_profile_id.as_ref().to_owned(),
+        }
+    }
+
+    pub fn task_mode_override(&self, task_id: &TaskId) -> Option<LiliaMode> {
+        self.engine
+            .task_overrides()
+            .mode_override(task_id.as_str())
+    }
+
+    /// Pins `task_id` to a builtin mode, or returns it to the workspace-wide profile with `None`.
+    pub fn set_task_mode_override(
+        &self,
+        task_id: &TaskId,
+        mode: Option<LiliaMode>,
+    ) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine
+            .task_overrides()
+            .set_mode_override(task_id.as_str(), mode)
+    }
+
+    pub fn task_cost_limit_usd(&self, task_id: &TaskId) -> Option<f64> {
+        self.engine.task_cost_limit_usd(task_id.as_str())
+    }
+
+    pub fn set_task_cost_limit_usd(
+        &self,
+        task_id: &TaskId,
+        limit: Option<f64>,
+    ) -> Result<(), HarnessError> {
+        let _ = self.product_store.get_task(task_id)?;
+        self.engine.set_task_cost_limit_usd(task_id.as_str(), limit)
+    }
+
+    /// Carries spend recorded by earlier processes into the live cost ledger.
+    fn seed_task_cost(&self, task_id: &TaskId) {
+        self.engine.seed_task_cost(task_id.as_str(), || {
+            self.task_trajectory(task_id)
+                .ok()
+                .and_then(|view| view.total_cost_usd())
+                .unwrap_or(0.0)
+        });
     }
 
     fn effective_permission_mode_for_task(&self, task_id: &TaskId) -> AgentPermissionMode {
@@ -150,7 +196,7 @@ impl<'a> LiliaTaskBridge<'a> {
     pub fn task_lilia_permission_mode(&self, task_id: &TaskId) -> LiliaPermissionMode {
         self.engine.effective_lilia_permission_mode(
             Some(task_id),
-            Some(self.default_profile_id.as_ref()),
+            Some(&self.effective_profile_id_for_task(task_id)),
             self.default_permission_mode,
         )
     }
@@ -850,12 +896,109 @@ impl<'a> LiliaTaskBridge<'a> {
         Ok(())
     }
 
+    /// Waits for background subagents once the agent has nothing else to do, and turns their
+    /// results into the prompt that continues its turn.
+    fn background_results_prompt(&self, task_id: &TaskId, session_id: &str) -> Option<String> {
+        let manager = self.engine.subagent_manager();
+        let (mut finished, running) =
+            manager.wait_background(session_id, &[], Some(Duration::ZERO), &|| false);
+        if finished.is_empty() && running.is_empty() {
+            return None;
+        }
+        if finished.is_empty() {
+            self.engine
+                .push_task_status_note(task_id, "正在等待后台子代理完成...");
+            let cancel_generation = self.engine.session_cancel_generation(session_id);
+            let is_cancelled =
+                || self.engine.session_cancel_generation(session_id) != cancel_generation;
+            finished = manager
+                .wait_background(session_id, &[], None, &is_cancelled)
+                .0;
+            if is_cancelled() {
+                return None;
+            }
+        }
+        manager.flush_pending_parent_events(session_id);
+        let reports: Vec<String> = finished
+            .iter()
+            .map(|run| {
+                let body = if run.output.trim().is_empty() {
+                    &run.summary
+                } else {
+                    &run.output
+                };
+                format!(
+                    "<subagent-result id=\"{}\" role=\"{}\" status=\"{:?}\">\n{body}\n</subagent-result>",
+                    run.subagent_id, run.role, run.status
+                )
+            })
+            .collect();
+        Some(format!(
+            "Background subagents finished. Review their results and continue the user's request.\n\n{}",
+            reports.join("\n\n")
+        ))
+    }
+
+    /// Settles a turn resumed from an approval or interaction, continuing it when a `Stop` hook
+    /// asks for more work, exactly like an uninterrupted turn.
+    fn finish_resumed_turn(
+        &self,
+        task_id: &TaskId,
+        session_id: &str,
+        turn_id: &str,
+        mut result: AgentRunResult,
+    ) -> Result<AgentRunResult, HarnessError> {
+        if result.status != AgentRunStatus::Completed {
+            self.apply_terminal_turn_end_hooks(session_id, turn_id, &mut result)?;
+            return Ok(result);
+        }
+        let (notices, stop_feedback) =
+            self.fire_turn_end_hooks_with_stop_feedback(session_id, turn_id, &result.status)?;
+        if let Some(feedback) = stop_feedback {
+            let session = self.ensure_task_session(task_id)?;
+            return self.run_turn_loop(
+                task_id,
+                session,
+                stop_feedback_prompt(&feedback),
+                Vec::new(),
+                1,
+            );
+        }
+        if let Some(prompt) = self.background_results_prompt(task_id, session_id) {
+            let session = self.ensure_task_session(task_id)?;
+            return self.run_turn_loop(task_id, session, prompt, Vec::new(), 0);
+        }
+        for notice in notices {
+            result.messages.push(AgentMessage::system(notice));
+        }
+        Ok(result)
+    }
+
     pub fn run_task_prompt(
         &self,
         task_id: &TaskId,
         prompt: &str,
     ) -> Result<AgentRunResult, HarnessError> {
         self.run_task_prompt_with_parts(task_id, prompt, Vec::new())
+    }
+
+    /// Runs a prompt nobody is watching, spending at most `cost_limit_usd` on it.
+    pub(crate) fn run_unattended_prompt(
+        &self,
+        task_id: &TaskId,
+        prompt: &str,
+        cost_limit_usd: Option<f64>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        let _unattended = self
+            .engine
+            .subagent_manager()
+            .mark_unattended(task_id.as_str());
+        self.seed_task_cost(task_id);
+        let _limit = cost_limit_usd.map(|limit| {
+            self.engine
+                .limit_run_cost(task_id.as_str(), limit)
+        });
+        self.run_task_prompt(task_id, prompt)
     }
 
     pub fn run_task_prompt_with_parts(
@@ -930,13 +1073,24 @@ impl<'a> LiliaTaskBridge<'a> {
         if !effective_prompt.trim().is_empty() {
             let _ = self.auto_title_task_if_default(task_id, &effective_prompt);
         }
+        self.run_turn_loop(task_id, session, effective_prompt, parts, 0)
+    }
+
+    fn run_turn_loop(
+        &self,
+        task_id: &TaskId,
+        mut session: AgentSession,
+        mut effective_prompt: String,
+        parts: Vec<AgentContentPart>,
+        mut stop_continuations: usize,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.seed_task_cost(task_id);
         let incoming_message = AgentMessage::user(&effective_prompt).with_parts(parts.clone());
         let mut effective_parts = parts;
         let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
         let reasoning_effort = self.task_reasoning_effort(task_id);
         let mut overflow_compaction_attempts = 0usize;
         const MAX_OVERFLOW_COMPACTION_ATTEMPTS: usize = 2;
-        let mut stop_continuations = 0usize;
         let mut inject_plan_exit_reminder = !self.is_task_plan_mode(task_id)
             && self.engine.plan_modes().take_pending_exit_reminder(task_id);
 
@@ -952,6 +1106,14 @@ impl<'a> LiliaTaskBridge<'a> {
             let mut user_message =
                 AgentMessage::user(&effective_prompt).with_parts(effective_parts.clone());
             let mut prefix_injections = base_prefix_injections;
+            if let Some(reminder) = self.engine.todos().unfinished_reminder(task_id) {
+                prefix_injections.push(AgentMessageContextInjection {
+                    source_kind: CONTEXT_SOURCE_PROMPT.to_owned(),
+                    text: reminder,
+                    source_id: "rules.todo_list".to_owned(),
+                    placement: ContextInjectionPlacement::Trailing,
+                });
+            }
             if self.is_task_plan_mode(task_id) {
                 self.engine.plan_modes().mark_active_turn(task_id);
                 prefix_injections.push(AgentMessageContextInjection {
@@ -1047,9 +1209,7 @@ impl<'a> LiliaTaskBridge<'a> {
                         if let Some(feedback) = stop_feedback {
                             if stop_continuations < 3 {
                                 stop_continuations += 1;
-                                effective_prompt = format!(
-                                    "Hook feedback:\n{feedback}\n\nPlease address this feedback before finishing."
-                                );
+                                effective_prompt = stop_feedback_prompt(&feedback);
                                 effective_parts.clear();
                                 session = self.ensure_task_session(task_id)?;
                                 let followup_msg = AgentMessage::user(&effective_prompt);
@@ -1061,6 +1221,20 @@ impl<'a> LiliaTaskBridge<'a> {
                                 continue;
                             }
                             return Err(HarnessError::Agent(feedback));
+                        }
+                        if let Some(prompt) =
+                            self.background_results_prompt(task_id, &active_session_id)
+                        {
+                            effective_prompt = prompt;
+                            effective_parts.clear();
+                            session = self.ensure_task_session(task_id)?;
+                            let followup_msg = AgentMessage::user(&effective_prompt);
+                            let _ = self.maybe_auto_compact_before_turn(
+                                task_id,
+                                &mut session,
+                                Some(&followup_msg),
+                            )?;
+                            continue;
                         }
                     } else {
                         self.apply_terminal_turn_end_hooks(
@@ -1439,7 +1613,7 @@ impl<'a> LiliaTaskBridge<'a> {
                     Some(PermissionRuleAction::Allow) => Some(PermissionDecisionKind::Approved),
                     Some(PermissionRuleAction::Ask) => None,
                     None => {
-                        if req.tool == "terminal.exec"
+                        if runs_shell_command(&req.tool)
                             && !cmd.as_deref().is_some_and(is_safe_bypass_command)
                         {
                             None
@@ -1511,7 +1685,7 @@ impl<'a> LiliaTaskBridge<'a> {
                                                 .push((req.action_id.clone(), modified));
                                             let bypass_unsafe = lilia_mode
                                                 == LiliaPermissionMode::Bypass
-                                                && req.tool == "terminal.exec"
+                                                && runs_shell_command(&req.tool)
                                                 && mod_rule != Some(PermissionRuleAction::Allow)
                                                 && !mod_cmd
                                                     .as_deref()
@@ -1644,6 +1818,8 @@ impl<'a> LiliaTaskBridge<'a> {
                         | "coding.apply_patch"
                         | "coding.git_commit"
                         | "terminal.exec"
+                        | "terminal.start"
+                        | "terminal.write"
                         | "memory.save"
                         | "subagent.spawn"
                 ) || name.starts_with("mcp.");
@@ -1732,8 +1908,8 @@ impl<'a> LiliaTaskBridge<'a> {
         prompt: &str,
     ) -> String {
         if prompt.trim_start().starts_with('/')
-            && let Ok(registry) = self.engine.discover_skills(workspace)
-            && let Some(invocation) = registry.resolve_slash_command(prompt)
+            && let Ok(report) = self.engine.discover_skills(workspace)
+            && let Some(invocation) = report.registry.resolve_slash_command(prompt)
         {
             self.engine
                 .set_session_active_skills(session_id, vec![invocation.skill.name.clone()]);
@@ -1792,6 +1968,8 @@ impl<'a> LiliaTaskBridge<'a> {
                     .interrupt_session(binding.agent_session.as_str());
             }
         }
+        self.engine.agent_processes().stop_session(task_id.as_str());
+        let _ = self.engine.todos().replace(task_id, Vec::new());
         let _ = self.engine.plan_modes().remove_task(task_id);
         let _ = self.engine.permission_modes().remove_task(task_id);
         Ok(self.product_store.delete_task(task_id)?)
@@ -2076,7 +2254,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 }
             };
             let target_session_id = format!("sess-fork-{}", Uuid::new_v4());
-            let target_profile_id = self.default_profile_id.as_ref().to_owned();
+            let target_profile_id = self.effective_profile_id_for_task(task_id);
             Some(self.engine.fork_session_with_profile(
                 &source.session_id,
                 &target_session_id,
@@ -2116,6 +2294,9 @@ impl<'a> LiliaTaskBridge<'a> {
         let reasoning_effort = self.task_reasoning_effort(task_id);
         if reasoning_effort != ReasoningEffort::Auto {
             let _ = self.set_task_reasoning_effort(&new_task.id, reasoning_effort);
+        }
+        if let Some(mode) = self.task_mode_override(task_id) {
+            let _ = self.set_task_mode_override(&new_task.id, Some(mode));
         }
         if let Some(temp) = self.task_temperature_override(task_id) {
             let _ = self.set_task_temperature_override(&new_task.id, Some(temp));
@@ -2368,6 +2549,7 @@ impl<'a> LiliaTaskBridge<'a> {
         rejection_reasons: HashMap<String, String>,
     ) -> Result<AgentRunResult, HarnessError> {
         let _ = self.require_mutable_task(task_id)?;
+        self.seed_task_cost(task_id);
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let old_session_id = bindings
             .first()
@@ -2401,7 +2583,7 @@ impl<'a> LiliaTaskBridge<'a> {
             rejection_reasons,
         ) {
             Ok(result) => {
-                let mut result = self.auto_resolve_session_allowed_approvals(
+                let result = self.auto_resolve_session_allowed_approvals(
                     task_id,
                     &session.session_id,
                     &session.profile_id,
@@ -2413,8 +2595,7 @@ impl<'a> LiliaTaskBridge<'a> {
                     self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
                 }
                 self.notify_turn_status_if_needed(&session.session_id, &result.status);
-                self.apply_terminal_turn_end_hooks(&session.session_id, turn_id, &mut result)?;
-                Ok(result)
+                self.finish_resumed_turn(task_id, &session.session_id, turn_id, result)
             }
             Err(err @ HarnessError::Cancelled { .. }) => {
                 let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
@@ -2462,6 +2643,7 @@ impl<'a> LiliaTaskBridge<'a> {
         mut resolutions: Vec<InteractionResolution>,
     ) -> Result<AgentRunResult, HarnessError> {
         let _ = self.require_mutable_task(task_id)?;
+        self.seed_task_cost(task_id);
         let bindings = self.product_store.list_bindings_for_task(task_id)?;
         let old_session_id = bindings
             .first()
@@ -2515,7 +2697,7 @@ impl<'a> LiliaTaskBridge<'a> {
             reasoning_effort,
         ) {
             Ok(result) => {
-                let mut result = self.auto_resolve_session_allowed_approvals(
+                let result = self.auto_resolve_session_allowed_approvals(
                     task_id,
                     &session.session_id,
                     &session.profile_id,
@@ -2527,8 +2709,7 @@ impl<'a> LiliaTaskBridge<'a> {
                     self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
                 }
                 self.notify_turn_status_if_needed(&session.session_id, &result.status);
-                self.apply_terminal_turn_end_hooks(&session.session_id, turn_id, &mut result)?;
-                Ok(result)
+                self.finish_resumed_turn(task_id, &session.session_id, turn_id, result)
             }
             Err(err @ HarnessError::Cancelled { .. }) => {
                 if plan_approved
@@ -2903,6 +3084,10 @@ impl<'a> LiliaTaskBridge<'a> {
     }
 }
 
+fn stop_feedback_prompt(feedback: &str) -> String {
+    format!("Hook feedback:\n{feedback}\n\nPlease address this feedback before finishing.")
+}
+
 fn normalize_hook_notices(notices: Vec<String>) -> Vec<String> {
     notices
         .into_iter()
@@ -3100,9 +3285,13 @@ fn last_user_prompt_from_session(session: &AgentSession) -> String {
         .unwrap_or_default()
 }
 
-fn is_default_task_title(title: &str) -> bool {
+/// Title of a session nobody has named or written in yet.
+pub const DEFAULT_TASK_TITLE: &str = "新会话";
+
+pub fn is_default_task_title(title: &str) -> bool {
     let trimmed = title.trim();
     trimmed.is_empty()
+        || trimmed == DEFAULT_TASK_TITLE
         || trimmed.starts_with("Task #")
         || trimmed == "新任务"
         || trimmed.eq_ignore_ascii_case("Untitled Task")

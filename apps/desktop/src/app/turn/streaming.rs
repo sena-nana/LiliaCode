@@ -194,6 +194,9 @@ impl LiliaDesktopApp {
 
         let turn_executor = self.harness_read().turn_executor();
         let elicit_harness = self.harness_arc();
+        let activity_harness = self.harness_arc();
+        let subagent_approvals = Arc::clone(&self.subagent_approvals);
+        let watched_processes = Arc::clone(&self.watched_process_tasks);
         let dispatch_ctx = context.clone();
         std::thread::spawn(move || {
             let _turn_keep_awake = lilia_platform::power::KeepAwakeGuard::acquire().ok();
@@ -436,6 +439,20 @@ impl LiliaDesktopApp {
                 }
             }));
 
+            let activity_stop = Arc::clone(&stop_flag);
+            let activity_ctx = dispatch_ctx.clone();
+            let activity_task = parsed_task.clone();
+            forwarder_handles.push(std::thread::spawn(move || {
+                super::session_activity::watch_session_activity(
+                    &activity_harness,
+                    &subagent_approvals,
+                    &watched_processes,
+                    &activity_ctx,
+                    &activity_task,
+                    &activity_stop,
+                );
+            }));
+
             let elicit_stop = Arc::clone(&stop_flag);
             let elicit_ctx = dispatch_ctx.clone();
             forwarder_handles.push(std::thread::spawn(move || {
@@ -620,7 +637,7 @@ impl LiliaDesktopApp {
         let current_project = store.shell().active_project_id().get_untracked();
         let current_task = store.shell().active_task_id().get_untracked();
         let (project_id, task_id) = if current_task.is_empty() {
-            let (pid, tid, _) = self.create_bound_task(&current_project)?;
+            let (pid, tid) = self.create_bound_task(&current_project)?;
             (pid, tid)
         } else {
             (current_project, current_task)
@@ -1193,14 +1210,8 @@ impl LiliaDesktopApp {
             store.conversation().live().live_streams().set(streams);
             if let Ok(stats) = self.harness_read().global_usage_stats() {
                 let overview = crate::store::GlobalUsageOverview::from_harness(&stats);
-                if store
-                    .conversation()
-                    .timeline()
-                    .global_usage()
-                    .get_untracked()
-                    != overview
-                {
-                    store.conversation().timeline().global_usage().set(overview);
+                if store.settings().global_usage().get_untracked() != overview {
+                    store.settings().global_usage().set(overview);
                 }
             }
         }

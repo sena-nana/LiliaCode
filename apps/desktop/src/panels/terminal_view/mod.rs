@@ -27,13 +27,14 @@ use nana_ui::theme::{
 };
 use nana_ui::{ButtonKind, KeyInput, KeyState};
 
-use crate::messages::{DesktopMessage, ShellMsg, TerminalBrowserMsg};
+use crate::messages::{ConversationMsg, DesktopMessage, ShellMsg, TerminalBrowserMsg};
 use crate::panels::{
     PANEL_INSET_X, centered_empty_slot, compact_single_line_segmented, horizontal_scroll_strip,
     nowrap_text, panel_toolbar, surface_item_card,
 };
 use crate::store::{
-    PtyDetectedLinkRowStoreFields, PtyTabRowStoreFields, ShellStoreStoreFields,
+    AgentProcessRowStoreFields, ConversationStoreStoreFields, PtyDetectedLinkRowStoreFields,
+    PtyTabRowStoreFields, SessionStoreStoreFields, ShellStoreStoreFields,
     TerminalRecordRowStoreFields, TerminalStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields, WorkbenchTab,
 };

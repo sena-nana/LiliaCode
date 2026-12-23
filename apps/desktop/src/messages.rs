@@ -121,6 +121,7 @@ pub enum ShellMsg {
     RequestConfirm(PendingConfirmAction),
     ConfirmPendingAction,
     CancelPendingAction,
+    ToggleCommandPalette,
     CloseCommandPalette,
     MarkCommandPaletteClosed,
     CommandPaletteSearch(String),
@@ -183,7 +184,6 @@ pub enum ShellMsg {
         width: f32,
         height: f32,
     },
-    RefreshRelativeTimestamps,
     WindowFocusChanged(bool),
     // --- desktop-chat Wave 2 ShellMsg additions ---
     SetThemePreference(String),
@@ -230,6 +230,13 @@ pub enum ShellMsg {
         project_id: String,
     },
     OpenTaskInNewWindow(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubagentApprovalChoice {
+    Deny,
+    AllowOnce,
+    AllowForSession,
 }
 
 #[derive(Debug)]
@@ -369,6 +376,14 @@ pub enum ConversationMsg {
     },
     RemoveDurablePermissionRule(String),
     ApproveAllPending,
+    SessionActivitySynced(Box<crate::store::SessionActivity>),
+    SubagentApprovalsSynced(Vec<crate::store::SubagentApprovalRow>),
+    DecideSubagentApproval {
+        id: u64,
+        choice: SubagentApprovalChoice,
+    },
+    StopAgentProcess(String),
+    SetSessionCostLimit(Option<u64>),
     SetTaskPermissionMode(String),
     SetTaskModelOverride {
         provider_id: Option<String>,
@@ -526,6 +541,11 @@ impl ConversationMsg {
             | Self::SetTaskPermissionMode(_)
             | Self::SetTaskModelOverride { .. }
             | Self::SetTaskReasoningEffort(_)
+            | Self::SessionActivitySynced(_)
+            | Self::SubagentApprovalsSynced(_)
+            | Self::DecideSubagentApproval { .. }
+            | Self::StopAgentProcess(_)
+            | Self::SetSessionCostLimit(_)
             | Self::CopyMarkdownCode(_)
             | Self::OpenConversationSearch
             | Self::CloseConversationSearch
@@ -1317,6 +1337,10 @@ pub enum SettingsMsg {
         error: Option<String>,
     },
     ToggleDraftHookTestExecute(bool),
+    SetDraftHookKind(&'static str),
+    ToggleCommandIsolation(bool),
+    ToggleCommandIsolationNetwork(bool),
+    SaveCommandIsolationPaths,
     ImportClaudeSettingsHooks,
     SaveRemotePcName,
     SaveRemotePort,

@@ -786,6 +786,7 @@ fn post_tool_use_hook_injected_message_is_surfaced_in_tool_output() {
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Global,
+                ..Default::default()
             },
         )
         .expect("upsert hook");
@@ -1971,6 +1972,7 @@ fn post_tool_use_failure_hook_fires_on_tool_error_and_surfaces_injected_message(
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Global,
+                ..Default::default()
             },
         )
         .expect("upsert PostToolUseFailure hook");
@@ -2060,6 +2062,7 @@ fn scoped_hook_message_buffer_isolates_subagent_hooks_from_unrelated_ptc_runs() 
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Global,
+                ..Default::default()
             },
         )
         .expect("upsert PostToolUse hook");
@@ -2082,6 +2085,7 @@ fn scoped_hook_message_buffer_isolates_subagent_hooks_from_unrelated_ptc_runs() 
                 read_only: false,
                 inherit_conversation: false,
                 isolate_worktree: false,
+                ..Default::default()
             },
         )
         .expect("spawn subagent");
@@ -2148,6 +2152,7 @@ fn session_start_hook_injects_context_and_deny_blocks_session_creation() {
                     env: BTreeMap::new(),
                     cwd: None,
                     scope: HookScope::Global,
+                    ..Default::default()
                 },
             )
             .expect("upsert SessionStart hook");
@@ -2220,6 +2225,7 @@ fn session_start_hook_injects_context_and_deny_blocks_session_creation() {
                     env: BTreeMap::new(),
                     cwd: None,
                     scope: HookScope::Global,
+                    ..Default::default()
                 },
             )
             .expect("upsert SessionStart deny hook");
@@ -2281,6 +2287,7 @@ fn turn_end_hook_consumes_injected_messages_decision_and_reason() {
                     env: BTreeMap::new(),
                     cwd: None,
                     scope: HookScope::Global,
+                    ..Default::default()
                 },
             )
             .expect("upsert TurnEnd hook");
@@ -2345,6 +2352,7 @@ fn turn_end_hook_consumes_injected_messages_decision_and_reason() {
                     env: BTreeMap::new(),
                     cwd: None,
                     scope: HookScope::Global,
+                    ..Default::default()
                 },
             )
             .expect("upsert TurnEnd deny hook");
@@ -3955,6 +3963,7 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
                     env: BTreeMap::new(),
                     cwd: None,
                     scope: HookScope::Global,
+                    ..Default::default()
                 },
             )
             .expect("upsert hook");
@@ -4030,6 +4039,7 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Global,
+                ..Default::default()
             },
             &HookPayload {
                 event: HookEvent::Stop,
@@ -4351,6 +4361,7 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
             env: BTreeMap::new(),
             cwd: None,
             scope: HookScope::Global,
+            ..Default::default()
         },
     )
     .expect("add rewrite hook");
@@ -4414,6 +4425,7 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
             env: BTreeMap::new(),
             cwd: None,
             scope: HookScope::Global,
+            ..Default::default()
         },
     )
     .expect("add fail hook");
@@ -4444,6 +4456,7 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
             env: BTreeMap::new(),
             cwd: None,
             scope: HookScope::Global,
+            ..Default::default()
         },
     )
     .expect("replace with broken hook");
@@ -4488,6 +4501,7 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
             env: BTreeMap::new(),
             cwd: None,
             scope: HookScope::Global,
+            ..Default::default()
         },
     )
     .expect("add broken PermissionRequest hook");
@@ -4983,6 +4997,7 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Global,
+                ..Default::default()
             },
         )
         .expect("set empty hook");
@@ -5010,6 +5025,7 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Global,
+                ..Default::default()
             },
         )
         .expect("set mod-only hook");
@@ -5059,6 +5075,7 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
                 env: BTreeMap::new(),
                 cwd: None,
                 scope: HookScope::Global,
+                ..Default::default()
             },
         )
         .expect("set explicit allow hook");
@@ -5566,6 +5583,7 @@ fn subagent_shares_parent_static_system_prefix_and_places_role_in_user_prompt() 
                 read_only: true,
                 inherit_conversation: false,
                 isolate_worktree: false,
+                ..Default::default()
             },
         )
         .expect("spawn explorer subagent");
@@ -5950,6 +5968,7 @@ fn subagent_inherits_parent_task_provider_override_and_overlay() {
                 read_only: true,
                 inherit_conversation: false,
                 isolate_worktree: false,
+                ..Default::default()
             },
         )
         .expect("spawn child");
@@ -6153,6 +6172,7 @@ fn global_permission_model_and_effort_persist_and_bypass_allows_safe_shell_wrapp
                 custom_headers: Default::default(),
                 context_window_override: None,
                 model_limits: Default::default(),
+                ..Default::default()
             },
             None,
         )

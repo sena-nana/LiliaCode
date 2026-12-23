@@ -42,10 +42,10 @@ use crate::messages::{
 };
 use crate::store::{
     BrowserStoreStoreFields, ComposerAttachmentRow, ComposerStoreStoreFields,
-    ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, FilesStoreStoreFields,
-    LiveStreamStoreStoreFields, QueuedPromptItem, ShellStoreStoreFields, SubagentsStoreStoreFields,
-    TerminalStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    WorkbenchTab, WorkspaceLayoutPrefs, current_unix_ms, is_dock_pane_open_untracked,
+    ConversationStoreStoreFields, FilesStoreStoreFields, LiveStreamStoreStoreFields,
+    QueuedPromptItem, ShellStoreStoreFields, TerminalStoreStoreFields, ToolsStoreStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceLayoutPrefs, current_unix_ms,
+    is_dock_pane_open_untracked,
 };
 use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_tone_from_str};
 
@@ -344,7 +344,6 @@ pub(in crate::app) struct MediaAndBrowserRuntimeState {
 pub struct LiliaDesktopApp {
     harness: Arc<RwLock<LiliaHarnessRuntime>>,
     windows: HashMap<WindowId, WindowSession>,
-    next_task_seq: AtomicU64,
     next_window_seq: AtomicU64,
     next_browser_tab_seq: AtomicU64,
     next_selection_req_seq: AtomicU64,
@@ -353,6 +352,8 @@ pub struct LiliaDesktopApp {
     pending_window_initial_selection: HashMap<WindowId, (String, String)>,
     dedicated_task_windows: HashMap<String, WindowId>,
     remote_bridge: Arc<std::sync::Mutex<Option<RemoteBridgeServer>>>,
+    subagent_approvals: Arc<lilia_harness::SubagentApprovalQueue>,
+    watched_process_tasks: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     tray: Option<tray::SystemTray>,
     keep_awake_guard: Option<lilia_platform::power::KeepAwakeGuard>,
     persistence: persistence::AppPersistence,
@@ -378,7 +379,6 @@ pub struct LiliaDesktopApp {
 impl LiliaDesktopApp {
     pub fn from_harness(mut harness: LiliaHarnessRuntime) -> Result<Self, DesktopError> {
         let existing_tasks_list = harness.list_tasks()?;
-        let existing_tasks = existing_tasks_list.len() as u64;
         let valid_task_ids: HashSet<String> = existing_tasks_list
             .iter()
             .map(|t| t.id.as_str().to_owned())
@@ -447,6 +447,8 @@ impl LiliaDesktopApp {
         } else {
             None
         };
+        let subagent_approvals = Arc::new(lilia_harness::SubagentApprovalQueue::default());
+        harness.set_subagent_approval_broker(Some(subagent_approvals.clone()));
         harness.browser_set_allow_localhost(layout_prefs.browser_allow_localhost);
         let persistence = persistence::AppPersistence::new(home, layout_prefs, persisted_drafts);
         let harness = Arc::new(RwLock::new(harness));
@@ -479,7 +481,6 @@ impl LiliaDesktopApp {
         Ok(Self {
             harness,
             windows: HashMap::new(),
-            next_task_seq: AtomicU64::new(existing_tasks + 1),
             next_window_seq: AtomicU64::new(1),
             next_browser_tab_seq: AtomicU64::new(1),
             next_selection_req_seq: AtomicU64::new(1),
@@ -488,6 +489,8 @@ impl LiliaDesktopApp {
             pending_window_initial_selection: HashMap::new(),
             dedicated_task_windows: HashMap::new(),
             remote_bridge: Arc::new(std::sync::Mutex::new(remote_bridge)),
+            subagent_approvals,
+            watched_process_tasks: Arc::default(),
             tray: None,
             keep_awake_guard: None,
             persistence,
@@ -573,6 +576,11 @@ impl LiliaDesktopApp {
 
     pub(crate) fn compiled_theme(&self) -> Arc<CompiledTheme> {
         crate::theme::compile_lilia_theme(self.ui.appearance, self.ui.appearance_settings)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subagent_approval_queue(&self) -> Arc<lilia_harness::SubagentApprovalQueue> {
+        Arc::clone(&self.subagent_approvals)
     }
 
     #[cfg(test)]
@@ -1951,27 +1959,6 @@ fn has_bound_workspace(project: &Project) -> bool {
             .is_some_and(|path| !path.trim().is_empty())
 }
 
-fn has_blocking_modal_open(store: Store<WorkbenchStore>) -> bool {
-    let shell = store.shell();
-    let conv = store.conversation();
-    shell.confirm_open().get_untracked()
-        || shell.workspace_settings_open().get_untracked()
-        || shell.command_palette_open().get_untracked()
-        || store
-            .tools()
-            .browser()
-            .browser_image_preview_open()
-            .get_untracked()
-        || conv.overlays().markdown_lightbox_open().get_untracked()
-        || conv.overlays().artifact_preview_open().get_untracked()
-        || conv.overlays().checkpoint_restore_open().get_untracked()
-        || store
-            .tools()
-            .subagents()
-            .subagent_worktree_diff_open()
-            .get_untracked()
-}
-
 impl ApplicationState for LiliaDesktopApp {
     type Message = DesktopMessage;
     type Error = DesktopError;
@@ -2009,6 +1996,7 @@ impl ApplicationState for LiliaDesktopApp {
             let terminal_service = self.harness_read().terminal_service();
             terminal_service.set_wakeup_sink(None);
             terminal_service.close_all();
+            self.harness_read().agent_processes().stop_all();
             self.harness_read().shutdown_browser();
             self.harness_read()
                 .lsp_manager()
@@ -2221,7 +2209,7 @@ impl ApplicationState for LiliaDesktopApp {
                 };
                 let shell_store = session.store.shell();
                 let conv = session.store.conversation();
-                let modal_blocking = has_blocking_modal_open(session.store);
+                let modal_blocking = crate::store::active_modal_untracked(session.store).is_some();
                 if shell_store.active_tab().get_untracked().is_full_page() || modal_blocking {
                     if conv.composer().file_drag_hovering().get_untracked() {
                         conv.composer().file_drag_hovering().set(false);
@@ -2335,7 +2323,8 @@ impl ApplicationState for LiliaDesktopApp {
                     let active_tab = shell.active_tab().get_untracked();
                     let terminal_visible = !active_tab.is_full_page()
                         && is_dock_pane_open_untracked(session.store, WorkbenchTab::Terminal);
-                    let modal_blocking = has_blocking_modal_open(session.store);
+                    let modal_blocking =
+                        crate::store::active_modal_untracked(session.store).is_some();
                     terminal_visible
                         && !modal_blocking
                         && input.pointer_hit.is_some_and(|hit| {

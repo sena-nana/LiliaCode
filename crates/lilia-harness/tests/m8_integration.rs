@@ -1304,6 +1304,7 @@ fn m8_ecosystem_plugins_wire_mcp_web_skills_and_hooks_end_to_end() {
         env: Default::default(),
         cwd: None,
         scope: HookScope::Global,
+        ..Default::default()
     };
     runtime
         .upsert_hook(HookScope::Global, hook)
@@ -1531,6 +1532,7 @@ fn m8_pre_and_post_tool_use_hooks_intercept_normal_tool_calls() {
         env: Default::default(),
         cwd: None,
         scope: HookScope::Global,
+        ..Default::default()
     };
     runtime
         .upsert_hook(HookScope::Global, pre_hook)
@@ -1560,6 +1562,7 @@ fn m8_pre_and_post_tool_use_hooks_intercept_normal_tool_calls() {
         env: Default::default(),
         cwd: Some(home.path().to_path_buf()),
         scope: HookScope::Global,
+        ..Default::default()
     };
     runtime
         .upsert_hook(HookScope::Global, post_hook)

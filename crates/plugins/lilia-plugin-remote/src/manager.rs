@@ -19,6 +19,7 @@ use crate::store::{
     PersistedRemoteState, RemoteStore, RevokedDeviceRecord, compute_hmac_sha256_hex,
     constant_time_eq, decode_hex, hash_sha256_hex,
 };
+use crate::tls::BridgeTlsIdentity;
 
 const MAX_RECENT_EVENTS: usize = 256;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -63,6 +64,9 @@ pub struct RemoteControlManager {
     event_tx: broadcast::Sender<RemoteBridgeEvent>,
     revocation_tx: broadcast::Sender<String>,
     configured_port_tx: watch::Sender<u16>,
+    /// PC name to announce on the LAN, or `None` while the host is disabled.
+    announced_name_tx: watch::Sender<Option<String>>,
+    tls_identity: Mutex<Option<Arc<BridgeTlsIdentity>>>,
 }
 
 impl RemoteControlManager {
@@ -85,6 +89,7 @@ impl RemoteControlManager {
             persisted.configured_port
         };
         let (configured_port_tx, _) = watch::channel(initial_port);
+        let (announced_name_tx, _) = watch::channel(announced_name(&persisted));
         Ok(Self {
             store,
             state: Mutex::new(RuntimeState {
@@ -102,12 +107,43 @@ impl RemoteControlManager {
             event_tx,
             revocation_tx,
             configured_port_tx,
+            announced_name_tx,
+            tls_identity: Mutex::new(None),
         })
     }
 
     /// Returns the path to the persisted `state.json` file.
     pub fn state_path(&self) -> &Path {
         self.store.state_path()
+    }
+
+    /// Returns the bridge TLS identity, creating and persisting it on first use.
+    ///
+    /// Once loaded, pairing links for `https` bridge URLs carry its fingerprint.
+    pub(crate) fn tls_identity(&self) -> Result<Arc<BridgeTlsIdentity>, RemoteError> {
+        let mut slot = self
+            .tls_identity
+            .lock()
+            .map_err(|_| RemoteError::internal("bridge TLS identity lock poisoned"))?;
+        if let Some(identity) = slot.as_ref() {
+            return Ok(Arc::clone(identity));
+        }
+        let identity = Arc::new(BridgeTlsIdentity::load_or_create(self.store.remote_dir())?);
+        *slot = Some(Arc::clone(&identity));
+        Ok(identity)
+    }
+
+    /// Returns `true` when devices paired before TLS existed may keep using plaintext HTTP.
+    pub fn allows_plaintext_lan(&self) -> bool {
+        self.state
+            .lock()
+            .map(|guard| guard.persisted.allow_plaintext_lan.unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    /// Subscribes to the PC name to announce on the LAN (`None` while the host is disabled).
+    pub(crate) fn subscribe_announced_name(&self) -> watch::Receiver<Option<String>> {
+        self.announced_name_tx.subscribe()
     }
 
     /// Overrides the HMAC timestamp replay window (defaults to [`DEFAULT_REPLAY_WINDOW_MS`]).
@@ -117,7 +153,7 @@ impl RemoteControlManager {
     }
 
     /// Returns `true` when requests to `/dispatch` and `/events` must include a valid
-    /// `X-Lilia-Signature` HMAC-SHA256 signature (defaults to `false`).
+    /// `X-Lilia-Signature` HMAC-SHA256 signature (defaults to `true` for new installs).
     pub fn require_hmac(&self) -> bool {
         self.state
             .lock()
@@ -327,6 +363,8 @@ impl RemoteControlManager {
                 guard.active_pairing = None;
             }
             self.store.save(&guard.persisted)?;
+            self.announced_name_tx
+                .send_replace(announced_name(&guard.persisted));
             self.reconcile_keep_awake_locked(&mut guard)?;
             expire_stale_pairing(&mut guard, now_unix_ms());
             build_status(&guard)
@@ -364,9 +402,12 @@ impl RemoteControlManager {
                 &ticket.endpoint_id,
                 &ticket.pc_name,
                 &ticket.bridge_url,
+                ticket.certificate_fingerprint.as_deref(),
             )?;
         }
         self.store.save(&guard.persisted)?;
+        self.announced_name_tx
+            .send_replace(announced_name(&guard.persisted));
         expire_stale_pairing(&mut guard, now_unix_ms());
         Ok(build_status(&guard))
     }
@@ -403,6 +444,15 @@ impl RemoteControlManager {
     /// Starts an ephemeral in-memory pairing session (`remote_control_start_pairing`).
     pub fn start_pairing(&self, bridge_url: &str) -> Result<ActivePairingView, RemoteError> {
         let normalized_bridge = validate_bridge_url(bridge_url)?;
+        let certificate_fingerprint = if normalized_bridge.starts_with("https://") {
+            self.tls_identity
+                .lock()
+                .map_err(|_| RemoteError::internal("bridge TLS identity lock poisoned"))?
+                .as_ref()
+                .map(|identity| identity.fingerprint().to_owned())
+        } else {
+            None
+        };
 
         let mut guard = self
             .state
@@ -425,6 +475,7 @@ impl RemoteControlManager {
             &endpoint_id,
             &pc_name,
             &normalized_bridge,
+            certificate_fingerprint.as_deref(),
         )?;
         let expires_at_unix_ms = now_unix_ms().saturating_add(DEFAULT_PAIRING_TTL_MS);
 
@@ -434,6 +485,7 @@ impl RemoteControlManager {
             endpoint_id,
             pc_name,
             bridge_url: normalized_bridge,
+            certificate_fingerprint,
             pairing_uri,
             expires_at_unix_ms,
         };
@@ -977,6 +1029,10 @@ fn expire_stale_pairing(state: &mut RuntimeState, now: u64) {
     {
         state.active_pairing = None;
     }
+}
+
+fn announced_name(state: &PersistedRemoteState) -> Option<String> {
+    state.host_enabled.then(|| state.pc_name.clone())
 }
 
 fn build_status(state: &RuntimeState) -> RemoteControlStatus {

@@ -1,0 +1,811 @@
+//! Shared request pipeline in front of every provider adapter: denial reasons, intra-turn context
+//! budget, tool media, cost limits and provider fallback.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::UNIX_EPOCH;
+
+use lilia_plugin_browser::BrowserSessionManager;
+use lilia_plugin_workspace::WorkspaceResolver;
+use lilia_storage::SqliteProductStore;
+use mutsuki_agent_adapter_api::{
+    MAX_INLINE_MEDIA_BYTES, ModelAdapterFuture, ModelProtocolAdapter, ModelStreamFuture,
+    ModelStreamSink,
+};
+use mutsuki_agent_contracts::{
+    AgentContentPart, AgentError, AgentMessage, AgentRole, AgentUsage, ModelGenerateRequest,
+    ModelGenerateResult, ModelProtocolAdapterDescriptor, ModelStreamEvent, ProtocolError,
+    ProtocolErrorClass, ProviderInstanceDescriptor,
+};
+use mutsuki_runtime_contracts::{
+    ResourceAccess, ResourceId, ResourceLifetime, ResourceRef, ResourceSealState, ResourceSemantic,
+};
+use serde_json::{Value, json};
+
+use crate::compact::{
+    ContextBudgetPlan, estimate_messages_tokens, estimate_prompt_overhead_tokens,
+    micro_compact_request_messages,
+};
+use crate::engine::{
+    StepContextAnchor, TaskLiveStreamHub, TaskModelSettingsRegistry, opencode_session_header_value,
+    resolve_limits_and_protocol_from_maps, resolve_task_id_for_session,
+};
+use crate::pricing::{
+    estimate_usage_cost_usd_for_protocol, input_tokens_exclude_cache_for_protocol,
+    model_accepts_images,
+};
+use crate::provider_config::LiliaModelLimits;
+
+const MAX_FALLBACK_HOPS: usize = 3;
+const MAX_REQUEST_MEDIA: usize = 4;
+const MAX_PDF_TEXT_CHARS: usize = 60_000;
+const PDF_TEXT_CACHE_ENTRIES: usize = 8;
+const COST_LIMIT_ERROR_CODE: &str = "agent.budget.cost_limit_reached";
+
+/// A registered provider as the middleware dispatches to it.
+#[derive(Clone)]
+struct ProviderRoute {
+    descriptor: ProviderInstanceDescriptor,
+    adapter: Arc<dyn ModelProtocolAdapter>,
+    model: String,
+    inject_opencode_session: bool,
+}
+
+#[derive(Default)]
+struct ProviderRoutes {
+    routes: BTreeMap<String, ProviderRoute>,
+    fallbacks: BTreeMap<String, String>,
+}
+
+/// Accumulated spend per task, including subagents and failed-over requests.
+#[derive(Default)]
+pub(crate) struct CostLedger {
+    spent_usd: Mutex<HashMap<String, f64>>,
+    run_limits: Mutex<HashMap<String, RunLimit>>,
+}
+
+#[derive(Clone, Copy)]
+struct RunLimit {
+    limit_usd: f64,
+    ceiling_usd: f64,
+}
+
+/// Lifts the run limit it stands for when dropped.
+pub(crate) struct RunLimitGuard {
+    ledger: Arc<CostLedger>,
+    task_id: String,
+}
+
+impl Drop for RunLimitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.ledger.run_limits.lock() {
+            guard.remove(&self.task_id);
+        }
+    }
+}
+
+impl CostLedger {
+    /// Loads the persisted total the first time a task is seen in this process.
+    pub(crate) fn seed(&self, task_id: &str, total_usd: impl FnOnce() -> f64) {
+        if self
+            .spent_usd
+            .lock()
+            .is_ok_and(|guard| guard.contains_key(task_id))
+        {
+            return;
+        }
+        let total = total_usd();
+        if let Ok(mut guard) = self.spent_usd.lock() {
+            guard.entry(task_id.to_owned()).or_insert(total);
+        }
+    }
+
+    pub(crate) fn spent(&self, task_id: &str) -> f64 {
+        self.spent_usd
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(task_id).copied())
+            .unwrap_or(0.0)
+    }
+
+    /// Caps what `task_id` may spend from now on, until the guard drops.
+    pub(crate) fn limit_run(self: &Arc<Self>, task_id: &str, limit_usd: f64) -> RunLimitGuard {
+        let ceiling_usd = self.spent(task_id) + limit_usd;
+        if let Ok(mut guard) = self.run_limits.lock() {
+            guard.insert(
+                task_id.to_owned(),
+                RunLimit {
+                    limit_usd,
+                    ceiling_usd,
+                },
+            );
+        }
+        RunLimitGuard {
+            ledger: Arc::clone(self),
+            task_id: task_id.to_owned(),
+        }
+    }
+
+    fn reached_run_limit(&self, task_id: &str) -> Option<f64> {
+        let limit = *self.run_limits.lock().ok()?.get(task_id)?;
+        (self.spent(task_id) >= limit.ceiling_usd).then_some(limit.limit_usd)
+    }
+
+    fn add(&self, task_id: &str, usd: f64) {
+        if let Ok(mut guard) = self.spent_usd.lock() {
+            *guard.entry(task_id.to_owned()).or_insert(0.0) += usd;
+        }
+    }
+}
+
+type PdfCacheKey = (PathBuf, u128, u64);
+
+/// Resolves the images and PDFs that tool results refer to.
+pub(crate) struct ToolMediaSources {
+    browser: Arc<BrowserSessionManager>,
+    workspace: Option<Arc<dyn WorkspaceResolver>>,
+    pdf_texts: Mutex<VecDeque<(PdfCacheKey, Arc<str>)>>,
+}
+
+impl ToolMediaSources {
+    pub(crate) fn new(
+        browser: Arc<BrowserSessionManager>,
+        workspace: Option<Arc<dyn WorkspaceResolver>>,
+    ) -> Self {
+        Self {
+            browser,
+            workspace,
+            pdf_texts: Mutex::default(),
+        }
+    }
+
+    /// Appends the most recent tool media as user content right after its tool-result block, since
+    /// tool messages themselves are text-only on every supported protocol.
+    fn attach(
+        &self,
+        session_id: Option<&str>,
+        accepts_images: bool,
+        messages: &mut Vec<AgentMessage>,
+    ) {
+        let mut insertions: Vec<(usize, Vec<AgentContentPart>)> = Vec::new();
+        let mut remaining = MAX_REQUEST_MEDIA;
+        let mut block_end = messages.len();
+        for index in (0..messages.len()).rev() {
+            if remaining == 0 {
+                break;
+            }
+            if messages[index].role != AgentRole::Tool {
+                block_end = index;
+                continue;
+            }
+            let Some(parts) = self.media_parts(
+                session_id,
+                accepts_images,
+                &messages[..index],
+                &messages[index],
+            ) else {
+                continue;
+            };
+            remaining -= 1;
+            match insertions.last_mut() {
+                Some((at, existing)) if *at == block_end => {
+                    existing.splice(0..0, parts);
+                }
+                _ => insertions.push((block_end, parts)),
+            }
+        }
+        for (at, parts) in insertions {
+            let mut message = AgentMessage::user("");
+            message.parts = parts;
+            messages.insert(at, message);
+        }
+    }
+
+    fn media_parts(
+        &self,
+        session_id: Option<&str>,
+        accepts_images: bool,
+        earlier: &[AgentMessage],
+        message: &AgentMessage,
+    ) -> Option<Vec<AgentContentPart>> {
+        let tool = message.name.as_deref()?;
+        let from_browser = tool.starts_with("browser.");
+        if !from_browser && tool != "workspace.read_file" {
+            return None;
+        }
+        let output: Value = serde_json::from_str(&message.content).ok()?;
+        if from_browser {
+            if !accepts_images {
+                return None;
+            }
+            let reference = output.pointer("/page/screenshot_artifact")?.as_str()?;
+            // Later page states keep naming the last screenshot; only its first mention is new.
+            let already_shown = earlier.iter().any(|message| {
+                message.role == AgentRole::Tool && message.content.contains(reference)
+            });
+            if already_shown {
+                return None;
+            }
+            let path = self
+                .browser
+                .artifacts()
+                .resolve_screenshot_path(reference)
+                .ok()?;
+            return Some(vec![
+                text_part("Browser screenshot:".into()),
+                image_part(&path, "image/png")?,
+            ]);
+        }
+        if output.get("is_binary").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        let relative = output.get("path")?.as_str()?;
+        let mime_type = output.get("mime_type")?.as_str()?;
+        let path = self
+            .workspace
+            .as_ref()?
+            .resolve_workspace(session_id)
+            .ok()?
+            .resolve_existing(relative)
+            .ok()?;
+        match output.get("file_kind")?.as_str()? {
+            "image" if accepts_images => Some(vec![
+                text_part(format!("Contents of `{relative}`:")),
+                image_part(&path, mime_type)?,
+            ]),
+            "pdf" => {
+                let text = self.pdf_text(&path)?;
+                Some(vec![text_part(format!(
+                    "Text extracted from `{relative}`:\n{text}"
+                ))])
+            }
+            _ => None,
+        }
+    }
+
+    fn pdf_text(&self, path: &Path) -> Option<Arc<str>> {
+        let metadata = std::fs::metadata(path).ok()?;
+        if metadata.len() > MAX_INLINE_MEDIA_BYTES as u64 {
+            return None;
+        }
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |age| age.as_nanos());
+        let key = (path.to_owned(), modified, metadata.len());
+        if let Ok(cache) = self.pdf_texts.lock()
+            && let Some((_, text)) = cache.iter().find(|(cached, _)| *cached == key)
+        {
+            return Some(Arc::clone(text));
+        }
+        let (_, extracted) = lilia_plugin_web::extract_pdf_text(&std::fs::read(path).ok()?);
+        let extracted = extracted.trim();
+        let mut text: String = extracted.chars().take(MAX_PDF_TEXT_CHARS).collect();
+        if text.is_empty() {
+            text.push_str("[This PDF has no extractable text.]");
+        } else if text.len() < extracted.len() {
+            text.push_str("\n[Text truncated.]");
+        }
+        let text: Arc<str> = text.into();
+        if let Ok(mut cache) = self.pdf_texts.lock() {
+            if cache.len() >= PDF_TEXT_CACHE_ENTRIES {
+                cache.pop_front();
+            }
+            cache.push_back((key, Arc::clone(&text)));
+        }
+        Some(text)
+    }
+}
+
+fn text_part(text: String) -> AgentContentPart {
+    AgentContentPart::Text { text }
+}
+
+fn image_part(path: &Path, mime_type: &str) -> Option<AgentContentPart> {
+    let size = std::fs::metadata(path).ok()?.len();
+    if size == 0 || size > MAX_INLINE_MEDIA_BYTES as u64 {
+        return None;
+    }
+    let slot = path.to_string_lossy().into_owned();
+    let kind = String::from("tool.image");
+    Some(AgentContentPart::Image {
+        resource: ResourceRef {
+            ref_id: format!("tool-media:{slot}").into(),
+            resource_id: ResourceId {
+                kind_id: kind.clone(),
+                slot_id: slot.clone(),
+                generation: 1,
+                version: 1,
+            },
+            semantic: ResourceSemantic::FrozenValue,
+            provider_id: String::from("lilia.harness.tool-media"),
+            resource_kind: kind,
+            schema: mime_type.to_owned(),
+            version: 1,
+            generation: 1,
+            access: ResourceAccess::MmapFile {
+                path: slot,
+                offset: 0,
+                len: size,
+                readonly: true,
+            },
+            size_hint: Some(size),
+            content_hash: None,
+            lifetime: ResourceLifetime::Persistent,
+            lease: None,
+            seal_state: ResourceSealState::Sealed,
+        },
+        mime_type: mime_type.to_owned(),
+        width: None,
+        height: None,
+        size_bytes: Some(size),
+        provenance: Some(String::from("tool")),
+    })
+}
+
+#[derive(Clone)]
+pub(crate) struct AdapterMiddlewareContext {
+    pub(crate) denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
+    pub(crate) session_context_anchors: Arc<Mutex<HashMap<String, StepContextAnchor>>>,
+    pub(crate) provider_protocols: Arc<Mutex<BTreeMap<String, String>>>,
+    pub(crate) provider_context_windows: Arc<Mutex<BTreeMap<String, u64>>>,
+    pub(crate) provider_model_limits:
+        Arc<Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>>,
+    pub(crate) task_overrides: Arc<TaskModelSettingsRegistry>,
+    pub(crate) product_store: Option<Arc<SqliteProductStore>>,
+    pub(crate) subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
+    pub(crate) stream_hub: Arc<TaskLiveStreamHub>,
+    pub(crate) cost_ledger: Arc<CostLedger>,
+    pub(crate) tool_media: Arc<ToolMediaSources>,
+    routes: Arc<RwLock<ProviderRoutes>>,
+}
+
+impl AdapterMiddlewareContext {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
+        session_context_anchors: Arc<Mutex<HashMap<String, StepContextAnchor>>>,
+        provider_protocols: Arc<Mutex<BTreeMap<String, String>>>,
+        provider_context_windows: Arc<Mutex<BTreeMap<String, u64>>>,
+        provider_model_limits: Arc<Mutex<BTreeMap<String, BTreeMap<String, LiliaModelLimits>>>>,
+        task_overrides: Arc<TaskModelSettingsRegistry>,
+        product_store: Option<Arc<SqliteProductStore>>,
+        subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
+        stream_hub: Arc<TaskLiveStreamHub>,
+        tool_media: ToolMediaSources,
+    ) -> Self {
+        Self {
+            denial_reasons,
+            session_context_anchors,
+            provider_protocols,
+            provider_context_windows,
+            provider_model_limits,
+            task_overrides,
+            product_store,
+            subagent_parent_sessions,
+            stream_hub,
+            cost_ledger: Arc::default(),
+            tool_media: Arc::new(tool_media),
+            routes: Arc::default(),
+        }
+    }
+
+    /// Registers `adapter` as a fallback target and returns it wrapped in the request pipeline.
+    pub(crate) fn wrap_provider(
+        &self,
+        descriptor: &ProviderInstanceDescriptor,
+        model: &str,
+        adapter: Arc<dyn ModelProtocolAdapter>,
+        inject_opencode_session: bool,
+    ) -> Arc<dyn ModelProtocolAdapter> {
+        let route = ProviderRoute {
+            descriptor: descriptor.clone(),
+            adapter: Arc::clone(&adapter),
+            model: model.to_owned(),
+            inject_opencode_session,
+        };
+        if let Ok(mut guard) = self.routes.write() {
+            guard.routes.insert(descriptor.provider_id.clone(), route);
+        }
+        Arc::new(MiddlewareAdapter {
+            inner: adapter,
+            context: self.clone(),
+            inject_opencode_session,
+        })
+    }
+
+    pub(crate) fn remove_provider(&self, provider_id: &str) {
+        if let Ok(mut guard) = self.routes.write() {
+            guard.routes.remove(provider_id);
+            guard.fallbacks.remove(provider_id);
+        }
+    }
+
+    pub(crate) fn set_fallback(&self, provider_id: &str, fallback: Option<&str>) {
+        if let Ok(mut guard) = self.routes.write() {
+            match fallback.map(str::trim).filter(|id| !id.is_empty()) {
+                Some(id) => guard
+                    .fallbacks
+                    .insert(provider_id.to_owned(), id.to_owned()),
+                None => guard.fallbacks.remove(provider_id),
+            };
+        }
+    }
+
+    fn fallback_route(&self, provider_id: &str, tried: &[String]) -> Option<ProviderRoute> {
+        let guard = self.routes.read().ok()?;
+        let next = guard.fallbacks.get(provider_id)?;
+        if tried.iter().any(|id| id == next) {
+            return None;
+        }
+        guard.routes.get(next).cloned()
+    }
+
+    fn protocol_of(&self, provider_id: &str) -> Option<String> {
+        self.provider_protocols
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(provider_id.trim()).cloned())
+    }
+
+    fn task_for_session(&self, session_id: Option<&str>) -> Option<String> {
+        resolve_task_id_for_session(
+            self.product_store.as_deref(),
+            self.subagent_parent_sessions.as_ref(),
+            session_id?,
+        )
+        .map(|id| id.as_str().to_owned())
+    }
+
+    fn check_cost_limit(&self, task_id: Option<&str>) -> Result<(), ProtocolError> {
+        let Some(task_id) = task_id else {
+            return Ok(());
+        };
+        let message = if let Some(limit) = self.cost_ledger.reached_run_limit(task_id) {
+            format!("已达到本次运行的费用上限 ${limit:.2}")
+        } else if let Some(limit) = self
+            .task_overrides
+            .cost_limit_usd(task_id)
+            .filter(|limit| self.cost_ledger.spent(task_id) >= *limit)
+        {
+            format!("已达到本会话的费用上限 ${limit:.2}")
+        } else {
+            return Ok(());
+        };
+        Err(ProtocolError {
+            code: COST_LIMIT_ERROR_CODE.into(),
+            class: ProtocolErrorClass::NonRetryable,
+            message,
+            retry_after_ms: None,
+        })
+    }
+
+    fn apply_denial_reasons(&self, request: &mut ModelGenerateRequest) {
+        let Some(session_id) = request.request.session_id.as_deref() else {
+            return;
+        };
+        let Ok(guard) = self.denial_reasons.lock() else {
+            return;
+        };
+        if guard.is_empty() {
+            return;
+        }
+        for msg in &mut request.request.messages {
+            if msg.role != AgentRole::Tool {
+                continue;
+            }
+            let call_id = msg
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.get("call_id").or_else(|| meta.get("tool_call_id")))
+                .and_then(Value::as_str);
+            let Some(reason) =
+                call_id.and_then(|cid| guard.get(&(session_id.to_owned(), cid.to_owned())))
+            else {
+                continue;
+            };
+            let trimmed = reason.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let tool_label = msg.name.as_deref().unwrap_or("tool");
+            let enriched = format!("tool execution denied by user for `{tool_label}`: {trimmed}");
+            let error = AgentError::new("agent.approval.denied", enriched.clone());
+            msg.content = serde_json::to_string(&error).unwrap_or_else(|_| enriched.clone());
+            if let Some(meta) = msg.metadata.as_mut()
+                && let Some(err_obj) = meta.get_mut("error").and_then(Value::as_object_mut)
+            {
+                err_obj.insert("message".into(), Value::String(enriched));
+            }
+        }
+    }
+
+    fn apply_context_budget(&self, provider_id: &str, request: &mut ModelGenerateRequest) {
+        let Some(session_id) = tracked_session(request) else {
+            return;
+        };
+        let (limits, _) = resolve_limits_and_protocol_from_maps(
+            &self.provider_protocols,
+            &self.provider_context_windows,
+            &self.provider_model_limits,
+            Some(provider_id),
+            Some(&request.request.model),
+        );
+        let plan = ContextBudgetPlan::for_limits(limits.context_window, limits.max_output_tokens);
+        let tool_tokens = estimate_prompt_overhead_tokens(&[], &request.request.tools);
+        let mut current =
+            estimate_messages_tokens(&request.request.messages).saturating_add(tool_tokens);
+        let anchor = self
+            .session_context_anchors
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&session_id).copied());
+        if let Some(anchor) = anchor
+            && anchor.session_message_count.is_none()
+            && anchor.model_message_count <= request.request.messages.len()
+        {
+            let delta =
+                estimate_messages_tokens(&request.request.messages[anchor.model_message_count..]);
+            current = current.max(anchor.input_tokens.saturating_add(delta));
+        }
+        if current > plan.intra_turn_guard_threshold {
+            micro_compact_request_messages(
+                &mut request.request.messages,
+                current,
+                plan.intra_turn_guard_threshold,
+                2,
+            );
+        }
+    }
+
+    /// Dispatches one attempt; the returned flag tells whether output already reached the sink.
+    async fn attempt(
+        &self,
+        route: &ProviderRoute,
+        mut request: ModelGenerateRequest,
+        task_id: Option<&str>,
+        sink: Option<ModelStreamSink>,
+    ) -> (Result<ModelGenerateResult, ProtocolError>, bool) {
+        let mut provider = route.descriptor.clone();
+        let provider_id = provider.provider_id.clone();
+        let protocol = self.protocol_of(&provider_id);
+        self.apply_denial_reasons(&mut request);
+        self.apply_context_budget(&provider_id, &mut request);
+        let tracked = tracked_session(&request);
+        let message_count = request.request.messages.len();
+        let model = request.request.model.clone();
+        self.tool_media.attach(
+            request.request.session_id.as_deref(),
+            model_accepts_images(&model),
+            &mut request.request.messages,
+        );
+        if protocol.as_deref() == Some("openai.responses")
+            && let Some(Value::String(effort)) = &request.reasoning
+        {
+            request.reasoning = Some(json!({ "effort": effort }));
+        }
+        if route.inject_opencode_session
+            && !provider
+                .headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("x-opencode-session"))
+        {
+            let value =
+                opencode_session_header_value(request.request.session_id.as_deref(), &provider_id);
+            provider.headers.insert("x-opencode-session".into(), value);
+        }
+
+        let emitted = Arc::new(AtomicBool::new(false));
+        let result = match sink {
+            None => route.adapter.generate(provider, request).await,
+            Some(sink) => {
+                let flag = Arc::clone(&emitted);
+                let tracking: ModelStreamSink = Arc::new(move |event| {
+                    flag.store(true, Ordering::Relaxed);
+                    sink(event);
+                });
+                route
+                    .adapter
+                    .stream_with_sink(provider, request, tracking)
+                    .await
+            }
+        };
+        if let Ok(out) = &result {
+            if let Some(session_id) = tracked {
+                self.record_anchor(
+                    &session_id,
+                    protocol.as_deref(),
+                    &model,
+                    message_count,
+                    &out.usage,
+                );
+            }
+            if let Some(task_id) = task_id {
+                let cost = estimate_usage_cost_usd_for_protocol(
+                    protocol.as_deref(),
+                    Some(&model),
+                    &out.usage,
+                );
+                self.cost_ledger.add(task_id, cost);
+            }
+        }
+        (result, emitted.load(Ordering::Relaxed))
+    }
+
+    fn record_anchor(
+        &self,
+        session_id: &str,
+        protocol: Option<&str>,
+        model: &str,
+        message_count: usize,
+        usage: &AgentUsage,
+    ) {
+        let input_tokens = if input_tokens_exclude_cache_for_protocol(protocol, Some(model), usage)
+        {
+            usage
+                .input_tokens
+                .saturating_add(usage.cache_read_tokens)
+                .saturating_add(usage.cache_creation_tokens)
+        } else {
+            usage.input_tokens
+        };
+        if input_tokens == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.session_context_anchors.lock() {
+            guard.insert(
+                session_id.to_owned(),
+                StepContextAnchor {
+                    input_tokens,
+                    model_message_count: message_count,
+                    session_message_count: None,
+                },
+            );
+        }
+    }
+
+    async fn run(
+        self,
+        mut route: ProviderRoute,
+        mut request: ModelGenerateRequest,
+        sink: Option<ModelStreamSink>,
+    ) -> Result<ModelGenerateResult, ProtocolError> {
+        let task_id = self.task_for_session(request.request.session_id.as_deref());
+        let mut tried = Vec::new();
+        loop {
+            self.check_cost_limit(task_id.as_deref())?;
+            let (result, emitted) = self
+                .attempt(&route, request.clone(), task_id.as_deref(), sink.clone())
+                .await;
+            let error = match result {
+                Ok(out) => return Ok(out),
+                Err(error) => error,
+            };
+            if emitted || !allows_fallback(&error) || tried.len() >= MAX_FALLBACK_HOPS {
+                return Err(error);
+            }
+            tried.push(route.descriptor.provider_id.clone());
+            let Some(next) = self.fallback_route(&route.descriptor.provider_id, &tried) else {
+                return Err(error);
+            };
+            request.request.model.clone_from(&next.model);
+            request.request.provider_hint = Some(next.descriptor.provider_id.clone());
+            let (limits, _) = resolve_limits_and_protocol_from_maps(
+                &self.provider_protocols,
+                &self.provider_context_windows,
+                &self.provider_model_limits,
+                Some(&next.descriptor.provider_id),
+                Some(&next.model),
+            );
+            request.request.max_output_tokens = request
+                .request
+                .max_output_tokens
+                .map(|requested| requested.min(limits.max_output_tokens));
+            if let Some(task_id) = task_id.as_deref() {
+                self.stream_hub
+                    .push_status_note(task_id, format!("当前模型暂不可用，已改用 {}", next.model));
+            }
+            route = next;
+        }
+    }
+}
+
+/// Session whose context usage should be tracked; compaction requests are excluded.
+fn tracked_session(request: &ModelGenerateRequest) -> Option<String> {
+    let is_compaction = request
+        .request
+        .metadata
+        .as_ref()
+        .is_some_and(|meta| meta.get("context_compaction").is_some());
+    request
+        .request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !is_compaction)
+        .map(str::to_owned)
+}
+
+/// Provider-side failures are worth another provider; a request the provider rejects as malformed
+/// or cancelled is not.
+fn allows_fallback(error: &ProtocolError) -> bool {
+    match error.class {
+        ProtocolErrorClass::Retryable
+        | ProtocolErrorClass::Authentication
+        | ProtocolErrorClass::RateLimited
+        | ProtocolErrorClass::Timeout
+        | ProtocolErrorClass::Protocol => true,
+        ProtocolErrorClass::NonRetryable => ["HTTP 402", "HTTP 404"]
+            .iter()
+            .any(|status| error.message.contains(status)),
+        ProtocolErrorClass::Cancelled => false,
+    }
+}
+
+struct MiddlewareAdapter {
+    inner: Arc<dyn ModelProtocolAdapter>,
+    context: AdapterMiddlewareContext,
+    inject_opencode_session: bool,
+}
+
+impl MiddlewareAdapter {
+    fn run(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+        sink: Option<ModelStreamSink>,
+    ) -> ModelAdapterFuture {
+        let route = ProviderRoute {
+            descriptor: provider,
+            adapter: Arc::clone(&self.inner),
+            model: request.request.model.clone(),
+            inject_opencode_session: self.inject_opencode_session,
+        };
+        Box::pin(self.context.clone().run(route, request, sink))
+    }
+}
+
+impl ModelProtocolAdapter for MiddlewareAdapter {
+    fn descriptor(&self) -> &ModelProtocolAdapterDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn generate(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+    ) -> ModelAdapterFuture {
+        self.run(provider, request, None)
+    }
+
+    fn stream(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+    ) -> ModelStreamFuture {
+        let events = Arc::new(Mutex::new(Vec::<ModelStreamEvent>::new()));
+        let collector = Arc::clone(&events);
+        let sink: ModelStreamSink = Arc::new(move |event| {
+            if let Ok(mut guard) = collector.lock() {
+                guard.push(event);
+            }
+        });
+        let run = self.run(provider, request, Some(sink));
+        Box::pin(async move {
+            run.await?;
+            Ok(events.lock().map(|guard| guard.clone()).unwrap_or_default())
+        })
+    }
+
+    fn stream_with_sink(
+        &self,
+        provider: ProviderInstanceDescriptor,
+        request: ModelGenerateRequest,
+        sink: ModelStreamSink,
+    ) -> ModelAdapterFuture {
+        self.run(provider, request, Some(sink))
+    }
+}

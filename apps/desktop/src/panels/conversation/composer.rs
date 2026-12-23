@@ -22,10 +22,10 @@ use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
 use crate::panels::{build_composer_footer_bar, composer_card_with_focus, horizontal_scroll_strip};
 use crate::store::{
     ComposerAttachmentRowStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
-    FilesStoreStoreFields, LiveStreamStoreStoreFields, QueuedPromptItemStoreFields,
+    EffectiveMode, FilesStoreStoreFields, QueuedPromptItemStoreFields, SessionStoreStoreFields,
     SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, active_task_read_only_reason,
-    has_blocking_interaction, mode_label_zh, permission_mode_label_zh,
+    effective_mode, has_blocking_interaction, mode_label_zh, permission_mode_label_zh,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -169,7 +169,6 @@ fn build_archived_composer_bar(
 }
 
 fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
-    let shell = store.shell();
     let conv = store.conversation();
     let tools = store.tools();
     let composer_focused = signal(false);
@@ -217,56 +216,6 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
                 StatusTone::Warning,
                 "请先处理上方待确认项后再发送新消息",
             )
-        },
-    );
-
-    let background_running_banner = when(
-        move || {
-            let active_task = shell.active_task_id().get();
-            conv.live()
-                .generating_task_ids()
-                .get()
-                .iter()
-                .any(|id| id != &active_task)
-        },
-        move || {
-            let banner_text = {
-                let active_task = shell.active_task_id().get_untracked();
-                let count = conv
-                    .live()
-                    .generating_task_ids()
-                    .get_untracked()
-                    .into_iter()
-                    .filter(|id| id != &active_task)
-                    .count();
-                if count <= 1 {
-                    String::from("有会话正在后台生成回复，可在当前会话继续独立对话")
-                } else {
-                    format!("后台有 {count} 个会话正在生成回复，可在当前会话继续独立对话")
-                }
-            };
-            callout(tabler::LOADER_2, StatusTone::Info, banner_text).trailing(bind_target(
-                widget(
-                    Button::new("查看运行中会话")
-                        .kind(ButtonKind::Text)
-                        .size(ControlSize::Small),
-                )
-                .on_cx(move |_, _: &Activate, cx| {
-                    let active_task = shell.active_task_id().get_untracked();
-                    if let Some(target_task) = conv
-                        .live()
-                        .generating_task_ids()
-                        .get_untracked()
-                        .into_iter()
-                        .find(|id| id != &active_task)
-                    {
-                        cx.dispatch_program_all(DesktopMessage::from(ShellMsg::SelectTask(
-                            target_task,
-                        )));
-                    }
-                }),
-                target_ids::COMPOSER_JUMP_RUNNING_TASK,
-            ))
         },
     );
 
@@ -421,7 +370,6 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             drop_banner,
             edit_banner,
             blocking_banner,
-            background_running_banner,
             attachments_row,
             input_row,
         ));
@@ -434,6 +382,7 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             .shrink(0.0),
     )
     .children((
+        super::session_strip::build_todo_strip(store),
         build_queued_prompts_strip(store),
         card,
         build_composer_footer_bar(store, picker_controls.into_any()),
@@ -634,38 +583,24 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                         .trigger_style(trigger_style),
                 )
                 .leading_icon(move || {
-                    let active_profile = conv.composer().active_profile_name().get();
-                    Some(if !active_profile.is_empty() {
-                        tabler::ADJUSTMENTS
-                    } else {
-                        match conv.composer().active_mode().get().as_str() {
-                            "code" => tabler::CODE,
-                            "minimal" => tabler::BOLT,
-                            "creator" => tabler::PALETTE,
-                            _ => tabler::MESSAGE_CIRCLE,
-                        }
+                    Some(match effective_mode(store) {
+                        EffectiveMode::Profile(_) => tabler::ADJUSTMENTS,
+                        EffectiveMode::Builtin(key) => LiliaMode::ALL
+                            .into_iter()
+                            .find(|mode| mode.as_str() == key)
+                            .map_or(tabler::MESSAGE_CIRCLE, mode_icon),
                     })
                 })
-                .label(move || {
-                    let active_profile = conv.composer().active_profile_name().get();
-                    if active_profile.is_empty() {
-                        Arc::<str>::from(mode_label_zh(&conv.composer().active_mode().get()))
-                    } else {
-                        Arc::<str>::from(active_profile)
-                    }
-                })
+                .label(move || Arc::<str>::from(effective_mode(store).label()))
                 .with(move |menu| {
                     for mode in LiliaMode::ALL {
                         let action_id = ActionId::new(action_id_for_mode(mode));
-                        let mode_id = mode.as_str();
-                        let label = mode_label_zh(mode_id);
+                        let label = mode_label_zh(mode.as_str());
                         menu.add(bind_target(
                             widget(ActionMenuItem::new(label).leading(mode_icon(mode)))
                                 .bind(move |item| {
-                                    let is_selected =
-                                        conv.composer().active_profile_name().get().is_empty()
-                                            && conv.composer().active_mode().get() == mode_id;
-                                    item.mark = MenuItemMark::Radio(is_selected);
+                                    item.mark =
+                                        MenuItemMark::Radio(effective_mode(store).is_builtin(mode));
                                 })
                                 .on_cx(move |_, _: &Activate, cx| {
                                     cx.dispatch_program_all(DesktopMessage::from(
@@ -691,7 +626,7 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                                 )
                                 .bind(move |item| {
                                     item.mark = MenuItemMark::Radio(
-                                        conv.composer().active_profile_name().get() == profile_name,
+                                        effective_mode(store).is_profile(&profile_name),
                                     );
                                 })
                                 .on_cx(
@@ -989,6 +924,66 @@ fn build_reasoning_effort_slider_section(store: Store<WorkbenchStore>) -> impl I
     .children((header, slider, labels_row))
 }
 
+fn build_cost_limit_section(store: Store<WorkbenchStore>) -> impl IntoView {
+    const CHOICES: [(&str, Option<u64>); 5] = [
+        ("不限", None),
+        ("$1", Some(100)),
+        ("$5", Some(500)),
+        ("$20", Some(2_000)),
+        ("$50", Some(5_000)),
+    ];
+    let session = store.conversation().session();
+    let options = widget(
+        Stack::bar(0.0)
+            .justify(JustifySpec::SpaceBetween)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill),
+    )
+    .with(|row| {
+        for (label, cents) in CHOICES {
+            let key = cents.map_or_else(|| String::from("none"), |cents| cents.to_string());
+            row.add(bind_target(
+                widget({
+                    let mut btn = Button::new(label)
+                        .kind(ButtonKind::Text)
+                        .size(ControlSize::Small);
+                    btn.style.layout_mut().padding_left = Some(LengthSpec::Px(4.0));
+                    btn.style.layout_mut().padding_right = Some(LengthSpec::Px(4.0));
+                    btn
+                })
+                .bind(move |btn| {
+                    btn.style.foreground = Some(if session.cost_limit_cents().get() == cents {
+                        SemanticColorRole::Text
+                    } else {
+                        SemanticColorRole::Muted
+                    });
+                })
+                .on_cx(move |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        ConversationMsg::SetSessionCostLimit(cents),
+                    ));
+                }),
+                target_ids::composer_cost_limit_target_id(&key),
+            ));
+        }
+    });
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xxs)
+            .padding_step(SpacingStep::Sm, SpacingStep::Xs)
+            .width(LengthSpec::Fill),
+    )
+    .children((
+        widget(
+            Text::new("会话费用上限")
+                .role(TypeRole::Meta)
+                .color(SemanticColorRole::Muted)
+                .nowrap(true),
+        ),
+        options,
+    ))
+}
+
 fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let settings = store.settings();
@@ -1155,6 +1150,8 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
 
                         menu.add(divider());
                         menu.add(build_reasoning_effort_slider_section(store));
+                        menu.add(divider());
+                        menu.add(build_cost_limit_section(store));
                         menu.add(divider());
 
                         if has_override {

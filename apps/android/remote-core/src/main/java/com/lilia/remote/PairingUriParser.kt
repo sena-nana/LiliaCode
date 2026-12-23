@@ -28,6 +28,12 @@ object PairingUriParser {
         val bridge = query["bridge"]?.takeIf { it.isNotBlank() }
             ?: error("配对链接缺少桥接地址")
         validateBridgeUrl(bridge)
+        val fingerprint = query["fp"].orEmpty().lowercase()
+        if (fingerprint.isNotEmpty()) {
+            require(isCertificateFingerprint(fingerprint) && URI(bridge).scheme.lowercase() == "https") {
+                "配对链接已损坏，请重新生成"
+            }
+        }
         RemotePairingTicket(
             protocolVersion = version,
             ticketId = ticket,
@@ -36,6 +42,7 @@ object PairingUriParser {
             pcName = name,
             bridgeUrl = bridge,
             rawUri = trimmed,
+            certificateFingerprint = fingerprint,
         )
     }
 

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 pub mod agent_debug;
+pub mod agent_eval;
 pub mod android;
 pub mod boundary;
 pub mod icons;

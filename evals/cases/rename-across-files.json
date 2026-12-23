@@ -1,0 +1,40 @@
+{
+  "id": "rename-across-files",
+  "prompt": "把函数 fetch_user 改名为 load_user，所有引用一起改，其他内容保持不变。",
+  "files": {
+    "Cargo.toml": "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    "src/lib.rs": "pub mod store;\npub mod view;\n",
+    "src/store.rs": "pub fn fetch_user(id: u32) -> String {\n    format!(\"user-{id}\")\n}\n\npub fn fetch_username(id: u32) -> String {\n    fetch_user(id).to_uppercase()\n}\n",
+    "src/view.rs": "use crate::store::fetch_user;\n\npub fn title(id: u32) -> String {\n    format!(\"Hello {}\", fetch_user(id))\n}\n"
+  },
+  "checks": [
+    {
+      "file_contains": {
+        "path": "src/store.rs",
+        "text": "pub fn load_user("
+      }
+    },
+    {
+      "file_contains": {
+        "path": "src/store.rs",
+        "text": "pub fn fetch_username("
+      }
+    },
+    {
+      "file_lacks": {
+        "path": "src/view.rs",
+        "text": "fetch_user"
+      }
+    },
+    {
+      "command": {
+        "program": "cargo",
+        "args": [
+          "check",
+          "--offline",
+          "--quiet"
+        ]
+      }
+    }
+  ]
+}

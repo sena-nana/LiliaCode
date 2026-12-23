@@ -1,13 +1,15 @@
 pub mod bridge;
+mod discovery;
 pub mod manager;
 pub mod protocol;
 pub mod store;
+mod tls;
 
 pub use bridge::{
     DEFAULT_DISPATCH_RATE_LIMIT_PER_MIN, DEFAULT_PAIR_RATE_LIMIT_PER_MIN,
     DEFAULT_RATE_LIMIT_WINDOW, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT, MAX_BODY_BYTES, RemoteBridgeConfig,
-    RemoteBridgeHandle, SseFrame, detect_lan_ipv4, parse_sse_frame, parse_sse_stream_chunk,
-    start_bridge, start_bridge_with_config,
+    RemoteBridgeHandle, SseFrame, advertised_bridge_url, detect_lan_ipv4, parse_sse_frame,
+    parse_sse_stream_chunk, start_bridge, start_bridge_with_config,
 };
 pub use manager::RemoteControlManager;
 pub use protocol::{
@@ -27,6 +29,7 @@ pub use store::{
     PersistedRemoteState, RemoteStore, RevokedDeviceRecord, STATE_FILE_NAME,
     compute_hmac_sha256_hex, constant_time_eq, hash_sha256_hex, sign_remote_request,
 };
+pub use tls::{TLS_IDENTITY_FILE_NAME, certificate_fingerprint};
 
 #[cfg(test)]
 mod tests {
@@ -114,6 +117,7 @@ mod tests {
             "pc-endpoint-1",
             "Lilia Desktop",
             "http://192.168.1.5:41478/",
+            None,
         )
         .expect("valid bridge URL should produce pairing URI");
 
@@ -317,6 +321,10 @@ mod tests {
             Arc::new(RemoteControlManager::open_in_dir(dir.path().join("remote")).expect("open"));
         manager.set_host_enabled(true).expect("enable host");
         manager.set_pc_name("Desk").expect("set name");
+        // Installs that predate mandatory signing keep accepting Bearer-only requests.
+        manager
+            .set_require_hmac(false)
+            .expect("optional signatures");
 
         let handler: Arc<dyn RemoteCommandHandler> = Arc::new(EchoHandler);
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -729,7 +737,7 @@ mod tests {
         let remote_dir = dir.path().join("remote");
 
         let manager = RemoteControlManager::open_in_dir(&remote_dir).expect("open");
-        assert!(!manager.require_hmac());
+        assert!(manager.require_hmac(), "new installs require signatures");
         manager.set_host_enabled(true).expect("enable host");
 
         let ticket = manager
@@ -748,10 +756,6 @@ mod tests {
                 },
             })
             .expect("pair device");
-
-        let updated = manager.set_require_hmac(true).expect("enable require_hmac");
-        assert!(updated.require_hmac);
-        assert!(manager.require_hmac());
 
         // Plaintext auth_token must still never be written to state.json.
         let persisted_raw = fs::read_to_string(manager.state_path()).expect("read state.json");
@@ -895,8 +899,7 @@ mod tests {
         assert_eq!(pair3_json["error"]["code"], json!("rateLimited"));
         assert_eq!(pair3_json["error"]["retryable"], json!(true));
 
-        // Enforce require_hmac over HTTP /dispatch and test /dispatch rate limit (limit=3).
-        manager.set_require_hmac(true).expect("require_hmac true");
+        // Signatures are enforced by default over HTTP /dispatch; also test its rate limit (limit=3).
         let dispatch_body = serde_json::to_vec(&json!({
             "id": "req-rl",
             "protocolVersion": 1,

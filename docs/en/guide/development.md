@@ -46,6 +46,15 @@ Agent Debug connects only to the Native/WGPU structured development protocol and
 
 The performance task uses the fixed Native corpus for Composer, resize, a thousand-entry timeline, cold start, idle CPU, and RSS gates.
 
+## Agent Evaluation
+
+```bash
+cargo xtask eval
+cargo xtask eval --case fix-failing-test --model <model> --repeat 3
+```
+
+A real model works on the small tasks in `evals/cases`, then the resulting workspace is checked. Set a provider key variable first (such as `ANTHROPIC_API_KEY`, or choose one with `--provider-env`). Each run spends at most 1 US dollar unless `--cost-limit` says otherwise. Run it after changing prompts or tools; results go to `target/agent-eval/latest.json`.
+
 ## Android
 
 ```bash

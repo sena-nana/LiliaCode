@@ -6,12 +6,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::WebError;
 use crate::html::html_to_markdown;
+use crate::pdf::extract_pdf;
 use crate::ssrf::{
     SsrfPolicy, build_ssrf_http_client, validate_and_resolve_parsed_url, validate_and_resolve_url,
 };
 
 pub const DEFAULT_MAX_FETCH_BYTES: usize = 256 * 1024;
 pub const DEFAULT_FETCH_TIMEOUT_MS: u64 = 20_000;
+/// Download cap for PDF bodies, which can only be parsed whole; the extracted text still obeys
+/// the request's `max_bytes`.
+pub const MAX_PDF_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const DEFAULT_USER_AGENT: &str = "LiliaCode-WebFetch/0.1 (+https://liliacode.dev)";
 
@@ -120,7 +124,7 @@ pub fn fetch_url_with_browser_fallback(
     let mut current_addrs = initial_addrs;
     let mut redirects_followed = 0usize;
 
-    let response = loop {
+    let mut response = loop {
         let client = build_ssrf_http_client(
             Duration::from_millis(timeout_ms),
             &current_url,
@@ -177,10 +181,10 @@ pub fn fetch_url_with_browser_fallback(
 
     let ct_lower = content_type.to_ascii_lowercase();
     let is_html = ct_lower.contains("text/html") || ct_lower.contains("application/xhtml+xml");
-    let is_pdf = ct_lower.contains("application/pdf")
-        || final_url.path().to_ascii_lowercase().ends_with(".pdf");
+    let declared_pdf = ct_lower.contains("application/pdf");
     let is_text_like = is_html
-        || is_pdf
+        || declared_pdf
+        || final_url.path().to_ascii_lowercase().ends_with(".pdf")
         || ct_lower.starts_with("text/")
         || ct_lower.contains("application/json")
         || ct_lower.contains("application/xml")
@@ -193,25 +197,50 @@ pub fn fetch_url_with_browser_fallback(
         });
     }
 
-    let mut limited = response.take((max_bytes as u64).saturating_add(1));
+    let map_read_error = |err: std::io::Error| WebError::Http {
+        status: Some(status_code),
+        message: format!("failed reading HTTP response body: {err}"),
+    };
     let mut raw_bytes = Vec::new();
-    limited
+    response
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut raw_bytes)
-        .map_err(|err| WebError::Http {
-            status: Some(status_code),
-            message: format!("failed reading HTTP response body: {err}"),
-        })?;
+        .map_err(map_read_error)?;
+    let is_pdf = declared_pdf || raw_bytes.starts_with(b"%PDF-");
+    let download_limit = if is_pdf {
+        max_bytes.max(MAX_PDF_DOWNLOAD_BYTES)
+    } else {
+        max_bytes
+    };
+    if is_pdf && raw_bytes.len() <= download_limit {
+        let remaining = (download_limit - raw_bytes.len()) as u64 + 1;
+        response
+            .take(remaining)
+            .read_to_end(&mut raw_bytes)
+            .map_err(map_read_error)?;
+    }
 
-    let truncated = raw_bytes.len() > max_bytes;
+    let mut truncated = raw_bytes.len() > download_limit;
     if truncated {
-        raw_bytes.truncate(max_bytes);
+        raw_bytes.truncate(download_limit);
         if !is_pdf {
             trim_incomplete_utf8_tail(&mut raw_bytes);
         }
     }
     let bytes_read = raw_bytes.len();
-    let (title, mut content) = if is_pdf || raw_bytes.starts_with(b"%PDF-") {
-        extract_pdf_document_text(&raw_bytes)
+    let (title, content) = if is_pdf {
+        let mut extracted = extract_pdf(&raw_bytes);
+        if extracted.text.is_empty() {
+            extracted.text = String::from("[PDF document contained no extractable text]");
+        }
+        truncated |= extracted.truncated;
+        if extracted.text.len() > max_bytes {
+            let end = extracted.text.floor_char_boundary(max_bytes);
+            extracted.text.truncate(end);
+            truncated = true;
+        }
+        (extracted.title, extracted.text)
     } else {
         let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
         if is_html && extract_markdown {
@@ -233,9 +262,6 @@ pub fn fetch_url_with_browser_fallback(
             (None, raw_text)
         }
     };
-    if is_pdf && content.trim().is_empty() {
-        content = String::from("[PDF document contained no extractable uncompressed text operators]");
-    }
 
     let final_url_str = final_url.to_string();
     let citation_title = title
@@ -306,85 +332,79 @@ fn looks_like_spa_shell(raw_html: &str, markdown: &str) -> bool {
             || lower.contains("enable javascript"))
 }
 
-fn extract_pdf_document_text(bytes: &[u8]) -> (Option<String>, String) {
-    let raw = String::from_utf8_lossy(bytes);
-    let title = extract_pdf_literal_after_key(&raw, "/Title");
-    let mut fragments = Vec::new();
-    let mut rest = raw.as_ref();
-    while let Some(bt_idx) = rest.find("BT") {
-        let after_bt = &rest[bt_idx + 2..];
-        let Some(et_idx) = after_bt.find("ET") else {
-            break;
-        };
-        let block = &after_bt[..et_idx];
-        extract_pdf_paren_strings(block, &mut fragments);
-        rest = &after_bt[et_idx + 2..];
-    }
-    if fragments.is_empty() {
-        extract_pdf_paren_strings(&raw, &mut fragments);
-    }
-    let joined = fragments
-        .into_iter()
-        .filter(|s| s.chars().any(|c| !c.is_whitespace()))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let cleaned = joined.split_whitespace().collect::<Vec<_>>().join(" ");
-    (title, cleaned)
-}
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::net::TcpListener;
 
-fn extract_pdf_literal_after_key(raw: &str, key: &str) -> Option<String> {
-    let idx = raw.find(key)?;
-    let tail = raw[idx + key.len()..].trim_start();
-    if !tail.starts_with('(') {
-        return None;
-    }
-    let mut out = Vec::new();
-    extract_pdf_paren_strings(tail, &mut out);
-    out.into_iter().next().filter(|s| !s.trim().is_empty())
-}
+    use super::*;
+    use crate::pdf::tests::compressed_pdf;
 
-fn extract_pdf_paren_strings(block: &str, out: &mut Vec<String>) {
-    let bytes = block.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'(' {
-            i += 1;
-            let mut depth = 1usize;
-            let mut buf = Vec::new();
-            while i < bytes.len() && depth > 0 {
-                match bytes[i] {
-                    b'\\' if i + 1 < bytes.len() => {
-                        i += 1;
-                        match bytes[i] {
-                            b'n' => buf.push(b'\n'),
-                            b'r' => buf.push(b'\r'),
-                            b't' => buf.push(b'\t'),
-                            b'(' | b')' | b'\\' => buf.push(bytes[i]),
-                            other => buf.push(other),
-                        }
-                    }
-                    b'(' => {
-                        depth += 1;
-                        buf.push(b'(');
-                    }
-                    b')' => {
-                        depth -= 1;
-                        if depth > 0 {
-                            buf.push(b')');
-                        }
-                    }
-                    other => buf.push(other),
-                }
-                i += 1;
+    fn serve_once(content_type: &'static str, body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind server");
+        let address = listener.local_addr().expect("server address");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) > 0 {
+                request.push(byte[0]);
             }
-            if let Ok(text) = String::from_utf8(buf) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_owned());
-                }
-            }
-        } else {
-            i += 1;
-        }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        format!("http://{address}/paper.pdf")
+    }
+
+    fn fetch(url: String, max_bytes: usize) -> WebFetchResult {
+        fetch_url(
+            &WebFetchRequest {
+                url,
+                max_bytes: Some(max_bytes),
+                timeout_ms: None,
+                extract_markdown: None,
+            },
+            WebFetchLimits {
+                ssrf_policy: SsrfPolicy::allow_loopback_for_tests(),
+                ..WebFetchLimits::default()
+            },
+        )
+        .expect("fetch succeeds")
+    }
+
+    #[test]
+    fn pdf_larger_than_text_limit_is_downloaded_whole_and_text_is_truncated() {
+        let mut seed = 7u32;
+        let words: String = (0..40_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                format!("T* ({seed:08x}) Tj\n")
+            })
+            .collect();
+        let content = format!("BT /F1 10 Tf 12 TL 72 700 Td\n(opening) Tj\n{words}ET");
+        let pdf = compressed_pdf("Large Paper", &[content.into_bytes()], true);
+        assert!(pdf.len() > 128 * 1024);
+        let total = pdf.len();
+
+        let result = fetch(serve_once("application/octet-stream", pdf), 1_000);
+        assert_eq!(result.title.as_deref(), Some("Large Paper"));
+        assert!(result.content.starts_with("opening\n"));
+        assert!(result.content.len() <= 1_000 && result.content.len() > 900);
+        assert_eq!(result.bytes_read, total);
+        assert!(result.truncated);
+    }
+
+    #[test]
+    fn html_served_from_a_pdf_path_is_still_read_as_html() {
+        let body = b"<html><head><title>Viewer</title></head><body><p>Sign in first</p></body></html>";
+        let result = fetch(serve_once("text/html", body.to_vec()), 10_000);
+        assert_eq!(result.title.as_deref(), Some("Viewer"));
+        assert!(result.content.contains("Sign in first"));
+        assert!(!result.truncated);
     }
 }

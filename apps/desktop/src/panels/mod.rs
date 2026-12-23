@@ -23,15 +23,54 @@ pub use terminal_view::{build_terminal_dock_view, build_terminal_view};
 use std::sync::Arc;
 
 use nana_ui::CardKind;
-use nana_ui::runtime::view::{El, IntoProp, widget};
+use nana_ui::runtime::view::{AnyView, El, IntoProp, IntoView, status_badge, widget};
 use nana_ui::runtime::{
     AlignSpec, Card, ControlSize, ElevationRole, FlexDirection, JustifySpec, LengthSpec,
-    OverflowSpec, ScrollAxes, ScrollView, SegmentedControl, SemanticColorRole, Stack, Text,
-    Toolbar,
+    OverflowSpec, ScrollAxes, ScrollView, SegmentedControl, SemanticColorRole, Spinner, Stack,
+    StatusTone, Text, Toolbar,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, SquareSize, ThemeToken};
+use nana_ui::theme::{
+    HAIRLINE, RadiusTier, SpacingStep, SquareSize, ThemeToken, space, type_scale,
+};
+
+use crate::store::TaskAttention;
 
 pub(crate) const CHAT_CONTENT_MAX_WIDTH: f32 = 760.0;
+/// Trailing mark of a session row: what it waits for, that it runs, or that it has news.
+pub(crate) fn attention_mark(attention: TaskAttention, detail: &str) -> AnyView {
+    match attention {
+        TaskAttention::NeedsYou => {
+            let label = if detail.is_empty() {
+                "待处理"
+            } else {
+                detail
+            };
+            status_badge(label.to_owned())
+                .tone(StatusTone::Warning)
+                .compact(true)
+                .into_any()
+        }
+        TaskAttention::Running => widget(
+            Spinner::new("正在运行")
+                .label_visible(false)
+                .size(type_scale::META),
+        )
+        .into_any(),
+        TaskAttention::Unread => {
+            let dot = Stack::row(0.0)
+                .shrink(0.0)
+                .surface(SemanticColorRole::Accent)
+                .with_layout(|layout| {
+                    layout.width = Some(LengthSpec::Px(space::SM));
+                    layout.height = Some(LengthSpec::Px(space::SM));
+                });
+            let style = dot.node_style().radius(RadiusTier::Full);
+            widget(dot.style(style)).into_any()
+        }
+        TaskAttention::Stalled | TaskAttention::Idle => widget(Stack::row(0.0)).into_any(),
+    }
+}
+
 pub(crate) const PANEL_INSET_X: SpacingStep = SpacingStep::Lg;
 
 pub(crate) fn panel_toolbar(label: &'static str) -> Toolbar {

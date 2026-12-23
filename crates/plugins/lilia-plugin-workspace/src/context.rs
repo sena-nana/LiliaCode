@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::WorkspacePluginConfig;
+use crate::rule_imports::RuleImporter;
 use crate::sandbox::{
     StaticWorkspaceResolver, WorkspaceEntryKind, WorkspaceError, WorkspaceResolver,
     WorkspaceSandbox,
@@ -111,8 +112,9 @@ pub fn collect_tree_context_item(
     }))
 }
 
-/// Collects only static workspace rule files (`$LILIA_HOME/rules.md`, root `AGENTS.md` / `CLAUDE.md`
-/// / `.lilia/rules.md`, modular rule directories, and scoped `AGENTS.md` / `CLAUDE.md`) as `Prefix`.
+/// Collects only static rule files as `Prefix`, from lowest to highest precedence:
+/// `~/.claude/CLAUDE.md`, `$LILIA_HOME/rules.md`, root `AGENTS.md` / `CLAUDE.md` / `CLAUDE.local.md`
+/// / `.lilia/rules.md`, modular rule directories, and scoped `AGENTS.md` / `CLAUDE.md`.
 pub fn collect_static_rules_context_items(
     sandbox: &WorkspaceSandbox,
     config: &WorkspacePluginConfig,
@@ -122,6 +124,10 @@ pub fn collect_static_rules_context_items(
     let rules_limit = config
         .max_agents_excerpt_bytes
         .min(MAX_INLINE_SUMMARY_BYTES);
+
+    if let Some(item) = collect_user_claude_item(config, rules_limit, source_version)? {
+        items.push(item);
+    }
 
     // 1. Global `$LILIA_HOME/rules.md` (if present).
     if let Some(lilia_home) = resolve_lilia_home(config) {
@@ -147,16 +153,35 @@ pub fn collect_static_rules_context_items(
     }
 
     // 2. Root static rules files.
-    for (rel_path, item_id) in [
+    let root_files = [
         ("AGENTS.md", "workspace:agents_md"),
         ("CLAUDE.md", "workspace:claude_md"),
+        ("CLAUDE.local.md", "workspace:claude_local_md"),
         (".lilia/rules.md", "workspace:lilia_rules_md"),
+    ];
+    let mut rule_dirs = Vec::new();
+    for (dir_rel, prefix) in [
+        (".claude/rules", "workspace:claude_rules:"),
+        (".lilia/rules", "workspace:lilia_rules:"),
     ] {
+        let files = collect_markdown_rules_in_dir(sandbox, dir_rel, MAX_RULE_DIR_FILES)?;
+        rule_dirs.push((prefix, files));
+    }
+    let mut importer = RuleImporter::new(sandbox, config.user_home.as_deref());
+    let directory_files = rule_dirs.iter().flat_map(|(_, files)| files);
+    for path in root_files
+        .iter()
+        .map(|(path, _)| *path)
+        .chain(directory_files.map(String::as_str))
+    {
+        importer.mark_loaded(path);
+    }
+    for (rel_path, item_id) in root_files {
         push_sandbox_rule_item(
             sandbox,
             rel_path,
             item_id,
-            ContextPriority::High,
+            (rel_path != ".lilia/rules.md").then_some(&mut importer),
             rules_limit,
             source_version,
             &mut items,
@@ -164,18 +189,14 @@ pub fn collect_static_rules_context_items(
     }
 
     // 3. Modular workspace rule directories: `.claude/rules/*.md` and `.lilia/rules/*.md`.
-    for (dir_rel, prefix) in [
-        (".claude/rules", "workspace:claude_rules:"),
-        (".lilia/rules", "workspace:lilia_rules:"),
-    ] {
-        let md_files = collect_markdown_rules_in_dir(sandbox, dir_rel, MAX_RULE_DIR_FILES)?;
+    for (prefix, md_files) in rule_dirs {
         for rel_path in md_files {
             let item_id = format!("{prefix}{rel_path}");
             push_sandbox_rule_item(
                 sandbox,
                 &rel_path,
                 &item_id,
-                ContextPriority::High,
+                None,
                 rules_limit,
                 source_version,
                 &mut items,
@@ -229,11 +250,44 @@ pub fn collect_static_rules_context_items(
     Ok(items)
 }
 
+/// Reads `<user_home>/.claude/CLAUDE.md`; its imports may reach anywhere inside the user profile.
+fn collect_user_claude_item(
+    config: &WorkspacePluginConfig,
+    rules_limit: usize,
+    source_version: &str,
+) -> Result<Option<ContextItemRef>, WorkspaceError> {
+    let Some(user_home) = config.user_home.as_deref() else {
+        return Ok(None);
+    };
+    let path = user_home.join(".claude").join("CLAUDE.md");
+    let Some((content, truncated)) = read_external_rule_bounded(&path, rules_limit)? else {
+        return Ok(None);
+    };
+    let imports = WorkspaceSandbox::new(user_home)
+        .map(|sandbox| {
+            let mut importer = RuleImporter::new(&sandbox, Some(user_home));
+            importer.mark_loaded(".claude/CLAUDE.md");
+            importer.render_imports(Path::new(".claude"), &content, rules_limit)
+        })
+        .unwrap_or_default();
+    let note = if truncated { " (truncated)" } else { "" };
+    Ok(Some(build_item(ContextItemSpec {
+        provider_id: CONTEXT_PROVIDER_ID,
+        item_id: "workspace:user_claude_md",
+        category: "workspace_rules",
+        summary: format!("~/.claude/CLAUDE.md excerpt{note}:\n{content}{imports}"),
+        priority: ContextPriority::Normal,
+        source_id: "~/.claude/CLAUDE.md",
+        source_version,
+        placement: ContextInjectionPlacement::Prefix,
+    })))
+}
+
 fn push_sandbox_rule_item(
     sandbox: &WorkspaceSandbox,
     rel_path: &str,
     item_id: &str,
-    priority: ContextPriority,
+    importer: Option<&mut RuleImporter<'_>>,
     rules_limit: usize,
     source_version: &str,
     items: &mut Vec<ContextItemRef>,
@@ -242,17 +296,16 @@ fn push_sandbox_rule_item(
         Ok(read) => {
             let trimmed = read.content.trim();
             if !trimmed.is_empty() {
-                let summary = if read.truncated {
-                    format!("{rel_path} excerpt (truncated):\n{trimmed}")
-                } else {
-                    format!("{rel_path} excerpt:\n{trimmed}")
-                };
+                let imports = importer.map_or_else(String::new, |importer| {
+                    importer.render_imports(Path::new(""), trimmed, rules_limit)
+                });
+                let note = if read.truncated { " (truncated)" } else { "" };
                 items.push(build_item(ContextItemSpec {
                     provider_id: CONTEXT_PROVIDER_ID,
                     item_id,
                     category: "workspace_rules",
-                    summary,
-                    priority,
+                    summary: format!("{rel_path} excerpt{note}:\n{trimmed}{imports}"),
+                    priority: ContextPriority::High,
                     source_id: rel_path,
                     source_version,
                     placement: ContextInjectionPlacement::Prefix,

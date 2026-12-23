@@ -1,10 +1,12 @@
 mod composer;
+mod home;
 mod interaction_cards;
 mod live_stream;
+mod session_strip;
 mod timeline;
 mod timeline_primitives;
 pub(crate) mod timeline_row;
-mod welcome;
+mod usage;
 
 #[cfg(test)]
 pub(crate) use composer::{reasoning_effort_to_step, step_to_reasoning_effort};
@@ -25,17 +27,18 @@ use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
 use crate::panels::{CHAT_CONTENT_MAX_WIDTH, build_dock_tool_pane, build_settings_view};
 use crate::store::{
     ConversationStoreStoreFields, InterruptedTaskRowStoreFields, LiveStreamStoreStoreFields,
-    LiveTaskStreamState, LiveToolCallRow, SettingsSection, ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    WorkbenchTab, active_conversation_capabilities,
+    LiveTaskStreamState, LiveToolCallRow, SettingsSection, ShellStoreStoreFields,
+    TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    active_conversation_capabilities,
 };
 use crate::target_ids::{self, bind_target};
 
 use self::composer::build_composer_block;
+use self::home::build_home;
 use self::interaction_cards::{
     build_approval_section, build_ask_user_section, build_plan_review_section,
 };
 use self::timeline::build_message_timeline;
-use self::welcome::build_welcome_header;
 
 pub(crate) fn is_active_task_generating(store: Store<WorkbenchStore>) -> bool {
     let active_task = store.shell().active_task_id().get();
@@ -257,7 +260,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                     .min_width(LengthSpec::Px(0.0))
                     .min_height(LengthSpec::Px(0.0)),
             )
-            .children((v_spacer(1.0), build_welcome_header(store), v_spacer(2.2)))
+            .children((v_spacer(1.0), build_home(store), v_spacer(2.2)))
             .into_any()
         } else {
             widget(
@@ -431,6 +434,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .children((
                     build_approval_section(store),
+                    session_strip::build_subagent_approvals(store),
                     build_plan_review_section(store),
                     build_ask_user_section(store),
                     crate::panels::settings::capabilities::build_mcp_elicitation_section(

@@ -11,7 +11,7 @@ use lilia_plugin_coding::{
 };
 use lilia_plugin_remote::{
     KeepAwakeBackend, RemoteBridgeEvent, RemoteBridgeHandle, RemoteCommandHandler,
-    RemoteControlManager, RemoteError, start_bridge,
+    RemoteControlManager, RemoteError, advertised_bridge_url, start_bridge,
 };
 use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::{LiliaDataPaths, SqliteProductStore};
@@ -1326,14 +1326,10 @@ pub fn detect_running_lilia_service(lilia_home: &std::path::Path) -> Option<Atta
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or(0);
-            let bridge_url = if let Ok(sock) = bind_addr.parse::<SocketAddr>()
-                && sock.ip().is_unspecified()
-            {
-                let ip = lilia_plugin_remote::detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-                format!("http://{ip}:{}", sock.port())
-            } else {
-                format!("http://{bind_addr}")
-            };
+            let bridge_url = bind_addr
+                .parse::<SocketAddr>()
+                .map(advertised_bridge_url)
+                .unwrap_or_else(|_| format!("http://{bind_addr}"));
             Some(AttachedServiceInfo {
                 pid,
                 bind_addr,
@@ -1366,12 +1362,11 @@ impl RemoteBridgeServer {
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
     ) -> Result<Self, HarnessError> {
-        Self::start_with_advertised_host(addr, None, manager, handler, false)
+        Self::start_with_port_watch(addr, manager, handler, false)
     }
 
-    fn start_with_advertised_host(
+    fn start_with_port_watch(
         addr: SocketAddr,
-        advertised_host: Option<IpAddr>,
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
         watch_configured_port: bool,
@@ -1407,10 +1402,7 @@ impl RemoteBridgeServer {
         })?;
 
         let initial_addr = handle.local_addr();
-        let initial_url = match advertised_host {
-            Some(host) => format!("http://{}:{port}", host, port = initial_addr.port()),
-            None => handle.bridge_url(),
-        };
+        let initial_url = handle.bridge_url();
         let handle_slot = Arc::new(Mutex::new(Some(handle)));
         let local_addr = Arc::new(RwLock::new(initial_addr));
         let bridge_url = Arc::new(RwLock::new(initial_url));
@@ -1467,10 +1459,7 @@ impl RemoteBridgeServer {
                             };
                             if let Ok(new_handle) = restarted {
                                 let new_local = new_handle.local_addr();
-                                let new_url = match advertised_host {
-                                    Some(host) => format!("http://{}:{port}", host, port = new_local.port()),
-                                    None => new_handle.bridge_url(),
-                                };
+                                let new_url = new_handle.bridge_url();
                                 if let Ok(mut w) = addr_ref.write() {
                                     *w = new_local;
                                 }
@@ -1517,9 +1506,8 @@ impl RemoteBridgeServer {
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
     ) -> Result<Self, HarnessError> {
-        Self::start_with_advertised_host(
+        Self::start_with_port_watch(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            None,
             manager,
             handler,
             false,
@@ -1535,9 +1523,8 @@ impl RemoteBridgeServer {
     ) -> Result<Self, HarnessError> {
         let preferred_port = manager.configured_port();
         let preferred_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), preferred_port);
-        match Self::start_with_advertised_host(
+        match Self::start_with_port_watch(
             preferred_addr,
-            None,
             Arc::clone(&manager),
             Arc::clone(&handler),
             true,
@@ -1545,25 +1532,23 @@ impl RemoteBridgeServer {
             Ok(server) => Ok(server),
             Err(_) if preferred_port != 0 => {
                 let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-                Self::start_with_advertised_host(fallback_addr, None, manager, handler, true)
+                Self::start_with_port_watch(fallback_addr, manager, handler, true)
             }
             Err(err) => Err(err),
         }
     }
 
-    /// Starts the LAN-accessible HTTP/1.1 JSON + SSE remote bridge bound to
+    /// Starts the LAN-accessible HTTPS JSON + SSE remote bridge bound to
     /// `0.0.0.0:<configured_port>` (default `41478`, falling back to a free ephemeral port only on
     /// bind conflict), advertising the detected non-loopback LAN IPv4 address.
     pub fn start_lan(
         manager: Arc<RemoteControlManager>,
         handler: Arc<dyn RemoteCommandHandler>,
     ) -> Result<Self, HarnessError> {
-        let lan_ip = detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
         let preferred_port = manager.configured_port();
         let preferred_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), preferred_port);
-        match Self::start_with_advertised_host(
+        match Self::start_with_port_watch(
             preferred_addr,
-            Some(IpAddr::V4(lan_ip)),
             Arc::clone(&manager),
             Arc::clone(&handler),
             true,
@@ -1571,13 +1556,7 @@ impl RemoteBridgeServer {
             Ok(server) => Ok(server),
             Err(_) if preferred_port != 0 => {
                 let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-                Self::start_with_advertised_host(
-                    fallback_addr,
-                    Some(IpAddr::V4(lan_ip)),
-                    manager,
-                    handler,
-                    true,
-                )
+                Self::start_with_port_watch(fallback_addr, manager, handler, true)
             }
             Err(err) => Err(err),
         }
@@ -1884,15 +1863,6 @@ fn optional_non_empty_str(obj: &Value, field: &str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-}
-
-fn detect_lan_ipv4() -> Option<Ipv4Addr> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
-        _ => None,
-    }
 }
 
 fn project_pending_interaction_json(
@@ -2223,10 +2193,11 @@ mod tests {
         sse_tcp
             .set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
+        let sse_ts = now_ms();
         let sse_req = format!(
-            "GET /events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n",
+            "GET /events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nX-Lilia-Timestamp: {sse_ts}\r\nX-Lilia-Signature: {}\r\nAccept: text/event-stream\r\n\r\n",
             bridge.local_addr(),
-            token
+            sign_remote_request(&token, sse_ts, b""),
         );
         sse_tcp.write_all(sse_req.as_bytes()).expect("write sse");
         let mut sse_reader = BufReader::new(sse_tcp);
@@ -2340,6 +2311,14 @@ mod tests {
         )
         .expect("start_lan configured port");
         assert_eq!(fixed_bridge.local_addr().port(), busy_port);
+
+        // A LAN bridge hands out an encrypted address together with the certificate to pin.
+        runtime.remote_set_host_enabled(true).expect("host on");
+        let ticket = runtime
+            .remote_start_pairing(&fixed_bridge.bridge_url())
+            .expect("start pairing");
+        assert!(ticket.bridge_url.starts_with("https://"));
+        assert!(ticket.certificate_fingerprint.is_some());
         fixed_bridge.shutdown();
     }
 
