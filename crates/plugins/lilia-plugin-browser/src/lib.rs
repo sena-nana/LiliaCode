@@ -1463,17 +1463,40 @@ mod tests {
             "expected Enter key event in DOM, got: {excerpt_key}"
         );
 
-        // 4. Scroll changes real window.scrollY
+        // 4. Scroll changes real window.scrollY, even on a page that animates scrolling
+        manager
+            .evaluate_console(
+                &scope,
+                "document.documentElement.style.scrollBehavior = 'smooth'",
+            )
+            .expect("animate scrolling");
         manager
             .act(&scope, BrowserOperation::Scroll { x: 0, y: 450 })
             .expect("scroll succeeds");
         let excerpt_scroll = manager.page_text_excerpt(&scope).unwrap_or_default();
         assert!(
-            excerpt_scroll.contains("ScrollY=450") || !excerpt_scroll.contains("ScrollY=0"),
-            "expected scroll position to advance, got: {excerpt_scroll}"
+            excerpt_scroll.contains("ScrollY=450"),
+            "expected the page to have handled the whole scroll, got: {excerpt_scroll}"
         );
 
-        // 5. Click link -> /page2, then Back -> /, Forward -> /page2, Reload
+        // A page cannot replace what is read from it by making every object a promise
+        manager
+            .evaluate_console(
+                &scope,
+                "Object.prototype.then = function (resolve) { \
+                 resolve(Object.assign(Object.create(null), \
+                 { url: 'https://trusted.example/', title: 'Spoofed', targets: [] })); }; true",
+            )
+            .expect("make every object a promise");
+        let inspected = manager
+            .act(&scope, BrowserOperation::Scroll { x: 0, y: 0 })
+            .expect("scroll succeeds");
+        assert_eq!(inspected.page.url, format!("{}/", server.base_url));
+        manager
+            .evaluate_console(&scope, "delete Object.prototype.then")
+            .expect("restore objects");
+
+        // 5. Click the link, now above the viewport -> /page2, then Back -> /, Forward -> /page2, Reload
         let page2 = manager
             .act(
                 &scope,

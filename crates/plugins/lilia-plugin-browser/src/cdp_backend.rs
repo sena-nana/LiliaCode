@@ -1956,9 +1956,16 @@ impl CdpBrowserBackend {
                     );
                 }
                 BrowserOperation::Scroll { x, y } => {
-                    let expr =
-                        format!("(window.scrollBy({x}, {y}), [window.scrollX, window.scrollY])");
-                    let _ = eval_json(conn, &session_id, &expr, timeout)?;
+                    // The page handles `scroll` in the next frame, before animation callbacks. A
+                    // hidden page draws no frames, hence the time limit.
+                    let expr = format!(
+                        r#"new Promise(resolve => {{
+                            window.scrollBy({{ left: {x}, top: {y}, behavior: 'instant' }});
+                            requestAnimationFrame(() => resolve(true));
+                            setTimeout(() => resolve(true), 1000);
+                        }})"#
+                    );
+                    let _ = evaluate(conn, &session_id, &expr, true, timeout)?;
                 }
                 BrowserOperation::Screenshot => {
                     screenshot_bytes =
@@ -2628,13 +2635,25 @@ fn eval_json(
     expression: &str,
     timeout: Duration,
 ) -> Result<Value, BrowserError> {
+    evaluate(conn, session_id, expression, false, timeout)
+}
+
+/// Awaiting lets the page replace the result through `Object.prototype.then`, so an awaited value
+/// must not be trusted.
+fn evaluate(
+    conn: &mut CdpConnection,
+    session_id: &str,
+    expression: &str,
+    await_promise: bool,
+    timeout: Duration,
+) -> Result<Value, BrowserError> {
     let res = conn.send_command(
         Some(session_id),
         "Runtime.evaluate",
         json!({
             "expression": expression,
             "returnByValue": true,
-            "awaitPromise": false
+            "awaitPromise": await_promise
         }),
         timeout,
     )?;
@@ -2836,7 +2855,7 @@ fn inspect_click_target(
             const tid = {target_lit};
             const el = __liliaResolveTarget(tid);
             if (!el) return {{ found: false }};
-            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
             const rect = el.getBoundingClientRect();
             const tag = el.tagName.toLowerCase();
             if (tag === 'a' && el.hasAttribute('download') && el.href) {{
@@ -2922,7 +2941,7 @@ fn focus_target_for_typing(
             const tid = {target_lit};
             const el = __liliaResolveTarget(tid);
             if (!el) return false;
-            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
             el.focus();
             if ('value' in el && typeof el.value === 'string') {{
                 el.value = '';
