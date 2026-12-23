@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
 
-use crate::{AgentSessionRef, TaskId};
+use crate::{AgentSessionRef, ConversationId};
 
 /// Checked-in timeline normalization & display contract.
 pub const TIMELINE_CONTRACT_JSON: &str = include_str!("../contracts/timeline-contract.json");
@@ -210,7 +210,7 @@ impl ProjectionEventId {
 #[serde(rename_all = "camelCase")]
 pub struct TimelineProjectionEvent {
     pub id: ProjectionEventId,
-    pub task_id: TaskId,
+    pub task_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,
     pub turn_id: Option<String>,
@@ -673,7 +673,7 @@ pub struct TimelineProjectionPage {
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactProjection {
     pub id: String,
-    pub task_id: TaskId,
+    pub task_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,
     pub turn_id: Option<String>,
@@ -694,7 +694,7 @@ pub struct ArtifactProjection {
 #[serde(rename_all = "camelCase")]
 pub struct TodoProjection {
     pub id: String,
-    pub task_id: TaskId,
+    pub task_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,
     pub turn_id: Option<String>,
@@ -719,7 +719,7 @@ pub enum PendingProjectionStatus {
 #[serde(rename_all = "camelCase")]
 pub struct PendingProjection {
     pub id: String,
-    pub task_id: TaskId,
+    pub task_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,
     pub turn_id: Option<String>,

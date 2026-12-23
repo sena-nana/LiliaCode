@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use lilia_harness::{
-    ConversationRunState, ConversationRunStates, PairedDeviceSummary, ProductTask, Project,
+    ConversationRunState, ConversationRunStates, PairedDeviceSummary, ProductConversation, Project,
     RemoteControlStatus,
 };
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
@@ -355,7 +355,7 @@ pub struct TaskRow {
 }
 
 impl TaskRow {
-    pub fn from_task(task: &ProductTask, run_states: &ConversationRunStates) -> Self {
+    pub fn from_task(task: &ProductConversation, run_states: &ConversationRunStates) -> Self {
         Self {
             id: task.id.as_str().to_owned(),
             project_id: task.project_id.as_str().to_owned(),

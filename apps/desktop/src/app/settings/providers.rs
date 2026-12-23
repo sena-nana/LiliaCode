@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use lilia_contracts::TaskId;
+use lilia_contracts::ConversationId;
 use lilia_harness::{
     DiscoveredProviderModel, HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaModelLimits,
     LiliaPermissionMode, LiliaProfileSpec, LiliaProviderProfile, NamedCustomProfile,
@@ -1725,7 +1725,7 @@ impl LiliaDesktopApp {
         let store = session.store;
         let spec = self.harness_write().activate_custom_profile(name)?;
         let task_id = store.shell().active_task_id().get_untracked();
-        if let Ok(task) = TaskId::new(&task_id) {
+        if let Ok(task) = ConversationId::new(&task_id) {
             self.harness_read().set_task_mode_override(&task, None)?;
             self.sync_session_state(store, &task_id);
         }

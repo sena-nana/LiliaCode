@@ -4482,8 +4482,6 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
-    use lilia_contracts::{ExpectedRevision, ProductEntity};
-    use lilia_storage::ProductRepository;
     use nana_ui::runtime::view::{StoreList, StorePath};
     use nana_ui_devtools::headless::{HeadlessHost, HeadlessOptions, headless_geometry};
     use nana_ui_platform::WindowId;
@@ -4607,12 +4605,15 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
             .expect("t2 turn 2");
 
         for tid in [&t1.id, &t2.id] {
-            let mut task = runtime.product_store().get_task(tid).expect("get task");
-            let expected = ExpectedRevision::new(task.revision.get()).expect("rev");
+            let mut task = runtime
+                .product_store()
+                .get_conversation(tid)
+                .expect("get task");
+            let expected = task.revision.into();
             task.interrupted_at = Some(1);
             runtime
                 .product_store()
-                .update_entity(ProductEntity::Task(task), expected)
+                .update_conversation(task, expected)
                 .expect("mark interrupted");
         }
         task_one_id = t1.id;
@@ -4642,7 +4643,7 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
         .store;
     assert_eq!(store.shell().interrupted_tasks().len(), 2);
 
-    let wait_until_idle = |host: &mut Host, tid: &lilia_harness::TaskId| {
+    let wait_until_idle = |host: &mut Host, tid: &lilia_harness::ConversationId| {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             host.turn_until_quiescent(Duration::from_millis(16), 8);

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use lilia_contracts::{ProductError, ProductTask, ProductTaskStatus, ProjectId, TaskId};
+use lilia_contracts::{ConversationId, ProductConversation, ProductError, ProjectId};
 use lilia_platform::power::KeepAwakeGuard;
 use lilia_plugin_coding::{
     DEFAULT_MAX_DIFF_BYTES, git_diff_bounded, git_diff_staged, git_diff_unstaged,
@@ -102,7 +102,7 @@ impl HarnessRemoteCommandHandler {
 
     fn spawn_session_sse_relay(
         &self,
-        task_id: &TaskId,
+        task_id: &ConversationId,
         session_id: &str,
     ) -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
         let manager = self.attached_manager()?;
@@ -179,7 +179,12 @@ impl HarnessRemoteCommandHandler {
         Some((stop, join))
     }
 
-    fn emit_run_outcome_events(&self, task_id: &TaskId, session_id: &str, status: &AgentRunStatus) {
+    fn emit_run_outcome_events(
+        &self,
+        task_id: &ConversationId,
+        session_id: &str,
+        status: &AgentRunStatus,
+    ) {
         let status_label = run_status_str(status);
         match status {
             AgentRunStatus::WaitingApproval => {
@@ -314,11 +319,11 @@ impl HarnessRemoteCommandHandler {
 
     fn bound_session_events(
         &self,
-        task_id: &TaskId,
+        task_id: &ConversationId,
     ) -> Result<Option<(String, Vec<AgentEventEnvelope>)>, RemoteError> {
         let bindings = self
             .product_store
-            .list_bindings_for_task(task_id)
+            .list_bindings_for_conversation(task_id)
             .map_err(product_to_remote_error)?;
         let Some(binding) = bindings.first() else {
             return Ok(None);
@@ -330,13 +335,13 @@ impl HarnessRemoteCommandHandler {
         Ok(Some((session.session_id, session.events)))
     }
 
-    fn task_status(&self, task: &ProductTask) -> &'static str {
-        task_status_str(self.engine.run_states().reported_status(task))
+    fn task_status(&self, task: &ProductConversation) -> &'static str {
+        self.engine.run_states().reported_status(task)
     }
 
     fn serialize_task_summary(
         &self,
-        task: &ProductTask,
+        task: &ProductConversation,
         project_names: &BTreeMap<String, String>,
     ) -> Value {
         let project_name = project_names.get(task.project_id.as_str()).cloned();
@@ -347,7 +352,7 @@ impl HarnessRemoteCommandHandler {
             "projectName": project_name,
             "title": task.title,
             "status": self.task_status(task),
-            "dependsOn": task.depends_on.iter().map(|d| d.as_str()).collect::<Vec<_>>(),
+            "dependsOn": [],
             "createdAt": task.created_at,
             "updatedAt": task.updated_at,
             "pinned": task.pinned,
@@ -363,7 +368,7 @@ impl HarnessRemoteCommandHandler {
         let project_names = self.project_names()?;
         let tasks = self
             .product_store
-            .list_tasks()
+            .list_conversations()
             .map_err(product_to_remote_error)?;
         let encoded_tasks: Vec<Value> = tasks
             .iter()
@@ -381,7 +386,7 @@ impl HarnessRemoteCommandHandler {
         let task_id = parse_task_id(request, "taskId")?;
         let task = self
             .product_store
-            .get_task(&task_id)
+            .get_conversation(&task_id)
             .map_err(product_to_remote_error)?;
         let project_names = self.project_names()?;
         let bound = self.bound_session_events(&task_id)?;
@@ -457,7 +462,7 @@ impl HarnessRemoteCommandHandler {
         let task_id = parse_task_id(request, "taskId")?;
         let _ = self
             .product_store
-            .get_task(&task_id)
+            .get_conversation(&task_id)
             .map_err(product_to_remote_error)?;
         let limit = request
             .get("limit")
@@ -521,7 +526,7 @@ impl HarnessRemoteCommandHandler {
         let task_id = parse_task_id(request, "taskId")?;
         let _ = self
             .product_store
-            .get_task(&task_id)
+            .get_conversation(&task_id)
             .map_err(product_to_remote_error)?;
         let after_event_id = request
             .get("afterEventId")
@@ -576,7 +581,7 @@ impl HarnessRemoteCommandHandler {
         let task_id = parse_task_id(request, "taskId")?;
         let _ = self
             .product_store
-            .get_task(&task_id)
+            .get_conversation(&task_id)
             .map_err(product_to_remote_error)?;
         let interactions: Vec<Value> = self
             .bound_session_events(&task_id)?
@@ -727,7 +732,7 @@ impl HarnessRemoteCommandHandler {
 
     fn execute_task_turn<F>(
         &self,
-        task_id: &TaskId,
+        task_id: &ConversationId,
         session_id: &str,
         run_fn: F,
     ) -> Result<crate::AgentRunResult, RemoteError>
@@ -872,7 +877,7 @@ impl HarnessRemoteCommandHandler {
                     .to_owned();
                 let task_id = self
                     .product_store
-                    .find_task_id_by_session(&session_id)
+                    .find_conversation_by_session(&session_id)
                     .map_err(product_to_remote_error)?
                     .ok_or_else(|| {
                         RemoteError::not_found(format!("no task bound to session `{session_id}`"))
@@ -905,11 +910,11 @@ impl HarnessRemoteCommandHandler {
         let task_id = parse_task_id(request, "taskId")?;
         let _ = self
             .product_store
-            .get_task(&task_id)
+            .get_conversation(&task_id)
             .map_err(product_to_remote_error)?;
         let bindings = self
             .product_store
-            .list_bindings_for_task(&task_id)
+            .list_bindings_for_conversation(&task_id)
             .map_err(product_to_remote_error)?;
         let session_id = bindings
             .first()
@@ -954,7 +959,7 @@ impl HarnessRemoteCommandHandler {
             .map_err(product_to_remote_error)?;
         let tasks = self
             .product_store
-            .list_tasks()
+            .list_conversations()
             .map_err(product_to_remote_error)?;
         let session_count = self
             .engine
@@ -1031,7 +1036,7 @@ impl HarnessRemoteCommandHandler {
 
     fn handle_harness_trajectory_read(&self, request: &Value) -> Result<Value, RemoteError> {
         let view = if let Some(raw_task) = optional_non_empty_str(request, "taskId") {
-            let task_id = TaskId::new(raw_task).map_err(product_to_remote_error)?;
+            let task_id = ConversationId::new(raw_task).map_err(product_to_remote_error)?;
             let mode = self.current_mode()?;
             self.task_bridge(&mode)
                 .task_trajectory(&task_id)
@@ -1054,7 +1059,7 @@ impl HarnessRemoteCommandHandler {
 
     fn handle_harness_subagents_read(&self, request: &Value) -> Result<Value, RemoteError> {
         let subagents = if let Some(raw_task) = optional_non_empty_str(request, "taskId") {
-            let task_id = TaskId::new(raw_task).map_err(product_to_remote_error)?;
+            let task_id = ConversationId::new(raw_task).map_err(product_to_remote_error)?;
             let mode = self.current_mode()?;
             self.task_bridge(&mode)
                 .task_subagents(&task_id)
@@ -1189,10 +1194,10 @@ impl HarnessRemoteCommandHandler {
         let project_id = if let Some(raw_project) = optional_non_empty_str(request, "projectId") {
             ProjectId::new(raw_project).map_err(product_to_remote_error)?
         } else if let Some(raw_task) = optional_non_empty_str(request, "taskId") {
-            let task_id = TaskId::new(raw_task).map_err(product_to_remote_error)?;
+            let task_id = ConversationId::new(raw_task).map_err(product_to_remote_error)?;
             let task = self
                 .product_store
-                .get_task(&task_id)
+                .get_conversation(&task_id)
                 .map_err(product_to_remote_error)?;
             task.project_id
         } else {
@@ -1774,17 +1779,6 @@ fn project_remote_timeline_events(events: &[AgentEventEnvelope]) -> Vec<RemoteTi
     out
 }
 
-fn task_status_str(status: ProductTaskStatus) -> &'static str {
-    match status {
-        ProductTaskStatus::Draft => "draft",
-        ProductTaskStatus::Waiting => "waiting",
-        ProductTaskStatus::Running => "running",
-        ProductTaskStatus::Blocked => "blocked",
-        ProductTaskStatus::Done => "done",
-        ProductTaskStatus::Cancelled => "cancelled",
-    }
-}
-
 fn run_status_str(status: &AgentRunStatus) -> &'static str {
     match status {
         AgentRunStatus::Completed => "completed",
@@ -1796,9 +1790,9 @@ fn run_status_str(status: &AgentRunStatus) -> &'static str {
     }
 }
 
-fn parse_task_id(obj: &Value, field: &str) -> Result<TaskId, RemoteError> {
+fn parse_task_id(obj: &Value, field: &str) -> Result<ConversationId, RemoteError> {
     let raw = required_non_empty_str(obj, field)?;
-    TaskId::new(raw).map_err(product_to_remote_error)
+    ConversationId::new(raw).map_err(product_to_remote_error)
 }
 
 fn required_non_empty_str(obj: &Value, field: &str) -> Result<String, RemoteError> {
@@ -1815,7 +1809,7 @@ fn optional_non_empty_str(obj: &Value, field: &str) -> Option<String> {
 }
 
 fn project_pending_interaction_json(
-    task_id: &TaskId,
+    task_id: &ConversationId,
     req: &mutsuki_agent_contracts::InteractionRequest,
 ) -> Value {
     let kind = if req.kind == InteractionKind::PlanConfirm

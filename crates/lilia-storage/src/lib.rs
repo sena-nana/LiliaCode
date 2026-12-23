@@ -3,16 +3,18 @@
 //! This crate does **not** define Agent Runtime session/tool semantics. Projection
 //! repositories persist timeline / todo / artifact / pending product surfaces,
 //! while an isolated opaque repository persists resumable runtime bytes.
-//! Product domain repositories persist Project / Task / Binding.
+//! Product domain repositories persist Project / Task / Conversation / Binding.
 //! Durable AgentKit MCP/Skills registry files under `$LILIA_HOME/config/` are
 //! loaded here for Host / Shared Services.
 
 mod agentkit_registry;
 mod artifact_policy;
+mod conversation;
 mod db;
 mod legacy_import;
 mod paths;
 mod product;
+mod product_schema;
 mod repository;
 mod runtime_state;
 mod sqlite;
@@ -38,17 +40,16 @@ pub use artifact_policy::{
 pub use db::{Db, DbError, Migration, open_owned_for_reading, open_read_only_connection};
 pub use legacy_import::{
     LegacyImportCounts, LegacyImportPreview, LegacyImportReport, LegacyImportedMessage,
-    MigrationRunRecord, execute_legacy_import, list_legacy_messages_for_task, list_migration_runs,
-    preview_legacy_import,
+    MigrationRunRecord, execute_legacy_import, list_legacy_messages_for_conversation,
+    list_migration_runs, preview_legacy_import,
 };
 pub use paths::{
     AGENT_RUNTIME_DB_FILE, LEGACY_DESKTOP_DB_FILE, LILIA_HOME_ENV, LiliaDataPaths, PRODUCT_DB_FILE,
     PRODUCT_PROJECTIONS_DB_FILE,
 };
-pub use product::{
-    LegacySessionProvenance, PRODUCT_SCHEMA_VERSION, SqliteProductStore,
-    ensure_product_schema_supported,
-};
+pub use conversation::UnreadableConversation;
+pub use product::{LegacySessionProvenance, SqliteProductStore};
+pub use product_schema::{PRODUCT_SCHEMA_VERSION, ensure_product_schema_supported};
 pub use repository::{ProductRepository, ensure_expected_revision};
 pub use runtime_state::SqliteAgentRuntimeStateStore;
 pub use sqlite::SqliteTimelineProjectionStore;

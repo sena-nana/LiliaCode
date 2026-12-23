@@ -1,4 +1,4 @@
-use lilia_contracts::TaskId;
+use lilia_contracts::ConversationId;
 use mutsuki_agent_contracts::{
     AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage, AgentRole, AgentSession,
     ContextInjectionPlacement, ContextProvenance,
@@ -108,7 +108,7 @@ impl Default for ContextCompactionOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextCompactionReport {
-    pub task_id: TaskId,
+    pub task_id: ConversationId,
     pub source_session_id: String,
     pub compacted_session_id: String,
     pub compacted: bool,

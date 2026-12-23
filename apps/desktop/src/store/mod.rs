@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use lilia_harness::{
     AgentMessage, ConversationRunStates, LiliaMode, LiliaPermissionMode, LiliaTrajectoryView,
-    ProductTask, Project,
+    ProductConversation, Project,
 };
 use nana_ui::runtime::view::{Store, StorePath};
 
@@ -141,7 +141,7 @@ impl WorkbenchStore {
     pub fn from_persisted(
         mode: LiliaMode,
         projects: &[Project],
-        tasks: &[ProductTask],
+        tasks: &[ProductConversation],
         run_states: &ConversationRunStates,
         active_project_id: String,
         active_task_id: String,

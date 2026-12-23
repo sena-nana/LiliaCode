@@ -882,7 +882,7 @@ pub(super) fn preview_task_checkpoint_via_harness(
     task_id: &str,
     turn_id: &str,
 ) -> Result<(Vec<String>, Vec<String>, String), String> {
-    let parsed_task = TaskId::new(task_id).map_err(|err| err.to_string())?;
+    let parsed_task = ConversationId::new(task_id).map_err(|err| err.to_string())?;
     let guard = harness.read().unwrap_or_else(|e| e.into_inner());
     let preview = guard
         .preview_task_checkpoint_restore(&parsed_task, turn_id)
@@ -913,7 +913,7 @@ pub(super) fn restore_task_checkpoint_via_harness(
     turn_id: &str,
     rewind_conversation: bool,
 ) -> Result<(usize, usize), String> {
-    let parsed_task = TaskId::new(task_id).map_err(|err| err.to_string())?;
+    let parsed_task = ConversationId::new(task_id).map_err(|err| err.to_string())?;
     let guard = harness.read().unwrap_or_else(|e| e.into_inner());
     let outcome = guard
         .restore_task_checkpoint_with_options(&parsed_task, turn_id, rewind_conversation)

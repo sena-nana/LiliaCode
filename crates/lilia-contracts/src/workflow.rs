@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentSessionRef, AssignmentId, ProductRevision, TaskId, WorkflowId, WorkflowRunId};
+use crate::{
+    AgentSessionRef, AssignmentId, ConversationId, ProductRevision, TaskId, WorkflowId,
+    WorkflowRunId,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -155,7 +158,7 @@ pub struct ProductWorkflowRun {
     pub id: WorkflowRunId,
     pub workflow_id: WorkflowId,
     pub workflow_version: u64,
-    pub task_id: Option<TaskId>,
+    pub conversation_id: Option<ConversationId>,
     pub status: ProductWorkflowRunStatus,
     pub node_projection_ref: Option<String>,
     pub agent_session: Option<AgentSessionRef>,
@@ -231,7 +234,7 @@ impl ProductWorkflowRun {
     pub fn new(
         id: WorkflowRunId,
         workflow: &ProductWorkflow,
-        task_id: Option<TaskId>,
+        conversation_id: Option<ConversationId>,
     ) -> Result<Self, crate::ProductError> {
         if workflow.status != ProductWorkflowStatus::Published {
             return Err(crate::ProductError::InvalidState {
@@ -242,7 +245,7 @@ impl ProductWorkflowRun {
             id,
             workflow_id: workflow.id.clone(),
             workflow_version: workflow.version,
-            task_id,
+            conversation_id,
             status: ProductWorkflowRunStatus::Queued,
             node_projection_ref: None,
             agent_session: None,
@@ -299,7 +302,7 @@ mod tests {
             ProductWorkflowRun::new(
                 WorkflowRunId::new("run-1").unwrap(),
                 &workflow,
-                Some(TaskId::new("task-1").unwrap())
+                Some(ConversationId::new("conversation-1").unwrap())
             ),
             Err(crate::ProductError::InvalidState { .. })
         ));
@@ -307,7 +310,7 @@ mod tests {
         let run = ProductWorkflowRun::new(
             WorkflowRunId::new("run-1").unwrap(),
             &workflow,
-            Some(TaskId::new("task-1").unwrap()),
+            Some(ConversationId::new("conversation-1").unwrap()),
         )
         .unwrap();
         assert_eq!(run.status, ProductWorkflowRunStatus::Queued);

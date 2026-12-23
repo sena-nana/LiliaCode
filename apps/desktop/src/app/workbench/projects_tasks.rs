@@ -91,7 +91,7 @@ impl LiliaDesktopApp {
             let pid = ProjectId::new(&project_id).map_err(HarnessError::from)?;
             let _ = self.harness_read().rename_project(&pid, trimmed)?;
         } else if !task_id.is_empty() {
-            let tid = TaskId::new(&task_id).map_err(HarnessError::from)?;
+            let tid = ConversationId::new(&task_id).map_err(HarnessError::from)?;
             let _ = self.harness_read().rename_task(&tid, trimmed)?;
         }
         store.shell().renaming_project_id().set(String::new());
@@ -163,7 +163,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let tid = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let tid = ConversationId::new(task_id).map_err(HarnessError::from)?;
         let _ = self.harness_read().interrupt_task(&tid);
         self.harness_read().delete_task(&tid)?;
         self.persistence.remove_task_draft(task_id);
@@ -482,12 +482,12 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(task_id).map_err(HarnessError::from)?;
         let mut pinned = store.shell().pinned_task_ids().get_untracked();
         let now_pinned = !pinned.iter().any(|id| id == task_id);
         self.harness_read()
             .product_store()
-            .set_task_pinned(&parsed_task, now_pinned)
+            .set_conversation_pinned(&parsed_task, now_pinned)
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
         if now_pinned {
             pinned.push(task_id.to_owned());
@@ -543,13 +543,13 @@ impl LiliaDesktopApp {
         let guard = self.harness_read();
         let product_store = guard.product_store();
         for task_id in &to_archive {
-            let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+            let parsed_task = ConversationId::new(task_id).map_err(HarnessError::from)?;
             let _ = guard.interrupt_task(&parsed_task);
             let was_pinned = pinned.iter().any(|id| id == task_id);
             product_store
-                .set_task_archived(&parsed_task, true)
+                .set_conversation_archived(&parsed_task, true)
                 .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
-            let _ = product_store.set_task_pinned(&parsed_task, false);
+            let _ = product_store.set_conversation_pinned(&parsed_task, false);
             archived.push(task_id.clone());
             pinned.retain(|id| id != task_id);
             undo_items.push(ArchivedTaskUndoItem {
@@ -655,10 +655,10 @@ impl LiliaDesktopApp {
             return self.archive_task_immediately(window_id, cx, task_id);
         }
 
-        let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(task_id).map_err(HarnessError::from)?;
         self.harness_read()
             .product_store()
-            .set_task_archived(&parsed_task, false)
+            .set_conversation_archived(&parsed_task, false)
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
         archived.retain(|id| id != task_id);
         store.shell().archived_task_ids().set(archived);
@@ -723,14 +723,14 @@ impl LiliaDesktopApp {
         let guard = self.harness_read();
         let product_store = guard.product_store();
         for item in &items {
-            if let Ok(parsed_task) = TaskId::new(&item.task_id)
-                && product_store.get_task(&parsed_task).is_ok()
+            if let Ok(parsed_task) = ConversationId::new(&item.task_id)
+                && product_store.get_conversation(&parsed_task).is_ok()
             {
                 product_store
-                    .set_task_archived(&parsed_task, false)
+                    .set_conversation_archived(&parsed_task, false)
                     .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
                 if item.was_pinned {
-                    let _ = product_store.set_task_pinned(&parsed_task, true);
+                    let _ = product_store.set_conversation_pinned(&parsed_task, true);
                     if !pinned.iter().any(|id| id == &item.task_id) {
                         pinned.push(item.task_id.clone());
                     }
@@ -879,11 +879,11 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(task_id).map_err(HarnessError::from)?;
         let parsed_pid = ProjectId::new(target_project_id.trim()).map_err(HarnessError::from)?;
         self.harness_read()
             .product_store()
-            .move_task_project(&parsed_task, &parsed_pid)
+            .move_conversation(&parsed_task, &parsed_pid)
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
         let active_task = store.shell().active_task_id().get_untracked();
         let next_pref_proj = if active_task == task_id {
@@ -992,7 +992,7 @@ impl LiliaDesktopApp {
         if let Some(ctx) = self.dispatch_context_for(window_id, context) {
             let has_provider = self.harness_read().has_registered_provider();
             if has_provider
-                && let Ok(parsed_task) = TaskId::new(task_id)
+                && let Ok(parsed_task) = ConversationId::new(task_id)
                 && self
                     .harness_read()
                     .task_messages(&parsed_task)
@@ -1063,7 +1063,7 @@ impl LiliaDesktopApp {
         if current_task.is_empty() {
             return Ok(());
         }
-        let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(&current_task).map_err(HarnessError::from)?;
         let aborted = self
             .harness_read()
             .abort_subagent(&parsed_task, subagent_id)?;
@@ -1634,7 +1634,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(task_id).map_err(HarnessError::from)?;
         let parsed_pid = ProjectId::new(target_project_id.trim()).map_err(HarnessError::from)?;
         let target_project = self
             .harness_read()
@@ -1643,7 +1643,7 @@ impl LiliaDesktopApp {
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
         self.harness_read()
             .product_store()
-            .move_task_project(&parsed_task, &parsed_pid)
+            .move_conversation(&parsed_task, &parsed_pid)
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
         if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
@@ -1675,7 +1675,7 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         task_id: &str,
     ) -> Result<Vec<WindowCommand>, DesktopError> {
-        let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(task_id).map_err(HarnessError::from)?;
         if let Some(&existing_id) = self.dedicated_task_windows.get(task_id)
             && self.windows.contains_key(&existing_id)
         {
@@ -1684,7 +1684,7 @@ impl LiliaDesktopApp {
         let task = self
             .harness_read()
             .product_store()
-            .get_task(&parsed_task)
+            .get_conversation(&parsed_task)
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
         let new_id = WindowId(self.next_window_seq.fetch_add(1, Ordering::Relaxed));
         self.pending_window_initial_selection.insert(

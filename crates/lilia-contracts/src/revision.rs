@@ -50,3 +50,9 @@ impl ExpectedRevision {
         self.0
     }
 }
+
+impl From<ProductRevision> for ExpectedRevision {
+    fn from(revision: ProductRevision) -> Self {
+        Self(revision.get())
+    }
+}

@@ -331,7 +331,7 @@ impl LiliaDesktopApp {
         let cancelled = {
             let guard = self.harness_read();
             let target_session_id = (!active_task.is_empty())
-                .then(|| TaskId::new(&active_task).ok())
+                .then(|| ConversationId::new(&active_task).ok())
                 .flatten()
                 .and_then(|tid| guard.task_trajectory(&tid).ok().map(|v| v.session_id));
             if let Some(session_id) = target_session_id.filter(|s| !s.trim().is_empty()) {

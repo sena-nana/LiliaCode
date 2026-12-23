@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
-    AgentSessionRef, ExpectedRevision, ProductEntity, ProductEntityKind, ProductRevision,
-    ProductWorkflow, ProductWorkflowRun, ProductWorkflowRunStatus, ProductWorkflowStatus, TaskId,
-    WorkflowId, WorkflowRunId,
+    AgentSessionRef, ConversationId, ExpectedRevision, ProductEntity, ProductEntityKind,
+    ProductRevision, ProductWorkflow, ProductWorkflowRun, ProductWorkflowRunStatus,
+    ProductWorkflowStatus, WorkflowId, WorkflowRunId,
 };
 use lilia_storage::{ProductRepository as _, SqliteProductStore};
 use rusqlite::params;
@@ -22,7 +22,7 @@ const AUTOMATION_RUN_LOGS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS automation_run_logs (
   run_id TEXT PRIMARY KEY NOT NULL,
   automation_id TEXT NOT NULL,
-  task_id TEXT,
+  conversation_id TEXT,
   status TEXT NOT NULL,
   run_status TEXT,
   started_at_ms INTEGER NOT NULL,
@@ -174,7 +174,7 @@ impl AutomationRunRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomationExecutionOutput {
-    pub task_id: Option<TaskId>,
+    pub task_id: Option<ConversationId>,
     pub session_id: Option<String>,
     pub summary: String,
 }
@@ -182,7 +182,7 @@ pub struct AutomationExecutionOutput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomationExecutionOutcome {
     pub status: ProductWorkflowRunStatus,
-    pub task_id: Option<TaskId>,
+    pub task_id: Option<ConversationId>,
     pub session_id: Option<String>,
     pub summary: String,
     pub error: Option<String>,
@@ -383,7 +383,7 @@ impl AutomationService {
                 existing.definition_ref = Some(serde_json::to_string(&payload)?);
                 existing.revision = existing.revision.next();
                 self.product_store
-                    .update_entity(ProductEntity::Workflow(existing.clone()), expected)?;
+                    .update_workflow(existing.clone(), expected)?;
                 Ok(workflow_to_spec(&existing))
             }
             Ok(_) | Err(lilia_contracts::ProductError::NotFound { .. }) => {
@@ -421,8 +421,7 @@ impl AutomationService {
                     next_run_at_ms,
                 };
                 wf.definition_ref = Some(serde_json::to_string(&payload)?);
-                self.product_store
-                    .create_entity(ProductEntity::Workflow(wf.clone()))?;
+                self.product_store.create_workflow(wf.clone())?;
                 Ok(workflow_to_spec(&wf))
             }
             Err(err) => Err(HarnessError::Storage(err)),
@@ -462,8 +461,7 @@ impl AutomationService {
         if !changed {
             wf.revision = wf.revision.next();
         }
-        self.product_store
-            .update_entity(ProductEntity::Workflow(wf.clone()), expected)?;
+        self.product_store.update_workflow(wf.clone(), expected)?;
         Ok(workflow_to_spec(&wf))
     }
 
@@ -502,7 +500,7 @@ impl AutomationService {
         let guard = db.lock();
         let mut stmt = guard
             .prepare(
-                "SELECT run_id, automation_id, task_id, status, run_status, started_at_ms, finished_at_ms, summary, error
+                "SELECT run_id, automation_id, conversation_id, status, run_status, started_at_ms, finished_at_ms, summary, error
                  FROM automation_run_logs
                  ORDER BY started_at_ms DESC, run_id DESC",
             )
@@ -589,20 +587,19 @@ impl AutomationService {
         let initial_task_id = spec
             .task_id
             .as_deref()
-            .and_then(|raw| TaskId::new(raw.to_owned()).ok());
+            .and_then(|raw| ConversationId::new(raw.to_owned()).ok());
 
         let mut wf_run = ProductWorkflowRun {
             id: run_id.clone(),
             workflow_id: wf.id.clone(),
             workflow_version: wf.version,
-            task_id: initial_task_id.clone(),
+            conversation_id: initial_task_id.clone(),
             status: ProductWorkflowRunStatus::Running,
             node_projection_ref: None,
             agent_session: None,
             revision: ProductRevision::INITIAL,
         };
-        self.product_store
-            .create_entity(ProductEntity::WorkflowRun(wf_run.clone()))?;
+        self.product_store.create_workflow_run(wf_run.clone())?;
 
         let started_at_ms = now_ms;
         let exec_result = execute(&spec);
@@ -628,12 +625,12 @@ impl AutomationService {
         };
 
         let expected_run = ExpectedRevision::new(wf_run.revision.get())?;
-        wf_run.task_id = final_task_id.clone();
+        wf_run.conversation_id = final_task_id.clone();
         wf_run.status = final_status;
         wf_run.agent_session = session_ref;
         wf_run.revision = wf_run.revision.next();
         self.product_store
-            .update_entity(ProductEntity::WorkflowRun(wf_run), expected_run)?;
+            .update_workflow_run(wf_run, expected_run)?;
 
         // Update workflow schedule timestamps (`last_run_at_ms` & `next_run_at_ms`).
         let expected_wf = ExpectedRevision::new(wf.revision.get())?;
@@ -664,7 +661,7 @@ impl AutomationService {
         wf.definition_ref = Some(serde_json::to_string(&payload)?);
         wf.revision = wf.revision.next();
         self.product_store
-            .update_entity(ProductEntity::Workflow(wf.clone()), expected_wf)?;
+            .update_workflow(wf.clone(), expected_wf)?;
 
         let run_status = AutomationRunStatus::from_product_status(final_status);
         let record = AutomationRunRecord {
@@ -863,10 +860,10 @@ impl AutomationService {
         guard
             .execute(
                 "INSERT INTO automation_run_logs
-                   (run_id, automation_id, task_id, status, run_status, started_at_ms, finished_at_ms, summary, error)
+                   (run_id, automation_id, conversation_id, status, run_status, started_at_ms, finished_at_ms, summary, error)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(run_id) DO UPDATE SET
-                   task_id = excluded.task_id,
+                   conversation_id = excluded.conversation_id,
                    status = excluded.status,
                    run_status = excluded.run_status,
                    finished_at_ms = excluded.finished_at_ms,

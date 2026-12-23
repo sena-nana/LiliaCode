@@ -36,7 +36,7 @@ mod tests {
     use lilia_contracts::{
         BrowserControl, BrowserHostDecision, BrowserHostRequestKind, BrowserOperation, BrowserPage,
         BrowserRequest, BrowserScope, BrowserState, BrowserTabRestoration, BrowserTarget,
-        ProjectId, TaskId, is_opaque_browser_resource_ref,
+        ConversationId, ProjectId, is_opaque_browser_resource_ref,
     };
     use mutsuki_agent_contracts::{
         AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentPermissionMode, AgentToolApproval,
@@ -339,7 +339,7 @@ mod tests {
     fn test_scope(tab: &str) -> BrowserScope {
         BrowserScope {
             project_id: ProjectId::new("proj-1").expect("project id"),
-            task_id: TaskId::new("task-1").expect("task id"),
+            task_id: ConversationId::new("task-1").expect("task id"),
             tab_id: tab.to_owned(),
         }
     }
@@ -974,7 +974,7 @@ mod tests {
             input: json!({ "scope": scope_json(&scope) }),
             session_id: Some("sess-1".into()),
             approval: None,
-            context: Some(json!({ "projectId": "proj-1", "taskId": "task-1" })),
+            context: Some(json!({ "projectId": "proj-1", "conversationId": "task-1" })),
             permission_mode: AgentPermissionMode::ReadOnly,
         };
         let obs_res = run_single_task(
@@ -996,7 +996,7 @@ mod tests {
             call_id: Some("call-hijack".into()),
             name: "browser.observe".into(),
             input: json!({
-                "scope": { "projectId": "other-proj", "taskId": "task-1", "tabId": "tab-mutsuki" }
+                "scope": { "projectId": "other-proj", "conversationId": "task-1", "tabId": "tab-mutsuki" }
             }),
             session_id: Some("sess-1".into()),
             approval: None,

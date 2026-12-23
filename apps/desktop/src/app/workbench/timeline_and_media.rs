@@ -19,7 +19,7 @@ impl LiliaDesktopApp {
         let active_task_id = store.shell().active_task_id().get_untracked();
         let mut reprojected = false;
         if !active_task_id.is_empty()
-            && let Ok(task_id) = TaskId::new(&active_task_id)
+            && let Ok(task_id) = ConversationId::new(&active_task_id)
             && let (Ok(messages), Ok(trajectory)) = {
                 let guard = self.harness_read();
                 (

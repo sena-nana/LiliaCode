@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use lilia_contracts::{
-    AgentSessionRef, ArtifactProjection, PendingProjection, PendingProjectionStatus, ProductError,
-    ProductResult, TaskId, TimelineProjectionCommand, TimelineProjectionCursor,
-    TimelineProjectionEvent, TimelineProjectionPage, TodoProjection,
+    AgentSessionRef, ArtifactProjection, ConversationId, PendingProjection,
+    PendingProjectionStatus, ProductError, ProductResult, TimelineProjectionCommand,
+    TimelineProjectionCursor, TimelineProjectionEvent, TimelineProjectionPage, TodoProjection,
 };
 
 /// Port for product timeline / artifact / todo / pending projection persistence.
@@ -13,10 +13,10 @@ use lilia_contracts::{
 /// and must be rebuildable from this store.
 pub trait TimelineProjectionRepository: Send + Sync {
     fn apply(&self, command: TimelineProjectionCommand) -> ProductResult<ProjectionApplyResult>;
-    fn list_for_task(&self, task_id: &TaskId) -> Vec<TimelineProjectionEvent>;
+    fn list_for_task(&self, task_id: &ConversationId) -> Vec<TimelineProjectionEvent>;
     fn list_task_page_before(
         &self,
-        task_id: &TaskId,
+        task_id: &ConversationId,
         before: Option<&TimelineProjectionCursor>,
         limit: usize,
     ) -> ProductResult<TimelineProjectionPage> {
@@ -41,9 +41,9 @@ pub trait TimelineProjectionRepository: Send + Sync {
         })
     }
     fn list_for_session(&self, session: &AgentSessionRef) -> Vec<TimelineProjectionEvent>;
-    fn list_artifacts_for_task(&self, task_id: &TaskId) -> Vec<ArtifactProjection>;
-    fn list_todos_for_task(&self, task_id: &TaskId) -> Vec<TodoProjection>;
-    fn list_pending_for_task(&self, task_id: &TaskId) -> Vec<PendingProjection>;
+    fn list_artifacts_for_task(&self, task_id: &ConversationId) -> Vec<ArtifactProjection>;
+    fn list_todos_for_task(&self, task_id: &ConversationId) -> Vec<TodoProjection>;
+    fn list_pending_for_task(&self, task_id: &ConversationId) -> Vec<PendingProjection>;
     fn list_open_pending(&self) -> Vec<PendingProjection>;
     fn clear_session(&self, session: &AgentSessionRef) -> ProductResult<()>;
     /// Apply commands without clearing. Duplicate ids are ignored.
@@ -226,7 +226,7 @@ impl TimelineProjectionRepository for InMemoryTimelineProjectionStore {
         ))
     }
 
-    fn list_for_task(&self, task_id: &TaskId) -> Vec<TimelineProjectionEvent> {
+    fn list_for_task(&self, task_id: &ConversationId) -> Vec<TimelineProjectionEvent> {
         let store = self.inner.lock().expect("timeline projection store lock");
         let mut events: Vec<_> = store
             .events
@@ -254,7 +254,7 @@ impl TimelineProjectionRepository for InMemoryTimelineProjectionStore {
         events
     }
 
-    fn list_artifacts_for_task(&self, task_id: &TaskId) -> Vec<ArtifactProjection> {
+    fn list_artifacts_for_task(&self, task_id: &ConversationId) -> Vec<ArtifactProjection> {
         let store = self.inner.lock().expect("timeline projection store lock");
         let mut rows: Vec<_> = store
             .artifacts
@@ -266,7 +266,7 @@ impl TimelineProjectionRepository for InMemoryTimelineProjectionStore {
         rows
     }
 
-    fn list_todos_for_task(&self, task_id: &TaskId) -> Vec<TodoProjection> {
+    fn list_todos_for_task(&self, task_id: &ConversationId) -> Vec<TodoProjection> {
         let store = self.inner.lock().expect("timeline projection store lock");
         let mut rows: Vec<_> = store
             .todos
@@ -278,7 +278,7 @@ impl TimelineProjectionRepository for InMemoryTimelineProjectionStore {
         rows
     }
 
-    fn list_pending_for_task(&self, task_id: &TaskId) -> Vec<PendingProjection> {
+    fn list_pending_for_task(&self, task_id: &ConversationId) -> Vec<PendingProjection> {
         let store = self.inner.lock().expect("timeline projection store lock");
         let mut rows: Vec<_> = store
             .pendings
@@ -354,13 +354,13 @@ impl TimelineProjectionRepository for InMemoryTimelineProjectionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lilia_contracts::{PendingProjectionStatus, ProjectionEventId, TaskId};
+    use lilia_contracts::{ConversationId, PendingProjectionStatus, ProjectionEventId};
     use serde_json::json;
 
     fn sample_event(session: &str, sequence: u64) -> TimelineProjectionEvent {
         TimelineProjectionEvent {
             id: ProjectionEventId::from_session_sequence(session, sequence),
-            task_id: TaskId::new("task-1").unwrap(),
+            task_id: ConversationId::new("task-1").unwrap(),
             agent_session: AgentSessionRef::new(session).unwrap(),
             sequence,
             turn_id: Some("turn-1".into()),
@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn task_pages_use_a_stable_exclusive_cursor() {
         let store = InMemoryTimelineProjectionStore::new();
-        let task = TaskId::new("task-1").unwrap();
+        let task = ConversationId::new("task-1").unwrap();
         for sequence in 1..=5 {
             store
                 .apply(TimelineProjectionCommand::UpsertTimelineEvent {
@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn artifact_todo_pending_projection_roundtrip() {
         let store = InMemoryTimelineProjectionStore::new();
-        let task = TaskId::new("task-side").unwrap();
+        let task = ConversationId::new("task-side").unwrap();
         let session = AgentSessionRef::new("sess-side").unwrap();
         store
             .apply(TimelineProjectionCommand::UpsertArtifact {

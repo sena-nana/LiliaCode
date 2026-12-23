@@ -6,7 +6,9 @@ mod viewport;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lilia_harness::{BrowserMouseButton, BrowserPointerEventKind, BrowserScope, ProjectId, TaskId};
+use lilia_harness::{
+    BrowserMouseButton, BrowserPointerEventKind, BrowserScope, ConversationId, ProjectId,
+};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     AnyView, IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
@@ -549,7 +551,7 @@ pub(super) fn active_browser_scope(store: Store<WorkbenchStore>) -> Option<Brows
 pub(super) fn parse_scope(project_id: &str, task_id: &str, tab_id: &str) -> Option<BrowserScope> {
     Some(BrowserScope {
         project_id: ProjectId::new(project_id).ok()?,
-        task_id: TaskId::new(task_id).ok()?,
+        task_id: ConversationId::new(task_id).ok()?,
         tab_id: tab_id.to_owned(),
     })
 }

@@ -86,20 +86,16 @@ mod tests {
         let mut workflow =
             ProductWorkflow::new(WorkflowId::new("workflow-1").unwrap(), "Workflow").unwrap();
         workflow.publish();
-        let mut task = ProductTask::new(task_id.clone(), project_id.clone(), "Task").unwrap();
-        task.interrupted_at = Some(1);
+        let mut conversation =
+            ProductConversation::new(conversation_id.clone(), project_id.clone(), "Conversation")
+                .unwrap();
+        conversation.interrupted_at = Some(1);
         vec![
             ProductEntity::Project(Project::new(project_id.clone(), "Project").unwrap()),
-            ProductEntity::Task(task),
-            ProductEntity::Conversation(
-                ProductConversation::new(
-                    conversation_id.clone(),
-                    project_id.clone(),
-                    Some(task_id.clone()),
-                    "Conversation",
-                )
-                .unwrap(),
+            ProductEntity::Task(
+                ProductTask::new(task_id.clone(), project_id.clone(), "Task").unwrap(),
             ),
+            ProductEntity::Conversation(conversation),
             ProductEntity::Milestone(
                 ProductMilestone::new(
                     MilestoneId::new("milestone-1").unwrap(),
@@ -110,8 +106,7 @@ mod tests {
             ),
             ProductEntity::Binding(AgentSessionBinding {
                 binding_id: BindingId::new("binding-1").unwrap(),
-                task_id: task_id.clone(),
-                conversation_id: Some(conversation_id),
+                conversation_id: conversation_id.clone(),
                 agent_session: AgentSessionRef::new("session-1").unwrap(),
                 profile_id: None,
                 revision: ProductRevision::INITIAL,
@@ -121,14 +116,14 @@ mod tests {
                 ProductWorkflowRun::new(
                     WorkflowRunId::new("run-1").unwrap(),
                     &workflow,
-                    Some(task_id.clone()),
+                    Some(conversation_id.clone()),
                 )
                 .unwrap(),
             ),
             ProductEntity::Assignment(
                 ProductAssignment::new(
                     AssignmentId::new("assignment-1").unwrap(),
-                    task_id.clone(),
+                    task_id,
                     "reviewer",
                     "user-1",
                 )
@@ -137,7 +132,7 @@ mod tests {
             ProductEntity::Artifact(
                 ProductArtifact::new(
                     ArtifactId::new("artifact-1").unwrap(),
-                    task_id,
+                    conversation_id,
                     AgentSessionRef::new("session-1").unwrap(),
                     "artifact-ref-1",
                     "text/plain",

@@ -13,7 +13,7 @@ impl LiliaDesktopApp {
     where
         F: FnOnce(
                 &lilia_harness::LiliaTurnExecutor,
-                &TaskId,
+                &ConversationId,
             ) -> Result<lilia_harness::AgentRunResult, HarnessError>
             + Send
             + 'static,
@@ -43,7 +43,7 @@ impl LiliaDesktopApp {
     where
         F: FnOnce(
                 &lilia_harness::LiliaTurnExecutor,
-                &TaskId,
+                &ConversationId,
             ) -> Result<lilia_harness::AgentRunResult, HarnessError>
             + Send
             + 'static,
@@ -76,12 +76,15 @@ impl LiliaDesktopApp {
     ) -> Result<(), DesktopError>
     where
         T: Send + 'static,
-        P: FnOnce(&lilia_harness::LiliaTurnExecutor, &TaskId) -> Result<(String, T), HarnessError>
+        P: FnOnce(
+                &lilia_harness::LiliaTurnExecutor,
+                &ConversationId,
+            ) -> Result<(String, T), HarnessError>
             + Send
             + 'static,
         R: FnOnce(
                 &lilia_harness::LiliaTurnExecutor,
-                &TaskId,
+                &ConversationId,
                 T,
             ) -> Result<lilia_harness::AgentRunResult, HarnessError>
             + Send
@@ -113,12 +116,15 @@ impl LiliaDesktopApp {
     ) -> Result<(), DesktopError>
     where
         T: Send + 'static,
-        P: FnOnce(&lilia_harness::LiliaTurnExecutor, &TaskId) -> Result<(String, T), HarnessError>
+        P: FnOnce(
+                &lilia_harness::LiliaTurnExecutor,
+                &ConversationId,
+            ) -> Result<(String, T), HarnessError>
             + Send
             + 'static,
         R: FnOnce(
                 &lilia_harness::LiliaTurnExecutor,
-                &TaskId,
+                &ConversationId,
                 T,
             ) -> Result<lilia_harness::AgentRunResult, HarnessError>
             + Send
@@ -132,7 +138,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
 
-        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
         let mut gen_ids = store
             .conversation()
             .live()
@@ -668,7 +674,7 @@ impl LiliaDesktopApp {
             trimmed_raw.clone()
         };
         if editing_turn.is_none()
-            && let Ok(parsed_task) = TaskId::new(&task_id)
+            && let Ok(parsed_task) = ConversationId::new(&task_id)
         {
             let _ = self
                 .harness_read()
@@ -1302,7 +1308,7 @@ impl LiliaDesktopApp {
             && has_queued
             && !is_archived_task
         {
-            let has_blocking_for_task = if let Ok(parsed_task) = TaskId::new(task_id) {
+            let has_blocking_for_task = if let Ok(parsed_task) = ConversationId::new(task_id) {
                 let guard = self.harness_read();
                 let pending_interactions = guard
                     .task_pending_interactions(&parsed_task)

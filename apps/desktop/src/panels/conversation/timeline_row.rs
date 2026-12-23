@@ -15,6 +15,7 @@ use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingRole, SpacingStep, ThemeToken,
 
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg};
 use crate::panels::horizontal_scroll_strip;
+use crate::panels::settings::scope_label_zh;
 use crate::store::{
     ConversationStoreStoreFields, SettingsSection, TimelineStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields, active_conversation_capabilities,
@@ -331,8 +332,9 @@ where
                 .take(4)
                 .map(|mem| {
                     let dispatcher = dispatcher.clone();
-                    let label = format!("记忆引用：{} ({})", mem.title, mem.scope);
-                    let spoken = format!("在记忆设置中查看 {}（{}）", mem.title, mem.scope);
+                    let scope = scope_label_zh(&mem.scope);
+                    let label = format!("记忆引用：{} ({scope})", mem.title);
+                    let spoken = format!("在记忆设置中查看 {}（{scope}）", mem.title);
                     widget(
                         Chip::new(label)
                             .size(ControlSize::Small)

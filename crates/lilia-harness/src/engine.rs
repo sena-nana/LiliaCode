@@ -1107,7 +1107,7 @@ pub(crate) struct PromptResolver {
 }
 
 impl PromptResolver {
-    pub(crate) fn is_plan_mode_enabled(&self, task_id: &lilia_contracts::TaskId) -> bool {
+    pub(crate) fn is_plan_mode_enabled(&self, task_id: &lilia_contracts::ConversationId) -> bool {
         self.plan_modes.is_enabled(task_id)
     }
 
@@ -1202,7 +1202,7 @@ impl PromptResolver {
     pub(crate) fn resolve_effective_provider_and_model(
         &self,
         profile_id: &str,
-        task_id: Option<&lilia_contracts::TaskId>,
+        task_id: Option<&lilia_contracts::ConversationId>,
         provider_override: Option<&str>,
         model_override: Option<&str>,
     ) -> (Option<String>, Option<String>) {
@@ -1237,7 +1237,7 @@ impl PromptResolver {
     pub(crate) fn resolve_prompt_target(
         &self,
         profile_id: &str,
-        task_id: Option<&lilia_contracts::TaskId>,
+        task_id: Option<&lilia_contracts::ConversationId>,
         provider_override: Option<&str>,
         model_override: Option<&str>,
     ) -> ResolvedPromptTarget {
@@ -2712,7 +2712,7 @@ impl LiliaAgentEngine {
     }
 
     /// The task a session, or the subagent session of one, works on.
-    pub fn task_id_for_session(&self, session_id: &str) -> Option<lilia_contracts::TaskId> {
+    pub fn task_id_for_session(&self, session_id: &str) -> Option<lilia_contracts::ConversationId> {
         resolve_task_id_for_session(
             self.product_store.as_deref(),
             self.subagent_parent_sessions.as_ref(),
@@ -2868,7 +2868,7 @@ impl LiliaAgentEngine {
 
     pub fn effective_lilia_permission_mode(
         &self,
-        task_id: Option<&lilia_contracts::TaskId>,
+        task_id: Option<&lilia_contracts::ConversationId>,
         profile_id: Option<&str>,
         fallback: LiliaPermissionMode,
     ) -> LiliaPermissionMode {
@@ -3137,7 +3137,7 @@ impl LiliaAgentEngine {
     pub fn resolve_effective_provider_and_model(
         &self,
         profile_id: &str,
-        task_id: Option<&lilia_contracts::TaskId>,
+        task_id: Option<&lilia_contracts::ConversationId>,
         provider_override: Option<&str>,
         model_override: Option<&str>,
     ) -> (Option<String>, Option<String>) {
@@ -3152,7 +3152,7 @@ impl LiliaAgentEngine {
     pub fn resolve_prompt_target(
         &self,
         profile_id: &str,
-        task_id: Option<&lilia_contracts::TaskId>,
+        task_id: Option<&lilia_contracts::ConversationId>,
         provider_override: Option<&str>,
         model_override: Option<&str>,
     ) -> ResolvedPromptTarget {
@@ -3461,7 +3461,7 @@ impl LiliaAgentEngine {
 
     pub fn record_task_session_binding(
         &self,
-        task_id: &lilia_contracts::TaskId,
+        task_id: &lilia_contracts::ConversationId,
         session_id: &str,
         baseline_after_seq: u64,
     ) {
@@ -3471,7 +3471,7 @@ impl LiliaAgentEngine {
 
     pub fn push_task_status_note(
         &self,
-        task_id: &lilia_contracts::TaskId,
+        task_id: &lilia_contracts::ConversationId,
         note: impl Into<String>,
     ) {
         self.task_stream_hub.push_status_note(task_id.as_str(), note);
@@ -3479,7 +3479,7 @@ impl LiliaAgentEngine {
 
     pub fn subscribe_task_stream(
         &self,
-        task_id: &lilia_contracts::TaskId,
+        task_id: &lilia_contracts::ConversationId,
         initial_session_id: &str,
     ) -> Result<TaskStreamHandle, HarnessError> {
         let session = self.get_session(initial_session_id)?;
@@ -5433,7 +5433,7 @@ fn render_page_text_with_browser(
     };
     let (Ok(project_id), Ok(task_id)) = (
         lilia_contracts::ProjectId::new("web-fetch"),
-        lilia_contracts::TaskId::new("web-fetch"),
+        lilia_contracts::ConversationId::new("web-fetch"),
     ) else {
         return Err(failed("invalid render scope".into()));
     };
@@ -6312,7 +6312,7 @@ pub(crate) fn resolve_task_id_for_session(
     product_store: Option<&SqliteProductStore>,
     subagent_parent_sessions: Option<&Arc<RwLock<HashMap<String, String>>>>,
     session_id: &str,
-) -> Option<lilia_contracts::TaskId> {
+) -> Option<lilia_contracts::ConversationId> {
     let store = product_store?;
     let mut current = session_id.to_owned();
     if let Some(parents) = subagent_parent_sessions
@@ -6326,7 +6326,7 @@ pub(crate) fn resolve_task_id_for_session(
             }
         }
     }
-    store.find_task_id_by_session(&current).ok().flatten()
+    store.find_conversation_by_session(&current).ok().flatten()
 }
 
 fn extract_checkpoint_target_paths<'a>(tool_name: &str, input: &'a Value) -> Vec<&'a str> {
@@ -7576,9 +7576,9 @@ mod wave1_tests {
             )
             .expect("project");
         let task = store
-            .create_task(
-                lilia_contracts::ProductTask::new(
-                    lilia_contracts::TaskId::new("task-sec").unwrap(),
+            .create_conversation(
+                lilia_contracts::ProductConversation::new(
+                    lilia_contracts::ConversationId::new("task-sec").unwrap(),
                     project.id,
                     "sec",
                 )

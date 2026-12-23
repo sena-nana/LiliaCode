@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use lilia_harness::{
-    AgentEvent, AskUserAnswer, ContextCompactionReport, HarnessError, InteractionRequest,
-    LiveTerminalChunk, ModelStreamEvent, PermissionDecision, PermissionDecisionKind,
-    PermissionRule, PermissionRuleAction, ReasoningEffort, TaskId, TaskStreamHandle,
-    TerminalStreamKind, approve_plan_resolution, build_ask_user_resolution,
+    AgentEvent, AskUserAnswer, ContextCompactionReport, ConversationId, HarnessError,
+    InteractionRequest, LiveTerminalChunk, ModelStreamEvent, PermissionDecision,
+    PermissionDecisionKind, PermissionRule, PermissionRuleAction, ReasoningEffort,
+    TaskStreamHandle, TerminalStreamKind, approve_plan_resolution, build_ask_user_resolution,
     cancel_interaction_resolution, parse_ask_user_form, parse_plan_submission,
     reject_plan_with_feedback_resolution,
 };
@@ -664,7 +664,7 @@ impl LiliaDesktopApp {
         if let Some(reason) = crate::store::task_read_only_reason_untracked(store, task_id) {
             return Some(reason);
         }
-        TaskId::new(task_id).ok().and_then(|parsed| {
+        ConversationId::new(task_id).ok().and_then(|parsed| {
             match self.harness_read().task_access_state(&parsed).ok()? {
                 lilia_harness::TaskAccessState::Writable => None,
                 lilia_harness::TaskAccessState::ReadOnly(reason) => Some(reason),
@@ -775,7 +775,7 @@ impl LiliaDesktopApp {
         };
 
         let workspace_root = self.active_workspace_root(store)?;
-        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
         let guard = self.harness_read();
         let expanded_prompt =
             expand_prompt_mentions_with_mcp(&prompt, workspace_root.as_deref(), |server, uri| {
@@ -1233,7 +1233,7 @@ impl LiliaDesktopApp {
             }
         }
         let workspace_root = self.workspace_root_for_task(task_id);
-        let parsed_task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(task_id).map_err(HarnessError::from)?;
         let run_res = {
             let guard = self.harness_read();
             let expanded_raw = expand_prompt_mentions_with_mcp(
@@ -1305,7 +1305,7 @@ impl LiliaDesktopApp {
         } else {
             (current_project, current_task)
         };
-        let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
         let next = !self.harness_read().is_task_plan_mode(&parsed_task);
         self.harness_read().set_task_plan_mode(&parsed_task, next)?;
         store
@@ -1363,7 +1363,7 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        let parsed_task = TaskId::new(trimmed_task_id).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(trimmed_task_id).map_err(HarnessError::from)?;
         let forked = self
             .harness_read()
             .fork_task(&parsed_task, at_user_turn_index)?;
@@ -1450,7 +1450,7 @@ impl LiliaDesktopApp {
             let harness = self.harness_arc();
             let task_id_owned = current_task.clone();
             std::thread::spawn(move || {
-                let res = TaskId::new(&task_id_owned)
+                let res = ConversationId::new(&task_id_owned)
                     .map_err(|err| err.to_string())
                     .and_then(|parsed_task| {
                         let guard = harness.read().unwrap_or_else(|e| e.into_inner());
@@ -1468,7 +1468,7 @@ impl LiliaDesktopApp {
             });
             return Ok(());
         }
-        let parsed_task = TaskId::new(&current_task).map_err(HarnessError::from)?;
+        let parsed_task = ConversationId::new(&current_task).map_err(HarnessError::from)?;
         let res = self
             .harness_read()
             .compact_task_session(&parsed_task)
@@ -1639,7 +1639,7 @@ impl LiliaDesktopApp {
         if !Self::is_task_generating(store, task_id) {
             return Ok(());
         }
-        if let Ok(parsed) = TaskId::new(task_id) {
+        if let Ok(parsed) = ConversationId::new(task_id) {
             let _ = self.harness_read().interrupt_task(&parsed);
         }
         let mut streams = store.conversation().live().live_streams().get_untracked();
@@ -1683,18 +1683,18 @@ impl LiliaDesktopApp {
                 cx.flush_reactive()?;
                 return Ok(());
             }
-            if let Ok(parsed_task) = TaskId::new(&task_id) {
+            if let Ok(parsed_task) = ConversationId::new(&task_id) {
                 let guard = self.harness_read();
                 let _ = guard.set_task_provider_override(&parsed_task, None);
                 let _ = guard.set_task_model_override(&parsed_task, None);
             }
         } else if cleaned_model.is_none() {
-            if let Ok(parsed_task) = TaskId::new(&task_id) {
+            if let Ok(parsed_task) = ConversationId::new(&task_id) {
                 let guard = self.harness_read();
                 let _ = guard.set_task_provider_override(&parsed_task, None);
                 let _ = guard.set_task_model_override(&parsed_task, None);
             }
-        } else if let Ok(parsed_task) = TaskId::new(&task_id) {
+        } else if let Ok(parsed_task) = ConversationId::new(&task_id) {
             let override_res = self
                 .harness_read()
                 .set_task_model_override(&parsed_task, cleaned_model.as_deref());
@@ -1748,7 +1748,7 @@ impl LiliaDesktopApp {
         {
             let guard = self.harness_read();
             guard.set_default_reasoning_effort(effort)?;
-            if let Ok(parsed_task) = TaskId::new(&task_id) {
+            if let Ok(parsed_task) = ConversationId::new(&task_id) {
                 guard.set_task_reasoning_effort(&parsed_task, effort)?;
             }
         }
@@ -1844,7 +1844,7 @@ impl LiliaDesktopApp {
                 |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
             )
         } else {
-            let parsed_task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+            let parsed_task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
             let exec = self.harness_read().turn_executor();
             let prepared = exec.prepare_regenerate_session(&parsed_task, Some(target_turn))?;
             let _ = exec.run_prepared_turn(&prepared)?;

@@ -14,8 +14,9 @@ use std::sync::atomic::Ordering;
 
 use lilia_contracts::ProjectArchiveState;
 use lilia_harness::{
-    HarnessError, InteractionRequest, LiliaMode, LiliaProviderProfile, LiliaTrajectoryView,
-    ProductTask, Project, ProjectId, ReasoningEffort, TaskId, WorkspaceSandbox,
+    ConversationId, HarnessError, InteractionRequest, LiliaMode, LiliaProviderProfile,
+    LiliaTrajectoryView, ProductConversation, Project, ProjectId, ReasoningEffort,
+    WorkspaceSandbox,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::command::CONTEXT_SURFACE_INPUT;
@@ -807,7 +808,7 @@ impl LiliaDesktopApp {
 
     /// A session of `project` nobody has written in, if there is one: starting a new
     /// conversation goes back to it instead of leaving another empty entry behind.
-    fn reusable_blank_task(&self, project_id: &ProjectId) -> Option<TaskId> {
+    fn reusable_blank_task(&self, project_id: &ProjectId) -> Option<ConversationId> {
         let guard = self.harness_read();
         let tasks = guard.list_tasks().ok()?;
         tasks
@@ -867,7 +868,7 @@ impl LiliaDesktopApp {
     pub(in crate::app) fn apply_project_defaults_to_task(
         &self,
         project: &Project,
-        task_id: &TaskId,
+        task_id: &ConversationId,
     ) {
         let guard = self.harness_read();
         if let Some(mode_key) = project
@@ -1080,7 +1081,7 @@ impl LiliaDesktopApp {
         }
 
         if !active_task_id.is_empty()
-            && let Ok(parsed_task) = TaskId::new(&active_task_id)
+            && let Ok(parsed_task) = ConversationId::new(&active_task_id)
         {
             initial.conversation.composer.plan_mode_enabled = guard.is_task_plan_mode(&parsed_task);
             initial.conversation.composer.permission_mode =
@@ -1169,7 +1170,7 @@ impl LiliaDesktopApp {
         initial.settings.user_plugins =
             user_plugin_rows_from_summaries(&introspection.user_plugins);
         let active_tid = (!active_task_id.is_empty())
-            .then(|| TaskId::new(&active_task_id).ok())
+            .then(|| ConversationId::new(&active_task_id).ok())
             .flatten();
         let prompt_inspection = guard.inspect_prompt_assembly(active_tid.as_ref());
         initial.settings.prompt_model_id = prompt_inspection.model_id.clone();
@@ -1346,7 +1347,7 @@ impl LiliaDesktopApp {
             interactions,
             checkpoints,
         ) = if !active_task_id.is_empty()
-            && let Ok(parsed_task) = TaskId::new(&active_task_id)
+            && let Ok(parsed_task) = ConversationId::new(&active_task_id)
         {
             (
                 guard.is_task_plan_mode(&parsed_task),
@@ -1485,7 +1486,7 @@ impl LiliaDesktopApp {
         &mut self,
         store: Store<WorkbenchStore>,
         projects: &[Project],
-        tasks: &[ProductTask],
+        tasks: &[ProductConversation],
         active_project_id: &str,
         active_task_id: &str,
         plan_enabled: bool,
@@ -2083,7 +2084,7 @@ impl LiliaDesktopApp {
             interactions,
             checkpoints,
         ) = if !active_task_id.is_empty()
-            && let Ok(parsed_task) = TaskId::new(&active_task_id)
+            && let Ok(parsed_task) = ConversationId::new(&active_task_id)
         {
             (
                 guard.is_task_plan_mode(&parsed_task),
@@ -2262,7 +2263,7 @@ impl LiliaDesktopApp {
                 interactions,
                 checkpoints,
             ) = if !task_id.is_empty()
-                && let Ok(parsed_task) = TaskId::new(&task_id)
+                && let Ok(parsed_task) = ConversationId::new(&task_id)
             {
                 (
                     guard.is_task_plan_mode(&parsed_task),
@@ -2407,7 +2408,7 @@ impl LiliaDesktopApp {
         let subagents = if active_task_id.is_empty() {
             Vec::new()
         } else {
-            let task_id = TaskId::new(active_task_id).map_err(HarnessError::from)?;
+            let task_id = ConversationId::new(active_task_id).map_err(HarnessError::from)?;
             self.harness_read().task_subagents(&task_id)?
         };
         let subagent_rows = subagent_rows_from_nodes(&subagents);
@@ -2468,7 +2469,7 @@ impl LiliaDesktopApp {
             {
                 let guard = self.harness_read();
                 for row in &mut rows {
-                    let Ok(task_id) = TaskId::new(&row.id) else {
+                    let Ok(task_id) = ConversationId::new(&row.id) else {
                         continue;
                     };
                     let state = guard.run_states().state(&task_id);
@@ -2527,7 +2528,10 @@ impl LiliaDesktopApp {
     }
 }
 
-pub(super) fn is_task_actively_selectable(task: &ProductTask, projects: &[Project]) -> bool {
+pub(super) fn is_task_actively_selectable(
+    task: &ProductConversation,
+    projects: &[Project],
+) -> bool {
     !task.archived
         && !projects.iter().any(|project| {
             project.id == task.project_id && project.archive == ProjectArchiveState::Archived
@@ -2536,7 +2540,7 @@ pub(super) fn is_task_actively_selectable(task: &ProductTask, projects: &[Projec
 
 pub(super) fn select_default_active_task_id(
     projects: &[Project],
-    tasks: &[ProductTask],
+    tasks: &[ProductConversation],
     preferred_project_id: Option<&str>,
     keep_task_id: Option<&str>,
 ) -> Option<String> {
@@ -2563,7 +2567,7 @@ pub(super) fn select_default_active_task_id(
 pub(super) fn resolve_selection_with_harness(
     harness: &lilia_harness::LiliaHarnessRuntime,
     projects: &[Project],
-    tasks: &[ProductTask],
+    tasks: &[ProductConversation],
     preferred_project_id: Option<&str>,
     preferred_task_id: Option<&str>,
 ) -> Result<ResolvedSelection, DesktopError> {
@@ -2592,7 +2596,7 @@ pub(super) fn resolve_selection_with_harness(
         .unwrap_or_default();
 
     let (messages, trajectory_view, subagents) = if !active_task_id.is_empty() {
-        let task_id = TaskId::new(&active_task_id).map_err(HarnessError::from)?;
+        let task_id = ConversationId::new(&active_task_id).map_err(HarnessError::from)?;
         let messages = harness.task_messages(&task_id)?;
         let trajectory = harness.task_trajectory(&task_id)?;
         let subagents = harness.task_subagents(&task_id)?;
@@ -2639,7 +2643,7 @@ pub(super) fn build_trajectory_jsonl(
 
 pub(in crate::app) fn load_task_checkpoints(
     guard: &lilia_harness::LiliaHarnessRuntime,
-    task_id: &TaskId,
+    task_id: &ConversationId,
 ) -> Vec<TaskCheckpointInfo> {
     guard
         .list_task_checkpoints(task_id)
@@ -2828,7 +2832,7 @@ pub(super) fn extract_match_snippet(text: &str, match_char_idx: usize, max_chars
 pub(crate) fn collect_global_pending_interactions(
     harness: &lilia_harness::LiliaHarnessRuntime,
     projects: &[Project],
-    tasks: &[ProductTask],
+    tasks: &[ProductConversation],
 ) -> Vec<crate::store::GlobalPendingInteractionRow> {
     let mut rows = Vec::new();
     for task in tasks {

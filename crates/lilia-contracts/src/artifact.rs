@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentSessionRef, ArtifactId, ProductRevision, ProjectAssetId, ProjectId, TaskId};
+use crate::{
+    AgentSessionRef, ArtifactId, ConversationId, ProductRevision, ProjectAssetId, ProjectId,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,7 +26,7 @@ pub enum ArtifactRetention {
 #[serde(rename_all = "camelCase")]
 pub struct ProductArtifact {
     pub id: ArtifactId,
-    pub task_id: TaskId,
+    pub conversation_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub source_event_id: Option<String>,
     pub artifact_ref: String,
@@ -77,7 +79,7 @@ pub struct ProjectAsset {
 impl ProductArtifact {
     pub fn new(
         id: ArtifactId,
-        task_id: TaskId,
+        conversation_id: ConversationId,
         agent_session: AgentSessionRef,
         artifact_ref: impl Into<String>,
         media_type: impl Into<String>,
@@ -98,7 +100,7 @@ impl ProductArtifact {
         }
         Ok(Self {
             id,
-            task_id,
+            conversation_id,
             agent_session,
             source_event_id: None,
             artifact_ref,
@@ -212,7 +214,7 @@ mod tests {
     fn materialized_artifact_requires_resource_reference() {
         let mut artifact = ProductArtifact::new(
             ArtifactId::new("artifact-1").unwrap(),
-            TaskId::new("task-1").unwrap(),
+            ConversationId::new("conversation-1").unwrap(),
             AgentSessionRef::new("session-1").unwrap(),
             "agent-artifact-1",
             "text/plain",
@@ -262,7 +264,7 @@ mod tests {
     fn browser_artifact_optional_fields_are_backward_compatible() {
         let artifact: ProductArtifact = serde_json::from_value(json!({
             "id": "artifact-legacy",
-            "taskId": "task-legacy",
+            "conversationId": "conversation-legacy",
             "agentSession": "session-legacy",
             "sourceEventId": null,
             "artifactRef": "legacy",

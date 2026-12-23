@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{BindingId, ConversationId, ProductRevision, TaskId};
+use crate::{BindingId, ConversationId, ProductRevision};
 
 /// Opaque AgentKit session id reference. Product storage never owns Agent session state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -24,13 +24,12 @@ impl AgentSessionRef {
     }
 }
 
-/// Product ↔ AgentKit session binding. Does not embed Agent turn/tool state.
+/// Conversation ↔ AgentKit session binding. Does not embed Agent turn/tool state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionBinding {
     pub binding_id: BindingId,
-    pub task_id: TaskId,
-    pub conversation_id: Option<ConversationId>,
+    pub conversation_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub profile_id: Option<String>,
     pub revision: ProductRevision,

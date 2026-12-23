@@ -9,8 +9,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lilia_harness::{
-    LiliaHarnessRuntime, LiliaHomeEditor, LiliaHomeReader, LiliaMode, LiliaTrajectoryView,
-    ProductWorkflowRunStatus, ProjectId, TaskId,
+    ConversationId, LiliaHarnessRuntime, LiliaHomeEditor, LiliaHomeReader, LiliaMode,
+    LiliaTrajectoryView, ProductConversation, ProductWorkflowRunStatus, ProjectId,
 };
 use lilia_platform::notification::send_desktop_notification_with_tag;
 use lilia_platform::power::KeepAwakeGuard;
@@ -434,6 +434,9 @@ fn start_service_daemon(
 ) -> Result<ServiceDaemonHandle, Box<dyn std::error::Error>> {
     let writer = HomeWriter::acquire_within(&paths, WriterRole::Service, HOME_PATIENCE)?;
     let runtime = LiliaHarnessRuntime::open(writer, mode)?;
+    for diagnostic in runtime.conversation_recovery_diagnostics() {
+        eprintln!("warning: {diagnostic}");
+    }
     let remote_status = runtime.remote_status()?;
     let keep_awake_requested = options.keep_awake || remote_status.keep_awake_enabled;
     let keep_awake_guard = if keep_awake_requested {
@@ -570,7 +573,13 @@ fn execute_cli(
             json!({ "projects": open_reader()?.list_projects()? })
         }
         ServiceCommand::ListTasks => {
-            json!({ "tasks": open_reader()?.list_tasks()? })
+            let tasks = open_reader()?.list_tasks()?;
+            json!({
+                "tasks": tasks
+                    .iter()
+                    .map(|task| task_json(&task.conversation, task.status))
+                    .collect::<Vec<_>>(),
+            })
         }
         ServiceCommand::ListProviders => {
             json!({ "providers": open_reader()?.list_provider_profiles()? })
@@ -582,7 +591,7 @@ fn execute_cli(
             serde_json::to_value(open_reader()?.validate_user_plugin(&plugin_id)?)?
         }
         ServiceCommand::Trajectory { task_id } => {
-            trajectory_json(&open_reader()?.task_trajectory(&TaskId::new(&task_id)?)?)
+            trajectory_json(&open_reader()?.task_trajectory(&ConversationId::new(&task_id)?)?)
         }
         ServiceCommand::GitStatus { project_id } => {
             let project_id = ProjectId::new(&project_id)?;
@@ -597,7 +606,7 @@ fn execute_cli(
             })
         }
         ServiceCommand::Subagents { task_id } => {
-            let task_id = TaskId::new(&task_id)?;
+            let task_id = ConversationId::new(&task_id)?;
             json!({
                 "task_id": task_id.as_str(),
                 "subagents": open_reader()?.task_subagents(&task_id)?,
@@ -650,7 +659,9 @@ fn execute_cli(
         }
         ServiceCommand::CreateTask { project_id, title } => {
             let project_id = ProjectId::new(&project_id)?;
-            json!({ "task": LiliaHomeEditor::open(&acquire_writer()?)?.create_task(Some(&project_id), &title)? })
+            let task = LiliaHomeEditor::open(&acquire_writer()?)?
+                .create_task(Some(&project_id), &title)?;
+            json!({ "task": task_json(&task, "draft") })
         }
         ServiceCommand::Serve(options) => {
             let shutdown = install_ctrl_c_shutdown_flag();
@@ -668,6 +679,38 @@ fn execute_cli(
     };
 
     Ok(output)
+}
+
+/// Scripts read conversations in the shape they had when each one was also a task.
+fn task_json(conversation: &ProductConversation, status: &str) -> Value {
+    let mut task = json!({
+        "id": conversation.id,
+        "projectId": conversation.project_id,
+        "title": conversation.title,
+        "description": null,
+        "status": status,
+        "priority": "normal",
+        "assignmentId": null,
+        "completionCriteria": [],
+        "milestoneId": null,
+        "workflowId": null,
+        "agentProfileId": null,
+        "blockedReason": null,
+        "dependsOn": [],
+        "parentId": null,
+        "pinned": conversation.pinned,
+        "sortOrder": conversation.sort_order,
+        "archived": conversation.archived,
+        "tags": conversation.labels,
+        "createdAt": conversation.created_at,
+        "updatedAt": conversation.updated_at,
+        "revision": conversation.revision,
+        "legacySource": conversation.legacy_source,
+    });
+    if let Some(at) = conversation.interrupted_at {
+        task["interruptedAt"] = at.into();
+    }
+    task
 }
 
 fn trajectory_json(view: &LiliaTrajectoryView) -> Value {
@@ -812,6 +855,36 @@ mod tests {
             .expect("task id")
             .to_owned();
         assert_eq!(created_task["task"]["title"], "Wire M1 harness");
+        // Scripts read these keys.
+        let created_at = created_task["task"]["createdAt"].clone();
+        assert!(created_at.is_i64());
+        assert_eq!(
+            created_task["task"],
+            json!({
+                "id": task_id,
+                "projectId": project_id,
+                "title": "Wire M1 harness",
+                "description": null,
+                "status": "draft",
+                "priority": "normal",
+                "assignmentId": null,
+                "completionCriteria": [],
+                "milestoneId": null,
+                "workflowId": null,
+                "agentProfileId": null,
+                "blockedReason": null,
+                "dependsOn": [],
+                "parentId": null,
+                "pinned": false,
+                "sortOrder": 0,
+                "archived": false,
+                "tags": [],
+                "createdAt": created_at,
+                "updatedAt": created_at,
+                "revision": 1,
+                "legacySource": null,
+            })
+        );
         assert_eq!(created_task["task"]["projectId"], project_id);
 
         let listed_tasks = execute_cli(
@@ -1517,7 +1590,7 @@ mod tests {
                 false,
             )
             .expect("running turn");
-        let before = desktop.product_store().list_tasks().expect("tasks");
+        let before = desktop.product_store().list_conversations().expect("tasks");
 
         for read in [
             vec!["--status"],
@@ -1562,7 +1635,10 @@ mod tests {
                 });
             }
         });
-        assert_eq!(desktop.product_store().list_tasks().unwrap(), before);
+        assert_eq!(
+            desktop.product_store().list_conversations().unwrap(),
+            before
+        );
     }
 
     #[test]

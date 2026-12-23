@@ -968,7 +968,7 @@ fn archived_task_blocks_prompt_edit_regenerate_and_compact_but_allows_fork_and_r
 
     runtime
         .product_store()
-        .set_task_archived(&task.id, true)
+        .set_conversation_archived(&task.id, true)
         .expect("archive task");
 
     assert!(
@@ -1018,7 +1018,7 @@ fn archived_task_blocks_prompt_edit_regenerate_and_compact_but_allows_fork_and_r
 
     runtime
         .product_store()
-        .set_task_archived(&task.id, false)
+        .set_conversation_archived(&task.id, false)
         .expect("unarchive task");
     let resumed = runtime
         .run_task_prompt(&task.id, "Resumed after unarchive")

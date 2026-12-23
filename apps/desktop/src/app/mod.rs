@@ -15,8 +15,8 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use lilia_harness::{
-    AgentMessage, HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaTrajectoryView, Project,
-    RemoteBridgeServer, SubagentNode, TaskId,
+    AgentMessage, ConversationId, HarnessError, LiliaHarnessRuntime, LiliaMode,
+    LiliaTrajectoryView, Project, RemoteBridgeServer, SubagentNode,
 };
 use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
 use nana_ui::runtime::view::{Store, StorePath};
@@ -389,11 +389,12 @@ impl LiliaDesktopApp {
     }
 
     pub fn from_harness(mut harness: LiliaHarnessRuntime) -> Result<Self, DesktopError> {
-        let existing_tasks_list = harness.list_tasks()?;
-        let valid_task_ids: HashSet<String> = existing_tasks_list
-            .iter()
-            .map(|t| t.id.as_str().to_owned())
-            .collect();
+        // Drafts and attachments of a conversation that cannot be read right now must stay.
+        let existing_task_ids = harness
+            .product_store()
+            .conversation_ids()
+            .map_err(HarnessError::from)?;
+        let valid_task_ids: HashSet<String> = existing_task_ids.iter().cloned().collect();
         let home = harness.paths().home().to_path_buf();
         let theme_preference = read_theme_preference_from_home(&home);
         let appearance = theme_preference.resolve(None);
@@ -406,8 +407,6 @@ impl LiliaDesktopApp {
             let _ = write_drafts_to_home(&home, &persisted_drafts);
         }
         let cleanup_draft_snapshot = persisted_drafts.clone();
-        let cleanup_task_ids: Vec<TaskId> =
-            existing_tasks_list.iter().map(|t| t.id.clone()).collect();
         let cleanup_home = home.clone();
         let initial_att_files: HashSet<std::path::PathBuf> = {
             let att_root = crate::composer::attachments_dir(&cleanup_home);
@@ -472,9 +471,19 @@ impl LiliaDesktopApp {
                         Err(poisoned) => poisoned.into_inner(),
                     };
                     let mut collected = Vec::new();
-                    for tid in &cleanup_task_ids {
-                        if let Ok(msgs) = guard.task_messages(tid) {
-                            collected.extend(msgs);
+                    for id in existing_task_ids {
+                        match ConversationId::new(id.as_str())
+                            .map_err(HarnessError::from)
+                            .and_then(|id| guard.task_messages(&id))
+                        {
+                            Ok(messages) => collected.extend(messages),
+                            Err(err) => {
+                                eprintln!(
+                                    "warning: unused attachments are kept because conversation \
+                                     `{id}` cannot be read: {err}"
+                                );
+                                return;
+                            }
                         }
                     }
                     HistoryAttachmentRefs::from_messages(&collected)
@@ -936,7 +945,8 @@ impl LiliaDesktopApp {
                 .sync_initial_layout_prefs(&initial_state, browser_allow_localhost);
         }
         if !initial_state.shell.active_task_id.is_empty()
-            && let Ok(parsed_task) = lilia_harness::TaskId::new(&initial_state.shell.active_task_id)
+            && let Ok(parsed_task) =
+                lilia_harness::ConversationId::new(&initial_state.shell.active_task_id)
         {
             let checkpoints = {
                 let guard = self.harness_read();
@@ -1985,6 +1995,9 @@ impl ApplicationState for LiliaDesktopApp {
                 .map_err(HarnessError::from)?,
         };
         let harness = LiliaHarnessRuntime::open(writer, LiliaMode::Standard)?;
+        for diagnostic in harness.conversation_recovery_diagnostics() {
+            eprintln!("warning: {diagnostic}");
+        }
         Self::from_harness(harness)
     }
 

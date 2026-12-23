@@ -8,7 +8,7 @@ use std::thread;
 use lilia_harness::{
     AgentRole, HarnessError, LiliaAgentEngine, LiliaAgentEngineConfig, LiliaHarnessOptions,
     LiliaHarnessRuntime, LiliaMode, LiliaProfileSpec, LiliaProviderConfig, LiliaTrajectoryView,
-    ProductTaskStatus, load_profile_spec, save_profile_spec,
+    load_profile_spec, save_profile_spec,
 };
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
@@ -364,13 +364,6 @@ fn m1_non_blocking_approval_writes_only_when_approved_and_continues_on_rejection
             .len(),
         0
     );
-    let refreshed_task = runtime
-        .list_tasks()
-        .expect("list tasks")
-        .into_iter()
-        .find(|t| t.id == task.id)
-        .expect("task present");
-    assert_eq!(refreshed_task.status, ProductTaskStatus::Draft);
     assert_eq!(
         runtime.run_states().state(&task.id),
         lilia_harness::ConversationRunState::Idle

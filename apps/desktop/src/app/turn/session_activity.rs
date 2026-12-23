@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use lilia_contracts::TaskId;
+use lilia_contracts::ConversationId;
 use lilia_harness::{
     HarnessError, LiliaHarnessRuntime, LiliaMode, PermissionDecisionKind, ProcessInfo,
     SubagentApprovalQueue,
@@ -36,7 +36,7 @@ fn process_title(info: &ProcessInfo) -> String {
 
 pub(in crate::app) fn collect_session_activity(
     harness: &LiliaHarnessRuntime,
-    task_id: &TaskId,
+    task_id: &ConversationId,
 ) -> SessionActivity {
     let processes = harness.agent_processes();
     SessionActivity {
@@ -130,7 +130,7 @@ pub(in crate::app) fn watch_session_activity(
     queue: &SubagentApprovalQueue,
     watched: &std::sync::Mutex<BTreeSet<String>>,
     context: &RuntimeProgramContext<DesktopMessage>,
-    task_id: &TaskId,
+    task_id: &ConversationId,
     turn_ended: &AtomicBool,
 ) {
     // Only the process watch outlives the turn, and one per session is enough.
@@ -189,7 +189,9 @@ impl LiliaDesktopApp {
     /// Loads the session-scoped choices and agent state of `task_id` into the store.
     pub(in crate::app) fn sync_session_state(&self, store: Store<WorkbenchStore>, task_id: &str) {
         let session = store.conversation().session();
-        let parsed = TaskId::new(task_id).ok().filter(|_| !task_id.is_empty());
+        let parsed = ConversationId::new(task_id)
+            .ok()
+            .filter(|_| !task_id.is_empty());
         let (mode, cost_limit, activity) = match &parsed {
             Some(task) => {
                 let guard = self.harness_read();
@@ -296,7 +298,7 @@ impl LiliaDesktopApp {
         };
         let row = rows.remove(index);
         if choice == SubagentApprovalChoice::AllowForSession {
-            let task = TaskId::new(&row.task_id).map_err(HarnessError::from)?;
+            let task = ConversationId::new(&row.task_id).map_err(HarnessError::from)?;
             self.harness_read()
                 .allow_tool_for_session(&task, &row.tool)?;
         }
@@ -348,7 +350,7 @@ impl LiliaDesktopApp {
         if task_id.is_empty() {
             return Ok(());
         }
-        let task = TaskId::new(&task_id).map_err(HarnessError::from)?;
+        let task = ConversationId::new(&task_id).map_err(HarnessError::from)?;
         self.harness_read()
             .set_task_cost_limit_usd(&task, cents.map(|cents| cents as f64 / 100.0))?;
         self.sync_session_state(store, &task_id);
@@ -366,7 +368,7 @@ impl LiliaDesktopApp {
             self.harness_write().switch_mode(mode)?;
             return Ok(());
         }
-        let task = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let task = ConversationId::new(task_id).map_err(HarnessError::from)?;
         self.harness_read()
             .set_task_mode_override(&task, Some(mode))?;
         Ok(())

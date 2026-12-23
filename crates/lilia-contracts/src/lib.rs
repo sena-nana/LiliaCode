@@ -74,11 +74,11 @@ pub use browser::{
     BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind, BrowserTabRestoration,
 };
 pub use command::{
-    IdempotencyKey, Page, PageRequest, ProductCommandMeta, ProductCommandResult, ProductEvent,
-    ProductEventSequence, SortDirection,
+    Actor, IdempotencyKey, Page, PageRequest, ProductCommandMeta, ProductCommandResult,
+    ProductEvent, ProductEventSequence, SortDirection,
 };
 pub use context::ChatContextUsage;
-pub use conversation::{ChatConversationReference, ProductConversation, ProductConversationStatus};
+pub use conversation::{ChatConversationReference, ConversationWorkspace, ProductConversation};
 pub use entity::{ProductEntity, ProductEntityKind};
 pub use error::{ConflictKind, ProductError, ProductResult};
 pub use execution::ExecutionPermission;
@@ -98,8 +98,6 @@ pub use memory::{
 pub use milestone::{ProductMilestone, ProductMilestoneStatus};
 pub use project::{
     DEFAULT_WORKSPACE_PROJECT_ID, DEFAULT_WORKSPACE_PROJECT_NAME, GitWorkspaceRef,
-    ProductProjectArchiveConversationEntry, ProductProjectArchiveInput,
-    ProductProjectArchiveOutcome, ProductProjectArchiveTaskEntry, ProductProjectRemovalOutcome,
     ProductProjectReorderEntry, ProductProjectReorderOutcome, Project, ProjectArchiveState,
     ProjectSettings, default_workspace_project_id, is_default_workspace_project_id,
 };
@@ -125,10 +123,8 @@ pub use sidebar::{
     SidebarNavigationContributionSet, SidebarNavigationIcon, SidebarNavigationTarget,
 };
 pub use task::{
-    AGENT_TODO_PROMOTION_REQUIRED, ProductTask, ProductTaskArchiveConversationEntry,
-    ProductTaskArchiveInput, ProductTaskArchiveOutcome, ProductTaskMoveInput,
-    ProductTaskMoveOutcome, ProductTaskPriority, ProductTaskReorderEntry,
-    ProductTaskReorderOutcome, ProductTaskStatus, TaskDependencyGraph, TaskDependencyRule,
+    AGENT_TODO_PROMOTION_REQUIRED, CompletionCriterion, ProductTask, ProductTaskPriority,
+    ProductTaskStatus, TaskDependencyGraph, TaskDependencyRule,
 };
 pub use terminal::{
     TERMINAL_GRID_CONTRACT_JSON, TerminalCellColor, TerminalCursorShape, TerminalGridCell,

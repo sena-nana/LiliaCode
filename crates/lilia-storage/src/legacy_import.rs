@@ -8,16 +8,15 @@
 //! - Record provenance rows in `legacy_session_provenance` and a durable audit entry
 //!   in `migration_runs` inside `product.db`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
-    ConversationId, ProductConversation, ProductConversationStatus, ProductEntity,
-    ProductEntityKind, ProductError, ProductResult, ProductRevision, ProductTask,
-    ProductTaskPriority, ProductTaskStatus, ProductWorkflow, ProductWorkflowStatus, Project,
-    ProjectArchiveState, ProjectId, TaskId, WorkflowId,
+    ConversationId, ProductConversation, ProductEntityKind, ProductError, ProductResult,
+    ProductRevision, ProductWorkflow, ProductWorkflowStatus, Project, ProjectArchiveState,
+    ProjectId, WorkflowId, default_workspace_project_id,
 };
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
@@ -33,7 +32,7 @@ CREATE TABLE IF NOT EXISTS product_memories (
   id TEXT PRIMARY KEY NOT NULL,
   scope TEXT NOT NULL,
   project_id TEXT,
-  task_id TEXT,
+  conversation_id TEXT,
   title TEXT NOT NULL,
   content TEXT NOT NULL,
   tags_json TEXT NOT NULL DEFAULT '[]',
@@ -46,13 +45,16 @@ CREATE INDEX IF NOT EXISTS idx_product_memories_scope_project
 "#;
 static NEXT_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Imported legacy message row stored in `product_entities` (`legacy_message`) for task hydration.
+/// Imported legacy message row stored in `product_entities` (`legacy_message`) to fill the
+/// conversation it belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyImportedMessage {
     pub id: String,
+    /// The imported conversation that shows this message.
     #[serde(default)]
     pub conversation_id: Option<String>,
+    /// The task the message had in the legacy database.
     #[serde(default)]
     pub task_id: Option<String>,
     pub role: String,
@@ -134,10 +136,6 @@ struct LegacyTaskRow {
     id: String,
     project_id: Option<String>,
     title: String,
-    description: Option<String>,
-    status: String,
-    priority: String,
-    parent_id: Option<String>,
     pinned: bool,
     sort_order: i64,
     archived: bool,
@@ -153,8 +151,6 @@ struct LegacyConversationRow {
     project_id: Option<String>,
     task_id: Option<String>,
     title: String,
-    status: String,
-    archived: bool,
     created_at: i64,
     updated_at: i64,
     legacy_backend: Option<String>,
@@ -276,6 +272,26 @@ pub fn execute_legacy_import(
     let mut skipped_existing = LegacyImportCounts::default();
     let mut warnings = snapshot.warnings;
 
+    let mut known_project_ids: BTreeSet<String> = product_store
+        .list_projects()?
+        .into_iter()
+        .map(|project| project.id.into_inner())
+        .collect();
+    // Before the savepoint, because this opens a transaction of its own.
+    let default_project_id = default_workspace_project_id();
+    let owners = snapshot.tasks.iter().map(|row| &row.project_id);
+    let mut owners = owners.chain(snapshot.conversations.iter().map(|row| &row.project_id));
+    if owners.any(|owner| {
+        owner.as_deref().is_none_or(|id| {
+            ProjectId::new(id).is_err()
+                || !known_project_ids.contains(id)
+                    && !snapshot.projects.iter().any(|row| row.id == id)
+        })
+    }) {
+        product_store.ensure_default_workspace_project(None)?;
+        known_project_ids.insert(default_project_id.as_str().to_owned());
+    }
+
     {
         let db = product_store.db();
         let conn = db.lock();
@@ -286,12 +302,6 @@ pub fn execute_legacy_import(
     }
 
     let import_res: ProductResult<()> = (|| {
-        let mut known_project_ids: BTreeSet<String> = product_store
-            .list_projects()?
-            .into_iter()
-            .map(|p| p.id.as_str().to_owned())
-            .collect();
-
         // 1. Projects
         for row in &snapshot.projects {
             let pid = match ProjectId::new(row.id.clone()) {
@@ -327,63 +337,44 @@ pub fn execute_legacy_import(
             imported.projects += 1;
         }
 
-        // 2. Tasks
-        let mut known_task_ids: BTreeSet<String> = product_store
-            .list_tasks()?
-            .into_iter()
-            .map(|t| t.id.as_str().to_owned())
-            .collect();
+        let project_or_default = |raw: Option<&str>| {
+            raw.and_then(|raw| ProjectId::new(raw).ok())
+                .filter(|id| known_project_ids.contains(id.as_str()))
+                .unwrap_or_else(|| default_project_id.clone())
+        };
+
+        // 2. Tasks. Every legacy task is a conversation.
+        let mut known_conversation_ids: BTreeSet<String> =
+            product_store.conversation_ids()?.into_iter().collect();
+        let mut imported_task_ids = BTreeSet::new();
 
         for row in &snapshot.tasks {
-            let tid = match TaskId::new(row.id.clone()) {
+            let cid = match ConversationId::new(row.id.clone()) {
                 Ok(id) => id,
                 Err(_) => {
                     warnings.push(format!("skipped legacy task with invalid id `{}`", row.id));
                     continue;
                 }
             };
-            if known_task_ids.contains(tid.as_str()) {
+            if known_conversation_ids.contains(cid.as_str()) {
                 skipped_existing.tasks += 1;
             } else {
-                let project_id = match row
-                    .project_id
-                    .as_deref()
-                    .and_then(|raw| ProjectId::new(raw.to_owned()).ok())
-                    .filter(|pid| known_project_ids.contains(pid.as_str()))
-                {
-                    Some(pid) => pid,
-                    None => {
-                        let default_proj = product_store.ensure_default_workspace_project(None)?;
-                        known_project_ids.insert(default_proj.id.as_str().to_owned());
-                        default_proj.id
-                    }
-                };
+                let project_id = project_or_default(row.project_id.as_deref());
                 let title = if row.title.trim().is_empty() {
-                    format!("Legacy Task {}", tid.as_str())
+                    format!("Legacy Task {}", cid.as_str())
                 } else {
                     row.title.trim().to_owned()
                 };
-                let mut task = ProductTask::new(tid.clone(), project_id, title)?;
-                task.description = row.description.clone();
-                task.status = parse_task_status(&row.status);
-                task.priority = parse_task_priority(&row.priority);
-                task.parent_id = row
-                    .parent_id
-                    .as_deref()
-                    .and_then(|raw| TaskId::new(raw.to_owned()).ok());
-                task.pinned = row.pinned;
-                task.sort_order = row.sort_order;
-                task.archived = row.archived;
-                task.created_at = row.created_at;
-                task.updated_at = row.updated_at;
-                task.legacy_source = Some(
-                    row.legacy_backend
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| LEGACY_SOURCE_LABEL.to_owned()),
-                );
-                product_store.upsert_task(&task)?;
-                known_task_ids.insert(tid.as_str().to_owned());
+                let mut conversation = ProductConversation::new(cid.clone(), project_id, title)?;
+                conversation.pinned = row.pinned;
+                conversation.sort_order = row.sort_order;
+                conversation.archived = row.archived;
+                conversation.created_at = row.created_at;
+                conversation.updated_at = row.updated_at;
+                conversation.legacy_source = Some(legacy_source(row.legacy_backend.as_deref()));
+                product_store.create_conversation(conversation)?;
+                known_conversation_ids.insert(cid.as_str().to_owned());
+                imported_task_ids.insert(cid.as_str().to_owned());
                 imported.tasks += 1;
             }
 
@@ -399,12 +390,12 @@ pub fn execute_legacy_import(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("legacy-task:{}", tid.as_str()));
+                .unwrap_or_else(|| format!("legacy-task:{}", cid.as_str()));
             let inserted = upsert_provenance_idempotent(
                 product_store,
                 &LegacySessionProvenance {
-                    id: format!("prov:{}:{backend}", tid.as_str()),
-                    task_id: tid.as_str().to_owned(),
+                    id: format!("prov:{}:{backend}", cid.as_str()),
+                    task_id: cid.as_str().to_owned(),
                     legacy_backend: backend.to_owned(),
                     legacy_session_id: session_id,
                     disposition: "imported_readonly".to_owned(),
@@ -419,12 +410,9 @@ pub fn execute_legacy_import(
             }
         }
 
-        // 3. Conversations
-        let existing_conversations: BTreeSet<String> = product_store
-            .list_entities(ProductEntityKind::Conversation)?
-            .into_iter()
-            .map(|e| e.id().to_owned())
-            .collect();
+        // 3. Conversations. One that belongs to a task becomes part of the conversation that task
+        // now is. The program never showed the others, so they go to the archive.
+        let mut merged_into = BTreeMap::new();
 
         for row in &snapshot.conversations {
             let cid = match ConversationId::new(row.id.clone()) {
@@ -437,44 +425,33 @@ pub fn execute_legacy_import(
                     continue;
                 }
             };
-            if existing_conversations.contains(cid.as_str()) {
+            let owner = row
+                .task_id
+                .as_deref()
+                .filter(|id| known_conversation_ids.contains(*id));
+            if known_conversation_ids.contains(cid.as_str()) {
                 skipped_existing.conversations += 1;
+            } else if let Some(owner) = owner {
+                merged_into.insert(row.id.as_str(), owner);
+                if imported_task_ids.contains(owner) {
+                    imported.conversations += 1;
+                } else {
+                    skipped_existing.conversations += 1;
+                }
             } else {
-                let project_id = match row
-                    .project_id
-                    .as_deref()
-                    .and_then(|raw| ProjectId::new(raw.to_owned()).ok())
-                    .filter(|pid| known_project_ids.contains(pid.as_str()))
-                {
-                    Some(pid) => pid,
-                    None => {
-                        let default_proj = product_store.ensure_default_workspace_project(None)?;
-                        known_project_ids.insert(default_proj.id.as_str().to_owned());
-                        default_proj.id
-                    }
-                };
-                let task_id = row
-                    .task_id
-                    .as_deref()
-                    .and_then(|raw| TaskId::new(raw.to_owned()).ok())
-                    .filter(|tid| known_task_ids.contains(tid.as_str()));
+                let project_id = project_or_default(row.project_id.as_deref());
                 let title = if row.title.trim().is_empty() {
                     format!("Legacy Conversation {}", cid.as_str())
                 } else {
                     row.title.trim().to_owned()
                 };
-                let mut conv = ProductConversation::new(cid.clone(), project_id, task_id, title)?;
-                conv.status = parse_conversation_status(&row.status);
-                conv.archived = row.archived;
-                conv.created_at = row.created_at;
-                conv.updated_at = row.updated_at;
-                conv.legacy_source = Some(
-                    row.legacy_backend
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| LEGACY_SOURCE_LABEL.to_owned()),
-                );
-                product_store.create_entity(ProductEntity::Conversation(conv))?;
+                let mut conversation = ProductConversation::new(cid.clone(), project_id, title)?;
+                conversation.archived = true;
+                conversation.created_at = row.created_at;
+                conversation.updated_at = row.updated_at;
+                conversation.legacy_source = Some(legacy_source(row.legacy_backend.as_deref()));
+                product_store.create_conversation(conversation)?;
+                known_conversation_ids.insert(cid.as_str().to_owned());
                 imported.conversations += 1;
             }
 
@@ -521,9 +498,17 @@ pub fn execute_legacy_import(
 
         // 4. Legacy messages (stored durably & idempotently in product_entities under legacy_message)
         for row in &snapshot.messages {
+            let conversation_id = row
+                .task_id
+                .as_deref()
+                .filter(|id| known_conversation_ids.contains(*id))
+                .or_else(|| {
+                    let id = row.conversation_id.as_deref()?;
+                    Some(merged_into.get(id).copied().unwrap_or(id))
+                });
             let payload = json!({
                 "id": row.id,
-                "conversationId": row.conversation_id,
+                "conversationId": conversation_id,
                 "taskId": row.task_id,
                 "role": row.role,
                 "content": row.content,
@@ -563,7 +548,7 @@ pub fn execute_legacy_import(
                 {
                     "project"
                 }
-                "task" => "task",
+                "task" => "conversation",
                 _ => "global",
             };
             let project_id = if scope == "project" {
@@ -591,7 +576,7 @@ pub fn execute_legacy_import(
                 let affected = conn
                     .execute(
                         "INSERT OR IGNORE INTO product_memories
-                         (id, scope, project_id, task_id, title, content, tags_json, source, created_at_ms, updated_at_ms)
+                         (id, scope, project_id, conversation_id, title, content, tags_json, source, created_at_ms, updated_at_ms)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                         params![
                             row.id,
@@ -687,7 +672,7 @@ pub fn execute_legacy_import(
                 definition_ref: Some(definition_ref),
                 revision: ProductRevision::INITIAL,
             };
-            product_store.create_entity(ProductEntity::Workflow(workflow))?;
+            product_store.create_workflow(workflow)?;
             imported.automations += 1;
         }
 
@@ -757,83 +742,37 @@ pub fn list_migration_runs(
     product_store.list_migration_runs()
 }
 
-/// Lists imported legacy messages bound to `task_id` in chronological order.
-pub fn list_legacy_messages_for_task(
+/// Lists the legacy messages imported into a conversation in chronological order.
+pub fn list_legacy_messages_for_conversation(
     product_store: &SqliteProductStore,
-    task_id: &str,
+    conversation_id: &str,
 ) -> ProductResult<Vec<LegacyImportedMessage>> {
-    list_legacy_messages_for_task_on_db(&product_store.db(), task_id)
+    list_legacy_messages_for_conversation_on_db(&product_store.db(), conversation_id)
 }
 
-pub(crate) fn list_legacy_messages_for_task_on_db(
+pub(crate) fn list_legacy_messages_for_conversation_on_db(
     db: &crate::Db,
-    task_id: &str,
+    conversation_id: &str,
 ) -> ProductResult<Vec<LegacyImportedMessage>> {
     let conn = db.lock();
-    let mut conv_ids = std::collections::HashSet::new();
-    {
-        let mut conv_stmt = conn
-            .prepare(
-                r#"SELECT payload_json FROM product_entities
-                   WHERE kind = ?1"#,
-            )
-            .map_err(|err| ProductError::Unavailable {
-                message: format!("failed to query conversations for legacy messages: {err}"),
-            })?;
-        let conv_rows = conv_stmt
-            .query_map(params![ProductEntityKind::Conversation.as_str()], |row| {
-                let payload_json: String = row.get(0)?;
-                Ok(payload_json)
-            })
-            .map_err(|err| ProductError::Unavailable {
-                message: format!("failed to map conversations for legacy messages: {err}"),
-            })?;
-        for row in conv_rows {
-            let json_str = row.map_err(|err| ProductError::Unavailable {
-                message: format!("failed to decode conversation row: {err}"),
-            })?;
-            if let Ok(ProductEntity::Conversation(conv)) =
-                serde_json::from_str::<ProductEntity>(&json_str)
-                && conv
-                    .task_id
-                    .as_ref()
-                    .is_some_and(|tid| tid.as_str() == task_id)
-            {
-                conv_ids.insert(conv.id.as_str().to_owned());
-            }
-        }
-    }
+    let failed = |err: rusqlite::Error| ProductError::Unavailable {
+        message: format!("failed to read legacy messages: {err}"),
+    };
     let mut stmt = conn
-        .prepare(
-            r#"SELECT payload_json FROM product_entities
-               WHERE kind = ?1 ORDER BY id ASC"#,
-        )
-        .map_err(|err| ProductError::Unavailable {
-            message: format!("failed to query legacy messages: {err}"),
-        })?;
+        .prepare("SELECT payload_json FROM product_entities WHERE kind = ?1")
+        .map_err(failed)?;
     let rows = stmt
         .query_map(params![LEGACY_MESSAGE_ENTITY_KIND], |row| {
-            let payload_json: String = row.get(0)?;
-            Ok(payload_json)
+            row.get::<_, String>(0)
         })
-        .map_err(|err| ProductError::Unavailable {
-            message: format!("failed to map legacy messages: {err}"),
-        })?;
+        .map_err(failed)?;
     let mut out = Vec::new();
     for row in rows {
-        let json_str = row.map_err(|err| ProductError::Unavailable {
-            message: format!("failed to decode legacy message row: {err}"),
-        })?;
-        if let Ok(msg) = serde_json::from_str::<LegacyImportedMessage>(&json_str) {
-            let matches_task = msg.task_id.as_deref() == Some(task_id)
-                || (msg.task_id.is_none()
-                    && msg
-                        .conversation_id
-                        .as_deref()
-                        .is_some_and(|cid| conv_ids.contains(cid)));
-            if matches_task && !msg.content.trim().is_empty() {
-                out.push(msg);
-            }
+        if let Ok(message) = serde_json::from_str::<LegacyImportedMessage>(&row.map_err(failed)?)
+            && message.conversation_id.as_deref() == Some(conversation_id)
+            && !message.content.trim().is_empty()
+        {
+            out.push(message);
         }
     }
     out.sort_by(|a, b| {
@@ -842,6 +781,13 @@ pub(crate) fn list_legacy_messages_for_task_on_db(
             .then_with(|| a.id.cmp(&b.id))
     });
     Ok(out)
+}
+
+fn legacy_source(backend: Option<&str>) -> String {
+    backend
+        .filter(|backend| !backend.trim().is_empty())
+        .unwrap_or(LEGACY_SOURCE_LABEL)
+        .to_owned()
 }
 
 fn normalize_legacy_timestamp_ms(raw: i64) -> i64 {
@@ -1184,13 +1130,9 @@ fn read_legacy_tasks(
         return Ok(Vec::new());
     };
     let sql = format!(
-        "SELECT CAST(\"{id_col}\" AS TEXT), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM \"tasks\"",
+        "SELECT CAST(\"{id_col}\" AS TEXT), {}, {}, {}, {}, {}, {}, {}, {}, {} FROM \"tasks\"",
         opt_text_expr(&cols, &["project_id"]),
         opt_text_expr(&cols, &["title", "name"]),
-        opt_text_expr(&cols, &["description", "summary"]),
-        opt_text_expr(&cols, &["status"]),
-        opt_text_expr(&cols, &["priority"]),
-        opt_text_expr(&cols, &["parent_id"]),
         opt_int_expr(&cols, &["pinned"], 0),
         opt_int_expr(&cols, &["sort_order"], 0),
         opt_int_expr(&cols, &["archived"], 0),
@@ -1221,28 +1163,16 @@ fn read_legacy_tasks(
                     .get::<_, Option<String>>(1)?
                     .filter(|s| !s.trim().is_empty()),
                 title: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                description: row
-                    .get::<_, Option<String>>(3)?
-                    .filter(|s| !s.trim().is_empty()),
-                status: row
-                    .get::<_, Option<String>>(4)?
-                    .unwrap_or_else(|| "draft".to_owned()),
-                priority: row
-                    .get::<_, Option<String>>(5)?
-                    .unwrap_or_else(|| "normal".to_owned()),
-                parent_id: row
-                    .get::<_, Option<String>>(6)?
-                    .filter(|s| !s.trim().is_empty()),
-                pinned: row.get::<_, i64>(7)? != 0,
-                sort_order: row.get(8)?,
-                archived: row.get::<_, i64>(9)? != 0,
-                created_at: row.get(10)?,
-                updated_at: row.get(11)?,
+                pinned: row.get::<_, i64>(3)? != 0,
+                sort_order: row.get(4)?,
+                archived: row.get::<_, i64>(5)? != 0,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
                 legacy_backend: row
-                    .get::<_, Option<String>>(12)?
+                    .get::<_, Option<String>>(8)?
                     .filter(|s| !s.trim().is_empty()),
                 legacy_session_id: row
-                    .get::<_, Option<String>>(13)?
+                    .get::<_, Option<String>>(9)?
                     .filter(|s| !s.trim().is_empty()),
             })
         })
@@ -1268,12 +1198,10 @@ fn read_legacy_conversations(
         return Ok(Vec::new());
     };
     let sql = format!(
-        "SELECT CAST(\"{id_col}\" AS TEXT), {}, {}, {}, {}, {}, {}, {}, {}, {} FROM \"conversations\"",
+        "SELECT CAST(\"{id_col}\" AS TEXT), {}, {}, {}, {}, {}, {}, {} FROM \"conversations\"",
         opt_text_expr(&cols, &["project_id"]),
         opt_text_expr(&cols, &["task_id"]),
         opt_text_expr(&cols, &["title", "name"]),
-        opt_text_expr(&cols, &["status"]),
-        opt_int_expr(&cols, &["archived"], 0),
         opt_int_expr(&cols, &["created_at"], 0),
         opt_int_expr(&cols, &["updated_at"], 0),
         opt_text_expr(&cols, &["legacy_source", "backend"]),
@@ -1298,17 +1226,13 @@ fn read_legacy_conversations(
                     .get::<_, Option<String>>(2)?
                     .filter(|s| !s.trim().is_empty()),
                 title: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                status: row
-                    .get::<_, Option<String>>(4)?
-                    .unwrap_or_else(|| "active".to_owned()),
-                archived: row.get::<_, i64>(5)? != 0,
-                created_at: row.get(6)?,
-                updated_at: row.get(7)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
                 legacy_backend: row
-                    .get::<_, Option<String>>(8)?
+                    .get::<_, Option<String>>(6)?
                     .filter(|s| !s.trim().is_empty()),
                 legacy_session_id: row
-                    .get::<_, Option<String>>(9)?
+                    .get::<_, Option<String>>(7)?
                     .filter(|s| !s.trim().is_empty()),
             })
         })
@@ -1486,34 +1410,6 @@ fn read_legacy_automations(
     Ok(out)
 }
 
-fn parse_task_status(raw: &str) -> ProductTaskStatus {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "waiting" | "pending" | "queued" => ProductTaskStatus::Waiting,
-        "running" | "in_progress" | "active" => ProductTaskStatus::Running,
-        "blocked" => ProductTaskStatus::Blocked,
-        "done" | "completed" => ProductTaskStatus::Done,
-        "cancelled" | "canceled" => ProductTaskStatus::Cancelled,
-        _ => ProductTaskStatus::Draft,
-    }
-}
-
-fn parse_task_priority(raw: &str) -> ProductTaskPriority {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "low" => ProductTaskPriority::Low,
-        "high" => ProductTaskPriority::High,
-        "urgent" | "critical" => ProductTaskPriority::Urgent,
-        _ => ProductTaskPriority::Normal,
-    }
-}
-
-fn parse_conversation_status(raw: &str) -> ProductConversationStatus {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "waiting" => ProductConversationStatus::Waiting,
-        "closed" | "completed" => ProductConversationStatus::Closed,
-        _ => ProductConversationStatus::Active,
-    }
-}
-
 fn generate_run_id() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1656,12 +1552,23 @@ mod tests {
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].name, "Legacy Core");
 
-        let tasks = store.list_tasks().expect("list tasks");
-        assert_eq!(tasks.len(), 2);
-        assert!(
-            tasks
+        let conversations = store.list_conversations().expect("list conversations");
+        let imported_ids = conversations
+            .iter()
+            .map(|conversation| (conversation.id.as_str(), conversation.archived))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            imported_ids,
+            [("task-legacy-1", false), ("task-legacy-2", false)]
+        );
+        assert!(store.list_tasks().expect("list tasks").is_empty());
+        let messages = list_legacy_messages_for_conversation(&store, "task-legacy-1").unwrap();
+        assert_eq!(
+            messages
                 .iter()
-                .any(|t| t.title == "Migrate auth" && t.status == ProductTaskStatus::Done)
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            ["msg-1", "msg-2"]
         );
 
         let workflows = store
@@ -1690,7 +1597,11 @@ mod tests {
         assert_eq!(second.imported.automations, 0);
         assert_eq!(second.skipped_existing.projects, 1);
         assert_eq!(second.skipped_existing.tasks, 2);
-        assert_eq!(store.list_tasks().expect("tasks after reimport").len(), 2);
+        assert_eq!(second.skipped_existing.conversations, 1);
+        assert_eq!(
+            store.list_conversations().expect("after reimport"),
+            conversations
+        );
 
         // 4. Durable migration_runs audit log records both runs
         let runs = list_migration_runs(&store).expect("list migration runs");
@@ -1732,6 +1643,75 @@ mod tests {
         assert_eq!(report.status, "completed");
         assert_eq!(report.imported, LegacyImportCounts::default());
         assert_eq!(list_migration_runs(&store).expect("runs").len(), 1);
+    }
+
+    #[test]
+    fn a_legacy_conversation_without_a_task_is_archived_and_shows_its_messages() {
+        let dir = tempdir().expect("tempdir");
+        let legacy_path = dir.path().join("lilia.db");
+        create_realistic_legacy_db(&legacy_path);
+        Connection::open(&legacy_path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO conversations(id, project_id, task_id, title)
+                 VALUES ('conv-loose', 'proj-legacy-1', 'missing', 'Loose');
+                 INSERT INTO messages VALUES ('msg-3', 'conv-loose', NULL, 'user', 'Alone', 5);
+                 INSERT INTO messages VALUES ('msg-4', 'conv-legacy-1', NULL, 'user', 'Linked', 6);",
+            )
+            .unwrap();
+        let store = SqliteProductStore::open_in_memory().unwrap();
+
+        execute_legacy_import(&store, &legacy_path).unwrap();
+
+        let loose = store
+            .get_conversation(&ConversationId::new("conv-loose").unwrap())
+            .unwrap();
+        assert!(loose.archived);
+        assert_eq!(loose.task_id, None);
+        let contents = |id: &str| {
+            list_legacy_messages_for_conversation(&store, id)
+                .unwrap()
+                .into_iter()
+                .map(|message| message.content)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(contents("conv-loose"), ["Alone"]);
+        assert_eq!(contents("task-legacy-1"), ["Linked", "Check auth", "Done"]);
+        assert!(contents("conv-legacy-1").is_empty());
+    }
+
+    #[test]
+    fn rows_without_a_project_and_unreadable_conversations_do_not_stop_an_import() {
+        let dir = tempdir().expect("tempdir");
+        let legacy_path = dir.path().join("lilia.db");
+        create_realistic_legacy_db(&legacy_path);
+        Connection::open(&legacy_path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE tasks SET project_id = NULL WHERE id = 'task-legacy-1';
+                 UPDATE tasks SET project_id = 'gone' WHERE id = 'task-legacy-2';",
+            )
+            .unwrap();
+        let store = SqliteProductStore::open_in_memory().unwrap();
+
+        let first = execute_legacy_import(&store, &legacy_path).unwrap();
+
+        assert_eq!(first.imported.tasks, 2);
+        for conversation in store.list_conversations().unwrap() {
+            assert_eq!(conversation.project_id, default_workspace_project_id());
+        }
+
+        store
+            .db()
+            .lock()
+            .execute(
+                "UPDATE conversations SET revision = 0 WHERE id = 'task-legacy-1'",
+                [],
+            )
+            .unwrap();
+        let second = execute_legacy_import(&store, &legacy_path).unwrap();
+        assert_eq!(second.imported.tasks, 0);
+        assert_eq!(second.skipped_existing.tasks, 2);
     }
 
     #[test]

@@ -1987,7 +1987,7 @@ pub(super) fn prepare_commit_message_request(
     );
     let profile_id = harness.active_profile_spec().profile_id.clone();
     let model_override = task_id
-        .and_then(|tid| TaskId::new(tid).ok())
+        .and_then(|tid| ConversationId::new(tid).ok())
         .and_then(|tid| harness.task_model_override(&tid));
     Ok((harness.turn_executor(), profile_id, prompt, model_override))
 }

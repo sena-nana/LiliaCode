@@ -3,19 +3,19 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssignmentId, ConflictKind, ConversationId, ExpectedRevision, MilestoneId, ProductConversation,
-    ProductError, ProductResult, ProductRevision, ProjectId, TaskId, WorkflowId,
+    Actor, AssignmentId, ConflictKind, MilestoneId, ProductError, ProductResult, ProductRevision,
+    ProjectId, TaskId, WorkflowId,
 };
 
 /// Product Task is not an Agent Todo. Agent todos must be explicitly promoted.
 pub const AGENT_TODO_PROMOTION_REQUIRED: &str = "agent_todo_must_be_promoted";
 
+/// Set by the user, never by a finished turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProductTaskStatus {
-    Draft,
-    Waiting,
-    Running,
+    Todo,
+    InProgress,
     Blocked,
     Done,
     Cancelled,
@@ -32,116 +32,44 @@ pub enum ProductTaskPriority {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CompletionCriterion {
+    /// Unique within its task. It survives reordering and edits of the text.
+    pub id: String,
+    pub text: String,
+    /// Unix epoch milliseconds. `None` while the criterion is unchecked.
+    #[serde(default)]
+    pub checked_at: Option<i64>,
+    #[serde(default)]
+    pub checked_by: Option<Actor>,
+}
+
+/// Something to get done in a project. Conversations may link to it, see
+/// [`crate::ProductConversation::task_id`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProductTask {
     pub id: TaskId,
-    #[serde(
-        default = "crate::default_workspace_project_id",
-        deserialize_with = "crate::task::deserialize_project_id_or_default"
-    )]
     pub project_id: ProjectId,
     pub title: String,
     pub description: Option<String>,
     pub status: ProductTaskStatus,
     pub priority: ProductTaskPriority,
     pub assignment_id: Option<AssignmentId>,
-    pub completion_criteria: Vec<String>,
+    pub completion_criteria: Vec<CompletionCriterion>,
     pub milestone_id: Option<MilestoneId>,
     pub workflow_id: Option<WorkflowId>,
     pub agent_profile_id: Option<String>,
     pub blocked_reason: Option<String>,
-    /// When the program was found to have exited in the middle of a turn, in Unix epoch
-    /// milliseconds. Cleared by the next turn.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interrupted_at: Option<i64>,
     pub depends_on: Vec<TaskId>,
-    pub parent_id: Option<TaskId>,
-    pub pinned: bool,
+    /// Position among the tasks of the same status.
     pub sort_order: i64,
     pub archived: bool,
     pub tags: Vec<String>,
     /// Unix epoch milliseconds. Hosts set this through their clock port.
-    #[serde(default)]
     pub created_at: i64,
-    /// Last activity in Unix epoch milliseconds: an edit, or a turn that started or stopped. Turns
-    /// do not raise the revision.
-    #[serde(default)]
+    /// Unix epoch milliseconds.
     pub updated_at: i64,
     pub revision: ProductRevision,
-    /// Provenance only — never a Claude/Codex brand field on the core model.
-    pub legacy_source: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductTaskReorderEntry {
-    pub task_id: TaskId,
-    pub expected_revision: crate::ExpectedRevision,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductTaskReorderOutcome {
-    pub tasks: Vec<ProductTask>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductTaskArchiveConversationEntry {
-    pub conversation_id: ConversationId,
-    pub expected_revision: ExpectedRevision,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductTaskArchiveInput {
-    pub task_id: TaskId,
-    pub expected_revision: ExpectedRevision,
-    pub conversations: Vec<ProductTaskArchiveConversationEntry>,
-    pub archived: bool,
-    pub updated_at: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductTaskArchiveOutcome {
-    pub task: ProductTask,
-    pub conversations: Vec<ProductConversation>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductTaskMoveInput {
-    pub task_id: TaskId,
-    #[serde(
-        default = "crate::default_workspace_project_id",
-        deserialize_with = "crate::task::deserialize_project_id_or_default"
-    )]
-    pub target_project_id: ProjectId,
-    pub target_parent_id: Option<TaskId>,
-    pub expected_revision: crate::ExpectedRevision,
-    pub moved_at: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductTaskMoveOutcome {
-    pub task: ProductTask,
-    pub moved_task_ids: Vec<TaskId>,
-    pub moved_conversation_ids: Vec<ConversationId>,
-}
-
-pub(crate) fn deserialize_project_id_or_default<'de, D>(
-    deserializer: D,
-) -> Result<ProjectId, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<String>::deserialize(deserializer)? {
-        Some(raw) if !raw.trim().is_empty() => {
-            ProjectId::new(raw).map_err(serde::de::Error::custom)
-        }
-        _ => Ok(crate::default_workspace_project_id()),
-    }
 }
 
 impl ProductTask {
@@ -158,7 +86,7 @@ impl ProductTask {
             project_id,
             title,
             description: None,
-            status: ProductTaskStatus::Draft,
+            status: ProductTaskStatus::Todo,
             priority: ProductTaskPriority::Normal,
             assignment_id: None,
             completion_criteria: Vec::new(),
@@ -166,17 +94,13 @@ impl ProductTask {
             workflow_id: None,
             agent_profile_id: None,
             blocked_reason: None,
-            interrupted_at: None,
             depends_on: Vec::new(),
-            parent_id: None,
-            pinned: false,
             sort_order: 0,
             archived: false,
             tags: Vec::new(),
             created_at: 0,
             updated_at: 0,
             revision: ProductRevision::INITIAL,
-            legacy_source: None,
         })
     }
 }

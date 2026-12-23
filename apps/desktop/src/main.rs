@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use lilia_harness::{HarnessError, ensure_home_schema_supported};
+use lilia_harness::{HarnessError, ensure_home_schema_supported, upgrade_home};
 use lilia_platform::launcher::{
     LaunchForwarder, LaunchRequest, SingleInstanceGuard, enqueue_launch_request, publish_instance,
 };
@@ -246,7 +246,8 @@ fn startup_refusal(error: &HarnessError) -> String {
         | HarnessError::Database(DbError::SchemaTooNew { .. } | DbError::ReadOnlyLocation { .. }) => {
             error.to_string()
         }
-        HarnessError::HomeWriter(HomeWriterError::Io { .. }) => {
+        HarnessError::HomeWriter(HomeWriterError::Io { .. })
+        | HarnessError::Database(DbError::Unwritable { .. }) => {
             String::from("无法使用数据文件夹。请检查磁盘空间和文件夹权限，再重试。")
         }
         _ => String::from("无法读取已保存的数据，数据没有被修改。请重试。"),
@@ -278,7 +279,14 @@ fn main() -> Result<(), HostedRunError> {
             }
         }
     }
-    let claimed = match claim_home(&paths, launch_request) {
+    // After claiming, so that launches during a long upgrade are still forwarded to this one.
+    let claim = claim_home(&paths, launch_request).and_then(|claim| {
+        if let HomeClaim::Primary(claimed) = &claim {
+            upgrade_home(&claimed.writer)?;
+        }
+        Ok(claim)
+    });
+    let claimed = match claim {
         Ok(HomeClaim::Forwarded) => return Ok(()),
         Ok(HomeClaim::Primary(claimed)) => claimed,
         Err(err) => {
@@ -381,6 +389,27 @@ mod tests {
             claim_home(&paths, LaunchRequest::default()),
             Ok(HomeClaim::Primary(_))
         ));
+    }
+
+    #[test]
+    fn a_home_without_room_for_the_upgrade_says_what_to_check() {
+        let home = tempdir().unwrap();
+        let paths = LiliaDataPaths::from_home(home.path());
+        std::fs::create_dir_all(paths.db_dir()).unwrap();
+        rusqlite::Connection::open(paths.product_db())
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY NOT NULL);
+                 INSERT INTO schema_migrations VALUES (7);",
+            )
+            .unwrap();
+        // The backup cannot take this name.
+        std::fs::create_dir(paths.db_dir().join("product.db.v7.bak.partial")).unwrap();
+        let writer = HomeWriter::acquire(&paths, WriterRole::Desktop).unwrap();
+
+        let error = upgrade_home(&writer).unwrap_err();
+
+        assert!(startup_refusal(&error).contains("请检查磁盘空间和文件夹权限"));
     }
 
     #[test]

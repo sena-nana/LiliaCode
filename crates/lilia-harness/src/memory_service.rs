@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS product_memories (
   id TEXT PRIMARY KEY NOT NULL,
   scope TEXT NOT NULL,
   project_id TEXT,
-  task_id TEXT,
+  conversation_id TEXT,
   title TEXT NOT NULL,
   content TEXT NOT NULL,
   tags_json TEXT NOT NULL DEFAULT '[]',
@@ -80,7 +80,9 @@ pub enum MemoryScope {
     #[default]
     Global,
     Project,
-    Task,
+    /// Written as "task" before conversations and tasks were separate.
+    #[serde(alias = "task")]
+    Conversation,
 }
 
 impl MemoryScope {
@@ -88,14 +90,14 @@ impl MemoryScope {
         match self {
             Self::Global => "global",
             Self::Project => "project",
-            Self::Task => "task",
+            Self::Conversation => "conversation",
         }
     }
 
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "project" => Self::Project,
-            "task" => Self::Task,
+            "conversation" | "task" => Self::Conversation,
             _ => Self::Global,
         }
     }
@@ -217,7 +219,7 @@ impl MemoryService {
         let guard = db.lock();
         let mut stmt = guard
             .prepare(
-                "SELECT id, scope, project_id, task_id, title, content, tags_json, source,
+                "SELECT id, scope, project_id, conversation_id, title, content, tags_json, source,
                         created_at_ms, updated_at_ms, last_accessed_at, hit_count
                  FROM product_memories
                  ORDER BY updated_at_ms DESC, id ASC",
@@ -258,7 +260,7 @@ impl MemoryService {
         let guard = db.lock();
         let mut stmt = guard
             .prepare(
-                "SELECT id, scope, project_id, task_id, title, content, tags_json, source,
+                "SELECT id, scope, project_id, conversation_id, title, content, tags_json, source,
                         created_at_ms, updated_at_ms, last_accessed_at, hit_count
                  FROM product_memories
                  WHERE project_id = ?1
@@ -284,7 +286,7 @@ impl MemoryService {
         let guard = db.lock();
         guard
             .query_row(
-                "SELECT id, scope, project_id, task_id, title, content, tags_json, source,
+                "SELECT id, scope, project_id, conversation_id, title, content, tags_json, source,
                         created_at_ms, updated_at_ms, last_accessed_at, hit_count
                  FROM product_memories WHERE id = ?1",
                 params![target],
@@ -318,7 +320,7 @@ impl MemoryService {
         let (project_id, task_id) = match scope {
             MemoryScope::Global => (None, None),
             MemoryScope::Project => (project_id, None),
-            MemoryScope::Task => (project_id, task_id),
+            MemoryScope::Conversation => (project_id, task_id),
         };
         let mut tags: Vec<String> = input
             .tags
@@ -363,7 +365,7 @@ impl MemoryService {
                     "SELECT id, created_at_ms, last_accessed_at, hit_count FROM product_memories
                      WHERE scope = ?1
                        AND COALESCE(project_id, '') = COALESCE(?2, '')
-                       AND (scope != 'task' OR COALESCE(task_id, '') = COALESCE(?4, ''))
+                       AND (scope != 'conversation' OR COALESCE(conversation_id, '') = COALESCE(?4, ''))
                        AND lower(title) = lower(?3)
                      LIMIT 1",
                     params![
@@ -413,12 +415,12 @@ impl MemoryService {
         guard
             .execute(
                 "INSERT INTO product_memories
-                   (id, scope, project_id, task_id, title, content, tags_json, source, created_at_ms, updated_at_ms, last_accessed_at, hit_count)
+                   (id, scope, project_id, conversation_id, title, content, tags_json, source, created_at_ms, updated_at_ms, last_accessed_at, hit_count)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(id) DO UPDATE SET
                    scope = excluded.scope,
                    project_id = excluded.project_id,
-                   task_id = excluded.task_id,
+                   conversation_id = excluded.conversation_id,
                    title = excluded.title,
                    content = excluded.content,
                    tags_json = excluded.tags_json,
@@ -474,7 +476,7 @@ impl MemoryService {
         let (next_project_id, next_task_id) = match next_scope {
             MemoryScope::Global => (None, None),
             MemoryScope::Project => (existing.project_id, None),
-            MemoryScope::Task => (existing.project_id, existing.task_id),
+            MemoryScope::Conversation => (existing.project_id, existing.task_id),
         };
         self.save_memory(SaveMemoryInput {
             id: Some(existing.id),
@@ -520,7 +522,7 @@ impl MemoryService {
     }
 
     /// Selects the highest-signal memories eligible for a specific task (`Global` + matching
-    /// `Project` + matching `Task`), ensuring `MemoryScope::Task` never leaks across tasks.
+    /// `Project` + matching `Conversation`), ensuring `MemoryScope::Conversation` never leaks into others.
     pub fn search_relevant_memories_for_task(
         &self,
         project_id: Option<&str>,
@@ -560,7 +562,7 @@ impl MemoryService {
                 MemoryScope::Project => {
                     project_id.is_some_and(|pid| rec.project_id.as_deref() == Some(pid))
                 }
-                MemoryScope::Task => {
+                MemoryScope::Conversation => {
                     task_id.is_some_and(|tid| rec.task_id.as_deref() == Some(tid))
                         && (rec.project_id.is_none()
                             || project_id.is_some_and(|pid| rec.project_id.as_deref() == Some(pid)))
@@ -568,7 +570,7 @@ impl MemoryService {
             })
             .filter_map(|rec| {
                 let mut relevance_score: i64 = match rec.scope {
-                    MemoryScope::Task => 15,
+                    MemoryScope::Conversation => 15,
                     MemoryScope::Project => 10,
                     MemoryScope::Global => 5,
                 };
@@ -1059,7 +1061,7 @@ fn find_similar_or_conflicting_memory(
              FROM product_memories
              WHERE scope = ?1
                AND COALESCE(project_id, '') = COALESCE(?2, '')
-               AND (scope != 'task' OR COALESCE(task_id, '') = COALESCE(?3, ''))
+               AND (scope != 'conversation' OR COALESCE(conversation_id, '') = COALESCE(?3, ''))
              ORDER BY updated_at_ms DESC",
         )
         .map_err(|err| HarnessError::Persistence(err.to_string()))?;
@@ -1322,7 +1324,7 @@ pub fn memory_tool_descriptors() -> Vec<AgentToolDescriptor> {
         "properties": {
             "title": { "type": "string", "description": "Short descriptive title for the memory." },
             "content": { "type": "string", "description": "Concise durable fact, preference, or convention to remember." },
-            "scope": { "type": "string", "enum": ["global", "project", "task"] },
+            "scope": { "type": "string", "enum": ["global", "project", "conversation"] },
             "tags": { "type": "array", "items": { "type": "string" } }
         },
         "additionalProperties": false
@@ -1378,7 +1380,7 @@ pub fn memory_tool_descriptors() -> Vec<AgentToolDescriptor> {
             "id": { "type": "string", "description": "Existing memory ID to update." },
             "title": { "type": "string" },
             "content": { "type": "string" },
-            "scope": { "type": "string", "enum": ["global", "project", "task"] },
+            "scope": { "type": "string", "enum": ["global", "project", "conversation"] },
             "tags": { "type": "array", "items": { "type": "string" } }
         },
         "additionalProperties": false
@@ -1423,12 +1425,12 @@ impl MemoryToolsRunner {
         let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return (None, None);
         };
-        let Ok(Some(task_id)) = self.product_store.find_task_id_by_session(sid) else {
+        let Ok(Some(task_id)) = self.product_store.find_conversation_by_session(sid) else {
             return (None, None);
         };
         let project_id = self
             .product_store
-            .get_task(&task_id)
+            .get_conversation(&task_id)
             .ok()
             .map(|task| task.project_id.as_str().to_owned());
         (project_id, Some(task_id.as_str().to_owned()))
@@ -1626,7 +1628,7 @@ fn authorize_memory_mutation(
                 )))
             }
         }
-        MemoryScope::Task => {
+        MemoryScope::Conversation => {
             let task_ok = caller_task_id.is_some() && record.task_id.as_deref() == caller_task_id;
             let project_ok = record.project_id.is_none()
                 || (caller_project_id.is_some()
@@ -1725,7 +1727,7 @@ impl MemoryContextRunner {
     fn resolve_scope_for_session(&self, session_id: &str) -> (Option<String>, Option<String>) {
         let Some(task_id) = self
             .product_store
-            .find_task_id_by_session(session_id)
+            .find_conversation_by_session(session_id)
             .ok()
             .flatten()
         else {
@@ -1733,7 +1735,7 @@ impl MemoryContextRunner {
         };
         let project_id = self
             .product_store
-            .get_task(&task_id)
+            .get_conversation(&task_id)
             .ok()
             .map(|task| task.project_id.as_str().to_owned());
         (project_id, Some(task_id.as_str().to_owned()))
@@ -2142,7 +2144,7 @@ mod tests {
         let task1_mem = svc
             .save_memory(SaveMemoryInput {
                 id: None,
-                scope: MemoryScope::Task,
+                scope: MemoryScope::Conversation,
                 project_id: Some("proj-zh".into()),
                 task_id: Some("task-a".into()),
                 title: "Task A secret".into(),
@@ -2270,8 +2272,8 @@ mod tests {
 
         // 4. memory.update and memory.delete agent tools enforce project/task ownership
         use lilia_contracts::{
-            AgentSessionBinding, AgentSessionRef, BindingId, ProductRevision, ProductTask, Project,
-            ProjectId, TaskId,
+            AgentSessionBinding, AgentSessionRef, BindingId, ConversationId, ProductConversation,
+            ProductRevision, Project, ProjectId,
         };
         let p1 = ProjectId::new("proj-1").unwrap();
         let p2 = ProjectId::new("proj-2").unwrap();
@@ -2281,29 +2283,27 @@ mod tests {
         store
             .create_project(Project::new(p2.clone(), "P2").unwrap())
             .unwrap();
-        let t1 = TaskId::new("task-1").unwrap();
-        let t2 = TaskId::new("task-2").unwrap();
+        let t1 = ConversationId::new("task-1").unwrap();
+        let t2 = ConversationId::new("task-2").unwrap();
         store
-            .create_task(ProductTask::new(t1.clone(), p1.clone(), "T1").unwrap())
+            .create_conversation(ProductConversation::new(t1.clone(), p1.clone(), "T1").unwrap())
             .unwrap();
         store
-            .create_task(ProductTask::new(t2.clone(), p2.clone(), "T2").unwrap())
+            .create_conversation(ProductConversation::new(t2.clone(), p2.clone(), "T2").unwrap())
             .unwrap();
         store
-            .upsert_binding(&AgentSessionBinding {
+            .record_binding(AgentSessionBinding {
                 binding_id: BindingId::new("b-1").unwrap(),
-                task_id: t1.clone(),
-                conversation_id: None,
+                conversation_id: t1.clone(),
                 agent_session: AgentSessionRef::new("sess-proj-1").unwrap(),
                 profile_id: None,
                 revision: ProductRevision::INITIAL,
             })
             .unwrap();
         store
-            .upsert_binding(&AgentSessionBinding {
+            .record_binding(AgentSessionBinding {
                 binding_id: BindingId::new("b-2").unwrap(),
-                task_id: t2.clone(),
-                conversation_id: None,
+                conversation_id: t2.clone(),
                 agent_session: AgentSessionRef::new("sess-proj-2").unwrap(),
                 profile_id: None,
                 revision: ProductRevision::INITIAL,

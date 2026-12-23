@@ -1,4 +1,4 @@
-use lilia_harness::{AgentMessage, LiliaMode, LiliaTrajectoryView, TaskId};
+use lilia_harness::{AgentMessage, ConversationId, LiliaMode, LiliaTrajectoryView};
 use nana_ui::NanaTextShaper;
 use nana_ui::runtime::host::RuntimeDocument;
 use nana_ui::runtime::view::{StoreList, StorePath};
@@ -363,7 +363,7 @@ fn prompt_submission_with_missing_provider_fails_cleanly_without_corrupting_time
             .contains("尚未配置模型服务")
     );
 
-    let parsed_task = TaskId::new(&task_id).expect("task id");
+    let parsed_task = ConversationId::new(&task_id).expect("task id");
     assert!(
         app.harness()
             .task_messages(&parsed_task)
@@ -677,6 +677,23 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
 
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
+    let insert = |entity: ProductEntity| {
+        // Nothing in the program creates these yet.
+        runtime
+            .product_store()
+            .db()
+            .lock()
+            .execute(
+                "INSERT INTO product_entities(kind, id, payload_json, revision)
+                 VALUES (?1, ?2, ?3, 1)",
+                rusqlite::params![
+                    entity.kind().as_str(),
+                    entity.id(),
+                    serde_json::to_string(&entity).expect("payload")
+                ],
+            )
+            .expect("store entity");
+    };
     let project = runtime.create_project("DomainRepo", None).expect("project");
     let task = runtime
         .create_task(Some(&project.id), "Inspect domain and subagents")
@@ -688,10 +705,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
         "M3 Desktop Panels",
     )
     .expect("milestone");
-    runtime
-        .product_store()
-        .create_entity(ProductEntity::Milestone(milestone))
-        .expect("store milestone");
+    insert(ProductEntity::Milestone(milestone));
 
     let mut workflow = ProductWorkflow::new(
         WorkflowId::new("wf-desktop-1").expect("wf id"),
@@ -701,7 +715,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
     workflow.publish();
     runtime
         .product_store()
-        .create_entity(ProductEntity::Workflow(workflow))
+        .create_workflow(workflow)
         .expect("store workflow");
 
     let asset = ProjectAsset::new(
@@ -712,10 +726,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
         "docs/design/style-standard.md",
     )
     .expect("asset");
-    runtime
-        .product_store()
-        .create_entity(ProductEntity::ProjectAsset(asset))
-        .expect("store asset");
+    insert(ProductEntity::ProjectAsset(asset));
 
     let mut memory = ProductArtifact::new(
         ArtifactId::new("mem-desktop-1").expect("artifact id"),
@@ -726,10 +737,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
     )
     .expect("artifact");
     memory.provenance = Some(String::from("memory"));
-    runtime
-        .product_store()
-        .create_entity(ProductEntity::Artifact(memory))
-        .expect("store memory");
+    insert(ProductEntity::Artifact(memory));
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1022).expect("valid document id");
@@ -1085,7 +1093,7 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
     // Verify BrowserSessionManager fails loudly when unavailable and URL redaction + WebSurfaceRequest helper work.
     let sample_scope = BrowserScope {
         project_id: ProjectId::new("proj-1").expect("proj id"),
-        task_id: TaskId::new("task-1").expect("task id"),
+        task_id: ConversationId::new("task-1").expect("task id"),
         tab_id: String::from("tab-main"),
     };
     let unavailable_mgr =
@@ -1820,8 +1828,8 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
 #[test]
 fn performance_fixture_v2_seeds_and_loads_persisted_events() {
     use lilia_contracts::{
-        AgentSessionBinding, AgentSessionRef, BindingId, ProductRevision, ProductTask, Project,
-        ProjectId,
+        AgentSessionBinding, AgentSessionRef, BindingId, ProductConversation, ProductRevision,
+        Project, ProjectId,
     };
     use lilia_storage::ProductRepository as _;
 
@@ -1833,18 +1841,19 @@ fn performance_fixture_v2_seeds_and_loads_persisted_events() {
         .product_store()
         .create_project(Project::new(project_id.clone(), "Perf").expect("project"))
         .expect("create project");
-    let task_id = TaskId::new("v2-perf-task").expect("task id");
+    let task_id = ConversationId::new("v2-perf-task").expect("task id");
     runtime
         .product_store()
-        .create_task(ProductTask::new(task_id.clone(), project_id, "Perf Task").expect("task"))
+        .create_conversation(
+            ProductConversation::new(task_id.clone(), project_id, "Perf Task").expect("task"),
+        )
         .expect("create task");
     let profile_id = runtime.active_profile().profile_id.clone();
     runtime
         .product_store()
         .record_binding(AgentSessionBinding {
             binding_id: BindingId::new("v2-perf-binding").expect("binding id"),
-            task_id: task_id.clone(),
-            conversation_id: None,
+            conversation_id: task_id.clone(),
             agent_session: AgentSessionRef::new("v2-perf-session").expect("session ref"),
             profile_id: Some(profile_id.clone()),
             revision: ProductRevision::INITIAL,
@@ -2018,8 +2027,8 @@ fn timeline_projection_classifies_folds_and_toggles_expansion() {
 #[test]
 fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
     use lilia_contracts::{
-        AgentSessionBinding, AgentSessionRef, BindingId, ProductRevision, ProductTask, Project,
-        ProjectId,
+        AgentSessionBinding, AgentSessionRef, BindingId, ProductConversation, ProductRevision,
+        Project, ProjectId,
     };
     use lilia_storage::ProductRepository as _;
 
@@ -2031,18 +2040,19 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
         .product_store()
         .create_project(Project::new(project_id.clone(), "Timeline Proj").expect("project"))
         .expect("create project");
-    let task_id = TaskId::new("task-tl").expect("task id");
+    let task_id = ConversationId::new("task-tl").expect("task id");
     runtime
         .product_store()
-        .create_task(ProductTask::new(task_id.clone(), project_id, "Timeline Task").expect("task"))
+        .create_conversation(
+            ProductConversation::new(task_id.clone(), project_id, "Timeline Task").expect("task"),
+        )
         .expect("create task");
     let profile_id = runtime.active_profile().profile_id.clone();
     runtime
         .product_store()
         .record_binding(AgentSessionBinding {
             binding_id: BindingId::new("bind-tl").expect("binding id"),
-            task_id: task_id.clone(),
-            conversation_id: None,
+            conversation_id: task_id.clone(),
             agent_session: AgentSessionRef::new("sess-tl").expect("session ref"),
             profile_id: Some(profile_id.clone()),
             revision: ProductRevision::INITIAL,
@@ -5096,7 +5106,7 @@ fn stage3_browser_cleanup_and_localized_copy() {
 
     let scope = BrowserScope {
         project_id: ProjectId::new("proj-unbound").expect("pid"),
-        task_id: TaskId::new("task-1").expect("tid"),
+        task_id: ConversationId::new("task-1").expect("tid"),
         tab_id: String::from("tab-1"),
     };
     let download_row = crate::store::BrowserHostRequestRow::from_request(&BrowserHostRequest {
@@ -6156,14 +6166,14 @@ fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
 fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
     use lilia_contracts::{
         AGENT_DEBUG_PROTOCOL_V2, AgentDebugRequest, AgentSessionRef, ChatAttachmentKind,
-        ProjectionEventId, TaskId, TimelineProjectionEvent,
+        ConversationId, ProjectionEventId, TimelineProjectionEvent,
     };
 
     // 1) Timeline projection + ChatAttachment roundtrip
     let events = vec![
         TimelineProjectionEvent {
             id: ProjectionEventId::from_session_sequence("sess-1", 1),
-            task_id: TaskId::new("task-1").expect("task"),
+            task_id: ConversationId::new("task-1").expect("task"),
             agent_session: AgentSessionRef::new("sess-1").expect("session"),
             sequence: 1,
             turn_id: Some(String::from("turn-1")),
@@ -6176,7 +6186,7 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
         },
         TimelineProjectionEvent {
             id: ProjectionEventId::from_session_sequence("sess-1", 2),
-            task_id: TaskId::new("task-1").expect("task"),
+            task_id: ConversationId::new("task-1").expect("task"),
             agent_session: AgentSessionRef::new("sess-1").expect("session"),
             sequence: 2,
             turn_id: Some(String::from("turn-1")),
@@ -6610,10 +6620,12 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
 #[test]
 fn folded_step_group_preserves_child_bodies_and_inspect_actions_when_expanded() {
     use crate::timeline::{StepKind, TimelineRole, timeline_entries_from_projection_events};
-    use lilia_contracts::{AgentSessionRef, ProjectionEventId, TaskId, TimelineProjectionEvent};
+    use lilia_contracts::{
+        AgentSessionRef, ConversationId, ProjectionEventId, TimelineProjectionEvent,
+    };
     use std::collections::HashSet;
 
-    let task_id = TaskId::new("t-fold").expect("task id");
+    let task_id = ConversationId::new("t-fold").expect("task id");
     let session_ref = AgentSessionRef::new("s-fold").expect("sess ref");
     let make_step = |seq: u64, step_kind: &str, title: &str, detail: &str, markdown: &str| {
         TimelineProjectionEvent {
@@ -6754,7 +6766,7 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
     app.set_task_permission_mode(WindowId::PRIMARY, document.context_mut(), "full")
         .expect("set permission mode full");
     {
-        let parsed = TaskId::new(&created_task_id).expect("tid");
+        let parsed = ConversationId::new(&created_task_id).expect("tid");
         assert_eq!(
             app.harness().task_permission_mode(&parsed),
             lilia_harness::AgentPermissionMode::Full
@@ -8061,7 +8073,7 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
 
     use lilia_harness::{
         BrowserMouseButton, BrowserPointerEventKind, BrowserScope, BrowserSurfaceKeyInput,
-        BrowserSurfaceWheelInput, ProjectId, TaskId,
+        BrowserSurfaceWheelInput, ConversationId, ProjectId,
     };
     use nana_ui::runtime::{
         HostSurfaceEvent, InputModifiers, LogicalKey, LogicalPoint, LogicalRect, PointerButton,
@@ -8205,7 +8217,7 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
     // 2) Rapid wheel and text coalescing keeps queue bounded without flooding CDP
     let scope = BrowserScope {
         project_id: ProjectId::new("proj-1").expect("project"),
-        task_id: TaskId::new("task-1").expect("task"),
+        task_id: ConversationId::new("task-1").expect("task"),
         tab_id: String::from("tab-1"),
     };
     let mut queue = VecDeque::new();
@@ -8941,6 +8953,64 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
 }
 
 #[test]
+fn an_unreadable_conversation_keeps_its_draft_and_the_attachments_of_its_history() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let att_dir = crate::composer::attachments_dir(home.path());
+    std::fs::create_dir_all(&att_dir).expect("attachments dir");
+    let sent = att_dir.join("sent-note.txt");
+    let unused = att_dir.join("unused-note.txt");
+    std::fs::write(&sent, b"sent").expect("sent file");
+    std::fs::write(&unused, b"unused").expect("unused file");
+
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
+    let task = runtime.create_task(None, "Broken later").expect("task");
+    let session = runtime.ensure_task_session(&task.id).expect("session");
+    let message = serde_json::from_value(serde_json::json!({
+        "role": "user",
+        "content": "Read sent-note.txt",
+    }))
+    .expect("message");
+    runtime
+        .engine()
+        .append_session_history(&session.session_id, vec![message], Vec::new(), false)
+        .expect("history");
+    let mut drafts = crate::app::PersistedDraftsState::default();
+    drafts.task_drafts.insert(
+        task.id.as_str().to_owned(),
+        (String::from("half written"), Vec::new()),
+    );
+    crate::app::write_drafts_to_home(home.path(), &drafts).expect("drafts");
+    drop(runtime);
+
+    let start = || {
+        let runtime = reopen_runtime(home.path(), LiliaMode::Standard);
+        let app = LiliaDesktopApp::from_harness(runtime).expect("app");
+        app.wait_for_attachment_cleanup();
+        let drafts = crate::app::read_drafts_from_home(home.path());
+        assert_eq!(drafts.task_drafts[task.id.as_str()].0, "half written");
+        assert!(sent.exists());
+        app
+    };
+    drop(start());
+    assert!(
+        !unused.exists(),
+        "cleanup works while everything is readable"
+    );
+
+    let app = start();
+    app.harness_read()
+        .product_store()
+        .db()
+        .lock()
+        .execute("UPDATE conversations SET revision = 0", [])
+        .expect("break the row");
+    drop(app);
+
+    let app = start();
+    assert!(app.harness_read().list_tasks().expect("list").is_empty());
+}
+
+#[test]
 fn wave2_queued_prompt_executes_slash_command_on_dequeue() {
     let home = tempfile::tempdir().expect("tempdir");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
@@ -9209,7 +9279,10 @@ fn wave2_task_pin_archive_move_project_and_project_pin_archive_persist() {
             .active_task_id()
             .get_untracked();
         app.harness_read()
-            .rename_task(&TaskId::new(&tid_pinned).expect("task id"), "Pinned task")
+            .rename_task(
+                &ConversationId::new(&tid_pinned).expect("task id"),
+                "Pinned task",
+            )
             .expect("name task 1");
         app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), &pa)
             .expect("task 2 in a");
@@ -9429,7 +9502,7 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
         crate::messages::ConversationMsg::TimelineRetry(retry_row_id).into(),
     )
     .expect("timeline retry");
-    let parsed_tid = lilia_harness::TaskId::new(&task_id).unwrap();
+    let parsed_tid = lilia_harness::ConversationId::new(&task_id).unwrap();
     let msgs = app
         .harness()
         .task_messages(&parsed_tid)
@@ -14341,7 +14414,7 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let created_tid = session.store.shell().active_task_id().get_untracked();
-        let parsed_tid = lilia_harness::TaskId::new(&created_tid).expect("task id");
+        let parsed_tid = lilia_harness::ConversationId::new(&created_tid).expect("task id");
         let guard = app.harness_read();
         assert_eq!(
             guard.task_lilia_permission_mode(&parsed_tid),
@@ -14739,7 +14812,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
         let stored = app
             .harness_read()
             .product_store()
-            .get_task(&idle_task.id)
+            .get_conversation(&idle_task.id)
             .expect("stored idle task");
         assert!(!stored.archived);
         assert!(stored.pinned);
@@ -15252,7 +15325,7 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
                 .get_untracked(),
             "high"
         );
-        let parsed = lilia_harness::TaskId::new(&tid).expect("tid");
+        let parsed = lilia_harness::ConversationId::new(&tid).expect("tid");
         assert_eq!(
             app.harness_read().task_lilia_permission_mode(&parsed),
             lilia_harness::LiliaPermissionMode::Bypass
@@ -15273,7 +15346,7 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
         let tid = session.store.shell().active_task_id().get_untracked();
-        let parsed = lilia_harness::TaskId::new(&tid).expect("tid");
+        let parsed = lilia_harness::ConversationId::new(&tid).expect("tid");
         assert_eq!(
             app.harness_read().task_lilia_permission_mode(&parsed),
             lilia_harness::LiliaPermissionMode::ReadOnly

@@ -860,7 +860,7 @@ fn legacy_import_populates_memories_automations_and_hydrates_task_messages() {
     assert_eq!(auto.prompt, "Check status");
 
     // 3. Imported task session hydrates legacy messages
-    let task_id = lilia_contracts::TaskId::new("task-leg").expect("task id");
+    let task_id = lilia_contracts::ConversationId::new("task-leg").expect("task id");
     let session = runtime
         .task_bridge()
         .ensure_task_session(&task_id)

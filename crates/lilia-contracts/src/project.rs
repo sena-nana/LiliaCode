@@ -2,10 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    ConversationId, ExpectedRevision, ProductConversation, ProductRevision, ProductTask,
-    ProjectAssetId, ProjectId, TaskId,
-};
+use crate::{ExpectedRevision, ProductRevision, ProjectAssetId, ProjectId};
 
 pub const DEFAULT_WORKSPACE_PROJECT_ID: &str = "proj-default-workspace";
 pub const DEFAULT_WORKSPACE_PROJECT_NAME: &str = "默认工作区";
@@ -61,46 +58,6 @@ pub struct Project {
     #[serde(default)]
     pub asset_ids: Vec<ProjectAssetId>,
     pub revision: ProductRevision,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductProjectRemovalOutcome {
-    pub project: Project,
-    pub moved_task_ids: Vec<TaskId>,
-    pub moved_conversation_ids: Vec<ConversationId>,
-    pub already_removed: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductProjectArchiveTaskEntry {
-    pub task_id: TaskId,
-    pub expected_revision: ExpectedRevision,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductProjectArchiveConversationEntry {
-    pub conversation_id: ConversationId,
-    pub expected_revision: ExpectedRevision,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductProjectArchiveInput {
-    pub project_id: ProjectId,
-    pub expected_project_revision: ExpectedRevision,
-    pub tasks: Vec<ProductProjectArchiveTaskEntry>,
-    pub conversations: Vec<ProductProjectArchiveConversationEntry>,
-    pub archived_at: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductProjectArchiveOutcome {
-    pub archived_tasks: Vec<ProductTask>,
-    pub archived_conversations: Vec<ProductConversation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

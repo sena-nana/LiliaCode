@@ -12,14 +12,14 @@ use lilia_harness::{
     AgentPermissionMode, AgentRunStatus, ApprovalDenialPolicy, AutomationRunStatus, BrowserBackend,
     BrowserBackendOutcome, BrowserError, BrowserMouseButton, BrowserOperation, BrowserPage,
     BrowserPointerEventKind, BrowserScope, BrowserSurfaceKeyInput, BrowserSurfacePointerInput,
-    BrowserSurfaceWheelInput, CheckpointFileAction, ContextInjectionPlacement, HookEvent,
-    HookMatcherKind, HookPayload, HookRule, HookScope, LiliaHarnessOptions, LiliaHarnessRuntime,
-    LiliaMode, LiliaPermissionMode, LiliaProfileSpec, LiliaProviderConfig,
+    BrowserSurfaceWheelInput, CheckpointFileAction, ContextInjectionPlacement, ConversationId,
+    HookEvent, HookMatcherKind, HookPayload, HookRule, HookScope, LiliaHarnessOptions,
+    LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, LiliaProfileSpec, LiliaProviderConfig,
     MEMORY_CONTEXT_PROVIDER_ID, MEMORY_DELETE_TOOL_NAME, MEMORY_SAVE_TOOL_NAME,
     MEMORY_SEARCH_TOOL_NAME, MEMORY_UPDATE_TOOL_NAME, MemoryScope, MemorySource,
     PermissionDecision, PermissionDecisionKind, PermissionRule, PermissionRuleAction,
     ProductWorkflowRunStatus, ProjectId, ReasoningEffort, SaveAutomationInput, SaveMemoryInput,
-    SubagentExecutionMode, SubagentSpawnRequest, TaskId, is_mutating_tool_blocked_in_plan_mode,
+    SubagentExecutionMode, SubagentSpawnRequest, is_mutating_tool_blocked_in_plan_mode,
     project_trajectory_to_timeline_events,
 };
 use lilia_storage::LiliaDataPaths;
@@ -1313,7 +1313,7 @@ fn harness_runtime_and_turn_executor_dispatch_interactive_browser_surface_inputs
 
     let scope = BrowserScope {
         project_id: ProjectId::new("proj-surface").expect("project id"),
-        task_id: TaskId::new("task-surface").expect("task id"),
+        task_id: ConversationId::new("task-surface").expect("task id"),
         tab_id: "tab-1".into(),
     };
 
@@ -3796,7 +3796,7 @@ fn completed_turn_unpaired_tool_call_settles_while_interrupted_turn_fails() {
         },
     ];
 
-    let task_id = TaskId::new("task-fold").expect("task id");
+    let task_id = ConversationId::new("task-fold").expect("task id");
     let session_ref = lilia_contracts::AgentSessionRef::new("sess-fold".to_owned()).expect("sess");
     let view = lilia_harness::LiliaTrajectoryView::from_events("sess-fold", &events);
     let timeline = project_trajectory_to_timeline_events(&task_id, &session_ref, &[], Some(&view));
@@ -4650,7 +4650,7 @@ fn crash_recovery_finalizes_multiple_turns_and_leaves_out_archived_tasks() {
 
     runtime
         .product_store()
-        .set_task_archived(&t_archived.id, true)
+        .set_conversation_archived(&t_archived.id, true)
         .expect("archive");
     drop(runtime);
 
