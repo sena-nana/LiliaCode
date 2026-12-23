@@ -2064,4 +2064,27 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.timezone, None);
     }
+
+    #[test]
+    fn stored_workflow_definitions_keep_their_json() {
+        let stored = serde_json::json!({
+            "prompt": "Summarize",
+            "interval_secs": 60,
+            "interval_ms": 60000,
+            "cron_expr": "0 3 * * *",
+            "timezone": "UTC",
+            "permission_mode": "auto_edit",
+            "cost_limit_cents": 150,
+            "project_id": "project-1",
+            "task_id": "task-1",
+            "last_run_at_ms": 10,
+            "next_run_at_ms": 20
+        });
+
+        let payload: WorkflowDefinitionPayload = serde_json::from_value(stored.clone()).unwrap();
+
+        assert_eq!(payload.project_id.as_deref(), Some("project-1"));
+        assert_eq!(payload.task_id.as_deref(), Some("task-1"));
+        assert_eq!(serde_json::to_value(payload).unwrap(), stored);
+    }
 }

@@ -1,3 +1,4 @@
+use lilia_harness::ConversationRunState;
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
 
 use super::{
@@ -68,13 +69,13 @@ fn pending_detail(store: Store<WorkbenchStore>, task_id: &str) -> Option<String>
 fn attention_for(
     store: Store<WorkbenchStore>,
     task_id: &str,
-    status: &str,
+    run_state: ConversationRunState,
 ) -> (TaskAttention, String) {
     if let Some(detail) = pending_detail(store, task_id) {
         return (TaskAttention::NeedsYou, detail);
     }
     let live = store.conversation().live();
-    if status == "Running"
+    if run_state == ConversationRunState::Running
         || live
             .generating_task_ids()
             .get()
@@ -86,15 +87,22 @@ fn attention_for(
     if live.unread_task_ids().get().iter().any(|id| id == task_id) {
         return (TaskAttention::Unread, String::from("有新回复"));
     }
-    if matches!(status, "Waiting" | "Blocked") {
+    if matches!(
+        run_state,
+        ConversationRunState::WaitingUser | ConversationRunState::Failed
+    ) {
         return (TaskAttention::Stalled, String::from("已中断"));
     }
     (TaskAttention::Idle, String::new())
 }
 
 /// Tracked: re-evaluates when any signal that feeds the session's state changes.
-pub fn task_attention(store: Store<WorkbenchStore>, task_id: &str, status: &str) -> TaskAttention {
-    attention_for(store, task_id, status).0
+pub fn task_attention(
+    store: Store<WorkbenchStore>,
+    task_id: &str,
+    run_state: ConversationRunState,
+) -> TaskAttention {
+    attention_for(store, task_id, run_state).0
 }
 
 /// Sessions other than the open one that wait for the user, are running, or have an unseen
@@ -114,7 +122,7 @@ pub fn background_attention_rows(store: Store<WorkbenchStore>) -> Vec<AttentionR
     let mut rows: Vec<AttentionRow> = tasks
         .into_iter()
         .filter_map(|task| {
-            let (attention, detail) = attention_for(store, &task.id, &task.status);
+            let (attention, detail) = attention_for(store, &task.id, task.run_state);
             (attention <= TaskAttention::Unread).then_some(AttentionRow {
                 task_id: task.id,
                 title: task.title,

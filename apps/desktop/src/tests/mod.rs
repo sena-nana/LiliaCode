@@ -1,4 +1,5 @@
 mod m8_m10;
+mod persisted_json;
 mod session;
 mod snapshots;
 mod workbench;
@@ -122,6 +123,7 @@ pub(super) fn populated_sample_store() -> WorkbenchStore {
         LiliaMode::Code,
         &[],
         &[],
+        &lilia_harness::ConversationRunStates::default(),
         String::from("proj-demo"),
         String::from("task-demo"),
         &messages,

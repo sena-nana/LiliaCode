@@ -3303,8 +3303,6 @@ fn subagent_worktree_index_persistence_committed_merge_and_conflict_check() {
 
 #[test]
 fn crash_recovery_repairs_dangling_tool_calls_and_lists_interrupted_tasks() {
-    use lilia_contracts::{ExpectedRevision, ProductEntity, ProductTaskStatus};
-    use lilia_storage::ProductRepository;
     use mutsuki_agent_contracts::{AgentEventEnvelope, AgentEventMeta};
 
     let home = tempfile::tempdir().expect("temp home");
@@ -3370,19 +3368,9 @@ fn crash_recovery_repairs_dangling_tool_calls_and_lists_interrupted_tasks() {
         )
         .expect("append simulated crash state");
 
-    let mut stored_task = runtime
-        .product_store()
-        .get_task(&task.id)
-        .expect("get task");
-    let expected = ExpectedRevision::new(stored_task.revision.get()).unwrap();
-    stored_task.status = ProductTaskStatus::Running;
-    runtime
-        .product_store()
-        .update_entity(ProductEntity::Task(stored_task), expected)
-        .expect("mark task running");
     drop(runtime);
 
-    // Reopen runtime -> startup crash recovery scans sessions, repairs dangling call, blocks task.
+    // Reopen runtime -> startup crash recovery scans sessions and repairs the dangling call.
     let reopened =
         LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("reopen runtime");
     let interrupted = reopened
@@ -3390,8 +3378,7 @@ fn crash_recovery_repairs_dangling_tool_calls_and_lists_interrupted_tasks() {
         .expect("list interrupted tasks");
     assert_eq!(interrupted.len(), 1);
     assert_eq!(interrupted[0].id, task.id);
-    assert_eq!(interrupted[0].status, ProductTaskStatus::Blocked);
-    assert!(interrupted[0].blocked_reason.is_some());
+    assert!(interrupted[0].interrupted_at.is_some());
 
     let timeline = reopened
         .task_timeline_projection(&task.id)
@@ -4597,21 +4584,19 @@ fn slash_skill_clears_stale_active_skills_on_plain_turn() {
 }
 
 #[test]
-fn crash_recovery_finalizes_multiple_turns_filters_done_and_clears_blocked_task() {
-    use lilia_contracts::{ExpectedRevision, ProductEntity, ProductTaskStatus};
-    use lilia_storage::ProductRepository;
+fn crash_recovery_finalizes_multiple_turns_and_leaves_out_archived_tasks() {
     use mutsuki_agent_contracts::{AgentEventEnvelope, AgentEventMeta};
 
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)
         .expect("open initial runtime");
     let t_crash = runtime.create_task(None, "Crashed Task").expect("task 1");
-    let t_done = runtime
-        .create_task(None, "Already Done Task")
-        .expect("task 2");
+    let t_archived = runtime.create_task(None, "Archived Task").expect("task 2");
 
     let sess1 = runtime.ensure_task_session(&t_crash.id).expect("session 1");
-    let sess2 = runtime.ensure_task_session(&t_done.id).expect("session 2");
+    let sess2 = runtime
+        .ensure_task_session(&t_archived.id)
+        .expect("session 2");
 
     // Persist two unfinished turns in sess1 (no prior TurnState on turn-2) and one unfinished turn in sess2.
     runtime
@@ -4663,17 +4648,10 @@ fn crash_recovery_finalizes_multiple_turns_filters_done_and_clears_blocked_task(
         )
         .expect("append s2 events");
 
-    // Mark t_done as Done before reboot so list_interrupted_tasks filters it out.
-    let mut done_entity = runtime
-        .product_store()
-        .get_task(&t_done.id)
-        .expect("get t_done");
-    let rev = ExpectedRevision::new(done_entity.revision.get()).unwrap();
-    done_entity.status = ProductTaskStatus::Done;
     runtime
         .product_store()
-        .update_entity(ProductEntity::Task(done_entity), rev)
-        .expect("mark done");
+        .set_task_archived(&t_archived.id, true)
+        .expect("archive");
     drop(runtime);
 
     let recovered_rt =
@@ -4684,7 +4662,7 @@ fn crash_recovery_finalizes_multiple_turns_filters_done_and_clears_blocked_task(
     assert_eq!(
         interrupted.len(),
         1,
-        "expected only unfinished non-Done task: {interrupted:?}"
+        "expected only the task that is not archived: {interrupted:?}"
     );
     assert_eq!(interrupted[0].id, t_crash.id);
 
@@ -4704,21 +4682,6 @@ fn crash_recovery_finalizes_multiple_turns_filters_done_and_clears_blocked_task(
         .collect();
     assert!(cancelled_turns.contains(&"turn-1"));
     assert!(cancelled_turns.contains(&"turn-2"));
-
-    assert!(
-        recovered_rt
-            .clear_interrupted_task(&t_crash.id)
-            .expect("clear interrupted")
-    );
-    assert!(recovered_rt.list_interrupted_tasks().unwrap().is_empty());
-    assert_eq!(
-        recovered_rt
-            .product_store()
-            .get_task(&t_crash.id)
-            .unwrap()
-            .status,
-        ProductTaskStatus::Waiting
-    );
 }
 
 #[test]

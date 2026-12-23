@@ -5,8 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
     AgentSessionBinding, AgentSessionRef, BindingId, ExpectedRevision, ProductEntity,
-    ProductRevision, ProductTask, ProductTaskStatus, Project, ProjectArchiveState, ProjectId,
-    TaskId,
+    ProductRevision, ProductTask, Project, ProjectArchiveState, ProjectId, TaskId,
 };
 use lilia_plugin_extensions::HookDecisionKind;
 use lilia_storage::ProductRepository;
@@ -47,6 +46,7 @@ use crate::plan_mode::{
     plan_mode_active_reminder, plan_mode_approved_reminder, plan_mode_exited_reminder,
     resolution_approves_plan,
 };
+use crate::run_state::ConversationRunState;
 use crate::subagent::{
     SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
     SubagentWorktreeMergeResult,
@@ -1085,7 +1085,55 @@ impl<'a> LiliaTaskBridge<'a> {
         if !effective_prompt.trim().is_empty() {
             let _ = self.auto_title_task_if_default(task_id, &effective_prompt);
         }
-        self.run_turn_loop(task_id, session, effective_prompt, parts, 0)
+        self.track_run(task_id, false, || {
+            self.run_turn_loop(task_id, session, effective_prompt, parts, 0)
+        })
+    }
+
+    /// Keeps the run state current while `run` works. `resuming` runs answer a request of a turn
+    /// that already exists; when such an answer is refused, the turn is still what the log says.
+    fn track_run(
+        &self,
+        task_id: &TaskId,
+        resuming: bool,
+        run: impl FnOnce() -> Result<AgentRunResult, HarnessError>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.clear_interruption(task_id);
+        let _ = self.product_store.touch_task(task_id, now_unix_ms());
+        let active = self.engine.run_states().start(task_id);
+        let result = run();
+        let logged = result
+            .is_err()
+            .then(|| self.logged_run_state(task_id))
+            .flatten();
+        // Before the state changes, because that makes the lists refresh.
+        let _ = self.product_store.touch_task(task_id, now_unix_ms());
+        active.finish(match logged {
+            Some(ConversationRunState::WaitingUser) => ConversationRunState::WaitingUser,
+            Some(state) if resuming && state != ConversationRunState::Running => state,
+            _ => ConversationRunState::after_run(&result),
+        });
+        result
+    }
+
+    fn clear_interruption(&self, task_id: &TaskId) {
+        if let Ok(mut task) = self.product_store.get_task(task_id)
+            && task.interrupted_at.take().is_some()
+            && let Ok(expected) = ExpectedRevision::new(task.revision.get())
+        {
+            let _ = self
+                .product_store
+                .update_entity(ProductEntity::Task(task), expected);
+        }
+    }
+
+    fn logged_run_state(&self, task_id: &TaskId) -> Option<ConversationRunState> {
+        let bindings = self.product_store.list_bindings_for_task(task_id).ok()?;
+        let session = self
+            .engine
+            .get_session(bindings.first()?.agent_session.as_str())
+            .ok()?;
+        ConversationRunState::from_session(&session)
     }
 
     fn run_turn_loop(
@@ -1203,7 +1251,6 @@ impl<'a> LiliaTaskBridge<'a> {
 
             match run_outcome {
                 Ok(mut result) => {
-                    self.sync_task_status_from_run(task_id, &result.status)?;
                     if result.status == AgentRunStatus::Completed {
                         self.maybe_auto_extract_memories(task_id, &effective_prompt, &result);
                     }
@@ -1258,7 +1305,6 @@ impl<'a> LiliaTaskBridge<'a> {
                     return Ok(result);
                 }
                 Err(err @ HarnessError::Cancelled { .. }) => {
-                    let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
                     let _ = self.fire_turn_end_hooks(
                         &active_session_id,
                         &turn_id,
@@ -1984,7 +2030,9 @@ impl<'a> LiliaTaskBridge<'a> {
         let _ = self.engine.todos().replace(task_id, Vec::new());
         let _ = self.engine.plan_modes().remove_task(task_id);
         let _ = self.engine.permission_modes().remove_task(task_id);
-        Ok(self.product_store.delete_task(task_id)?)
+        self.product_store.delete_task(task_id)?;
+        self.engine.run_states().forget(task_id);
+        Ok(())
     }
 
     pub fn auto_title_task_if_default(
@@ -2146,6 +2194,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 .create_session(&target_profile_id, Some(task.title.clone()))?,
         };
 
+        let state = ConversationRunState::from_session(&replacement_session);
         let replacement = AgentSessionBinding {
             binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
             task_id: task.id.clone(),
@@ -2161,6 +2210,9 @@ impl<'a> LiliaTaskBridge<'a> {
             &replacement_session.session_id,
             baseline,
         );
+        self.clear_interruption(&task.id);
+        let _ = self.product_store.touch_task(&task.id, now_unix_ms());
+        self.engine.run_states().settle(&task.id, state);
 
         Ok(PreparedTaskTurn {
             task_id: task.id,
@@ -2319,7 +2371,18 @@ impl<'a> LiliaTaskBridge<'a> {
         if let Some(budget) = self.task_thinking_budget_override(task_id) {
             let _ = self.set_task_thinking_budget_override(&new_task.id, Some(budget));
         }
-        if let Some(session) = forked_session {
+        if let Some(mut session) = forked_session {
+            // The turn goes on in the source only.
+            let open_turns = crate::session_store::detect_interrupted_turns(&session);
+            if !open_turns.is_empty() {
+                self.engine.close_turns(
+                    &session.session_id,
+                    &open_turns,
+                    "Not finished in this fork of the conversation.",
+                );
+                session = self.engine.get_session(&session.session_id)?;
+            }
+            let state = ConversationRunState::from_session(&session);
             let binding = AgentSessionBinding {
                 binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
                 task_id: new_task.id.clone(),
@@ -2329,6 +2392,7 @@ impl<'a> LiliaTaskBridge<'a> {
                 revision: ProductRevision::INITIAL,
             };
             self.product_store.record_binding(binding)?;
+            self.engine.run_states().settle(&new_task.id, state);
         }
         Ok(new_task)
     }
@@ -2561,78 +2625,81 @@ impl<'a> LiliaTaskBridge<'a> {
         rejection_reasons: HashMap<String, String>,
     ) -> Result<AgentRunResult, HarnessError> {
         let _ = self.require_mutable_task(task_id)?;
-        self.seed_task_cost(task_id);
-        let bindings = self.product_store.list_bindings_for_task(task_id)?;
-        let old_session_id = bindings
-            .first()
-            .ok_or_else(|| {
-                HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
-            })?
-            .agent_session
-            .as_str()
-            .to_owned();
-        let session = self.ensure_task_session(task_id)?;
-        let pre_resolve_seq = session.next_event_sequence;
-        if session.session_id != old_session_id {
-            for decision in &mut decisions {
-                if decision.session_id == old_session_id {
-                    decision.session_id = session.session_id.clone();
+        self.track_run(task_id, true, || {
+            self.seed_task_cost(task_id);
+            let bindings = self.product_store.list_bindings_for_task(task_id)?;
+            let old_session_id = bindings
+                .first()
+                .ok_or_else(|| {
+                    HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+                })?
+                .agent_session
+                .as_str()
+                .to_owned();
+            let session = self.ensure_task_session(task_id)?;
+            let pre_resolve_seq = session.next_event_sequence;
+            if session.session_id != old_session_id {
+                for decision in &mut decisions {
+                    if decision.session_id == old_session_id {
+                        decision.session_id = session.session_id.clone();
+                    }
                 }
             }
-        }
-        let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
-        let model_override = self.task_model_override(task_id);
-        let reasoning_effort = self.task_reasoning_effort(task_id);
-        let last_user_prompt = last_user_prompt_from_session(&session);
-        match self.engine.resolve_approval_with_options_and_reasons(
-            &session.session_id,
-            &session.profile_id,
-            turn_id,
-            decisions,
-            permission_mode,
-            model_override.as_deref(),
-            reasoning_effort,
-            rejection_reasons,
-        ) {
-            Ok(result) => {
-                let result = self.auto_resolve_session_allowed_approvals(
-                    task_id,
-                    &session.session_id,
-                    &session.profile_id,
-                    permission_mode,
-                    result,
-                )?;
-                self.sync_task_status_from_run(task_id, &result.status)?;
-                if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
-                    self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
+            let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
+            let model_override = self.task_model_override(task_id);
+            let reasoning_effort = self.task_reasoning_effort(task_id);
+            let last_user_prompt = last_user_prompt_from_session(&session);
+            match self.engine.resolve_approval_with_options_and_reasons(
+                &session.session_id,
+                &session.profile_id,
+                turn_id,
+                decisions,
+                permission_mode,
+                model_override.as_deref(),
+                reasoning_effort,
+                rejection_reasons,
+            ) {
+                Ok(result) => {
+                    let result = self.auto_resolve_session_allowed_approvals(
+                        task_id,
+                        &session.session_id,
+                        &session.profile_id,
+                        permission_mode,
+                        result,
+                    )?;
+                    if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
+                        self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
+                    }
+                    self.notify_turn_status_if_needed(&session.session_id, &result.status);
+                    self.finish_resumed_turn(task_id, &session.session_id, turn_id, result)
                 }
-                self.notify_turn_status_if_needed(&session.session_id, &result.status);
-                self.finish_resumed_turn(task_id, &session.session_id, turn_id, result)
-            }
-            Err(err @ HarnessError::Cancelled { .. }) => {
-                let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
-                let _ = self.fire_turn_end_hooks(
-                    &session.session_id,
-                    turn_id,
-                    &AgentRunStatus::Cancelled,
-                );
-                Err(err)
-            }
-            Err(err) => {
-                if let Some(recovered) =
-                    self.recover_resume_overflow(task_id, &session, pre_resolve_seq, &err)?
-                {
-                    return Ok(recovered);
+                Err(err @ HarnessError::Cancelled { .. }) => {
+                    let _ = self.fire_turn_end_hooks(
+                        &session.session_id,
+                        turn_id,
+                        &AgentRunStatus::Cancelled,
+                    );
+                    Err(err)
                 }
-                self.fire_notification_hook(
-                    &session.session_id,
-                    &format!("Agent turn failed: {err}"),
-                );
-                let _ =
-                    self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
-                Err(err)
+                Err(err) => {
+                    if let Some(recovered) =
+                        self.recover_resume_overflow(task_id, &session, pre_resolve_seq, &err)?
+                    {
+                        return Ok(recovered);
+                    }
+                    self.fire_notification_hook(
+                        &session.session_id,
+                        &format!("Agent turn failed: {err}"),
+                    );
+                    let _ = self.fire_turn_end_hooks(
+                        &session.session_id,
+                        turn_id,
+                        &AgentRunStatus::Failed,
+                    );
+                    Err(err)
+                }
             }
-        }
+        })
     }
 
     pub fn task_pending_interactions(
@@ -2655,116 +2722,119 @@ impl<'a> LiliaTaskBridge<'a> {
         mut resolutions: Vec<InteractionResolution>,
     ) -> Result<AgentRunResult, HarnessError> {
         let _ = self.require_mutable_task(task_id)?;
-        self.seed_task_cost(task_id);
-        let bindings = self.product_store.list_bindings_for_task(task_id)?;
-        let old_session_id = bindings
-            .first()
-            .ok_or_else(|| {
-                HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
-            })?
-            .agent_session
-            .as_str()
-            .to_owned();
+        self.track_run(task_id, true, || {
+            self.seed_task_cost(task_id);
+            let bindings = self.product_store.list_bindings_for_task(task_id)?;
+            let old_session_id = bindings
+                .first()
+                .ok_or_else(|| {
+                    HarnessError::Agent(format!("task `{task_id}` has no bound agent session"))
+                })?
+                .agent_session
+                .as_str()
+                .to_owned();
 
-        // If any resolution approves a submitted plan (`PlanConfirm` / `submit_plan`), exit
-        // Plan Mode BEFORE resuming so the resumed turn immediately unlocks mutating tools
-        // while keeping the exact same session and KV-cached prefix intact.
-        let pending = self.engine.pending_interactions(&old_session_id)?;
-        let mut plan_approved = false;
-        for res in &mut resolutions {
-            if resolution_approves_plan(&pending, res) {
-                plan_approved = true;
-                if let Some(obj) = res.response.as_object_mut() {
-                    obj.insert(
-                        "system_reminder".into(),
-                        serde_json::Value::String(plan_mode_approved_reminder().to_owned()),
-                    );
-                }
-            }
-        }
-        if plan_approved {
-            self.engine.plan_modes().approve_and_exit(task_id)?;
-        }
-
-        let session = self.ensure_task_session(task_id)?;
-        let pre_resolve_seq = session.next_event_sequence;
-        if session.session_id != old_session_id {
+            // If any resolution approves a submitted plan (`PlanConfirm` / `submit_plan`), exit
+            // Plan Mode BEFORE resuming so the resumed turn immediately unlocks mutating tools
+            // while keeping the exact same session and KV-cached prefix intact.
+            let pending = self.engine.pending_interactions(&old_session_id)?;
+            let mut plan_approved = false;
             for res in &mut resolutions {
-                if res.session_id == old_session_id {
-                    res.session_id = session.session_id.clone();
+                if resolution_approves_plan(&pending, res) {
+                    plan_approved = true;
+                    if let Some(obj) = res.response.as_object_mut() {
+                        obj.insert(
+                            "system_reminder".into(),
+                            serde_json::Value::String(plan_mode_approved_reminder().to_owned()),
+                        );
+                    }
                 }
             }
-        }
-        let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
-        let model_override = self.task_model_override(task_id);
-        let reasoning_effort = self.task_reasoning_effort(task_id);
-        let last_user_prompt = last_user_prompt_from_session(&session);
-        match self.engine.resolve_interaction_with_options(
-            &session.session_id,
-            &session.profile_id,
-            turn_id,
-            resolutions,
-            permission_mode,
-            model_override.as_deref(),
-            reasoning_effort,
-        ) {
-            Ok(result) => {
-                let result = self.auto_resolve_session_allowed_approvals(
-                    task_id,
-                    &session.session_id,
-                    &session.profile_id,
-                    permission_mode,
-                    result,
-                )?;
-                self.sync_task_status_from_run(task_id, &result.status)?;
-                if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
-                    self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
-                }
-                self.notify_turn_status_if_needed(&session.session_id, &result.status);
-                self.finish_resumed_turn(task_id, &session.session_id, turn_id, result)
+            if plan_approved {
+                self.engine.plan_modes().approve_and_exit(task_id)?;
             }
-            Err(err @ HarnessError::Cancelled { .. }) => {
-                if plan_approved
-                    && self
-                        .engine
-                        .get_session(&session.session_id)
-                        .ok()
-                        .is_some_and(|s| s.next_event_sequence == pre_resolve_seq)
-                {
-                    let _ = self.engine.plan_modes().restore_active(task_id);
+
+            let session = self.ensure_task_session(task_id)?;
+            let pre_resolve_seq = session.next_event_sequence;
+            if session.session_id != old_session_id {
+                for res in &mut resolutions {
+                    if res.session_id == old_session_id {
+                        res.session_id = session.session_id.clone();
+                    }
                 }
-                let _ = self.sync_task_status_from_run(task_id, &AgentRunStatus::Cancelled);
-                let _ = self.fire_turn_end_hooks(
-                    &session.session_id,
-                    turn_id,
-                    &AgentRunStatus::Cancelled,
-                );
-                Err(err)
             }
-            Err(err) => {
-                if plan_approved
-                    && self
-                        .engine
-                        .get_session(&session.session_id)
-                        .ok()
-                        .is_some_and(|s| s.next_event_sequence == pre_resolve_seq)
-                {
-                    let _ = self.engine.plan_modes().restore_active(task_id);
+            let permission_mode = self.effective_mutsuki_permission_mode_for_task(task_id);
+            let model_override = self.task_model_override(task_id);
+            let reasoning_effort = self.task_reasoning_effort(task_id);
+            let last_user_prompt = last_user_prompt_from_session(&session);
+            match self.engine.resolve_interaction_with_options(
+                &session.session_id,
+                &session.profile_id,
+                turn_id,
+                resolutions,
+                permission_mode,
+                model_override.as_deref(),
+                reasoning_effort,
+            ) {
+                Ok(result) => {
+                    let result = self.auto_resolve_session_allowed_approvals(
+                        task_id,
+                        &session.session_id,
+                        &session.profile_id,
+                        permission_mode,
+                        result,
+                    )?;
+                    if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
+                        self.maybe_auto_extract_memories(task_id, &last_user_prompt, &result);
+                    }
+                    self.notify_turn_status_if_needed(&session.session_id, &result.status);
+                    self.finish_resumed_turn(task_id, &session.session_id, turn_id, result)
                 }
-                if let Some(recovered) =
-                    self.recover_resume_overflow(task_id, &session, pre_resolve_seq, &err)?
-                {
-                    return Ok(recovered);
+                Err(err @ HarnessError::Cancelled { .. }) => {
+                    if plan_approved
+                        && self
+                            .engine
+                            .get_session(&session.session_id)
+                            .ok()
+                            .is_some_and(|s| s.next_event_sequence == pre_resolve_seq)
+                    {
+                        let _ = self.engine.plan_modes().restore_active(task_id);
+                    }
+                    let _ = self.fire_turn_end_hooks(
+                        &session.session_id,
+                        turn_id,
+                        &AgentRunStatus::Cancelled,
+                    );
+                    Err(err)
                 }
-                self.fire_notification_hook(
-                    &session.session_id,
-                    &format!("Agent turn failed: {err}"),
-                );
-                let _ =
-                    self.fire_turn_end_hooks(&session.session_id, turn_id, &AgentRunStatus::Failed);
-                Err(err)
+                Err(err) => {
+                    if plan_approved
+                        && self
+                            .engine
+                            .get_session(&session.session_id)
+                            .ok()
+                            .is_some_and(|s| s.next_event_sequence == pre_resolve_seq)
+                    {
+                        let _ = self.engine.plan_modes().restore_active(task_id);
+                    }
+                    if let Some(recovered) =
+                        self.recover_resume_overflow(task_id, &session, pre_resolve_seq, &err)?
+                    {
+                        return Ok(recovered);
+                    }
+                    self.fire_notification_hook(
+                        &session.session_id,
+                        &format!("Agent turn failed: {err}"),
+                    );
+                    let _ = self.fire_turn_end_hooks(
+                        &session.session_id,
+                        turn_id,
+                        &AgentRunStatus::Failed,
+                    );
+                    Err(err)
+                }
             }
-        }
+        })
     }
 
     fn recover_resume_overflow(
@@ -3032,6 +3102,7 @@ impl<'a> LiliaTaskBridge<'a> {
                     .engine
                     .create_session(&source.profile_id, Some(task.title))?,
             };
+            let state = ConversationRunState::from_session(&replacement_session);
             let replacement = AgentSessionBinding {
                 binding_id: BindingId::new(format!("bind-{}", Uuid::new_v4()))?,
                 task_id: task_id.clone(),
@@ -3041,6 +3112,9 @@ impl<'a> LiliaTaskBridge<'a> {
                 revision: ProductRevision::INITIAL,
             };
             self.product_store.replace_binding_for_task(replacement)?;
+            self.clear_interruption(task_id);
+            let _ = self.product_store.touch_task(task_id, now_unix_ms());
+            self.engine.run_states().settle(task_id, state);
         }
 
         Ok(restored)
@@ -3068,31 +3142,6 @@ impl<'a> LiliaTaskBridge<'a> {
             prompt,
             assistant_reply,
         );
-    }
-
-    fn sync_task_status_from_run(
-        &self,
-        task_id: &TaskId,
-        run_status: &AgentRunStatus,
-    ) -> Result<(), HarnessError> {
-        let mut task = self.product_store.get_task(task_id)?;
-        let target_status = match run_status {
-            AgentRunStatus::Completed => ProductTaskStatus::Done,
-            AgentRunStatus::WaitingApproval | AgentRunStatus::WaitingInteraction => {
-                ProductTaskStatus::Waiting
-            }
-            AgentRunStatus::Cancelled => ProductTaskStatus::Cancelled,
-            AgentRunStatus::Failed | AgentRunStatus::BudgetExceeded => ProductTaskStatus::Blocked,
-        };
-        if task.status != target_status {
-            let expected = ExpectedRevision::new(task.revision.get())?;
-            task.status = target_status;
-            task.updated_at = now_unix_ms();
-            let _ = self
-                .product_store
-                .update_entity(ProductEntity::Task(task), expected)?;
-        }
-        Ok(())
     }
 }
 

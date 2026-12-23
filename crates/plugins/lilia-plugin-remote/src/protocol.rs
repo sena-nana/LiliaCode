@@ -559,3 +559,26 @@ pub fn build_pairing_uri(
 
     Ok(uri.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_events_keep_the_json_installed_phones_read() {
+        let sent = serde_json::json!({
+            "id": 7,
+            "eventType": "task.updated",
+            "taskId": "task-1",
+            "sessionId": "session-1",
+            "timestampUnixMs": 1,
+            "payload": { "status": "running" }
+        });
+
+        let event: RemoteBridgeEvent = serde_json::from_value(sent.clone()).unwrap();
+
+        assert_eq!(event.task_id.as_deref(), Some("task-1"));
+        assert_eq!(event.session_id.as_deref(), Some("session-1"));
+        assert_eq!(serde_json::to_value(event).unwrap(), sent);
+    }
+}

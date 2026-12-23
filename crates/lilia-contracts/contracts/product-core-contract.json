@@ -48,6 +48,7 @@
       "workflowId",
       "agentProfileId",
       "blockedReason",
+      "interruptedAt",
       "dependsOn",
       "parentId",
       "pinned",

@@ -1313,6 +1313,12 @@ impl PromptResolver {
     }
 }
 
+pub(crate) struct ScannedSession {
+    pub session_id: String,
+    pub open_turns: Vec<String>,
+    pub state: Option<crate::ConversationRunState>,
+}
+
 /// In-process Mutsuki AgentKit engine backed by [`HostRuntime`] + [`AgentPluginBundle`]
 /// and durable [`SqliteSessionPersistence`].
 pub struct LiliaAgentEngine {
@@ -1338,6 +1344,7 @@ pub struct LiliaAgentEngine {
     creator_plugin_runtime: Arc<CreatorPluginRuntime>,
     subagent_manager: Arc<SubagentManager>,
     todos: Arc<TodoStore>,
+    run_states: Arc<crate::ConversationRunStates>,
     checkpoint_store: Arc<WorkspaceCheckpointStore>,
     memory_service: Option<Arc<MemoryService>>,
     plan_modes: Arc<PlanModeRegistry>,
@@ -2499,6 +2506,7 @@ impl LiliaAgentEngine {
             task_stream_hub,
             adapter_middleware,
             active_tasks: Mutex::new(BTreeMap::new()),
+            run_states: Arc::default(),
             active_turn_ids,
             active_turn_prompts,
             cancel_generations,
@@ -2755,6 +2763,10 @@ impl LiliaAgentEngine {
         names.sort();
         names.dedup();
         names
+    }
+
+    pub fn run_states(&self) -> &Arc<crate::ConversationRunStates> {
+        &self.run_states
     }
 
     pub fn todos(&self) -> &TodoStore {
@@ -4200,31 +4212,29 @@ impl LiliaAgentEngine {
         partial_output
     }
 
-    /// Scans persisted sessions on startup and finalizes any turns left active or with
-    /// dangling tool calls from an unexpected process crash.
-    pub fn recover_interrupted_sessions(&self) -> Result<Vec<String>, HarnessError> {
-        let session_ids = self.persistence.list_session_ids()?;
-        let mut recovered = Vec::new();
-        for sid in session_ids {
-            let Ok(session) = self.get_session(&sid) else {
-                continue;
-            };
-            let interrupted_turns = crate::session_store::detect_interrupted_turns(&session);
-            if interrupted_turns.is_empty() {
-                continue;
-            }
-            for turn_id in interrupted_turns {
-                self.finalize_interrupted_turn(
-                    Some(&sid),
-                    &turn_id,
-                    "cancelled",
-                    "Interrupted by unexpected application exit.",
-                    None,
-                );
-            }
-            recovered.push(sid);
+    /// Loads every stored session once at startup and tells which of their turns an unexpected exit
+    /// left active or with dangling tool calls.
+    pub(crate) fn scan_sessions(&self) -> Result<Vec<ScannedSession>, HarnessError> {
+        Ok(self
+            .persistence
+            .list_session_ids()?
+            .into_iter()
+            .filter_map(|session_id| {
+                let session = self.get_session(&session_id).ok()?;
+                Some(ScannedSession {
+                    session_id,
+                    open_turns: crate::session_store::detect_interrupted_turns(&session),
+                    state: crate::ConversationRunState::from_session(&session),
+                })
+            })
+            .collect())
+    }
+
+    /// Ends `turns`, which nothing works on, as cancelled.
+    pub(crate) fn close_turns(&self, session_id: &str, turns: &[String], reason: &str) {
+        for turn_id in turns {
+            self.finalize_interrupted_turn(Some(session_id), turn_id, "cancelled", reason, None);
         }
-        Ok(recovered)
     }
 
     pub fn resolve_approval(

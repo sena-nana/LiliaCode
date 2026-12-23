@@ -9,16 +9,10 @@ use std::sync::Mutex;
 use crate::repository::{ProductRepository, ensure_expected_revision};
 use lilia_contracts::{
     AgentSessionBinding, AgentSessionRef, AssignmentId, BindingId, ConflictKind, ConversationId,
-    DEFAULT_WORKSPACE_PROJECT_NAME, ExpectedRevision, LiliaCodeTaskHandoff, MilestoneId, Page,
-    PageRequest, ProductCommandMeta, ProductCommandResult, ProductConversation,
-    ProductConversationStatus,
-    ProductEntity, ProductEntityKind, ProductError, ProductEvent, ProductEventSequence,
-    ProductProjectArchiveInput, ProductProjectArchiveOutcome, ProductProjectRemovalOutcome,
-    ProductProjectReorderEntry, ProductProjectReorderOutcome, ProductResult, ProductRevision,
-    ProductTask, ProductTaskArchiveInput, ProductTaskArchiveOutcome, ProductTaskHandoffImport,
-    ProductTaskHandoffRecord, ProductTaskMoveInput, ProductTaskMoveOutcome, ProductTaskPriority,
-    ProductTaskReorderEntry, ProductTaskReorderOutcome, ProductTaskStatus, Project,
-    ProjectArchiveState, ProjectId, TaskDependencyGraph, TaskId, WorkflowId,
+    DEFAULT_WORKSPACE_PROJECT_NAME, ExpectedRevision, MilestoneId, ProductCommandMeta,
+    ProductConversation, ProductConversationStatus, ProductEntity, ProductEntityKind, ProductError,
+    ProductEventSequence, ProductResult, ProductRevision, ProductTask, ProductTaskPriority,
+    ProductTaskStatus, Project, ProjectArchiveState, ProjectId, TaskId, WorkflowId,
     default_workspace_project_id, is_default_workspace_project_id,
 };
 
@@ -27,7 +21,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-pub const PRODUCT_SCHEMA_VERSION: i64 = 6;
+pub const PRODUCT_SCHEMA_VERSION: i64 = 7;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -159,6 +153,14 @@ CREATE TABLE IF NOT EXISTS product_task_handoffs (
   accepted_at INTEGER NOT NULL,
   FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
+"#;
+
+/// Version 6 recorded an interrupted turn only through this reason.
+const MIGRATION_V7: &str = r#"
+ALTER TABLE tasks ADD COLUMN interrupted_at INTEGER;
+UPDATE tasks
+SET interrupted_at = updated_at, blocked_reason = NULL
+WHERE status = 'blocked' AND blocked_reason = 'Interrupted by unexpected application exit';
 "#;
 
 /// Fails when the product database of the home `writer` owns was written by a newer LiliaCode,
@@ -337,9 +339,20 @@ impl SqliteProductStore {
             conn.execute_batch(MIGRATION_V6).map_err(db_err)?;
             conn.execute(
                 "INSERT INTO schema_migrations(version) VALUES (?1)",
-                params![PRODUCT_SCHEMA_VERSION],
+                params![6],
             )
             .map_err(db_err)?;
+        }
+        if current < 7 {
+            let transaction = conn.unchecked_transaction().map_err(db_err)?;
+            transaction.execute_batch(MIGRATION_V7).map_err(db_err)?;
+            transaction
+                .execute(
+                    "INSERT INTO schema_migrations(version) VALUES (?1)",
+                    params![7],
+                )
+                .map_err(db_err)?;
+            transaction.commit().map_err(db_err)?;
         }
         Ok(())
     }
@@ -454,11 +467,11 @@ impl SqliteProductStore {
                      id, project_id, title, description, status, priority, assignment_id,
                      completion_criteria_json, milestone_id, workflow_id, agent_profile_id,
                      blocked_reason, parent_id, pinned, sort_order, archived, tags_json,
-                     created_at, updated_at, revision, legacy_source
+                     created_at, updated_at, revision, legacy_source, interrupted_at
                    )
                    VALUES (
                      ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
                    )
                    ON CONFLICT(id) DO UPDATE SET
                      project_id=excluded.project_id,
@@ -480,7 +493,8 @@ impl SqliteProductStore {
                      created_at=excluded.created_at,
                      updated_at=excluded.updated_at,
                      revision=excluded.revision,
-                     legacy_source=excluded.legacy_source"#,
+                     legacy_source=excluded.legacy_source,
+                     interrupted_at=excluded.interrupted_at"#,
                 params![
                     task.id.as_str(),
                     task.project_id.as_str(),
@@ -503,6 +517,7 @@ impl SqliteProductStore {
                     task.updated_at,
                     task.revision.get() as i64,
                     task.legacy_source,
+                    task.interrupted_at,
                 ],
             )
             .map_err(db_err)?;
@@ -529,7 +544,7 @@ impl SqliteProductStore {
                     r#"SELECT id, project_id, title, description, status, priority, assignment_id,
                               completion_criteria_json, milestone_id, workflow_id, agent_profile_id,
                               blocked_reason, parent_id, pinned, sort_order, archived, tags_json,
-                              created_at, updated_at, revision, legacy_source
+                              created_at, updated_at, revision, legacy_source, interrupted_at
                        FROM tasks WHERE id = ?1"#,
                     params![id.as_str()],
                     map_task_row,
@@ -552,7 +567,7 @@ impl SqliteProductStore {
                     r#"SELECT id, project_id, title, description, status, priority, assignment_id,
                               completion_criteria_json, milestone_id, workflow_id, agent_profile_id,
                               blocked_reason, parent_id, pinned, sort_order, archived, tags_json,
-                              created_at, updated_at, revision, legacy_source
+                              created_at, updated_at, revision, legacy_source, interrupted_at
                        FROM tasks
                        ORDER BY pinned DESC, sort_order ASC, id ASC"#,
                 )
@@ -794,18 +809,6 @@ impl SqliteProductStore {
                 .map_err(db_err)?;
             transaction.commit().map_err(db_err)?;
             Ok(())
-        })
-    }
-
-    pub fn clear_bindings_for_task(&self, task_id: &TaskId) -> ProductResult<usize> {
-        self.with_conn(|conn| {
-            let removed = conn
-                .execute(
-                    "DELETE FROM agent_session_bindings WHERE task_id = ?1",
-                    params![task_id.as_str()],
-                )
-                .map_err(db_err)?;
-            Ok(removed)
         })
     }
 
@@ -1055,934 +1058,6 @@ impl ProductRepository for SqliteProductStore {
         }
     }
 
-    fn find_artifact_by_content_hash(
-        &self,
-        task_id: &TaskId,
-        content_hash: &str,
-    ) -> ProductResult<Option<lilia_contracts::ProductArtifact>> {
-        Ok(self
-            .list_entities(ProductEntityKind::Artifact)?
-            .into_iter()
-            .filter_map(|entity| match entity {
-                ProductEntity::Artifact(artifact)
-                    if artifact.task_id == *task_id
-                        && artifact.provenance.as_deref() == Some("browser.screenshot")
-                        && artifact.content_hash.as_deref() == Some(content_hash) =>
-                {
-                    Some(artifact)
-                }
-                _ => None,
-            })
-            .max_by(|left, right| {
-                left.revision
-                    .cmp(&right.revision)
-                    .then_with(|| left.id.as_str().cmp(right.id.as_str()))
-            }))
-    }
-
-    fn create_entity_command(
-        &self,
-        meta: &ProductCommandMeta,
-        entity: ProductEntity,
-        action: &str,
-    ) -> ProductResult<ProductCommandResult<ProductEntity>> {
-        let _mutation = self.lock_mutation()?;
-        self.with_conn(|conn| {
-            let transaction = conn.unchecked_transaction().map_err(db_err)?;
-            if let Some(result) =
-                load_command_result_on(&transaction, meta.idempotency_key.as_str())?
-            {
-                return duplicate_sqlite_command_result(meta, result);
-            }
-            insert_entity_on(&transaction, &entity)?;
-            let result = record_command_result_on(&transaction, meta, entity, action)?;
-            transaction.commit().map_err(db_err)?;
-            Ok(result)
-        })
-    }
-
-    fn update_entity_command(
-        &self,
-        meta: &ProductCommandMeta,
-        mut entity: ProductEntity,
-        action: &str,
-    ) -> ProductResult<ProductCommandResult<ProductEntity>> {
-        let expected = meta
-            .expected_revision
-            .ok_or_else(|| ProductError::InvalidInput {
-                field: "expected_revision".into(),
-                message: "update command requires expected_revision".into(),
-            })?;
-        let _mutation = self.lock_mutation()?;
-        self.with_conn(|conn| {
-            let transaction = conn.unchecked_transaction().map_err(db_err)?;
-            if let Some(result) =
-                load_command_result_on(&transaction, meta.idempotency_key.as_str())?
-            {
-                return duplicate_sqlite_command_result(meta, result);
-            }
-            let current_revision = entity_revision_on(&transaction, entity.kind(), entity.id())?;
-            ensure_expected_revision(expected, current_revision)?;
-            entity.set_revision(current_revision.next());
-            update_entity_on(&transaction, &entity, expected)?;
-            let result = record_command_result_on(&transaction, meta, entity, action)?;
-            transaction.commit().map_err(db_err)?;
-            Ok(result)
-        })
-    }
-
-    fn remove_project_command(
-        &self,
-        meta: &ProductCommandMeta,
-        project_id: &ProjectId,
-        removed_at: i64,
-    ) -> ProductResult<ProductCommandResult<ProductProjectRemovalOutcome>> {
-        if is_default_workspace_project_id(project_id.as_str()) {
-            return Err(ProductError::InvalidState {
-                message: "default workspace project cannot be removed".into(),
-            });
-        }
-        let expected = meta
-            .expected_revision
-            .ok_or_else(|| ProductError::InvalidInput {
-                field: "expected_revision".into(),
-                message: "remove project command requires expected_revision".into(),
-            })?;
-        let _mutation = self.lock_mutation()?;
-        self.with_conn(|conn| {
-            let transaction = conn.unchecked_transaction().map_err(db_err)?;
-            if let Some(result) = load_command_result_on::<ProductProjectRemovalOutcome>(
-                &transaction,
-                meta.idempotency_key.as_str(),
-            )? {
-                return duplicate_sqlite_command_result(meta, result);
-            }
-            let mut project = load_project_on(&transaction, project_id)?.ok_or_else(|| {
-                ProductError::NotFound {
-                    entity: "project".into(),
-                    id: project_id.as_str().into(),
-                }
-            })?;
-            ensure_expected_revision(expected, project.revision)?;
-            if project.archive == ProjectArchiveState::Archived {
-                return Err(ProductError::InvalidState {
-                    message: format!("project `{project_id}` is already archived"),
-                });
-            }
-            let default_project = ensure_default_workspace_project_on(&transaction, None)?;
-
-            let conversation_payloads = {
-                let mut statement = transaction
-                    .prepare(
-                        "SELECT payload_json FROM product_entities WHERE kind = 'conversation' ORDER BY id ASC",
-                    )
-                    .map_err(db_err)?;
-                let rows = statement
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(db_err)?;
-                let mut payloads = Vec::new();
-                for row in rows {
-                    payloads.push(row.map_err(db_err)?);
-                }
-                payloads
-            };
-            let mut moved_conversation_ids = Vec::new();
-            for payload in conversation_payloads {
-                let ProductEntity::Conversation(mut conversation) =
-                    decode_json::<ProductEntity>(&payload).map_err(db_err)?
-                else {
-                    continue;
-                };
-                if &conversation.project_id != project_id || conversation.archived {
-                    continue;
-                }
-                let current_revision = conversation.revision;
-                conversation.project_id = default_project.id.clone();
-                conversation.updated_at = conversation.updated_at.max(removed_at);
-                conversation.revision = current_revision.next();
-                let entity = ProductEntity::Conversation(conversation.clone());
-                update_entity_on(
-                    &transaction,
-                    &entity,
-                    ExpectedRevision::new(current_revision.get())?,
-                )?;
-                record_product_event_on(
-                    &transaction,
-                    meta,
-                    &entity,
-                    "detached_from_project",
-                )?;
-                moved_conversation_ids.push(conversation.id);
-            }
-
-            let task_rows = {
-                let mut statement = transaction
-                    .prepare(
-                        "SELECT id, revision FROM tasks WHERE project_id = ?1 AND archived = 0 ORDER BY id ASC",
-                    )
-                    .map_err(db_err)?;
-                let rows = statement
-                    .query_map(params![project_id.as_str()], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                    })
-                    .map_err(db_err)?;
-                let mut tasks = Vec::new();
-                for row in rows {
-                    tasks.push(row.map_err(db_err)?);
-                }
-                tasks
-            };
-            transaction
-                .execute(
-                    r#"UPDATE tasks
-                       SET project_id = ?1,
-                           updated_at = MAX(updated_at, ?2),
-                           revision = revision + 1
-                       WHERE project_id = ?3 AND archived = 0"#,
-                    params![default_project.id.as_str(), removed_at, project_id.as_str()],
-                )
-                .map_err(db_err)?;
-            let mut moved_task_ids = Vec::with_capacity(task_rows.len());
-            for (task_id, revision) in task_rows {
-                let task_id = TaskId::new(task_id)?;
-                record_product_event_fields_on(
-                    &transaction,
-                    meta,
-                    ProductEntityKind::Task,
-                    task_id.as_str(),
-                    "detached_from_project",
-                    ProductRevision::new((revision as u64).saturating_add(1))?,
-                )?;
-                moved_task_ids.push(task_id);
-            }
-
-            let project_revision = project.revision;
-            project.archive = ProjectArchiveState::Archived;
-            project.revision = project_revision.next();
-            update_entity_on(
-                &transaction,
-                &ProductEntity::Project(project.clone()),
-                ExpectedRevision::new(project_revision.get())?,
-            )?;
-            let outcome = ProductProjectRemovalOutcome {
-                project,
-                moved_task_ids,
-                moved_conversation_ids,
-                already_removed: false,
-            };
-            let result = record_project_removal_result_on(
-                &transaction,
-                meta,
-                outcome,
-                "project_removed",
-            )?;
-            transaction.commit().map_err(db_err)?;
-            Ok(result)
-        })
-    }
-
-    fn archive_project_command(
-        &self,
-        meta: &ProductCommandMeta,
-        input: &ProductProjectArchiveInput,
-    ) -> ProductResult<ProductCommandResult<ProductProjectArchiveOutcome>> {
-        if is_default_workspace_project_id(input.project_id.as_str()) {
-            return Err(ProductError::InvalidState {
-                message: "default workspace project cannot be archived".into(),
-            });
-        }
-        validate_project_archive_input(input)?;
-        let _mutation = self.lock_mutation()?;
-        self.with_conn(|conn| {
-            let transaction = conn.unchecked_transaction().map_err(db_err)?;
-            if let Some(result) = load_command_result_on::<ProductProjectArchiveOutcome>(
-                &transaction,
-                meta.idempotency_key.as_str(),
-            )? {
-                return duplicate_sqlite_command_result(meta, result);
-            }
-            let project = load_project_on(&transaction, &input.project_id)?.ok_or_else(|| {
-                ProductError::NotFound {
-                    entity: "project".into(),
-                    id: input.project_id.as_str().into(),
-                }
-            })?;
-            ensure_expected_revision(input.expected_project_revision, project.revision)?;
-            if project.archive == ProjectArchiveState::Archived {
-                return Err(ProductError::InvalidState {
-                    message: format!("project `{}` is archived", input.project_id),
-                });
-            }
-
-            let active_task_ids = {
-                let mut statement = transaction
-                    .prepare(
-                        "SELECT id FROM tasks WHERE project_id = ?1 AND archived = 0 ORDER BY id ASC",
-                    )
-                    .map_err(db_err)?;
-                let rows = statement
-                    .query_map(params![input.project_id.as_str()], |row| row.get::<_, String>(0))
-                    .map_err(db_err)?;
-                let mut task_ids = Vec::new();
-                for row in rows {
-                    task_ids.push(TaskId::new(row.map_err(db_err)?)?);
-                }
-                task_ids
-            };
-            let mut requested_task_ids = input
-                .tasks
-                .iter()
-                .map(|entry| entry.task_id.clone())
-                .collect::<Vec<_>>();
-            requested_task_ids.sort();
-            if active_task_ids != requested_task_ids {
-                return Err(stale_project_archive("active task set changed"));
-            }
-            let mut tasks = Vec::with_capacity(input.tasks.len());
-            for entry in &input.tasks {
-                let task = load_task_on(&transaction, &entry.task_id)?.ok_or_else(|| {
-                    ProductError::NotFound {
-                        entity: "task".into(),
-                        id: entry.task_id.as_str().into(),
-                    }
-                })?;
-                ensure_expected_revision(entry.expected_revision, task.revision)?;
-                tasks.push(task);
-            }
-
-            let conversation_payloads = {
-                let mut statement = transaction
-                    .prepare(
-                        "SELECT payload_json FROM product_entities WHERE kind = 'conversation' ORDER BY id ASC",
-                    )
-                    .map_err(db_err)?;
-                let rows = statement
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(db_err)?;
-                let mut payloads = Vec::new();
-                for row in rows {
-                    payloads.push(row.map_err(db_err)?);
-                }
-                payloads
-            };
-            let active_task_ids = active_task_ids
-                .into_iter()
-                .collect::<std::collections::HashSet<_>>();
-            let mut conversations = Vec::new();
-            for payload in conversation_payloads {
-                let ProductEntity::Conversation(conversation) =
-                    decode_json::<ProductEntity>(&payload).map_err(db_err)?
-                else {
-                    continue;
-                };
-                if !conversation.archived
-                    && conversation
-                        .task_id
-                        .as_ref()
-                        .is_some_and(|task_id| active_task_ids.contains(task_id))
-                {
-                    conversations.push(conversation);
-                }
-            }
-            conversations.sort_by(|left, right| left.id.cmp(&right.id));
-            let mut requested_conversation_ids = input
-                .conversations
-                .iter()
-                .map(|entry| entry.conversation_id.clone())
-                .collect::<Vec<_>>();
-            requested_conversation_ids.sort();
-            if conversations
-                .iter()
-                .map(|conversation| &conversation.id)
-                .ne(requested_conversation_ids.iter())
-            {
-                return Err(stale_project_archive("active conversation set changed"));
-            }
-            for entry in &input.conversations {
-                let conversation = conversations
-                    .iter()
-                    .find(|conversation| conversation.id == entry.conversation_id)
-                    .expect("archive conversation set was validated");
-                ensure_expected_revision(entry.expected_revision, conversation.revision)?;
-            }
-
-            let mut archived_tasks = Vec::with_capacity(tasks.len());
-            let mut last_sequence = None;
-            for mut task in tasks {
-                let revision = task.revision;
-                task.archived = true;
-                task.updated_at = task.updated_at.max(input.archived_at);
-                task.revision = revision.next();
-                let entity = ProductEntity::Task(task.clone());
-                update_entity_on(
-                    &transaction,
-                    &entity,
-                    ExpectedRevision::new(revision.get())?,
-                )?;
-                last_sequence = Some(record_product_event_on(
-                    &transaction,
-                    meta,
-                    &entity,
-                    "archived",
-                )?);
-                archived_tasks.push(task);
-            }
-            let mut archived_conversations = Vec::with_capacity(conversations.len());
-            for mut conversation in conversations {
-                let revision = conversation.revision;
-                conversation.archived = true;
-                conversation.status = ProductConversationStatus::Closed;
-                conversation.updated_at = conversation.updated_at.max(input.archived_at);
-                conversation.revision = revision.next();
-                let entity = ProductEntity::Conversation(conversation.clone());
-                update_entity_on(
-                    &transaction,
-                    &entity,
-                    ExpectedRevision::new(revision.get())?,
-                )?;
-                last_sequence = Some(record_product_event_on(
-                    &transaction,
-                    meta,
-                    &entity,
-                    "archived",
-                )?);
-                archived_conversations.push(conversation);
-            }
-            let sequence = last_sequence.expect("archive input requires at least one task");
-            let result = record_project_archive_result_on(
-                &transaction,
-                meta,
-                ProductProjectArchiveOutcome {
-                    archived_tasks,
-                    archived_conversations,
-                },
-                sequence,
-            )?;
-            transaction.commit().map_err(db_err)?;
-            Ok(result)
-        })
-    }
-
-    fn set_task_archived_command(
-        &self,
-        meta: &ProductCommandMeta,
-        input: &ProductTaskArchiveInput,
-    ) -> ProductResult<ProductCommandResult<ProductTaskArchiveOutcome>> {
-        validate_task_archive_input(input)?;
-        let _mutation = self.lock_mutation()?;
-        self.with_conn(|conn| {
-            let transaction = conn.unchecked_transaction().map_err(db_err)?;
-            if let Some(result) = load_command_result_on::<ProductTaskArchiveOutcome>(
-                &transaction,
-                meta.idempotency_key.as_str(),
-            )? {
-                return duplicate_sqlite_command_result(meta, result);
-            }
-            let mut task = load_task_on(&transaction, &input.task_id)?.ok_or_else(|| {
-                ProductError::NotFound {
-                    entity: "task".into(),
-                    id: input.task_id.as_str().into(),
-                }
-            })?;
-            ensure_expected_revision(input.expected_revision, task.revision)?;
-
-            let mut conversations = load_task_conversations_on(&transaction, &input.task_id)?;
-            let mut requested_ids = input
-                .conversations
-                .iter()
-                .map(|entry| entry.conversation_id.clone())
-                .collect::<Vec<_>>();
-            requested_ids.sort();
-            if conversations
-                .iter()
-                .map(|conversation| &conversation.id)
-                .ne(requested_ids.iter())
-            {
-                return Err(stale_task_archive("bound conversation set changed"));
-            }
-            for entry in &input.conversations {
-                let conversation = conversations
-                    .iter()
-                    .find(|conversation| conversation.id == entry.conversation_id)
-                    .expect("task conversation set was validated");
-                ensure_expected_revision(entry.expected_revision, conversation.revision)?;
-            }
-
-            let last_sequence = apply_task_archive_state_on(
-                &transaction,
-                &mut task,
-                &mut conversations,
-                input.archived,
-                input.updated_at,
-                Some(meta),
-            )?;
-            let sequence = last_sequence.ok_or_else(|| ProductError::InvalidState {
-                message: "task archive state already matches the requested value".into(),
-            })?;
-            let result = record_task_archive_result_on(
-                &transaction,
-                meta,
-                ProductTaskArchiveOutcome {
-                    task,
-                    conversations,
-                },
-                sequence,
-            )?;
-            transaction.commit().map_err(db_err)?;
-            Ok(result)
-        })
-    }
-
-    fn reorder_projects_command(
-        &self,
-        meta: &ProductCommandMeta,
-        entries: &[ProductProjectReorderEntry],
-    ) -> ProductResult<ProductCommandResult<ProductProjectReorderOutcome>> {
-        validate_project_reorder_entries(entries)?;
-        let _mutation = self.lock_mutation()?;
-        self.with_conn(|conn| {
-            let transaction = conn.unchecked_transaction().map_err(db_err)?;
-            if let Some(result) = load_command_result_on::<ProductProjectReorderOutcome>(
-                &transaction,
-                meta.idempotency_key.as_str(),
-            )? {
-                return duplicate_sqlite_command_result(meta, result);
-            }
-            let active_projects = {
-                let mut statement = transaction
-                    .prepare(
-                        r#"SELECT id, name, workspace_path, pinned, sort_order, archive,
-                                  git_workspace_json, settings_json, asset_ids_json, revision
-                           FROM projects WHERE archive = 'active'
-                           ORDER BY pinned DESC, sort_order ASC, name ASC, id ASC"#,
-                    )
-                    .map_err(db_err)?;
-                let rows = statement.query_map([], map_project_row).map_err(db_err)?;
-                let mut projects = Vec::new();
-                for row in rows {
-                    projects.push(row.map_err(db_err)?);
-                }
-                projects
-            };
-            let mut projects = entries
-                .iter()
-                .map(|entry| {
-                    active_projects
-                        .iter()
-                        .find(|project| project.id == entry.project_id)
-                        .cloned()
-                        .ok_or_else(|| ProductError::NotFound {
-                            entity: "project".into(),
-                            id: entry.project_id.as_str().into(),
-                        })
-                })
-                .collect::<ProductResult<Vec<_>>>()?;
-            let pinned = projects[0].pinned;
-            if projects.iter().any(|project| project.pinned != pinned) {
-                return Err(ProductError::InvalidInput {
-                    field: "ordered_project_ids".into(),
-                    message: "project order must contain active projects from one pinned group"
-                        .into(),
-                });
-            }
-            let complete_group = active_projects
-                .iter()
-                .filter(|project| project.pinned == pinned)
-                .collect::<Vec<_>>();
-            if complete_group.len() != entries.len()
-                || complete_group
-                    .iter()
-                    .any(|project| !entries.iter().any(|entry| entry.project_id == project.id))
-            {
-                return Err(ProductError::InvalidInput {
-                    field: "ordered_project_ids".into(),
-                    message: "project order must contain one complete pinned group".into(),
-                });
-            }
-            for (project, entry) in projects.iter().zip(entries) {
-                ensure_expected_revision(entry.expected_revision, project.revision)?;
-            }
-            let mut event_sequence = None;
-            for (sort_order, project) in projects.iter_mut().enumerate() {
-                let current_revision = project.revision;
-                project.sort_order = sort_order as i64;
-                project.revision = current_revision.next();
-                let entity = ProductEntity::Project(project.clone());
-                update_entity_on(
-                    &transaction,
-                    &entity,
-                    ExpectedRevision::new(current_revision.get())?,
-                )?;
-                event_sequence = Some(record_product_event_on(
-                    &transaction,
-                    meta,
-                    &entity,
-                    "projects_reordered",
-                )?);
-            }
-            let sequence = event_sequence.ok_or_else(|| ProductError::InvalidState {
-                message: "project reorder command did not publish an event".into(),
-            })?;
-            let result = record_project_reorder_result_on(
-                &transaction,
-                meta,
-                ProductProjectReorderOutcome { projects },
-                sequence,
-            )?;
-            transaction.commit().map_err(db_err)?;
-            Ok(result)
-        })
-    }
-
-    fn reorder_tasks_command(
-        &self,
-        meta: &ProductCommandMeta,
-        entries: &[ProductTaskReorderEntry],
-    ) -> ProductResult<ProductCommandResult<ProductTaskReorderOutcome>> {
-        validate_task_reorder_entries(entries)?;
-        let _mutation = self.lock_mutation()?;
-        self.with_conn(|conn| {
-            let transaction = conn.unchecked_transaction().map_err(db_err)?;
-            if let Some(result) = load_command_result_on::<ProductTaskReorderOutcome>(
-                &transaction,
-                meta.idempotency_key.as_str(),
-            )? {
-                return duplicate_sqlite_command_result(meta, result);
-            }
-            let active_tasks = {
-                let mut statement = transaction
-                    .prepare(
-                        r#"SELECT id, project_id, title, description, status, priority, assignment_id,
-                                  completion_criteria_json, milestone_id, workflow_id, agent_profile_id,
-                                  blocked_reason, parent_id, pinned, sort_order, archived, tags_json,
-                                  created_at, updated_at, revision, legacy_source
-                           FROM tasks WHERE archived = 0
-                           ORDER BY pinned DESC, sort_order ASC, id ASC"#,
-                    )
-                    .map_err(db_err)?;
-                let rows = statement.query_map([], map_task_row).map_err(db_err)?;
-                let mut tasks = Vec::new();
-                for row in rows {
-                    let mut task = row.map_err(db_err)?;
-                    task.depends_on = load_deps(&transaction, task.id.as_str())?;
-                    tasks.push(task);
-                }
-                tasks
-            };
-            let mut tasks = entries
-                .iter()
-                .map(|entry| {
-                    active_tasks
-                        .iter()
-                        .find(|task| task.id == entry.task_id)
-                        .cloned()
-                        .ok_or_else(|| ProductError::NotFound {
-                            entity: "task".into(),
-                            id: entry.task_id.as_str().into(),
-                        })
-                })
-                .collect::<ProductResult<Vec<_>>>()?;
-            let project_id = tasks[0].project_id.clone();
-            let pinned = tasks[0].pinned;
-            if tasks
-                .iter()
-                .any(|task| task.project_id != project_id || task.pinned != pinned)
-            {
-                return Err(ProductError::InvalidInput {
-                    field: "ordered_task_ids".into(),
-                    message: "task order must contain active tasks from one pinned group".into(),
-                });
-            }
-            let complete_group = active_tasks
-                .iter()
-                .filter(|task| task.project_id == project_id && task.pinned == pinned)
-                .collect::<Vec<_>>();
-            if complete_group.len() != entries.len()
-                || complete_group
-                    .iter()
-                    .any(|task| !entries.iter().any(|entry| entry.task_id == task.id))
-            {
-                return Err(ProductError::InvalidInput {
-                    field: "ordered_task_ids".into(),
-                    message: "task order must contain one complete pinned group".into(),
-                });
-            }
-            for (task, entry) in tasks.iter().zip(entries) {
-                ensure_expected_revision(entry.expected_revision, task.revision)?;
-            }
-            let mut event_sequence = None;
-            for (sort_order, task) in tasks.iter_mut().enumerate() {
-                let current_revision = task.revision;
-                task.sort_order = sort_order as i64;
-                task.revision = current_revision.next();
-                let entity = ProductEntity::Task(task.clone());
-                update_entity_on(
-                    &transaction,
-                    &entity,
-                    ExpectedRevision::new(current_revision.get())?,
-                )?;
-                event_sequence = Some(record_product_event_on(
-                    &transaction,
-                    meta,
-                    &entity,
-                    "tasks_reordered",
-                )?);
-            }
-            let sequence = event_sequence.ok_or_else(|| ProductError::InvalidState {
-                message: "task reorder command did not publish an event".into(),
-            })?;
-            let result = record_task_reorder_result_on(
-                &transaction,
-                meta,
-                ProductTaskReorderOutcome { tasks },
-                sequence,
-            )?;
-            transaction.commit().map_err(db_err)?;
-            Ok(result)
-        })
-    }
-
-    fn move_task_command(
-        &self,
-        meta: &ProductCommandMeta,
-        input: &ProductTaskMoveInput,
-    ) -> ProductResult<ProductCommandResult<ProductTaskMoveOutcome>> {
-        let _mutation = self.lock_mutation()?;
-        self.with_conn(|conn| {
-            let transaction = conn.unchecked_transaction().map_err(db_err)?;
-            if let Some(result) = load_command_result_on::<ProductTaskMoveOutcome>(
-                &transaction,
-                meta.idempotency_key.as_str(),
-            )? {
-                return duplicate_sqlite_command_result(meta, result);
-            }
-            let mut task = transaction
-                .query_row(
-                    r#"SELECT id, project_id, title, description, status, priority, assignment_id,
-                              completion_criteria_json, milestone_id, workflow_id, agent_profile_id,
-                              blocked_reason, parent_id, pinned, sort_order, archived, tags_json,
-                              created_at, updated_at, revision, legacy_source
-                       FROM tasks WHERE id = ?1"#,
-                    params![input.task_id.as_str()],
-                    map_task_row,
-                )
-                .optional()
-                .map_err(db_err)?
-                .ok_or_else(|| ProductError::NotFound {
-                    entity: "task".into(),
-                    id: input.task_id.as_str().into(),
-                })?;
-            task.depends_on = load_deps(&transaction, task.id.as_str())?;
-            ensure_expected_revision(input.expected_revision, task.revision)?;
-            if task.archived {
-                return Err(ProductError::InvalidInput {
-                    field: "task_id".into(),
-                    message: "archived tasks cannot be moved".into(),
-                });
-            }
-            if let Some(project_id) = Some(&input.target_project_id) {
-                let project = load_project_on(&transaction, project_id)?.ok_or_else(|| {
-                    ProductError::NotFound {
-                        entity: "project".into(),
-                        id: project_id.as_str().into(),
-                    }
-                })?;
-                if project.archive == ProjectArchiveState::Archived {
-                    return Err(ProductError::InvalidInput {
-                        field: "target_project_id".into(),
-                        message: "target project must be active".into(),
-                    });
-                }
-            }
-            let tasks = {
-                let mut statement = transaction
-                    .prepare(
-                        r#"SELECT id, project_id, title, description, status, priority, assignment_id,
-                                  completion_criteria_json, milestone_id, workflow_id, agent_profile_id,
-                                  blocked_reason, parent_id, pinned, sort_order, archived, tags_json,
-                                  created_at, updated_at, revision, legacy_source
-                           FROM tasks
-                           ORDER BY id ASC"#,
-                    )
-                    .map_err(db_err)?;
-                let rows = statement.query_map([], map_task_row).map_err(db_err)?;
-                let mut tasks = Vec::new();
-                for row in rows {
-                    let mut task = row.map_err(db_err)?;
-                    task.depends_on = load_deps(&transaction, task.id.as_str())?;
-                    tasks.push(task);
-                }
-                tasks
-            };
-            validate_task_move_parent(
-                &tasks,
-                &input.task_id,
-                &input.target_project_id,
-                input.target_parent_id.as_ref(),
-            )?;
-            if task.project_id == input.target_project_id
-                && task.parent_id == input.target_parent_id
-            {
-                return Err(ProductError::InvalidInput {
-                    field: "target_parent_id".into(),
-                    message: "task is already at the target location".into(),
-                });
-            }
-            let subtree_ids = task_subtree_ids(&tasks, &input.task_id);
-            let location_changed = task.project_id != input.target_project_id;
-            let moved_task_ids = if location_changed {
-                subtree_ids.clone()
-            } else {
-                vec![input.task_id.clone()]
-            };
-
-            let conversation_payloads = {
-                let mut statement = transaction
-                    .prepare(
-                        "SELECT payload_json FROM product_entities WHERE kind = 'conversation' ORDER BY id ASC",
-                    )
-                    .map_err(db_err)?;
-                let rows = statement
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(db_err)?;
-                let mut payloads = Vec::new();
-                for row in rows {
-                    payloads.push(row.map_err(db_err)?);
-                }
-                payloads
-            };
-            let mut moved_conversation_ids = Vec::new();
-            for payload in conversation_payloads {
-                let ProductEntity::Conversation(mut conversation) =
-                    decode_json::<ProductEntity>(&payload).map_err(db_err)?
-                else {
-                    continue;
-                };
-                if !conversation
-                    .task_id
-                    .as_ref()
-                    .is_some_and(|task_id| moved_task_ids.contains(task_id))
-                    || conversation.project_id == input.target_project_id
-                {
-                    continue;
-                }
-                let current_revision = conversation.revision;
-                conversation.project_id = input.target_project_id.clone();
-                conversation.updated_at = conversation.updated_at.max(input.moved_at);
-                conversation.revision = current_revision.next();
-                moved_conversation_ids.push(conversation.id.clone());
-                let entity = ProductEntity::Conversation(conversation);
-                update_entity_on(
-                    &transaction,
-                    &entity,
-                    ExpectedRevision::new(current_revision.get())?,
-                )?;
-                record_product_event_on(
-                    &transaction,
-                    meta,
-                    &entity,
-                    "conversation_moved_with_task",
-                )?;
-            }
-
-            if location_changed {
-                task.sort_order = tasks
-                    .iter()
-                    .filter(|candidate| {
-                        !candidate.archived
-                            && !subtree_ids.contains(&candidate.id)
-                            && candidate.project_id == input.target_project_id
-                    })
-                    .map(|candidate| candidate.sort_order)
-                    .max()
-                    .unwrap_or(-1)
-                    .saturating_add(1);
-                for descendant_id in subtree_ids.iter().skip(1) {
-                    let mut descendant = tasks
-                        .iter()
-                        .find(|candidate| &candidate.id == descendant_id)
-                        .cloned()
-                        .expect("task subtree ids come from the task snapshot");
-                    let descendant_revision = descendant.revision;
-                    descendant.project_id = input.target_project_id.clone();
-                    descendant.updated_at = descendant.updated_at.max(input.moved_at);
-                    descendant.revision = descendant_revision.next();
-                    let entity = ProductEntity::Task(descendant);
-                    update_entity_on(
-                        &transaction,
-                        &entity,
-                        ExpectedRevision::new(descendant_revision.get())?,
-                    )?;
-                    record_product_event_on(
-                        &transaction,
-                        meta,
-                        &entity,
-                        "task_moved_with_parent",
-                    )?;
-                }
-            }
-            let current_revision = task.revision;
-            task.project_id = input.target_project_id.clone();
-            task.parent_id = input.target_parent_id.clone();
-            task.updated_at = task.updated_at.max(input.moved_at);
-            task.revision = current_revision.next();
-            let entity = ProductEntity::Task(task.clone());
-            update_entity_on(
-                &transaction,
-                &entity,
-                ExpectedRevision::new(current_revision.get())?,
-            )?;
-            let sequence = record_product_event_on(&transaction, meta, &entity, "task_moved")?;
-            let result = record_task_move_result_on(
-                &transaction,
-                meta,
-                ProductTaskMoveOutcome {
-                    task,
-                    moved_task_ids,
-                    moved_conversation_ids,
-                },
-                sequence,
-            )?;
-            transaction.commit().map_err(db_err)?;
-            Ok(result)
-        })
-    }
-
-    fn product_events(&self, request: &PageRequest) -> ProductResult<Page<ProductEvent>> {
-        self.with_conn(|conn| {
-            let after = request.after.unwrap_or(ProductEventSequence::ORIGIN).get() as i64;
-            let mut stmt = conn
-                .prepare(
-                    r#"SELECT sequence, command_id, entity, entity_id, action, revision
-                       FROM product_events
-                       WHERE sequence > ?1
-                       ORDER BY sequence ASC
-                       LIMIT ?2"#,
-                )
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map(params![after, request.normalized_limit() as i64], |row| {
-                    let sequence: i64 = row.get(0)?;
-                    let revision: Option<i64> = row.get(5)?;
-                    Ok(ProductEvent {
-                        sequence: ProductEventSequence::new(sequence as u64),
-                        command_id: row.get(1)?,
-                        entity: row.get(2)?,
-                        entity_id: row.get(3)?,
-                        action: row.get(4)?,
-                        revision: revision.map(|value| value as u64),
-                    })
-                })
-                .map_err(db_err)?;
-            let mut items = Vec::new();
-            for row in rows {
-                items.push(row.map_err(db_err)?);
-            }
-            let next = items.last().map(|event| event.sequence);
-            Ok(Page { items, next })
-        })
-    }
-
     fn create_project(&self, project: Project) -> ProductResult<Project> {
         let _mutation = self.lock_mutation()?;
         match self.get_project(&project.id) {
@@ -2011,102 +1086,6 @@ impl ProductRepository for SqliteProductStore {
             Err(ProductError::NotFound { .. }) => {}
             Err(err) => return Err(err),
         }
-        self.upsert_task(&task)?;
-        Ok(task)
-    }
-
-    fn accept_task_handoff(
-        &self,
-        import: ProductTaskHandoffImport,
-    ) -> ProductResult<ProductTaskHandoffRecord> {
-        let _mutation = self.lock_mutation()?;
-        self.with_conn(|conn| {
-            let transaction = conn.unchecked_transaction().map_err(db_err)?;
-            if let Some(mut existing) =
-                load_task_handoff_by_id_on(&transaction, &import.handoff.id)?
-            {
-                existing.duplicate = true;
-                transaction.commit().map_err(db_err)?;
-                return Ok(existing);
-            }
-            if import.task.project_id != import.project.id {
-                return Err(ProductError::InvalidInput {
-                    field: "task.project_id".into(),
-                    message: "handoff task must belong to the imported project".into(),
-                });
-            }
-            let decoded: LiliaCodeTaskHandoff =
-                decode_json(&import.payload_json).map_err(db_err)?;
-            if decoded != import.handoff {
-                return Err(ProductError::InvalidInput {
-                    field: "payload_json".into(),
-                    message: "handoff payload does not match the parsed contract".into(),
-                });
-            }
-            let project = match load_project_on(&transaction, &import.project.id)? {
-                Some(project) => project,
-                None => {
-                    insert_entity_on(
-                        &transaction,
-                        &ProductEntity::Project(import.project.clone()),
-                    )?;
-                    import.project.clone()
-                }
-            };
-            if load_task_on(&transaction, &import.task.id)?.is_some() {
-                return Err(ProductError::Conflict {
-                    conflict: ConflictKind::DuplicateIdempotency,
-                    message: format!("task `{}` already exists", import.task.id),
-                });
-            }
-            insert_entity_on(&transaction, &ProductEntity::Task(import.task.clone()))?;
-            transaction
-                .execute(
-                    "INSERT INTO product_task_handoffs(handoff_id, task_id, payload_json, accepted_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        &import.handoff.id,
-                        import.task.id.as_str(),
-                        &import.payload_json,
-                        import.accepted_at,
-                    ],
-                )
-                .map_err(db_err)?;
-            let record = ProductTaskHandoffRecord {
-                handoff: import.handoff,
-                payload_json: import.payload_json,
-                project,
-                task: import.task,
-                accepted_at: import.accepted_at,
-                duplicate: false,
-            };
-            transaction.commit().map_err(db_err)?;
-            Ok(record)
-        })
-    }
-
-    fn task_handoff_for_task(
-        &self,
-        task_id: &TaskId,
-    ) -> ProductResult<Option<ProductTaskHandoffRecord>> {
-        self.with_conn(|conn| load_task_handoff_by_task_on(conn, task_id))
-    }
-
-    fn update_task_dependencies(
-        &self,
-        task_id: &TaskId,
-        depends_on: Vec<TaskId>,
-        expected: ExpectedRevision,
-    ) -> ProductResult<ProductTask> {
-        let _mutation = self.lock_mutation()?;
-        let mut task = self.get_task(task_id)?;
-        ensure_expected_revision(expected, task.revision)?;
-        let tasks = self.list_tasks()?;
-        let mut graph = TaskDependencyGraph::new();
-        for candidate in &tasks {
-            graph.register_task(&candidate.id, &candidate.project_id, &candidate.depends_on);
-        }
-        task.depends_on = graph.validate_dependencies(&task.id, &task.project_id, &depends_on)?;
-        task.revision = task.revision.next();
         self.upsert_task(&task)?;
         Ok(task)
     }
@@ -2220,9 +1199,16 @@ impl ProductRepository for SqliteProductStore {
         })
     }
 
-    fn clear_bindings_for_task(&self, task_id: &TaskId) -> ProductResult<usize> {
+    fn touch_task(&self, task_id: &TaskId, at_ms: i64) -> ProductResult<()> {
         let _mutation = self.lock_mutation()?;
-        SqliteProductStore::clear_bindings_for_task(self, task_id)
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tasks SET updated_at = MAX(updated_at, ?2) WHERE id = ?1",
+                params![task_id.as_str(), at_ms],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     fn list_legacy_messages_for_task(
@@ -2242,30 +1228,6 @@ pub struct LegacySessionProvenance {
     pub disposition: String,
     pub compat_until: Option<String>,
     pub notes: Option<String>,
-}
-
-fn load_command_result_on<T: DeserializeOwned>(
-    conn: &Connection,
-    idempotency_key: &str,
-) -> ProductResult<Option<ProductCommandResult<T>>> {
-    conn.query_row(
-        r#"SELECT command_id, event_sequence, result_json
-           FROM product_command_results
-           WHERE idempotency_key = ?1"#,
-        params![idempotency_key],
-        |row| {
-            let event_sequence: i64 = row.get(1)?;
-            let result_json: String = row.get(2)?;
-            Ok(ProductCommandResult {
-                command_id: row.get(0)?,
-                event_sequence: ProductEventSequence::new(event_sequence as u64),
-                value: decode_json(&result_json)?,
-                duplicate: false,
-            })
-        },
-    )
-    .optional()
-    .map_err(db_err)
 }
 
 fn record_product_event_fields_on(
@@ -2308,376 +1270,6 @@ fn record_product_event_on(
     )
 }
 
-fn record_project_removal_result_on(
-    conn: &Connection,
-    meta: &ProductCommandMeta,
-    value: ProductProjectRemovalOutcome,
-    action: &str,
-) -> ProductResult<ProductCommandResult<ProductProjectRemovalOutcome>> {
-    let sequence = record_product_event_fields_on(
-        conn,
-        meta,
-        ProductEntityKind::Project,
-        value.project.id.as_str(),
-        action,
-        value.project.revision,
-    )?;
-    conn.execute(
-        r#"INSERT INTO product_command_results(
-             idempotency_key, command_id, event_sequence, result_json
-           ) VALUES (?1, ?2, ?3, ?4)"#,
-        params![
-            meta.idempotency_key.as_str(),
-            meta.command_id,
-            sequence.get() as i64,
-            encode_json(&value)?,
-        ],
-    )
-    .map_err(db_err)?;
-    Ok(ProductCommandResult {
-        command_id: meta.command_id.clone(),
-        event_sequence: sequence,
-        value,
-        duplicate: false,
-    })
-}
-
-fn record_project_archive_result_on(
-    conn: &Connection,
-    meta: &ProductCommandMeta,
-    value: ProductProjectArchiveOutcome,
-    sequence: ProductEventSequence,
-) -> ProductResult<ProductCommandResult<ProductProjectArchiveOutcome>> {
-    conn.execute(
-        r#"INSERT INTO product_command_results(
-             idempotency_key, command_id, event_sequence, result_json
-           ) VALUES (?1, ?2, ?3, ?4)"#,
-        params![
-            meta.idempotency_key.as_str(),
-            meta.command_id,
-            sequence.get() as i64,
-            encode_json(&value)?,
-        ],
-    )
-    .map_err(db_err)?;
-    Ok(ProductCommandResult {
-        command_id: meta.command_id.clone(),
-        event_sequence: sequence,
-        value,
-        duplicate: false,
-    })
-}
-
-fn record_task_archive_result_on(
-    conn: &Connection,
-    meta: &ProductCommandMeta,
-    value: ProductTaskArchiveOutcome,
-    sequence: ProductEventSequence,
-) -> ProductResult<ProductCommandResult<ProductTaskArchiveOutcome>> {
-    conn.execute(
-        r#"INSERT INTO product_command_results(
-             idempotency_key, command_id, event_sequence, result_json
-           ) VALUES (?1, ?2, ?3, ?4)"#,
-        params![
-            meta.idempotency_key.as_str(),
-            meta.command_id,
-            sequence.get() as i64,
-            encode_json(&value)?,
-        ],
-    )
-    .map_err(db_err)?;
-    Ok(ProductCommandResult {
-        command_id: meta.command_id.clone(),
-        event_sequence: sequence,
-        value,
-        duplicate: false,
-    })
-}
-
-fn validate_task_archive_input(input: &ProductTaskArchiveInput) -> ProductResult<()> {
-    if input
-        .conversations
-        .iter()
-        .enumerate()
-        .any(|(index, entry)| {
-            input.conversations[..index]
-                .iter()
-                .any(|candidate| candidate.conversation_id == entry.conversation_id)
-        })
-    {
-        return Err(ProductError::InvalidInput {
-            field: "conversations".into(),
-            message: "task archive conversations must not contain duplicate ids".into(),
-        });
-    }
-    Ok(())
-}
-
-fn stale_task_archive(message: &str) -> ProductError {
-    ProductError::Conflict {
-        conflict: ConflictKind::StaleRevision,
-        message: message.into(),
-    }
-}
-
-fn validate_project_archive_input(input: &ProductProjectArchiveInput) -> ProductResult<()> {
-    if input.tasks.is_empty() {
-        return Err(ProductError::InvalidInput {
-            field: "tasks".into(),
-            message: "project archive must include at least one active task".into(),
-        });
-    }
-    if input.tasks.iter().enumerate().any(|(index, entry)| {
-        input.tasks[..index]
-            .iter()
-            .any(|candidate| candidate.task_id == entry.task_id)
-    }) {
-        return Err(ProductError::InvalidInput {
-            field: "tasks".into(),
-            message: "project archive tasks must not contain duplicate ids".into(),
-        });
-    }
-    if input
-        .conversations
-        .iter()
-        .enumerate()
-        .any(|(index, entry)| {
-            input.conversations[..index]
-                .iter()
-                .any(|candidate| candidate.conversation_id == entry.conversation_id)
-        })
-    {
-        return Err(ProductError::InvalidInput {
-            field: "conversations".into(),
-            message: "project archive conversations must not contain duplicate ids".into(),
-        });
-    }
-    Ok(())
-}
-
-fn stale_project_archive(message: &str) -> ProductError {
-    ProductError::Conflict {
-        conflict: ConflictKind::StaleRevision,
-        message: message.into(),
-    }
-}
-
-fn record_project_reorder_result_on(
-    conn: &Connection,
-    meta: &ProductCommandMeta,
-    value: ProductProjectReorderOutcome,
-    sequence: ProductEventSequence,
-) -> ProductResult<ProductCommandResult<ProductProjectReorderOutcome>> {
-    conn.execute(
-        r#"INSERT INTO product_command_results(
-             idempotency_key, command_id, event_sequence, result_json
-           ) VALUES (?1, ?2, ?3, ?4)"#,
-        params![
-            meta.idempotency_key.as_str(),
-            meta.command_id,
-            sequence.get() as i64,
-            encode_json(&value)?,
-        ],
-    )
-    .map_err(db_err)?;
-    Ok(ProductCommandResult {
-        command_id: meta.command_id.clone(),
-        event_sequence: sequence,
-        value,
-        duplicate: false,
-    })
-}
-
-fn validate_project_reorder_entries(entries: &[ProductProjectReorderEntry]) -> ProductResult<()> {
-    if entries.is_empty() {
-        return Err(ProductError::InvalidInput {
-            field: "ordered_project_ids".into(),
-            message: "project order must not be empty".into(),
-        });
-    }
-    if entries.iter().enumerate().any(|(index, entry)| {
-        entries[..index]
-            .iter()
-            .any(|candidate| candidate.project_id == entry.project_id)
-    }) {
-        return Err(ProductError::InvalidInput {
-            field: "ordered_project_ids".into(),
-            message: "project order must not contain duplicate ids".into(),
-        });
-    }
-    Ok(())
-}
-
-fn record_task_reorder_result_on(
-    conn: &Connection,
-    meta: &ProductCommandMeta,
-    value: ProductTaskReorderOutcome,
-    sequence: ProductEventSequence,
-) -> ProductResult<ProductCommandResult<ProductTaskReorderOutcome>> {
-    conn.execute(
-        r#"INSERT INTO product_command_results(
-             idempotency_key, command_id, event_sequence, result_json
-           ) VALUES (?1, ?2, ?3, ?4)"#,
-        params![
-            meta.idempotency_key.as_str(),
-            meta.command_id,
-            sequence.get() as i64,
-            encode_json(&value)?,
-        ],
-    )
-    .map_err(db_err)?;
-    Ok(ProductCommandResult {
-        command_id: meta.command_id.clone(),
-        event_sequence: sequence,
-        value,
-        duplicate: false,
-    })
-}
-
-fn validate_task_reorder_entries(entries: &[ProductTaskReorderEntry]) -> ProductResult<()> {
-    if entries.is_empty() {
-        return Err(ProductError::InvalidInput {
-            field: "ordered_task_ids".into(),
-            message: "task order must not be empty".into(),
-        });
-    }
-    if entries.iter().enumerate().any(|(index, entry)| {
-        entries[..index]
-            .iter()
-            .any(|candidate| candidate.task_id == entry.task_id)
-    }) {
-        return Err(ProductError::InvalidInput {
-            field: "ordered_task_ids".into(),
-            message: "task order must not contain duplicate ids".into(),
-        });
-    }
-    Ok(())
-}
-
-fn record_task_move_result_on(
-    conn: &Connection,
-    meta: &ProductCommandMeta,
-    value: ProductTaskMoveOutcome,
-    sequence: ProductEventSequence,
-) -> ProductResult<ProductCommandResult<ProductTaskMoveOutcome>> {
-    conn.execute(
-        r#"INSERT INTO product_command_results(
-             idempotency_key, command_id, event_sequence, result_json
-           ) VALUES (?1, ?2, ?3, ?4)"#,
-        params![
-            meta.idempotency_key.as_str(),
-            meta.command_id,
-            sequence.get() as i64,
-            encode_json(&value)?,
-        ],
-    )
-    .map_err(db_err)?;
-    Ok(ProductCommandResult {
-        command_id: meta.command_id.clone(),
-        event_sequence: sequence,
-        value,
-        duplicate: false,
-    })
-}
-
-fn validate_task_move_parent(
-    tasks: &[ProductTask],
-    task_id: &TaskId,
-    target_project_id: &ProjectId,
-    target_parent_id: Option<&TaskId>,
-) -> ProductResult<()> {
-    let mut cursor = target_parent_id.cloned();
-    let mut visited = Vec::new();
-    while let Some(parent_id) = cursor {
-        if &parent_id == task_id || visited.contains(&parent_id) {
-            return Err(ProductError::InvalidInput {
-                field: "target_parent_id".into(),
-                message: "task parent would create a cycle".into(),
-            });
-        }
-        let parent = tasks
-            .iter()
-            .find(|task| task.id == parent_id)
-            .ok_or_else(|| ProductError::NotFound {
-                entity: "task".into(),
-                id: parent_id.as_str().into(),
-            })?;
-        if parent.archived || &parent.project_id != target_project_id {
-            return Err(ProductError::InvalidInput {
-                field: "target_parent_id".into(),
-                message: "task parent must be active in the target project".into(),
-            });
-        }
-        visited.push(parent_id);
-        cursor = parent.parent_id.clone();
-    }
-    Ok(())
-}
-
-fn task_subtree_ids(tasks: &[ProductTask], root_id: &TaskId) -> Vec<TaskId> {
-    let mut ids = vec![root_id.clone()];
-    loop {
-        let mut added = tasks
-            .iter()
-            .filter(|task| {
-                !ids.contains(&task.id)
-                    && task
-                        .parent_id
-                        .as_ref()
-                        .is_some_and(|parent_id| ids.contains(parent_id))
-            })
-            .map(|task| task.id.clone())
-            .collect::<Vec<_>>();
-        if added.is_empty() {
-            break;
-        }
-        added.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-        ids.extend(added);
-    }
-    ids
-}
-
-fn record_command_result_on(
-    conn: &Connection,
-    meta: &ProductCommandMeta,
-    value: ProductEntity,
-    action: &str,
-) -> ProductResult<ProductCommandResult<ProductEntity>> {
-    let result_json = encode_json(&value)?;
-    conn.execute(
-        r#"INSERT INTO product_events(
-             command_id, entity, entity_id, action, revision
-           ) VALUES (?1, ?2, ?3, ?4, ?5)"#,
-        params![
-            meta.command_id,
-            value.kind().as_str(),
-            value.id(),
-            action,
-            value.revision().get() as i64,
-        ],
-    )
-    .map_err(db_err)?;
-    let sequence = conn.last_insert_rowid() as u64;
-    conn.execute(
-        r#"INSERT INTO product_command_results(
-             idempotency_key, command_id, event_sequence, result_json
-           ) VALUES (?1, ?2, ?3, ?4)"#,
-        params![
-            meta.idempotency_key.as_str(),
-            meta.command_id,
-            sequence as i64,
-            result_json,
-        ],
-    )
-    .map_err(db_err)?;
-    Ok(ProductCommandResult {
-        command_id: meta.command_id.clone(),
-        event_sequence: ProductEventSequence::new(sequence),
-        value,
-        duplicate: false,
-    })
-}
-
 fn insert_entity_on(conn: &Connection, entity: &ProductEntity) -> ProductResult<()> {
     let result = match entity {
         ProductEntity::Project(project) => {
@@ -2712,10 +1304,10 @@ fn insert_entity_on(conn: &Connection, entity: &ProductEntity) -> ProductResult<
                      id, project_id, title, description, status, priority, assignment_id,
                      completion_criteria_json, milestone_id, workflow_id, agent_profile_id,
                      blocked_reason, parent_id, pinned, sort_order, archived, tags_json,
-                     created_at, updated_at, revision, legacy_source
+                     created_at, updated_at, revision, legacy_source, interrupted_at
                    ) VALUES (
                      ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
                    )"#,
                     params![
                         task.id.as_str(),
@@ -2739,6 +1331,7 @@ fn insert_entity_on(conn: &Connection, entity: &ProductEntity) -> ProductResult<
                         task.updated_at,
                         task.revision.get() as i64,
                         task.legacy_source,
+                        task.interrupted_at,
                     ],
                 )
                 .map_err(db_err)?;
@@ -2800,38 +1393,6 @@ fn insert_entity_on(conn: &Connection, entity: &ProductEntity) -> ProductResult<
         }),
         Err(err) => Err(db_err(err)),
     }
-}
-
-fn entity_revision_on(
-    conn: &Connection,
-    kind: ProductEntityKind,
-    id: &str,
-) -> ProductResult<ProductRevision> {
-    let (table, id_column) = match kind {
-        ProductEntityKind::Project => ("projects", "id"),
-        ProductEntityKind::Task => ("tasks", "id"),
-        ProductEntityKind::Binding => ("agent_session_bindings", "binding_id"),
-        _ => ("product_entities", "id"),
-    };
-    let sql = if table == "product_entities" {
-        format!("SELECT revision FROM {table} WHERE kind = ?1 AND {id_column} = ?2")
-    } else {
-        format!("SELECT revision FROM {table} WHERE {id_column} = ?1")
-    };
-    let revision: Option<i64> = if table == "product_entities" {
-        conn.query_row(&sql, params![kind.as_str(), id], |row| row.get(0))
-            .optional()
-            .map_err(db_err)?
-    } else {
-        conn.query_row(&sql, params![id], |row| row.get(0))
-            .optional()
-            .map_err(db_err)?
-    };
-    let revision = revision.ok_or_else(|| ProductError::NotFound {
-        entity: kind.as_str().into(),
-        id: id.into(),
-    })?;
-    ProductRevision::new(revision as u64)
 }
 
 fn update_entity_on(
@@ -2896,8 +1457,9 @@ fn update_entity_on(
                      created_at = ?17,
                      updated_at = ?18,
                      revision = ?19,
-                     legacy_source = ?20
-                   WHERE id = ?21 AND revision = ?22"#,
+                     legacy_source = ?20,
+                     interrupted_at = ?21
+                   WHERE id = ?22 AND revision = ?23"#,
                     params![
                         task.project_id.as_str(),
                         task.title,
@@ -2919,6 +1481,7 @@ fn update_entity_on(
                         task.updated_at,
                         task.revision.get() as i64,
                         task.legacy_source,
+                        task.interrupted_at,
                         task.id.as_str(),
                         expected.get() as i64,
                     ],
@@ -3009,20 +1572,6 @@ fn is_constraint_violation(err: &rusqlite::Error) -> bool {
         rusqlite::Error::SqliteFailure(code, _)
             if code.code == rusqlite::ErrorCode::ConstraintViolation
     )
-}
-
-fn duplicate_sqlite_command_result<T>(
-    meta: &ProductCommandMeta,
-    mut result: ProductCommandResult<T>,
-) -> ProductResult<ProductCommandResult<T>> {
-    if result.command_id != meta.command_id {
-        return Err(ProductError::Conflict {
-            conflict: ConflictKind::DuplicateIdempotency,
-            message: "idempotency key was already used by another command".into(),
-        });
-    }
-    result.duplicate = true;
-    Ok(result)
 }
 
 fn invalid_id(err: impl std::fmt::Display) -> rusqlite::Error {
@@ -3256,7 +1805,7 @@ fn load_task_on(conn: &Connection, id: &TaskId) -> ProductResult<Option<ProductT
             r#"SELECT id, project_id, title, description, status, priority, assignment_id,
                       completion_criteria_json, milestone_id, workflow_id, agent_profile_id,
                       blocked_reason, parent_id, pinned, sort_order, archived, tags_json,
-                      created_at, updated_at, revision, legacy_source
+                      created_at, updated_at, revision, legacy_source, interrupted_at
                FROM tasks WHERE id = ?1"#,
             params![id.as_str()],
             map_task_row,
@@ -3268,65 +1817,6 @@ fn load_task_on(conn: &Connection, id: &TaskId) -> ProductResult<Option<ProductT
         Ok(task)
     })
     .transpose()
-}
-
-fn load_task_handoff_by_id_on(
-    conn: &Connection,
-    handoff_id: &str,
-) -> ProductResult<Option<ProductTaskHandoffRecord>> {
-    load_task_handoff_on(
-        conn,
-        "SELECT task_id, payload_json, accepted_at FROM product_task_handoffs WHERE handoff_id = ?1",
-        handoff_id,
-    )
-}
-
-fn load_task_handoff_by_task_on(
-    conn: &Connection,
-    task_id: &TaskId,
-) -> ProductResult<Option<ProductTaskHandoffRecord>> {
-    load_task_handoff_on(
-        conn,
-        "SELECT task_id, payload_json, accepted_at FROM product_task_handoffs WHERE task_id = ?1",
-        task_id.as_str(),
-    )
-}
-
-fn load_task_handoff_on(
-    conn: &Connection,
-    query: &str,
-    value: &str,
-) -> ProductResult<Option<ProductTaskHandoffRecord>> {
-    let row = conn
-        .query_row(query, params![value], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })
-        .optional()
-        .map_err(db_err)?;
-    let Some((task_id, payload_json, accepted_at)) = row else {
-        return Ok(None);
-    };
-    let task_id = TaskId::new(task_id)?;
-    let task = load_task_on(conn, &task_id)?.ok_or_else(|| ProductError::InvalidState {
-        message: format!("handoff references missing task `{task_id}`"),
-    })?;
-    let project_id = &task.project_id;
-    let project = load_project_on(conn, project_id)?.ok_or_else(|| ProductError::InvalidState {
-        message: format!("handoff task `{task_id}` references missing project `{project_id}`"),
-    })?;
-    let handoff: LiliaCodeTaskHandoff = decode_json(&payload_json).map_err(db_err)?;
-    Ok(Some(ProductTaskHandoffRecord {
-        handoff,
-        payload_json,
-        project,
-        task,
-        accepted_at,
-        duplicate: false,
-    }))
 }
 
 fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
@@ -3397,6 +1887,7 @@ fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductTask> {
         updated_at: row.get(18)?,
         revision: ProductRevision::new(row.get::<_, i64>(19)? as u64).map_err(invalid_id)?,
         legacy_source: row.get(20)?,
+        interrupted_at: row.get(21)?,
     })
 }
 
@@ -3459,344 +1950,8 @@ mod tests {
     use super::*;
     use crate::WriterRole;
     use lilia_contracts::{
-        GitWorkspaceRef, IdempotencyKey, LiliaCodeTaskHandoff, ProductConversation, ProductEntity,
-        ProductProjectArchiveConversationEntry, ProductProjectArchiveTaskEntry,
-        ProductTaskArchiveConversationEntry, ProjectAssetId, ProjectSettings,
+        GitWorkspaceRef, ProductConversation, ProductEntity, ProjectAssetId, ProjectSettings,
     };
-
-    fn handoff_import(
-        handoff_id: &str,
-        project_id: &str,
-        task_id: &str,
-    ) -> ProductTaskHandoffImport {
-        let handoff: LiliaCodeTaskHandoff = serde_json::from_value(serde_json::json!({
-            "protocol": "lilia-code-task-handoff",
-            "version": 1,
-            "id": handoff_id,
-            "createdAt": "2026-08-10T00:00:00Z",
-            "title": "Fix CI",
-            "kind": "workflowFailure",
-            "repository": {
-                "fullName": "acme/widget",
-                "worktreePath": "C:/work/widget",
-                "branch": "fix/ci"
-            },
-            "source": {
-                "application": "LiliaGithub",
-                "route": "/workflow/77"
-            },
-            "problem": "CI failed",
-            "relatedFiles": [],
-            "logSummary": "typecheck failed",
-            "acceptanceCriteria": ["CI passes"],
-            "workflow": {
-                "runId": 77,
-                "runUrl": "https://github.com/acme/widget/actions/runs/77",
-                "workflowName": "verify"
-            }
-        }))
-        .unwrap();
-        let payload_json = serde_json::to_string(&handoff).unwrap();
-        let project = Project::new(ProjectId::new(project_id).unwrap(), "Widget").unwrap();
-        let task =
-            ProductTask::new(TaskId::new(task_id).unwrap(), project.id.clone(), "Fix CI").unwrap();
-        ProductTaskHandoffImport {
-            handoff,
-            payload_json,
-            project,
-            task,
-            accepted_at: 42,
-        }
-    }
-
-    #[test]
-    fn task_handoff_acceptance_is_atomic_and_idempotent() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let first = store
-            .accept_task_handoff(handoff_import("handoff-1", "project-1", "task-1"))
-            .unwrap();
-        let duplicate = store
-            .accept_task_handoff(handoff_import("handoff-1", "project-2", "task-2"))
-            .unwrap();
-
-        assert!(!first.duplicate);
-        assert!(duplicate.duplicate);
-        assert_eq!(duplicate.project.id, first.project.id);
-        assert_eq!(duplicate.task.id, first.task.id);
-        assert_eq!(
-            store
-                .task_handoff_for_task(&first.task.id)
-                .unwrap()
-                .unwrap()
-                .handoff
-                .id,
-            "handoff-1"
-        );
-        assert_eq!(store.list_projects().unwrap().len(), 1);
-        assert_eq!(store.list_tasks().unwrap().len(), 1);
-
-        let conflicting = handoff_import("handoff-2", "project-rollback", "task-1");
-        assert!(store.accept_task_handoff(conflicting).is_err());
-        assert!(
-            store
-                .get_project(&ProjectId::new("project-rollback").unwrap())
-                .is_err()
-        );
-        assert_eq!(store.list_projects().unwrap().len(), 1);
-        assert_eq!(store.list_tasks().unwrap().len(), 1);
-    }
-
-    fn remove_project_fixture(store: &SqliteProductStore, project_id: &str) -> Project {
-        let mut project = Project::new(ProjectId::new(project_id).unwrap(), "Removal").unwrap();
-        project.workspace_path = Some("C:/workspace/removal".to_owned());
-        store
-            .create_entity(ProductEntity::Project(project.clone()))
-            .unwrap();
-        let active = ProductTask::new(
-            TaskId::new(format!("{project_id}-active")).unwrap(),
-            project.id.clone(),
-            "Active",
-        )
-        .unwrap();
-        store
-            .create_entity(ProductEntity::Task(active.clone()))
-            .unwrap();
-        let mut archived = ProductTask::new(
-            TaskId::new(format!("{project_id}-archived")).unwrap(),
-            project.id.clone(),
-            "Archived",
-        )
-        .unwrap();
-        archived.archived = true;
-        store
-            .create_entity(ProductEntity::Task(archived.clone()))
-            .unwrap();
-        let active_conversation = ProductConversation::new(
-            ConversationId::new(format!("conversation:{project_id}:active")).unwrap(),
-            project.id.clone(),
-            Some(active.id),
-            "Active",
-        )
-        .unwrap();
-        store
-            .create_entity(ProductEntity::Conversation(active_conversation))
-            .unwrap();
-        let mut archived_conversation = ProductConversation::new(
-            ConversationId::new(format!("conversation:{project_id}:archived")).unwrap(),
-            project.id.clone(),
-            Some(archived.id),
-            "Archived",
-        )
-        .unwrap();
-        archived_conversation.archived = true;
-        store
-            .create_entity(ProductEntity::Conversation(archived_conversation))
-            .unwrap();
-        project
-    }
-
-    fn remove_meta(project: &Project, command: &str, key: &str) -> ProductCommandMeta {
-        ProductCommandMeta::update(
-            command,
-            IdempotencyKey::new(key).unwrap(),
-            ExpectedRevision::new(project.revision.get()).unwrap(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn project_removal_is_one_sqlite_transaction_and_exactly_idempotent() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let project = remove_project_fixture(&store, "project-remove");
-        let meta = remove_meta(&project, "remove-project", "remove-project-key");
-
-        let first = store
-            .remove_project_command(&meta, &project.id, 99)
-            .unwrap();
-        assert!(!first.duplicate);
-        assert_eq!(first.value.moved_task_ids.len(), 1);
-        assert_eq!(first.value.moved_conversation_ids.len(), 1);
-        assert_eq!(first.value.project.workspace_path, project.workspace_path);
-        assert_eq!(first.value.project.archive, ProjectArchiveState::Archived);
-        let active = store
-            .get_task(&TaskId::new("project-remove-active").unwrap())
-            .unwrap();
-        let archived = store
-            .get_task(&TaskId::new("project-remove-archived").unwrap())
-            .unwrap();
-        assert_eq!(active.project_id, default_workspace_project_id());
-        assert_eq!(active.updated_at, 99);
-        assert_eq!(active.revision.get(), 2);
-        assert_eq!(archived.project_id, project.id);
-        let conversations = store
-            .list_entities(ProductEntityKind::Conversation)
-            .unwrap();
-        assert!(conversations.iter().all(|entity| match entity {
-            ProductEntity::Conversation(conversation) if conversation.archived => {
-                conversation.project_id == project.id
-            }
-            ProductEntity::Conversation(conversation) => {
-                conversation.project_id == default_workspace_project_id()
-            }
-            _ => false,
-        }));
-        let event_count = store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 100,
-            })
-            .unwrap()
-            .items
-            .len();
-        assert_eq!(event_count, 3);
-
-        let duplicate = store
-            .remove_project_command(&meta, &project.id, 100)
-            .unwrap();
-        assert!(duplicate.duplicate);
-        assert_eq!(duplicate.value, first.value);
-        assert_eq!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 100,
-                })
-                .unwrap()
-                .items
-                .len(),
-            event_count
-        );
-        let conflict = remove_meta(&project, "other-command", "remove-project-key");
-        assert!(matches!(
-            store.remove_project_command(&conflict, &project.id, 100),
-            Err(ProductError::Conflict {
-                conflict: ConflictKind::DuplicateIdempotency,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn project_removal_rolls_back_conversations_when_a_task_write_fails() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let project = remove_project_fixture(&store, "project-rollback");
-        store
-            .with_conn(|conn| {
-                conn.execute_batch(
-                    r#"CREATE TRIGGER fail_project_removal_task
-                       BEFORE UPDATE ON tasks
-                       WHEN OLD.project_id = 'project-rollback'
-                       BEGIN
-                         SELECT RAISE(ABORT, 'injected task failure');
-                       END;"#,
-                )
-                .map_err(db_err)
-            })
-            .unwrap();
-        let meta = remove_meta(&project, "remove-rollback", "remove-rollback-key");
-
-        assert!(
-            store
-                .remove_project_command(&meta, &project.id, 99)
-                .is_err()
-        );
-        assert_eq!(
-            store.get_project(&project.id).unwrap().archive,
-            ProjectArchiveState::Active
-        );
-        assert_eq!(
-            store
-                .get_task(&TaskId::new("project-rollback-active").unwrap())
-                .unwrap()
-                .project_id,
-            project.id
-        );
-        assert!(
-            store
-                .list_entities(ProductEntityKind::Conversation)
-                .unwrap()
-                .iter()
-                .all(|entity| matches!(
-                    entity,
-                    ProductEntity::Conversation(conversation)
-                        if conversation.project_id == project.id
-                ))
-        );
-        assert!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 100,
-                })
-                .unwrap()
-                .items
-                .is_empty()
-        );
-        let result_count = store
-            .with_conn(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM product_command_results", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .map_err(db_err)
-            })
-            .unwrap();
-        assert_eq!(result_count, 0);
-    }
-
-    fn project_archive_input(
-        store: &SqliteProductStore,
-        project: &Project,
-        archived_at: i64,
-    ) -> ProductProjectArchiveInput {
-        let mut tasks = store
-            .list_tasks()
-            .unwrap()
-            .into_iter()
-            .filter(|task| task.project_id == project.id && !task.archived)
-            .collect::<Vec<_>>();
-        tasks.sort_by(|left, right| left.id.cmp(&right.id));
-        let task_ids = tasks
-            .iter()
-            .map(|task| task.id.clone())
-            .collect::<std::collections::HashSet<_>>();
-        let mut conversations = store
-            .list_entities(ProductEntityKind::Conversation)
-            .unwrap()
-            .into_iter()
-            .filter_map(|entity| match entity {
-                ProductEntity::Conversation(conversation)
-                    if !conversation.archived
-                        && conversation
-                            .task_id
-                            .as_ref()
-                            .is_some_and(|task_id| task_ids.contains(task_id)) =>
-                {
-                    Some(conversation)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        conversations.sort_by(|left, right| left.id.cmp(&right.id));
-        ProductProjectArchiveInput {
-            project_id: project.id.clone(),
-            expected_project_revision: ExpectedRevision::new(project.revision.get()).unwrap(),
-            tasks: tasks
-                .into_iter()
-                .map(|task| ProductProjectArchiveTaskEntry {
-                    task_id: task.id,
-                    expected_revision: ExpectedRevision::new(task.revision.get()).unwrap(),
-                })
-                .collect(),
-            conversations: conversations
-                .into_iter()
-                .map(|conversation| ProductProjectArchiveConversationEntry {
-                    conversation_id: conversation.id,
-                    expected_revision: ExpectedRevision::new(conversation.revision.get()).unwrap(),
-                })
-                .collect(),
-            archived_at,
-        }
-    }
 
     fn task_archive_fixture(
         store: &SqliteProductStore,
@@ -3825,77 +1980,10 @@ mod tests {
         (task, conversation)
     }
 
-    fn task_archive_input(
-        task: &ProductTask,
-        conversation: &ProductConversation,
-        archived: bool,
-        updated_at: i64,
-    ) -> ProductTaskArchiveInput {
-        ProductTaskArchiveInput {
-            task_id: task.id.clone(),
-            expected_revision: ExpectedRevision::new(task.revision.get()).unwrap(),
-            conversations: vec![ProductTaskArchiveConversationEntry {
-                conversation_id: conversation.id.clone(),
-                expected_revision: ExpectedRevision::new(conversation.revision.get()).unwrap(),
-            }],
-            archived,
-            updated_at,
-        }
-    }
-
-    #[test]
-    fn task_archive_and_restore_are_atomic_and_exactly_idempotent() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let (task, conversation) = task_archive_fixture(&store, "lifecycle");
-        let archive_input = task_archive_input(&task, &conversation, true, 130);
-        let archive_meta = ProductCommandMeta::create(
-            "archive-task",
-            IdempotencyKey::new("archive-task-key").unwrap(),
-        )
-        .unwrap();
-
-        let archived = store
-            .set_task_archived_command(&archive_meta, &archive_input)
-            .unwrap();
-        assert!(archived.value.task.archived);
-        assert!(archived.value.conversations[0].archived);
-        assert_eq!(
-            archived.value.conversations[0].status,
-            ProductConversationStatus::Closed
-        );
-        let duplicate = store
-            .set_task_archived_command(&archive_meta, &archive_input)
-            .unwrap();
-        assert!(duplicate.duplicate);
-        assert_eq!(duplicate.value, archived.value);
-
-        let restore_input = task_archive_input(
-            &archived.value.task,
-            &archived.value.conversations[0],
-            false,
-            140,
-        );
-        let restore_meta = ProductCommandMeta::create(
-            "restore-task",
-            IdempotencyKey::new("restore-task-key").unwrap(),
-        )
-        .unwrap();
-        let restored = store
-            .set_task_archived_command(&restore_meta, &restore_input)
-            .unwrap();
-        assert!(!restored.value.task.archived);
-        assert!(!restored.value.conversations[0].archived);
-        assert_eq!(
-            restored.value.conversations[0].status,
-            ProductConversationStatus::Active
-        );
-    }
-
     #[test]
     fn task_archive_rolls_back_the_task_when_a_conversation_write_fails() {
         let store = SqliteProductStore::open_in_memory().unwrap();
         let (task, conversation) = task_archive_fixture(&store, "rollback");
-        let input = task_archive_input(&task, &conversation, true, 150);
         store
             .with_conn(|conn| {
                 conn.execute_batch(
@@ -3909,13 +1997,7 @@ mod tests {
                 .map_err(db_err)
             })
             .unwrap();
-        let meta = ProductCommandMeta::create(
-            "archive-task-rollback",
-            IdempotencyKey::new("archive-task-rollback-key").unwrap(),
-        )
-        .unwrap();
-
-        assert!(store.set_task_archived_command(&meta, &input).is_err());
+        assert!(store.set_task_archived(&task.id, true).is_err());
         assert_eq!(store.get_task(&task.id).unwrap(), task);
         assert_eq!(
             store
@@ -3923,690 +2005,6 @@ mod tests {
                 .unwrap(),
             ProductEntity::Conversation(conversation)
         );
-        assert!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 100,
-                })
-                .unwrap()
-                .items
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn project_conversation_archive_is_atomic_and_exactly_idempotent() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let project = remove_project_fixture(&store, "project-archive");
-        let input = project_archive_input(&store, &project, 120);
-        let meta = ProductCommandMeta::create(
-            "archive-project",
-            IdempotencyKey::new("archive-project-key").unwrap(),
-        )
-        .unwrap();
-
-        let first = store.archive_project_command(&meta, &input).unwrap();
-        assert!(!first.duplicate);
-        assert_eq!(first.value.archived_tasks.len(), 1);
-        assert_eq!(first.value.archived_conversations.len(), 1);
-        assert!(first.value.archived_tasks[0].archived);
-        assert_eq!(first.value.archived_tasks[0].updated_at, 120);
-        assert!(first.value.archived_conversations[0].archived);
-        assert_eq!(
-            first.value.archived_conversations[0].status,
-            ProductConversationStatus::Closed
-        );
-        assert_eq!(store.get_project(&project.id).unwrap(), project);
-        let event_count = store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 100,
-            })
-            .unwrap()
-            .items
-            .len();
-        assert_eq!(event_count, 2);
-
-        let duplicate = store.archive_project_command(&meta, &input).unwrap();
-        assert!(duplicate.duplicate);
-        assert_eq!(duplicate.value, first.value);
-        assert_eq!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 100,
-                })
-                .unwrap()
-                .items
-                .len(),
-            event_count
-        );
-    }
-
-    #[test]
-    fn project_conversation_archive_rolls_back_earlier_task_writes() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let project = remove_project_fixture(&store, "project-archive-rollback");
-        let second = ProductTask::new(
-            TaskId::new("project-archive-rollback-second").unwrap(),
-            project.id.clone(),
-            "Second",
-        )
-        .unwrap();
-        store
-            .create_entity(ProductEntity::Task(second.clone()))
-            .unwrap();
-        let input = project_archive_input(&store, &project, 121);
-        let conversations_before = store
-            .list_entities(ProductEntityKind::Conversation)
-            .unwrap();
-        store
-            .with_conn(|conn| {
-                conn.execute_batch(
-                    r#"CREATE TRIGGER fail_project_archive_second_task
-                       BEFORE UPDATE ON tasks
-                       WHEN OLD.id = 'project-archive-rollback-second'
-                       BEGIN
-                         SELECT RAISE(ABORT, 'injected archive failure');
-                       END;"#,
-                )
-                .map_err(db_err)
-            })
-            .unwrap();
-        let meta = ProductCommandMeta::create(
-            "archive-project-rollback",
-            IdempotencyKey::new("archive-project-rollback-key").unwrap(),
-        )
-        .unwrap();
-
-        assert!(store.archive_project_command(&meta, &input).is_err());
-        assert!(
-            input
-                .tasks
-                .iter()
-                .all(|entry| { !store.get_task(&entry.task_id).unwrap().archived })
-        );
-        assert_eq!(
-            store
-                .list_entities(ProductEntityKind::Conversation)
-                .unwrap(),
-            conversations_before
-        );
-        assert!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 100,
-                })
-                .unwrap()
-                .items
-                .is_empty()
-        );
-    }
-
-    fn project_reorder_fixture(store: &SqliteProductStore) -> Vec<Project> {
-        ["a", "b", "c"]
-            .into_iter()
-            .enumerate()
-            .map(|(sort_order, suffix)| {
-                let mut project = Project::new(
-                    ProjectId::new(format!("project-order-{suffix}")).unwrap(),
-                    suffix.to_uppercase(),
-                )
-                .unwrap();
-                project.sort_order = sort_order as i64;
-                store
-                    .create_entity(ProductEntity::Project(project.clone()))
-                    .unwrap();
-                project
-            })
-            .collect()
-    }
-
-    fn project_reorder_entries(projects: &[Project]) -> Vec<ProductProjectReorderEntry> {
-        projects
-            .iter()
-            .rev()
-            .map(|project| ProductProjectReorderEntry {
-                project_id: project.id.clone(),
-                expected_revision: ExpectedRevision::new(project.revision.get()).unwrap(),
-            })
-            .collect()
-    }
-
-    fn project_reorder_meta(command: &str, key: &str) -> ProductCommandMeta {
-        ProductCommandMeta::create(command, IdempotencyKey::new(key).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn project_reorder_is_one_sqlite_transaction_and_exactly_idempotent() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let projects = project_reorder_fixture(&store);
-        let entries = project_reorder_entries(&projects);
-        let meta = project_reorder_meta("reorder-projects", "reorder-projects-key");
-
-        let first = store.reorder_projects_command(&meta, &entries).unwrap();
-        assert!(!first.duplicate);
-        assert_eq!(
-            first
-                .value
-                .projects
-                .iter()
-                .map(|project| project.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["project-order-c", "project-order-b", "project-order-a"]
-        );
-        assert!(
-            first
-                .value
-                .projects
-                .iter()
-                .enumerate()
-                .all(|(index, project)| project.sort_order == index as i64
-                    && project.revision.get() == 2)
-        );
-        assert_eq!(
-            store
-                .list_projects()
-                .unwrap()
-                .into_iter()
-                .map(|project| project.id.as_str().to_owned())
-                .collect::<Vec<_>>(),
-            vec![
-                "project-order-c".to_owned(),
-                "project-order-b".to_owned(),
-                "project-order-a".to_owned(),
-            ]
-        );
-        let event_count = store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 100,
-            })
-            .unwrap()
-            .items
-            .len();
-        assert_eq!(event_count, 3);
-
-        let duplicate = store.reorder_projects_command(&meta, &entries).unwrap();
-        assert!(duplicate.duplicate);
-        assert_eq!(duplicate.value, first.value);
-        assert_eq!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 100,
-                })
-                .unwrap()
-                .items
-                .len(),
-            event_count
-        );
-        let conflict = project_reorder_meta("other-command", "reorder-projects-key");
-        assert!(matches!(
-            store.reorder_projects_command(&conflict, &entries),
-            Err(ProductError::Conflict {
-                conflict: ConflictKind::DuplicateIdempotency,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn project_reorder_rolls_back_earlier_projects_when_a_later_write_fails() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let projects = project_reorder_fixture(&store);
-        store
-            .with_conn(|conn| {
-                conn.execute_batch(
-                    r#"CREATE TRIGGER fail_project_reorder
-                       BEFORE UPDATE ON projects
-                       WHEN OLD.id = 'project-order-b'
-                       BEGIN
-                         SELECT RAISE(ABORT, 'injected project reorder failure');
-                       END;"#,
-                )
-                .map_err(db_err)
-            })
-            .unwrap();
-        let entries = project_reorder_entries(&projects);
-        let meta = project_reorder_meta("reorder-rollback", "reorder-rollback-key");
-
-        assert!(store.reorder_projects_command(&meta, &entries).is_err());
-        assert!(
-            store
-                .list_projects()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .all(|(index, project)| project.sort_order == index as i64
-                    && project.revision == ProductRevision::INITIAL)
-        );
-        assert!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 100,
-                })
-                .unwrap()
-                .items
-                .is_empty()
-        );
-        let result_count = store
-            .with_conn(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM product_command_results", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .map_err(db_err)
-            })
-            .unwrap();
-        assert_eq!(result_count, 0);
-    }
-
-    fn task_reorder_fixture(store: &SqliteProductStore) -> Vec<ProductTask> {
-        let project = Project::new(ProjectId::new("task-order-project").unwrap(), "Tasks").unwrap();
-        store
-            .create_entity(ProductEntity::Project(project.clone()))
-            .unwrap();
-        ["a", "b", "c"]
-            .into_iter()
-            .enumerate()
-            .map(|(sort_order, suffix)| {
-                let mut task = ProductTask::new(
-                    TaskId::new(format!("task-order-{suffix}")).unwrap(),
-                    project.id.clone(),
-                    suffix.to_uppercase(),
-                )
-                .unwrap();
-                task.sort_order = sort_order as i64;
-                store
-                    .create_entity(ProductEntity::Task(task.clone()))
-                    .unwrap();
-                task
-            })
-            .collect()
-    }
-
-    fn task_reorder_entries(tasks: &[ProductTask]) -> Vec<ProductTaskReorderEntry> {
-        tasks
-            .iter()
-            .rev()
-            .map(|task| ProductTaskReorderEntry {
-                task_id: task.id.clone(),
-                expected_revision: ExpectedRevision::new(task.revision.get()).unwrap(),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn task_reorder_is_one_sqlite_transaction_and_exactly_idempotent() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let tasks = task_reorder_fixture(&store);
-        let entries = task_reorder_entries(&tasks);
-        let meta = project_reorder_meta("reorder-tasks", "reorder-tasks-key");
-
-        let first = store.reorder_tasks_command(&meta, &entries).unwrap();
-        assert!(!first.duplicate);
-        assert_eq!(
-            first
-                .value
-                .tasks
-                .iter()
-                .map(|task| task.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["task-order-c", "task-order-b", "task-order-a"]
-        );
-        assert!(
-            first
-                .value
-                .tasks
-                .iter()
-                .enumerate()
-                .all(|(index, task)| task.sort_order == index as i64 && task.revision.get() == 2)
-        );
-        assert_eq!(
-            store
-                .list_tasks()
-                .unwrap()
-                .into_iter()
-                .map(|task| task.id.as_str().to_owned())
-                .collect::<Vec<_>>(),
-            vec![
-                "task-order-c".to_owned(),
-                "task-order-b".to_owned(),
-                "task-order-a".to_owned(),
-            ]
-        );
-        let event_count = store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 100,
-            })
-            .unwrap()
-            .items
-            .len();
-        assert_eq!(event_count, 3);
-
-        let duplicate = store.reorder_tasks_command(&meta, &entries).unwrap();
-        assert!(duplicate.duplicate);
-        assert_eq!(duplicate.value, first.value);
-        assert_eq!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 100,
-                })
-                .unwrap()
-                .items
-                .len(),
-            event_count
-        );
-        let conflict = project_reorder_meta("other-task-command", "reorder-tasks-key");
-        assert!(matches!(
-            store.reorder_tasks_command(&conflict, &entries),
-            Err(ProductError::Conflict {
-                conflict: ConflictKind::DuplicateIdempotency,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn task_reorder_rolls_back_earlier_tasks_when_a_later_write_fails() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let tasks = task_reorder_fixture(&store);
-        store
-            .with_conn(|conn| {
-                conn.execute_batch(
-                    r#"CREATE TRIGGER fail_task_reorder
-                       BEFORE UPDATE ON tasks
-                       WHEN OLD.id = 'task-order-b'
-                       BEGIN
-                         SELECT RAISE(ABORT, 'injected task reorder failure');
-                       END;"#,
-                )
-                .map_err(db_err)
-            })
-            .unwrap();
-        let entries = task_reorder_entries(&tasks);
-        let meta = project_reorder_meta("task-reorder-rollback", "task-reorder-rollback-key");
-
-        assert!(store.reorder_tasks_command(&meta, &entries).is_err());
-        assert!(
-            store
-                .list_tasks()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .all(|(index, task)| task.sort_order == index as i64
-                    && task.revision == ProductRevision::INITIAL)
-        );
-        assert!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 100,
-                })
-                .unwrap()
-                .items
-                .is_empty()
-        );
-        let result_count = store
-            .with_conn(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM product_command_results", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .map_err(db_err)
-            })
-            .unwrap();
-        assert_eq!(result_count, 0);
-    }
-
-    fn task_move_fixture(
-        store: &SqliteProductStore,
-    ) -> (Project, Project, ProductTask, Vec<ConversationId>) {
-        let source = Project::new(ProjectId::new("task-move-source").unwrap(), "Source").unwrap();
-        let target = Project::new(ProjectId::new("task-move-target").unwrap(), "Target").unwrap();
-        store
-            .create_entity(ProductEntity::Project(source.clone()))
-            .unwrap();
-        store
-            .create_entity(ProductEntity::Project(target.clone()))
-            .unwrap();
-        let task = ProductTask::new(
-            TaskId::new("task-move-item").unwrap(),
-            source.id.clone(),
-            "Move",
-        )
-        .unwrap();
-        store
-            .create_entity(ProductEntity::Task(task.clone()))
-            .unwrap();
-        let mut child = ProductTask::new(
-            TaskId::new("task-move-child").unwrap(),
-            source.id.clone(),
-            "Child",
-        )
-        .unwrap();
-        child.parent_id = Some(task.id.clone());
-        store
-            .create_entity(ProductEntity::Task(child.clone()))
-            .unwrap();
-        let mut target_task = ProductTask::new(
-            TaskId::new("task-move-target-existing").unwrap(),
-            target.id.clone(),
-            "Existing",
-        )
-        .unwrap();
-        target_task.sort_order = 4;
-        store
-            .create_entity(ProductEntity::Task(target_task))
-            .unwrap();
-        let conversation_ids = [
-            ("task-move-conversation-a", task.id.clone()),
-            ("task-move-conversation-b", task.id.clone()),
-            ("task-move-conversation-child", child.id.clone()),
-        ]
-        .into_iter()
-        .map(|(id, conversation_task_id)| {
-            let id = ConversationId::new(id).unwrap();
-            let conversation = ProductConversation::new(
-                id.clone(),
-                source.id.clone(),
-                Some(conversation_task_id),
-                id.as_str(),
-            )
-            .unwrap();
-            store
-                .create_entity(ProductEntity::Conversation(conversation))
-                .unwrap();
-            id
-        })
-        .collect();
-        (source, target, task, conversation_ids)
-    }
-
-    fn task_move_meta(task: &ProductTask, command: &str, key: &str) -> ProductCommandMeta {
-        ProductCommandMeta::update(
-            command,
-            IdempotencyKey::new(key).unwrap(),
-            ExpectedRevision::new(task.revision.get()).unwrap(),
-        )
-        .unwrap()
-    }
-
-    fn task_move_input(task: &ProductTask, target: &Project) -> ProductTaskMoveInput {
-        ProductTaskMoveInput {
-            task_id: task.id.clone(),
-            target_project_id: target.id.clone(),
-            target_parent_id: None,
-            expected_revision: ExpectedRevision::new(task.revision.get()).unwrap(),
-            moved_at: 99,
-        }
-    }
-
-    #[test]
-    fn task_move_is_one_sqlite_transaction_and_exactly_idempotent() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let (_source, target, task, conversation_ids) = task_move_fixture(&store);
-        let input = task_move_input(&task, &target);
-        let meta = task_move_meta(&task, "move-task", "move-task-key");
-
-        let first = store.move_task_command(&meta, &input).unwrap();
-        assert!(!first.duplicate);
-        assert_eq!(first.value.task.project_id, target.id);
-        assert_eq!(first.value.task.sort_order, 5);
-        assert_eq!(first.value.task.revision.get(), 2);
-        assert_eq!(
-            first.value.moved_task_ids,
-            vec![task.id.clone(), TaskId::new("task-move-child").unwrap()]
-        );
-        assert_eq!(first.value.moved_conversation_ids, conversation_ids);
-        let child = store
-            .get_task(&TaskId::new("task-move-child").unwrap())
-            .unwrap();
-        assert_eq!(child.project_id, target.id);
-        assert_eq!(child.parent_id, Some(task.id.clone()));
-        let conversations = store
-            .list_entities(ProductEntityKind::Conversation)
-            .unwrap();
-        assert!(conversations.iter().all(|entity| matches!(
-            entity,
-            ProductEntity::Conversation(conversation)
-                if conversation.project_id == target.id
-                    && conversation.revision.get() == 2
-        )));
-        let event_count = store
-            .product_events(&PageRequest {
-                after: None,
-                limit: 100,
-            })
-            .unwrap()
-            .items
-            .len();
-        assert_eq!(event_count, 5);
-
-        let duplicate = store.move_task_command(&meta, &input).unwrap();
-        assert!(duplicate.duplicate);
-        assert_eq!(duplicate.value, first.value);
-        assert_eq!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 100,
-                })
-                .unwrap()
-                .items
-                .len(),
-            event_count
-        );
-        let conflict = task_move_meta(&task, "other-move-task", "move-task-key");
-        assert!(matches!(
-            store.move_task_command(&conflict, &input),
-            Err(ProductError::Conflict {
-                conflict: ConflictKind::DuplicateIdempotency,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn task_move_rolls_back_conversations_when_the_task_write_fails() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let (source, target, task, _) = task_move_fixture(&store);
-        store
-            .with_conn(|conn| {
-                conn.execute_batch(
-                    r#"CREATE TRIGGER fail_task_move
-                       BEFORE UPDATE ON tasks
-                       WHEN OLD.id = 'task-move-item'
-                       BEGIN
-                         SELECT RAISE(ABORT, 'injected task move failure');
-                       END;"#,
-                )
-                .map_err(db_err)
-            })
-            .unwrap();
-        let input = task_move_input(&task, &target);
-        let meta = task_move_meta(&task, "move-task-rollback", "move-task-rollback-key");
-
-        assert!(store.move_task_command(&meta, &input).is_err());
-        assert_eq!(store.get_task(&task.id).unwrap().project_id, source.id);
-        assert_eq!(
-            store
-                .get_task(&TaskId::new("task-move-child").unwrap())
-                .unwrap()
-                .project_id,
-            source.id
-        );
-        assert!(
-            store
-                .list_entities(ProductEntityKind::Conversation)
-                .unwrap()
-                .iter()
-                .all(|entity| matches!(
-                    entity,
-                    ProductEntity::Conversation(conversation)
-                        if conversation.project_id == source.id
-                            && conversation.revision == ProductRevision::INITIAL
-                ))
-        );
-        assert!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 100,
-                })
-                .unwrap()
-                .items
-                .is_empty()
-        );
-        let result_count = store
-            .with_conn(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM product_command_results", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .map_err(db_err)
-            })
-            .unwrap();
-        assert_eq!(result_count, 0);
-    }
-
-    #[test]
-    fn clear_bindings_for_task_removes_only_that_task() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        let project = Project::new(ProjectId::new("p-bind").unwrap(), "Demo").unwrap();
-        store.upsert_project(&project).unwrap();
-        let task_a =
-            ProductTask::new(TaskId::new("task-a").unwrap(), project.id.clone(), "A").unwrap();
-        let task_b =
-            ProductTask::new(TaskId::new("task-b").unwrap(), project.id.clone(), "B").unwrap();
-        store.upsert_task(&task_a).unwrap();
-        store.upsert_task(&task_b).unwrap();
-        store
-            .upsert_binding(&AgentSessionBinding {
-                binding_id: BindingId::new("binding-a").unwrap(),
-                task_id: task_a.id.clone(),
-                conversation_id: None,
-                agent_session: AgentSessionRef::new("session-a").unwrap(),
-                profile_id: Some("native-coding".into()),
-                revision: ProductRevision::INITIAL,
-            })
-            .unwrap();
-        store
-            .upsert_binding(&AgentSessionBinding {
-                binding_id: BindingId::new("binding-b").unwrap(),
-                task_id: task_b.id.clone(),
-                conversation_id: None,
-                agent_session: AgentSessionRef::new("session-b").unwrap(),
-                profile_id: Some("native-coding".into()),
-                revision: ProductRevision::INITIAL,
-            })
-            .unwrap();
-        assert_eq!(store.clear_bindings_for_task(&task_a.id).unwrap(), 1);
-        assert!(store.list_bindings_for_task(&task_a.id).unwrap().is_empty());
-        assert_eq!(store.list_bindings_for_task(&task_b.id).unwrap().len(), 1);
     }
 
     #[test]
@@ -4679,6 +2077,7 @@ mod tests {
         task.workflow_id = Some(WorkflowId::new("workflow-1").unwrap());
         task.agent_profile_id = Some("reviewer".into());
         task.blocked_reason = Some("waiting for review".into());
+        task.interrupted_at = Some(42);
         task.archived = true;
         task.tags = vec!["product-core".into()];
         task.legacy_source = Some("codex".into());
@@ -4717,6 +2116,51 @@ mod tests {
         assert_eq!(task.priority, ProductTaskPriority::Normal);
         assert!(task.completion_criteria.is_empty());
         assert!(task.tags.is_empty());
+    }
+
+    #[test]
+    fn migrates_v6_tasks_and_their_interruptions() {
+        let db = Db::in_memory().unwrap();
+        {
+            let conn = db.lock();
+            SqliteProductStore::configure(&conn).unwrap();
+            for migration in [
+                MIGRATION_V1,
+                MIGRATION_V2,
+                MIGRATION_V3,
+                MIGRATION_V4,
+                MIGRATION_V5,
+                MIGRATION_V6,
+            ] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4), (5), (6);
+                 INSERT INTO projects(id, name, revision) VALUES ('p1', 'Demo', 1);
+                 INSERT INTO tasks(id, project_id, title, status, blocked_reason, updated_at, revision)
+                 VALUES
+                   ('cut', 'p1', 'Cut off', 'blocked', 'Interrupted by unexpected application exit', 70, 3),
+                   ('blocked', 'p1', 'Blocked', 'blocked', 'needs a key', 80, 2);",
+            )
+            .unwrap();
+        }
+
+        let store = SqliteProductStore::from_db(db).unwrap();
+
+        let cut = store.get_task(&TaskId::new("cut").unwrap()).unwrap();
+        assert_eq!((cut.interrupted_at, cut.blocked_reason), (Some(70), None));
+        assert_eq!(
+            (cut.title.as_str(), cut.updated_at, cut.revision.get()),
+            ("Cut off", 70, 3)
+        );
+        let blocked = store.get_task(&TaskId::new("blocked").unwrap()).unwrap();
+        assert_eq!(blocked.interrupted_at, None);
+        assert_eq!(blocked.blocked_reason.as_deref(), Some("needs a key"));
+        assert_eq!(blocked.status, ProductTaskStatus::Blocked);
+        assert_eq!(
+            read_schema_version(&store.conn.lock()).unwrap(),
+            PRODUCT_SCHEMA_VERSION
+        );
     }
 
     #[test]
@@ -4804,55 +2248,6 @@ mod tests {
                 ))
                 .count(),
             1
-        );
-    }
-
-    #[test]
-    fn command_rolls_back_entity_when_event_append_fails() {
-        let store = SqliteProductStore::open_in_memory().unwrap();
-        store
-            .with_conn(|conn| {
-                conn.execute_batch(
-                    r#"CREATE TRIGGER reject_product_event
-                       BEFORE INSERT ON product_events
-                       BEGIN
-                         SELECT RAISE(ABORT, 'event append rejected');
-                       END;"#,
-                )
-                .map_err(db_err)
-            })
-            .unwrap();
-        let conversation = ProductConversation::new(
-            ConversationId::new("conversation-atomic").unwrap(),
-            default_workspace_project_id(),
-            None,
-            "Atomic",
-        )
-        .unwrap();
-        let meta = ProductCommandMeta::create(
-            "command-atomic",
-            IdempotencyKey::new("idempotency-atomic").unwrap(),
-        )
-        .unwrap();
-
-        assert!(
-            store
-                .create_entity_command(&meta, ProductEntity::Conversation(conversation), "created",)
-                .is_err()
-        );
-        assert!(matches!(
-            store.get_entity(ProductEntityKind::Conversation, "conversation-atomic"),
-            Err(ProductError::NotFound { .. })
-        ));
-        assert!(
-            store
-                .product_events(&PageRequest {
-                    after: None,
-                    limit: 10,
-                })
-                .unwrap()
-                .items
-                .is_empty()
         );
     }
 

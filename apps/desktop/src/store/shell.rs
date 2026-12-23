@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use lilia_harness::{
-    PairedDeviceSummary, ProductTask, ProductTaskStatus, Project, RemoteControlStatus,
+    ConversationRunState, ConversationRunStates, PairedDeviceSummary, ProductTask, Project,
+    RemoteControlStatus,
 };
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
 use nana_ui::runtime::{DockAxis, DockNode};
@@ -349,17 +350,17 @@ pub struct TaskRow {
     pub id: String,
     pub project_id: String,
     pub title: String,
-    pub status: String,
+    pub run_state: ConversationRunState,
     pub updated_at_ms: i64,
 }
 
 impl TaskRow {
-    pub fn from_task(task: &ProductTask) -> Self {
+    pub fn from_task(task: &ProductTask, run_states: &ConversationRunStates) -> Self {
         Self {
             id: task.id.as_str().to_owned(),
             project_id: task.project_id.as_str().to_owned(),
             title: task.title.clone(),
-            status: task_status_label(task.status).to_owned(),
+            run_state: run_states.state(&task.id),
             updated_at_ms: task.updated_at.max(task.created_at),
         }
     }
@@ -390,17 +391,6 @@ pub fn remote_device_rows_from_status(status: &RemoteControlStatus) -> Vec<Remot
         .iter()
         .map(RemoteDeviceRow::from_summary)
         .collect()
-}
-
-pub fn task_status_label(status: ProductTaskStatus) -> &'static str {
-    match status {
-        ProductTaskStatus::Draft => "Draft",
-        ProductTaskStatus::Waiting => "Waiting",
-        ProductTaskStatus::Running => "Running",
-        ProductTaskStatus::Blocked => "Blocked",
-        ProductTaskStatus::Done => "Done",
-        ProductTaskStatus::Cancelled => "Cancelled",
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Store)]

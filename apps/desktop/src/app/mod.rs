@@ -2015,6 +2015,7 @@ impl ApplicationState for LiliaDesktopApp {
             }
             let terminal_service = self.harness_read().terminal_service();
             terminal_service.set_wakeup_sink(None);
+            self.harness_read().run_states().set_listener(None);
             terminal_service.close_all();
             self.harness_read().agent_processes().stop_all();
             self.harness_read().shutdown_browser();
@@ -2089,6 +2090,12 @@ impl ApplicationState for LiliaDesktopApp {
                 .terminal_service()
                 .set_wakeup_sink(Some(Arc::new(move |ev| {
                     pty_ctx.dispatch(TerminalBrowserMsg::PtyWakeup(ev).into());
+                })));
+            let run_ctx = context.clone();
+            self.harness_read()
+                .run_states()
+                .set_listener(Some(Arc::new(move || {
+                    run_ctx.dispatch(ShellMsg::RunStatesChanged.into());
                 })));
             self.start_system_tray(window_id, Some(context), cfg!(test));
             self.sync_browser_poll_schedule(window_id);

@@ -235,7 +235,7 @@ mod tests {
         let _writer =
             HomeWriter::acquire(&LiliaDataPaths::from_home(&home), WriterRole::Service).unwrap();
         // Like an MCP server or a shell command, it is started while the lock is held.
-        helper("writer::tests::outlive_the_holder_process")
+        let mut child = helper("writer::tests::outlive_the_holder_process")
             .env(OUTLIVE_HOME_ENV, &home)
             .stdout(Stdio::null())
             .spawn()
@@ -243,6 +243,7 @@ mod tests {
         assert!(wait_for(&Path::new(&home).join("child-started")));
         println!("\nheld");
         std::thread::sleep(Duration::from_secs(120));
+        child.wait().unwrap();
     }
 
     fn spawn_holder(home: &Path) -> Child {

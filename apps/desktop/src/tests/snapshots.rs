@@ -834,21 +834,21 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             id: String::from("task-layout"),
             project_id: String::from("proj-lilia"),
             title: String::from("全应用布局与信息架构重构"),
-            status: String::from("Running"),
+            run_state: lilia_harness::ConversationRunState::Running,
             updated_at_ms: 0,
         },
         TaskRow {
             id: String::from("task-diff"),
             project_id: String::from("proj-lilia"),
             title: String::from("接入原生 DiffView 分栏对比"),
-            status: String::from("Completed"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
         },
         TaskRow {
             id: String::from("task-tree"),
             project_id: String::from("proj-nana"),
             title: String::from("优化 TreeView 折叠节点间距"),
-            status: String::from("Completed"),
+            run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
         },
     ];
@@ -1178,7 +1178,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
         id: id.to_owned(),
         project_id: project.to_owned(),
         title: title.to_owned(),
-        status: String::from("Done"),
+        run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: now - minutes * 60_000,
     };
     home_base.shell.tasks = vec![
@@ -4060,7 +4060,7 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
         id: String::from("task-demo"),
         project_id: String::from("proj-demo"),
         title: String::from("Stage 2 Alignment"),
-        status: String::from("idle"),
+        run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: 0,
     }];
     conv_stage2.shell.active_project_id = String::from("proj-demo");
@@ -4482,7 +4482,7 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
-    use lilia_contracts::{ExpectedRevision, ProductEntity, ProductTaskStatus};
+    use lilia_contracts::{ExpectedRevision, ProductEntity};
     use lilia_storage::ProductRepository;
     use nana_ui::runtime::view::{StoreList, StorePath};
     use nana_ui_devtools::headless::{HeadlessHost, HeadlessOptions, headless_geometry};
@@ -4609,11 +4609,11 @@ fn p0_2_resume_interrupted_task_works_for_one_turn_and_two_turn_tasks() {
         for tid in [&t1.id, &t2.id] {
             let mut task = runtime.product_store().get_task(tid).expect("get task");
             let expected = ExpectedRevision::new(task.revision.get()).expect("rev");
-            task.status = ProductTaskStatus::Running;
+            task.interrupted_at = Some(1);
             runtime
                 .product_store()
                 .update_entity(ProductEntity::Task(task), expected)
-                .expect("mark running");
+                .expect("mark interrupted");
         }
         task_one_id = t1.id;
         task_two_id = t2.id;

@@ -8,7 +8,8 @@ pub mod tools;
 use std::collections::HashSet;
 
 use lilia_harness::{
-    AgentMessage, LiliaMode, LiliaPermissionMode, LiliaTrajectoryView, ProductTask, Project,
+    AgentMessage, ConversationRunStates, LiliaMode, LiliaPermissionMode, LiliaTrajectoryView,
+    ProductTask, Project,
 };
 use nana_ui::runtime::view::{Store, StorePath};
 
@@ -141,6 +142,7 @@ impl WorkbenchStore {
         mode: LiliaMode,
         projects: &[Project],
         tasks: &[ProductTask],
+        run_states: &ConversationRunStates,
         active_project_id: String,
         active_task_id: String,
         messages: &[AgentMessage],
@@ -148,7 +150,10 @@ impl WorkbenchStore {
         provider_ready: bool,
     ) -> Self {
         let project_rows: Vec<ProjectRow> = projects.iter().map(ProjectRow::from_project).collect();
-        let task_rows: Vec<TaskRow> = tasks.iter().map(TaskRow::from_task).collect();
+        let task_rows: Vec<TaskRow> = tasks
+            .iter()
+            .map(|task| TaskRow::from_task(task, run_states))
+            .collect();
         let timeline_entries =
             timeline_entries_from_harness(messages, trajectory_view, &HashSet::new());
         let approval_rows = trajectory_view

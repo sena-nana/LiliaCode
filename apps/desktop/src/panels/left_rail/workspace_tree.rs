@@ -280,7 +280,7 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
             index <= PROJECT_SESSION_LIMIT
                 || task.id == active
                 || pinned.contains(&task.id)
-                || task_attention(store, &task.id, &task.status) <= TaskAttention::Unread
+                || task_attention(store, &task.id, task.run_state) <= TaskAttention::Unread
         });
         rows
     });
