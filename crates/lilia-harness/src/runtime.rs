@@ -59,8 +59,9 @@ use lilia_plugin_web::{
 };
 use lilia_plugin_workspace::{WorkspaceError, WorkspaceResolver, WorkspaceSandbox};
 use lilia_storage::{
-    LegacyImportPreview, LegacyImportReport, LiliaDataPaths, MigrationRunRecord, ProductRepository,
-    SqliteProductStore, execute_legacy_import as run_legacy_import,
+    DbError, HomeWriter, HomeWriterError, LegacyImportPreview, LegacyImportReport, LiliaDataPaths,
+    MigrationRunRecord, ProductRepository, SqliteProductStore, WriterRole,
+    ensure_product_schema_supported, execute_legacy_import as run_legacy_import,
     list_migration_runs as query_migration_runs, preview_legacy_import as inspect_legacy_import,
 };
 use mutsuki_agent_contracts::{
@@ -113,11 +114,8 @@ use crate::provider_config::{
     set_default_provider_profile_and_model as update_default_provider_profile_and_model,
     store_provider_secret_with_rotation, test_provider_connection as probe_provider_connection,
 };
-use crate::remote_bridge::{
-    AttachedServiceInfo, HarnessRemoteCommandHandler, RemoteBridgeServer, SharedHarnessMode,
-    detect_running_lilia_service,
-};
-use crate::session_store::SqliteSessionPersistence;
+use crate::remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer, SharedHarnessMode};
+use crate::session_store::ensure_session_schema_supported;
 use crate::subagent::{
     SessionWorkspaceOverrides, SubagentApprovalBroker, SubagentExecutionResult,
     SubagentLiveSubscription, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
@@ -131,6 +129,10 @@ use crate::trajectory::LiliaTrajectoryView;
 pub enum HarnessError {
     #[error("storage error: {0}")]
     Storage(#[from] lilia_contracts::ProductError),
+    #[error(transparent)]
+    Database(#[from] DbError),
+    #[error(transparent)]
+    HomeWriter(#[from] HomeWriterError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
@@ -323,10 +325,13 @@ impl WorkspaceResolver for TaskWorkspaceResolver {
 impl LiliaHarnessRuntime {
     /// Opens `LILIA_HOME`, initializes `product.db`, boots [`LiliaAgentEngine`] with `sessions.sqlite3`,
     /// and activates the initial Mutsuki plugin scope.
-    pub fn open(paths: LiliaDataPaths, initial_mode: LiliaMode) -> Result<Self, HarnessError> {
-        let browser_user_data_dir = Some(paths.home().join("browser-profile"));
+    ///
+    /// The home stays owned until the runtime and everything handed out by it, such as a
+    /// [`LiliaTurnExecutor`], is dropped.
+    pub fn open(writer: HomeWriter, initial_mode: LiliaMode) -> Result<Self, HarnessError> {
+        let browser_user_data_dir = Some(writer.paths().home().join("browser-profile"));
         Self::open_with_options(
-            paths,
+            writer,
             initial_mode,
             LiliaHarnessOptions {
                 browser_user_data_dir,
@@ -336,11 +341,16 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn open_with_options(
-        paths: LiliaDataPaths,
+        writer: HomeWriter,
         initial_mode: LiliaMode,
         options: LiliaHarnessOptions,
     ) -> Result<Self, HarnessError> {
-        paths.ensure_layout()?;
+        let paths = writer.paths().clone();
+        let default_workspace_dir = options
+            .workspace_root
+            .clone()
+            .unwrap_or_else(|| paths.default_workspace_dir());
+        let product_store = Arc::new(open_product_store(&writer, &default_workspace_dir)?);
         let plugins_dir = paths.home().join("plugins");
         let ptc_artifacts_dir = paths.product_artifacts_root().join("ptc");
         let browser_artifacts_dir = paths.product_artifacts_root().join("browser");
@@ -350,15 +360,6 @@ impl LiliaHarnessRuntime {
         std::fs::create_dir_all(&browser_artifacts_dir)?;
         std::fs::create_dir_all(&remote_dir)?;
 
-        let default_workspace_dir = options
-            .workspace_root
-            .clone()
-            .unwrap_or_else(|| paths.default_workspace_dir());
-        std::fs::create_dir_all(&default_workspace_dir)?;
-
-        let product_store = Arc::new(SqliteProductStore::open(paths.product_db())?);
-        let default_workspace_str = default_workspace_dir.display().to_string();
-        product_store.ensure_default_workspace_project(Some(&default_workspace_str))?;
         let remote_manager = Arc::new(RemoteControlManager::open_in_dir(&remote_dir)?);
         let scope_manager = PluginScopeManager::new();
         let root_scope = scope_manager
@@ -428,8 +429,7 @@ impl LiliaHarnessRuntime {
         let mode_resolver_shared = Arc::clone(&shared_mode);
         let fallback_mode_name = initial_mode.as_str().to_owned();
 
-        let mut engine_cfg =
-            LiliaAgentEngineConfig::new(SqliteSessionPersistence::default_path(&paths));
+        let mut engine_cfg = LiliaAgentEngineConfig::new(&writer);
         engine_cfg.lilia_home = Some(paths.home().to_path_buf());
         engine_cfg.user_home = paths.user_home().map(Path::to_path_buf);
         engine_cfg.workspace_root = options.workspace_root;
@@ -745,9 +745,10 @@ impl LiliaHarnessRuntime {
             .unregister_session_workspace_override(session_id);
     }
 
+    /// Acquires the writer of `home` and opens it with default options.
     pub fn open_in_dir(home: &Path, initial_mode: LiliaMode) -> Result<Self, HarnessError> {
         Self::open_with_options(
-            LiliaDataPaths::from_home(home),
+            HomeWriter::acquire(&LiliaDataPaths::from_home(home), WriterRole::Command)?,
             initial_mode,
             LiliaHarnessOptions::default(),
         )
@@ -2229,10 +2230,10 @@ impl LiliaHarnessRuntime {
         &self,
         project_id: &ProjectId,
         path: &str,
-        hunk_index: usize,
+        hunk: &lilia_plugin_coding::ShownHunk,
     ) -> Result<GitStatusSnapshot, HarnessError> {
         let sandbox = self.project_workspace_sandbox(project_id)?;
-        lilia_plugin_coding::git_stage_hunk(&sandbox, path, hunk_index)
+        lilia_plugin_coding::git_stage_hunk(&sandbox, path, hunk)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -2240,10 +2241,10 @@ impl LiliaHarnessRuntime {
         &self,
         project_id: &ProjectId,
         path: &str,
-        hunk_index: usize,
+        hunk: &lilia_plugin_coding::ShownHunk,
     ) -> Result<GitStatusSnapshot, HarnessError> {
         let sandbox = self.project_workspace_sandbox(project_id)?;
-        lilia_plugin_coding::git_unstage_hunk(&sandbox, path, hunk_index)
+        lilia_plugin_coding::git_unstage_hunk(&sandbox, path, hunk)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -2251,10 +2252,10 @@ impl LiliaHarnessRuntime {
         &self,
         project_id: &ProjectId,
         path: &str,
-        hunk_index: usize,
+        hunk: &lilia_plugin_coding::ShownHunk,
     ) -> Result<GitStatusSnapshot, HarnessError> {
         let sandbox = self.project_workspace_sandbox(project_id)?;
-        lilia_plugin_coding::git_revert_hunk(&sandbox, path, hunk_index)
+        lilia_plugin_coding::git_revert_hunk(&sandbox, path, hunk)
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -3249,10 +3250,6 @@ impl LiliaHarnessRuntime {
         RemoteBridgeServer::start_lan(Arc::clone(&self.remote_manager), handler)
     }
 
-    pub fn detect_running_service(&self) -> Option<AttachedServiceInfo> {
-        detect_running_lilia_service(self.paths.home())
-    }
-
     pub async fn start_remote_bridge_async(
         &self,
         addr: SocketAddr,
@@ -3441,6 +3438,28 @@ impl LiliaHarnessRuntime {
             task_count: tasks.len(),
         })
     }
+}
+
+/// Opens the product database of a home with its default project in place.
+pub(crate) fn open_product_store(
+    writer: &HomeWriter,
+    default_workspace_dir: &Path,
+) -> Result<SqliteProductStore, HarnessError> {
+    let paths = writer.paths();
+    ensure_home_schema_supported(writer)?;
+    paths.ensure_layout()?;
+    std::fs::create_dir_all(default_workspace_dir)?;
+    let store = SqliteProductStore::open(writer)?;
+    store.ensure_default_workspace_project(Some(&default_workspace_dir.display().to_string()))?;
+    Ok(store)
+}
+
+/// Fails when any database of the home `writer` owns was written by a newer LiliaCode. At most a
+/// transaction cut short by a crash is rolled back, and SQLite may create the `-wal` and `-shm`
+/// files of a database it reads.
+pub fn ensure_home_schema_supported(writer: &HomeWriter) -> Result<(), HarnessError> {
+    ensure_product_schema_supported(writer)?;
+    ensure_session_schema_supported(writer)
 }
 
 fn execute_automation_spec_with_bridge(
@@ -4294,7 +4313,7 @@ impl LiliaTurnExecutor {
     }
 }
 
-fn project_workspace_sandbox_for_store(
+pub(crate) fn project_workspace_sandbox_for_store(
     product_store: &SqliteProductStore,
     project_id: &ProjectId,
 ) -> Result<WorkspaceSandbox, HarnessError> {
@@ -4331,8 +4350,8 @@ mod tests {
         let main_ws = tempfile::tempdir().expect("main ws");
         let worktree_ws = tempfile::tempdir().expect("worktree ws");
         let paths = LiliaDataPaths::from_home(home.path());
-        paths.ensure_layout().expect("layout");
-        let store = Arc::new(SqliteProductStore::open(paths.product_db()).expect("open db"));
+        let writer = HomeWriter::acquire(&paths, WriterRole::Command).expect("writer");
+        let store = Arc::new(SqliteProductStore::open(&writer).expect("open db"));
 
         let resolver = TaskWorkspaceResolver {
             product_store: store,

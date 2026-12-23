@@ -539,6 +539,7 @@ impl LiliaDesktopApp {
             WorkbenchTab::Diff => {
                 let project_id = store.shell().active_project_id().get_untracked();
                 self.sync_git_passive(store, &project_id)?;
+                self.reload_visible_stashes(store);
             }
             WorkbenchTab::Files => {
                 self.sync_workspace_tree_for_project(window_id, None, false)?;

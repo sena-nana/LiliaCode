@@ -112,42 +112,44 @@ impl RemoteStore {
             ))
         })?;
 
+        let Some(mut state) = self.load()? else {
+            let state = PersistedRemoteState::new_default();
+            self.save(&state)?;
+            return Ok(state);
+        };
+        let mut needs_save = false;
+        if state.endpoint_id.trim().is_empty() {
+            state.endpoint_id = format!("pc-{}", Uuid::new_v4());
+            needs_save = true;
+        }
+        if state.pc_name.trim().is_empty() {
+            state.pc_name = default_pc_name();
+            needs_save = true;
+        }
+        if state.configured_port == 0 {
+            state.configured_port = DEFAULT_REMOTE_PORT;
+            needs_save = true;
+        }
+        if state.allow_plaintext_lan.is_none() {
+            state.allow_plaintext_lan = Some(!state.paired_devices.is_empty());
+            needs_save = true;
+        }
+        if needs_save {
+            self.save(&state)?;
+        }
+        Ok(state)
+    }
+
+    /// Reads `state.json` as stored, without creating or repairing anything.
+    pub fn load(&self) -> Result<Option<PersistedRemoteState>, RemoteError> {
         match fs::read_to_string(&self.state_path) {
-            Ok(raw) => {
-                let mut state: PersistedRemoteState =
-                    serde_json::from_str(&raw).map_err(|err| {
-                        RemoteError::internal(format!(
-                            "failed to parse remote state `{}`: {err}",
-                            self.state_path.display()
-                        ))
-                    })?;
-                let mut needs_save = false;
-                if state.endpoint_id.trim().is_empty() {
-                    state.endpoint_id = format!("pc-{}", Uuid::new_v4());
-                    needs_save = true;
-                }
-                if state.pc_name.trim().is_empty() {
-                    state.pc_name = default_pc_name();
-                    needs_save = true;
-                }
-                if state.configured_port == 0 {
-                    state.configured_port = DEFAULT_REMOTE_PORT;
-                    needs_save = true;
-                }
-                if state.allow_plaintext_lan.is_none() {
-                    state.allow_plaintext_lan = Some(!state.paired_devices.is_empty());
-                    needs_save = true;
-                }
-                if needs_save {
-                    self.save(&state)?;
-                }
-                Ok(state)
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                let state = PersistedRemoteState::new_default();
-                self.save(&state)?;
-                Ok(state)
-            }
+            Ok(raw) => serde_json::from_str(&raw).map(Some).map_err(|err| {
+                RemoteError::internal(format!(
+                    "failed to parse remote state `{}`: {err}",
+                    self.state_path.display()
+                ))
+            }),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(RemoteError::internal(format!(
                 "failed to read remote state `{}`: {err}",
                 self.state_path.display()

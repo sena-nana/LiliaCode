@@ -1248,8 +1248,12 @@ pub fn profile_to_provider_config(
     profile: &LiliaProviderProfile,
 ) -> Result<Option<LiliaProviderConfig>, HarnessError> {
     let protocol = ProviderProtocol::of(&profile.protocol_family);
-    let has_secret = has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &profile.credential_key)
-        .map_err(|err| HarnessError::Agent(err.to_string()))?;
+    let has_secret = match has_secret_in(DEFAULT_CREDENTIAL_SERVICE, &profile.credential_key) {
+        Ok(has_secret) => has_secret,
+        // Each request reads the key again, so the provider works once the keyring is back.
+        Err(err) if err.retryable => true,
+        Err(err) => return Err(HarnessError::Agent(err.to_string())),
+    };
     let keyless_local = protocol.allows_keyless_local() && is_local_keyless_endpoint(&profile.endpoint);
     if !has_secret && !keyless_local {
         return Ok(None);

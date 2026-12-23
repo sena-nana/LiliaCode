@@ -7,7 +7,6 @@ use lilia_harness::{
     LiliaProviderConfig, PermissionDecision, PermissionDecisionKind, ProductWorkflowRunStatus,
     SaveAutomationInput,
 };
-use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_contracts::{
     AgentContentPart, AgentRole, AgentToolCall, AgentUsage, ProtocolError, ProtocolErrorClass,
 };
@@ -29,7 +28,7 @@ fn open(
     providers: Vec<LiliaProviderConfig>,
 ) -> LiliaHarnessRuntime {
     LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home),
+        support::writer(home),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: workspace.map(Path::to_path_buf),

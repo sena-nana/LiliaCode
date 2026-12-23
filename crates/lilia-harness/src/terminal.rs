@@ -801,24 +801,69 @@ mod tests {
         assert_eq!(emu.scrollback(), 0);
         assert_eq!(rev_before, 0);
 
-        let temp = tempfile::tempdir().expect("temp dir");
-        let pty = Arc::new(PtySessionManager::new());
-        let service = LiliaPtyTerminalService::new(pty);
+        let service = LiliaPtyTerminalService::new(Arc::new(PtySessionManager::new()));
         let rx = service.subscribe_wakeups();
-        let info = service
-            .spawn_session(temp.path(), None, 80, 10)
-            .expect("spawn pty session");
-        while rx.try_recv().is_ok() {}
-        let rev = service
-            .set_scrollback(&info.session_id, 50)
-            .expect("clamped scrollback");
-        assert_eq!(rev, 0);
+        // No shell behind this session, so every wakeup comes from the calls below.
+        let quiet = Arc::new(Mutex::new(emu));
+        service
+            .emulators
+            .lock()
+            .expect("emulators")
+            .insert("quiet".to_owned(), Arc::clone(&quiet));
+        assert_eq!(service.set_scrollback("quiet", 50).expect("clamped"), 0);
         assert!(
             rx.try_recv().is_err(),
             "clamped no-op scrollback must not emit phantom wakeup"
         );
-        service
-            .close_session(&info.session_id)
-            .expect("close session");
+
+        quiet
+            .lock()
+            .expect("emulator")
+            .process("line\r\n".repeat(20).as_bytes());
+        let rev = service.set_scrollback("quiet", 50).expect("scroll to top");
+        assert_eq!(rx.try_recv().expect("scroll wakeup").revision, rev);
+        assert_eq!(service.set_scrollback("quiet", 60).expect("at top"), rev);
+        assert!(
+            rx.try_recv().is_err(),
+            "scrolling past the top must not emit phantom wakeup"
+        );
+
+        #[cfg(unix)]
+        {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let info = service
+                .spawn_session(temp.path(), Some("/bin/sh"), 80, 10)
+                .expect("spawn pty session");
+            service
+                .write_input(
+                    &info.session_id,
+                    b"i=0; while [ $i -lt 25 ]; do echo $i; i=$((i+1)); done; exit 7\n",
+                )
+                .expect("write input");
+            // The exit wakeup is the last one the shell causes.
+            let exit = loop {
+                let event = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("shell exit wakeup");
+                if event.exited {
+                    break event;
+                }
+            };
+            assert_eq!(exit.exit_code, Some(7));
+
+            let rev = service
+                .set_scrollback(&info.session_id, 5)
+                .expect("scroll after exit");
+            assert_eq!(
+                rx.try_recv().expect("scroll wakeup"),
+                TerminalWakeupEvent {
+                    revision: rev,
+                    ..exit
+                }
+            );
+            service
+                .close_session(&info.session_id)
+                .expect("close session");
+        }
     }
 }

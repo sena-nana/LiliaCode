@@ -2,6 +2,7 @@
 //!
 //! Separate from Agent Runtime and the unsupported legacy UI cache (`lilia.db`).
 
+use std::cmp::Ordering;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -21,7 +22,7 @@ use lilia_contracts::{
     default_workspace_project_id, is_default_workspace_project_id,
 };
 
-use crate::Db;
+use crate::{Db, DbError, HomeWriter, LiliaDataPaths, open_owned_for_reading};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -160,6 +161,46 @@ CREATE TABLE IF NOT EXISTS product_task_handoffs (
 );
 "#;
 
+/// Fails when the product database of the home `writer` owns was written by a newer LiliaCode,
+/// without changing what it contains. A missing file is supported.
+pub fn ensure_product_schema_supported(writer: &HomeWriter) -> Result<(), DbError> {
+    let path = writer.paths().product_db();
+    if !path.exists() {
+        return Ok(());
+    }
+    let found = read_schema_version(&open_owned_for_reading(&path, writer)?)?;
+    if found > PRODUCT_SCHEMA_VERSION {
+        return Err(DbError::SchemaTooNew {
+            database: path,
+            found,
+            supported: PRODUCT_SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+fn read_schema_version(conn: &Connection) -> Result<i64, DbError> {
+    let read = || {
+        let versioned = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !versioned {
+            return Ok(0);
+        }
+        conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )
+    };
+    read().map_err(|error: rusqlite::Error| DbError::Storage {
+        operation: "read product schema version",
+        message: error.to_string(),
+    })
+}
+
 /// Durable product domain repository (SQLite).
 pub struct SqliteProductStore {
     conn: Db,
@@ -167,28 +208,58 @@ pub struct SqliteProductStore {
 }
 
 impl SqliteProductStore {
-    pub fn open(path: impl AsRef<Path>) -> ProductResult<Self> {
-        let conn = Db::open(path).map_err(|err| ProductError::Unavailable {
-            message: err.to_string(),
-        })?;
-        Self::from_db(conn)
+    /// Opens the product database of the home `writer` owns, creating and migrating it as needed.
+    pub fn open(writer: &HomeWriter) -> Result<Self, DbError> {
+        let path = writer.paths().product_db();
+        ensure_product_schema_supported(writer)?;
+        Self::from_db(Db::open(&path, writer)?)
     }
 
-    pub fn open_in_memory() -> ProductResult<Self> {
-        let conn = Db::in_memory().map_err(|err| ProductError::Unavailable {
-            message: err.to_string(),
-        })?;
-        Self::from_db(conn)
+    /// Opens an existing, already migrated product database for reading while any program may
+    /// hold the writer. Every write through the returned store fails.
+    pub fn open_read_only(paths: &LiliaDataPaths) -> Result<Self, DbError> {
+        let path = paths.product_db();
+        let conn = Db::open_read_only(&path)?;
+        let found = read_schema_version(&conn.lock())?;
+        match found.cmp(&PRODUCT_SCHEMA_VERSION) {
+            Ordering::Equal => {}
+            Ordering::Greater => {
+                return Err(DbError::SchemaTooNew {
+                    database: path,
+                    found,
+                    supported: PRODUCT_SCHEMA_VERSION,
+                });
+            }
+            Ordering::Less => {
+                return Err(DbError::SchemaOutdated {
+                    database: path,
+                    found,
+                    required: PRODUCT_SCHEMA_VERSION,
+                });
+            }
+        }
+        Ok(Self {
+            conn,
+            mutation_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        Self::from_db(Db::in_memory()?)
     }
 
     /// Joins an already-open handle. The product schema is the first thing
     /// written to `product.db`, so every other domain sharing this handle sees
     /// `projects` and `tasks` already present.
-    pub fn from_db(conn: Db) -> ProductResult<Self> {
+    pub(crate) fn from_db(conn: Db) -> Result<Self, DbError> {
         {
             let guard = conn.lock();
-            Self::configure(&guard)?;
-            Self::migrate(&guard)?;
+            Self::configure(&guard)
+                .and_then(|()| Self::migrate(&guard))
+                .map_err(|error| DbError::Storage {
+                    operation: "prepare product database",
+                    message: error.to_string(),
+                })?;
         }
         Ok(Self {
             conn,
@@ -3386,6 +3457,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     use super::*;
+    use crate::WriterRole;
     use lilia_contracts::{
         GitWorkspaceRef, IdempotencyKey, LiliaCodeTaskHandoff, ProductConversation, ProductEntity,
         ProductProjectArchiveConversationEntry, ProductProjectArchiveTaskEntry,
@@ -4891,5 +4963,149 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(migrated_conv.project_id, default_workspace_project_id());
+    }
+
+    fn home_with_schema_version(version: i64) -> (tempfile::TempDir, LiliaDataPaths) {
+        let home = tempfile::tempdir().unwrap();
+        let paths = LiliaDataPaths::from_home(home.path());
+        std::fs::create_dir_all(paths.db_dir()).unwrap();
+        // Not yet in WAL mode, so that switching the journal mode would also count as a change.
+        Connection::open(paths.product_db())
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY NOT NULL);
+                 INSERT INTO schema_migrations(version) VALUES ({version});"
+            ))
+            .unwrap();
+        (home, paths)
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused_without_touching_the_file() {
+        let (_home, paths) = home_with_schema_version(PRODUCT_SCHEMA_VERSION + 1);
+        let before = std::fs::read(paths.product_db()).unwrap();
+        let writer = HomeWriter::acquire(&paths, WriterRole::Desktop).unwrap();
+
+        assert!(SqliteProductStore::open(&writer).is_err());
+        assert!(SqliteProductStore::open_read_only(&paths).is_err());
+        assert!(matches!(
+            ensure_product_schema_supported(&writer),
+            Err(DbError::SchemaTooNew { found, .. }) if found == PRODUCT_SCHEMA_VERSION + 1
+        ));
+
+        assert_eq!(std::fs::read(paths.product_db()).unwrap(), before);
+    }
+
+    /// A home whose program died while changing `rows`, and its `product.db` as last committed.
+    /// The unfinished transaction also claims a newer schema.
+    fn home_with_interrupted_transaction(
+        committed_version: i64,
+    ) -> (tempfile::TempDir, LiliaDataPaths, Vec<u8>) {
+        let source = tempfile::tempdir().unwrap();
+        let source_db = source.path().join("product.db");
+        let conn = Connection::open(&source_db).unwrap();
+        conn.execute_batch(MIGRATION_V1).unwrap();
+        SqliteProductStore::migrate(&conn).unwrap();
+        // The small cache makes SQLite write changed pages before the commit.
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             PRAGMA cache_size = 5;
+             CREATE TABLE rows (id INTEGER PRIMARY KEY, value INTEGER, filler TEXT);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
+             INSERT INTO rows SELECT i, 1, hex(zeroblob(50)) FROM n;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, 0)",
+            [committed_version],
+        )
+        .unwrap();
+        let committed = std::fs::read(&source_db).unwrap();
+        conn.execute_batch(
+            "BEGIN;
+             INSERT INTO schema_migrations(version, applied_at) VALUES (100000, 0);
+             UPDATE rows SET value = 2;
+             DELETE FROM rows WHERE id % 7 = 0;",
+        )
+        .unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let paths = LiliaDataPaths::from_home(home.path());
+        std::fs::create_dir_all(paths.db_dir()).unwrap();
+        std::fs::copy(&source_db, paths.product_db()).unwrap();
+        std::fs::copy(
+            source.path().join("product.db-journal"),
+            paths.db_dir().join("product.db-journal"),
+        )
+        .unwrap();
+        assert_ne!(std::fs::read(paths.product_db()).unwrap(), committed);
+        (home, paths, committed)
+    }
+
+    #[test]
+    fn an_interrupted_transaction_is_rolled_back_by_the_writer_and_never_read_as_is() {
+        let (_home, paths, _) = home_with_interrupted_transaction(PRODUCT_SCHEMA_VERSION);
+        let interrupted = std::fs::read(paths.product_db()).unwrap();
+
+        assert!(matches!(
+            SqliteProductStore::open_read_only(&paths),
+            Err(DbError::UnfinishedWrite { .. })
+        ));
+        assert_eq!(std::fs::read(paths.product_db()).unwrap(), interrupted);
+
+        let writer = HomeWriter::acquire(&paths, WriterRole::Desktop).unwrap();
+        let store = SqliteProductStore::open(&writer).unwrap();
+        let reader = SqliteProductStore::open_read_only(&paths).unwrap();
+        for db in [store.db(), reader.db()] {
+            let rows: (i64, i64) = db
+                .lock()
+                .query_row("SELECT COUNT(*), SUM(value) FROM rows", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(rows, (4000, 4000));
+        }
+    }
+
+    #[test]
+    fn a_newer_schema_with_an_interrupted_transaction_only_gets_rolled_back() {
+        let (_home, paths, committed) =
+            home_with_interrupted_transaction(PRODUCT_SCHEMA_VERSION + 1);
+        let writer = HomeWriter::acquire(&paths, WriterRole::Desktop).unwrap();
+
+        assert!(matches!(
+            SqliteProductStore::open(&writer),
+            Err(DbError::SchemaTooNew { found, .. }) if found == PRODUCT_SCHEMA_VERSION + 1
+        ));
+
+        // The journal mode is part of the file, so this also covers the switch to WAL.
+        assert_eq!(std::fs::read(paths.product_db()).unwrap(), committed);
+    }
+
+    #[test]
+    fn read_only_open_does_not_migrate_an_older_schema() {
+        let (_home, paths) = home_with_schema_version(1);
+        let before = std::fs::read(paths.product_db()).unwrap();
+
+        assert!(SqliteProductStore::open_read_only(&paths).is_err());
+
+        assert_eq!(std::fs::read(paths.product_db()).unwrap(), before);
+    }
+
+    #[test]
+    fn read_only_store_sees_the_writers_data_and_cannot_change_it() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = LiliaDataPaths::from_home(home.path());
+        assert!(SqliteProductStore::open_read_only(&paths).is_err());
+        assert!(!paths.product_db().exists());
+
+        let writer = HomeWriter::acquire(&paths, WriterRole::Desktop).unwrap();
+        let store = SqliteProductStore::open(&writer).unwrap();
+        let reader = SqliteProductStore::open_read_only(&paths).unwrap();
+        let project = Project::new(ProjectId::new("shared").unwrap(), "Shared").unwrap();
+        store.upsert_project(&project).unwrap();
+
+        assert_eq!(reader.list_projects().unwrap(), vec![project.clone()]);
+        assert!(reader.upsert_project(&project).is_err());
     }
 }

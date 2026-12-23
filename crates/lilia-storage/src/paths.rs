@@ -88,6 +88,16 @@ impl LiliaDataPaths {
         self.home.join("workspace")
     }
 
+    /// OS lock file of the single writer. See [`crate::HomeWriter`].
+    pub fn writer_lock(&self) -> PathBuf {
+        self.home.join("run").join("writer.lock")
+    }
+
+    /// Who currently holds [`Self::writer_lock`], for messages only.
+    pub fn writer_holder(&self) -> PathBuf {
+        self.home.join("run").join("writer.json")
+    }
+
     pub fn ensure_layout(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.home())?;
         for sub in ["config", "db", "cache", "artifacts", "workspace"] {

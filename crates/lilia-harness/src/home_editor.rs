@@ -1,0 +1,40 @@
+//! Writing a `LILIA_HOME` without starting the agent.
+
+use lilia_contracts::{ProductTask, Project, ProjectId};
+use lilia_storage::{HomeWriter, SqliteProductStore};
+
+use crate::HarnessError;
+use crate::runtime::open_product_store;
+use crate::task_bridge::{create_project_in, create_task_in};
+
+/// Changes product data for as long as a single command needs. Unlike
+/// [`crate::LiliaHarnessRuntime`] it starts no agent, plugin or MCP server, so the home is not held
+/// while one of them is slow to respond.
+pub struct LiliaHomeEditor {
+    product_store: SqliteProductStore,
+}
+
+impl LiliaHomeEditor {
+    pub fn open(writer: &HomeWriter) -> Result<Self, HarnessError> {
+        let workspace_dir = writer.paths().default_workspace_dir();
+        Ok(Self {
+            product_store: open_product_store(writer, &workspace_dir)?,
+        })
+    }
+
+    pub fn create_project(
+        &self,
+        name: &str,
+        workspace_path: Option<&str>,
+    ) -> Result<Project, HarnessError> {
+        create_project_in(&self.product_store, name, workspace_path)
+    }
+
+    pub fn create_task(
+        &self,
+        project_id: Option<&ProjectId>,
+        title: &str,
+    ) -> Result<ProductTask, HarnessError> {
+        create_task_in(&self.product_store, project_id, title)
+    }
+}

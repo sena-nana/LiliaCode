@@ -1,3 +1,5 @@
+mod support;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -220,7 +222,7 @@ fn m8_ask_user_structured_questions_multi_select_free_text_and_cancel() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![openai_provider(endpoint)],
@@ -467,7 +469,7 @@ fn m8_plan_mode_restricts_writes_handles_revision_feedback_and_exits_on_approval
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -777,7 +779,7 @@ fn m8_plan_mode_blocks_mutating_tools_at_runtime_and_allows_after_approval() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -888,7 +890,7 @@ fn m8_fork_task_at_specific_turn_and_full_history_creates_independent_product_ta
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![openai_provider(endpoint)],
@@ -996,7 +998,7 @@ fn m8_compact_task_session_summarizes_earlier_turns_preserves_recent_and_durable
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![openai_provider(endpoint)],
@@ -1239,7 +1241,7 @@ fn m8_ecosystem_plugins_wire_mcp_web_skills_and_hooks_end_to_end() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -1493,7 +1495,7 @@ fn m8_pre_and_post_tool_use_hooks_intercept_normal_tool_calls() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -1843,7 +1845,7 @@ fn m8_hot_reload_web_search_mcp_auth_skills_custom_profile_and_live_terminal_str
     // Seed initial web search config as Tavily (with an absent custom credential key)
     let paths = LiliaDataPaths::from_home(home.path());
     let mut runtime = LiliaHarnessRuntime::open_with_options(
-        paths,
+        support::writer(paths.home()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -2080,7 +2082,7 @@ fn m8_remote_agent_wire_and_chat_retry_drive_harness_sessions() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![openai_provider(endpoint)],

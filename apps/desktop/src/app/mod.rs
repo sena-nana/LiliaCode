@@ -2,6 +2,7 @@ mod coding;
 mod file_dialog;
 mod persistence;
 mod settings;
+mod tasks;
 mod terminal_browser;
 pub mod tray;
 pub(crate) mod turn;
@@ -17,7 +18,7 @@ use lilia_harness::{
     AgentMessage, HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaTrajectoryView, Project,
     RemoteBridgeServer, SubagentNode, TaskId,
 };
-use lilia_storage::LiliaDataPaths;
+use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
     ActionRegistry, AppContext, Breadcrumb, Button, CommandPalette, ConfirmDialog, DesktopShell,
@@ -298,6 +299,7 @@ pub(in crate::app) struct WindowUiState {
     pub(super) window_scale_factor: f64,
     pending_toasts: VecDeque<PendingToast>,
     pub(super) pending_confirm_action: Option<PendingConfirmAction>,
+    pending_git_target: Option<coding::GitTarget>,
 }
 
 pub(in crate::app) struct ComposerRuntimeState {
@@ -358,6 +360,7 @@ pub struct LiliaDesktopApp {
     keep_awake_guard: Option<lilia_platform::power::KeepAwakeGuard>,
     persistence: persistence::AppPersistence,
     file_dialogs: file_dialog::PendingFileDialogs,
+    tasks: tasks::TaskExecutor,
     attachment_cleanup_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     notify_ipc_server: Option<lilia_platform::notification::NotificationFocusIpcServer>,
     pending_provider_init_actions: Vec<PendingProviderInitAction>,
@@ -376,7 +379,15 @@ pub struct LiliaDesktopApp {
     debug_errors: Vec<String>,
 }
 
+/// The writer `main` acquired before creating any window, until [`LiliaDesktopApp::initialize`]
+/// takes it. The framework constructs the application itself, so it cannot be passed directly.
+static STARTUP_WRITER: std::sync::Mutex<Option<HomeWriter>> = std::sync::Mutex::new(None);
+
 impl LiliaDesktopApp {
+    pub fn set_startup_writer(writer: HomeWriter) {
+        *STARTUP_WRITER.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+    }
+
     pub fn from_harness(mut harness: LiliaHarnessRuntime) -> Result<Self, DesktopError> {
         let existing_tasks_list = harness.list_tasks()?;
         let valid_task_ids: HashSet<String> = existing_tasks_list
@@ -441,7 +452,6 @@ impl LiliaDesktopApp {
         let remote_bridge = if harness
             .remote_status()
             .is_ok_and(|status| status.host_enabled)
-            && harness.detect_running_service().is_none()
         {
             harness.start_lan_remote_bridge().ok()
         } else {
@@ -495,6 +505,7 @@ impl LiliaDesktopApp {
             keep_awake_guard: None,
             persistence,
             file_dialogs: file_dialog::PendingFileDialogs::default(),
+            tasks: tasks::TaskExecutor::default(),
             attachment_cleanup_handle: std::sync::Mutex::new(attachment_cleanup_handle),
             notify_ipc_server: None,
             pending_provider_init_actions: Vec::new(),
@@ -516,6 +527,7 @@ impl LiliaDesktopApp {
                 window_scale_factor: 1.0,
                 pending_toasts: VecDeque::new(),
                 pending_confirm_action: None,
+                pending_git_target: None,
             },
             composer: ComposerRuntimeState {
                 expanded_timeline_ids: HashSet::new(),
@@ -695,7 +707,8 @@ impl LiliaDesktopApp {
             {
                 let git = {
                     let guard = harness.read().expect("harness lock poisoned");
-                    coding::compute_git_refresh_payload(&guard, &pid).map(Box::new)
+                    coding::compute_git_refresh_payload(&guard, &pid, &Default::default())
+                        .map(Box::new)
                 };
                 dispatch_ctx.dispatch(
                     crate::messages::CodingMsg::GitStateRefreshed {
@@ -1208,6 +1221,7 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         action: PendingConfirmAction,
     ) -> Result<(), DesktopError> {
+        let git_target = self.shown_git_target(window_id, &action)?;
         let _ = self.close_sidebar_context_menu(window_id, cx);
         let palette_open = self
             .windows
@@ -1222,6 +1236,7 @@ impl LiliaDesktopApp {
         let shell = session.store.shell();
         let (title, message, action_label) = confirm_copy_for_action(&action);
         self.ui.pending_confirm_action = Some(action);
+        self.ui.pending_git_target = git_target;
         shell.confirm_title().set(title);
         shell.confirm_message().set(message);
         shell.confirm_action_label().set(action_label);
@@ -1273,11 +1288,12 @@ impl LiliaDesktopApp {
             PendingConfirmAction::DeleteTask(id) => {
                 self.delete_task(window_id, cx, &id)?;
             }
-            PendingConfirmAction::GitDiscardFile(path) => {
-                self.git_discard_file(window_id, cx, &path)?;
-            }
-            PendingConfirmAction::GitRevertHunk { path, hunk_index } => {
-                self.git_revert_hunk(window_id, cx, &path, hunk_index)?;
+            PendingConfirmAction::GitDiscardFile(_)
+            | PendingConfirmAction::GitRevertHunk { .. }
+            | PendingConfirmAction::GitStashPop(_) => {
+                if let Some(target) = self.ui.pending_git_target.take() {
+                    self.run_git_target(window_id, cx, target)?;
+                }
             }
             PendingConfirmAction::DeleteWorkspaceFile(path) => {
                 self.delete_workspace_file(window_id, cx, &path)?;
@@ -1326,15 +1342,6 @@ impl LiliaDesktopApp {
                 cx.flush_reactive()?;
                 return Ok(vec![WindowCommand::Close(target_id)]);
             }
-            PendingConfirmAction::GitStashPop(index) => {
-                let ctx = self.dispatch_context_for(window_id, None);
-                self.handle_coding_message(
-                    window_id,
-                    cx,
-                    ctx.as_ref(),
-                    CodingMsg::GitStashPop(index),
-                )?;
-            }
             PendingConfirmAction::GitRemoveWorktree(path) => {
                 let ctx = self.dispatch_context_for(window_id, None);
                 self.handle_coding_message(
@@ -1379,6 +1386,10 @@ impl LiliaDesktopApp {
         let Some(cx) = cx else {
             return false;
         };
+        // Closing the last window ends the process, and queued writes with it.
+        if self.windows.len() == 1 && self.tasks.has_unfinished_writes() {
+            return true;
+        }
         self.live_store(id, cx).is_some_and(|store| {
             !store
                 .conversation()
@@ -1964,13 +1975,22 @@ impl ApplicationState for LiliaDesktopApp {
     type Error = DesktopError;
 
     fn initialize(_: &RuntimeProgramContext<Self::Message>) -> Result<Self, Self::Error> {
-        let paths = LiliaDataPaths::resolve();
-        let harness = LiliaHarnessRuntime::open(paths, LiliaMode::Standard)?;
+        let handed_over = STARTUP_WRITER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let writer = match handed_over {
+            Some(writer) => writer,
+            None => HomeWriter::acquire(&LiliaDataPaths::resolve(), WriterRole::Desktop)
+                .map_err(HarnessError::from)?,
+        };
+        let harness = LiliaHarnessRuntime::open(writer, LiliaMode::Standard)?;
         Self::from_harness(harness)
     }
 
     fn window_closed(&mut self, id: WindowId) {
         self.windows.remove(&id);
+        self.tasks.close_window(id);
         self.pending_window_initial_selection.remove(&id);
         self.dedicated_task_windows
             .retain(|_, win_id| *win_id != id);
@@ -2044,6 +2064,9 @@ impl ApplicationState for LiliaDesktopApp {
             session.program_context = Some(context.clone());
             session.dispatcher.set_context(context.clone());
         }
+        let task_ctx = context.clone();
+        self.tasks
+            .attach(window_id, move |message| task_ctx.dispatch(message));
         if window_id == WindowId::PRIMARY {
             let launch_ctx = context.clone();
             lilia_platform::launcher::set_launch_request_callback(Some(Arc::new(move |req| {
@@ -2646,6 +2669,9 @@ impl LiliaDesktopApp {
                     )?;
                 }
             }
+            DesktopMessage::BackgroundTasksFinished => {
+                window_commands = self.finish_background_tasks(window_id, cx, context);
+            }
             #[cfg(debug_assertions)]
             DesktopMessage::AgentDebug(_) => unreachable!(),
         }
@@ -2767,7 +2793,9 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
         ),
         PendingConfirmAction::ConfirmCloseWindow(_) => (
             String::from("确认关闭窗口"),
-            String::from("当前有正在进行的生成任务或未保存的文件修改，确定要关闭窗口吗？"),
+            String::from(
+                "当前有正在进行的生成任务、未完成的 Git 操作或未保存的文件修改，确定要关闭窗口吗？",
+            ),
             String::from("仍要关闭"),
         ),
         PendingConfirmAction::GitStashPop(index) => (

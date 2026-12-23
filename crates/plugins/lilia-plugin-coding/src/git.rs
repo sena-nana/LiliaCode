@@ -10,7 +10,7 @@ use lilia_plugin_workspace::{WorkspaceError, WorkspaceSandbox};
 use serde::{Deserialize, Serialize};
 
 use crate::CodingError;
-use crate::diff::{DiffFile, extract_single_hunk_patch_from_raw, parse_unified_diff};
+use crate::diff::{DiffFile, ShownHunk, extract_single_hunk_patch_from_raw, parse_unified_diff};
 
 /// Default byte cap for unified diff output (256 KiB).
 pub const DEFAULT_MAX_DIFF_BYTES: usize = 256 * 1024;
@@ -138,6 +138,7 @@ pub struct GitTransferResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStashEntry {
     pub index: usize,
+    pub commit: String,
     pub reference: String,
     pub branch: Option<String>,
     pub message: String,
@@ -601,20 +602,17 @@ pub fn git_discard_file(
 pub fn git_stage_hunk(
     sandbox: &WorkspaceSandbox,
     path: &str,
-    hunk_index: usize,
+    hunk: &ShownHunk,
 ) -> Result<GitStatusSnapshot, CodingError> {
     ensure_git_repo(sandbox)?;
     let rel = normalize_sandbox_git_path(sandbox, path)?;
-    let patch = extract_file_hunk_patch(sandbox, &rel, false, hunk_index)?;
+    let patch = extract_file_hunk_patch(sandbox, &rel, false, hunk)?;
     let output = run_git_with_stdin(
         sandbox,
         &["apply", "--cached", "--whitespace=nowarn", "-"],
         patch.as_bytes(),
     )?;
-    check_git_success(
-        &output,
-        &format!("git apply --cached (hunk {hunk_index} of {rel})"),
-    )?;
+    check_git_success(&output, &format!("git apply --cached (hunk of {rel})"))?;
     git_status(sandbox)
 }
 
@@ -622,20 +620,17 @@ pub fn git_stage_hunk(
 pub fn git_unstage_hunk(
     sandbox: &WorkspaceSandbox,
     path: &str,
-    hunk_index: usize,
+    hunk: &ShownHunk,
 ) -> Result<GitStatusSnapshot, CodingError> {
     ensure_git_repo(sandbox)?;
     let rel = normalize_sandbox_git_path(sandbox, path)?;
-    let patch = extract_file_hunk_patch(sandbox, &rel, true, hunk_index)?;
+    let patch = extract_file_hunk_patch(sandbox, &rel, true, hunk)?;
     let output = run_git_with_stdin(
         sandbox,
         &["apply", "--cached", "-R", "--whitespace=nowarn", "-"],
         patch.as_bytes(),
     )?;
-    check_git_success(
-        &output,
-        &format!("git apply --cached -R (hunk {hunk_index} of {rel})"),
-    )?;
+    check_git_success(&output, &format!("git apply --cached -R (hunk of {rel})"))?;
     git_status(sandbox)
 }
 
@@ -643,20 +638,17 @@ pub fn git_unstage_hunk(
 pub fn git_revert_hunk(
     sandbox: &WorkspaceSandbox,
     path: &str,
-    hunk_index: usize,
+    hunk: &ShownHunk,
 ) -> Result<GitStatusSnapshot, CodingError> {
     ensure_git_repo(sandbox)?;
     let rel = normalize_sandbox_git_path(sandbox, path)?;
-    let patch = extract_file_hunk_patch(sandbox, &rel, false, hunk_index)?;
+    let patch = extract_file_hunk_patch(sandbox, &rel, false, hunk)?;
     let output = run_git_with_stdin(
         sandbox,
         &["apply", "-R", "--whitespace=nowarn", "-"],
         patch.as_bytes(),
     )?;
-    check_git_success(
-        &output,
-        &format!("git apply -R (hunk {hunk_index} of {rel})"),
-    )?;
+    check_git_success(&output, &format!("git apply -R (hunk of {rel})"))?;
     git_status(sandbox)
 }
 
@@ -1294,7 +1286,7 @@ pub fn git_stash_list(sandbox: &WorkspaceSandbox) -> Result<Vec<GitStashEntry>, 
     }
     let output = run_git_bounded(
         sandbox,
-        &["stash", "list", "--format=%gd%x09%s"],
+        &["stash", "list", "--format=%gd%x09%H%x09%s"],
         DEFAULT_MAX_GIT_OUTPUT_BYTES,
     )?;
     check_git_success(&output, "git stash list")?;
@@ -1305,7 +1297,8 @@ pub fn git_stash_list(sandbox: &WorkspaceSandbox) -> Result<Vec<GitStashEntry>, 
         if line.is_empty() {
             continue;
         }
-        let (reference, raw_msg) = line.split_once('\t').unwrap_or((line, ""));
+        let (reference, rest) = line.split_once('\t').unwrap_or((line, ""));
+        let (commit, raw_msg) = rest.split_once('\t').unwrap_or((rest, ""));
         let index = reference
             .strip_prefix("stash@{")
             .and_then(|s| s.strip_suffix('}'))
@@ -1325,6 +1318,7 @@ pub fn git_stash_list(sandbox: &WorkspaceSandbox) -> Result<Vec<GitStashEntry>, 
         };
         entries.push(GitStashEntry {
             index,
+            commit: commit.to_owned(),
             reference: reference.to_owned(),
             branch,
             message,
@@ -1679,7 +1673,7 @@ fn extract_file_hunk_patch(
     sandbox: &WorkspaceSandbox,
     rel_path: &str,
     staged: bool,
-    hunk_index: usize,
+    hunk: &ShownHunk,
 ) -> Result<String, CodingError> {
     let args: Vec<&str> = if staged {
         vec![
@@ -1701,13 +1695,15 @@ fn extract_file_hunk_patch(
         });
     }
     let raw = String::from_utf8_lossy(&diff_out.stdout);
-    extract_single_hunk_patch_from_raw(&raw, hunk_index).ok_or_else(|| CodingError::InvalidPatch {
-        path: rel_path.to_owned(),
-        reason: format!(
-            "hunk index {hunk_index} not found in {} diff for `{rel_path}`",
-            if staged { "staged" } else { "unstaged" }
-        ),
-    })
+    parse_unified_diff(&raw)
+        .first()
+        .and_then(|file| {
+            file.hunks
+                .iter()
+                .position(|candidate| hunk.matches(candidate, staged))
+        })
+        .and_then(|index| extract_single_hunk_patch_from_raw(&raw, index))
+        .ok_or(CodingError::HunkChanged)
 }
 
 fn ensure_git_repo(sandbox: &WorkspaceSandbox) -> Result<(), CodingError> {
@@ -1783,6 +1779,8 @@ where
         .current_dir(sandbox.root())
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Reads must not take `index.lock` from a write running next to them.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdout(Stdio::piped())

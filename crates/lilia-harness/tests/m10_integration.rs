@@ -1,3 +1,5 @@
+mod support;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -273,7 +275,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -494,7 +496,7 @@ fn m10_memory_auto_extraction_crud_and_context_provider_injection() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -602,7 +604,7 @@ fn m10_automation_crud_toggle_run_now_and_tick_due_persists_workflow_runs() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -681,7 +683,7 @@ fn m10_legacy_import_custom_profiles_and_creator_live_reload_profile_sync() {
     let before_bytes = std::fs::read(&legacy_db_path).expect("read legacy bytes");
 
     let mut runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Creator,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -830,7 +832,7 @@ fn legacy_import_populates_memories_automations_and_hydrates_task_messages() {
     .expect("seed legacy db");
     drop(conn);
 
-    let runtime = LiliaHarnessRuntime::open(LiliaDataPaths::from_home(&home), LiliaMode::Standard)
+    let runtime = LiliaHarnessRuntime::open(support::writer(&home), LiliaMode::Standard)
         .expect("open runtime");
     let report = runtime
         .execute_legacy_import(&legacy_db)
@@ -1102,7 +1104,7 @@ return results;
     }
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        paths,
+        support::writer(paths.home()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.path().to_path_buf()),

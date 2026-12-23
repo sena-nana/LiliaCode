@@ -1041,7 +1041,7 @@ impl LiliaDesktopApp {
             && let Some(session) = self.windows.get(&window_id)
             && session.store.shell().active_project_id().get_untracked() != pid
         {
-            session.store.shell().active_project_id().set(pid);
+            self.show_project(session.store, &pid);
         }
         self.select_task(window_id, cx, trimmed)?;
         self.select_tab(window_id, cx, crate::store::WorkbenchTab::Conversation)?;

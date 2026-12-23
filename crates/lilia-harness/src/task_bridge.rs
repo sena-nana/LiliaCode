@@ -90,6 +90,40 @@ pub enum TaskAccessState {
     ReadOnly(TaskReadOnlyReason),
 }
 
+pub(crate) fn create_project_in(
+    store: &dyn ProductRepository,
+    name: &str,
+    workspace_path: Option<&str>,
+) -> Result<Project, HarnessError> {
+    let project_id = ProjectId::new(format!("proj-{}", Uuid::new_v4()))?;
+    let mut project = Project::new(project_id, name)?;
+    project.workspace_path = workspace_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(store.create_project(project)?)
+}
+
+pub(crate) fn create_task_in(
+    store: &dyn ProductRepository,
+    project_id: Option<&ProjectId>,
+    title: &str,
+) -> Result<ProductTask, HarnessError> {
+    let resolved_project_id = match project_id {
+        Some(pid) => {
+            let _ = store.get_project(pid)?;
+            pid.clone()
+        }
+        None => store.ensure_default_workspace_project(None)?.id,
+    };
+    let task_id = TaskId::new(format!("task-{}", Uuid::new_v4()))?;
+    let mut task = ProductTask::new(task_id, resolved_project_id, title)?;
+    let now = now_unix_ms();
+    task.created_at = now;
+    task.updated_at = now;
+    Ok(store.create_task(task)?)
+}
+
 pub struct LiliaTaskBridge<'a> {
     product_store: &'a dyn ProductRepository,
     engine: &'a LiliaAgentEngine,
@@ -389,13 +423,7 @@ impl<'a> LiliaTaskBridge<'a> {
         name: &str,
         workspace_path: Option<&str>,
     ) -> Result<Project, HarnessError> {
-        let project_id = ProjectId::new(format!("proj-{}", Uuid::new_v4()))?;
-        let mut project = Project::new(project_id, name)?;
-        project.workspace_path = workspace_path
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        Ok(self.product_store.create_project(project)?)
+        create_project_in(self.product_store, name, workspace_path)
     }
 
     pub fn list_projects(&self) -> Result<Vec<Project>, HarnessError> {
@@ -407,23 +435,7 @@ impl<'a> LiliaTaskBridge<'a> {
         project_id: Option<&ProjectId>,
         title: &str,
     ) -> Result<ProductTask, HarnessError> {
-        let resolved_project_id = match project_id {
-            Some(pid) => {
-                let _ = self.product_store.get_project(pid)?;
-                pid.clone()
-            }
-            None => {
-                self.product_store
-                    .ensure_default_workspace_project(None)?
-                    .id
-            }
-        };
-        let task_id = TaskId::new(format!("task-{}", Uuid::new_v4()))?;
-        let mut task = ProductTask::new(task_id, resolved_project_id, title)?;
-        let now = now_unix_ms();
-        task.created_at = now;
-        task.updated_at = now;
-        Ok(self.product_store.create_task(task)?)
+        create_task_in(self.product_store, project_id, title)
     }
 
     pub fn list_tasks(&self) -> Result<Vec<ProductTask>, HarnessError> {

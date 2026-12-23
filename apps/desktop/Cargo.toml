@@ -40,6 +40,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+keyring-core = { workspace = true }
 nana-ui-devtools = { workspace = true }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }

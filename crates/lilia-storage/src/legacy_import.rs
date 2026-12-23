@@ -1534,6 +1534,7 @@ fn now_iso_timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{HomeWriter, LiliaDataPaths, WriterRole};
     use std::fs;
     use tempfile::tempdir;
 
@@ -1614,7 +1615,6 @@ mod tests {
     fn preview_and_execute_legacy_import_is_idempotent_records_audit_and_leaves_source_untouched() {
         let dir = tempdir().expect("tempdir");
         let legacy_path = dir.path().join("lilia.db");
-        let product_path = dir.path().join("product.db");
         create_realistic_legacy_db(&legacy_path);
 
         let before_bytes = fs::read(&legacy_path).expect("read legacy bytes before");
@@ -1635,7 +1635,12 @@ mod tests {
         assert!(preview.detected_tables.contains(&"automations".to_owned()));
 
         // 2. First explicit execution
-        let store = SqliteProductStore::open(&product_path).expect("open product store");
+        let writer = HomeWriter::acquire(
+            &LiliaDataPaths::from_home(dir.path().join("home")),
+            WriterRole::Desktop,
+        )
+        .expect("writer");
+        let store = SqliteProductStore::open(&writer).expect("open product store");
         let first = execute_legacy_import(&store, &legacy_path).expect("first execute");
         assert_eq!(first.status, "completed");
         assert_eq!(first.imported.projects, 1);

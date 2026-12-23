@@ -7,6 +7,8 @@ pub mod context_cache;
 pub mod domain_views;
 pub mod engine;
 mod gemini;
+mod home_editor;
+mod home_reader;
 pub mod memory_service;
 mod command_isolation;
 pub mod eval;
@@ -93,8 +95,8 @@ pub use lilia_plugin_coding::{
     GitDetailedStatusSnapshot, GitDiffResult, GitLogEntry, GitRemoteBranchInfo, GitStashEntry,
     GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspCompletionItem,
     LspDiagnostic, LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition,
-    LspRange, LspServerConfig, SymbolEntry, SymbolKind, WorktreeInfo, extract_file_outline,
-    git_show_commit,
+    LspRange, LspServerConfig, SymbolEntry, SymbolKind, ShownHunk, WorktreeInfo,
+    extract_file_outline, git_show_commit,
 };
 pub use lilia_plugin_creator::{
     CreatorPluginRuntime, LoadedPluginSnapshot, PluginDeleteReceipt, PluginReloadReceipt,
@@ -209,13 +211,12 @@ pub use provider_config::{
     resolve_provider_credential, save_provider_profile, set_default_provider_profile,
     store_provider_secret, store_provider_secret_with_rotation, test_provider_connection,
 };
-pub use remote_bridge::{
-    AttachedServiceInfo, HarnessRemoteCommandHandler, RemoteBridgeServer,
-    detect_running_lilia_service,
-};
+pub use home_editor::LiliaHomeEditor;
+pub use home_reader::{LiliaHomeReader, LiliaHomeStatus};
+pub use remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer};
 pub use runtime::{
     HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaHarnessStatus, LiliaTurnExecutor,
-    UserPluginLoadDiagnostic,
+    UserPluginLoadDiagnostic, ensure_home_schema_supported,
 };
 pub use session_store::SqliteSessionPersistence;
 pub use subagent::{

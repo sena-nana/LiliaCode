@@ -1,3 +1,5 @@
+mod support;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -9,7 +11,6 @@ use lilia_harness::{
     LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaProviderConfig, PtcExecutionResult,
     ScaffoldPluginRequest,
 };
-use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
 use mutsuki_agent_contracts::{
     AgentEvent, AgentMessage, AgentRunRequest, AgentRunStatus, CredentialRef, PermissionDecision,
@@ -269,7 +270,7 @@ fn m4_code_mode_runs_ptc_parallel_filter_project_and_rejects_unapproved_or_recur
     ]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),
@@ -423,7 +424,7 @@ fn m4_creator_mode_inspects_scaffolds_validates_and_reloads_scopes_with_approval
     ]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Creator,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),
@@ -609,7 +610,7 @@ fn m4_standard_and_minimal_modes_exclude_ptc_and_creator_tools() {
     std::fs::create_dir_all(&workspace).expect("create workspace");
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(workspace),

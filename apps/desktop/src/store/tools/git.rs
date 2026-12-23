@@ -4,6 +4,7 @@ use nana_ui::runtime::view::Store;
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct GitStashEntryRow {
     pub index: usize,
+    pub commit: String,
     pub reference: String,
     pub branch: String,
     pub message: String,
@@ -392,6 +393,7 @@ pub struct GitStore {
     pub git_worktree_force_remove: bool,
     pub pending_git_confirm_kind: String,
     pub pending_git_confirm_target: String,
+    pub pending_git_confirm_commit: String,
     pub diff_commit_expanded: bool,
 }
 
@@ -439,6 +441,7 @@ impl GitStore {
             git_worktree_force_remove: false,
             pending_git_confirm_kind: String::new(),
             pending_git_confirm_target: String::new(),
+            pending_git_confirm_commit: String::new(),
             diff_commit_expanded: false,
         }
     }

@@ -4,7 +4,7 @@ use lilia_contracts::{
     AgentSessionBinding, AgentSessionRef, BindingId, ProductRevision, ProductTask, Project,
     ProjectId, TaskId,
 };
-use lilia_harness::{LiliaHarnessRuntime, LiliaMode, SqliteSessionPersistence};
+use lilia_harness::{LiliaHarnessRuntime, LiliaMode};
 use lilia_storage::ProductRepository as _;
 use serde_json::json;
 
@@ -146,7 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(runtime);
 
     let reopened = LiliaHarnessRuntime::open_in_dir(&args.home, LiliaMode::Standard)?;
-    let sessions_db = SqliteSessionPersistence::open_under_home(reopened.paths())?;
+    let sessions_db = reopened.engine().persistence();
     let trajectory = reopened.task_trajectory(&task_id)?;
     if trajectory.total_events != args.events {
         return Err(format!(

@@ -36,6 +36,52 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
+/// A hunk as it was shown to the user, used to find the same change again after the diff moved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownHunk {
+    pub header: String,
+    /// Lines with their diff prefix. A long hunk may list only its first lines.
+    pub lines: Vec<String>,
+}
+
+impl ShownHunk {
+    /// Whether `lines` covers the whole hunk.
+    pub fn is_whole(&self) -> bool {
+        let count = |skip: char| {
+            self.lines
+                .iter()
+                .filter(|line| !line.starts_with(skip))
+                .count()
+        };
+        parse_hunk_header(&self.header).is_some_and(|(_, old_lines, _, new_lines)| {
+            count('+') == old_lines && count('-') == new_lines
+        })
+    }
+
+    /// Compares position on the side that stays fixed while other hunks are staged or unstaged:
+    /// the working tree for unstaged changes, `HEAD` for staged ones.
+    pub(crate) fn matches(&self, hunk: &DiffHunk, staged: bool) -> bool {
+        let Some((old_start, old_lines, new_start, new_lines)) = parse_hunk_header(&self.header)
+        else {
+            return false;
+        };
+        let same_place = if staged {
+            old_start == hunk.old_start
+        } else {
+            new_start == hunk.new_start
+        };
+        same_place
+            && old_lines == hunk.old_lines
+            && new_lines == hunk.new_lines
+            && self.lines.len() <= hunk.lines.len()
+            && self
+                .lines
+                .iter()
+                .zip(&hunk.lines)
+                .all(|(shown, line)| shown.strip_prefix(line.prefix()) == Some(line.as_str()))
+    }
+}
+
 /// Structured unified diff for a single file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffFile {

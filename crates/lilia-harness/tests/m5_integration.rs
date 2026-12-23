@@ -1,3 +1,5 @@
+mod support;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -11,7 +13,6 @@ use lilia_harness::{
     LiliaProviderConfig, LiliaProviderProfile, PROTOCOL_VERSION, PairDeviceInput, ProjectId,
     RemoteDispatchEnvelope, TaskId, is_opaque_browser_resource_ref, redact_url,
 };
-use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
 use mutsuki_agent_contracts::{
     AgentEvent, AgentMessage, AgentRunRequest, AgentRunStatus, CredentialRef, PermissionDecision,
@@ -236,7 +237,7 @@ fn m5_minimal_omits_browser_while_standard_code_and_creator_mount_browser_plugin
     let minimal_ws = temp.path().join("minimal-ws");
     std::fs::create_dir_all(&minimal_ws).expect("create minimal ws");
     let mut minimal_rt = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&minimal_home),
+        support::writer(&minimal_home),
         LiliaMode::Minimal,
         LiliaHarnessOptions {
             workspace_root: Some(minimal_ws),
@@ -290,7 +291,7 @@ fn m5_minimal_omits_browser_while_standard_code_and_creator_mount_browser_plugin
         let ws = temp.path().join(format!("{}-ws", mode.as_str()));
         std::fs::create_dir_all(&ws).expect("create ws");
         let rt = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(&home),
+            support::writer(&home),
             mode,
             LiliaHarnessOptions {
                 workspace_root: Some(ws),
@@ -383,7 +384,7 @@ fn m5_production_default_browser_backend_fails_loud_without_fake_pages() {
     // without fabricating pages. (Production default uses BrowserSessionManager::native_or_unavailable.)
     // Also intentionally omit workspace_root so lilia.context.browser is the primary context provider binding!
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![openai_provider(endpoint)],
@@ -567,7 +568,7 @@ fn m5_browser_observe_navigate_takeover_resume_and_screenshot_materialization() 
     ]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(workspace),
@@ -723,6 +724,7 @@ fn m5_browser_observe_navigate_takeover_resume_and_screenshot_materialization() 
 
 #[test]
 fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
+    support::use_in_memory_credentials();
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path().join("home");
     let workspace = temp.path().join("workspace");
@@ -757,7 +759,7 @@ fn m5_remote_control_lifecycle_and_http_bridge_end_to_end() {
     ]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),

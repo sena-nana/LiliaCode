@@ -1,4 +1,4 @@
-use lilia_harness::{AgentMessage, LiliaHarnessRuntime, LiliaMode, LiliaTrajectoryView, TaskId};
+use lilia_harness::{AgentMessage, LiliaMode, LiliaTrajectoryView, TaskId};
 use nana_ui::NanaTextShaper;
 use nana_ui::runtime::host::RuntimeDocument;
 use nana_ui::runtime::view::{StoreList, StorePath};
@@ -17,7 +17,7 @@ use crate::store::{
 };
 use crate::view::mount_workbench_view;
 
-use super::{populated_sample_store, run_git};
+use super::{populated_sample_store, reopen_runtime, run_git};
 
 #[test]
 fn reactive_workbench_mounts_and_updates_store_cleanly() {
@@ -84,7 +84,7 @@ fn reactive_workbench_mounts_and_updates_store_cleanly() {
 #[test]
 fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1002).expect("valid document id");
@@ -184,8 +184,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
 
     drop(app);
 
-    let reopened_runtime =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let reopened_runtime = reopen_runtime(home.path(), LiliaMode::Standard);
     let mut reopened_app = LiliaDesktopApp::from_harness(reopened_runtime).expect("recreate");
     let doc2_id = DocumentId::new(1003).expect("valid document id");
     let mut document2 = RuntimeDocument::new(doc2_id);
@@ -298,7 +297,7 @@ fn desktop_app_persists_projects_tasks_and_syncs_trajectory_across_reopen() {
 #[test]
 fn prompt_submission_with_missing_provider_fails_cleanly_without_corrupting_timeline() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1004).expect("valid document id");
@@ -451,7 +450,7 @@ fn desktop_tabs_refresh_diff_against_real_git_repo() {
     .expect("modify lib.rs");
     std::fs::write(workspace.path().join("extra.txt"), "untracked\n").expect("write extra");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let project = runtime
         .create_project(
             "GitWorkspace",
@@ -559,7 +558,7 @@ fn desktop_tabs_refresh_diff_against_real_git_repo() {
 #[test]
 fn desktop_save_provider_profile_writes_non_secret_providers_json() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1021).expect("valid document id");
@@ -677,7 +676,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
     use lilia_storage::ProductRepository as _;
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let project = runtime.create_project("DomainRepo", None).expect("project");
     let task = runtime
         .create_task(Some(&project.id), "Inspect domain and subagents")
@@ -790,7 +789,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
 #[test]
 fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Creator).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Creator).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1040).expect("valid document id");
@@ -1035,7 +1034,7 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
     };
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1060).expect("valid document id");
@@ -1233,8 +1232,7 @@ fn desktop_browser_and_remote_controls_sync_and_persist_across_reopen() {
 
     // Reopen $LILIA_HOME cleanly and verify persistence, then revoke via desktop UI.
     drop(app);
-    let reopened_runtime =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let reopened_runtime = reopen_runtime(home.path(), LiliaMode::Standard);
     let mut reopened_app = LiliaDesktopApp::from_harness(reopened_runtime).expect("recreate");
     let doc2_id = DocumentId::new(1061).expect("doc2 id");
     let mut document2 = RuntimeDocument::new(doc2_id);
@@ -1350,7 +1348,7 @@ fn target_ids_match_functional_paths() {
 fn inspector_toggle_resize_and_theme_persist_cleanly() {
     let home = tempfile::tempdir().expect("temp home");
     std::fs::write(home.path().join("appearance.theme"), "light").expect("seed theme");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     assert_eq!(app.appearance(), ThemeAppearance::Light);
 
@@ -1484,7 +1482,7 @@ fn agent_debug_v2_handles_commands_and_rejects_missing_targets() {
     use std::sync::mpsc;
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1101).expect("valid document id");
@@ -1828,7 +1826,7 @@ fn performance_fixture_v2_seeds_and_loads_persisted_events() {
     use lilia_storage::ProductRepository as _;
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
 
     let project_id = ProjectId::new("v2-perf-project").expect("proj id");
     runtime
@@ -1904,8 +1902,7 @@ fn performance_fixture_v2_seeds_and_loads_persisted_events() {
 
     drop(runtime);
 
-    let reopened =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let reopened = reopen_runtime(home.path(), LiliaMode::Standard);
     let trajectory = reopened.task_trajectory(&task_id).expect("trajectory");
     assert_eq!(trajectory.total_events, event_count);
 
@@ -2027,7 +2024,7 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
     use lilia_storage::ProductRepository as _;
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
 
     let project_id = ProjectId::new("proj-tl").expect("proj id");
     runtime
@@ -2175,7 +2172,7 @@ fn desktop_app_handles_timeline_expand_quote_and_copy_messages() {
 #[test]
 fn activity_panel_drill_down_back_and_width_behavior() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1140).expect("valid document id");
@@ -2269,7 +2266,7 @@ fn activity_panel_drill_down_back_and_width_behavior() {
 #[test]
 fn right_workbench_supports_single_panel_toggle_switch_and_close() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1140).expect("valid document id");
@@ -2370,7 +2367,7 @@ fn right_workbench_supports_single_panel_toggle_switch_and_close() {
 #[test]
 fn blocking_interaction_disables_composer_send_until_resolved() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1143).expect("valid document id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -2448,7 +2445,7 @@ fn timeline_inspect_routes_artifact_steps_to_activity_detail() {
     use crate::timeline::{StepKind, TimelineEntryRow, TimelineTone};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1141).expect("valid document id");
@@ -2541,7 +2538,7 @@ fn timeline_inspect_routes_artifact_steps_to_activity_detail() {
 #[test]
 fn settings_extensions_renders_as_full_center_page_hiding_inspector() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1142).expect("valid document id");
@@ -2601,7 +2598,7 @@ fn whole_app_project_tree_folder_open_and_task_creation() {
     run_git(workspace.path(), &["add", "."]);
     run_git(workspace.path(), &["commit", "-m", "init cargo project"]);
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1160).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -2737,7 +2734,7 @@ fn whole_app_settings_sections_and_provider_presets() {
     use crate::view::compute_breadcrumb_items;
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1161).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -2901,7 +2898,7 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
     )
     .expect("write .git/HEAD");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1162).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -3048,7 +3045,7 @@ fn whole_app_workspace_files_explorer_and_diff_split_toggle() {
 fn whole_app_toast_notification_and_dismiss() {
     let home = tempfile::tempdir().expect("temp home");
     let workspace = tempfile::tempdir().expect("temp workspace");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1163).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -3146,7 +3143,7 @@ fn desktop_provider_editor_enables_fetched_models_as_multi_select() {
     use crate::messages::SettingsMsg;
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1211).expect("valid doc id");
@@ -3299,8 +3296,9 @@ fn desktop_provider_editor_enables_fetched_models_as_multi_select() {
 
 #[test]
 fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
+    super::use_in_memory_credentials();
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1210).expect("valid doc id");
@@ -3446,11 +3444,16 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
         .expect("commit project rename");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let projects = session.store.shell().projects().get_untracked();
-        let renamed = projects.iter().find(|project| project.id == project_id);
-        assert_eq!(
-            renamed.map(|project| project.name.as_str()),
-            Some("Renamed Desktop Project")
+        assert!(
+            session
+                .store
+                .shell()
+                .projects()
+                .get_untracked()
+                .iter()
+                .any(
+                    |project| project.id == project_id && project.name == "Renamed Desktop Project"
+                )
         );
     }
 
@@ -3778,7 +3781,7 @@ fn stage1_ask_user_option_toggle_preserves_text_input_focus_and_value() {
     use nana_ui::runtime::{Chip, TextInput};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1083).expect("valid document id");
@@ -4803,7 +4806,7 @@ fn stage3_command_palette_shortcuts_filter_execute_escape_and_confirm_coordinati
     use nana_ui_platform::{InputModifiers, KeyInput, KeyState, LogicalKey, PhysicalKey};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1901).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -5086,7 +5089,7 @@ fn stage3_browser_cleanup_and_localized_copy() {
     use nana_ui::runtime::{EmptyState, TextInput};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let project = runtime
         .create_project("Unbound", None)
         .expect("create unbound project");
@@ -5243,7 +5246,7 @@ fn stage_a_textarea_completions_and_accepted_event() {
     };
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1501).expect("valid document id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -5451,7 +5454,7 @@ fn stage_a_diff_view_hunk_only_unified_and_split() {
     std::fs::write(workspace.path().join("src/lib.rs"), "let unstaged = 3;\n")
         .expect("write unstaged");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1502).expect("valid document id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -5551,7 +5554,7 @@ fn stage_a_settings_page_and_appearance_section_persistence() {
     use nana_ui::settings::AppearanceEvent;
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1503).expect("valid document id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -5650,8 +5653,8 @@ fn stage_a_settings_page_and_appearance_section_persistence() {
     assert!(home.path().join("appearance-settings.json").exists());
     assert!(home.path().join("workspace-layout.json").exists());
 
-    let reopened =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    drop(app);
+    let reopened = reopen_runtime(home.path(), LiliaMode::Standard);
     let mut app2 = LiliaDesktopApp::from_harness(reopened).expect("create second app");
     let doc_id2 = DocumentId::new(1504).expect("valid doc id 2");
     let mut document2 = RuntimeDocument::new(doc_id2);
@@ -5674,7 +5677,7 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
     use nana_ui::runtime::{Entity, FindReplaceBar, FindReplaceEvent, TextArea};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1505).expect("valid document id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -5843,7 +5846,7 @@ fn stage_a_files_find_replace_bar_search_and_replace() {
 #[test]
 fn stage_a_agent_debug_mounted_targets_and_ui_input_generalization() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1506).expect("valid document id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -6042,7 +6045,7 @@ fn b3_terminal_grid_snapshot_delta_and_wakeup_preserve_modes_and_sgr() {
 #[test]
 fn b3_browser_host_texture_lru_and_image_viewer_preview_open_close() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(1901).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -6205,7 +6208,7 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
 
     // 2) AgentDebug typed lilia-contracts roundtrip
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(1902).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -6270,7 +6273,7 @@ fn ctrl_v_plain_text_does_not_intercept_or_show_empty_clipboard_toast() {
     use std::borrow::Cow;
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1901).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -6322,7 +6325,7 @@ fn ctrl_v_plain_text_does_not_intercept_or_show_empty_clipboard_toast() {
 #[test]
 fn per_task_draft_isolation_and_cancel_edit_restore_draft() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let project = runtime.create_project("DraftProj", None).expect("project");
     let task_a = runtime
         .create_task(Some(&project.id), "Task A")
@@ -6507,7 +6510,7 @@ fn escape_and_stop_generation_do_not_cancel_background_task() {
     use std::borrow::Cow;
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let project = runtime
         .create_project("MultiTaskProj", None)
         .expect("project");
@@ -6698,7 +6701,7 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
     let proj_dir = tempfile::tempdir().expect("temp project");
     std::fs::write(proj_dir.path().join("README.md"), "# Hello\n").expect("write readme");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(1904).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -6801,8 +6804,7 @@ fn cli_launch_request_project_and_new_task_binds_and_workspace_state_persists() 
         .expect("resize inspector");
     drop(app);
 
-    let runtime2 =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let runtime2 = reopen_runtime(home.path(), LiliaMode::Standard);
     let mut app2 = LiliaDesktopApp::from_harness(runtime2).expect("app2");
     let doc_id2 = DocumentId::new(1905).expect("doc id 2");
     let mut document2 = RuntimeDocument::new(doc_id2);
@@ -6853,7 +6855,7 @@ fn markdown_link_lightbox_and_stale_task_selection_guard() {
     let proj_dir = tempfile::tempdir().expect("temp project");
     std::fs::write(proj_dir.path().join("lib.rs"), "pub fn demo() {}\n").expect("write lib.rs");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let project = runtime
         .create_project("LinkProj", Some(&proj_dir.path().display().to_string()))
         .expect("project");
@@ -7068,7 +7070,7 @@ fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
     });
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let profile = lilia_harness::LiliaProviderProfile {
         id: String::from("mock-openai"),
         label: String::from("Mock OpenAI"),
@@ -7449,7 +7451,7 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
     // 2) End-to-end confirm dialog & real workspace checkpoint restore via LiliaDesktopApp.
     let home = tempfile::tempdir().expect("temp home");
     let workspace = tempfile::tempdir().expect("temp workspace");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let project = runtime
         .create_project(
             "CheckpointProj",
@@ -7633,7 +7635,7 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
 
     // 2) Full persistence through workspace-layout.json across restart.
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let project = runtime.create_project("OrgProj", None).expect("project");
     let task_1 = runtime
         .create_task(Some(&project.id), "Pinned Task")
@@ -7678,8 +7680,8 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
     .expect("toggle close_to_tray on");
 
     // Reopen from disk and verify all P2 sidebar & tray preferences survive.
-    let reopened_runtime =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    drop(app);
+    let reopened_runtime = reopen_runtime(home.path(), LiliaMode::Standard);
     let mut reopened_app = LiliaDesktopApp::from_harness(reopened_runtime).expect("reopen app");
     let doc_id2 = DocumentId::new(2104).expect("doc id 2");
     let mut document2 = RuntimeDocument::new(doc_id2);
@@ -7708,7 +7710,7 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
 #[test]
 fn p2_command_palette_quick_jump_projects_tasks_models_and_profiles() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let proj_a = runtime.create_project("AlphaRepo", None).expect("proj a");
     let proj_b = runtime.create_project("BetaRepo", None).expect("proj b");
     let task_a = runtime
@@ -7888,7 +7890,7 @@ fn p2_status_bar_branch_click_opens_diff_panel() {
     run_git(repo.path(), &["add", "."]);
     run_git(repo.path(), &["commit", "-m", "init"]);
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let _project = runtime
         .create_project("GitRepo", Some(&repo.path().display().to_string()))
         .expect("project");
@@ -7943,7 +7945,7 @@ fn p2_close_to_tray_hides_with_one_time_toast_and_confirm_when_disabled() {
     use nana_ui_platform::host::WindowCommand;
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(2107).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -8266,7 +8268,7 @@ fn us06_browser_host_surface_mapping_coalescing_and_offline_routing() {
 
     // 3) Mounted HostSurface viewport size tracking & offline message routing safety
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(2108).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -8412,7 +8414,7 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
     use crate::messages::{ConversationMsg, DesktopMessage};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(2109).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -8527,11 +8529,11 @@ fn us04_non_fatal_approval_denial_streams_resumed_turn_without_cancel_toast() {
 fn multi_session_parallel_streams_and_unread_badges_isolate_and_clear_on_select() {
     use crate::messages::{ConversationMsg, DesktopMessage};
     use crate::store::{LiveTaskStreamState, WorkbenchStoreStoreFields};
-    use lilia_harness::{LiliaHarnessRuntime, LiliaMode};
+    use lilia_harness::LiliaMode;
     use nana_ui::runtime::{DocumentId, RuntimeDocument};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let proj = runtime.create_project("proj", None).expect("project");
     let task_a = runtime
         .create_task(Some(&proj.id), "Task A")
@@ -8732,7 +8734,7 @@ fn conversation_search_and_four_tier_permission_mode_work_cleanly() {
 #[test]
 fn wave2_cold_start_guard_and_unscoped_new_task_behavior() {
     let home = tempfile::tempdir().expect("tempdir");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(8101).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -8835,8 +8837,7 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
     let orphan_file = att_dir.join("orphan-temp.txt");
 
     let task_id = {
-        let runtime =
-            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+        let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
         let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
         let doc_id = DocumentId::new(8102).expect("doc id");
         let mut document = RuntimeDocument::new(doc_id);
@@ -8898,8 +8899,7 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
     assert!(drafts_path.is_file(), "drafts.json must be persisted");
 
     // Reopening cleans up orphan_file (not referenced by drafts/queue) while keeping kept_file and restoring draft+queue.
-    let runtime2 =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let runtime2 = reopen_runtime(home.path(), LiliaMode::Standard);
     let mut app2 = LiliaDesktopApp::from_harness(runtime2).expect("app2");
     app2.wait_for_attachment_cleanup();
     let doc2_id = DocumentId::new(8103).expect("doc2 id");
@@ -8945,7 +8945,7 @@ fn wave2_drafts_and_queued_prompts_persist_and_cleanup_orphaned_attachments() {
 #[test]
 fn wave2_queued_prompt_executes_slash_command_on_dequeue() {
     let home = tempfile::tempdir().expect("tempdir");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(8104).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -9084,7 +9084,7 @@ fn wave2_approval_denial_reason_scoped_rule_and_diff_parsing() {
 #[test]
 fn wave2_streaming_delta_coalescing_batches_tokens_within_frame_budget() {
     let home = tempfile::tempdir().expect("tempdir");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(8105).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -9168,8 +9168,7 @@ fn wave2_task_pin_archive_move_project_and_project_pin_archive_persist() {
     std::fs::create_dir_all(&proj_b_dir).expect("mkdir b");
 
     let (proj_a_id, proj_b_id, pinned_task_id, archived_task_id) = {
-        let runtime =
-            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+        let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
         let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
         let doc_id = DocumentId::new(8106).expect("doc id");
         let mut document = RuntimeDocument::new(doc_id);
@@ -9237,8 +9236,7 @@ fn wave2_task_pin_archive_move_project_and_project_pin_archive_persist() {
         (pa, pb, tid_pinned, tid_archived)
     };
 
-    let runtime2 =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let runtime2 = reopen_runtime(home.path(), LiliaMode::Standard);
     let mut app2 = LiliaDesktopApp::from_harness(runtime2).expect("app2");
     let doc2_id = DocumentId::new(8107).expect("doc2 id");
     let mut document2 = RuntimeDocument::new(doc2_id);
@@ -9355,7 +9353,7 @@ fn wave2_cross_task_message_search_markdown_export_system_theme_and_prompt_histo
     });
 
     let home = tempfile::tempdir().expect("tempdir");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let profile = lilia_harness::LiliaProviderProfile {
         id: String::from("mock-wave2"),
         label: String::from("Mock Wave2"),
@@ -9559,7 +9557,7 @@ fn wave2_files_multi_tab_dirty_guards_and_project_stash_preservation() {
     std::fs::write(proj_a.path().join("b.rs"), "pub fn b() -> i32 { 2 }\n").expect("write b.rs");
     std::fs::write(proj_b.path().join("other.rs"), "pub fn other() {}\n").expect("write other.rs");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(2201).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -9815,7 +9813,7 @@ fn wave2_files_disk_conflict_detection_and_search_pagination_filters() {
     assert!(oversized.len() > WORKSPACE_SEARCH_MAX_FILE_BYTES);
     std::fs::write(workspace.path().join("huge.txt"), oversized).expect("write huge.txt");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(2202).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -10092,7 +10090,7 @@ fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
         .expect("run merge");
     assert!(!merge_out.status.success(), "expected merge conflict");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let _project = runtime
         .create_project("GitConflict", Some(&workspace.path().display().to_string()))
         .expect("create project");
@@ -10260,7 +10258,7 @@ fn wave2_right_terminal_dock_pty_links_and_browser_controls() {
     assert!(links[1].is_url);
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(2204).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -10516,8 +10514,7 @@ fn p0_1_attachment_created_via_prepare_file_attachment_survives_restart() {
     let stored_path;
     let orphan_path;
     {
-        let runtime =
-            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+        let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
         runtime
             .save_provider_profile_with_secret(
                 lilia_harness::LiliaProviderProfile {
@@ -10559,8 +10556,7 @@ fn p0_1_attachment_created_via_prepare_file_attachment_survives_restart() {
         std::fs::write(&orphan_path, "unreferenced").expect("write orphan");
     }
 
-    let runtime2 =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let runtime2 = reopen_runtime(home.path(), LiliaMode::Standard);
     let app2 = LiliaDesktopApp::from_harness(runtime2).expect("restart app");
     app2.wait_for_attachment_cleanup();
 
@@ -10595,7 +10591,7 @@ fn p1_1_mcp_edit_preserves_existing_dot_mcp_json_source_path() {
     )
     .expect("write .mcp.json");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(9101).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -10659,7 +10655,7 @@ fn p1_1_mcp_edit_preserves_existing_dot_mcp_json_source_path() {
 #[test]
 fn p1_2_artifact_browser_preview_writes_html_svg_and_keeps_modal_mermaid_only() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(9102).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -10748,7 +10744,7 @@ fn p1_2_artifact_browser_preview_writes_html_svg_and_keeps_modal_mermaid_only() 
 fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
     let (addr, server_handle) = spawn_openai_mock_server(vec![String::from("queued reply ok")]);
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(9104).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -10858,7 +10854,7 @@ fn p1_5_apply_launch_request_drains_all_queued_cli_prompts_sequentially() {
     let (addr, server_handle) =
         spawn_openai_mock_server(vec![String::from("reply one"), String::from("reply two")]);
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     runtime
         .save_provider_profile_with_secret(
             lilia_harness::LiliaProviderProfile {
@@ -10908,7 +10904,7 @@ fn p1_6_pty_open_detected_link_uses_one_based_coords_and_exits_settings() {
     std::fs::create_dir_all(workspace.path().join("src")).expect("mkdir src");
     std::fs::write(workspace.path().join("src/lib.rs"), "line1\nline2\nline3\n").expect("write");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(9106).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -10990,8 +10986,7 @@ fn p1_6_pty_open_detected_link_uses_one_based_coords_and_exits_settings() {
 fn p1_7_browser_allow_localhost_persists_across_restart() {
     let home = tempfile::tempdir().expect("temp home");
     {
-        let runtime =
-            LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+        let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
         let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
         let doc_id = DocumentId::new(9107).expect("doc id");
         let mut document = RuntimeDocument::new(doc_id);
@@ -11022,8 +11017,7 @@ fn p1_7_browser_allow_localhost_persists_across_restart() {
             .expect("persist prefs");
     }
 
-    let runtime2 =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let runtime2 = reopen_runtime(home.path(), LiliaMode::Standard);
     let app2 = LiliaDesktopApp::from_harness(runtime2).expect("restart app");
     assert!(app2.harness_read().browser_is_allow_localhost());
 }
@@ -11032,7 +11026,7 @@ fn p1_7_browser_allow_localhost_persists_across_restart() {
 fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
     let (addr, server_handle) = spawn_openai_mock_server(vec![String::from("ok")]);
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     runtime
         .save_provider_profile_with_secret(
             lilia_harness::LiliaProviderProfile {
@@ -11112,7 +11106,7 @@ fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
 #[test]
 fn p1_15_automation_edit_loads_and_clears_timezone() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(9115).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -11205,7 +11199,7 @@ fn p2_parse_unified_diff_rejects_plain_prose_bullets_and_select_task_exits_setti
     );
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let task = runtime.create_task(None, "Pending Task").expect("task");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(9200).expect("doc id");
@@ -11325,7 +11319,7 @@ fn wave1_parity_redesign_slash_commands_thinking_and_draft_preservation() {
 
     // Unsaved new-task draft is preserved across select_task and delete back to empty state
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(9201).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -11374,7 +11368,7 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
     use nana_ui::runtime::{Chip, Entity, SidebarRow, SidebarRowTone, Text};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let task = runtime.create_task(None, "Attention Task").expect("task");
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
@@ -11536,8 +11530,7 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
     assert_eq!(saved.sidebar_width_px, Some(290));
     drop(app);
 
-    let runtime2 =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let runtime2 = reopen_runtime(home.path(), LiliaMode::Standard);
     let mut app2 = LiliaDesktopApp::from_harness(runtime2).expect("app2");
     let doc_id2 = DocumentId::new(9203).expect("doc id2");
     let mut document2 = RuntimeDocument::new(doc_id2);
@@ -11577,7 +11570,7 @@ fn count_element_tag(
 #[test]
 fn batch1_zero_right_rail_and_frameless_conversation_on_startup() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(9301).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -11643,7 +11636,7 @@ fn batch1_dock_smart_split_stack_and_close_restores_conversation() {
     use nana_ui::runtime::{Dock, Tabs};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(9302).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -11770,7 +11763,7 @@ fn batch1_dock_smart_split_stack_and_close_restores_conversation() {
 #[test]
 fn batch1_empty_conversation_centered_and_transitions_to_bottom() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(9303).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -11852,7 +11845,7 @@ fn empty_canvas_shows_usage_overview() {
     use nana_ui::runtime::{CalendarHeatmap, Card, Progress, SegmentedOption, Text};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(9304).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -12295,7 +12288,7 @@ fn titlebar_mounts_visible_window_controls_without_overlap() {
 #[test]
 fn danger_error_toast_splits_code_and_wraps_long_message() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(9306).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -12386,7 +12379,7 @@ impl nana_ui::ApplicationState for CloseLifecycleTestApp {
         _context: &nana_ui::RuntimeProgramContext<Self::Message>,
     ) -> Result<Self, Self::Error> {
         let home = tempfile::tempdir().expect("isolated temp home");
-        let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard)?;
+        let runtime = super::open_runtime(home.path(), LiliaMode::Standard)?;
         let inner = LiliaDesktopApp::from_harness(runtime)?;
         Ok(Self { home, inner })
     }
@@ -12543,8 +12536,12 @@ fn closing_primary_window_via_runtime_application_persists_layout_and_drafts_wit
     );
 
     // Reopening from the same home must restore both layout preferences and the unsent draft.
-    let runtime2 =
-        LiliaHarnessRuntime::open_in_dir(&home_path, LiliaMode::Standard).expect("reopen");
+    let _home = std::mem::replace(
+        &mut rt.program_mut().state.home,
+        tempfile::tempdir().expect("spare home"),
+    );
+    drop(rt);
+    let runtime2 = reopen_runtime(&home_path, LiliaMode::Standard);
     let mut app2 = LiliaDesktopApp::from_harness(runtime2).expect("app2");
     let doc2_id = DocumentId::new(9801).expect("doc2 id");
     let mut document2 = RuntimeDocument::new(doc2_id);
@@ -13004,7 +13001,7 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
 #[test]
 fn settings_telemetry_syncs_prompt_assembly_and_toggles_preview() {
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1099).expect("valid document id");
@@ -13270,7 +13267,7 @@ fn footer_menus_have_no_hints_and_model_reasoning_slider_works() {
     );
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1901).expect("valid document id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -13471,7 +13468,7 @@ fn whole_app_workspace_tree_lazy_dir_expand_and_filter() {
     )
     .expect("write ignored_dir/secret.txt");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1199).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -13694,7 +13691,7 @@ fn desktop_provider_editor_saves_per_model_limits_and_migrates_provider_override
     use lilia_harness::{LiliaModelLimits, LiliaProviderProfile};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1213).expect("valid doc id");
@@ -13804,7 +13801,7 @@ fn desktop_inline_provider_editor_keeps_selection_and_discards_changes() {
     use crate::store::provider_draft_snapshot;
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
 
     let doc_id = DocumentId::new(1214).expect("valid doc id");
@@ -14108,7 +14105,7 @@ fn sidebar_context_menu_project_and_task_actions_and_workspace_settings() {
     std::fs::create_dir_all(&proj_a_dir).expect("mkdir a");
     std::fs::create_dir_all(&proj_b_dir).expect("mkdir b");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let proj_a = runtime
         .create_project("Alpha", Some(proj_a_dir.to_str().unwrap()))
         .expect("create proj a");
@@ -14593,7 +14590,7 @@ fn archive_task_skips_confirm_when_idle_confirms_when_running_and_supports_toast
     use crate::{DesktopMessage, PendingConfirmAction, ShellMsg};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let proj_dir = home.path().join("archive-proj");
     std::fs::create_dir_all(&proj_dir).expect("mkdir");
     let project = runtime
@@ -15108,7 +15105,7 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
     let ws = tempfile::tempdir().expect("temp ws");
     let ws_configured = tempfile::tempdir().expect("temp ws configured");
 
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     runtime
         .save_provider_profile_with_secret(
             lilia_harness::LiliaProviderProfile {
@@ -15297,8 +15294,7 @@ fn composer_permission_model_and_effort_persist_globally_across_tasks_and_restar
     drop(app);
 
     // 4. Reopening desktop app on the same LILIA_HOME preserves global model, permission, and effort.
-    let reopened_runtime =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("reopen");
+    let reopened_runtime = reopen_runtime(home.path(), LiliaMode::Standard);
     assert_eq!(
         reopened_runtime.global_lilia_permission_mode(),
         lilia_harness::LiliaPermissionMode::Bypass
@@ -15326,7 +15322,7 @@ fn diagram_lightbox_renders_diagram_view_and_handles_invalid_mermaid() {
     use nana_ui::runtime::{DiagramView, Text};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(9310).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -15407,7 +15403,7 @@ fn panel_toolbar_segmented_controls_use_compact_and_search_chips_expose_accessib
     use nana_ui::runtime::{Chip, Entity, SegmentedControl, SelectionChrome};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Code).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(9311).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -15526,7 +15522,7 @@ fn archived_conversation_displays_status_blocks_mutations_and_restores_on_unarch
     let home = tempfile::tempdir().expect("temp home");
     let proj_dir = home.path().join("archived-ui-proj");
     std::fs::create_dir_all(&proj_dir).expect("mkdir");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let project = runtime
         .create_project("Archived UI Proj", Some(proj_dir.to_str().unwrap()))
         .expect("project");
@@ -15926,7 +15922,7 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
     };
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(9401).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -16115,7 +16111,7 @@ fn panel_toggle_brings_a_covered_panel_forward_before_closing_it() {
     use crate::store::{WorkbenchTab, is_dock_pane_front_untracked, is_dock_pane_open_untracked};
 
     let home = tempfile::tempdir().expect("temp home");
-    let runtime = LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Standard).expect("open");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(9403).expect("doc id");
     let mut document = RuntimeDocument::new(doc_id);

@@ -635,7 +635,7 @@ pub enum CodingMsg {
     },
     GitCommitCompleted {
         project_id: String,
-        committed: bool,
+        message: String,
         toast_tone: &'static str,
         toast_msg: String,
         git: Result<Box<GitRefreshPayload>, String>,
@@ -1364,6 +1364,7 @@ pub enum DesktopMessage {
     Coding(CodingMsg),
     TerminalBrowser(TerminalBrowserMsg),
     Settings(SettingsMsg),
+    BackgroundTasksFinished,
     #[cfg(debug_assertions)]
     AgentDebug(crate::agent_debug::DebugRequestEnvelope),
 }

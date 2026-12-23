@@ -17,6 +17,7 @@ mod repository;
 mod runtime_state;
 mod sqlite;
 mod timeline;
+mod writer;
 
 pub use agentkit_registry::{
     AGENTKIT_HOOKS_DOCUMENT_FILE, AGENTKIT_MCP_REGISTRY_FILE, AGENTKIT_PLUGINS_REGISTRY_FILE,
@@ -34,7 +35,7 @@ pub use artifact_policy::{
     ARTIFACT_STATUS_INACCESSIBLE, ARTIFACT_STATUS_PINNED, ArtifactPolicyDecision,
     ArtifactRetentionPolicy, apply_retention_for_task, evaluate_artifact, pin_artifact_row,
 };
-pub use db::{Db, DbError, Migration};
+pub use db::{Db, DbError, Migration, open_owned_for_reading, open_read_only_connection};
 pub use legacy_import::{
     LegacyImportCounts, LegacyImportPreview, LegacyImportReport, LegacyImportedMessage,
     MigrationRunRecord, execute_legacy_import, list_legacy_messages_for_task, list_migration_runs,
@@ -44,10 +45,14 @@ pub use paths::{
     AGENT_RUNTIME_DB_FILE, LEGACY_DESKTOP_DB_FILE, LILIA_HOME_ENV, LiliaDataPaths, PRODUCT_DB_FILE,
     PRODUCT_PROJECTIONS_DB_FILE,
 };
-pub use product::{LegacySessionProvenance, PRODUCT_SCHEMA_VERSION, SqliteProductStore};
+pub use product::{
+    LegacySessionProvenance, PRODUCT_SCHEMA_VERSION, SqliteProductStore,
+    ensure_product_schema_supported,
+};
 pub use repository::{ProductRepository, ensure_expected_revision};
 pub use runtime_state::SqliteAgentRuntimeStateStore;
 pub use sqlite::SqliteTimelineProjectionStore;
+pub use writer::{HomeWriter, HomeWriterError, WriterHolder, WriterRole};
 pub use timeline::{
     InMemoryTimelineProjectionStore, ProjectionApplyResult, TimelineProjectionRepository,
 };

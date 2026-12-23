@@ -8,14 +8,16 @@ use std::path::{Path, PathBuf};
 
 use lilia_harness::{
     GitConflictSide, GitDiffResult, HarnessError, LiliaHarnessRuntime, Project, ProjectId,
-    SubagentNode, TaskId, WorkspaceSandbox, WorkspaceSearchOptions,
+    ShownHunk, SubagentNode, TaskId, WorkspaceSandbox, WorkspaceSearchOptions,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
-use crate::messages::{CodingMsg, DesktopMessage, GitRefreshPayload, ShellMsg};
+use crate::messages::{
+    CodingMsg, DesktopMessage, GitRefreshPayload, PendingConfirmAction, ShellMsg,
+};
 use crate::store::{
     DiffFileRow, FileOutlineRow, FilesStoreStoreFields, GitBranchDetailRow, GitConflictEntryRow,
     GitLogEntryRow, GitRemoteBranchRow, GitStashEntryRow, GitStatusEntryRow, GitStoreStoreFields,
@@ -34,9 +36,10 @@ use super::{DesktopError, LiliaDesktopApp, has_bound_workspace};
 pub(in crate::app) use files::reveal_path_in_system_file_manager;
 pub(super) use files::{
     MAX_WORKSPACE_FILE_ENTRIES, collect_workspace_files, project_workspace_root,
-    read_workspace_file_payload,
 };
-pub(super) use git::compute_git_refresh_payload;
+#[cfg(test)]
+pub(super) use git::Lanes;
+pub(super) use git::{GitTarget, compute_git_refresh_payload};
 pub(super) use lsp::{
     collect_lsp_diagnostic_rows, compute_file_outline_rows, describe_lsp_status,
     lsp_file_diagnostics_to_rows,
@@ -837,7 +840,7 @@ impl LiliaDesktopApp {
             }
             CodingMsg::GitCommitCompleted {
                 project_id,
-                committed,
+                message,
                 toast_tone,
                 toast_msg,
                 git,
@@ -846,14 +849,11 @@ impl LiliaDesktopApp {
                     return Ok(());
                 };
                 let store = session.store;
-                if committed {
-                    store
-                        .tools()
-                        .git()
-                        .draft_commit_message()
-                        .set(String::new());
-                    store.tools().git().git_commit_amend().set(false);
+                let draft = store.tools().git().draft_commit_message();
+                if draft.get_untracked().trim() == message {
+                    draft.set(String::new());
                 }
+                store.tools().git().git_commit_amend().set(false);
                 if store.shell().active_project_id().get_untracked() == project_id {
                     match git {
                         Ok(payload) => Self::apply_git_payload(store, *payload),
@@ -1816,6 +1816,17 @@ impl LiliaDesktopApp {
             }
             CodingMsg::RequestGitInlineConfirm { kind, target } => {
                 if let Some(session) = self.windows.get(&window_id) {
+                    session
+                        .store
+                        .tools()
+                        .git()
+                        .pending_git_confirm_commit()
+                        .set(match target.parse() {
+                            Ok(index) if kind == "drop_stash" => {
+                                git::shown_stash_commit(session.store, index).unwrap_or_default()
+                            }
+                            _ => String::new(),
+                        });
                     session
                         .store
                         .tools()

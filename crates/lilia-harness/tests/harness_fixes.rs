@@ -1,6 +1,9 @@
+mod support;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -106,7 +109,7 @@ fn anthropic_provider_sends_generous_max_tokens_instead_of_1024_fallback() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![LiliaProviderConfig::Anthropic {
@@ -172,7 +175,7 @@ fn per_model_limits_drive_request_max_tokens_and_context_window() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![LiliaProviderConfig::WithOptions {
@@ -359,7 +362,7 @@ fn permission_mode_persists_plan_mode_overrides_and_session_allow_auto_approves(
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -454,7 +457,7 @@ fn transient_429_retries_and_context_overflow_auto_compacts_and_recovers() {
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Minimal,
         LiliaHarnessOptions {
             providers: vec![adapter.provider_config()],
@@ -553,7 +556,7 @@ fn unbound_task_does_not_leak_another_projects_active_workspace() {
 
     // Boot WITHOUT static workspace_root (matching Desktop multi-project mode).
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: None,
@@ -596,7 +599,7 @@ fn memory_context_runner_uses_live_user_prompt_for_relevance_ranking() {
     let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("Checked memories")]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![adapter.provider_config()],
@@ -675,7 +678,7 @@ fn automation_waiting_approval_is_marked_failed_not_completed() {
     )]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -740,7 +743,7 @@ fn post_tool_use_hook_injected_message_is_surfaced_in_tool_output() {
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -856,7 +859,7 @@ fn context_cache_orders_static_providers_ahead_of_dynamic_and_exposes_workspace_
 fn remote_mode_switch_configures_both_base_and_plan_profiles() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime =
-        LiliaHarnessRuntime::open(LiliaDataPaths::from_home(home.path()), LiliaMode::Minimal)
+        LiliaHarnessRuntime::open(support::writer(home.path()), LiliaMode::Minimal)
             .expect("open runtime");
 
     let remote_status = runtime
@@ -942,7 +945,7 @@ fn volatile_context_providers_emit_trailing_placement_and_preserve_prompt_prefix
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -1138,7 +1141,7 @@ fn approval_denial_continue_with_tool_error_lets_model_pivot_and_complete() {
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -1298,7 +1301,7 @@ fn harness_runtime_and_turn_executor_dispatch_interactive_browser_surface_inputs
     let home = tempfile::tempdir().expect("temp home");
     let backend = Arc::new(RecordingSurfaceBrowserBackend::new());
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             browser_backend: Some(Arc::clone(&backend) as Arc<dyn BrowserBackend>),
@@ -1421,7 +1424,7 @@ fn custom_profile_honors_deepseek_models_provider_instance_id_and_delete_resets_
     };
 
     let mut runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![default_cfg, custom_cfg],
@@ -1512,7 +1515,7 @@ fn task_model_override_reasoning_effort_bypass_rules_and_telemetry_work() {
     };
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -1596,7 +1599,7 @@ fn side_effecting_write_blocks_retry_replay_on_transient_error() {
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -1717,7 +1720,7 @@ fn mid_tool_cancellation_closes_unresolved_calls_so_next_turn_succeeds() {
 
     let runtime = Arc::new(
         LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(home.path()),
+            support::writer(home.path()),
             LiliaMode::Code,
             LiliaHarnessOptions {
                 workspace_root: Some(ws.path().to_path_buf()),
@@ -1797,7 +1800,7 @@ fn cascading_checkpoint_restore_with_conversation_rewind_and_bypass_automation_w
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -1921,7 +1924,7 @@ fn post_tool_use_failure_hook_fires_on_tool_error_and_surfaces_injected_message(
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -2031,7 +2034,7 @@ fn scoped_hook_message_buffer_isolates_subagent_hooks_from_unrelated_ptc_runs() 
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -2121,7 +2124,7 @@ fn session_start_hook_injects_context_and_deny_blocks_session_creation() {
         let ws = tempfile::tempdir().expect("temp ws");
         let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("Booted ok")]));
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(home.path()),
+            support::writer(home.path()),
             LiliaMode::Standard,
             LiliaHarnessOptions {
                 workspace_root: Some(ws.path().to_path_buf()),
@@ -2194,7 +2197,7 @@ fn session_start_hook_injects_context_and_deny_blocks_session_creation() {
         let ws = tempfile::tempdir().expect("temp ws");
         let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("Should not run")]));
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(home.path()),
+            support::writer(home.path()),
             LiliaMode::Standard,
             LiliaHarnessOptions {
                 workspace_root: Some(ws.path().to_path_buf()),
@@ -2256,7 +2259,7 @@ fn turn_end_hook_consumes_injected_messages_decision_and_reason() {
         let ws = tempfile::tempdir().expect("temp ws");
         let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("Turn finished")]));
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(home.path()),
+            support::writer(home.path()),
             LiliaMode::Standard,
             LiliaHarnessOptions {
                 workspace_root: Some(ws.path().to_path_buf()),
@@ -2321,7 +2324,7 @@ fn turn_end_hook_consumes_injected_messages_decision_and_reason() {
         let ws = tempfile::tempdir().expect("temp ws");
         let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("Turn finished")]));
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(home.path()),
+            support::writer(home.path()),
             LiliaMode::Standard,
             LiliaHarnessOptions {
                 workspace_root: Some(ws.path().to_path_buf()),
@@ -2390,7 +2393,7 @@ fn ptc_propagates_session_allowed_tools_and_auto_edit_writes_with_checkpoints() 
             text_result("Edited via PTC"),
         ]));
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(home.path()),
+            support::writer(home.path()),
             LiliaMode::Code,
             LiliaHarnessOptions {
                 workspace_root: Some(ws.path().to_path_buf()),
@@ -2441,7 +2444,7 @@ fn ptc_propagates_session_allowed_tools_and_auto_edit_writes_with_checkpoints() 
             text_result("Written after session allow"),
         ]));
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(home.path()),
+            support::writer(home.path()),
             LiliaMode::Code,
             LiliaHarnessOptions {
                 workspace_root: Some(ws.path().to_path_buf()),
@@ -2488,7 +2491,7 @@ fn ptc_propagates_session_allowed_tools_and_auto_edit_writes_with_checkpoints() 
             text_result("Written via durable rule"),
         ]));
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(home.path()),
+            support::writer(home.path()),
             LiliaMode::Code,
             LiliaHarnessOptions {
                 workspace_root: Some(ws.path().to_path_buf()),
@@ -2634,7 +2637,7 @@ fn proxy_bridge_streams_sse_through_http_proxy_and_applies_cw_override() {
     });
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![LiliaProviderConfig::WithOptions {
@@ -2827,7 +2830,7 @@ fn cjk_compaction_single_turn_overflow_and_zero_tool_model_summary() {
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -2917,7 +2920,7 @@ fn ptc_scoped_deny_rule_and_command_prefix_and_glob_and_bypass_hardening() {
         text_result("Denied path rule enforced in PTC"),
     ]));
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -3027,7 +3030,7 @@ fn approval_rejection_reason_flows_into_model_tool_result() {
         text_result("Understood, I will use foo.rs instead."),
     ]));
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -3183,7 +3186,7 @@ fn subagent_worktree_index_persistence_committed_merge_and_conflict_check() {
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(repo.path().to_path_buf()),
@@ -3232,7 +3235,7 @@ fn subagent_worktree_index_persistence_committed_merge_and_conflict_check() {
     // Reboot a fresh runtime (reloads index.json from $LILIA_HOME/worktrees/index.json!)
     drop(runtime);
     let reopened = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(repo.path().to_path_buf()),
@@ -3478,7 +3481,7 @@ fn plan_mode_readonly_dynamic_tools_and_full_profile_spec_editing() {
     });
 
     let mut runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -3584,7 +3587,7 @@ fn checkpoint_covers_rename_path_and_create_dir() {
         text_result("Created dir and moved file"),
     ]));
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -3624,32 +3627,29 @@ fn checkpoint_covers_rename_path_and_create_dir() {
     );
 }
 
-/// Makes a scaffolded plugin answer `context/collect` with `summary`.
-fn answer_context_collect(plugin_dir: &std::path::Path, summary: &str) {
-    let (script, before, handler) = if cfg!(windows) {
-        (
-            "run_plugin.ps1",
-            "} elseif ($method -eq 'tools/call') {",
-            format!(
-                "}} elseif ($method -eq 'context/collect') {{\n    $resp = @{{\n      jsonrpc = '2.0'\n      id = $id\n      result = @{{\n        output = @{{\n          summary = '{summary}'\n        }}\n      }}\n    }} | ConvertTo-Json -Depth 10 -Compress\n    [Console]::Out.WriteLine($resp)\n    [Console]::Out.Flush()\n  "
-            ),
-        )
-    } else {
-        (
-            "run_plugin.sh",
-            r#"*'"method":"tools/call"'*)"#,
-            format!(
-                r#"*'"method":"context/collect"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"output":{{"summary":"{summary}"}}}}}}\n' "$id"
-      ;;
-    "#
-            ),
-        )
-    };
+/// Makes a scaffolded process plugin answer `context/collect` with `summary`.
+fn answer_context_collect(plugin_dir: &Path, summary: &str) {
+    #[cfg(windows)]
+    let (script, tools_call, collect) = (
+        "run_plugin.ps1",
+        "} elseif ($method -eq 'tools/call') {",
+        format!(
+            "}} elseif ($method -eq 'context/collect') {{\n    $resp = @{{\n      jsonrpc = '2.0'\n      id = $id\n      result = @{{\n        output = @{{\n          summary = '{summary}'\n        }}\n      }}\n    }} | ConvertTo-Json -Depth 10 -Compress\n    [Console]::Out.WriteLine($resp)\n    [Console]::Out.Flush()\n  "
+        ),
+    );
+    #[cfg(not(windows))]
+    let (script, tools_call, collect) = (
+        "run_plugin.sh",
+        "*'\"method\":\"tools/call\"'*)",
+        format!(
+            "*'\"method\":\"context/collect\"'*)\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"output\":{{\"summary\":\"{summary}\"}}}}}}\\n' \"$id\"\n      ;;\n    "
+        ),
+    );
     let path = plugin_dir.join(script);
-    let existing = std::fs::read_to_string(&path).unwrap();
-    assert!(existing.contains(before), "{script} handles tool calls");
-    std::fs::write(&path, existing.replace(before, &format!("{handler}{before}"))).unwrap();
+    let source = std::fs::read_to_string(&path).expect("read scaffolded script");
+    assert_eq!(source.matches(tools_call).count(), 1);
+    let patched = source.replace(tools_call, &format!("{collect}{tools_call}"));
+    std::fs::write(&path, patched).expect("write patched script");
 }
 
 #[test]
@@ -3903,7 +3903,7 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -4116,7 +4116,7 @@ fn directory_rename_checkpoint_restore_cleans_moved_dir_and_restores_tree() {
         text_result("Moved directory"),
     ]));
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -4202,7 +4202,7 @@ fn subagent_worktree_merge_handles_untracked_subdirs_and_missing_base_commit() {
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(repo.path().to_path_buf()),
@@ -4243,7 +4243,7 @@ fn subagent_worktree_merge_handles_untracked_subdirs_and_missing_base_commit() {
     .unwrap();
 
     let reopened = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(repo.path().to_path_buf()),
@@ -4337,7 +4337,7 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         text_result("Denied after rewrite"),
     ]));
     let rt1 = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -4410,7 +4410,7 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         text_result("Should not finish"),
     ]));
     let rt2 = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home2.path()),
+        support::writer(home2.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -4552,7 +4552,7 @@ fn slash_skill_clears_stale_active_skills_on_plain_turn() {
         text_result("Turn 2 done"),
     ]));
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -4754,7 +4754,7 @@ fn creator_context_providers_mount_once_across_modes_and_compaction_cancels_prom
 
         let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("ok")]));
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(home.path()),
+            support::writer(home.path()),
             mode,
             LiliaHarnessOptions {
                 providers: vec![adapter.provider_config()],
@@ -4832,7 +4832,7 @@ fn creator_context_providers_mount_once_across_modes_and_compaction_cancels_prom
     models.insert("scripted-model".into(), ModelCapability::default());
     let home = tempfile::tempdir().expect("temp home");
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             providers: vec![LiliaProviderConfig::Adapter {
@@ -4960,7 +4960,7 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -5188,7 +5188,7 @@ fn opencode_endpoints_auto_inject_stable_per_session_header_without_overriding_e
     )]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Minimal,
         LiliaHarnessOptions {
             providers: vec![
@@ -5306,7 +5306,7 @@ fn failed_turn_formats_clean_error_persists_failed_event_and_projects_timeline_e
     })]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Minimal,
         LiliaHarnessOptions {
             providers: vec![adapter.provider_config()],
@@ -5371,7 +5371,7 @@ fn kv_cache_prefix_stays_byte_identical_across_workspace_file_churn() {
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -5473,7 +5473,7 @@ fn model_family_overlay_selection_adapts_system_prompt_without_changing_core() {
             set_as_default: true,
         };
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(home.path()),
+            support::writer(home.path()),
             LiliaMode::Code,
             LiliaHarnessOptions {
                 providers: vec![provider_cfg],
@@ -5537,7 +5537,7 @@ fn subagent_shares_parent_static_system_prefix_and_places_role_in_user_prompt() 
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -5633,7 +5633,7 @@ fn skills_activation_preserves_static_kv_prefix_and_injects_body_in_trailing() {
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -5779,7 +5779,7 @@ fn manual_plan_mode_exit_injects_one_shot_trailing_reminder_and_keeps_prefix_sta
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -5917,7 +5917,7 @@ fn subagent_inherits_parent_task_provider_override_and_overlay() {
     };
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -6033,7 +6033,7 @@ fn custom_profile_explicit_model_and_task_provider_override_match_prompt_target(
     };
 
     let mut runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -6136,7 +6136,7 @@ fn global_permission_model_and_effort_persist_and_bypass_allows_safe_shell_wrapp
     ]));
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -6199,7 +6199,7 @@ fn global_permission_model_and_effort_persist_and_bypass_allows_safe_shell_wrapp
     drop(reopened_profiles);
 
     let reopened = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -6312,7 +6312,7 @@ fn non_default_task_provider_override_drives_trajectory_context_window_and_compa
     };
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -6419,7 +6419,7 @@ fn multi_step_tool_turn_reports_single_step_context_and_triggers_layer2_micro_co
     };
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -6515,7 +6515,7 @@ fn layer1_auto_compaction_triggers_pre_turn_and_recovers_overflow_without_replay
     };
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),
@@ -6596,7 +6596,7 @@ fn layer1_pre_turn_auto_compaction_triggers_before_overflow_at_dynamic_threshold
     };
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(home.path()),
+        support::writer(home.path()),
         LiliaMode::Minimal,
         LiliaHarnessOptions {
             workspace_root: Some(ws.path().to_path_buf()),

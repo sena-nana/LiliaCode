@@ -1,3 +1,5 @@
+mod support;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -134,7 +136,7 @@ fn m1_standard_and_minimal_turns_emit_context_and_reconstruct_trajectory() {
     ]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),
@@ -300,7 +302,7 @@ fn m1_non_blocking_approval_writes_only_when_approved_and_continues_on_rejection
     ]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Standard,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),
@@ -450,7 +452,8 @@ fn m1_sessions_persist_across_engine_reopen_and_support_fork_and_profile_overrid
     ]);
 
     let session_id = {
-        let mut engine_cfg = LiliaAgentEngineConfig::new(home.join("agent/sessions.sqlite3"));
+        let writer = support::writer(&home);
+        let mut engine_cfg = LiliaAgentEngineConfig::new(&writer);
         engine_cfg.workspace_root = Some(workspace.clone());
         engine_cfg.providers = vec![openai_provider(endpoint.clone())];
         engine_cfg.default_provider_id = Some("lilia.provider.default".into());
@@ -473,7 +476,8 @@ fn m1_sessions_persist_across_engine_reopen_and_support_fork_and_profile_overrid
     assert!(home.join("agent/sessions.sqlite3").exists());
 
     // Reopen fresh engine pointing to the same sessions.sqlite3
-    let mut reopen_cfg = LiliaAgentEngineConfig::new(home.join("agent/sessions.sqlite3"));
+    let writer = support::writer(&home);
+    let mut reopen_cfg = LiliaAgentEngineConfig::new(&writer);
     reopen_cfg.workspace_root = Some(workspace);
     reopen_cfg.providers = vec![openai_provider(endpoint)];
     reopen_cfg.default_provider_id = Some("lilia.provider.default".into());
@@ -552,7 +556,7 @@ fn m1_read_only_workspace_tool_executes_without_approval_and_profile_override_ap
     ]);
 
     let mut runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Minimal,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),
@@ -687,7 +691,7 @@ fn v2_openai_cache_policy_propagates_key_tool_order_and_surfaces_cache_metrics()
     };
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),
@@ -777,7 +781,7 @@ fn v2_anthropic_cache_policy_emits_ephemeral_breakpoints_tool_order_and_cache_me
     })]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Creator,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),
@@ -847,7 +851,7 @@ fn v2_empty_tool_profile_sends_zero_tools_without_boot_fallback() {
     })]);
 
     let runtime = LiliaHarnessRuntime::open_with_options(
-        LiliaDataPaths::from_home(&home),
+        support::writer(&home),
         LiliaMode::Minimal,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.clone()),
@@ -949,7 +953,7 @@ fn v2_multimodal_mmap_image_delivers_base64_to_openai_and_anthropic() {
             "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
         })]);
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(&home),
+            support::writer(&home),
             LiliaMode::Minimal,
             LiliaHarnessOptions {
                 workspace_root: Some(workspace.clone()),
@@ -1001,7 +1005,7 @@ fn v2_multimodal_mmap_image_delivers_base64_to_openai_and_anthropic() {
             "usage": {"input_tokens": 10, "output_tokens": 3}
         })]);
         let runtime = LiliaHarnessRuntime::open_with_options(
-            LiliaDataPaths::from_home(&home),
+            support::writer(&home),
             LiliaMode::Minimal,
             LiliaHarnessOptions {
                 workspace_root: Some(workspace.clone()),
@@ -1044,4 +1048,51 @@ fn v2_multimodal_mmap_image_delivers_base64_to_openai_and_anthropic() {
             "expected base64 PNG block in Anthropic request, got {parts:?}"
         );
     }
+}
+
+#[test]
+fn a_home_stays_owned_while_anything_from_its_runtime_can_still_write() {
+    fn keep<T: Send + 'static>(value: T) -> Box<dyn std::any::Any + Send> {
+        Box::new(value)
+    }
+    let handles: [(&str, fn(&LiliaHarnessRuntime) -> Box<dyn std::any::Any + Send>); 4] = [
+        ("turn executor", |runtime| keep(runtime.turn_executor())),
+        ("remote handler", |runtime| keep(runtime.remote_handler())),
+        ("database handle", |runtime| keep(runtime.product_store().db())),
+        ("nothing", |_| keep(())),
+    ];
+    for (name, take) in handles {
+        let home = tempfile::tempdir().expect("temp home");
+        let paths = lilia_storage::LiliaDataPaths::from_home(home.path());
+        let runtime =
+            LiliaHarnessRuntime::open(support::writer(home.path()), LiliaMode::Standard)
+                .expect("open runtime");
+        let handle = take(&runtime);
+        drop(runtime);
+
+        let other = || {
+            lilia_storage::HomeWriter::acquire_within(
+                &paths,
+                lilia_storage::WriterRole::Service,
+                std::time::Duration::from_millis(500),
+            )
+        };
+        assert_eq!(other().is_ok(), name == "nothing", "{name}");
+        drop(handle);
+        other().unwrap_or_else(|err| panic!("{name} kept the home after it was dropped: {err}"));
+    }
+}
+
+#[test]
+fn an_engine_owns_the_home_whose_sessions_it_writes() {
+    let home = tempfile::tempdir().expect("temp home");
+    let paths = lilia_storage::LiliaDataPaths::from_home(home.path());
+    let acquire =
+        || lilia_storage::HomeWriter::acquire(&paths, lilia_storage::WriterRole::Service);
+
+    let engine = LiliaAgentEngine::boot(LiliaAgentEngineConfig::new(&support::writer(home.path())))
+        .expect("boot engine");
+    assert!(acquire().is_err());
+    drop(engine);
+    acquire().expect("the engine released the home");
 }

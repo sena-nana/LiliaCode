@@ -1498,10 +1498,7 @@ impl LiliaDesktopApp {
         let project_switched =
             store.shell().active_project_id().get_untracked() != active_project_id;
         if project_switched {
-            store
-                .shell()
-                .active_project_id()
-                .set(active_project_id.to_owned());
+            self.show_project(store, active_project_id);
             if !store
                 .tools()
                 .files()
