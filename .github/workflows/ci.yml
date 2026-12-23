@@ -48,11 +48,16 @@ jobs:
         with:
           submodules: recursive
       - name: Install Linux desktop integration dependencies
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev dbus-daemon gnome-keyring
       - uses: dtolnay/rust-toolchain@stable
       - uses: mozilla-actions/sccache-action@v0.0.10
       - uses: Swatinem/rust-cache@v2
-      - run: cargo xtask verify
+      - name: Verify with a throwaway credential store
+        run: |
+          dbus-run-session -- bash -euo pipefail -c '
+            printf ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            cargo xtask verify
+          '
 
   native-agent-debug:
     name: Verify Native Agent Debug

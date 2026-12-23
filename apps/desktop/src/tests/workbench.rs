@@ -3446,9 +3446,11 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
         .expect("commit project rename");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let projects = session.store.shell().projects().get_untracked();
+        let renamed = projects.iter().find(|project| project.id == project_id);
         assert_eq!(
-            session.store.shell().projects().get_untracked()[0].name,
-            "Renamed Desktop Project"
+            renamed.map(|project| project.name.as_str()),
+            Some("Renamed Desktop Project")
         );
     }
 
@@ -3466,9 +3468,11 @@ fn desktop_ollama_preset_secret_save_clears_draft_and_manages_projects() {
         .expect("commit task rename");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
+        let tasks = session.store.shell().tasks().get_untracked();
+        let renamed = tasks.iter().find(|task| task.id == task_id);
         assert_eq!(
-            session.store.shell().tasks().get_untracked()[0].title,
-            "Renamed Desktop Task"
+            renamed.map(|task| task.title.as_str()),
+            Some("Renamed Desktop Task")
         );
     }
 

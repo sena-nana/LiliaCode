@@ -3624,6 +3624,34 @@ fn checkpoint_covers_rename_path_and_create_dir() {
     );
 }
 
+/// Makes a scaffolded plugin answer `context/collect` with `summary`.
+fn answer_context_collect(plugin_dir: &std::path::Path, summary: &str) {
+    let (script, before, handler) = if cfg!(windows) {
+        (
+            "run_plugin.ps1",
+            "} elseif ($method -eq 'tools/call') {",
+            format!(
+                "}} elseif ($method -eq 'context/collect') {{\n    $resp = @{{\n      jsonrpc = '2.0'\n      id = $id\n      result = @{{\n        output = @{{\n          summary = '{summary}'\n        }}\n      }}\n    }} | ConvertTo-Json -Depth 10 -Compress\n    [Console]::Out.WriteLine($resp)\n    [Console]::Out.Flush()\n  "
+            ),
+        )
+    } else {
+        (
+            "run_plugin.sh",
+            r#"*'"method":"tools/call"'*)"#,
+            format!(
+                r#"*'"method":"context/collect"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"output":{{"summary":"{summary}"}}}}}}\n' "$id"
+      ;;
+    "#
+            ),
+        )
+    };
+    let path = plugin_dir.join(script);
+    let existing = std::fs::read_to_string(&path).unwrap();
+    assert!(existing.contains(before), "{script} handles tool calls");
+    std::fs::write(&path, existing.replace(before, &format!("{handler}{before}"))).unwrap();
+}
+
 #[test]
 fn creator_plugin_tool_unregister_context_providers_and_boot_diagnostics() {
     use lilia_plugin_creator::{
@@ -3660,26 +3688,7 @@ fn creator_plugin_tool_unregister_context_providers_and_boot_diagnostics() {
     )
     .unwrap();
 
-    #[cfg(windows)]
-    {
-        let script_path = plugin_dir.join("run_plugin.ps1");
-        let existing = std::fs::read_to_string(&script_path).unwrap();
-        let patched = existing.replace(
-            "} elseif ($method -eq 'tools/call') {",
-            "} elseif ($method -eq 'context/collect') {\n    $resp = @{\n      jsonrpc = '2.0'\n      id = $id\n      result = @{\n        output = @{\n          summary = 'LIVE_USER_PLUGIN_CONTEXT'\n        }\n      }\n    } | ConvertTo-Json -Depth 10 -Compress\n    [Console]::Out.WriteLine($resp)\n    [Console]::Out.Flush()\n  } elseif ($method -eq 'tools/call') {",
-        );
-        std::fs::write(&script_path, patched).unwrap();
-    }
-    #[cfg(not(windows))]
-    {
-        let script_path = plugin_dir.join("plugin.py");
-        let existing = std::fs::read_to_string(&script_path).unwrap();
-        let patched = existing.replace(
-            "elif method == \"tools/call\":",
-            "elif method == \"context/collect\":\n        out = {\"jsonrpc\": \"2.0\", \"id\": req_id, \"result\": {\"output\": {\"summary\": \"LIVE_USER_PLUGIN_CONTEXT\"}}}\n    elif method == \"tools/call\":",
-        );
-        std::fs::write(&script_path, patched).unwrap();
-    }
+    answer_context_collect(&plugin_dir, "LIVE_USER_PLUGIN_CONTEXT");
     let _ = scaffold;
 
     let runtime =
@@ -4741,26 +4750,7 @@ fn creator_context_providers_mount_once_across_modes_and_compaction_cancels_prom
             serde_json::to_string_pretty(&manifest).unwrap(),
         )
         .unwrap();
-        #[cfg(windows)]
-        {
-            let script_path = plugin_dir.join("run_plugin.ps1");
-            let existing = std::fs::read_to_string(&script_path).unwrap();
-            let patched = existing.replace(
-                "} elseif ($method -eq 'tools/call') {",
-                "} elseif ($method -eq 'context/collect') {\n    $resp = @{\n      jsonrpc = '2.0'\n      id = $id\n      result = @{\n        output = @{\n          summary = 'UNIQUE_CTX_MARKER'\n        }\n      }\n    } | ConvertTo-Json -Depth 10 -Compress\n    [Console]::Out.WriteLine($resp)\n    [Console]::Out.Flush()\n  } elseif ($method -eq 'tools/call') {",
-            );
-            std::fs::write(&script_path, patched).unwrap();
-        }
-        #[cfg(not(windows))]
-        {
-            let script_path = plugin_dir.join("plugin.py");
-            let existing = std::fs::read_to_string(&script_path).unwrap();
-            let patched = existing.replace(
-                "elif method == \"tools/call\":",
-                "elif method == \"context/collect\":\n        out = {\"jsonrpc\": \"2.0\", \"id\": req_id, \"result\": {\"output\": {\"summary\": \"UNIQUE_CTX_MARKER\"}}}\n    elif method == \"tools/call\":",
-            );
-            std::fs::write(&script_path, patched).unwrap();
-        }
+        answer_context_collect(&plugin_dir, "UNIQUE_CTX_MARKER");
 
         let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("ok")]));
         let runtime = LiliaHarnessRuntime::open_with_options(

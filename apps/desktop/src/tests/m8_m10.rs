@@ -2014,15 +2014,28 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
     )
     .expect("approve missing host request gracefully");
 
+    let project = app
+        .harness()
+        .ensure_default_workspace_project()
+        .expect("project")
+        .id;
+    app.new_task_in_project(WindowId::PRIMARY, document.context_mut(), project.as_str())
+        .expect("open a session");
+    app.dismiss_toast(WindowId::PRIMARY, document.context_mut())
+        .expect("clear earlier feedback");
     app.abort_subagent(WindowId::PRIMARY, document.context_mut(), "sub-nonexistent")
         .expect("abort nonexistent subagent gracefully");
+    let shell = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store
+        .shell();
     assert!(
-        app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .shell()
-            .toast_visible()
-            .get_untracked(),
+        shell.toast_visible().get_untracked()
+            && shell
+                .toast_message()
+                .get_untracked()
+                .contains("sub-nonexistent"),
         "aborting a subagent must surface visible feedback toast"
     );
     document.flush(viewport, &mut shaper).expect("layout");
