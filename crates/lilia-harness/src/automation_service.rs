@@ -57,6 +57,7 @@ pub struct AutomationSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "task_id")]
     pub task_id: Option<String>,
     pub enabled: bool,
     pub version: u64,
@@ -83,6 +84,7 @@ pub struct SaveAutomationInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "task_id")]
     pub task_id: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -153,6 +155,7 @@ pub struct AutomationRunRecord {
     pub run_id: String,
     pub automation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "task_id")]
     pub task_id: Option<String>,
     pub status: ProductWorkflowRunStatus,
     #[serde(default)]
@@ -207,6 +210,7 @@ struct WorkflowDefinitionPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "task_id")]
     task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_run_at_ms: Option<u64>,

@@ -108,6 +108,7 @@ impl Default for ContextCompactionOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextCompactionReport {
+    #[serde(rename = "task_id")]
     pub task_id: ConversationId,
     pub source_session_id: String,
     pub compacted_session_id: String,

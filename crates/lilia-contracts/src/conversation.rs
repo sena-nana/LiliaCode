@@ -5,6 +5,7 @@ use crate::{ConversationId, ProductRevision, ProjectId, TaskId};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatConversationReference {
+    #[serde(rename = "taskId")]
     pub task_id: String,
     pub title: String,
     pub route: String,

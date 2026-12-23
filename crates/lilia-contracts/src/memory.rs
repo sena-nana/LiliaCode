@@ -31,6 +31,7 @@ pub const MEMORY_TURN_INJECTION_CONTRACT: &str =
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryTurnInjection {
+    #[serde(rename = "taskId")]
     pub task_id: String,
     pub turn_id: String,
     pub turn_sequence: i64,

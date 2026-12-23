@@ -284,6 +284,7 @@ pub struct WorkspaceLayoutPrefs {
     #[serde(default)]
     pub active_project_id: String,
     #[serde(default)]
+    #[serde(rename = "active_task_id")]
     pub active_task_id: String,
     #[serde(default)]
     pub active_right_panel: String,
@@ -296,6 +297,7 @@ pub struct WorkspaceLayoutPrefs {
     #[serde(default)]
     pub active_mode: String,
     #[serde(default = "default_task_sort_mode")]
+    #[serde(rename = "task_sort_mode")]
     pub task_sort_mode: String,
     #[serde(default)]
     pub close_to_tray: bool,

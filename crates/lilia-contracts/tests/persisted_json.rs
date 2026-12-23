@@ -1,8 +1,9 @@
 //! JSON that installed clients send and existing homes store. Its keys must survive renames.
 
 use lilia_contracts::{
-    AutomationSignalEnvelope, BrowserTabRestoration, ChatContextUsage, ChatConversationReference,
-    MemoryTurnInjection,
+    AgentDebugObservation, ArtifactProjection, AutomationSignalEnvelope, BrowserTabRestoration,
+    ChatContextUsage, ChatConversationReference, MemoryTurnInjection, PendingProjection,
+    TimelineProjectionEvent, TodoProjection,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -68,4 +69,77 @@ fn conversation_scoped_contracts_keep_their_json() {
     }));
     assert_eq!(signal.task_id.as_deref(), Some("task-1"));
     assert_eq!(signal.automation_run_id.as_deref(), Some("run-1"));
+}
+
+#[test]
+fn projections_keep_their_json() {
+    let event: TimelineProjectionEvent = load(json!({
+        "id": "event-1",
+        "taskId": "task-1",
+        "agentSession": "session-1",
+        "sequence": 3,
+        "turnId": "turn-1",
+        "kind": "message",
+        "status": "completed",
+        "title": "Reply",
+        "summary": "Done",
+        "payload": { "text": "Done" },
+        "projected": true
+    }));
+    assert_eq!(event.task_id.as_str(), "task-1");
+
+    let artifact: ArtifactProjection = load(json!({
+        "id": "artifact-row-1",
+        "taskId": "task-1",
+        "agentSession": "session-1",
+        "sequence": 4,
+        "turnId": "turn-1",
+        "artifactId": "artifact-1",
+        "mediaType": "image/png",
+        "summary": "Screenshot",
+        "kind": "image",
+        "sizeBytes": 10,
+        "contentHash": "abc",
+        "contentRef": { "path": "a.png" },
+        "provenance": "tool",
+        "status": "available"
+    }));
+    assert_eq!(artifact.task_id.as_str(), "task-1");
+
+    let todo: TodoProjection = load(json!({
+        "id": "todo-row-1",
+        "taskId": "task-1",
+        "agentSession": "session-1",
+        "sequence": 5,
+        "turnId": "turn-1",
+        "todoId": "todo-1",
+        "revision": 2,
+        "items": [{ "content": "Step" }]
+    }));
+    assert_eq!(todo.task_id.as_str(), "task-1");
+
+    let pending: PendingProjection = load(json!({
+        "id": "pending-row-1",
+        "taskId": "task-1",
+        "agentSession": "session-1",
+        "sequence": 6,
+        "turnId": "turn-1",
+        "requestId": "request-1",
+        "kind": "approval",
+        "status": "open",
+        "prompt": "Run it?",
+        "actionRevision": 1,
+        "payload": { "tool": "terminal.exec" }
+    }));
+    assert_eq!(pending.task_id.as_str(), "task-1");
+}
+
+#[test]
+fn debug_observations_keep_their_json() {
+    let mut stored = serde_json::to_value(AgentDebugObservation::default()).unwrap();
+    stored["activeTaskId"] = json!("task-1");
+    stored["taskCount"] = json!(2);
+    let observation: AgentDebugObservation = load(stored);
+    assert_eq!(observation.active_task_id, "task-1");
+    assert_eq!(observation.task_count, 2);
 }

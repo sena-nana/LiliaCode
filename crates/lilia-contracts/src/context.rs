@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatContextUsage {
+    #[serde(rename = "taskId")]
     pub task_id: String,
     pub backend: String,
     pub used_tokens: u64,

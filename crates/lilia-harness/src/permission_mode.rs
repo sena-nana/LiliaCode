@@ -101,6 +101,7 @@ struct PersistedPermissionModes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_mode: Option<LiliaPermissionMode>,
     #[serde(default)]
+    #[serde(rename = "tasks")]
     tasks: BTreeMap<String, LiliaPermissionMode>,
 }
 

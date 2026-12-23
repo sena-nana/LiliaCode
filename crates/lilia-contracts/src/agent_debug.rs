@@ -121,6 +121,7 @@ pub struct AgentDebugObservation {
     pub active_settings_section: String,
     pub theme: String,
     pub active_project_id: String,
+    #[serde(rename = "activeTaskId")]
     pub active_task_id: String,
     pub project_count: usize,
     pub task_count: usize,

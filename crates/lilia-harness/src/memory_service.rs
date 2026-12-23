@@ -134,6 +134,7 @@ pub struct MemoryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "task_id")]
     pub task_id: Option<String>,
     pub title: String,
     pub content: String,
@@ -157,6 +158,7 @@ pub struct SaveMemoryInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "task_id")]
     pub task_id: Option<String>,
     pub title: String,
     pub content: String,

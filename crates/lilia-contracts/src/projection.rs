@@ -210,6 +210,7 @@ impl ProjectionEventId {
 #[serde(rename_all = "camelCase")]
 pub struct TimelineProjectionEvent {
     pub id: ProjectionEventId,
+    #[serde(rename = "taskId")]
     pub task_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,
@@ -673,6 +674,7 @@ pub struct TimelineProjectionPage {
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactProjection {
     pub id: String,
+    #[serde(rename = "taskId")]
     pub task_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,
@@ -694,6 +696,7 @@ pub struct ArtifactProjection {
 #[serde(rename_all = "camelCase")]
 pub struct TodoProjection {
     pub id: String,
+    #[serde(rename = "taskId")]
     pub task_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,
@@ -719,6 +722,7 @@ pub enum PendingProjectionStatus {
 #[serde(rename_all = "camelCase")]
 pub struct PendingProjection {
     pub id: String,
+    #[serde(rename = "taskId")]
     pub task_id: ConversationId,
     pub agent_session: AgentSessionRef,
     pub sequence: u64,

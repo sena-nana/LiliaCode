@@ -232,6 +232,7 @@ impl PendingStreamDelta {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PersistedDraftsState {
     #[serde(default)]
+    #[serde(rename = "task_drafts")]
     pub task_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     #[serde(default)]
     pub queued_prompts: HashMap<String, Vec<QueuedPromptItem>>,

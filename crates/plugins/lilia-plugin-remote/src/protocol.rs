@@ -297,6 +297,7 @@ pub struct RemoteBridgeEvent {
     pub id: u64,
     pub event_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "taskId")]
     pub task_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,

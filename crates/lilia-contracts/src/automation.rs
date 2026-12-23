@@ -60,6 +60,7 @@ pub struct AutomationSignalEnvelope {
     #[serde(default)]
     pub project_id: Option<String>,
     #[serde(default)]
+    #[serde(rename = "taskId")]
     pub task_id: Option<String>,
     #[serde(default)]
     pub backend: Option<String>,

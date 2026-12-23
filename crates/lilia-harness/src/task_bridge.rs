@@ -63,6 +63,7 @@ use crate::trajectory::LiliaTrajectoryView;
 /// without losing any live `ReasoningDelta`, `MessageDelta`, or tool events.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreparedTaskTurn {
+    #[serde(rename = "task_id")]
     pub task_id: ConversationId,
     pub session_id: String,
     pub prompt: String,
