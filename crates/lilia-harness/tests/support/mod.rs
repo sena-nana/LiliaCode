@@ -170,6 +170,14 @@ pub fn writer(home: impl AsRef<std::path::Path>) -> HomeWriter {
     .expect("acquire home writer")
 }
 
+/// Waits until nothing in this process can write the home any more. A cancelled run returns before
+/// its last request has ended.
+pub fn wait_until_released(home: &std::path::Path) {
+    let lock = std::fs::File::open(LiliaDataPaths::from_home(home).writer_lock()).unwrap();
+    lock.lock().unwrap();
+    lock.unlock().unwrap();
+}
+
 /// Makes the stored logs look like those of versions that did not record which model answered. No
 /// runtime may be open.
 pub fn forget_answering_models(home: &std::path::Path) {

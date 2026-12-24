@@ -49,16 +49,21 @@ struct Answers {
     usage: Option<AgentUsage>,
 }
 
-/// By turn, what answered since the turn last reported its usage. The last model is at the end.
+/// By session and turn, what answered since the turn last reported its usage. The last model is at
+/// the end. A fork has a turn of the same name.
 #[derive(Default)]
-pub(crate) struct AnsweringModels(Mutex<HashMap<String, Vec<(AnsweredBy, AgentUsage)>>>);
+pub(crate) struct AnsweringModels(Mutex<HashMap<(String, String), UnreportedAnswers>>);
+
+pub(crate) type UnreportedAnswers = Vec<(AnsweredBy, AgentUsage)>;
 
 impl AnsweringModels {
-    pub(crate) fn add(&self, turn_id: &str, by: AnsweredBy, usage: &AgentUsage) {
+    pub(crate) fn add(&self, session_id: &str, turn_id: &str, by: AnsweredBy, usage: &AgentUsage) {
         let Ok(mut turns) = self.0.lock() else {
             return;
         };
-        let answers = turns.entry(turn_id.to_owned()).or_default();
+        let answers = turns
+            .entry((session_id.to_owned(), turn_id.to_owned()))
+            .or_default();
         let known = answers.iter().position(|(known, _)| *known == by);
         let mut answer = known.map_or_else(
             || (by, AgentUsage::default()),
@@ -68,8 +73,9 @@ impl AnsweringModels {
         answers.push(answer);
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.lock().is_ok_and(|turns| turns.is_empty())
+    pub(crate) fn has_session(&self, session_id: &str) -> bool {
+        let turns = self.0.lock();
+        turns.is_ok_and(|turns| turns.keys().any(|(session, _)| session == session_id))
     }
 
     /// Writes to a usage event what answered. Returns whether the event changed.
@@ -77,7 +83,7 @@ impl AnsweringModels {
         let AgentEvent::Usage { turn_id, .. } = &envelope.event else {
             return false;
         };
-        let Some(answers) = self.take(turn_id) else {
+        let Some(answers) = self.take(&envelope.session_id, turn_id) else {
             return false;
         };
         envelope.meta.runner_id = to_runner_id(answers);
@@ -93,26 +99,41 @@ impl AnsweringModels {
         if matches!(status.as_str(), "running" | "started") {
             return None;
         }
-        let mut owed = self.owed(turn_id, &format!("{}:usage", state.meta.event_id))?;
-        owed.session_id.clone_from(&state.session_id);
+        let mut owed = self.owed_by_turn(&state.session_id, turn_id, &state.meta.event_id)?;
         owed.sequence = state.sequence;
-        owed.meta.turn_id = Some(turn_id.clone());
+        Some(owed)
+    }
+
+    /// Like `owed`, for a turn that ends with `end_event`.
+    pub(crate) fn owed_by_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        end_event: &str,
+    ) -> Option<AgentEventEnvelope> {
+        let mut owed = self.owed(session_id, turn_id, &format!("{end_event}:usage"))?;
+        owed.meta.turn_id = Some(turn_id.to_owned());
         if let AgentEvent::Usage { turn_id: of, .. } = &mut owed.event {
-            of.clone_from(turn_id);
+            turn_id.clone_into(of);
         }
         Some(owed)
     }
 
     /// Reports what answered under `asked_as` since the last report. The event has no turn and no
-    /// place in a log yet.
-    pub(crate) fn owed(&self, asked_as: &str, event_id: &str) -> Option<AgentEventEnvelope> {
-        let answers = self.take(asked_as)?;
+    /// number yet.
+    pub(crate) fn owed(
+        &self,
+        session_id: &str,
+        asked_as: &str,
+        event_id: &str,
+    ) -> Option<AgentEventEnvelope> {
+        let answers = self.take(session_id, asked_as)?;
         let mut usage = AgentUsage::default();
         for (_, share) in &answers {
             add_usage(&mut usage, share);
         }
         Some(AgentEventEnvelope {
-            session_id: String::new(),
+            session_id: session_id.to_owned(),
             sequence: 0,
             meta: AgentEventMeta {
                 timestamp_unix_ms: now_unix_ms(),
@@ -126,12 +147,26 @@ impl AnsweringModels {
         })
     }
 
-    fn take(&self, turn_id: &str) -> Option<Vec<(AnsweredBy, AgentUsage)>> {
-        self.0.lock().ok()?.remove(turn_id)
+    /// What a turn has not reported yet, to give it back if the report cannot be stored.
+    pub(crate) fn unreported(&self, session_id: &str, turn_id: &str) -> Option<UnreportedAnswers> {
+        let key = (session_id.to_owned(), turn_id.to_owned());
+        self.0.lock().ok()?.get(&key).cloned()
+    }
+
+    pub(crate) fn give_back(&self, session_id: &str, turn_id: &str, answers: UnreportedAnswers) {
+        let since = self.take(session_id, turn_id).unwrap_or_default();
+        for (by, usage) in answers.into_iter().chain(since) {
+            self.add(session_id, turn_id, by, &usage);
+        }
+    }
+
+    fn take(&self, session_id: &str, turn_id: &str) -> Option<UnreportedAnswers> {
+        let key = (session_id.to_owned(), turn_id.to_owned());
+        self.0.lock().ok()?.remove(&key)
     }
 }
 
-fn to_runner_id(answers: Vec<(AnsweredBy, AgentUsage)>) -> Option<String> {
+fn to_runner_id(answers: UnreportedAnswers) -> Option<String> {
     let last = answers.len().checked_sub(1)?;
     let answers: Vec<_> = answers
         .into_iter()
@@ -200,10 +235,20 @@ mod tests {
     #[test]
     fn the_log_says_what_answered_without_the_provider() {
         let models = AnsweringModels::default();
-        models.add("turn", by("one", "first"), &AgentUsage::new(1, 0));
-        models.add("turn", by("two", "second"), &AgentUsage::new(2, 0));
-        let owed = models.owed("turn", "event").unwrap();
-        assert!(models.owed("turn", "event").is_none());
+        models.add(
+            "session",
+            "turn",
+            by("one", "first"),
+            &AgentUsage::new(1, 0),
+        );
+        models.add(
+            "session",
+            "turn",
+            by("two", "second"),
+            &AgentUsage::new(2, 0),
+        );
+        let owed = models.owed("session", "turn", "event").unwrap();
+        assert!(models.owed("session", "turn", "event").is_none());
 
         let shares = by_answering_model(&owed, AgentUsage::new(3, 0));
         let priced: Vec<_> = shares
@@ -223,9 +268,9 @@ mod tests {
     #[test]
     fn a_model_without_a_name_is_not_a_record() {
         let models = AnsweringModels::default();
-        models.add("turn", by(" ", "first"), &AgentUsage::new(1, 0));
-        models.add("turn", by("", "first"), &AgentUsage::new(2, 0));
-        let owed = models.owed("turn", "event").unwrap();
+        models.add("session", "turn", by(" ", "first"), &AgentUsage::new(1, 0));
+        models.add("session", "turn", by("", "first"), &AgentUsage::new(2, 0));
+        let owed = models.owed("session", "turn", "event").unwrap();
         let shares = by_answering_model(&owed, AgentUsage::new(3, 0));
         assert_eq!(shares.len(), 2);
         assert!(shares.iter().all(|(by, _)| by.is_none()));

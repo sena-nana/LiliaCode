@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
@@ -74,7 +74,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::HarnessError;
-use crate::answered_by::{AnsweredBy, AnsweringModels, PricedModel, by_answering_model};
+use crate::answered_by::{
+    AnsweredBy, AnsweringModels, PricedModel, UnreportedAnswers, by_answering_model,
+};
 use crate::ask_user::{ask_user_tool_descriptor, pending_interactions_from_events};
 use crate::checkpoint::{
     CheckpointRestorePreview, CheckpointRestoreResult, StagedFileSnapshot,
@@ -1396,7 +1398,8 @@ pub struct LiliaAgentEngine {
     conversation_overrides: Arc<ConversationModelSettingsRegistry>,
     turn_timeout: Duration,
     next_task_seq: AtomicU64,
-    session_turn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    session_turn_locks: SessionTurnLocks,
+    settled_turns: SettledTurns,
     conversation_stream_hub: Arc<ConversationLiveStreamHub>,
     adapter_middleware: AdapterMiddlewareContext,
     active_tasks: Mutex<BTreeMap<String, Vec<TaskHandle>>>,
@@ -1863,6 +1866,8 @@ impl LiliaAgentEngine {
         let active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let judged_calls = Arc::<JudgedCalls>::default();
+        let settled_turns = SettledTurns::default();
+        let session_turn_locks = SessionTurnLocks::default();
         let unsaved_files = UnsavedFiles::default();
         let deferred = Arc::new(DeferredHostClient::new("lilia.harness.agent"));
         let client: RuntimeClientRef = deferred.clone();
@@ -1963,6 +1968,9 @@ impl LiliaAgentEngine {
                     inner: runner,
                     judged_calls: Arc::clone(&judged_calls),
                     answering_models: Arc::clone(&adapter_middleware.answering_models),
+                    settled_turns: Arc::clone(&settled_turns),
+                    session_turn_locks: Arc::clone(&session_turn_locks),
+                    sessions: bundle.sessions.clone(),
                 })
             } else {
                 runner
@@ -2595,7 +2603,8 @@ impl LiliaAgentEngine {
             conversation_overrides,
             turn_timeout: config.turn_timeout,
             next_task_seq: AtomicU64::new(0),
-            session_turn_locks: Mutex::new(HashMap::new()),
+            session_turn_locks,
+            settled_turns,
             conversation_stream_hub,
             adapter_middleware,
             active_tasks: Mutex::new(BTreeMap::new()),
@@ -3653,17 +3662,7 @@ impl LiliaAgentEngine {
     }
 
     fn acquire_session_turn_lock(&self, session_id: Option<&str>) -> Option<Arc<Mutex<()>>> {
-        let sid = session_id?.trim();
-        if sid.is_empty() {
-            return None;
-        }
-        let mut guard = self.session_turn_locks.lock().ok()?;
-        Some(
-            guard
-                .entry(sid.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone(),
-        )
+        turn_lock_of(&self.session_turn_locks, session_id?)
     }
 
     pub fn run_turn(&self, mut request: AgentRunRequest) -> Result<AgentRunResult, HarnessError> {
@@ -3688,6 +3687,9 @@ impl LiliaAgentEngine {
             .map(|sid| self.subagent_manager.turn_runs(sid));
         let result = self.run_locked_turn(&request);
         drop(running);
+        if let (Some(session_id), Some(turn_id)) = (&request.session_id, &request.turn_id) {
+            self.forget_settled_turns_before(session_id, turn_id);
+        }
         self.settle_turn_summary(&request, started_at.elapsed(), &result);
         result
     }
@@ -3695,6 +3697,12 @@ impl LiliaAgentEngine {
     fn run_locked_turn(&self, request: &AgentRunRequest) -> Result<AgentRunResult, HarnessError> {
         let turn_id_for_cancel = request.turn_id.clone().unwrap_or_default();
         let session_id_for_cancel = request.session_id.clone();
+        if let Some(session_id) = &session_id_for_cancel {
+            // An answer can continue a turn that was ended.
+            if let Some(turns) = lock_settled(&self.settled_turns).get_mut(session_id) {
+                turns.remove(&turn_id_for_cancel);
+            }
+        }
         let latest_user_prompt = request
             .messages
             .iter()
@@ -3888,6 +3896,7 @@ impl LiliaAgentEngine {
             )),
             TaskOutcome::Failed { error, .. } => {
                 let detail = extract_runtime_error_detail(&error);
+                self.close_failed_turn(session_id_for_cancel.as_deref(), &turn_id_for_cancel);
                 self.record_failed_turn_event(
                     session_id_for_cancel.as_deref(),
                     &turn_id_for_cancel,
@@ -4043,8 +4052,93 @@ impl LiliaAgentEngine {
         let sid = session_id?;
         self.judged_calls
             .discard(|request| request.session_id == sid && request.turn_id == turn_id);
-        let session = self.get_session(sid).ok()?;
+        // Nothing the agent loop still sends may come between or after.
+        let mut settled = lock_settled(&self.settled_turns);
+        let turns = settled.entry(sid.to_owned()).or_default();
+        turns.insert(turn_id.to_owned());
+        let answering_models = &self.adapter_middleware.answering_models;
+        let mut report = None;
+        let mut partial_output = None;
+        append_next(&self.bundle.sessions, sid, |session| {
+            let (partial, messages, mut events) = Self::interruption_of(
+                session,
+                turn_id,
+                terminal_status,
+                tool_interrupt_reason,
+                live_partial.clone(),
+            );
+            partial_output = partial;
+            if report.is_none() {
+                let end = format!("interrupt-{}", session.next_event_sequence + 1);
+                report = answering_models.owed_by_turn(sid, turn_id, &end);
+            }
+            let is_end =
+                |env: &AgentEventEnvelope| matches!(env.event, AgentEvent::TurnState { .. });
+            let end = events.iter().position(is_end).unwrap_or(events.len());
+            events.splice(end..end, report.clone());
+            (messages, events)
+        });
+        partial_output
+    }
 
+    /// Ends a turn that failed without saying so in the log, because its last events were refused.
+    fn close_failed_turn(&self, session_id: Option<&str>, turn_id: &str) {
+        let is_open = session_id
+            .and_then(|sid| self.get_session(sid).ok())
+            .is_some_and(|session| {
+                matches!(turn_state(&session, turn_id), Some("running" | "started"))
+            });
+        if is_open {
+            let reason = "The turn failed before the tool completed.";
+            self.finalize_interrupted_turn(session_id, turn_id, "failed", reason, None);
+        }
+    }
+
+    /// Records usage that belongs to no turn, unless a turn runs in the session: that numbers its
+    /// events itself and would fail.
+    pub(crate) fn record_usage_between_turns(&self, session_id: &str, report: AgentEventEnvelope) {
+        append_between_turns(
+            &self.session_turn_locks,
+            &self.bundle.sessions,
+            session_id,
+            || Some(report),
+        );
+    }
+
+    /// Called at the end of `turn_id`, while its session is still locked. The agent loops of the
+    /// turns before it have stopped by now; what still answered them while it ran is recorded.
+    fn forget_settled_turns_before(&self, session_id: &str, turn_id: &str) {
+        let mut settled = lock_settled(&self.settled_turns);
+        let Some(turns) = settled.get_mut(session_id) else {
+            return;
+        };
+        let answering_models = &self.adapter_middleware.answering_models;
+        for turn in turns.iter() {
+            if let Some(report) = late_answers(answering_models, session_id, turn) {
+                append_next(&self.bundle.sessions, session_id, |_| {
+                    (Vec::new(), vec![report.clone()])
+                });
+            }
+        }
+        turns.retain(|turn| turn == turn_id);
+        if turns.is_empty() {
+            settled.remove(session_id);
+        }
+    }
+
+    pub(crate) fn forget_settled_turns(&self, session_id: &str) {
+        lock_settled(&self.settled_turns).remove(session_id);
+    }
+
+    /// The answer so far of a turn that is interrupted, and what completes its log.
+    fn interruption_of(
+        session: &AgentSession,
+        turn_id: &str,
+        terminal_status: &str,
+        tool_interrupt_reason: &str,
+        live_partial: Option<String>,
+    ) -> (Option<String>, Vec<AgentMessage>, Vec<AgentEventEnvelope>) {
+        let sid = session.session_id.as_str();
         let mut partial = String::new();
         for env in &session.events {
             if let AgentEvent::ModelDelta {
@@ -4147,17 +4241,7 @@ impl LiliaAgentEngine {
             }
         }
 
-        let latest_turn_state = session
-            .events
-            .iter()
-            .rev()
-            .find_map(|env| match &env.event {
-                AgentEvent::TurnState {
-                    turn_id: ev_turn,
-                    status,
-                } if ev_turn == turn_id => Some(status.as_str()),
-                _ => None,
-            });
+        let latest_turn_state = turn_state(session, turn_id);
         let has_turn_events = session.events.iter().any(|env| {
             env.meta.turn_id.as_deref() == Some(turn_id)
                 || match &env.event {
@@ -4185,10 +4269,10 @@ impl LiliaAgentEngine {
             None => has_turn_events || !unresolved_calls.is_empty() || partial_output.is_some(),
         };
 
+        let mut appended_messages = Vec::new();
+        let mut appended_events = Vec::new();
         if needs_terminal_state || !unresolved_calls.is_empty() {
             let mut seq = session.next_event_sequence;
-            let mut appended_messages = Vec::new();
-            let mut appended_events = Vec::new();
 
             let event_user_count = session
                 .events
@@ -4304,7 +4388,7 @@ impl LiliaAgentEngine {
                     });
                 }
                 seq = seq.saturating_add(1);
-                let mut state = AgentEventEnvelope {
+                appended_events.push(AgentEventEnvelope {
                     session_id: sid.to_owned(),
                     sequence: seq,
                     meta: AgentEventMeta::new(format!("interrupt-{seq}"), "lilia.harness")
@@ -4313,26 +4397,11 @@ impl LiliaAgentEngine {
                         turn_id: turn_id.to_owned(),
                         status: terminal_status.to_owned(),
                     },
-                };
-                let answering_models = &self.adapter_middleware.answering_models;
-                if let Some(report) = answering_models.owed_before(&state) {
-                    appended_events.push(report);
-                    state.sequence = seq.saturating_add(1);
-                }
-                appended_events.push(state);
-            }
-
-            if !appended_messages.is_empty() || !appended_events.is_empty() {
-                let _ = self.bundle.sessions.append(AgentSessionAppendRequest {
-                    session_id: sid.to_owned(),
-                    messages: appended_messages,
-                    events: appended_events,
-                    advance_turn: false,
                 });
             }
         }
 
-        partial_output
+        (partial_output, appended_messages, appended_events)
     }
 
     /// Loads every stored session once at startup and tells which of their turns an unexpected exit
@@ -5248,9 +5317,13 @@ impl LiliaAgentEngine {
     }
 
     /// The usage event for what was requested as `counted_as`, to be placed in a log.
-    pub(crate) fn take_usage_of(&self, counted_as: &str) -> Option<AgentEventEnvelope> {
+    pub(crate) fn take_usage_of(
+        &self,
+        session_id: &str,
+        counted_as: &str,
+    ) -> Option<AgentEventEnvelope> {
         let answering_models = &self.adapter_middleware.answering_models;
-        answering_models.owed(counted_as, counted_as)
+        answering_models.owed(session_id, counted_as, counted_as)
     }
 
     pub fn clone_checkpoints_to_session(
@@ -7173,35 +7246,188 @@ struct PendingToolHookContext {
     exec_snapshot: Option<WorkspaceExecSnapshot>,
 }
 
+/// By session, the turns the engine ended itself. Whoever writes to a log of a turn holds the lock,
+/// so that the agent loop and the end of its turn do not get in between each other.
+type SettledTurns = Arc<Mutex<HashMap<String, HashSet<String>>>>;
+
+fn lock_settled(
+    turns: &SettledTurns,
+) -> std::sync::MutexGuard<'_, HashMap<String, HashSet<String>>> {
+    turns
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// By session, what is locked while a turn runs there.
+type SessionTurnLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
+
+fn turn_lock_of(locks: &SessionTurnLocks, session_id: &str) -> Option<Arc<Mutex<()>>> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let mut locks = locks.lock().ok()?;
+    Some(Arc::clone(locks.entry(sid.to_owned()).or_default()))
+}
+
+/// Appends `report` unless a turn runs in the session: that numbers its events itself and would
+/// fail.
+fn append_between_turns(
+    locks: &SessionTurnLocks,
+    sessions: &SessionStore,
+    session_id: &str,
+    report: impl FnOnce() -> Option<AgentEventEnvelope>,
+) {
+    let Some(turn_lock) = turn_lock_of(locks, session_id) else {
+        return;
+    };
+    let _between_turns = match turn_lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(guard)) => guard.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if let Some(report) = report() {
+        append_next(sessions, session_id, |_| (Vec::new(), vec![report.clone()]));
+    }
+}
+
+/// What answered a turn after it was ended.
+fn late_answers(
+    models: &AnsweringModels,
+    session_id: &str,
+    turn_id: &str,
+) -> Option<AgentEventEnvelope> {
+    let end = format!("late-{}", uuid::Uuid::new_v4());
+    models.owed_by_turn(session_id, turn_id, &end)
+}
+
+/// Appends what `entries` makes of the current session, again if something else was added since.
+/// The events are numbered here.
+fn append_next(
+    sessions: &SessionStore,
+    session_id: &str,
+    mut entries: impl FnMut(&AgentSession) -> (Vec<AgentMessage>, Vec<AgentEventEnvelope>),
+) {
+    const ATTEMPTS: usize = 5;
+    for _ in 0..ATTEMPTS {
+        let current = sessions.get(AgentSessionGetRequest {
+            session_id: session_id.to_owned(),
+        });
+        let Ok(session) = current else {
+            return;
+        };
+        let (messages, mut events) = entries(&session);
+        if messages.is_empty() && events.is_empty() {
+            return;
+        }
+        for (sequence, envelope) in (session.next_event_sequence + 1..).zip(&mut events) {
+            envelope.sequence = sequence;
+            session_id.clone_into(&mut envelope.session_id);
+        }
+        let appended = sessions.append(AgentSessionAppendRequest {
+            session_id: session_id.to_owned(),
+            messages,
+            events,
+            advance_turn: false,
+        });
+        if !appended.is_err_and(|error| error.code == "agent.session.event_sequence") {
+            return;
+        }
+    }
+}
+
+/// The last state of a turn in the log.
+fn turn_state<'a>(session: &'a AgentSession, turn_id: &str) -> Option<&'a str> {
+    session
+        .events
+        .iter()
+        .rev()
+        .find_map(|env| match &env.event {
+            AgentEvent::TurnState {
+                turn_id: ev_turn,
+                status,
+            } if ev_turn == turn_id => Some(status.as_str()),
+            _ => None,
+        })
+}
+
 /// Writes to the session what the agent loop does not know: the input that a started call really
 /// runs, and which models answered.
 struct SessionLogRunner {
     inner: Box<dyn Runner>,
     judged_calls: Arc<JudgedCalls>,
     answering_models: Arc<AnsweringModels>,
+    settled_turns: SettledTurns,
+    session_turn_locks: SessionTurnLocks,
+    sessions: SessionStore,
+}
+
+/// A report that is lost if the log refuses `event_id`.
+struct SentReport {
+    session_id: String,
+    event_id: String,
+    turn_id: String,
+    answers: UnreportedAnswers,
 }
 
 impl SessionLogRunner {
-    fn corrected(&self, task: &Task) -> Option<Task> {
-        if task.protocol_id != AGENT_SESSION_APPEND_PROTOCOL
-            || self.judged_calls.is_empty() && self.answering_models.is_empty()
+    fn corrected(
+        &self,
+        task: &Task,
+        settled: &HashMap<String, HashSet<String>>,
+        sent: &mut Vec<SentReport>,
+    ) -> Option<Task> {
+        if task.protocol_id != AGENT_SESSION_APPEND_PROTOCOL {
+            return None;
+        }
+        let session_id = match task.payload.local_ref::<AgentSessionAppendRequest>() {
+            Some(request) => request.session_id.as_str(),
+            None => task.payload.as_value().get("session_id")?.as_str()?,
+        };
+        let settled = settled.get(session_id);
+        if settled.is_none()
+            && !self.judged_calls.has_session(session_id)
+            && !self.answering_models.has_session(session_id)
         {
             return None;
         }
-        let mut request: AgentSessionAppendRequest =
-            serde_json::from_value(task.payload.clone().into()).ok()?;
+        let mut request: AgentSessionAppendRequest = task.payload.decode().ok()?;
+        let mut turns = request
+            .events
+            .iter()
+            .filter_map(|envelope| envelope.meta.turn_id.as_ref());
+        if let Some(turn_id) =
+            settled.and_then(|settled| turns.find(|turn| settled.contains(*turn)))
+        {
+            // While a turn runs they stay where they are until its end.
+            append_between_turns(
+                &self.session_turn_locks,
+                &self.sessions,
+                &request.session_id,
+                || late_answers(&self.answering_models, &request.session_id, turn_id),
+            );
+            // The store takes no event with this number, and the agent loop stops.
+            request.events[0].sequence = 0;
+            return with_payload(task, &request);
+        }
         let mut is_changed = false;
         let mut events = Vec::with_capacity(request.events.len() + 1);
         let mut owed = 0;
         for mut envelope in request.events {
             envelope.sequence += owed;
-            if let Some(report) = self.answering_models.owed_before(&envelope) {
+            let unreported = self.unreported_at(&envelope);
+            let report = self.answering_models.owed_before(&envelope);
+            let mut is_reported = report.is_some();
+            if let Some(report) = report {
                 events.push(report);
                 envelope.sequence += 1;
                 owed += 1;
+            }
+            is_reported |= self.answering_models.record_in(&mut envelope);
+            if is_reported {
+                sent.extend(unreported);
                 is_changed = true;
             }
-            is_changed |= self.answering_models.record_in(&mut envelope);
             if let AgentEvent::ToolCallStarted {
                 turn_id,
                 call_id,
@@ -7222,10 +7448,49 @@ impl SessionLogRunner {
             return None;
         }
         request.events = events;
-        let mut task = task.clone();
-        task.payload = serde_json::to_value(&request).ok()?.into();
-        Some(task)
+        with_payload(task, &request)
     }
+
+    fn unreported_at(&self, envelope: &AgentEventEnvelope) -> Option<SentReport> {
+        let (AgentEvent::Usage { turn_id, .. } | AgentEvent::TurnState { turn_id, .. }) =
+            &envelope.event
+        else {
+            return None;
+        };
+        let session_id = &envelope.session_id;
+        Some(SentReport {
+            session_id: session_id.clone(),
+            event_id: envelope.meta.event_id.clone(),
+            turn_id: turn_id.clone(),
+            answers: self.answering_models.unreported(session_id, turn_id)?,
+        })
+    }
+
+    /// The turn reports it again when it is ended.
+    fn give_back_refused(&self, sent: Vec<SentReport>) {
+        for report in sent {
+            let session = self.sessions.get(AgentSessionGetRequest {
+                session_id: report.session_id.clone(),
+            });
+            let is_stored = session.is_ok_and(|session| {
+                let mut events = session.events.iter().rev();
+                events.any(|envelope| envelope.meta.event_id == report.event_id)
+            });
+            if !is_stored {
+                self.answering_models.give_back(
+                    &report.session_id,
+                    &report.turn_id,
+                    report.answers,
+                );
+            }
+        }
+    }
+}
+
+fn with_payload(task: &Task, request: &AgentSessionAppendRequest) -> Option<Task> {
+    let mut task = task.clone();
+    task.payload = serde_json::to_value(request).ok()?.into();
+    Some(task)
 }
 
 impl Runner for SessionLogRunner {
@@ -7239,13 +7504,17 @@ impl Runner for SessionLogRunner {
         ctx: RunnerContext,
         mut batch: WorkBatch,
     ) -> RuntimeResult<CompletionBatch> {
+        let settled_turns = Arc::clone(&self.settled_turns);
+        let settled = lock_settled(&settled_turns);
         let mut tasks = Vec::with_capacity(batch.entries.len());
+        let mut sent = Vec::new();
         let mut is_changed = false;
         for entry in &batch.entries {
             let Ok(task) = batch.payload_task(entry.payload_index) else {
+                self.give_back_refused(sent);
                 return self.inner.run_batch(ctx, batch);
             };
-            let corrected = self.corrected(&task);
+            let corrected = self.corrected(&task, &settled, &mut sent);
             is_changed |= corrected.is_some();
             tasks.push(corrected.unwrap_or_else(|| task.into_owned()));
         }
@@ -7255,7 +7524,9 @@ impl Runner for SessionLogRunner {
             }
             batch.payload = BatchPayload::from_local_tasks(tasks);
         }
-        self.inner.run_batch(ctx, batch)
+        let result = self.inner.run_batch(ctx, batch);
+        self.give_back_refused(sent);
+        result
     }
 
     fn cancel(&mut self, invocation_id: &str) -> RuntimeResult<()> {
@@ -8087,6 +8358,201 @@ mod wave1_tests {
             Some("call-interrupt-1")
         );
         assert_eq!(meta.get("is_error").and_then(Value::as_bool), Some(true));
+    }
+
+    const TURN: &str = "turn-1";
+
+    fn log_engine(home: &Path) -> (LiliaAgentEngine, String) {
+        let paths = lilia_storage::LiliaDataPaths::from_home(home);
+        let writer = HomeWriter::acquire(&paths, WriterRole::Command).expect("writer");
+        let mut cfg = LiliaAgentEngineConfig::new(&writer);
+        cfg.lilia_home = Some(home.to_path_buf());
+        let engine = LiliaAgentEngine::boot(cfg).expect("boot engine");
+        let session = engine
+            .create_session("lilia.profile.standard", None)
+            .expect("session");
+        (engine, session.session_id)
+    }
+
+    fn state_event(
+        session: &str,
+        sequence: u64,
+        turn_id: &str,
+        status: &str,
+    ) -> AgentEventEnvelope {
+        AgentEventEnvelope {
+            session_id: session.into(),
+            sequence,
+            meta: AgentEventMeta::new(format!("{turn_id}:{status}:{sequence}"), "test")
+                .with_turn(turn_id),
+            event: AgentEvent::TurnState {
+                turn_id: turn_id.into(),
+                status: status.into(),
+            },
+        }
+    }
+
+    fn append(sessions: &SessionStore, session: &str, turn_id: &str, status: &str) {
+        append_next(sessions, session, |_| {
+            (Vec::new(), vec![state_event(session, 0, turn_id, status)])
+        });
+    }
+
+    /// Appends as the agent loop does.
+    fn append_by_loop(engine: &LiliaAgentEngine, event: AgentEventEnvelope) -> TaskOutcome {
+        let request = AgentSessionAppendRequest {
+            session_id: event.session_id.clone(),
+            messages: Vec::new(),
+            events: vec![event],
+            advance_turn: false,
+        };
+        let payload = serde_json::to_value(&request).unwrap();
+        let id = format!("append-{}", uuid::Uuid::new_v4());
+        let task = Task::new(id, AGENT_SESSION_APPEND_PROTOCOL, payload);
+        let handle = engine.runtime.submit_task(task).unwrap();
+        let waited = engine
+            .runtime
+            .wait_task_states(vec![handle], Duration::from_secs(20))
+            .unwrap();
+        waited.into_iter().find_map(|state| state.outcome).unwrap()
+    }
+
+    fn answered(engine: &LiliaAgentEngine, session: &str, tokens: u64) {
+        let by = AnsweredBy {
+            model: "model".into(),
+            provider: None,
+            protocol: None,
+        };
+        let usage = mutsuki_agent_contracts::AgentUsage::new(tokens, 0);
+        let models = &engine.adapter_middleware.answering_models;
+        models.add(session, TURN, by, &usage);
+    }
+
+    /// The states of the turn and the tokens it reported.
+    fn logged(engine: &LiliaAgentEngine, session: &str) -> (Vec<String>, Vec<u64>) {
+        let (mut states, mut tokens) = (Vec::new(), Vec::new());
+        for envelope in engine.get_session(session).unwrap().events {
+            match envelope.event {
+                AgentEvent::TurnState { turn_id, status } if turn_id == TURN => states.push(status),
+                AgentEvent::Usage { usage, .. } => tokens.push(usage.input_tokens),
+                _ => {}
+            }
+        }
+        (states, tokens)
+    }
+
+    fn cancel_turn(engine: &LiliaAgentEngine, session: &str) {
+        engine.finalize_cancelled_turn(Some(session), TURN, None);
+    }
+
+    #[test]
+    fn entries_are_made_again_when_something_was_added_meanwhile() {
+        let home = tempfile::tempdir().unwrap();
+        let (engine, session) = log_engine(home.path());
+        let sessions = &engine.bundle.sessions;
+        append(sessions, &session, TURN, "running");
+        let mut seen = Vec::new();
+        append_next(sessions, &session, |current| {
+            seen.push(current.next_event_sequence);
+            if seen.len() < 3 {
+                append(sessions, &session, "other", "running");
+            }
+            let event = state_event(&session, 0, TURN, "cancelled");
+            (Vec::new(), vec![event])
+        });
+        assert_eq!(seen, [1, 2, 3]);
+        assert_eq!(logged(&engine, &session).0, ["running", "cancelled"]);
+    }
+
+    #[test]
+    fn a_cancelled_turn_that_completed_meanwhile_keeps_its_state() {
+        let home = tempfile::tempdir().unwrap();
+        let (engine, session) = log_engine(home.path());
+        append(&engine.bundle.sessions, &session, TURN, "running");
+        append(&engine.bundle.sessions, &session, TURN, "completed");
+        answered(&engine, &session, 5);
+        cancel_turn(&engine, &session);
+        cancel_turn(&engine, &session);
+        let expected = (vec!["running".into(), "completed".into()], vec![5]);
+        assert_eq!(logged(&engine, &session), expected);
+    }
+
+    #[test]
+    fn the_agent_loop_cannot_reopen_a_turn_that_was_ended() {
+        let home = tempfile::tempdir().unwrap();
+        let (engine, session) = log_engine(home.path());
+        // Nothing of the turn is in the log yet.
+        cancel_turn(&engine, &session);
+        answered(&engine, &session, 5);
+        let outcome = append_by_loop(&engine, state_event(&session, 1, TURN, "running"));
+        assert!(matches!(outcome, TaskOutcome::Failed { .. }), "{outcome:?}");
+        assert_eq!(logged(&engine, &session), (vec![], vec![5]));
+
+        let outcome = append_by_loop(&engine, state_event(&session, 2, "turn-2", "running"));
+        assert!(matches!(outcome, TaskOutcome::Completed { .. }));
+    }
+
+    #[test]
+    fn what_the_log_refused_from_the_agent_loop_is_reported_when_the_turn_ends() {
+        let home = tempfile::tempdir().unwrap();
+        let (engine, session) = log_engine(home.path());
+        append(&engine.bundle.sessions, &session, TURN, "running");
+        append(&engine.bundle.sessions, &session, "other", "running");
+        answered(&engine, &session, 5);
+        let outcome = append_by_loop(&engine, state_event(&session, 2, TURN, "failed"));
+        assert!(matches!(outcome, TaskOutcome::Failed { .. }), "{outcome:?}");
+        assert_eq!(logged(&engine, &session), (vec!["running".into()], vec![]));
+
+        answered(&engine, &session, 1);
+        engine.close_failed_turn(Some(&session), TURN);
+        engine.close_failed_turn(Some(&session), TURN);
+        let expected = (vec!["running".into(), "failed".into()], vec![6]);
+        assert_eq!(logged(&engine, &session), expected);
+    }
+
+    #[test]
+    fn a_refused_running_state_does_not_count_the_answers_twice() {
+        let home = tempfile::tempdir().unwrap();
+        let (engine, session) = log_engine(home.path());
+        append(&engine.bundle.sessions, &session, TURN, "running");
+        answered(&engine, &session, 5);
+        let outcome = append_by_loop(&engine, state_event(&session, 1, TURN, "running"));
+        assert!(matches!(outcome, TaskOutcome::Failed { .. }), "{outcome:?}");
+        cancel_turn(&engine, &session);
+        let expected = (vec!["running".into(), "cancelled".into()], vec![5]);
+        assert_eq!(logged(&engine, &session), expected);
+    }
+
+    #[test]
+    fn late_answers_wait_for_the_end_of_the_turn_that_runs_now() {
+        let home = tempfile::tempdir().unwrap();
+        let (engine, session) = log_engine(home.path());
+        append(&engine.bundle.sessions, &session, TURN, "running");
+        cancel_turn(&engine, &session);
+        let turn_lock = engine.acquire_session_turn_lock(Some(&session)).unwrap();
+        let next_turn = turn_lock.lock().unwrap();
+        let next = || engine.get_session(&session).unwrap().next_event_sequence + 1;
+        let by_next_turn = |status| {
+            let event = state_event(&session, next(), "turn-2", status);
+            let outcome = append_by_loop(&engine, event);
+            assert!(
+                matches!(outcome, TaskOutcome::Completed { .. }),
+                "{outcome:?}"
+            );
+        };
+        by_next_turn("running");
+        answered(&engine, &session, 5);
+        let sequence = next();
+        let outcome = append_by_loop(&engine, state_event(&session, sequence, TURN, "running"));
+        assert!(matches!(outcome, TaskOutcome::Failed { .. }), "{outcome:?}");
+        assert_eq!(next(), sequence);
+        by_next_turn("completed");
+
+        engine.forget_settled_turns_before(&session, "turn-2");
+        drop(next_turn);
+        let expected = (vec!["running".into(), "cancelled".into()], vec![5]);
+        assert_eq!(logged(&engine, &session), expected);
+        assert!(lock_settled(&engine.settled_turns).is_empty());
     }
 
     #[test]

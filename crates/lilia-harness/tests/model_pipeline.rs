@@ -473,9 +473,11 @@ fn a_cancelled_turn_still_counts_after_a_restart() {
         matches!(error, lilia_harness::HarnessError::Cancelled { .. }),
         "{error}"
     );
-    drop(runtime);
-
+    // Waits for the script, which holds the runtime.
     adapter.set_script(|_| text("done"));
+    drop(runtime);
+    support::wait_until_released(home.path());
+
     let runtime = open_expensive(home.path(), &adapter);
     runtime
         .set_conversation_cost_limit_usd(&id, Some(3.0))

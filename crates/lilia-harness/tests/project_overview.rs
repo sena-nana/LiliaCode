@@ -11,7 +11,7 @@ use lilia_harness::{
     SubagentSpawnRequest, UsageRange, estimate_usage_cost_usd,
 };
 use lilia_product::{Attention, AttentionReason, AttentionSubject};
-use mutsuki_agent_contracts::{AgentUsage, ProtocolError, ProtocolErrorClass};
+use mutsuki_agent_contracts::{AgentEvent, AgentUsage, ProtocolError, ProtocolErrorClass};
 use serde_json::json;
 use support::{Reply, ScriptedAdapter, reply, text, tool_call};
 
@@ -681,6 +681,107 @@ fn turns_that_did_not_complete_count_once() {
     let fork = runtime.fork_conversation(&failed, None).unwrap().id;
     assert_eq!(used(&runtime, &fork), None);
     assert_eq!(counted_globally(&runtime), (72, 72));
+}
+
+#[test]
+fn a_turn_whose_log_was_changed_by_others_ends_and_counts() {
+    let home = home();
+    let adapter = ScriptedAdapter::new(vec![text("done")]);
+    let runtime = Arc::new(open_with(home.path(), &adapter));
+    let id = chat(&runtime, "chat").id;
+    let (weak, chat) = (Arc::downgrade(&runtime), id.clone());
+    adapter.set_script(move |_| {
+        record(&weak.upgrade().unwrap(), &chat, now_ms(), 100);
+        text("done")
+    });
+    runtime.run_conversation_prompt(&id, "go").unwrap_err();
+
+    let session = runtime.ensure_conversation_session(&id).unwrap();
+    let states = session.events.iter().filter_map(|it| match &it.event {
+        AgentEvent::TurnState { status, .. } => Some(status.as_str()),
+        _ => None,
+    });
+    assert_eq!(
+        states.collect::<Vec<_>>(),
+        ["running", "completed", "failed"]
+    );
+    let chat = used(&runtime, &id).unwrap();
+    assert_eq!((chat.tokens, chat.incomplete), (115, false));
+}
+
+#[test]
+fn a_fork_during_a_turn_does_not_take_what_the_turn_used() {
+    let home = home();
+    let look = tool_call("look", "workspace.list_dir", json!({ "path": "." }));
+    let adapter = ScriptedAdapter::new(vec![look.clone()]);
+    let runtime = Arc::new(open_with(home.path(), &adapter));
+    let id = chat(&runtime, "chat").id;
+    let forks = Arc::new(OnceLock::new());
+    let (weak, source) = (Arc::downgrade(&runtime), id.clone());
+    let (mut first, made) = (Some(look), Arc::clone(&forks));
+    adapter.set_script(move |_| {
+        first.take().unwrap_or_else(|| {
+            let runtime = weak.upgrade().unwrap();
+            let fork = runtime.fork_conversation(&source, None).unwrap().id;
+            made.set(fork).unwrap();
+            refused()
+        })
+    });
+    runtime.run_conversation_prompt(&id, "go").unwrap_err();
+
+    assert_eq!(used(&runtime, forks.get().unwrap()), None);
+    assert_eq!(tokens(&runtime, &id), 18);
+    assert_eq!(counted_globally(&runtime), (18, 18));
+}
+
+#[test]
+fn a_summary_counts_although_the_compaction_failed() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "chat").id;
+    for _ in 0..4 {
+        runtime.run_conversation_prompt(&id, "go").unwrap();
+    }
+    let db = sessions_db(home.path());
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON agent_sessions
+         WHEN NEW.session_id LIKE 'sess-compact-%'
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    runtime.compact_conversation_session(&id).unwrap_err();
+    assert_eq!(tokens(&runtime, &id), 75);
+    assert_eq!(counted_globally(&runtime), (75, 75));
+
+    db.execute_batch("DROP TRIGGER full;").unwrap();
+    runtime.run_conversation_prompt(&id, "go").unwrap();
+    assert!(runtime.compact_conversation_session(&id).unwrap().compacted);
+    assert_eq!(tokens(&runtime, &id), 105);
+    assert_eq!(counted_globally(&runtime), (105, 105));
+}
+
+#[test]
+fn an_answer_counts_although_its_subagent_was_cancelled() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = Arc::new(open_with(home.path(), &adapter));
+    let id = chat(&runtime, "chat").id;
+    runtime.run_conversation_prompt(&id, "go").unwrap();
+    let (weak, chat) = (Arc::downgrade(&runtime), id.clone());
+    adapter.set_script(move |_| {
+        let runtime = weak.upgrade().unwrap();
+        let running = runtime.conversation_subagents(&chat).unwrap().remove(0);
+        assert!(runtime.abort_subagent(&chat, &running.subagent_id).unwrap());
+        text("done")
+    });
+    let request = SubagentSpawnRequest {
+        prompt: Some("look".into()),
+        ..Default::default()
+    };
+    let _ = runtime.spawn_subagent(&id, request);
+    assert_eq!(adapter.requests().len(), 2);
+    assert_eq!(tokens(&runtime, &id), 30);
 }
 
 #[test]

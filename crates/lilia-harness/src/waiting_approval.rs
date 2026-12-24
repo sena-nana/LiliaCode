@@ -509,8 +509,9 @@ impl JudgedCalls {
         call.refusal.is_none().then(|| call.input().clone())
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.lock().is_ok_and(|calls| calls.is_empty())
+    pub(crate) fn has_session(&self, session_id: &str) -> bool {
+        let is_there = |call: &JudgedCall| call.request.session_id == session_id;
+        self.0.lock().is_ok_and(|calls| calls.iter().any(is_there))
     }
 
     /// Replaces a call that nobody answered in the meantime.

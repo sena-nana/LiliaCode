@@ -585,9 +585,9 @@ impl AdapterMiddlewareContext {
         // Only a session has a log that can tell it.
         let logged_turn = request
             .request
-            .turn_id
+            .session_id
             .clone()
-            .filter(|_| request.request.session_id.is_some());
+            .zip(request.request.turn_id.clone());
         self.tool_media.attach(
             request.request.session_id.as_deref(),
             model_accepts_images(&model),
@@ -634,13 +634,14 @@ impl AdapterMiddlewareContext {
                     &out.usage,
                 );
             }
-            if let Some(turn_id) = logged_turn {
+            if let Some((session_id, turn_id)) = logged_turn {
                 let by = AnsweredBy {
                     model: model.clone(),
                     provider: Some(provider_id),
                     protocol: protocol.clone(),
                 };
-                self.answering_models.add(&turn_id, by, &out.usage);
+                self.answering_models
+                    .add(&session_id, &turn_id, by, &out.usage);
             }
             if let Some(conversation_id) = conversation_id {
                 let cost = estimate_usage_cost_usd_for_protocol(

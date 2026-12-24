@@ -2450,9 +2450,9 @@ impl<'a> LiliaConversationBridge<'a> {
             .list_bindings_for_conversation(conversation_id)
         {
             for binding in bindings {
-                let _ = self
-                    .engine
-                    .interrupt_session(binding.agent_session.as_str());
+                let session_id = binding.agent_session.as_str();
+                let _ = self.engine.interrupt_session(session_id);
+                self.engine.forget_settled_turns(session_id);
             }
         }
         self.engine
@@ -3038,7 +3038,7 @@ impl<'a> LiliaConversationBridge<'a> {
             .unwrap_or_else(|| self.budget_plan_for_conversation(conversation_id, &target_profile_id));
         self.seed_conversation_cost(conversation_id);
         let summary_request = format!("compaction-{}", Uuid::new_v4());
-        let summary = if options.use_model_summary && self.engine.has_registered_provider() {
+        let summarized = if options.use_model_summary && self.engine.has_registered_provider() {
             let prompt = build_model_compaction_prompt_bounded(
                 &split.earlier_messages,
                 options.max_summary_chars,
@@ -3053,17 +3053,29 @@ impl<'a> LiliaConversationBridge<'a> {
                 Some(plan.summary_max_output_tokens()),
                 Some(&summary_request),
             ) {
-                Ok(text) if !text.trim().is_empty() => text,
-                Err(err @ HarnessError::Cancelled { .. }) => return Err(err),
+                Ok(text) if !text.trim().is_empty() => Ok(Some(text)),
+                Err(err @ HarnessError::Cancelled { .. }) => Err(err),
                 // A poorer summary would stay when the limit is raised.
-                Err(err) if is_cost_refusal(&err) => return Err(err),
-                _ => {
-                    build_deterministic_summary(&split.earlier_messages, options.max_summary_chars)
-                }
+                Err(err) if is_cost_refusal(&err) => Err(err),
+                _ => Ok(None),
             }
         } else {
-            build_deterministic_summary(&split.earlier_messages, options.max_summary_chars)
+            Ok(None)
         };
+        let summary_usage = self
+            .engine
+            .take_usage_of(&source.session_id, &summary_request);
+        // The summary was paid for although the new session does not come about.
+        let give_up = |error| {
+            if let Some(usage) = summary_usage.clone() {
+                self.engine
+                    .record_usage_between_turns(&source.session_id, usage);
+            }
+            error
+        };
+        let summary = summarized.map_err(give_up)?.unwrap_or_else(|| {
+            build_deterministic_summary(&split.earlier_messages, options.max_summary_chars)
+        });
 
         let summary_msg = build_compaction_summary_message(
             &source.session_id,
@@ -3077,8 +3089,8 @@ impl<'a> LiliaConversationBridge<'a> {
         compacted_messages.extend(split.recent_messages);
 
         // In the new log, because a turn that goes on in the old one numbers its events itself.
-        let summary_usage = self.engine.take_usage_of(&summary_request);
         let kept_events: Vec<_> = summary_usage
+            .clone()
             .into_iter()
             .chain(split.recent_events)
             .collect();
@@ -3100,7 +3112,8 @@ impl<'a> LiliaConversationBridge<'a> {
                 .or_else(|| Some(conversation.title.clone())),
             compacted_messages,
             compacted_events,
-        )?;
+        )
+            .map_err(give_up)?;
         let _ = self
             .engine
             .clone_checkpoints_to_session(&source.session_id, &compacted_session.session_id);
@@ -3115,7 +3128,8 @@ impl<'a> LiliaConversationBridge<'a> {
             revision: ProductRevision::INITIAL,
         };
         self.product_store
-            .replace_binding_for_conversation(replacement)?;
+            .replace_binding_for_conversation(replacement)
+            .map_err(|error| give_up(error.into()))?;
         let baseline = compacted_session.events.last().map_or(0, |e| e.sequence);
         self.engine.record_conversation_session_binding(
             &conversation.id,

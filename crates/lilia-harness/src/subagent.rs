@@ -2961,6 +2961,23 @@ impl SubagentManager {
                 }
             });
 
+            // An answer is paid for also if the subagent was cancelled meanwhile.
+            if let Ok(generated) = &gen_outcome {
+                child_seq += 1;
+                let mut used = AgentEventEnvelope {
+                    session_id: child_session_id.to_owned(),
+                    sequence: child_seq,
+                    meta: event_meta(format!("{turn_id}:{child_seq}"), now_unix_ms())
+                        .with_turn(turn_id.clone()),
+                    event: AgentEvent::Usage {
+                        turn_id: turn_id.clone(),
+                        usage: generated.usage.clone(),
+                    },
+                };
+                self.answering_models.record_in(&mut used);
+                persisted_events.push(used);
+            }
+
             if cancel_flag.load(Ordering::SeqCst) {
                 self.persist_child_transcript(
                     child_session_id,
@@ -3009,20 +3026,6 @@ impl SubagentManager {
                 .total_tokens
                 .saturating_add(generated.usage.total_tokens);
             total_cost = total_cost.saturating_add(generated.cost_microunits);
-
-            child_seq += 1;
-            let mut used = AgentEventEnvelope {
-                session_id: child_session_id.to_owned(),
-                sequence: child_seq,
-                meta: event_meta(format!("{turn_id}:{child_seq}"), now_unix_ms())
-                    .with_turn(turn_id.clone()),
-                event: AgentEvent::Usage {
-                    turn_id: turn_id.clone(),
-                    usage: generated.usage.clone(),
-                },
-            };
-            self.answering_models.record_in(&mut used);
-            persisted_events.push(used);
 
             messages.push(generated.message.clone());
             persisted_messages.push(generated.message.clone());
