@@ -235,3 +235,56 @@ fn todo_list_survives_a_restart_and_reaches_the_next_turn() {
     let request = adapter.requests().pop().unwrap();
     assert!(dump(&request).contains("- [~] fix the bug"));
 }
+
+#[test]
+fn a_session_grant_for_the_terminal_does_not_let_a_subagent_delete_files() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("keep.txt"), "x").unwrap();
+    let run = |program: &str, args: &[&str]| {
+        let input = json!({ "program": program, "args": args });
+        tool_call(program, "terminal.exec", input)
+    };
+    let mut child_steps = 0;
+    let mut parent_steps = 0;
+    let adapter = ScriptedAdapter::with_script(move |request| {
+        if is_child(request) {
+            child_steps += 1;
+            return match child_steps {
+                1 => run("touch", &["made.txt"]),
+                2 => run("rm", &["-rf", "keep.txt"]),
+                _ => text("child finished"),
+            };
+        }
+        parent_steps += 1;
+        if parent_steps == 1 {
+            let input = json!({ "prompt": "clean up", "role": "implementer" });
+            tool_call("spawn", "subagent.spawn", input)
+        } else {
+            text("done")
+        }
+    });
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    let queue = Arc::new(SubagentApprovalQueue::default());
+    runtime.set_subagent_approval_broker(Some(queue.clone()));
+    let user = std::thread::spawn(move || {
+        for _ in 0..300 {
+            if let Some(approval) = queue.pending().first() {
+                queue.decide(approval.id, PermissionDecisionKind::Rejected);
+                return approval.input["program"].clone();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        json!(null)
+    });
+    let conversation = runtime.create_conversation(None, "delegate").unwrap();
+    runtime
+        .allow_tool_for_session(&conversation.id, "terminal.exec")
+        .unwrap();
+    runtime
+        .run_conversation_prompt(&conversation.id, "go")
+        .unwrap();
+    assert_eq!(user.join().unwrap(), "rm");
+    assert!(workspace.path().join("made.txt").exists());
+    assert!(workspace.path().join("keep.txt").exists());
+}

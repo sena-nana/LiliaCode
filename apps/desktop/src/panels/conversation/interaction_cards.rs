@@ -5,11 +5,10 @@ use nana_ui::runtime::view::{
     IntoView, Store, StoreList, StorePath, dynamic, status_badge, text_input, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, Checkbox, Chip, ControlSize, DiffHunk, DiffLayout,
-    DiffReviewActions, DiffView, FormField, IconGlyph, InteractionRequestCard, JustifySpec,
-    LengthSpec, NativeMarkdown, NodeStyle, RichTextEvent, ScrollAxes, ScrollView,
-    SemanticColorRole, Stack, StatusTone, Text, TextChanged, TextInput, TextSubmitted,
-    ToggleChanged, WhiteSpaceSpec,
+    Activate, AlignSpec, Button, Checkbox, Chip, ControlSize, FormField, IconGlyph,
+    InteractionRequestCard, JustifySpec, LengthSpec, NativeMarkdown, NodeStyle, RichTextEvent,
+    ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone, Text, TextChanged, TextInput,
+    TextSubmitted, ToggleChanged, WhiteSpaceSpec,
 };
 use nana_ui::theme::{SpacingStep, TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, CardKind};
@@ -112,39 +111,18 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                                     layout.allow_shrink = true;
                                 }),
                         )
-                        .children(dynamic(
-                            move || item.summary().get(),
-                            move |summary_text| {
-                                let hunks = DiffHunk::parse_unified(summary_text);
-                                if hunks.is_empty() {
-                                    let formatted = serde_json::from_str::<serde_json::Value>(
-                                        summary_text.trim(),
-                                    )
-                                    .ok()
-                                    .and_then(|val| serde_json::to_string_pretty(&val).ok())
-                                    .unwrap_or_else(|| summary_text.clone());
-                                    widget({
-                                        let mut t = Text::new(formatted)
-                                            .role(TypeRole::Hint)
-                                            .color(SemanticColorRole::Text);
-                                        {
-                                            let layout = t.style.layout_mut();
-                                            layout.width = Some(LengthSpec::Fill);
-                                            layout.white_space = WhiteSpaceSpec::Normal;
-                                        }
-                                        t
-                                    })
-                                    .into_any()
-                                } else {
-                                    widget(
-                                        DiffView::new(hunks)
-                                            .review_actions(DiffReviewActions::None)
-                                            .layout(DiffLayout::Unified),
-                                    )
-                                    .into_any()
-                                }
-                            },
-                        ));
+                        .children(
+                            widget({
+                                let mut text = Text::new("")
+                                    .role(TypeRole::Hint)
+                                    .color(SemanticColorRole::Text);
+                                let layout = text.style.layout_mut();
+                                layout.width = Some(LengthSpec::Fill);
+                                layout.white_space = WhiteSpaceSpec::PreWrap;
+                                text
+                            })
+                            .value(item.summary()),
+                        );
 
                         let reason_action_id = action_id.clone();
                         let reason_input = bind_target(
@@ -240,20 +218,23 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                                 let (cmd_prefix, path_glob) =
                                     crate::app::turn::extract_approval_rule_scope(
                                         &item.tool().get(),
-                                        &item.summary().get(),
+                                        &item.get().rule_subject(),
                                         None,
                                     );
                                 match cmd_prefix.or(path_glob) {
-                                    Some(scope) => format!("始终允许: {scope}"),
+                                    Some(scope) => format!(
+                                        "始终允许: {}",
+                                        lilia_harness::show_hidden_characters(&scope)
+                                    ),
                                     None => String::from("始终允许此类操作"),
                                 }
                             })
                             .on_cx(move |_, _: &Activate, cx| {
                                 let tool_name = item.tool().get_untracked();
-                                let summary = item.summary().get_untracked();
+                                let subject = item.get_untracked().rule_subject();
                                 let (cmd_prefix, path_glob) =
                                     crate::app::turn::extract_approval_rule_scope(
-                                        &tool_name, &summary, None,
+                                        &tool_name, &subject, None,
                                     );
                                 cx.dispatch_program_all(DesktopMessage::from(
                                     ConversationMsg::AllowToolDurablyAndApprove {

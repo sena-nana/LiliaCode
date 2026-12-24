@@ -14,14 +14,13 @@ use mutsuki_agent_contracts::{
     AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AGENT_MESSAGE_CONTEXT_PLACEMENT_META, AgentContentPart,
     AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage, AgentMessageContextInjection,
     AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult, AgentRunStatus, AgentSession,
-    AgentToolCall, AgentToolListRequest, ApprovalDenialPolicy, CONTEXT_SOURCE_PROMPT,
+    AgentToolListRequest, AgentUsage, ApprovalDenialPolicy, CONTEXT_SOURCE_PROMPT,
     ContextInjectionPlacement, ContextProvenance, InteractionRequest, InteractionResolution,
     PermissionDecision, PermissionDecisionKind, PermissionRequest, ToolSideEffect,
 };
 
 const DEFAULT_CODING_MAX_STEPS: u32 = 24;
 const MAX_TRANSIENT_TURN_RETRIES: usize = 2;
-const MAX_SESSION_AUTO_APPROVAL_ROUNDS: usize = 128;
 const PERMISSION_REQUEST_LABEL: &str = "PermissionRequest";
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -37,14 +36,12 @@ use crate::compact::{
     estimate_prompt_overhead_tokens, partition_session_for_compaction_with_budget,
 };
 use crate::conversation_workspace::forked_workspace;
-use crate::engine::{ConversationStreamHandle, LiliaAgentEngine, ReasoningEffort};
+use crate::engine::{
+    ConversationStreamHandle, LiliaAgentEngine, ReasoningEffort, append_hook_notices_to_reason,
+};
 use crate::mode::{LiliaMode, builtin_profile_id};
 use crate::prompt_engine::ResolvedPromptTarget;
-use crate::permission_mode::{
-    LiliaPermissionMode, PermissionRuleAction, extract_command_and_paths_from_args,
-    is_safe_bypass_command,
-    runs_shell_command,
-};
+use crate::permission_mode::{AutomaticDecision, LiliaPermissionMode};
 use crate::plan_mode::{
     plan_mode_active_reminder, plan_mode_approved_reminder, plan_mode_exited_reminder,
     resolution_approves_plan,
@@ -55,6 +52,9 @@ use crate::subagent::{
     SubagentWorktreeMergeResult,
 };
 use crate::trajectory::LiliaTrajectoryView;
+use crate::waiting_approval::{
+    ApprovalAnswer, JudgedCall, PendingApproval, decision_for, is_answer, waiting_calls,
+};
 
 /// Result of phase 1 of a two-phase regenerate or edit-and-resend turn.
 ///
@@ -229,7 +229,7 @@ impl<'a> LiliaConversationBridge<'a> {
     }
 
     /// Permission mode passed into Mutsuki's `AgentLoop`: routes `AutoEdit`/`Bypass`
-    /// through `Ask` + `auto_resolve_session_allowed_approvals` so durable rules and
+    /// through `Ask` + `settle_waiting_approvals` so durable rules and
     /// safe-bypass policies apply uniformly without hitting Mutsuki's `Full` event-queue gap.
     fn effective_mutsuki_permission_mode_for_conversation(
         &self,
@@ -1353,12 +1353,13 @@ impl<'a> LiliaConversationBridge<'a> {
                     },
                 )
                 .and_then(|result| {
-                    self.auto_resolve_session_allowed_approvals(
+                    self.settle_waiting_approvals(
                         conversation_id,
                         &active_session_id,
                         &profile_id,
                         permission_mode,
                         result,
+                        Vec::new(),
                     )
                 });
 
@@ -1755,174 +1756,275 @@ impl<'a> LiliaConversationBridge<'a> {
         self.engine.session_cancel_generation(session_id) == initial_cancel_gen
     }
 
-    /// What the rules, the session grants and the mode decide about `input`, without a person.
     fn automatic_decision(
         &self,
         conversation_id: &ConversationId,
-        mode: LiliaPermissionMode,
         request: &PermissionRequest,
         input: &serde_json::Value,
-    ) -> (Option<PermissionRuleAction>, Option<PermissionDecisionKind>) {
-        let modes = self.engine.permission_modes();
-        let (command, paths) = extract_command_and_paths_from_args(input);
-        let rule = modes.evaluate_rule_for_paths(&request.tool, command.as_deref(), &paths);
-        let approved = match rule {
-            Some(PermissionRuleAction::Deny) => {
-                return (rule, Some(PermissionDecisionKind::Rejected));
-            }
-            Some(PermissionRuleAction::Allow) => true,
-            Some(PermissionRuleAction::Ask) => false,
-            None => {
-                let needs_person = runs_shell_command(&request.tool)
-                    && !command.as_deref().is_some_and(is_safe_bypass_command);
-                !needs_person
-                    && (modes.is_tool_allowed_for_session(conversation_id, &request.tool)
-                        || mode == LiliaPermissionMode::Bypass
-                        || (mode == LiliaPermissionMode::AutoEdit
-                            && request.side_effect == ToolSideEffect::WorkspaceWrite))
-            }
-        };
-        (rule, approved.then_some(PermissionDecisionKind::Approved))
+    ) -> AutomaticDecision {
+        self.engine.permission_modes().automatic_decision(
+            Some(conversation_id),
+            self.effective_lilia_permission_mode_for_conversation(conversation_id),
+            &request.tool,
+            &request.side_effect,
+            input,
+        )
     }
 
-    fn auto_resolve_session_allowed_approvals(
+    /// Runs the hooks of every waiting call that was not judged yet. Returns the calls whose input
+    /// they changed.
+    fn judge_waiting_calls(
+        &self,
+        conversation_id: &ConversationId,
+        session_id: &str,
+        waiting: &[(PermissionRequest, Option<serde_json::Value>)],
+    ) -> Vec<PermissionRequest> {
+        let mut changed = Vec::new();
+        for (request, input) in waiting {
+            if self.engine.judged_calls().find(request).is_some() {
+                continue;
+            }
+            let call = match input {
+                Some(input) => {
+                    self.judge_waiting_call(conversation_id, session_id, request, input.clone())
+                }
+                None => JudgedCall::refused(
+                    request.clone(),
+                    "its call id is not unique; send the call again",
+                ),
+            };
+            if call.is_changed() {
+                changed.push(request.clone());
+                // The log otherwise only has the input of the model.
+                let shown = call.pending().description();
+                let _ = self.record_hook_notices_in_session(
+                    session_id,
+                    &request.turn_id,
+                    PERMISSION_REQUEST_LABEL,
+                    vec![format!("`{}` {shown}", request.tool)],
+                );
+            }
+            self.engine.judged_calls().add(call);
+        }
+        changed
+    }
+
+    fn judge_waiting_call(
+        &self,
+        conversation_id: &ConversationId,
+        session_id: &str,
+        request: &PermissionRequest,
+        input: serde_json::Value,
+    ) -> JudgedCall {
+        let judge =
+            |input: &serde_json::Value| self.automatic_decision(conversation_id, request, input);
+        let mut call = JudgedCall::new(request.clone(), input);
+        if judge(&call.original) == AutomaticDecision::Denied {
+            call.refusal = Some(format!(
+                "denied by durable permission rule for `{}`",
+                request.tool
+            ));
+            return call;
+        }
+        let workspace = self.engine.resolve_effective_workspace(Some(session_id));
+        let hooks = match self.engine.hook_engine(workspace.as_deref()) {
+            Ok(hooks) => hooks,
+            Err(err) => {
+                call.refusal = Some(format!("failed loading hooks: {err}"));
+                return call;
+            }
+        };
+
+        match hooks.run_permission_request(
+            Some(session_id),
+            Some(&request.turn_id),
+            &request.tool,
+            call.original.clone(),
+        ) {
+            Ok(outcome) => {
+                let notices = normalize_hook_notices(outcome.injected_messages);
+                if !notices.is_empty() {
+                    let _ = self.record_hook_notices_in_session(
+                        session_id,
+                        &request.turn_id,
+                        PERMISSION_REQUEST_LABEL,
+                        notices,
+                    );
+                }
+                if outcome.decision == HookDecisionKind::Deny {
+                    call.refusal = Some(outcome.reason.unwrap_or_else(|| {
+                        format!("denied by lifecycle hook for `{}`", request.tool)
+                    }));
+                    return call;
+                }
+                call.hook_input = outcome
+                    .modified_input
+                    .filter(|input| *input != call.original);
+                call.hook_decision = (outcome.decision_explicit
+                    || outcome.decision == HookDecisionKind::Ask)
+                    .then_some(outcome.decision);
+            }
+            Err(err) => {
+                let _ = self.record_hook_notices_in_session(
+                    session_id,
+                    &request.turn_id,
+                    PERMISSION_REQUEST_LABEL,
+                    vec![err.to_string()],
+                );
+                call.hook_decision = Some(HookDecisionKind::Ask);
+                call.hook_failed = true;
+            }
+        }
+
+        let settled = call.settle(judge);
+        if matches!(settled, Some((PermissionDecisionKind::Rejected, _))) {
+            return call;
+        }
+        let approved_before = settled.is_some();
+        let refusal = match hooks.run_pre_tool_use(
+            Some(session_id),
+            Some(&request.turn_id),
+            &request.tool,
+            call.input().clone(),
+        ) {
+            Ok(outcome) if outcome.decision == HookDecisionKind::Deny => {
+                Some(append_hook_notices_to_reason(
+                    outcome.reason.unwrap_or_else(|| {
+                        format!("denied by lifecycle hook for `{}`", request.tool)
+                    }),
+                    &outcome.injected_messages,
+                ))
+            }
+            Ok(outcome) => {
+                call.tool_hook_asks = outcome.decision == HookDecisionKind::Ask;
+                call.tool_hook_input = outcome.modified_input.filter(|input| input != call.input());
+                call.notices = outcome.injected_messages;
+                // A run nobody watches goes on without a call that only its hooks hold up.
+                (approved_before
+                    && call.settle(judge).is_none()
+                    && self.engine.subagent_manager().is_unattended(session_id))
+                .then(|| {
+                    append_hook_notices_to_reason(
+                        outcome.reason.unwrap_or_else(|| {
+                            format!("lifecycle hook requires approval for `{}`", request.tool)
+                        }),
+                        &call.notices,
+                    )
+                })
+            }
+            Err(err) => Some(format!("pre_tool_use hook failed: {err}")),
+        };
+        call.refusal = refusal;
+        call
+    }
+
+    /// Records `answers` and runs the waiting calls once each of them is settled by a rule, a hook
+    /// or a person; what is settled is kept until then. A result that still waits lists only the
+    /// calls that need a person.
+    fn settle_waiting_approvals(
         &self,
         conversation_id: &ConversationId,
         session_id: &str,
         profile_id: &str,
         permission_mode: AgentPermissionMode,
         mut result: AgentRunResult,
+        mut answers: Vec<ApprovalAnswer>,
     ) -> Result<AgentRunResult, HarnessError> {
         if permission_mode == AgentPermissionMode::ReadOnly {
             return Ok(result);
         }
-        let model_override = self.conversation_model_override(conversation_id);
-        let reasoning_effort = self.conversation_reasoning_effort(conversation_id);
-        let ws = self.engine.resolve_effective_workspace(Some(session_id));
-        let perm_hooks = self.engine.hook_engine(ws.as_deref())?;
-
-        for _ in 0..MAX_SESSION_AUTO_APPROVAL_ROUNDS {
-            if result.status != AgentRunStatus::WaitingApproval
-                || result.pending_approvals.is_empty()
-            {
+        while result.status == AgentRunStatus::WaitingApproval {
+            let waiting = waiting_calls(&self.engine.get_session(session_id)?);
+            if waiting.is_empty() {
                 break;
             }
-            let lilia_mode = self.effective_lilia_permission_mode_for_conversation(conversation_id);
-            let session_opt = self.engine.get_session(session_id).ok();
-            let mut decisions = Vec::with_capacity(result.pending_approvals.len());
-            let mut staged_denial_reasons: Vec<(String, String)> = Vec::new();
-            let mut needs_interactive_prompt = false;
-
-            for req in &result.pending_approvals {
-                let Some(tool_input) = session_opt
-                    .as_ref()
-                    .and_then(|session| pending_call_input(session, req))
-                else {
-                    needs_interactive_prompt = true;
-                    break;
-                };
-                let (rule_decision, mut auto_kind) =
-                    self.automatic_decision(conversation_id, lilia_mode, req, &tool_input);
-
-                if rule_decision != Some(PermissionRuleAction::Deny) {
-                    let earlier_rewrite = self.engine.pending_modified_input(req);
-                    let outcome = perm_hooks.run_permission_request(
-                        Some(session_id),
-                        Some(&req.turn_id),
-                        &req.tool,
-                        tool_input,
-                    )?;
-                    if !outcome.hook_results.is_empty() || earlier_rewrite.is_some() {
-                        let notices = normalize_hook_notices(outcome.injected_messages);
-                        if !notices.is_empty() {
-                            let _ = self.record_hook_notices_in_session(
-                                session_id,
-                                &req.turn_id,
-                                PERMISSION_REQUEST_LABEL,
-                                notices,
-                            );
-                        }
-                        match outcome.decision {
-                            HookDecisionKind::Deny => {
-                                if let Some(reason) = outcome.reason {
-                                    staged_denial_reasons.push((req.action_id.clone(), reason));
-                                }
-                                auto_kind = Some(PermissionDecisionKind::Rejected);
-                            }
-                            HookDecisionKind::Allow => {
-                                if let Some(modified) = outcome.modified_input.or(earlier_rewrite) {
-                                    let (mod_rule, mod_kind) = self.automatic_decision(
-                                        conversation_id,
-                                        lilia_mode,
-                                        req,
-                                        &modified,
-                                    );
-                                    if mod_rule == Some(PermissionRuleAction::Deny) {
-                                        staged_denial_reasons.push((
-                                            req.action_id.clone(),
-                                            format!(
-                                                "denied by durable permission rule after hook input modification for `{}`",
-                                                req.tool
-                                            ),
-                                        ));
-                                        auto_kind = mod_kind;
-                                    } else {
-                                        self.engine.record_pending_modified_input(req, modified);
-                                        auto_kind = if !outcome.decision_explicit {
-                                            auto_kind.and(mod_kind)
-                                        } else if mod_rule.is_none()
-                                            && lilia_mode != LiliaPermissionMode::Bypass
-                                        {
-                                            Some(PermissionDecisionKind::Approved)
-                                        } else {
-                                            mod_kind
-                                        };
-                                    }
-                                } else if outcome.decision_explicit {
-                                    auto_kind = Some(PermissionDecisionKind::Approved);
-                                }
-                            }
-                            HookDecisionKind::Ask => {
-                                auto_kind = None;
-                            }
-                        }
-                    }
+            let changed = self.judge_waiting_calls(conversation_id, session_id, &waiting);
+            // Nobody has seen these inputs yet.
+            answers.retain(|answer| {
+                answer.decision.decision != PermissionDecisionKind::Approved
+                    || !changed
+                        .iter()
+                        .any(|request| is_answer(&answer.decision, request))
+            });
+            let requests: Vec<PermissionRequest> =
+                waiting.into_iter().map(|(request, _)| request).collect();
+            let settled = self.engine.judged_calls().settle(
+                &requests,
+                &std::mem::take(&mut answers),
+                |request, input| self.automatic_decision(conversation_id, request, input),
+            );
+            if settled.iter().any(Option::is_none) {
+                result.pending_approvals = requests
+                    .into_iter()
+                    .zip(settled)
+                    .filter_map(|(request, settled)| settled.is_none().then_some(request))
+                    .collect();
+                break;
+            }
+            let mut decisions = Vec::with_capacity(requests.len());
+            let mut denials = HashMap::new();
+            for (request, (kind, denial)) in requests.iter().zip(settled.into_iter().flatten()) {
+                decisions.push(decision_for(request, kind));
+                if let Some(denial) = denial {
+                    denials.insert(request.action_id.clone(), denial);
                 }
-
-                let Some(decision) = auto_kind else {
-                    needs_interactive_prompt = true;
-                    break;
-                };
-                decisions.push(PermissionDecision {
-                    session_id: req.session_id.clone(),
-                    turn_id: req.turn_id.clone(),
-                    action_id: req.action_id.clone(),
-                    version: req.version,
-                    decision,
-                });
             }
-
-            if needs_interactive_prompt || decisions.is_empty() {
-                break;
-            }
-
-            for (action_id, reason) in staged_denial_reasons {
-                self.engine
-                    .record_pending_denial_reason(session_id, &action_id, &reason);
-            }
-
-            let resume_turn_id = result.pending_approvals[0].turn_id.clone();
-            result = self.engine.resolve_approval_with_options(
+            result = self.engine.resolve_approval_with_denials(
                 session_id,
                 profile_id,
-                &resume_turn_id,
+                &requests[0].turn_id,
                 decisions,
                 permission_mode,
-                model_override.as_deref(),
-                reasoning_effort,
+                self.conversation_model_override(conversation_id).as_deref(),
+                self.conversation_reasoning_effort(conversation_id),
+                denials,
             )?;
+            if result.pending_approvals == requests {
+                break;
+            }
         }
         Ok(result)
+    }
+
+    /// Adds the input that would run to each waiting call of `view` and leaves out the calls that
+    /// are already settled.
+    fn show_waiting_calls(
+        &self,
+        conversation_id: &ConversationId,
+        view: &mut LiliaTrajectoryView,
+    ) -> Result<(), HarnessError> {
+        if view.pending_approvals.is_empty() {
+            return Ok(());
+        }
+        let waiting = waiting_calls(&self.engine.get_session(&view.session_id)?);
+        let mut open = Vec::new();
+        for pending in &mut view.pending_approvals {
+            let request = &pending.request;
+            let Some(call) = self.engine.judged_calls().find(request) else {
+                pending.input = waiting
+                    .iter()
+                    .find(|(known, _)| known == request)
+                    .and_then(|(_, input)| input.clone());
+                open.push(
+                    self.engine.run_states().state(conversation_id)
+                        != ConversationRunState::Running,
+                );
+                continue;
+            };
+            let settled =
+                call.settle(|input| self.automatic_decision(conversation_id, request, input));
+            open.push(settled.is_none());
+            *pending = call.pending();
+        }
+        let is_running =
+            self.engine.run_states().state(conversation_id) == ConversationRunState::Running;
+        // Settled calls that still wait, for example because the mode changed, need a push.
+        if is_running || open.contains(&true) {
+            let mut open = open.into_iter();
+            view.pending_approvals
+                .retain(|_| open.next().unwrap_or(true));
+        }
+        Ok(())
     }
 
     fn turn_committed_side_effects(
@@ -2865,8 +2967,27 @@ impl<'a> LiliaConversationBridge<'a> {
         &self,
         conversation_id: &ConversationId,
         turn_id: &str,
-        mut decisions: Vec<PermissionDecision>,
-        rejection_reasons: HashMap<String, String>,
+        decisions: Vec<PermissionDecision>,
+        mut rejection_reasons: HashMap<String, String>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        let answers = decisions
+            .into_iter()
+            .map(|decision| ApprovalAnswer {
+                reason: rejection_reasons.remove(&decision.action_id),
+                shown: None,
+                decision,
+            })
+            .collect();
+        self.answer_conversation_approvals(conversation_id, turn_id, answers)
+    }
+
+    /// Records what a person answered. The turn goes on once each of its waiting calls is settled;
+    /// an approval of something else than what would run is asked for again.
+    pub fn answer_conversation_approvals(
+        &self,
+        conversation_id: &ConversationId,
+        turn_id: &str,
+        mut answers: Vec<ApprovalAnswer>,
     ) -> Result<AgentRunResult, HarnessError> {
         let _ = self.require_mutable_conversation(conversation_id)?;
         self.track_run(conversation_id, true, || {
@@ -2887,7 +3008,7 @@ impl<'a> LiliaConversationBridge<'a> {
             let session = self.ensure_conversation_session(conversation_id)?;
             let pre_resolve_seq = session.next_event_sequence;
             if session.session_id != old_session_id {
-                for decision in &mut decisions {
+                for ApprovalAnswer { decision, .. } in &mut answers {
                     if decision.session_id == old_session_id {
                         decision.session_id = session.session_id.clone();
                     }
@@ -2898,24 +3019,59 @@ impl<'a> LiliaConversationBridge<'a> {
             let model_override = self.conversation_model_override(conversation_id);
             let reasoning_effort = self.conversation_reasoning_effort(conversation_id);
             let last_user_prompt = last_user_prompt_from_session(&session);
-            match self.engine.resolve_approval_with_options_and_reasons(
-                &session.session_id,
-                &session.profile_id,
-                turn_id,
-                decisions,
-                permission_mode,
-                model_override.as_deref(),
-                reasoning_effort,
-                rejection_reasons,
-            ) {
+            let waiting = waiting_calls(&session);
+            let result = if waiting.is_empty() || permission_mode == AgentPermissionMode::ReadOnly {
+                let mut reasons = HashMap::new();
+                let mut decisions = Vec::with_capacity(answers.len());
+                for answer in answers {
+                    if let Some(reason) = answer.reason {
+                        reasons.insert(answer.decision.action_id.clone(), reason);
+                    }
+                    decisions.push(answer.decision);
+                }
+                self.engine.resolve_approval_with_options_and_reasons(
+                    &session.session_id,
+                    &session.profile_id,
+                    turn_id,
+                    decisions,
+                    permission_mode,
+                    model_override.as_deref(),
+                    reasoning_effort,
+                    reasons,
+                )
+            } else {
+                if waiting[0].0.turn_id != turn_id
+                    || !answers.iter().all(|answer| {
+                        waiting
+                            .iter()
+                            .any(|(request, _)| is_answer(&answer.decision, request))
+                    })
+                {
+                    return Err(HarnessError::Agent(
+                        "agent.approval.stale: the answer does not match a waiting call".into(),
+                    ));
+                }
+                self.settle_waiting_approvals(
+                    conversation_id,
+                    &session.session_id,
+                    &session.profile_id,
+                    permission_mode,
+                    AgentRunResult {
+                        status: AgentRunStatus::WaitingApproval,
+                        messages: session.messages.clone(),
+                        steps: Vec::new(),
+                        usage: AgentUsage::default(),
+                        cost_microunits: 0,
+                        output_resource: None,
+                        pending_approvals: Vec::new(),
+                        pending_interactions: Vec::new(),
+                        events: Vec::new(),
+                    },
+                    answers,
+                )
+            };
+            match result {
                 Ok(result) => {
-                    let result = self.auto_resolve_session_allowed_approvals(
-                        conversation_id,
-                        &session.session_id,
-                        &session.profile_id,
-                        permission_mode,
-                        result,
-                    )?;
                     if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
                         self.maybe_auto_extract_memories(
                             conversation_id,
@@ -3040,12 +3196,13 @@ impl<'a> LiliaConversationBridge<'a> {
                 reasoning_effort,
             ) {
                 Ok(result) => {
-                    let result = self.auto_resolve_session_allowed_approvals(
+                    let result = self.settle_waiting_approvals(
                         conversation_id,
                         &session.session_id,
                         &session.profile_id,
                         permission_mode,
                         result,
+                        Vec::new(),
                     )?;
                     if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
                         self.maybe_auto_extract_memories(
@@ -3192,11 +3349,13 @@ impl<'a> LiliaConversationBridge<'a> {
         };
         let provider_override = self.conversation_provider_override(conversation_id);
         let model_override = self.conversation_model_override(conversation_id);
-        self.engine.trajectory_for_conversation_target(
+        let mut view = self.engine.trajectory_for_conversation_target(
             binding.agent_session.as_str(),
             provider_override.as_deref(),
             model_override.as_deref(),
-        )
+        )?;
+        self.show_waiting_calls(conversation_id, &mut view)?;
+        Ok(view)
     }
 
     pub fn conversation_timeline_projection(
@@ -3211,8 +3370,9 @@ impl<'a> LiliaConversationBridge<'a> {
             return Ok(Vec::new());
         };
         let session = self.engine.get_session(binding.agent_session.as_str())?;
-        let trajectory =
+        let mut trajectory =
             LiliaTrajectoryView::from_events(binding.agent_session.as_str(), &session.events);
+        self.show_waiting_calls(conversation_id, &mut trajectory)?;
         Ok(
             crate::timeline_projection::project_trajectory_to_timeline_events(
                 conversation_id,
@@ -3243,7 +3403,7 @@ impl<'a> LiliaConversationBridge<'a> {
     pub fn conversation_pending_approvals(
         &self,
         conversation_id: &ConversationId,
-    ) -> Result<Vec<PermissionRequest>, HarnessError> {
+    ) -> Result<Vec<PendingApproval>, HarnessError> {
         Ok(self
             .conversation_trajectory(conversation_id)?
             .pending_approvals)
@@ -3564,25 +3724,6 @@ pub(crate) fn parse_retry_after_duration(message: &str) -> Option<Duration> {
         }
     }
     None
-}
-
-/// The input of the call `request` asks about: exactly one call of the batch the session waits on.
-/// Providers may repeat call ids, so an id alone does not tell which call is meant.
-fn pending_call_input(
-    session: &AgentSession,
-    request: &PermissionRequest,
-) -> Option<serde_json::Value> {
-    let metadata = session.messages.last()?.metadata.as_ref()?;
-    let pending = Vec::<PermissionRequest>::deserialize(metadata.get("pending_approvals")?).ok()?;
-    if !pending.contains(request) {
-        return None;
-    }
-    let calls = Vec::<AgentToolCall>::deserialize(metadata.get("tool_calls")?).ok()?;
-    let mut same_id = calls
-        .into_iter()
-        .filter(|call| call.call_id == request.action_id);
-    let call = same_id.next()?;
-    (call.name == request.tool && same_id.next().is_none()).then_some(call.input)
 }
 
 pub(crate) fn is_context_overflow_error(err: &HarnessError) -> bool {

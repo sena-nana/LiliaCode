@@ -3,7 +3,7 @@ mod interactions;
 pub(in crate::app) mod session_activity;
 mod streaming;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

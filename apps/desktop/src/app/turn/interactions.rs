@@ -1,4 +1,8 @@
+use lilia_harness::ApprovalAnswer;
+use nana_ui::runtime::view::Store;
+
 use super::*;
+use crate::store::{ApprovalRow, WorkbenchStore};
 
 impl LiliaDesktopApp {
     pub fn toggle_ask_user_option(
@@ -134,17 +138,17 @@ impl LiliaDesktopApp {
         let store = session.store;
         if !tool.trim().is_empty() {
             let trimmed_tool = tool.trim().to_owned();
-            let approval_summary = store
+            let rule_subject = store
                 .conversation()
                 .interactions()
                 .approvals()
                 .get_untracked()
                 .into_iter()
                 .find(|item| item.action_id == resolution.action_id)
-                .map(|item| item.summary)
+                .map(|item| item.rule_subject())
                 .unwrap_or_default();
             let (command_prefix, path_glob) =
-                extract_approval_rule_scope(&trimmed_tool, &approval_summary, pattern);
+                extract_approval_rule_scope(&trimmed_tool, &rule_subject, pattern);
             let scope_tag = command_prefix
                 .as_deref()
                 .or(path_glob.as_deref())
@@ -274,21 +278,9 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let turn_id = approvals[0].turn_id.clone();
-        let decisions: Vec<PermissionDecision> = approvals
-            .iter()
-            .filter(|a| a.turn_id == turn_id)
-            .map(|a| PermissionDecision {
-                session_id: a.session_id.clone(),
-                turn_id: a.turn_id.clone(),
-                action_id: a.action_id.clone(),
-                version: a.version,
-                decision: PermissionDecisionKind::Approved,
-            })
-            .collect();
-        let approved_ids: std::collections::HashSet<String> =
-            decisions.iter().map(|d| d.action_id.clone()).collect();
-        let mut remaining = approvals;
-        remaining.retain(|a| !approved_ids.contains(&a.action_id));
+        let (approved, remaining): (Vec<_>, Vec<_>) =
+            approvals.into_iter().partition(|a| a.turn_id == turn_id);
+        let answers: Vec<ApprovalAnswer> = approved.iter().map(ApprovalRow::approve).collect();
         let remaining_len = remaining.len();
         store
             .conversation()
@@ -307,15 +299,15 @@ impl LiliaDesktopApp {
                 ctx,
                 conversation_id,
                 "已全部批准，正在继续执行...",
-                move |exec, tid| exec.submit_conversation_approval(tid, &turn_id, decisions),
+                move |exec, tid| exec.answer_conversation_approvals(tid, &turn_id, answers),
             )
         } else {
             let parsed_conversation =
                 ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
-            self.harness_read().submit_conversation_approval(
+            self.harness_read().answer_conversation_approvals(
                 &parsed_conversation,
                 &turn_id,
-                decisions,
+                answers,
             )?;
             let current_project = store.shell().active_project_id().get_untracked();
             self.sync_store_from_harness(
@@ -362,25 +354,10 @@ impl LiliaDesktopApp {
 
         let parsed_conversation =
             ConversationId::new(&current_conversation).map_err(HarnessError::from)?;
-        let kind = if resolution.approved {
-            PermissionDecisionKind::Approved
-        } else {
-            PermissionDecisionKind::Rejected
-        };
         let action_id_key = resolution.action_id.clone();
-        let decision = PermissionDecision {
-            session_id: resolution.session_id,
-            turn_id: resolution.turn_id.clone(),
-            action_id: resolution.action_id,
-            version: resolution.version,
-            decision: kind,
-        };
-        let mut reasons_map = HashMap::new();
-        if !resolution.approved
-            && let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
-            reasons_map.insert(action_id_key.clone(), r.to_owned());
-        }
+        let turn_id = resolution.turn_id.clone();
+        let approved = resolution.approved;
+        let answer = answer_for(store, resolution, reason);
         let mut stored_reasons = store
             .conversation()
             .interactions()
@@ -393,21 +370,18 @@ impl LiliaDesktopApp {
                 .approval_rejection_reasons()
                 .set(stored_reasons);
         }
-        let result = self
-            .harness_read()
-            .submit_conversation_approval_with_reasons(
-                &parsed_conversation,
-                &resolution.turn_id,
-                vec![decision],
-                reasons_map,
-            )?;
+        let result = self.harness_read().answer_conversation_approvals(
+            &parsed_conversation,
+            &turn_id,
+            vec![answer],
+        )?;
         self.sync_store_from_harness(
             store,
             (!current_project.is_empty()).then_some(current_project.as_str()),
             Some(&current_conversation),
             None,
         )?;
-        if !resolution.approved {
+        if !approved {
             let toast_msg = match result.status {
                 lilia_harness::AgentRunStatus::Cancelled => "已停止生成",
                 _ => "已拒绝本次调用，代理将继续调整方案",
@@ -758,69 +732,7 @@ impl LiliaDesktopApp {
         context: &RuntimeProgramContext<DesktopMessage>,
         resolution: ApprovalResolution,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        let conversation_id = store.shell().active_conversation_id().get_untracked();
-        if Self::is_conversation_generating(store, &conversation_id) {
-            let msg = "当前会话正在生成回复，请等待完成或先点击停止";
-            self.show_toast(store, "warning", msg);
-            self.sync_window_toast(window_id, cx)?;
-            cx.flush_reactive()?;
-            return Ok(());
-        }
-        if conversation_id.is_empty() {
-            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
-                "当前没有选中用于交互确认的任务",
-            ))));
-        }
-        let kind = if resolution.approved {
-            PermissionDecisionKind::Approved
-        } else {
-            PermissionDecisionKind::Rejected
-        };
-        let turn_id = resolution.turn_id.clone();
-        let resolved_action_id = resolution.action_id.clone();
-        let decision = PermissionDecision {
-            session_id: resolution.session_id,
-            turn_id: resolution.turn_id,
-            action_id: resolution.action_id,
-            version: resolution.version,
-            decision: kind,
-        };
-        let mut remaining_approvals = store
-            .conversation()
-            .interactions()
-            .approvals()
-            .get_untracked();
-        remaining_approvals.retain(|item| item.action_id != resolved_action_id);
-        let remaining_count = remaining_approvals.len();
-        store
-            .conversation()
-            .interactions()
-            .approvals()
-            .set(remaining_approvals);
-        store
-            .conversation()
-            .interactions()
-            .pending_approval_count()
-            .set(remaining_count);
-        let initial_status = if resolution.approved {
-            "正在继续执行..."
-        } else {
-            self.show_toast(store, "info", "已拒绝本次调用，代理将继续调整方案");
-            self.sync_window_toast(window_id, cx)?;
-            "已拒绝本次调用，代理将继续调整方案..."
-        };
-        self.spawn_turn_worker(
-            window_id,
-            cx,
-            context,
-            conversation_id,
-            initial_status,
-            move |exec, tid| exec.submit_conversation_approval(tid, &turn_id, vec![decision]),
-        )
+        self.start_async_approval_with_reason(window_id, cx, context, resolution, None)
     }
 
     pub(in crate::app) fn start_async_approval_with_reason(
@@ -848,26 +760,10 @@ impl LiliaDesktopApp {
                 "当前没有选中用于交互确认的任务",
             ))));
         }
-        let kind = if resolution.approved {
-            PermissionDecisionKind::Approved
-        } else {
-            PermissionDecisionKind::Rejected
-        };
         let turn_id = resolution.turn_id.clone();
         let resolved_action_id = resolution.action_id.clone();
-        let decision = PermissionDecision {
-            session_id: resolution.session_id,
-            turn_id: resolution.turn_id,
-            action_id: resolution.action_id,
-            version: resolution.version,
-            decision: kind,
-        };
-        let mut reasons_map = HashMap::new();
-        if !resolution.approved
-            && let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
-            reasons_map.insert(resolved_action_id.clone(), r.to_owned());
-        }
+        let approved = resolution.approved;
+        let answer = answer_for(store, resolution, reason);
         let mut stored_reasons = store
             .conversation()
             .interactions()
@@ -897,7 +793,7 @@ impl LiliaDesktopApp {
             .interactions()
             .pending_approval_count()
             .set(remaining_count);
-        let initial_status = if resolution.approved {
+        let initial_status = if approved {
             "正在继续执行..."
         } else {
             self.show_toast(store, "info", "已拒绝本次调用，代理将继续调整方案");
@@ -910,15 +806,49 @@ impl LiliaDesktopApp {
             context,
             conversation_id,
             initial_status,
-            move |exec, tid| {
-                exec.submit_conversation_approval_with_reasons(
-                    tid,
-                    &turn_id,
-                    vec![decision],
-                    reasons_map,
-                )
-            },
+            move |exec, tid| exec.answer_conversation_approvals(tid, &turn_id, vec![answer]),
         )
+    }
+}
+
+/// The answer to the approval on the card. Without a card nothing was shown, and an approval then
+/// does not count.
+fn answer_for(
+    store: Store<WorkbenchStore>,
+    resolution: ApprovalResolution,
+    reason: Option<String>,
+) -> ApprovalAnswer {
+    let shown = store
+        .conversation()
+        .interactions()
+        .approvals()
+        .get_untracked()
+        .into_iter()
+        .find(|row| {
+            row.session_id == resolution.session_id
+                && row.turn_id == resolution.turn_id
+                && row.action_id == resolution.action_id
+                && row.version == resolution.version
+        })
+        .map(|row| row.shown_digest())
+        .unwrap_or_default();
+    let decision = if resolution.approved {
+        PermissionDecisionKind::Approved
+    } else {
+        PermissionDecisionKind::Rejected
+    };
+    ApprovalAnswer {
+        decision: PermissionDecision {
+            session_id: resolution.session_id,
+            turn_id: resolution.turn_id,
+            action_id: resolution.action_id,
+            version: resolution.version,
+            decision,
+        },
+        shown: Some(shown),
+        reason: reason
+            .map(|reason| reason.trim().to_owned())
+            .filter(|reason| !resolution.approved && !reason.is_empty()),
     }
 }
 

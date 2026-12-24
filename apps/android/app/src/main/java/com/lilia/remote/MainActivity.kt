@@ -9,6 +9,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,6 +28,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -1179,9 +1182,20 @@ private fun TaskDetailScreen(
                 selectedInteractionOptions,
                 interactionResponse,
             )
+            val bodyScroll = remember(interaction.requestId) { ScrollState(0) }
             Panel {
                 Text(interaction.title, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
-                Text(interaction.body, color = Muted, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    interaction.body,
+                    modifier = Modifier
+                        .heightIn(max = 240.dp)
+                        .verticalScroll(bodyScroll),
+                    color = Muted,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (bodyScroll.canScrollForward) {
+                    Text("向下滑动查看全部", color = Muted, style = MaterialTheme.typography.bodySmall)
+                }
                 if (optionQuestion != null) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         optionQuestion.options.forEach { option ->

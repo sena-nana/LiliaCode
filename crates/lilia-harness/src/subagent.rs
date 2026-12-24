@@ -1016,8 +1016,9 @@ impl SubagentManager {
         })
     }
 
-    /// Whether the user allowed `tool` for the rest of the parent's session.
-    fn parent_allows_tool(&self, parent_session_id: &str, tool: &str) -> bool {
+    /// Whether the user allowed `tool` for the rest of the parent's session, for this input too.
+    fn parent_allows_tool(&self, parent_session_id: &str, tool: &str, input: &Value) -> bool {
+        let (command, _) = extract_command_and_paths_from_args(input);
         self.permission_modes.as_ref().is_some_and(|modes| {
             resolve_conversation_id_for_session(
                 self.product_store.as_deref(),
@@ -1025,7 +1026,7 @@ impl SubagentManager {
                 parent_session_id,
             )
             .is_some_and(|conversation_id| {
-                modes.is_tool_allowed_for_session(&conversation_id, tool)
+                modes.session_grant_covers(&conversation_id, tool, command.as_deref())
             })
         })
     }
@@ -1074,7 +1075,7 @@ impl SubagentManager {
         }
     }
 
-    fn is_unattended(&self, session_id: &str) -> bool {
+    pub(crate) fn is_unattended(&self, session_id: &str) -> bool {
         let owner = self.owner_of(session_id);
         self.unattended_owners
             .lock()
@@ -3072,9 +3073,11 @@ impl SubagentManager {
                                 ),
                                 version: 1,
                             };
-                            let decision = if self
-                                .parent_allows_tool(parent_session_id, &tool_call.name)
-                            {
+                            let decision = if self.parent_allows_tool(
+                                parent_session_id,
+                                &tool_call.name,
+                                eff_in,
+                            ) {
                                 Some(PermissionDecisionKind::Approved)
                             } else {
                                 self.set_awaiting_approval(subagent_id, true);

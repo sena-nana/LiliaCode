@@ -333,12 +333,12 @@ fn a_turn_that_waits_for_approval_is_summed_up_once_it_ends() {
         .runtime
         .submit_conversation_approval(
             &conversation.id,
-            &pending[0].turn_id,
+            &pending[0].request.turn_id,
             vec![PermissionDecision {
-                session_id: pending[0].session_id.clone(),
-                turn_id: pending[0].turn_id.clone(),
-                action_id: pending[0].action_id.clone(),
-                version: pending[0].version,
+                session_id: pending[0].request.session_id.clone(),
+                turn_id: pending[0].request.turn_id.clone(),
+                action_id: pending[0].request.action_id.clone(),
+                version: pending[0].request.version,
                 decision: PermissionDecisionKind::Approved,
             }],
         )

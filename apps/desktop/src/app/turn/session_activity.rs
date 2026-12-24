@@ -6,7 +6,7 @@ use std::time::Duration;
 use lilia_contracts::ConversationId;
 use lilia_harness::{
     HarnessError, LiliaHarnessRuntime, LiliaMode, PermissionDecisionKind, ProcessInfo,
-    SubagentApprovalQueue,
+    SubagentApprovalQueue, describe_tool_input,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -59,49 +59,6 @@ pub(in crate::app) fn collect_session_activity(
             })
             .collect(),
     }
-}
-
-/// The whole input, one field per line, with a command written the way it would be typed.
-fn describe_tool_input(input: &serde_json::Value) -> String {
-    let plain = |value: &serde_json::Value| match value.as_str() {
-        Some(text) => text.to_owned(),
-        None => value.to_string(),
-    };
-    let Some(fields) = input.as_object() else {
-        return plain(input);
-    };
-    let args = fields.get("args").and_then(|args| args.as_array());
-    let command = fields
-        .get("program")
-        .and_then(|program| program.as_str())
-        .map(|program| {
-            std::iter::once(program.to_owned())
-                .chain(args.into_iter().flatten().map(plain))
-                .map(|word| {
-                    let is_bare = !word.is_empty()
-                        && !word.contains(|c: char| {
-                            c.is_whitespace() || c.is_control() || "\"'\\".contains(c)
-                        });
-                    if is_bare { word } else { format!("{word:?}") }
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        });
-    let hidden: &[&str] = match (&command, args) {
-        (Some(_), Some(_)) => &["program", "args"],
-        (Some(_), None) => &["program"],
-        _ => &[],
-    };
-    command
-        .into_iter()
-        .chain(
-            fields
-                .iter()
-                .filter(|(key, _)| !hidden.contains(&key.as_str()))
-                .map(|(key, value)| format!("{key}: {}", plain(value))),
-        )
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn collect_subagent_approvals(
@@ -385,27 +342,5 @@ impl LiliaDesktopApp {
         self.harness_read()
             .set_conversation_mode_override(&conversation, Some(mode))?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::describe_tool_input;
-    use serde_json::json;
-
-    #[test]
-    fn approval_details_show_the_whole_command_without_ambiguity() {
-        assert_eq!(
-            describe_tool_input(&json!({
-                "program": "git",
-                "args": ["commit", "-m", "two words", ""],
-                "cwd": "docs"
-            })),
-            "git commit -m \"two words\" \"\"\ncwd: docs"
-        );
-        assert_eq!(
-            describe_tool_input(&json!({ "path": "a.txt", "content": "x\ny" })),
-            "content: x\ny\npath: a.txt"
-        );
     }
 }

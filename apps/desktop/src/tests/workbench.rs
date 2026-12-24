@@ -2428,6 +2428,7 @@ fn blocking_interaction_disables_composer_send_until_resolved() {
                 action_id: String::from("act-1"),
                 tool: String::from("terminal.exec"),
                 summary: String::from("cargo test"),
+                input: None,
                 version: 1,
             }]);
     }

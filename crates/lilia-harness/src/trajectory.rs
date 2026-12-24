@@ -12,6 +12,7 @@ use crate::pricing::{
     ResolvedModelLimits, estimate_usage_cost_usd_for_protocol,
     input_tokens_exclude_cache_for_protocol, resolve_model_limits,
 };
+use crate::waiting_approval::PendingApproval;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RecalledMemoryRef {
@@ -27,7 +28,7 @@ pub struct LiliaTrajectoryView {
     pub last_sequence: Option<u64>,
     pub groups: Vec<SessionTrajectoryGroup>,
     #[serde(default)]
-    pub pending_approvals: Vec<PermissionRequest>,
+    pub pending_approvals: Vec<PendingApproval>,
     #[serde(default)]
     pub metrics: TrajectoryMetrics,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,7 +78,10 @@ impl LiliaTrajectoryView {
     pub fn from_events(session_id: &str, events: &[AgentEventEnvelope]) -> Self {
         let trajectory: SessionTrajectory = project_session_trajectory(session_id, events);
         let last_sequence = events.iter().map(|env| env.sequence).max();
-        let pending_approvals = pending_approvals_from_events(events);
+        let pending_approvals = pending_approvals_from_events(events)
+            .into_iter()
+            .map(PendingApproval::from)
+            .collect();
         let (settled_turn_ids, interrupted_turn_ids) = turn_settlement_from_events(events);
         let recalled_memories_by_turn = recalled_memories_from_events(events);
         Self {
@@ -319,7 +323,8 @@ pub fn pending_approvals_from_events(events: &[AgentEventEnvelope]) -> Vec<Permi
             AgentEvent::ApprovalRequest { request }
                 if (request.turn_id == active_turn_id
                     || env.meta.turn_id.as_deref() == Some(active_turn_id))
-                    && !completed_later.contains(request.action_id.as_str()) =>
+                    && !completed_later.contains(request.action_id.as_str())
+                    && !pending.contains(request) =>
             {
                 pending.push(request.clone());
             }

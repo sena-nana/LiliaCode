@@ -87,7 +87,7 @@ use crate::memory_service::{
 };
 use crate::mode::{LiliaMode, LiliaProfileSpec};
 use crate::permission_mode::{
-    LiliaPermissionMode, PermissionModeRegistry, PermissionRuleAction,
+    AutomaticDecision, LiliaPermissionMode, PermissionModeRegistry, PermissionRuleAction,
     extract_command_and_paths_from_args, is_safe_bypass_command,
     runs_shell_command,
 };
@@ -106,7 +106,9 @@ use crate::prompt_engine::{
 use crate::command_isolation::{CommandIsolationPrefs, CommandIsolationStore};
 use crate::extension_sources::{ExtensionSources, model_prompt_evaluator};
 use crate::gemini::{GEMINI_PROTOCOL, GeminiAdapter};
-use crate::model_middleware::{AdapterMiddlewareContext, ToolMediaSources};
+use crate::model_middleware::{
+    AdapterMiddlewareContext, PendingDenials, ToolMediaSources, apply_denials,
+};
 use crate::provider_config::LiliaModelLimits;
 use crate::proxy_bridge::{LocalProxyBridge, is_non_loopback_http_endpoint};
 use crate::session_store::SqliteSessionPersistence;
@@ -119,6 +121,7 @@ use crate::subagent::{
 use crate::terminal::LiliaPtyTerminalService;
 use crate::todo::{TodoStore, todo_plugin, todo_tool_descriptor};
 use crate::trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
+use crate::waiting_approval::{Denial, JudgedCalls};
 
 pub const DEFAULT_MAX_WORKSPACE_READ_BYTES: usize = 512 * 1024;
 pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 900;
@@ -1094,7 +1097,6 @@ impl std::fmt::Debug for TerminalStreamSubscription {
 }
 
 /// Inputs that hooks changed, by the approval request they wait on.
-type PendingModifiedInputs = Arc<Mutex<Vec<(PermissionRequest, Value)>>>;
 type ProfilePromptMetaMap = Arc<RwLock<BTreeMap<String, (LiliaMode, Vec<String>)>>>;
 
 /// Single source of truth for resolving active provider, model, protocol family,
@@ -1380,8 +1382,8 @@ pub struct LiliaAgentEngine {
     provider_proxies: Mutex<BTreeMap<String, String>>,
     provider_bridges: Mutex<BTreeMap<String, Arc<LocalProxyBridge>>>,
     retired_bridges: Mutex<Vec<Arc<LocalProxyBridge>>>,
-    pending_denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
-    pending_modified_inputs: PendingModifiedInputs,
+    pending_denials: PendingDenials,
+    judged_calls: Arc<JudgedCalls>,
     active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
     _skill_watcher: Option<SkillDirectoryWatcher>,
     conversation_overrides: Arc<ConversationModelSettingsRegistry>,
@@ -1754,8 +1756,7 @@ impl LiliaAgentEngine {
         let mut initial_provider_model_limits = BTreeMap::new();
         let mut initial_provider_proxies = BTreeMap::new();
         let mut initial_provider_bridges = BTreeMap::new();
-        let pending_denial_reasons: Arc<Mutex<HashMap<(String, String), String>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_denials: PendingDenials = Arc::new(Mutex::new(HashMap::new()));
         let session_context_anchors: Arc<Mutex<HashMap<String, StepContextAnchor>>> =
             Arc::new(Mutex::new(HashMap::new()));
         for provider_cfg in &config.providers {
@@ -1785,7 +1786,7 @@ impl LiliaAgentEngine {
         let provider_model_limits = Arc::new(Mutex::new(initial_provider_model_limits));
         let conversation_stream_hub = Arc::new(ConversationLiveStreamHub::new());
         let adapter_middleware = AdapterMiddlewareContext::new(
-            Arc::clone(&pending_denial_reasons),
+            Arc::clone(&pending_denials),
             Arc::clone(&session_context_anchors),
             Arc::clone(&provider_protocols),
             Arc::clone(&provider_context_windows),
@@ -1828,7 +1829,7 @@ impl LiliaAgentEngine {
         let hook_messages = ScopedHookMessageBuffer::new();
         let active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let pending_modified_inputs = PendingModifiedInputs::default();
+        let judged_calls = Arc::<JudgedCalls>::default();
         let deferred = Arc::new(DeferredHostClient::new("lilia.harness.agent"));
         let client: RuntimeClientRef = deferred.clone();
         let extensions = ExtensionSources {
@@ -1915,7 +1916,7 @@ impl LiliaAgentEngine {
                     Arc::clone(&permission_modes),
                     bundle.tools.clone(),
                     Arc::clone(&active_session_skills),
-                    Arc::clone(&pending_modified_inputs),
+                    Arc::clone(&judged_calls),
                     config.product_store.clone(),
                     config.subagent_parent_sessions.clone(),
                 ))
@@ -2512,8 +2513,8 @@ impl LiliaAgentEngine {
             provider_proxies: Mutex::new(initial_provider_proxies),
             provider_bridges: Mutex::new(initial_provider_bridges),
             retired_bridges: Mutex::new(Vec::new()),
-            pending_denial_reasons,
-            pending_modified_inputs,
+            pending_denials,
+            judged_calls,
             active_session_skills,
             _skill_watcher: skills_watcher_res,
             conversation_overrides,
@@ -2596,47 +2597,8 @@ impl LiliaAgentEngine {
             .unwrap_or_default()
     }
 
-    pub(crate) fn record_pending_denial_reason(
-        &self,
-        session_id: &str,
-        action_id: &str,
-        reason: &str,
-    ) {
-        let trimmed = reason.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if let Ok(mut guard) = self.pending_denial_reasons.lock() {
-            guard.insert(
-                (session_id.to_owned(), action_id.to_owned()),
-                trimmed.to_owned(),
-            );
-        }
-    }
-
-    pub(crate) fn record_pending_modified_input(
-        &self,
-        request: &PermissionRequest,
-        modified_input: Value,
-    ) {
-        if let Ok(mut guard) = self.pending_modified_inputs.lock() {
-            guard.retain(|(pending, _)| pending != request);
-            guard.push((request.clone(), modified_input));
-        }
-    }
-
-    pub(crate) fn pending_modified_input(&self, request: &PermissionRequest) -> Option<Value> {
-        let guard = self.pending_modified_inputs.lock().ok()?;
-        guard
-            .iter()
-            .find(|(pending, _)| pending == request)
-            .map(|(_, input)| input.clone())
-    }
-
-    fn discard_modified_inputs(&self, ended: impl Fn(&PermissionRequest) -> bool) {
-        if let Ok(mut guard) = self.pending_modified_inputs.lock() {
-            guard.retain(|(request, _)| !ended(request));
-        }
+    pub(crate) fn judged_calls(&self) -> &JudgedCalls {
+        &self.judged_calls
     }
 
     pub fn subagent_transcript(
@@ -3870,7 +3832,7 @@ impl LiliaAgentEngine {
             && let Some(sid) = session_id_for_cancel.as_deref()
         {
             // Kept when a run fails: its approvals may still be waiting for an answer.
-            self.discard_modified_inputs(|request| {
+            self.judged_calls.discard(|request| {
                 request.session_id == sid && !result.pending_approvals.contains(request)
             });
             self.finalize_turn_session_anchor(sid, &result.status);
@@ -3981,9 +3943,8 @@ impl LiliaAgentEngine {
         live_partial: Option<String>,
     ) -> Option<String> {
         let sid = session_id?;
-        self.discard_modified_inputs(|request| {
-            request.session_id == sid && request.turn_id == turn_id
-        });
+        self.judged_calls
+            .discard(|request| request.session_id == sid && request.turn_id == turn_id);
         let session = self.get_session(sid).ok()?;
 
         let mut partial = String::new();
@@ -4455,36 +4416,46 @@ impl LiliaAgentEngine {
         reasoning_effort: ReasoningEffort,
         rejection_reasons: HashMap<String, String>,
     ) -> Result<AgentRunResult, HarnessError> {
-        if !rejection_reasons.is_empty()
-            && let Ok(mut guard) = self.pending_denial_reasons.lock()
-        {
-            for decision in &decisions {
-                if decision.decision == PermissionDecisionKind::Rejected
-                    && let Some(reason) = rejection_reasons.get(&decision.action_id)
-                {
-                    let trimmed = reason.trim();
-                    if !trimmed.is_empty() {
-                        guard.insert(
-                            (session_id.to_owned(), decision.action_id.clone()),
-                            trimmed.to_owned(),
-                        );
-                    }
-                }
-            }
-        }
-        let decision_keys: Vec<(String, String)> = decisions
+        let denials = decisions
             .iter()
-            .map(|d| (session_id.to_owned(), d.action_id.clone()))
+            .filter(|decision| decision.decision == PermissionDecisionKind::Rejected)
+            .filter_map(|decision| {
+                let reason = rejection_reasons.get(&decision.action_id)?.trim();
+                (!reason.is_empty()).then(|| {
+                    (
+                        decision.action_id.clone(),
+                        Denial::ByPerson(reason.to_owned()),
+                    )
+                })
+            })
             .collect();
-        let mut effective_rejection_reasons = rejection_reasons;
-        if let Ok(guard) = self.pending_denial_reasons.lock() {
-            for (sid, aid) in &decision_keys {
-                if !effective_rejection_reasons.contains_key(aid)
-                    && let Some(reason) = guard.get(&(sid.clone(), aid.clone()))
-                {
-                    effective_rejection_reasons.insert(aid.clone(), reason.clone());
-                }
-            }
+        self.resolve_approval_with_denials(
+            session_id,
+            profile_id,
+            turn_id,
+            decisions,
+            permission_mode,
+            model_override,
+            reasoning_effort,
+            denials,
+        )
+    }
+
+    /// `denials` gives, by call id, the reason of each refused call that has one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_approval_with_denials(
+        &self,
+        session_id: &str,
+        profile_id: &str,
+        turn_id: &str,
+        decisions: Vec<PermissionDecision>,
+        permission_mode: AgentPermissionMode,
+        model_override: Option<&str>,
+        reasoning_effort: ReasoningEffort,
+        denials: HashMap<String, Denial>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        if let Ok(mut guard) = self.pending_denials.lock() {
+            guard.insert(session_id.to_owned(), denials.clone());
         }
         let mut request = AgentRunRequest::new(profile_id, Vec::new());
         request.session_id = Some(session_id.to_owned());
@@ -4501,44 +4472,11 @@ impl LiliaAgentEngine {
             &mut request,
         );
         let run_res = self.run_turn(request);
-        if let Ok(mut guard) = self.pending_denial_reasons.lock() {
-            for key in &decision_keys {
-                guard.remove(key);
-            }
+        if let Ok(mut guard) = self.pending_denials.lock() {
+            guard.remove(session_id);
         }
         let mut result = run_res?;
-        if !effective_rejection_reasons.is_empty() {
-            for msg in &mut result.messages {
-                if msg.role != AgentRole::Tool {
-                    continue;
-                }
-                let call_id = msg
-                    .metadata
-                    .as_ref()
-                    .and_then(|meta| meta.get("call_id").or_else(|| meta.get("tool_call_id")))
-                    .and_then(Value::as_str);
-                let Some(cid) = call_id else {
-                    continue;
-                };
-                let Some(reason) = effective_rejection_reasons.get(cid) else {
-                    continue;
-                };
-                let trimmed = reason.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let tool_label = msg.name.as_deref().unwrap_or("tool");
-                let enriched_msg =
-                    format!("tool execution denied by user for `{tool_label}`: {trimmed}");
-                let enriched_err = AgentError::new("agent.approval.denied", enriched_msg.clone());
-                msg.content = serde_json::to_string(&enriched_err).unwrap_or(enriched_msg.clone());
-                if let Some(meta) = msg.metadata.as_mut()
-                    && let Some(err_obj) = meta.get_mut("error").and_then(Value::as_object_mut)
-                {
-                    err_obj.insert("message".into(), Value::String(enriched_msg));
-                }
-            }
-        }
+        apply_denials(&mut result.messages, &denials);
         Ok(result)
     }
 
@@ -6324,6 +6262,32 @@ struct HarnessPtcHookBridge {
     subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
 }
 
+fn automatic_decision_for_session(
+    permission_modes: &PermissionModeRegistry,
+    product_store: Option<&SqliteProductStore>,
+    subagent_parent_sessions: Option<&Arc<RwLock<HashMap<String, String>>>>,
+    session_id: Option<&str>,
+    tool_name: &str,
+    side_effect: &ToolSideEffect,
+    input: &Value,
+) -> AutomaticDecision {
+    let conversation_id = session_id.and_then(|sid| {
+        resolve_conversation_id_for_session(product_store, subagent_parent_sessions, sid)
+    });
+    let mode = conversation_id
+        .as_ref()
+        .and_then(|id| permission_modes.lilia_mode_for(id))
+        .or_else(|| permission_modes.global_default())
+        .unwrap_or_default();
+    permission_modes.automatic_decision(
+        conversation_id.as_ref(),
+        mode,
+        tool_name,
+        side_effect,
+        input,
+    )
+}
+
 fn check_active_skill_tool_policy(
     extensions: &ExtensionSources,
     workspace: Option<&Path>,
@@ -6567,25 +6531,33 @@ impl HarnessPtcHookBridge {
             return Ok(PtcHookDecision::Deny { reason });
         }
 
+        // Nobody can be asked about a single call of a tool program, and a session grant does not
+        // cover unsafe commands.
+        let conversation_id = session_id.and_then(|sid| {
+            resolve_conversation_id_for_session(
+                self.product_store.as_deref(),
+                self.subagent_parent_sessions.as_ref(),
+                sid,
+            )
+        });
+        let is_bypassed = conversation_id
+            .as_ref()
+            .and_then(|id| self.permission_modes.lilia_mode_for(id))
+            .or_else(|| self.permission_modes.global_default())
+            == Some(LiliaPermissionMode::Bypass);
+        let is_granted = scope == PTC_HOOK_SCOPE
+            && conversation_id.as_ref().is_some_and(|id| {
+                self.permission_modes
+                    .is_tool_allowed_for_session(id, tool_name)
+            });
         if runs_shell_command(tool_name)
-            && session_id
-                .and_then(|sid| {
-                    resolve_conversation_id_for_session(
-                        self.product_store.as_deref(),
-                        self.subagent_parent_sessions.as_ref(),
-                        sid,
-                    )
-                })
-                .and_then(|tid| self.permission_modes.lilia_mode_for(&tid))
-                .or_else(|| self.permission_modes.global_default())
-                == Some(LiliaPermissionMode::Bypass)
+            && (is_bypassed || is_granted)
+            && rule_action != Some(PermissionRuleAction::Allow)
+            && !cmd.as_deref().is_some_and(is_safe_bypass_command)
         {
-            let rule_allowed = rule_action == Some(PermissionRuleAction::Allow);
-            if !rule_allowed && !cmd.as_deref().is_some_and(is_safe_bypass_command) {
-                return Ok(PtcHookDecision::Deny {
-                    reason: "destructive or unverified terminal command blocked in bypass mode; requires explicit interactive approval".to_owned(),
-                });
-            }
+            return Ok(PtcHookDecision::Deny {
+                reason: "destructive or unverified terminal command blocked; requires explicit interactive approval".to_owned(),
+            });
         }
         let engine =
             self.extensions
@@ -6602,6 +6574,14 @@ impl HarnessPtcHookBridge {
                 reason: format!("pre_tool_use hook failed: {err}"),
             })?;
         self.record_injected_messages(scope, session_id, outcome.injected_messages.clone());
+        let changed_input_refusal = || PtcHookDecision::Deny {
+            reason: append_hook_notices_to_reason(
+                format!(
+                    "a lifecycle hook changed the input of `{tool_name}`, which then needs approval; call the tool on its own so that the user can approve it"
+                ),
+                &outcome.injected_messages,
+            ),
+        };
         match outcome.decision {
             HookDecisionKind::Deny => Ok(PtcHookDecision::Deny {
                 reason: append_hook_notices_to_reason(
@@ -6611,6 +6591,12 @@ impl HarnessPtcHookBridge {
                     &outcome.injected_messages,
                 ),
             }),
+            // The caller would run the input that the hook replaced.
+            HookDecisionKind::Ask
+                if outcome.modified_input.as_ref().is_some_and(|m| m != input) =>
+            {
+                Ok(changed_input_refusal())
+            }
             HookDecisionKind::Ask => Ok(PtcHookDecision::Ask {
                 reason: append_hook_notices_to_reason(
                     outcome.reason.unwrap_or_else(|| {
@@ -6636,13 +6622,7 @@ impl HarnessPtcHookBridge {
                                 ),
                             });
                         }
-                        Some(PermissionRuleAction::Ask) => {
-                            return Ok(PtcHookDecision::Ask {
-                                reason: format!(
-                                    "permission rule requires approval after hook input modification for `{tool_name}`"
-                                ),
-                            });
-                        }
+                        Some(PermissionRuleAction::Ask) => return Ok(changed_input_refusal()),
                         Some(PermissionRuleAction::Allow) | None => {}
                     }
                     if runs_shell_command(tool_name)
@@ -6666,6 +6646,24 @@ impl HarnessPtcHookBridge {
                             });
                         }
                     }
+                }
+                // Subagents ask for each call on their own, with the changed input; a program was
+                // approved as a whole, without it.
+                if scope == PTC_HOOK_SCOPE
+                    && effective != input
+                    && let Ok(descriptor) = self.tool_registry.get(tool_name)
+                    && descriptor.requires_approval
+                    && automatic_decision_for_session(
+                        &self.permission_modes,
+                        self.product_store.as_deref(),
+                        self.subagent_parent_sessions.as_ref(),
+                        session_id,
+                        tool_name,
+                        &descriptor.side_effect,
+                        effective,
+                    ) != AutomaticDecision::Approved
+                {
+                    return Ok(changed_input_refusal());
                 }
                 if let Some(batch_key) = checkpoint_batch_key(tool_name, effective)
                     && let Some((sid, tid)) = self.checkpoint_owner(session_id)
@@ -6897,7 +6895,7 @@ struct HookInterceptingToolRunner {
     permission_modes: Arc<PermissionModeRegistry>,
     tool_registry: ToolRegistry,
     active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
-    pending_modified_inputs: PendingModifiedInputs,
+    judged_calls: Arc<JudgedCalls>,
     product_store: Option<Arc<SqliteProductStore>>,
     subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
     in_flight: HashMap<RuntimeTaskId, PendingToolHookContext>,
@@ -6919,7 +6917,7 @@ impl HookInterceptingToolRunner {
         permission_modes: Arc<PermissionModeRegistry>,
         tool_registry: ToolRegistry,
         active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
-        pending_modified_inputs: PendingModifiedInputs,
+        judged_calls: Arc<JudgedCalls>,
         product_store: Option<Arc<SqliteProductStore>>,
         subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
     ) -> Self {
@@ -6936,7 +6934,7 @@ impl HookInterceptingToolRunner {
             permission_modes,
             tool_registry,
             active_session_skills,
-            pending_modified_inputs,
+            judged_calls,
             product_store,
             subagent_parent_sessions,
             in_flight: HashMap::new(),
@@ -7000,6 +6998,80 @@ impl HookInterceptingToolRunner {
             }
         }
         None
+    }
+
+    /// Runs the `PreToolUse` hooks of a call that was not judged while it waited, applies their
+    /// input and returns their messages, or the code and reason of the refusal.
+    fn run_pre_tool_hooks(
+        &self,
+        req: &mut AgentToolExecuteRequest,
+        already_approved: bool,
+        workspace: Option<PathBuf>,
+        turn_id: Option<&str>,
+    ) -> Result<Vec<String>, (&'static str, String)> {
+        let denied = |reason: String| ("agent.permission.denied", reason);
+        let outcome = self
+            .extensions
+            .hook_engine(workspace)
+            .map_err(|err| denied(format!("failed loading hooks: {err}")))?
+            .run_pre_tool_use(
+                req.session_id.as_deref(),
+                turn_id,
+                &req.name,
+                req.input.clone(),
+            )
+            .map_err(|err| denied(format!("pre_tool_use hook failed: {err}")))?;
+        let refuse = |code, default: String| {
+            let reason = outcome.reason.clone().unwrap_or(default);
+            Err((
+                code,
+                append_hook_notices_to_reason(reason, &outcome.injected_messages),
+            ))
+        };
+        match outcome.decision {
+            HookDecisionKind::Deny => {
+                return refuse(
+                    "agent.permission.denied",
+                    format!("denied by lifecycle hook for `{}`", req.name),
+                );
+            }
+            HookDecisionKind::Ask if !already_approved => {
+                return refuse(
+                    "agent.approval_required",
+                    format!("lifecycle hook requires approval for `{}`", req.name),
+                );
+            }
+            _ => {}
+        }
+        if let Some(modified) = outcome.modified_input
+            && modified != req.input
+        {
+            req.input = modified;
+            if let Some(refusal) = self.check_input_policy(req, false, true) {
+                return Err(refusal);
+            }
+            // The approval was given for another input.
+            if let Some(approval) = &req.approval
+                && automatic_decision_for_session(
+                    &self.permission_modes,
+                    self.product_store.as_deref(),
+                    self.subagent_parent_sessions.as_ref(),
+                    req.session_id.as_deref(),
+                    &req.name,
+                    &approval.request.side_effect,
+                    &req.input,
+                ) != AutomaticDecision::Approved
+            {
+                return Err((
+                    "agent.approval_required",
+                    format!(
+                        "a lifecycle hook changed the approved input of `{}`",
+                        req.name
+                    ),
+                ));
+            }
+        }
+        Ok(outcome.injected_messages)
     }
 
     fn drain_ptc_hook_messages(&self, session_id: Option<&str>) -> Vec<String> {
@@ -7108,22 +7180,29 @@ impl Runner for HookInterceptingToolRunner {
                 && let Ok(mut req) =
                     serde_json::from_value::<AgentToolExecuteRequest>(task.payload.clone().into())
             {
-                let mut already_approved = req
+                let already_approved = req
                     .approval
                     .as_ref()
                     .is_some_and(|app| app.decision.decision == PermissionDecisionKind::Approved);
-                if let Some(approval) = &req.approval
-                    && let Ok(mut guard) = self.pending_modified_inputs.lock()
-                    && let Some(index) = guard
-                        .iter()
-                        .position(|(request, _)| *request == approval.request)
-                    && let (_, staged_mod) = guard.remove(index)
-                    && staged_mod != req.input
-                {
-                    req.input = staged_mod;
-                    if let Ok(encoded) = serde_json::to_value(&req) {
-                        task.payload = encoded.into();
+                let judged = req
+                    .approval
+                    .as_ref()
+                    .and_then(|approval| self.judged_calls.take(&approval.request));
+                let model_input = req.input.clone();
+                if let Some(call) = &judged {
+                    if let Some(reason) = &call.refusal {
+                        short_circuited.insert(
+                            idx,
+                            blocked_tool_completion(
+                                entry,
+                                &req,
+                                "agent.permission.denied",
+                                reason.clone(),
+                            ),
+                        );
+                        continue;
                     }
+                    req.input = call.input().clone();
                 }
                 if let Some(sid) = req.session_id.as_deref()
                     && let Some(conversation_id) = resolve_conversation_id_for_session(
@@ -7171,133 +7250,26 @@ impl Runner for HookInterceptingToolRunner {
                     continue;
                 }
                 let active_turn_id = self.active_turn_id(req.session_id.as_deref());
-                let pre_injected_messages;
-                match self.extensions.hook_engine(workspace) {
-                    Ok(engine) => match engine.run_pre_tool_use(
-                        req.session_id.as_deref(),
+                let pre_injected_messages = match judged {
+                    Some(call) => call.notices,
+                    None => match self.run_pre_tool_hooks(
+                        &mut req,
+                        already_approved,
+                        workspace,
                         active_turn_id.as_deref(),
-                        &req.name,
-                        req.input.clone(),
                     ) {
-                        Ok(outcome) => {
-                            pre_injected_messages = outcome.injected_messages.clone();
-                            match outcome.decision {
-                                HookDecisionKind::Deny => {
-                                    let reason = append_hook_notices_to_reason(
-                                        outcome.reason.unwrap_or_else(|| {
-                                            format!("denied by lifecycle hook for `{}`", req.name)
-                                        }),
-                                        &outcome.injected_messages,
-                                    );
-                                    short_circuited.insert(
-                                        idx,
-                                        blocked_tool_completion(
-                                            entry,
-                                            &req,
-                                            "agent.permission.denied",
-                                            reason,
-                                        ),
-                                    );
-                                    continue;
-                                }
-                                HookDecisionKind::Ask => {
-                                    if !already_approved {
-                                        let reason = append_hook_notices_to_reason(
-                                            outcome.reason.unwrap_or_else(|| {
-                                                format!(
-                                                    "lifecycle hook requires approval for `{}`",
-                                                    req.name
-                                                )
-                                            }),
-                                            &outcome.injected_messages,
-                                        );
-                                        short_circuited.insert(
-                                            idx,
-                                            blocked_tool_completion(
-                                                entry,
-                                                &req,
-                                                "agent.approval_required",
-                                                reason,
-                                            ),
-                                        );
-                                        continue;
-                                    }
-                                    if let Some(modified) = outcome.modified_input {
-                                        let changed = modified != req.input;
-                                        req.input = modified;
-                                        if let Ok(encoded) = serde_json::to_value(&req) {
-                                            task.payload = encoded.into();
-                                        }
-                                        if changed {
-                                            already_approved = false;
-                                            if let Some((code, reason)) = self.check_input_policy(
-                                                &req,
-                                                already_approved,
-                                                true,
-                                            ) {
-                                                short_circuited.insert(
-                                                    idx,
-                                                    blocked_tool_completion(
-                                                        entry, &req, code, reason,
-                                                    ),
-                                                );
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                }
-                                HookDecisionKind::Allow => {
-                                    if let Some(modified) = outcome.modified_input {
-                                        let changed = modified != req.input;
-                                        req.input = modified;
-                                        if let Ok(encoded) = serde_json::to_value(&req) {
-                                            task.payload = encoded.into();
-                                        }
-                                        if changed {
-                                            already_approved = false;
-                                            if let Some((code, reason)) = self.check_input_policy(
-                                                &req,
-                                                already_approved,
-                                                true,
-                                            ) {
-                                                short_circuited.insert(
-                                                    idx,
-                                                    blocked_tool_completion(
-                                                        entry, &req, code, reason,
-                                                    ),
-                                                );
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            short_circuited.insert(
-                                idx,
-                                blocked_tool_completion(
-                                    entry,
-                                    &req,
-                                    "agent.permission.denied",
-                                    format!("pre_tool_use hook failed: {err}"),
-                                ),
-                            );
+                        Ok(messages) => messages,
+                        Err((code, reason)) => {
+                            short_circuited
+                                .insert(idx, blocked_tool_completion(entry, &req, code, reason));
                             continue;
                         }
                     },
-                    Err(err) => {
-                        short_circuited.insert(
-                            idx,
-                            blocked_tool_completion(
-                                entry,
-                                &req,
-                                "agent.permission.denied",
-                                format!("failed loading hooks: {err}"),
-                            ),
-                        );
-                        continue;
-                    }
+                };
+                if req.input != model_input
+                    && let Ok(encoded) = serde_json::to_value(&req)
+                {
+                    task.payload = encoded.into();
                 }
 
                 let checkpoint_owner = self.checkpoint_owner(req.session_id.as_deref());
@@ -7582,7 +7554,7 @@ fn normalize_hook_messages(messages: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn append_hook_notices_to_reason(mut reason: String, notices: &[String]) -> String {
+pub(crate) fn append_hook_notices_to_reason(mut reason: String, notices: &[String]) -> String {
     let cleaned: Vec<&str> = notices
         .iter()
         .map(|s| s.trim())

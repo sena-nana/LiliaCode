@@ -61,7 +61,7 @@ pub fn project_trajectory_to_timeline_events(
         let pending_action_ids: HashSet<&str> = view
             .pending_approvals
             .iter()
-            .map(|req| req.action_id.as_str())
+            .map(|pending| pending.request.action_id.as_str())
             .collect();
         let mut settled_turns: HashSet<&str> = view
             .groups

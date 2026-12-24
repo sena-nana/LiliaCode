@@ -67,7 +67,7 @@ use lilia_storage::{
 use mutsuki_agent_contracts::{
     AgentContentPart, AgentMessage, AgentPermissionMode, AgentRole, AgentRunResult, AgentRunStatus,
     AgentRuntimeProfile, AgentSession, InteractionRequest, InteractionResolution,
-    PermissionDecision, PermissionRequest,
+    PermissionDecision,
 };
 use mutsuki_runtime_host::{PluginLifetime, PluginScopeManager, ScopeId, ScopeSnapshot};
 use serde::{Deserialize, Serialize};
@@ -131,6 +131,7 @@ use crate::subagent::{
 };
 use crate::terminal::LiliaPtyTerminalService;
 use crate::trajectory::LiliaTrajectoryView;
+use crate::waiting_approval::{ApprovalAnswer, PendingApproval};
 
 #[derive(Debug, Error)]
 pub enum HarnessError {
@@ -1626,6 +1627,16 @@ impl LiliaHarnessRuntime {
             )
     }
 
+    pub fn answer_conversation_approvals(
+        &self,
+        conversation_id: &ConversationId,
+        turn_id: &str,
+        answers: Vec<ApprovalAnswer>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.conversation_bridge()
+            .answer_conversation_approvals(conversation_id, turn_id, answers)
+    }
+
     pub fn conversation_pending_interactions(
         &self,
         conversation_id: &ConversationId,
@@ -2133,7 +2144,7 @@ impl LiliaHarnessRuntime {
     pub fn conversation_pending_approvals(
         &self,
         conversation_id: &ConversationId,
-    ) -> Result<Vec<PermissionRequest>, HarnessError> {
+    ) -> Result<Vec<PendingApproval>, HarnessError> {
         self.conversation_bridge()
             .conversation_pending_approvals(conversation_id)
     }
@@ -3894,6 +3905,16 @@ impl LiliaTurnExecutor {
                 decisions,
                 rejection_reasons,
             )
+    }
+
+    pub fn answer_conversation_approvals(
+        &self,
+        conversation_id: &ConversationId,
+        turn_id: &str,
+        answers: Vec<ApprovalAnswer>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.conversation_bridge()
+            .answer_conversation_approvals(conversation_id, turn_id, answers)
     }
 
     pub fn conversation_pending_interactions(

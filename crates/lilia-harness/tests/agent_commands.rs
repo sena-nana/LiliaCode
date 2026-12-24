@@ -78,12 +78,12 @@ fn started_process_belongs_to_the_conversation_and_ends_with_it() {
     runtime
         .submit_conversation_approval(
             &conversation.id,
-            &request.turn_id,
+            &request.request.turn_id,
             vec![lilia_harness::PermissionDecision {
-                session_id: request.session_id.clone(),
-                turn_id: request.turn_id.clone(),
-                action_id: request.action_id.clone(),
-                version: request.version,
+                session_id: request.request.session_id.clone(),
+                turn_id: request.request.turn_id.clone(),
+                action_id: request.request.action_id.clone(),
+                version: request.request.version,
                 decision: lilia_harness::PermissionDecisionKind::Approved,
             }],
         )
@@ -175,12 +175,12 @@ fn command_isolation_choice_survives_a_restart_and_binds_agent_commands() {
     runtime
         .submit_conversation_approval(
             &conversation.id,
-            &request.turn_id,
+            &request.request.turn_id,
             vec![lilia_harness::PermissionDecision {
-                session_id: request.session_id.clone(),
-                turn_id: request.turn_id.clone(),
-                action_id: request.action_id.clone(),
-                version: request.version,
+                session_id: request.request.session_id.clone(),
+                turn_id: request.request.turn_id.clone(),
+                action_id: request.request.action_id.clone(),
+                version: request.request.version,
                 decision: lilia_harness::PermissionDecisionKind::Approved,
             }],
         )

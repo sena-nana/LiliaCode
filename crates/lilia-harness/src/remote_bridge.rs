@@ -17,7 +17,7 @@ use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::{LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_contracts::{
     AgentEvent, AgentEventEnvelope, AgentRunStatus, InteractionKind,
-    InteractionResolution, ModelStreamEvent, PermissionDecision, PermissionDecisionKind,
+    InteractionResolution, ModelStreamEvent, PermissionDecisionKind,
 };
 use mutsuki_runtime_host::PluginScopeManager;
 use serde_json::{Value, json};
@@ -32,7 +32,9 @@ use crate::permission_mode::LiliaPermissionMode;
 use crate::plan_mode::{SUBMIT_PLAN_TOOL_NAME, parse_plan_submission};
 use crate::profile_store::load_profile_spec;
 use crate::provider_config::load_provider_profiles;
-use crate::trajectory::pending_approvals_from_events;
+use crate::waiting_approval::{ApprovalAnswer, PendingApproval};
+
+const MAX_APPROVAL_DESCRIPTION_CHARS: usize = 4_000;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SharedHarnessMode {
@@ -190,24 +192,22 @@ impl HarnessRemoteCommandHandler {
         match status {
             AgentRunStatus::WaitingApproval => {
                 let interactions = self
-                    .bound_session_events(conversation_id)
-                    .ok()
-                    .flatten()
-                    .map(|(_, events)| {
-                        pending_approvals_from_events(&events)
-                            .into_iter()
-                            .map(|req| {
-                                json!({
-                                    "taskId": conversation_id.as_str(),
-                                    "requestId": remote_request_id(&req.turn_id, &req.action_id, req.version),
-                                    "toolName": req.tool,
-                                    "summary": req.summary,
-                                    "turnId": req.turn_id,
-                                })
-                            })
-                            .collect::<Vec<_>>()
+                    .pending_approvals(conversation_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|pending| {
+                        let (summary, _) = approval_description(&pending);
+                        let request_id = approval_request_id(&pending);
+                        let req = pending.request;
+                        json!({
+                            "taskId": conversation_id.as_str(),
+                            "requestId": request_id,
+                            "toolName": req.tool,
+                            "summary": summary,
+                            "turnId": req.turn_id,
+                        })
                     })
-                    .unwrap_or_default();
+                    .collect::<Vec<_>>();
                 self.emit_event(
                     "approval.requested",
                     Some(conversation_id.as_str()),
@@ -339,6 +339,16 @@ impl HarnessRemoteCommandHandler {
         Ok(Some((session.session_id, session.events)))
     }
 
+    fn pending_approvals(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<Vec<PendingApproval>, RemoteError> {
+        let mode = self.current_mode()?;
+        self.conversation_bridge(&mode)
+            .conversation_pending_approvals(conversation_id)
+            .map_err(harness_to_remote_error)
+    }
+
     fn conversation_status(&self, conversation: &ProductConversation) -> &'static str {
         self.engine.run_states().reported_status(conversation)
     }
@@ -395,8 +405,8 @@ impl HarnessRemoteCommandHandler {
         let project_names = self.project_names()?;
         let bound = self.bound_session_events(&conversation_id)?;
         let (phase, process_session_id) = match bound {
-            Some((session_id, events)) => {
-                let phase = if !pending_approvals_from_events(&events).is_empty() {
+            Some((session_id, _)) => {
+                let phase = if !self.pending_approvals(&conversation_id)?.is_empty() {
                     "waiting_approval"
                 } else {
                     self.conversation_status(&conversation)
@@ -587,35 +597,35 @@ impl HarnessRemoteCommandHandler {
             .product_store
             .get_conversation(&conversation_id)
             .map_err(product_to_remote_error)?;
-        let interactions: Vec<Value> = self
-            .bound_session_events(&conversation_id)?
-            .map(|(_, events)| {
-                let mut list: Vec<Value> = pending_approvals_from_events(&events)
-                    .into_iter()
-                    .map(|req| {
-                        json!({
-                            "taskId": conversation_id.as_str(),
-                            "requestId": remote_request_id(&req.turn_id, &req.action_id, req.version),
-                            "kind": "permission_approval",
-                            "backend": "mutsuki-harness",
-                            "payload": {
-                                "title": format!("Approve {}", req.tool),
-                                "description": req.summary,
-                                "toolName": req.tool,
-                                "turnId": req.turn_id,
-                                "actionId": req.action_id,
-                                "version": req.version,
-                                "sideEffect": req.side_effect,
-                            },
-                        })
-                    })
-                    .collect();
-                for req in pending_interactions_from_events(&events) {
-                    list.push(project_pending_interaction_json(&conversation_id, &req));
-                }
-                list
+        let mut interactions: Vec<Value> = self
+            .pending_approvals(&conversation_id)?
+            .into_iter()
+            .map(|pending| {
+                let (description, _) = approval_description(&pending);
+                let request_id = approval_request_id(&pending);
+                let req = pending.request;
+                json!({
+                    "taskId": conversation_id.as_str(),
+                    "requestId": request_id,
+                    "kind": "permission_approval",
+                    "backend": "mutsuki-harness",
+                    "payload": {
+                        "title": format!("Approve {}", req.tool),
+                        "description": description,
+                        "toolName": req.tool,
+                        "turnId": req.turn_id,
+                        "actionId": req.action_id,
+                        "version": req.version,
+                        "sideEffect": req.side_effect,
+                    },
+                })
             })
-            .unwrap_or_default();
+            .collect();
+        if let Some((_, events)) = self.bound_session_events(&conversation_id)? {
+            for req in pending_interactions_from_events(&events) {
+                interactions.push(project_pending_interaction_json(&conversation_id, &req));
+            }
+        }
 
         Ok(json!({
             "type": "interaction.pending",
@@ -634,30 +644,53 @@ impl HarnessRemoteCommandHandler {
             .ok_or_else(|| {
                 RemoteError::not_found(format!("task `{conversation_id}` has no session"))
             })?;
-        if let Some(approval_req) = pending_approvals_from_events(&events)
+        let answered = self
+            .pending_approvals(&conversation_id)?
             .into_iter()
-            .find(|req| remote_request_id(&req.turn_id, &req.action_id, req.version) == request_id)
-        {
+            .find(|pending| {
+                let req = &pending.request;
+                let id = remote_request_id(&req.turn_id, &req.action_id, req.version);
+                request_id == id
+                    || request_id
+                        .strip_prefix(&id)
+                        .is_some_and(|rest| rest.starts_with(':'))
+            });
+        if let Some(pending) = answered {
             let approve = parse_interaction_approval(payload)?;
-            let decision = PermissionDecision {
-                session_id: approval_req.session_id.clone(),
-                turn_id: approval_req.turn_id.clone(),
-                action_id: approval_req.action_id,
-                version: approval_req.version,
-                decision: if approve {
+            let changed = || {
+                self.emit_run_outcome_events(
+                    &conversation_id,
+                    &pending.request.session_id,
+                    &AgentRunStatus::WaitingApproval,
+                );
+                RemoteError::invalid_request("要批准的内容已变化，请刷新后重新确认。")
+            };
+            if approve && request_id != approval_request_id(&pending) {
+                return Err(changed());
+            }
+            if approve && !approval_description(&pending).1 {
+                return Err(RemoteError::invalid_request(
+                    "内容太长，手机上没有完整显示，请在电脑上批准。在这里仍可以拒绝。",
+                ));
+            }
+            let approval_req = pending.request.clone();
+            let answer = ApprovalAnswer {
+                decision: pending.decision(if approve {
                     PermissionDecisionKind::Approved
                 } else {
                     PermissionDecisionKind::Rejected
-                },
+                }),
+                shown: Some(pending.digest()),
+                reason: None,
             };
             let mode = self.current_mode()?;
             let relay = self.spawn_session_sse_relay(&conversation_id, &approval_req.session_id);
             let result = self
                 .conversation_bridge(&mode)
-                .submit_conversation_approval(
+                .answer_conversation_approvals(
                     &conversation_id,
                     &approval_req.turn_id,
-                    vec![decision],
+                    vec![answer],
                 )
                 .map_err(harness_to_remote_error);
             if let Some((stop, join)) = relay {
@@ -665,6 +698,14 @@ impl HarnessRemoteCommandHandler {
                 let _ = join.join();
             }
             let result = result?;
+            if approve
+                && self
+                    .pending_approvals(&conversation_id)?
+                    .iter()
+                    .any(|left| left.request == approval_req)
+            {
+                return Err(changed());
+            }
 
             let status_label = run_status_str(&result.status);
             self.emit_event(
@@ -1840,6 +1881,25 @@ fn optional_non_empty_str(obj: &Value, field: &str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
+}
+
+/// What the approval runs, short enough for the card on the phone, and whether that is all of it.
+fn approval_description(pending: &PendingApproval) -> (String, bool) {
+    let mut text = pending.description();
+    if let Some((end, _)) = text.char_indices().nth(MAX_APPROVAL_DESCRIPTION_CHARS) {
+        let hidden = text[end..].chars().count();
+        text.truncate(end);
+        text.push_str(&format!("…\n（还有 {hidden} 个字，请在电脑上批准）"));
+        return (text, false);
+    }
+    (text, true)
+}
+
+/// Names the request together with what it showed, so an answer cannot approve anything else.
+fn approval_request_id(pending: &PendingApproval) -> String {
+    let req = &pending.request;
+    let id = remote_request_id(&req.turn_id, &req.action_id, req.version);
+    format!("{id}:{}", pending.digest())
 }
 
 /// What a client answers with. The id alone may name another request by the time the answer arrives.

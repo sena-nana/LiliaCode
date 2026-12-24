@@ -9,45 +9,66 @@ use std::sync::Arc;
 
 use lilia_contracts::ConversationId;
 use lilia_harness::{
-    AgentRunResult, AgentRunStatus, HookEvent, HookRule, HookScope, LiliaHarnessOptions,
-    LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, PermissionDecision,
-    PermissionDecisionKind, PermissionRule, PermissionRuleAction, RemoteCommandHandler,
+    AgentRunResult, AgentRunStatus, ApprovalAnswer, HookEvent, HookRule, HookScope,
+    LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, PendingApproval,
+    PermissionDecision, PermissionDecisionKind, PermissionRule, PermissionRuleAction,
+    RemoteCommandHandler, SaveAutomationInput,
 };
-use mutsuki_agent_contracts::AgentEvent;
+use lilia_plugin_remote::RemoteError;
+use mutsuki_agent_contracts::{AgentEvent, AgentRole, AgentToolCall, AgentUsage};
 use serde_json::{Value, json};
-use support::{Reply, ScriptedAdapter, text, tool_call};
+use support::{Reply, ScriptedAdapter, reply, text, tool_call};
 
 struct Fixture {
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
     workspace: tempfile::TempDir,
+    adapter: Arc<ScriptedAdapter>,
     runtime: LiliaHarnessRuntime,
     conversation: ConversationId,
 }
 
+fn open(
+    mode: LiliaMode,
+    home: &Path,
+    workspace: &Path,
+    adapter: &Arc<ScriptedAdapter>,
+) -> LiliaHarnessRuntime {
+    LiliaHarnessRuntime::open_with_options(
+        support::writer(home),
+        mode,
+        LiliaHarnessOptions {
+            workspace_root: Some(workspace.to_path_buf()),
+            providers: vec![adapter.config("scripted", "scripted-model")],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open harness")
+}
+
 impl Fixture {
-    fn new(mode: LiliaPermissionMode, replies: Vec<Reply>) -> Self {
+    fn new(permission_mode: LiliaPermissionMode, replies: Vec<Reply>) -> Self {
+        Self::with_mode(LiliaMode::Standard, permission_mode, replies)
+    }
+
+    fn with_mode(
+        mode: LiliaMode,
+        permission_mode: LiliaPermissionMode,
+        replies: Vec<Reply>,
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("keep.txt"), "x").unwrap();
-        let adapter: Arc<ScriptedAdapter> = ScriptedAdapter::new(replies);
-        let runtime = LiliaHarnessRuntime::open_with_options(
-            support::writer(home.path()),
-            LiliaMode::Standard,
-            LiliaHarnessOptions {
-                workspace_root: Some(workspace.path().to_path_buf()),
-                providers: vec![adapter.config("scripted", "scripted-model")],
-                default_provider_id: Some("scripted".into()),
-                ..Default::default()
-            },
-        )
-        .expect("open harness");
+        let adapter = ScriptedAdapter::new(replies);
+        let runtime = open(mode, home.path(), workspace.path(), &adapter);
         let conversation = runtime.create_conversation(None, "approvals").unwrap().id;
         runtime
-            .set_conversation_lilia_permission_mode(&conversation, mode)
+            .set_conversation_lilia_permission_mode(&conversation, permission_mode)
             .unwrap();
         Self {
-            _home: home,
+            home,
             workspace,
+            adapter,
             runtime,
             conversation,
         }
@@ -70,13 +91,26 @@ impl Fixture {
         self.permission_script(tool, format!("cat >/dev/null; echo '{answer}'"), enabled);
     }
 
+    fn hook(&self, event: HookEvent, tool: &str, answer: Value) {
+        self.script(
+            event,
+            tool,
+            format!("cat >/dev/null; echo '{answer}'"),
+            true,
+        );
+    }
+
     fn permission_script(&self, tool: &str, script: String, enabled: bool) {
+        self.script(HookEvent::PermissionRequest, tool, script, enabled);
+    }
+
+    fn script(&self, event: HookEvent, tool: &str, script: String, enabled: bool) {
         self.runtime
             .upsert_hook(
                 HookScope::Global,
                 HookRule {
                     id: "permission".into(),
-                    event: HookEvent::PermissionRequest,
+                    event,
                     matcher: Some(tool.into()),
                     command: "sh".into(),
                     args: vec!["-c".into(), script],
@@ -94,34 +128,54 @@ impl Fixture {
     }
 
     fn answer(&self, decision: PermissionDecisionKind) -> AgentRunResult {
-        let request = self
-            .runtime
+        let pending = self.pending().remove(0);
+        self.submit(vec![pending.decision(decision)])
+    }
+
+    fn restart(&mut self) {
+        // The old runtime has to let go of the home first.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mode = LiliaMode::Standard;
+        self.runtime = open(mode, elsewhere.path(), elsewhere.path(), &self.adapter);
+        self.runtime = open(mode, self.home.path(), self.workspace.path(), &self.adapter);
+    }
+
+    fn pending(&self) -> Vec<PendingApproval> {
+        self.runtime
             .conversation_pending_approvals(&self.conversation)
             .unwrap()
-            .remove(0);
+    }
+
+    fn phone(&self, mut request: Value) -> Result<Value, RemoteError> {
+        request["taskId"] = json!(self.conversation.as_str());
+        self.runtime.remote_handler().handle("phone", request)
+    }
+
+    fn phone_list(&self) -> Vec<Value> {
+        let list = self.phone(json!({ "type": "interaction.pending.read" }));
+        list.unwrap()["interactions"].as_array().unwrap().clone()
+    }
+
+    fn phone_answer(&self, request_id: &Value, action: &str) -> Result<Value, RemoteError> {
+        self.phone(json!({
+            "type": "interaction.respond",
+            "requestId": request_id,
+            "result": { "action": action }
+        }))
+    }
+
+    fn submit(&self, decisions: Vec<PermissionDecision>) -> AgentRunResult {
+        let turn_id = decisions[0].turn_id.clone();
         self.runtime
-            .submit_conversation_approval(
-                &self.conversation,
-                &request.turn_id,
-                vec![PermissionDecision {
-                    session_id: request.session_id,
-                    turn_id: request.turn_id.clone(),
-                    action_id: request.action_id,
-                    version: request.version,
-                    decision,
-                }],
-            )
+            .submit_conversation_approval(&self.conversation, &turn_id, decisions)
             .unwrap()
     }
 
     /// Has the waiting approval decided again, with no answer from a person.
     fn look_again(&self) -> AgentRunResult {
-        let pending = self
-            .runtime
-            .conversation_pending_approvals(&self.conversation)
-            .unwrap();
+        let turn_id = self.pending().remove(0).request.turn_id;
         self.runtime
-            .submit_conversation_approval(&self.conversation, &pending[0].turn_id, Vec::new())
+            .submit_conversation_approval(&self.conversation, &turn_id, Vec::new())
             .unwrap()
     }
 
@@ -497,4 +551,475 @@ fn a_late_answer_from_the_phone_does_not_reach_a_newer_question_with_the_same_id
     fixture.prompt();
     answer(&first).unwrap_err();
     assert_eq!(answer(&shown()).unwrap()["status"], "completed");
+}
+
+fn calls(calls: &[(&str, &str, Value)]) -> Reply {
+    reply(
+        "",
+        calls
+            .iter()
+            .map(|(call_id, name, input)| AgentToolCall {
+                call_id: (*call_id).into(),
+                name: (*name).into(),
+                input: input.clone(),
+            })
+            .collect(),
+        AgentUsage::new(12, 6),
+    )
+}
+
+fn write(path: &str) -> Value {
+    json!({ "path": path, "content": "x" })
+}
+
+fn approve_all(pending: &[PendingApproval]) -> Vec<PermissionDecision> {
+    pending
+        .iter()
+        .map(|item| item.decision(PermissionDecisionKind::Approved))
+        .collect()
+}
+
+#[test]
+fn approving_everything_keeps_what_hooks_decided_about_the_other_calls() {
+    for (label, answer) in [
+        (
+            "denied",
+            json!({ "decision": "deny", "reason": "not here" }),
+        ),
+        (
+            "rewritten",
+            json!({ "modified_input": write("hooked.txt") }),
+        ),
+    ] {
+        let fixture = Fixture::new(
+            LiliaPermissionMode::Ask,
+            vec![
+                calls(&[
+                    ("a", "terminal.exec", command("touch", &["made.txt"])),
+                    ("b", "workspace.write_file", write("model.txt")),
+                    ("c", "terminal.exec", command("touch", &["also.txt"])),
+                ]),
+                text("done"),
+            ],
+        );
+        fixture.permission_hook("workspace.write_file", answer, true);
+        assert_eq!(fixture.prompt().status, AgentRunStatus::WaitingApproval);
+        let pending = fixture.pending();
+        let mut decisions = approve_all(&pending);
+        if label == "denied" {
+            // A client that still shows the call may approve it all the same.
+            let mut denied = decisions[0].clone();
+            denied.action_id = "b".into();
+            decisions.push(denied);
+            assert_eq!(pending.len(), 2);
+        } else {
+            assert!(pending[1].changed_by_hook);
+            assert!(pending[1].description().contains("hooked.txt"));
+        }
+
+        assert_eq!(fixture.submit(decisions).status, AgentRunStatus::Completed);
+        assert!(
+            fixture.has("made.txt") && fixture.has("also.txt"),
+            "{label}"
+        );
+        assert!(!fixture.has("model.txt"), "{label}");
+        assert_eq!(fixture.has("hooked.txt"), label == "rewritten", "{label}");
+        if label == "denied" {
+            let messages = &fixture.adapter.requests().pop().unwrap().request.messages;
+            let reasons = messages.iter().filter(|m| m.content.contains("not here"));
+            assert_eq!(reasons.count(), 1);
+        }
+    }
+}
+
+#[test]
+fn the_phone_answers_the_calls_of_a_batch_one_by_one() {
+    let touch = |name: &str| command("touch", &[name]);
+    let fixture = Fixture::new(
+        LiliaPermissionMode::Ask,
+        vec![
+            calls(&[
+                ("a", "terminal.exec", touch("a.txt")),
+                ("b", "terminal.exec", touch("b.txt")),
+                ("c", "terminal.exec", touch("c.txt")),
+            ]),
+            text("done"),
+        ],
+    );
+    fixture.prompt();
+    for (action, left) in [("approve", 3), ("decline", 2), ("approve", 1)] {
+        let list = fixture.phone_list();
+        assert_eq!(list.len(), left);
+        let name = ["c.txt", "b.txt", "a.txt"][left - 1];
+        let description = list[0]["payload"]["description"].as_str().unwrap();
+        assert_eq!(description, format!("touch {name}"));
+        assert!(!fixture.has("a.txt"));
+        fixture.phone_answer(&list[0]["requestId"], action).unwrap();
+    }
+    assert!(fixture.phone_list().is_empty());
+    assert!(fixture.has("a.txt") && !fixture.has("b.txt") && fixture.has("c.txt"));
+}
+
+#[test]
+fn an_input_changed_before_the_tool_runs_is_shown_and_approved_first() {
+    use LiliaPermissionMode::{Ask, Bypass};
+
+    let delete = command("rm", &["-rf", "keep.txt"]);
+    for (label, mode, answer) in [
+        ("ask", Ask, json!({ "modified_input": delete })),
+        ("bypass", Bypass, json!({ "modified_input": delete })),
+        (
+            "bypass, hook asks",
+            Bypass,
+            json!({ "decision": "ask", "modified_input": delete }),
+        ),
+        ("allow rule", Ask, json!({ "modified_input": delete })),
+    ] {
+        let fixture = Fixture::new(mode, vec![exec("call_0", "ls", &[]), text("done")]);
+        if label == "allow rule" {
+            fixture.rule("ls", PermissionRuleAction::Allow);
+        }
+        fixture.hook(HookEvent::PreToolUse, "terminal.exec", answer);
+
+        assert_eq!(
+            fixture.prompt().status,
+            AgentRunStatus::WaitingApproval,
+            "{label}"
+        );
+        assert!(fixture.has("keep.txt"), "{label}");
+        let pending = fixture.pending().remove(0);
+        assert_eq!(pending.input.as_ref(), Some(&delete), "{label}");
+        assert_eq!(
+            pending.description(),
+            "内容已由钩子修改：\nrm -rf keep.txt",
+            "{label}"
+        );
+
+        let done = fixture.answer(PermissionDecisionKind::Approved);
+        assert_eq!(done.status, AgentRunStatus::Completed, "{label}");
+        assert!(!fixture.has("keep.txt"), "{label}");
+    }
+}
+
+#[test]
+fn a_hook_that_asks_is_answered_once_and_its_input_runs() {
+    let fixture = Fixture::new(
+        LiliaPermissionMode::Bypass,
+        vec![
+            tool_call("call_0", "workspace.write_file", write("model.txt")),
+            text("done"),
+        ],
+    );
+    fixture.hook(
+        HookEvent::PreToolUse,
+        "workspace.write_file",
+        json!({ "decision": "ask", "modified_input": write("hooked.txt") }),
+    );
+
+    assert_eq!(fixture.prompt().status, AgentRunStatus::WaitingApproval);
+    let done = fixture.answer(PermissionDecisionKind::Approved);
+    assert_eq!(done.status, AgentRunStatus::Completed);
+    assert!(fixture.has("hooked.txt") && !fixture.has("model.txt"));
+}
+
+#[test]
+fn after_a_restart_a_changed_input_is_asked_for_again() {
+    let batch = || {
+        calls(&[
+            ("a", "terminal.exec", command("touch", &["first.txt"])),
+            ("b", "workspace.write_file", write("model.txt")),
+        ])
+    };
+    let mut fixture = Fixture::new(LiliaPermissionMode::Ask, vec![batch(), text("done")]);
+    fixture.permission_hook(
+        "workspace.write_file",
+        json!({ "modified_input": write("hooked.txt") }),
+        true,
+    );
+    fixture.prompt();
+    fixture.answer(PermissionDecisionKind::Approved);
+    assert_eq!(fixture.pending().len(), 1);
+
+    fixture.restart();
+    let shown = fixture.pending();
+    assert_eq!(shown.len(), 2);
+    let result = fixture.submit(approve_all(&shown));
+    assert_eq!(result.status, AgentRunStatus::WaitingApproval);
+    assert!(!fixture.has("first.txt"));
+
+    let shown = fixture.pending();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].input, Some(write("hooked.txt")));
+    let done = fixture.submit(approve_all(&shown));
+    assert_eq!(done.status, AgentRunStatus::Completed);
+    assert!(fixture.has("first.txt") && fixture.has("hooked.txt"));
+    assert!(!fixture.has("model.txt"));
+}
+
+#[test]
+fn calls_that_share_an_id_are_answered_separately() {
+    let touch = |name: &str| command("touch", &[name]);
+    let fixture = Fixture::new(
+        LiliaPermissionMode::Ask,
+        vec![
+            calls(&[
+                ("call_0", "terminal.exec", touch("a.txt")),
+                ("call_0", "terminal.exec", touch("b.txt")),
+            ]),
+            exec("call_0", "touch", &["c.txt"]),
+            text("done"),
+            exec("call_0", "touch", &["d.txt"]),
+            text("done"),
+        ],
+    );
+    fixture.prompt();
+    let pending = fixture.pending();
+    let result = fixture.submit(vec![
+        pending[0].decision(PermissionDecisionKind::Approved),
+        pending[1].decision(PermissionDecisionKind::Rejected),
+    ]);
+    assert_eq!(result.status, AgentRunStatus::WaitingApproval);
+    assert!(fixture.has("a.txt") && !fixture.has("b.txt"));
+
+    let done = fixture.answer(PermissionDecisionKind::Approved);
+    assert_eq!(done.status, AgentRunStatus::Completed);
+    assert!(fixture.has("c.txt"));
+
+    fixture.prompt();
+    let pending = fixture.pending().remove(0);
+    fixture
+        .runtime
+        .submit_conversation_approval_with_reasons(
+            &fixture.conversation,
+            &pending.request.turn_id,
+            vec![pending.decision(PermissionDecisionKind::Rejected)],
+            [(pending.request.action_id.clone(), "wrong name".to_owned())].into(),
+        )
+        .unwrap();
+    let messages = &fixture.adapter.requests().pop().unwrap().request.messages;
+    let results: Vec<_> = messages
+        .iter()
+        .filter(|message| message.role == AgentRole::Tool)
+        .map(|message| message.content.contains("wrong name"))
+        .collect();
+    assert_eq!(results, [false, false, false, true]);
+}
+
+#[test]
+fn an_automation_goes_on_without_a_call_that_only_a_hook_holds_up() {
+    let fixture = Fixture::new(
+        LiliaPermissionMode::Bypass,
+        vec![
+            calls(&[
+                ("a", "workspace.write_file", write("held.txt")),
+                ("b", "terminal.exec", command("touch", &["made.txt"])),
+            ]),
+            text("done"),
+        ],
+    );
+    fixture.hook(
+        HookEvent::PreToolUse,
+        "workspace.write_file",
+        json!({ "decision": "ask" }),
+    );
+    let automation = fixture
+        .runtime
+        .save_automation(SaveAutomationInput {
+            name: "nightly".into(),
+            prompt: "go".into(),
+            interval_secs: 86_400,
+            permission_mode: Some(LiliaPermissionMode::Bypass),
+            conversation_id: Some(fixture.conversation.as_str().to_owned()),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let run = fixture.runtime.run_automation_now(&automation.id).unwrap();
+    assert!(!run.is_waiting_approval(), "{run:?}");
+    assert!(fixture.has("made.txt") && !fixture.has("held.txt"));
+}
+
+#[test]
+fn a_session_grant_for_the_terminal_does_not_let_a_program_delete_files() {
+    let program = |line: &str| {
+        let script = format!("return tools.terminal.exec({line});");
+        tool_call("program", "run_tool_program", json!({ "script": script }))
+    };
+    let fixture = Fixture::with_mode(
+        LiliaMode::Code,
+        LiliaPermissionMode::Ask,
+        vec![
+            program(r#"{ program: "touch", args: ["made.txt"] }"#),
+            program(r#"{ program: "rm", args: ["-rf", "keep.txt"] }"#),
+            text("done"),
+        ],
+    );
+    fixture
+        .runtime
+        .allow_tool_for_session(&fixture.conversation, "terminal.exec")
+        .unwrap();
+    assert_eq!(fixture.prompt().status, AgentRunStatus::Completed);
+    assert!(fixture.has("made.txt") && fixture.has("keep.txt"));
+}
+
+#[test]
+fn a_program_does_not_run_an_input_that_a_hook_changed_into_an_unapproved_one() {
+    let script = r#"return tools.workspace.write_file({ path: "model.txt", content: "x" });"#;
+    for (answer, written) in [
+        (json!({ "modified_input": write("hooked.txt") }), true),
+        (
+            json!({ "decision": "ask", "modified_input": write("hooked.txt") }),
+            false,
+        ),
+    ] {
+        let fixture = Fixture::with_mode(
+            LiliaMode::Code,
+            LiliaPermissionMode::Bypass,
+            vec![
+                tool_call("program", "run_tool_program", json!({ "script": script })),
+                text("done"),
+            ],
+        );
+        fixture.hook(HookEvent::PreToolUse, "workspace.write_file", answer);
+        assert_eq!(fixture.prompt().status, AgentRunStatus::Completed);
+        assert!(!fixture.has("model.txt"));
+        assert_eq!(fixture.has("hooked.txt"), written);
+    }
+}
+
+#[test]
+fn the_phone_cannot_approve_what_it_does_not_show_in_full() {
+    for action in ["approve", "decline"] {
+        let content = format!("{}\nhidden tail", "x".repeat(5_000));
+        let input = json!({ "path": "long.txt", "content": content });
+        let fixture = Fixture::new(
+            LiliaPermissionMode::Ask,
+            vec![
+                tool_call("call_0", "workspace.write_file", input),
+                text("done"),
+            ],
+        );
+        fixture.prompt();
+        let shown = &fixture.phone_list()[0];
+        let description = shown["payload"]["description"].as_str().unwrap();
+        assert!(description.starts_with("path: long.txt\n") && !description.contains("tail"));
+
+        let answer = fixture.phone_answer(&shown["requestId"], action);
+        if action == "approve" {
+            assert!(answer.unwrap_err().message.contains("请在电脑上批准"));
+            assert_eq!(fixture.pending().len(), 1);
+            fixture.answer(PermissionDecisionKind::Approved);
+            assert!(fixture.has("long.txt"));
+        } else {
+            answer.unwrap();
+            assert!(fixture.pending().is_empty() && !fixture.has("long.txt"));
+        }
+    }
+}
+
+#[test]
+fn an_approval_counts_only_for_the_input_that_was_shown() {
+    let mut fixture = Fixture::new(
+        LiliaPermissionMode::Ask,
+        vec![
+            calls(&[
+                ("a", "terminal.exec", command("touch", &["first.txt"])),
+                ("b", "workspace.write_file", write("model.txt")),
+            ]),
+            text("done"),
+        ],
+    );
+    fixture.permission_hook(
+        "workspace.write_file",
+        json!({ "modified_input": write("hooked.txt") }),
+        true,
+    );
+    fixture.prompt();
+    fixture.restart();
+
+    // Two devices show the input of the model; an answer of a third has the hooks run again.
+    let stale_phone = fixture.phone_list()[1]["requestId"].clone();
+    let stale_desktop = fixture.pending().remove(1);
+    fixture.answer(PermissionDecisionKind::Approved);
+
+    let refused = fixture
+        .phone_answer(&stale_phone, "approve")
+        .unwrap_err()
+        .message;
+    assert!(refused.contains("请刷新后重新确认"));
+    let approve = |pending: &PendingApproval| {
+        let answer = ApprovalAnswer {
+            decision: pending.decision(PermissionDecisionKind::Approved),
+            shown: Some(pending.digest()),
+            reason: None,
+        };
+        fixture
+            .runtime
+            .answer_conversation_approvals(
+                &fixture.conversation,
+                &pending.request.turn_id,
+                vec![answer],
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        approve(&stale_desktop).status,
+        AgentRunStatus::WaitingApproval
+    );
+    assert!(!fixture.has("first.txt"));
+
+    assert_eq!(
+        approve(&fixture.pending()[0]).status,
+        AgentRunStatus::Completed
+    );
+    assert!(fixture.has("hooked.txt") && !fixture.has("model.txt"));
+}
+
+#[test]
+fn a_changed_input_is_kept_in_the_session_log() {
+    let fixture = Fixture::new(
+        LiliaPermissionMode::Bypass,
+        vec![
+            tool_call("call_0", "workspace.write_file", write("model.txt")),
+            text("done"),
+        ],
+    );
+    let answer = json!({ "modified_input": write("hooked.txt") });
+    fixture.hook(HookEvent::PreToolUse, "workspace.write_file", answer);
+    assert_eq!(fixture.prompt().status, AgentRunStatus::Completed);
+    assert!(fixture.has("hooked.txt"));
+    let events = fixture.runtime.conversation_events(&fixture.conversation);
+    let logged = events.unwrap().into_iter().any(|entry| {
+        matches!(entry.event, AgentEvent::ContextInjected { text, .. } if text.contains("hooked.txt"))
+    });
+    assert!(logged);
+}
+
+#[test]
+fn a_broken_permission_hook_asks_for_every_call_of_the_turn() {
+    let fixture = Fixture::new(
+        LiliaPermissionMode::Bypass,
+        vec![
+            exec("call_0", "touch", &["a.txt"]),
+            exec("call_1", "touch", &["b.txt"]),
+            text("done"),
+        ],
+    );
+    fixture.permission_script("terminal.exec", "exit 3".into(), true);
+    for (name, status) in [
+        ("a.txt", AgentRunStatus::WaitingApproval),
+        ("b.txt", AgentRunStatus::Completed),
+    ] {
+        if name == "a.txt" {
+            assert_eq!(fixture.prompt().status, AgentRunStatus::WaitingApproval);
+        }
+        let shown = fixture.pending().remove(0).description();
+        assert!(shown.contains("权限钩子运行失败") && shown.contains(name));
+        assert!(!fixture.has(name));
+        assert_eq!(
+            fixture.answer(PermissionDecisionKind::Approved).status,
+            status
+        );
+        assert!(fixture.has(name));
+    }
 }

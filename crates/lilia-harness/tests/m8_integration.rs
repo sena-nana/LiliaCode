@@ -821,18 +821,18 @@ fn m8_plan_mode_blocks_mutating_tools_at_runtime_and_allows_after_approval() {
         .conversation_pending_approvals(&conversation.id)
         .expect("pending write approval");
     assert_eq!(pending_approvals.len(), 1);
-    assert_eq!(pending_approvals[0].tool, "workspace.write_file");
+    assert_eq!(pending_approvals[0].request.tool, "workspace.write_file");
     let approve_write = PermissionDecision {
-        session_id: pending_approvals[0].session_id.clone(),
-        turn_id: pending_approvals[0].turn_id.clone(),
-        action_id: pending_approvals[0].action_id.clone(),
-        version: pending_approvals[0].version,
+        session_id: pending_approvals[0].request.session_id.clone(),
+        turn_id: pending_approvals[0].request.turn_id.clone(),
+        action_id: pending_approvals[0].request.action_id.clone(),
+        version: pending_approvals[0].request.version,
         decision: PermissionDecisionKind::Approved,
     };
     let run3 = runtime
         .submit_conversation_approval(
             &conversation.id,
-            &pending_approvals[0].turn_id,
+            &pending_approvals[0].request.turn_id,
             vec![approve_write],
         )
         .expect("approve write");
@@ -1359,17 +1359,21 @@ fn m8_ecosystem_plugins_wire_mcp_web_skills_and_hooks_end_to_end() {
         .conversation_pending_approvals(&conversation.id)
         .expect("pending approvals");
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].tool, "mcp.demo.echo_note");
+    assert_eq!(pending[0].request.tool, "mcp.demo.echo_note");
 
     let decision = PermissionDecision {
-        session_id: pending[0].session_id.clone(),
-        turn_id: pending[0].turn_id.clone(),
-        action_id: pending[0].action_id.clone(),
-        version: pending[0].version,
+        session_id: pending[0].request.session_id.clone(),
+        turn_id: pending[0].request.turn_id.clone(),
+        action_id: pending[0].request.action_id.clone(),
+        version: pending[0].request.version,
         decision: PermissionDecisionKind::Approved,
     };
     let run2 = runtime
-        .submit_conversation_approval(&conversation.id, &pending[0].turn_id, vec![decision])
+        .submit_conversation_approval(
+            &conversation.id,
+            &pending[0].request.turn_id,
+            vec![decision],
+        )
         .expect("approve mcp call");
     assert_eq!(
         run2.status,
@@ -2003,17 +2007,21 @@ fn m8_hot_reload_web_search_mcp_auth_skills_custom_profile_and_live_terminal_str
         .conversation_pending_approvals(&custom_conversation.id)
         .expect("pending terminal approval");
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].tool, "terminal.exec");
+    assert_eq!(pending[0].request.tool, "terminal.exec");
 
     let approval = PermissionDecision {
-        session_id: pending[0].session_id.clone(),
-        turn_id: pending[0].turn_id.clone(),
-        action_id: pending[0].action_id.clone(),
-        version: pending[0].version,
+        session_id: pending[0].request.session_id.clone(),
+        turn_id: pending[0].request.turn_id.clone(),
+        action_id: pending[0].request.action_id.clone(),
+        version: pending[0].request.version,
         decision: PermissionDecisionKind::Approved,
     };
     let r3_done = runtime
-        .submit_conversation_approval(&custom_conversation.id, &pending[0].turn_id, vec![approval])
+        .submit_conversation_approval(
+            &custom_conversation.id,
+            &pending[0].request.turn_id,
+            vec![approval],
+        )
         .expect("approve terminal exec");
     assert_eq!(r3_done.status, AgentRunStatus::Completed);
 

@@ -119,7 +119,7 @@ pub(super) fn populated_sample_store() -> WorkbenchStore {
     view.metrics.usage.cache_read_tokens = 200;
     view.metrics.usage.cache_creation_tokens = 40;
     view.metrics.cache_hit_ratio = Some(0.8);
-    view.pending_approvals.push(sample_permission_request());
+    view.pending_approvals.push(sample_permission_request().into());
 
     let messages = vec![
         AgentMessage::user("Update README.md with build instructions"),

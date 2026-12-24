@@ -6,7 +6,7 @@ use lilia_contracts::ConversationId;
 use lilia_plugin_terminal::{
     TERMINAL_EXEC_TOOL_NAME, TERMINAL_START_TOOL_NAME, TERMINAL_WRITE_TOOL_NAME,
 };
-use mutsuki_agent_contracts::AgentPermissionMode;
+use mutsuki_agent_contracts::{AgentPermissionMode, ToolSideEffect};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -420,6 +420,53 @@ impl PermissionModeRegistry {
             .unwrap_or(false)
     }
 
+    /// Whether the session grant for `tool_name` covers a call that runs `command`. Shell commands
+    /// that are not known to be safe always need a person.
+    pub(crate) fn session_grant_covers(
+        &self,
+        conversation_id: &ConversationId,
+        tool_name: &str,
+        command: Option<&str>,
+    ) -> bool {
+        self.is_tool_allowed_for_session(conversation_id, tool_name)
+            && (!runs_shell_command(tool_name) || command.is_some_and(is_safe_bypass_command))
+    }
+
+    /// What the rules, the session grants and `mode` decide about a call without a person.
+    pub(crate) fn automatic_decision(
+        &self,
+        conversation_id: Option<&ConversationId>,
+        mode: LiliaPermissionMode,
+        tool_name: &str,
+        side_effect: &ToolSideEffect,
+        input: &Value,
+    ) -> AutomaticDecision {
+        let (command, paths) = extract_command_and_paths_from_args(input);
+        let command = command.as_deref();
+        match self.evaluate_rule_for_paths(tool_name, command, &paths) {
+            Some(PermissionRuleAction::Deny) => return AutomaticDecision::Denied,
+            Some(PermissionRuleAction::Allow) => return AutomaticDecision::Approved,
+            Some(PermissionRuleAction::Ask) => return AutomaticDecision::Asks,
+            None => {}
+        }
+        let is_safe = !runs_shell_command(tool_name) || command.is_some_and(is_safe_bypass_command);
+        let approved = match mode {
+            LiliaPermissionMode::Bypass if !is_safe => return AutomaticDecision::Asks,
+            LiliaPermissionMode::Bypass => true,
+            LiliaPermissionMode::AutoEdit => {
+                is_safe && *side_effect == ToolSideEffect::WorkspaceWrite
+            }
+            _ => false,
+        };
+        if approved
+            || conversation_id.is_some_and(|id| self.session_grant_covers(id, tool_name, command))
+        {
+            AutomaticDecision::Approved
+        } else {
+            AutomaticDecision::Undecided
+        }
+    }
+
     pub fn session_allowed_tools(&self, conversation_id: &ConversationId) -> Vec<String> {
         self.session_allowed_tools
             .lock()
@@ -489,6 +536,17 @@ fn parse_persisted_permission_modes(raw: &str) -> PersistedPermissionModes {
         default_mode: None,
         conversations,
     }
+}
+
+/// What rules, session grants and the mode decide about a tool call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutomaticDecision {
+    Denied,
+    Approved,
+    /// A rule, or a command that skipping approvals does not cover, wants a person.
+    Asks,
+    /// Nothing decides; a person has to, unless a hook allows the call.
+    Undecided,
 }
 
 /// Tools whose input is a command line the agent wants executed.

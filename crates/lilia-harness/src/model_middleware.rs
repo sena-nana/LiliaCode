@@ -1,7 +1,7 @@
 //! Shared request pipeline in front of every provider adapter: denial reasons, intra-turn context
 //! budget, tool media, cost limits and provider fallback.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -15,7 +15,7 @@ use mutsuki_agent_adapter_api::{
     ModelStreamSink,
 };
 use mutsuki_agent_contracts::{
-    AgentContentPart, AgentError, AgentMessage, AgentRole, AgentUsage, ModelGenerateRequest,
+    AgentContentPart, AgentMessage, AgentRole, AgentToolCall, AgentUsage, ModelGenerateRequest,
     ModelGenerateResult, ModelProtocolAdapterDescriptor, ModelStreamEvent, ProtocolError,
     ProtocolErrorClass, ProviderInstanceDescriptor,
 };
@@ -38,12 +38,16 @@ use crate::pricing::{
     model_accepts_images,
 };
 use crate::provider_config::LiliaModelLimits;
+use crate::waiting_approval::{APPROVAL_DENIED_CODE, Denial};
 
 const MAX_FALLBACK_HOPS: usize = 3;
 const MAX_REQUEST_MEDIA: usize = 4;
 const MAX_PDF_TEXT_CHARS: usize = 60_000;
 const PDF_TEXT_CACHE_ENTRIES: usize = 8;
 const COST_LIMIT_ERROR_CODE: &str = "agent.budget.cost_limit_reached";
+
+/// By session, the refused calls of the run in progress.
+pub(crate) type PendingDenials = Arc<Mutex<HashMap<String, HashMap<String, Denial>>>>;
 
 /// A registered provider as the middleware dispatches to it.
 #[derive(Clone)]
@@ -353,7 +357,7 @@ fn image_part(path: &Path, mime_type: &str) -> Option<AgentContentPart> {
 
 #[derive(Clone)]
 pub(crate) struct AdapterMiddlewareContext {
-    pub(crate) denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
+    pub(crate) pending_denials: PendingDenials,
     pub(crate) session_context_anchors: Arc<Mutex<HashMap<String, StepContextAnchor>>>,
     pub(crate) provider_protocols: Arc<Mutex<BTreeMap<String, String>>>,
     pub(crate) provider_context_windows: Arc<Mutex<BTreeMap<String, u64>>>,
@@ -371,7 +375,7 @@ pub(crate) struct AdapterMiddlewareContext {
 impl AdapterMiddlewareContext {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        denial_reasons: Arc<Mutex<HashMap<(String, String), String>>>,
+        pending_denials: PendingDenials,
         session_context_anchors: Arc<Mutex<HashMap<String, StepContextAnchor>>>,
         provider_protocols: Arc<Mutex<BTreeMap<String, String>>>,
         provider_context_windows: Arc<Mutex<BTreeMap<String, u64>>>,
@@ -383,7 +387,7 @@ impl AdapterMiddlewareContext {
         tool_media: ToolMediaSources,
     ) -> Self {
         Self {
-            denial_reasons,
+            pending_denials,
             session_context_anchors,
             provider_protocols,
             provider_context_windows,
@@ -488,43 +492,12 @@ impl AdapterMiddlewareContext {
         })
     }
 
-    fn apply_denial_reasons(&self, request: &mut ModelGenerateRequest) {
-        let Some(session_id) = request.request.session_id.as_deref() else {
-            return;
-        };
-        let Ok(guard) = self.denial_reasons.lock() else {
-            return;
-        };
-        if guard.is_empty() {
-            return;
-        }
-        for msg in &mut request.request.messages {
-            if msg.role != AgentRole::Tool {
-                continue;
-            }
-            let call_id = msg
-                .metadata
-                .as_ref()
-                .and_then(|meta| meta.get("call_id").or_else(|| meta.get("tool_call_id")))
-                .and_then(Value::as_str);
-            let Some(reason) =
-                call_id.and_then(|cid| guard.get(&(session_id.to_owned(), cid.to_owned())))
-            else {
-                continue;
-            };
-            let trimmed = reason.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let tool_label = msg.name.as_deref().unwrap_or("tool");
-            let enriched = format!("tool execution denied by user for `{tool_label}`: {trimmed}");
-            let error = AgentError::new("agent.approval.denied", enriched.clone());
-            msg.content = serde_json::to_string(&error).unwrap_or_else(|_| enriched.clone());
-            if let Some(meta) = msg.metadata.as_mut()
-                && let Some(err_obj) = meta.get_mut("error").and_then(Value::as_object_mut)
-            {
-                err_obj.insert("message".into(), Value::String(enriched));
-            }
+    fn apply_denials(&self, request: &mut ModelGenerateRequest) {
+        if let Some(session_id) = request.request.session_id.as_deref()
+            && let Ok(guard) = self.pending_denials.lock()
+            && let Some(denials) = guard.get(session_id)
+        {
+            apply_denials(&mut request.request.messages, denials);
         }
     }
 
@@ -577,7 +550,7 @@ impl AdapterMiddlewareContext {
         let mut provider = route.descriptor.clone();
         let provider_id = provider.provider_id.clone();
         let protocol = self.protocol_of(&provider_id);
-        self.apply_denial_reasons(&mut request);
+        self.apply_denials(&mut request);
         self.apply_context_budget(&provider_id, &mut request);
         let tracked = tracked_session(&request);
         let message_count = request.request.messages.len();
@@ -691,7 +664,10 @@ impl AdapterMiddlewareContext {
                 )
                 .await;
             let error = match result {
-                Ok(out) => return Ok(out),
+                Ok(mut out) => {
+                    make_call_ids_unique(&request.request.messages, &mut out.tool_calls);
+                    return Ok(out);
+                }
                 Err(error) => error,
             };
             if emitted || !allows_fallback(&error) || tried.len() >= MAX_FALLBACK_HOPS {
@@ -722,6 +698,82 @@ impl AdapterMiddlewareContext {
             }
             route = next;
         }
+    }
+}
+
+/// Adds the reason of each refused call, by its call id, to its result. Older results may carry the
+/// same id, so only the last result of an id can belong to the call that was just refused.
+pub(crate) fn apply_denials(messages: &mut [AgentMessage], denials: &HashMap<String, Denial>) {
+    let mut left: HashMap<&str, &Denial> = denials
+        .iter()
+        .map(|(call_id, denial)| (call_id.as_str(), denial))
+        .collect();
+    for message in messages.iter_mut().rev() {
+        if left.is_empty() {
+            break;
+        }
+        let Some(denial) = tool_result_call_id(message).and_then(|id| left.remove(id)) else {
+            continue;
+        };
+        let error = denial.error(message.name.as_deref().unwrap_or("tool"));
+        let Some(metadata) = message.metadata.as_mut().filter(|metadata| {
+            metadata.pointer("/error/code").and_then(Value::as_str) == Some(APPROVAL_DENIED_CODE)
+        }) else {
+            continue;
+        };
+        if let Ok(content) = serde_json::to_string(&error) {
+            message.content = content;
+        }
+        metadata["error"] = json!(error);
+    }
+}
+
+fn tool_result_call_id(message: &AgentMessage) -> Option<&str> {
+    if message.role != AgentRole::Tool {
+        return None;
+    }
+    let metadata = message.metadata.as_ref()?;
+    metadata
+        .get("call_id")
+        .or_else(|| metadata.get("tool_call_id"))?
+        .as_str()
+}
+
+/// Some providers count their call ids from zero in every answer. Approvals, results and denials
+/// are matched by call id, so an id that `history` already used gets a suffix; an id that is new
+/// stays as the provider sent it, because the provider may expect it back.
+fn make_call_ids_unique(history: &[AgentMessage], calls: &mut [AgentToolCall]) {
+    if calls.is_empty() {
+        return;
+    }
+    let mut used: HashSet<String> = history
+        .iter()
+        .flat_map(|message| {
+            let calls = message
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("tool_calls"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            calls
+                .iter()
+                .filter_map(|call| call.get("call_id")?.as_str())
+                .chain(tool_result_call_id(message))
+        })
+        .map(str::to_owned)
+        .collect();
+    for call in calls {
+        if used.contains(&call.call_id) {
+            // Leaves room for the suffix within the 40 characters that some providers accept.
+            let base: String = call.call_id.chars().take(32).collect();
+            let mut number = 2;
+            while used.contains(&format!("{base}-{number}")) {
+                number += 1;
+            }
+            call.call_id = format!("{base}-{number}");
+        }
+        used.insert(call.call_id.clone());
     }
 }
 

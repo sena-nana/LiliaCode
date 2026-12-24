@@ -173,24 +173,24 @@ fn a_pending_approval_survives_a_restart_and_a_late_decision_changes_nothing() {
     let decide = |version| {
         runtime.submit_conversation_approval(
             &conversation.id,
-            &request.turn_id,
+            &request.request.turn_id,
             vec![PermissionDecision {
-                session_id: request.session_id.clone(),
-                turn_id: request.turn_id.clone(),
-                action_id: request.action_id.clone(),
+                session_id: request.request.session_id.clone(),
+                turn_id: request.request.turn_id.clone(),
+                action_id: request.request.action_id.clone(),
                 version,
                 decision: PermissionDecisionKind::Approved,
             }],
         )
     };
 
-    decide(request.version).unwrap();
+    decide(request.request.version).unwrap();
     assert_eq!(
         state(&runtime, &conversation.id),
         ConversationRunState::Idle
     );
 
-    assert!(decide(request.version).is_err());
+    assert!(decide(request.request.version).is_err());
     assert_eq!(
         state(&runtime, &conversation.id),
         ConversationRunState::Idle

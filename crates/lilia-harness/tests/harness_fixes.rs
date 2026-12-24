@@ -4536,10 +4536,11 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         run_pre_err.messages
     );
 
-    // Broken PermissionRequest hook in conversation_bridge auto_resolve must surface Err instead of swallowing!
+    // Broken PermissionRequest hook in conversation_bridge auto_resolve must not let the call run
     let conversation3 = rt2
         .create_conversation(None, "PermissionRequest Error")
         .expect("task3");
+    assert!(rt2.remove_hook(HookScope::Global, "pre-fail").unwrap());
     rt2.upsert_hook(
         HookScope::Global,
         HookRule {
@@ -4567,10 +4568,12 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         ),
         text_result("Should not finish"),
     ]);
-    let err = rt2
+    let run = rt2
         .run_conversation_prompt(&conversation3.id, "Write out.txt perm hook")
-        .expect_err("PermissionRequest hook error in auto_resolve must surface Err");
-    assert!(!err.to_string().is_empty());
+        .expect("a broken PermissionRequest hook leaves the call to the user");
+    assert_eq!(run.status, AgentRunStatus::WaitingApproval);
+    let pending = rt2.conversation_pending_approvals(&conversation3.id).unwrap();
+    assert!(pending[0].hook_failed);
     assert!(!ws.path().join("out.txt").exists());
 }
 

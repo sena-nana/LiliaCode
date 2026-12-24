@@ -37,6 +37,7 @@ pub mod todo;
 pub mod trajectory;
 mod turn_summary;
 pub mod usage_stats;
+mod waiting_approval;
 
 pub use ask_user::{
     ASK_USER_TOOL_NAME, AskUserAnswer, AskUserForm, AskUserOption, AskUserQuestion,
@@ -191,6 +192,7 @@ pub use mutsuki_runtime_contracts::{
 };
 pub use permission_mode::{
     LiliaPermissionMode, PermissionModeRegistry, PermissionRule, PermissionRuleAction,
+    extract_command_and_paths_from_args,
 };
 pub use plan_mode::{
     PLAN_PROFILE_SUFFIX, PlanModeRegistry, PlanSubmission, PlanSubmissionStep,
@@ -265,6 +267,9 @@ pub use turn_summary::{CheckKind, CheckOutcome, TestCount, TurnCheck, TurnSummar
 pub use usage_stats::{
     DEFAULT_USAGE_HEATMAP_WEEKS, GlobalUsageStats, ModelUsageStats, UsageHeatmapDay,
     UsageRangeStats,
+};
+pub use waiting_approval::{
+    ApprovalAnswer, PendingApproval, describe_tool_input, show_hidden_characters, shown_digest,
 };
 
 #[cfg(test)]
