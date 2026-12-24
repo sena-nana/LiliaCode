@@ -63,6 +63,18 @@ pub trait PtcToolHook: Send + Sync {
         session_id: Option<&str>,
     ) -> Result<PtcHookDecision, PtcError>;
 
+    /// Called right before a call runs, once every call it depends on was allowed too. One of
+    /// [`Self::after_tool_call`], [`Self::on_tool_failure`] and [`Self::on_abandoned`] follows,
+    /// unless it fails.
+    fn before_run(
+        &self,
+        _tool_name: &str,
+        _input: &Value,
+        _session_id: Option<&str>,
+    ) -> Result<(), PtcError> {
+        Ok(())
+    }
+
     fn after_tool_call(
         &self,
         _tool_name: &str,
@@ -72,12 +84,30 @@ pub trait PtcToolHook: Send + Sync {
     ) -> Result<(), PtcError> {
         Ok(())
     }
+
+    fn on_tool_failure(
+        &self,
+        _tool_name: &str,
+        _input: &Value,
+        _error: &AgentError,
+        _session_id: Option<&str>,
+    ) {
+    }
+
+    /// The program ended before the call did, which may or may not have had its effect.
+    fn on_abandoned(&self, _tool_name: &str, _input: &Value, _session_id: Option<&str>) {}
 }
 
 /// Optional resolver returning the allowed tool names for a PTC session (when `Some`, child
 /// tool calls outside this set are rejected even if registered globally).
 pub type PtcAllowedToolsResolver =
     Arc<dyn Fn(Option<&str>) -> Option<BTreeSet<String>> + Send + Sync>;
+
+/// Tells whether a program has to stop. Asked every few milliseconds.
+pub type PtcStopCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Gives a program that starts in a session the check that ends it when the user stops the turn.
+pub type PtcStopResolver = Arc<dyn Fn(&str) -> PtcStopCheck + Send + Sync>;
 
 /// Configuration for the LiliaCode embedded QuickJS & structured PTC evaluator and Mutsuki plugin.
 #[derive(Clone, Serialize, Deserialize)]
@@ -100,6 +130,8 @@ pub struct PtcPluginConfig {
     pub allowed_tools_resolver: Option<PtcAllowedToolsResolver>,
     #[serde(skip)]
     pub session_allowed_tools_resolver: Option<PtcAllowedToolsResolver>,
+    #[serde(skip)]
+    pub stop_resolver: Option<PtcStopResolver>,
 }
 
 impl std::fmt::Debug for PtcPluginConfig {
@@ -155,6 +187,7 @@ impl Default for PtcPluginConfig {
             hook: None,
             allowed_tools_resolver: None,
             session_allowed_tools_resolver: None,
+            stop_resolver: None,
         }
     }
 }
@@ -222,7 +255,16 @@ impl PtcPluginConfig {
         self.session_allowed_tools_resolver = Some(resolver);
         self
     }
+
+    pub fn with_stop_resolver(mut self, resolver: PtcStopResolver) -> Self {
+        self.stop_resolver = Some(resolver);
+        self
+    }
 }
+
+/// Code of a call or program that was stopped from outside.
+pub(crate) const CANCELLED: &str = "agent.cancelled";
+pub(crate) const TIMED_OUT: &str = "agent.timeout";
 
 /// Structured errors produced by `lilia-plugin-ptc`.
 #[derive(Debug, Error)]
@@ -233,6 +275,8 @@ pub enum PtcError {
     ScriptError(String),
     #[error("PTC script execution timed out after {timeout_ms}ms")]
     ExecutionTimeout { timeout_ms: u64 },
+    #[error("the program was stopped together with its turn")]
+    Stopped,
     #[error("PTC script exceeded QuickJS memory limit ({limit_bytes} bytes)")]
     MemoryLimitExceeded { limit_bytes: usize },
     #[error("PTC program step count {steps} exceeds limit {max_steps}")]
@@ -252,8 +296,14 @@ pub enum PtcError {
     NonRoutedTool { tool: String },
     #[error("tool `{tool}` is blocked by read-only policy")]
     ReadOnlyBlocked { tool: String },
-    #[error("tool `{tool}` requires explicit approval")]
-    ApprovalRequired { tool: String },
+    #[error(
+        "{}; call `{tool}` on its own so that the user can approve it",
+        reason.as_deref().unwrap_or("a program cannot run this call without approval")
+    )]
+    ApprovalRequired {
+        tool: String,
+        reason: Option<String>,
+    },
     #[error("tool `{tool}` approval was `{decision:?}`, expected Approved")]
     ApprovalDenied {
         tool: String,
@@ -284,6 +334,7 @@ impl PtcError {
             Self::InvalidProgram(_) => "ptc.invalid_program",
             Self::ScriptError(_) => "ptc.script_error",
             Self::ExecutionTimeout { .. } => "ptc.execution_timeout",
+            Self::Stopped => CANCELLED,
             Self::MemoryLimitExceeded { .. } => "ptc.memory_limit_exceeded",
             Self::StepLimitExceeded { .. } => "ptc.step_limit_exceeded",
             Self::ParallelLimitExceeded { .. } => "ptc.parallel_limit_exceeded",
@@ -307,10 +358,8 @@ impl PtcError {
     pub fn into_agent_error(self) -> AgentError {
         let code = self.code().to_owned();
         let message = match &self {
-            Self::ApprovalRequired { tool } => {
-                format!(
-                    "tool `{tool}` requires explicit approval (approval_required=true, tool={tool})"
-                )
+            Self::ApprovalRequired { tool, .. } => {
+                format!("{self} (approval_required=true, tool={tool})")
             }
             _ => self.to_string(),
         };
@@ -331,6 +380,13 @@ pub struct PtcEvalOptions {
     pub session_allowed_tools: BTreeSet<String>,
     /// Pre-approved side-effect scopes (e.g. `"workspace_write"`, `"external_read"`, `"*"`).
     pub preapproved_scopes: BTreeSet<String>,
+    pub stopped: Option<PtcStopCheck>,
+}
+
+impl PtcEvalOptions {
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.as_ref().is_some_and(|stopped| stopped())
+    }
 }
 
 impl std::fmt::Debug for PtcEvalOptions {
@@ -382,23 +438,6 @@ pub trait PtcToolDispatcher: Send + Sync {
         descriptor: &'a AgentToolDescriptor,
         request: AgentToolExecuteRequest,
     ) -> PtcDispatchFuture<'a>;
-
-    /// Dispatches a batch of validated child tool calls **concurrently**, preserving result order.
-    fn call_batch<'a>(
-        &'a self,
-        calls: Vec<(AgentToolDescriptor, AgentToolExecuteRequest)>,
-    ) -> Pin<Box<dyn Future<Output = AgentResult<Vec<Value>>> + Send + 'a>> {
-        Box::pin(async move {
-            let mut futs = Vec::with_capacity(calls.len());
-            for (descriptor, request) in calls {
-                futs.push(
-                    Box::pin(async move { self.call_tool(&descriptor, request).await })
-                        as PtcDispatchFuture<'_>,
-                );
-            }
-            JoinAllResults::new(futs).await
-        })
-    }
 
     /// Dispatches a batch concurrently and settles every child call independently without aborting
     /// sibling results on a single tool error (supports JS `Promise.allSettled`).
@@ -471,57 +510,6 @@ impl Future for JoinAllSettledResults<'_> {
     }
 }
 
-/// Polls all child tool futures concurrently and returns their outputs in original order.
-struct JoinAllResults<'a> {
-    futures: Vec<Option<PtcDispatchFuture<'a>>>,
-    results: Vec<Option<Value>>,
-}
-
-impl<'a> JoinAllResults<'a> {
-    fn new(futures: Vec<PtcDispatchFuture<'a>>) -> Self {
-        let len = futures.len();
-        Self {
-            futures: futures.into_iter().map(Some).collect(),
-            results: vec![None; len],
-        }
-    }
-}
-
-impl Future for JoinAllResults<'_> {
-    type Output = AgentResult<Vec<Value>>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = &mut *self;
-        let mut all_ready = true;
-        for idx in 0..this.futures.len() {
-            if let Some(fut) = this.futures[idx].as_mut() {
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(val)) => {
-                        this.results[idx] = Some(val);
-                        this.futures[idx] = None;
-                    }
-                    Poll::Ready(Err(err)) => {
-                        return Poll::Ready(Err(err));
-                    }
-                    Poll::Pending => {
-                        all_ready = false;
-                    }
-                }
-            }
-        }
-        if all_ready {
-            let outputs = this
-                .results
-                .iter_mut()
-                .map(|slot| slot.take().unwrap_or(Value::Null))
-                .collect();
-            Poll::Ready(Ok(outputs))
-        } else {
-            Poll::Pending
-        }
-    }
-}
-
 /// Returns `true` if the tool name or protocol would cause recursive PTC execution.
 pub fn is_forbidden_ptc_tool(tool_name: &str, target_protocol_id: &str) -> bool {
     let trimmed = tool_name.trim();
@@ -588,36 +576,25 @@ pub async fn evaluate_program(
     let mut last_output = Value::Null;
 
     for step in &program.steps {
+        if options.is_stopped() {
+            return Err(PtcError::Stopped);
+        }
         let output = match step {
             PtcStep::Call { id: _, tool, input } => {
                 let (descriptor, approval) = authorize_tool(tool, registry, options)?;
                 let mut resolved_input =
                     substitute_template(input, &step_outputs, &call_outputs, None)
                         .map_err(PtcError::TemplateError)?;
-                resolved_input = apply_pre_hook(
+                resolved_input = apply_pre_hook(active_hook, &descriptor, resolved_input, options)?;
+                let request = build_child_request(&descriptor, resolved_input, approval, options);
+                let result = run_all(
+                    vec![(descriptor, request)],
+                    dispatcher,
                     active_hook,
-                    &descriptor,
-                    resolved_input,
-                    approval.is_some(),
                     options,
-                )?;
-                let request =
-                    build_child_request(&descriptor, resolved_input.clone(), approval, options);
-                let result = dispatcher
-                    .call_tool(&descriptor, request)
-                    .await
-                    .map_err(|err| PtcError::ToolExecutionFailed {
-                        tool: descriptor.name.clone(),
-                        code: err.code,
-                        message: err.message,
-                    })?;
-                apply_post_hook(
-                    active_hook,
-                    &descriptor.name,
-                    &resolved_input,
-                    &result,
-                    options,
-                )?;
+                )
+                .await?
+                .remove(0);
                 tool_calls_executed += 1;
                 result
             }
@@ -641,22 +618,7 @@ pub async fn evaluate_program(
                     &step_outputs,
                     &call_outputs,
                 )?;
-                let batch_meta: Vec<(String, Value)> = prepared
-                    .iter()
-                    .map(|(d, r)| (d.name.clone(), r.input.clone()))
-                    .collect();
-                let batch_results = dispatcher.call_batch(prepared).await.map_err(|err| {
-                    PtcError::ToolExecutionFailed {
-                        tool: format!("parallel:{id}"),
-                        code: err.code,
-                        message: err.message,
-                    }
-                })?;
-                for ((tool_name, input_val), result_val) in
-                    batch_meta.iter().zip(batch_results.iter())
-                {
-                    apply_post_hook(active_hook, tool_name, input_val, result_val, options)?;
-                }
+                let batch_results = run_all(prepared, dispatcher, active_hook, options).await?;
                 tool_calls_executed += calls.len();
                 parallel_batches += 1;
 
@@ -697,34 +659,17 @@ pub async fn evaluate_program(
                         Some(item),
                     )
                     .map_err(PtcError::TemplateError)?;
-                    resolved_input = apply_pre_hook(
-                        active_hook,
-                        &descriptor,
-                        resolved_input,
-                        approval.is_some(),
-                        options,
-                    )?;
+                    resolved_input =
+                        apply_pre_hook(active_hook, &descriptor, resolved_input, options)?;
                     prepared_all.push((
                         descriptor.clone(),
                         build_child_request(&descriptor, resolved_input, approval.clone(), options),
                     ));
                 }
                 for chunk in prepared_all.chunks(max_parallel_calls) {
-                    let batch_len = chunk.len();
-                    let batch_inputs: Vec<Value> =
-                        chunk.iter().map(|(_, r)| r.input.clone()).collect();
                     let batch_results =
-                        dispatcher.call_batch(chunk.to_vec()).await.map_err(|err| {
-                            PtcError::ToolExecutionFailed {
-                                tool: descriptor.name.clone(),
-                                code: err.code,
-                                message: err.message,
-                            }
-                        })?;
-                    for (inp, out) in batch_inputs.iter().zip(batch_results.iter()) {
-                        apply_post_hook(active_hook, &descriptor.name, inp, out, options)?;
-                    }
-                    tool_calls_executed += batch_len;
+                        run_all(chunk.to_vec(), dispatcher, active_hook, options).await?;
+                    tool_calls_executed += batch_results.len();
                     parallel_batches += 1;
                     mapped.extend(batch_results);
                 }
@@ -835,13 +780,7 @@ fn prepare_parallel_calls(
         let (descriptor, approval) = authorize_tool(&spec.tool, registry, options)?;
         let mut resolved_input = substitute_template(&spec.input, step_outputs, call_outputs, None)
             .map_err(PtcError::TemplateError)?;
-        resolved_input = apply_pre_hook(
-            hook,
-            &descriptor,
-            resolved_input,
-            approval.is_some(),
-            options,
-        )?;
+        resolved_input = apply_pre_hook(hook, &descriptor, resolved_input, options)?;
         let request = build_child_request(&descriptor, resolved_input, approval, options);
         prepared.push((descriptor, request));
     }
@@ -852,7 +791,6 @@ pub(crate) fn apply_pre_hook(
     hook: Option<&dyn PtcToolHook>,
     descriptor: &AgentToolDescriptor,
     input: Value,
-    has_approval: bool,
     options: &PtcEvalOptions,
 ) -> Result<Value, PtcError> {
     let Some(hook) = hook else {
@@ -861,15 +799,11 @@ pub(crate) fn apply_pre_hook(
     match hook.before_tool_call(&descriptor.name, &input, options.session_id.as_deref())? {
         PtcHookDecision::Allow => Ok(input),
         PtcHookDecision::ModifyInput { input: modified } => Ok(modified),
-        PtcHookDecision::Ask { .. } => {
-            if has_approval {
-                Ok(input)
-            } else {
-                Err(PtcError::ApprovalRequired {
-                    tool: descriptor.name.clone(),
-                })
-            }
-        }
+        // What lets a program write at all does not answer a question about one of its calls.
+        PtcHookDecision::Ask { reason } => Err(PtcError::ApprovalRequired {
+            tool: descriptor.name.clone(),
+            reason: Some(reason),
+        }),
         PtcHookDecision::Deny { reason } => Err(PtcError::HookDenied {
             tool: descriptor.name.clone(),
             reason,
@@ -877,17 +811,106 @@ pub(crate) fn apply_pre_hook(
     }
 }
 
-pub(crate) fn apply_post_hook(
-    hook: Option<&dyn PtcToolHook>,
-    tool_name: &str,
-    input: &Value,
-    output: &Value,
-    options: &PtcEvalOptions,
-) -> Result<(), PtcError> {
-    if let Some(hook) = hook {
-        hook.after_tool_call(tool_name, input, output, options.session_id.as_deref())?;
+pub(crate) type PreparedCall = (AgentToolDescriptor, AgentToolExecuteRequest);
+
+/// The calls whose end the hook has not heard of. Those left when it is dropped are abandoned.
+struct OpenCalls<'a> {
+    hook: Option<&'a dyn PtcToolHook>,
+    session_id: Option<&'a str>,
+    calls: Vec<Option<(String, Value)>>,
+}
+
+impl Drop for OpenCalls<'_> {
+    fn drop(&mut self) {
+        if let Some(hook) = self.hook {
+            for (tool, input) in self.calls.iter().flatten() {
+                hook.on_abandoned(tool, input, self.session_id);
+            }
+        }
     }
-    Ok(())
+}
+
+/// Runs allowed calls beside each other. Each has its own result and tells the hook about it, so
+/// that one that fails hides nothing about the others.
+pub(crate) async fn run_calls(
+    calls: Vec<PreparedCall>,
+    dispatcher: &dyn PtcToolDispatcher,
+    hook: Option<&dyn PtcToolHook>,
+    options: &PtcEvalOptions,
+) -> Vec<Result<Value, PtcError>> {
+    let session_id = options.session_id.as_deref();
+    let mut results: Vec<Result<Value, PtcError>> = Vec::with_capacity(calls.len());
+    let mut open = OpenCalls {
+        hook,
+        session_id,
+        calls: Vec::with_capacity(calls.len()),
+    };
+    let mut started = Vec::with_capacity(calls.len());
+    for (index, (descriptor, request)) in calls.into_iter().enumerate() {
+        if let Some(hook) = hook
+            && let Err(error) = hook.before_run(&descriptor.name, &request.input, session_id)
+        {
+            results.push(Err(error));
+            open.calls.push(None);
+            continue;
+        }
+        results.push(Err(PtcError::Stopped));
+        open.calls
+            .push(Some((descriptor.name.clone(), request.input.clone())));
+        started.push((index, (descriptor, request)));
+    }
+    let (indices, started): (Vec<usize>, Vec<PreparedCall>) = started.into_iter().unzip();
+    if started.is_empty() {
+        return results;
+    }
+    let outcomes = dispatcher.call_batch_settled(started).await;
+    for (index, outcome) in indices.into_iter().zip(outcomes) {
+        if let Err(error) = &outcome
+            && [CANCELLED, TIMED_OUT].contains(&error.code.as_str())
+        {
+            // Left open: it may still have its effect.
+            results[index] = Err(tool_failure(&open.calls[index], error));
+            continue;
+        }
+        let call = open.calls[index].take();
+        results[index] = match (outcome, &call, hook) {
+            (Ok(output), Some((tool, input)), Some(hook)) => hook
+                .after_tool_call(tool, input, &output, session_id)
+                .map(|()| output),
+            (Ok(output), ..) => Ok(output),
+            (Err(error), ..) => {
+                if let (Some((tool, input)), Some(hook)) = (&call, hook) {
+                    hook.on_tool_failure(tool, input, &error, session_id);
+                }
+                Err(tool_failure(&call, &error))
+            }
+        };
+    }
+    results
+}
+
+fn tool_failure(call: &Option<(String, Value)>, error: &AgentError) -> PtcError {
+    PtcError::ToolExecutionFailed {
+        tool: call
+            .as_ref()
+            .map(|(tool, _)| tool.clone())
+            .unwrap_or_default(),
+        code: error.code.clone(),
+        message: error.message.clone(),
+    }
+}
+
+/// All outputs, or the first error once every call has ended.
+pub(crate) async fn run_all(
+    calls: Vec<PreparedCall>,
+    dispatcher: &dyn PtcToolDispatcher,
+    hook: Option<&dyn PtcToolHook>,
+    options: &PtcEvalOptions,
+) -> Result<Vec<Value>, PtcError> {
+    run_calls(calls, dispatcher, hook, options)
+        .await
+        .into_iter()
+        .collect()
 }
 
 pub(crate) fn authorize_tool(
@@ -1074,6 +1097,7 @@ fn find_valid_approval(
     if matching_candidates.is_empty() {
         return Err(PtcError::ApprovalRequired {
             tool: descriptor.name.clone(),
+            reason: None,
         });
     }
 
@@ -1105,6 +1129,7 @@ fn find_valid_approval(
 
     Err(PtcError::ApprovalRequired {
         tool: descriptor.name.clone(),
+        reason: None,
     })
 }
 

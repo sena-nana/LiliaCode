@@ -6,6 +6,7 @@ mod support;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use lilia_contracts::ConversationId;
 use lilia_harness::{
@@ -177,6 +178,17 @@ impl Fixture {
         self.runtime
             .submit_conversation_approval(&self.conversation, &turn_id, Vec::new())
             .unwrap()
+    }
+
+    fn undo_only_turn(&self) {
+        let checkpoints = self
+            .runtime
+            .list_conversation_checkpoints(&self.conversation)
+            .unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        self.runtime
+            .restore_conversation_checkpoint(&self.conversation, &checkpoints[0].turn_id)
+            .unwrap();
     }
 
     fn has(&self, name: &str) -> bool {
@@ -1022,4 +1034,170 @@ fn a_broken_permission_hook_asks_for_every_call_of_the_turn() {
         );
         assert!(fixture.has(name));
     }
+}
+
+#[test]
+fn a_program_does_not_answer_a_question_about_one_of_its_calls() {
+    let script = r#"
+        try { await tools.workspace.write_file({ path: "held.txt", content: "x" }); } catch (e) {}
+        await tools.workspace.write_file({ path: "free.txt", content: "x" });
+    "#;
+    for (label, mode) in [
+        ("rule", LiliaPermissionMode::Bypass),
+        ("rule, session grant", LiliaPermissionMode::Ask),
+        ("hook", LiliaPermissionMode::Bypass),
+        ("rule, unsaved", LiliaPermissionMode::Bypass),
+        ("hook, unsaved", LiliaPermissionMode::Bypass),
+    ] {
+        let fixture = Fixture::with_mode(
+            LiliaMode::Code,
+            mode,
+            vec![
+                tool_call("program", "run_tool_program", json!({ "script": script })),
+                text("done"),
+            ],
+        );
+        if label.contains("grant") {
+            fixture
+                .runtime
+                .allow_tool_for_session(&fixture.conversation, "workspace.write_file")
+                .unwrap();
+        }
+        if label.starts_with("rule") {
+            fixture
+                .runtime
+                .upsert_permission_rule(PermissionRule {
+                    id: "ask".into(),
+                    tool: "workspace.write_file".into(),
+                    command_prefix: None,
+                    path_glob: Some("held.txt".into()),
+                    action: PermissionRuleAction::Ask,
+                    enabled: true,
+                })
+                .unwrap();
+        } else {
+            let script = r#"if grep -q held.txt; then echo '{"decision":"ask"}'; fi"#;
+            fixture.script(
+                HookEvent::PreToolUse,
+                "workspace.write_file",
+                script.into(),
+                true,
+            );
+        }
+        if label.contains("unsaved") {
+            let root = fixture.workspace.path().canonicalize().unwrap();
+            fixture
+                .runtime
+                .set_unsaved_files([root.join("held.txt")].into());
+        }
+
+        assert_eq!(
+            fixture.prompt().status,
+            AgentRunStatus::Completed,
+            "{label}"
+        );
+        assert!(!fixture.has("held.txt"), "{label}");
+        assert!(fixture.has("free.txt"), "{label}");
+    }
+}
+
+#[test]
+fn stopping_a_turn_ends_its_program() {
+    let start = "tools.workspace.write_file({ path: 'started', content: '' });";
+    for (label, script) in [
+        ("loop", format!("{start} while (true) {{}}")),
+        (
+            "batch",
+            r#"return tools.parallel([
+                { tool: "workspace.write_file", input: { path: "started", content: "" } },
+                { tool: "terminal.exec", input: { program: "sleep", args: ["30"] } },
+            ]);"#
+                .into(),
+        ),
+    ] {
+        let program =
+            |script: &str| tool_call("program", "run_tool_program", json!({ "script": script }));
+        let fixture = Fixture::with_mode(
+            LiliaMode::Code,
+            LiliaPermissionMode::Bypass,
+            vec![program(&script), program("return 1;"), text("done")],
+        );
+        fixture.rule("sleep", PermissionRuleAction::Allow);
+        std::thread::scope(|scope| {
+            let turn = scope.spawn(|| {
+                fixture
+                    .runtime
+                    .run_conversation_prompt(&fixture.conversation, "go")
+            });
+            let begun = Instant::now();
+            while !fixture.has("started") {
+                assert!(begun.elapsed() < Duration::from_secs(20), "{label}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let stopped = Instant::now();
+            fixture
+                .runtime
+                .interrupt_conversation(&fixture.conversation)
+                .unwrap();
+            assert!(turn.join().unwrap().is_err(), "{label}");
+            // Programs share one worker, so the next one waits for the end of the stopped one.
+            assert_eq!(fixture.prompt().status, AgentRunStatus::Completed);
+            assert!(stopped.elapsed() < Duration::from_secs(6), "{label}");
+        });
+        fixture.undo_only_turn();
+        assert!(!fixture.has("started"), "{label}");
+    }
+}
+
+#[test]
+fn what_a_batch_in_a_program_did_can_be_undone_when_one_of_its_calls_failed() {
+    for script in [
+        r#"tools.parallel([
+            { tool: "workspace.write_file", input: { path: "made.txt", content: "x" } },
+            { tool: "workspace.write_file", input: { path: "folder", content: "x" } },
+        ]);"#,
+        r#"await Promise.allSettled([
+            tools.async.workspace.write_file({ path: "made.txt", content: "x" }),
+            tools.async.workspace.write_file({ path: "folder", content: "x" }),
+        ]);"#,
+    ] {
+        let fixture = Fixture::with_mode(
+            LiliaMode::Code,
+            LiliaPermissionMode::Bypass,
+            vec![
+                tool_call("program", "run_tool_program", json!({ "script": script })),
+                text("done"),
+            ],
+        );
+        std::fs::create_dir(fixture.workspace.path().join("folder")).unwrap();
+        assert_eq!(fixture.prompt().status, AgentRunStatus::Completed);
+        assert!(fixture.has("made.txt"));
+        fixture.undo_only_turn();
+        assert!(!fixture.has("made.txt"));
+        assert!(fixture.has("folder"));
+    }
+}
+
+#[test]
+fn a_refused_batch_in_a_program_leaves_no_trace_of_its_commands() {
+    let script = r#"return tools.parallel([
+        { tool: "terminal.exec", input: { program: "pytest", args: [] } },
+        { tool: "terminal.exec", input: { program: "rm", args: ["-rf", "keep.txt"] } },
+    ]);"#;
+    let fixture = Fixture::with_mode(
+        LiliaMode::Code,
+        LiliaPermissionMode::Bypass,
+        vec![
+            tool_call("program", "run_tool_program", json!({ "script": script })),
+            text("done"),
+        ],
+    );
+    fixture.rule("pytest", PermissionRuleAction::Allow);
+    assert_eq!(fixture.prompt().status, AgentRunStatus::Completed);
+    assert!(fixture.has("keep.txt"));
+    let summaries = fixture
+        .runtime
+        .turn_summaries(&fixture.conversation)
+        .unwrap();
+    assert!(summaries.is_empty());
 }

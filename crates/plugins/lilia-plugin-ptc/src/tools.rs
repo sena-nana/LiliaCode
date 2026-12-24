@@ -20,8 +20,9 @@ use mutsuki_runtime_sdk::{
 use serde_json::{Value, json};
 
 use crate::evaluator::{
-    PtcDispatchFuture, PtcEvalOptions, PtcPluginConfig, PtcToolDispatcher, evaluate_program,
-    extract_context_string_set, is_forbidden_ptc_tool, read_ptc_artifact,
+    CANCELLED, PtcDispatchFuture, PtcEvalOptions, PtcPluginConfig, PtcStopCheck, PtcToolDispatcher,
+    TIMED_OUT, evaluate_program, extract_context_string_set, is_forbidden_ptc_tool,
+    read_ptc_artifact,
 };
 use crate::program::PtcProgram;
 use crate::sandbox::{PtcScriptProgram, evaluate_script};
@@ -46,6 +47,8 @@ pub const PTC_TOOL_NAME: &str = "run_tool_program";
 pub const PTC_READ_ARTIFACT_TOOL_NAME: &str = "ptc.read_artifact";
 const DYNAMIC_USER_PLUGIN_TOOL_PROTOCOL: &str = "lilia.creator.user_plugin/execute@1";
 const DYNAMIC_MCP_TOOL_PROTOCOL: &str = "lilia.mcp.tool/execute@1";
+
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, serde::Deserialize)]
 struct ReadArtifactInput {
@@ -243,6 +246,11 @@ async fn run_task(
         session_allowed_tools.extend(extract_context_string_set(ctx_val, "session_allowed_tools"));
         preapproved_scopes.extend(extract_context_string_set(ctx_val, "preapproved_scopes"));
     }
+    let stopped = config
+        .stop_resolver
+        .as_ref()
+        .zip(request.session_id.as_deref())
+        .map(|(resolver, session_id)| resolver(session_id));
     let options = PtcEvalOptions {
         session_id: request.session_id,
         permission_mode: request.permission_mode,
@@ -252,12 +260,14 @@ async fn run_task(
         allowed_tools,
         session_allowed_tools,
         preapproved_scopes,
+        stopped: stopped.clone(),
     };
 
     let dispatcher = MutsukiRunnerDispatcher {
         ctx,
         client,
         batch_seq: Arc::new(AtomicU64::new(1)),
+        stopped,
     };
     let result = match input_payload {
         PtcExecutionInput::Script(script_prog) => {
@@ -280,6 +290,7 @@ struct MutsukiRunnerDispatcher {
     ctx: AsyncRunnerContext,
     client: RuntimeClientRef,
     batch_seq: Arc<AtomicU64>,
+    stopped: Option<PtcStopCheck>,
 }
 
 impl PtcToolDispatcher for MutsukiRunnerDispatcher {
@@ -296,21 +307,6 @@ impl PtcToolDispatcher for MutsukiRunnerDispatcher {
                 .await
                 .map_err(runtime_failure_to_agent_error)?;
             decode_child_outcome(outcome.into_outcome())
-        })
-    }
-
-    fn call_batch<'a>(
-        &'a self,
-        calls: Vec<(AgentToolDescriptor, AgentToolExecuteRequest)>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AgentResult<Vec<Value>>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            let settled = self.dispatch_batch_outcomes(calls).await?;
-            let mut results = Vec::with_capacity(settled.len());
-            for item in settled {
-                results.push(item?);
-            }
-            Ok(results)
         })
     }
 
@@ -388,7 +384,7 @@ impl MutsukiRunnerDispatcher {
         let deadline = Instant::now() + wait_timeout;
         enum WaitSlot {
             Outcome(AgentResult<TaskOutcome>),
-            TimedOut,
+            GivenUp(AgentError),
         }
         let outcomes: Vec<WaitSlot> = std::thread::scope(|scope| {
             let join_handles: Vec<_> = handles
@@ -398,9 +394,22 @@ impl MutsukiRunnerDispatcher {
                     scope.spawn(move || loop {
                         let now = Instant::now();
                         if now >= deadline {
-                            break WaitSlot::TimedOut;
+                            break WaitSlot::GivenUp(AgentError::new(
+                                TIMED_OUT,
+                                "PTC parallel child tool timed out",
+                            ));
                         }
-                        let remaining = deadline.saturating_duration_since(now);
+                        if self.stopped.as_ref().is_some_and(|stopped| stopped()) {
+                            // The batch is not awaited by the program's task, which would cancel it.
+                            let _ = client.cancel_task(handle);
+                            break WaitSlot::GivenUp(AgentError::new(
+                                CANCELLED,
+                                "PTC parallel child tool was stopped",
+                            ));
+                        }
+                        let remaining = deadline
+                            .saturating_duration_since(now)
+                            .min(STOP_CHECK_INTERVAL);
                         let probe_started = Instant::now();
                         match client.wait_outcome(handle, Some(remaining)) {
                             Ok(Some(outcome)) => break WaitSlot::Outcome(Ok(outcome)),
@@ -436,10 +445,7 @@ impl MutsukiRunnerDispatcher {
             .into_iter()
             .map(|slot| match slot {
                 WaitSlot::Outcome(outcome_res) => decode_child_outcome(outcome_res?),
-                WaitSlot::TimedOut => Err(AgentError::new(
-                    "agent.timeout",
-                    "PTC parallel child tool timed out",
-                )),
+                WaitSlot::GivenUp(err) => Err(err),
             })
             .collect())
     }
@@ -487,6 +493,9 @@ fn decode_child_outcome(outcome: TaskOutcome) -> AgentResult<Value> {
                 _ => error.route.clone(),
             };
             Err(AgentError::new(error.code, message))
+        }
+        TaskOutcome::Cancelled { .. } => {
+            Err(AgentError::new(CANCELLED, "tool target was cancelled"))
         }
         other => Err(AgentError::new(
             "agent.tool.target_failed",

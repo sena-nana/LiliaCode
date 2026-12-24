@@ -2,13 +2,13 @@ mod support;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lilia_harness::{
-    AgentRunStatus, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, PermissionDecisionKind,
-    SubagentApprovalQueue, TodoStatus,
+    AgentRunStatus, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode,
+    PermissionDecisionKind, SubagentApprovalQueue, TodoStatus,
 };
-use mutsuki_agent_contracts::{AgentRole, ModelGenerateRequest};
+use mutsuki_agent_contracts::{AgentEvent, AgentRole, ModelGenerateRequest, SubAgentRunStatus};
 use serde_json::json;
 use support::{ScriptedAdapter, text, tool_call};
 
@@ -287,4 +287,278 @@ fn a_session_grant_for_the_terminal_does_not_let_a_subagent_delete_files() {
     assert_eq!(user.join().unwrap(), "rm");
     assert!(workspace.path().join("made.txt").exists());
     assert!(workspace.path().join("keep.txt").exists());
+}
+
+#[test]
+fn a_subagent_does_not_write_a_file_the_user_edited_while_the_approval_waited() {
+    for (label, is_saved) in [("unsaved", false), ("saved", true)] {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().canonicalize().unwrap().join("a.txt");
+        std::fs::write(&file, "old").unwrap();
+        let mut child_steps = 0;
+        let mut parent_steps = 0;
+        let adapter = ScriptedAdapter::with_script(move |request| {
+            if is_child(request) {
+                child_steps += 1;
+                return if child_steps == 1 {
+                    let input = json!({ "path": "a.txt", "content": "agent" });
+                    tool_call("write", "workspace.write_file", input)
+                } else {
+                    text("child finished")
+                };
+            }
+            parent_steps += 1;
+            if parent_steps == 1 {
+                let input = json!({ "prompt": "write", "role": "implementer" });
+                tool_call("spawn", "subagent.spawn", input)
+            } else {
+                text("done")
+            }
+        });
+        let runtime = open(home.path(), workspace.path(), &adapter);
+        let queue = Arc::new(SubagentApprovalQueue::default());
+        runtime.set_subagent_approval_broker(Some(queue.clone()));
+        let conversation = runtime.create_conversation(None, "delegate").unwrap();
+        std::thread::scope(|scope| {
+            let turn = scope.spawn(|| {
+                runtime
+                    .run_conversation_prompt(&conversation.id, "go")
+                    .unwrap();
+            });
+            let approval = (0..300)
+                .find_map(|_| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    queue.pending().into_iter().next()
+                })
+                .expect("the subagent asks");
+            if is_saved {
+                std::fs::write(&file, "user").unwrap();
+            } else {
+                runtime.set_unsaved_files([file.clone()].into());
+            }
+            queue.decide(approval.id, PermissionDecisionKind::Approved);
+            turn.join().unwrap();
+        });
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(content, if is_saved { "agent" } else { "old" }, "{label}");
+
+        let checkpoints = runtime
+            .list_conversation_checkpoints(&conversation.id)
+            .unwrap();
+        assert_eq!(checkpoints.is_empty(), !is_saved, "{label}");
+        if is_saved {
+            // Undoing keeps what the user saved during the wait.
+            runtime
+                .restore_conversation_checkpoint(&conversation.id, &checkpoints[0].turn_id)
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "user");
+        }
+    }
+}
+
+#[test]
+fn undoing_a_turn_covers_what_its_background_subagent_writes_after_the_turn_ended() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("a.txt");
+    std::fs::write(&file, "old").unwrap();
+    let mut child_steps = 0;
+    let mut parent_steps = 0;
+    let adapter = ScriptedAdapter::with_script(move |request| {
+        if is_child(request) {
+            child_steps += 1;
+            return if child_steps == 1 {
+                let input = json!({ "path": "a.txt", "content": "agent" });
+                tool_call("write", "workspace.write_file", input)
+            } else {
+                text("child finished")
+            };
+        }
+        parent_steps += 1;
+        if parent_steps == 1 {
+            let input = json!({ "prompt": "write", "role": "implementer", "background": true });
+            tool_call("spawn", "subagent.spawn", input)
+        } else {
+            text("done")
+        }
+    });
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    let queue = Arc::new(SubagentApprovalQueue::default());
+    runtime.set_subagent_approval_broker(Some(queue.clone()));
+    let conversation = runtime.create_conversation(None, "delegate").unwrap();
+    std::thread::scope(|scope| {
+        let turn = scope.spawn(|| {
+            runtime
+                .run_conversation_prompt(&conversation.id, "go")
+                .unwrap();
+        });
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            assert!(
+                (0..300).any(|_| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    done()
+                }),
+                "{what}"
+            );
+        };
+        wait_for("the subagent asks", &|| !queue.pending().is_empty());
+        wait_for("the parent's run ends", &|| {
+            runtime
+                .conversation_messages(&conversation.id)
+                .unwrap()
+                .iter()
+                .any(|message| message.content == "done")
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        queue.decide(queue.pending()[0].id, PermissionDecisionKind::Approved);
+        turn.join().unwrap();
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "agent");
+    let checkpoints = runtime
+        .list_conversation_checkpoints(&conversation.id)
+        .unwrap();
+    assert_eq!(checkpoints.len(), 1);
+    runtime
+        .restore_conversation_checkpoint(&conversation.id, &checkpoints[0].turn_id)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+}
+
+#[test]
+fn a_write_that_ends_after_its_subagent_was_stopped_can_be_undone() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("a.txt");
+    // Large enough for the subagent to be stopped in the middle of the write.
+    let old = format!("old{}", "x".repeat(4_000_000));
+    std::fs::write(&file, &old).unwrap();
+    let mut parent_steps = 0;
+    let adapter = ScriptedAdapter::with_script(move |request| {
+        if is_child(request) {
+            let input = json!({ "path": "a.txt", "old_text": "old", "new_text": "newer" });
+            return tool_call("edit", "workspace.edit_file", input);
+        }
+        parent_steps += 1;
+        if parent_steps == 1 {
+            let input = json!({ "prompt": "edit", "role": "implementer" });
+            tool_call("spawn", "subagent.spawn", input)
+        } else {
+            text("done")
+        }
+    });
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    let conversation = runtime.create_conversation(None, "delegate").unwrap();
+    runtime
+        .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
+        .unwrap();
+    std::thread::scope(|scope| {
+        let turn = scope.spawn(|| runtime.run_conversation_prompt(&conversation.id, "go"));
+        let begun = Instant::now();
+        // The new content goes to a file beside the old one first.
+        while std::fs::read_dir(workspace.path()).unwrap().count() == 1
+            && std::fs::metadata(&file).unwrap().len() == old.len() as u64
+        {
+            assert!(begun.elapsed() < Duration::from_secs(20));
+        }
+        runtime.interrupt_conversation(&conversation.id).unwrap();
+        assert!(turn.join().unwrap().is_err());
+    });
+    // The turn does not wait for the write.
+    let checkpoints = (0..100)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            let found = runtime
+                .list_conversation_checkpoints(&conversation.id)
+                .unwrap();
+            (!found.is_empty()).then_some(found)
+        })
+        .expect("the write can be undone");
+    assert!(std::fs::read_to_string(&file).unwrap().starts_with("new"));
+    runtime
+        .restore_conversation_checkpoint(&conversation.id, &checkpoints[0].turn_id)
+        .unwrap();
+    assert!(std::fs::read_to_string(&file).unwrap() == old);
+}
+
+#[test]
+fn stopping_one_subagent_leaves_the_others_and_the_turn_alone() {
+    // A background subagent is stopped once the run that started it has ended.
+    for background in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut parent_steps = 0;
+        let adapter = ScriptedAdapter::with_script(move |request| {
+            if is_child(request) {
+                return if dump(request).contains("write the file") {
+                    let input = json!({ "path": "a.txt", "content": "agent" });
+                    tool_call("write", "workspace.write_file", input)
+                } else {
+                    text("OTHER FINDINGS")
+                };
+            }
+            parent_steps += 1;
+            if parent_steps == 1 {
+                let tasks = json!([{ "prompt": "write the file" }, { "prompt": "look around" }]);
+                let input = json!({ "tasks": tasks, "background": background });
+                tool_call("spawn", "subagent.spawn", input)
+            } else {
+                text("first answer")
+            }
+        });
+        let runtime = open(home.path(), workspace.path(), &adapter);
+        let queue = Arc::new(SubagentApprovalQueue::default());
+        runtime.set_subagent_approval_broker(Some(queue.clone()));
+        let conversation = runtime.create_conversation(None, "delegate").unwrap();
+        let stopped = std::thread::scope(|scope| {
+            let turn = scope.spawn(|| runtime.run_conversation_prompt(&conversation.id, "go"));
+            let is_ready = || {
+                let answered = runtime
+                    .conversation_messages(&conversation.id)
+                    .unwrap()
+                    .iter()
+                    .any(|message| message.content == "first answer");
+                let nodes = runtime.conversation_subagents(&conversation.id).unwrap();
+                let finished = nodes
+                    .iter()
+                    .any(|node| node.status == SubAgentRunStatus::Completed);
+                !queue.pending().is_empty() && finished && answered == background
+            };
+            assert!((0..300).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                is_ready()
+            }));
+            let stopped = runtime
+                .conversation_subagents(&conversation.id)
+                .unwrap()
+                .into_iter()
+                .find(|node| node.status == SubAgentRunStatus::Running)
+                .unwrap()
+                .subagent_id;
+            assert!(runtime.abort_subagent(&conversation.id, &stopped).unwrap());
+            assert!(!runtime.abort_subagent(&conversation.id, &stopped).unwrap());
+            let result = turn.join().unwrap().unwrap();
+            assert_eq!(result.status, AgentRunStatus::Completed);
+            stopped
+        });
+        assert!(!workspace.path().join("a.txt").exists());
+        let requests = adapter.requests();
+        let last_parent = requests.iter().rev().find(|r| !is_child(r)).unwrap();
+        assert!(dump(last_parent).contains("OTHER FINDINGS"));
+
+        let statuses: Vec<SubAgentRunStatus> = runtime
+            .conversation_events(&conversation.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.event {
+                AgentEvent::SubAgentStatus { status, .. } if status.child_run_id == stopped => {
+                    Some(status.status)
+                }
+                _ => None,
+            })
+            .collect();
+        let cancelled = |status: &&SubAgentRunStatus| **status == SubAgentRunStatus::Cancelled;
+        assert_eq!(statuses.iter().filter(cancelled).count(), 1);
+        assert_eq!(statuses.last(), Some(&SubAgentRunStatus::Cancelled));
+    }
 }

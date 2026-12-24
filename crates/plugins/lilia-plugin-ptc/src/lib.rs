@@ -7,8 +7,9 @@ pub use evaluator::{
     DEFAULT_ARTIFACT_SPILL_BYTES, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_MAX_PARALLEL_CALLS, DEFAULT_MAX_STACK_BYTES, DEFAULT_MAX_STEPS,
     DEFAULT_SCRIPT_TIMEOUT_MS, PtcAllowedToolsResolver, PtcDispatchFuture, PtcError,
-    PtcEvalOptions, PtcExecutionResult, PtcHookDecision, PtcPluginConfig, PtcToolDispatcher,
-    PtcToolHook, evaluate_program, is_forbidden_ptc_tool, read_ptc_artifact,
+    PtcEvalOptions, PtcExecutionResult, PtcHookDecision, PtcPluginConfig, PtcStopCheck,
+    PtcStopResolver, PtcToolDispatcher, PtcToolHook, evaluate_program, is_forbidden_ptc_tool,
+    read_ptc_artifact,
 };
 pub use program::{PtcCallSpec, PtcProgram, PtcStep};
 pub use sandbox::{PtcScriptProgram, evaluate_script};
@@ -1205,6 +1206,73 @@ mod tests {
         ))
         .unwrap_err();
         assert!(matches!(deny_err, PtcError::HookDenied { .. }));
+    }
+
+    #[test]
+    fn a_script_that_catches_every_error_still_ends() {
+        let registry = base_registry();
+        let dispatcher = MockDispatcher::new(|_, _| Ok(json!({})));
+        let config = PtcPluginConfig::new().with_max_steps(usize::MAX);
+        let mut program = PtcScriptProgram::new(
+            "while (true) { try { tools.workspace.list_dir({}); } catch (e) {} }",
+        );
+        program.timeout_ms = Some(300);
+        let started = std::time::Instant::now();
+        let error = block_on_ready(evaluate_script(
+            &program,
+            &registry,
+            &dispatcher,
+            &config,
+            &PtcEvalOptions::default(),
+        ))
+        .unwrap_err();
+        assert!(matches!(error, PtcError::ExecutionTimeout { .. }));
+
+        program.timeout_ms = None;
+        let stops_at = std::time::Instant::now() + Duration::from_millis(300);
+        let error = block_on_ready(evaluate_script(
+            &program,
+            &registry,
+            &dispatcher,
+            &config,
+            &PtcEvalOptions {
+                stopped: Some(Arc::new(move || std::time::Instant::now() >= stops_at)),
+                ..PtcEvalOptions::default()
+            },
+        ))
+        .unwrap_err();
+        assert!(matches!(error, PtcError::Stopped));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_script_ends_when_refused_calls_have_used_up_its_steps() {
+        let dispatcher = MockDispatcher::new(|_, _| Ok(json!({})));
+        let mut program = PtcScriptProgram::new(
+            r#"
+            for (const tool of ["no.such", "workspace.write_file", "workspace.list_dir"]) {
+                try { tools.call(tool, {}); } catch (e) {}
+            }
+            while (true) { try { tools.workspace.list_dir({}); } catch (e) {} }
+            "#,
+        );
+        program.max_steps = Some(3);
+        let error = block_on_ready(evaluate_script(
+            &program,
+            &base_registry(),
+            &dispatcher,
+            &PtcPluginConfig::new(),
+            &PtcEvalOptions::default(),
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            PtcError::StepLimitExceeded {
+                steps: 4,
+                max_steps: 3
+            }
+        ));
+        assert_eq!(dispatcher.recorded_calls().len(), 1);
     }
 
     #[test]

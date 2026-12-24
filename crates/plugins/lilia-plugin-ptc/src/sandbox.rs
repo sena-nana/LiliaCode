@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use crate::evaluator::{
     PtcError, PtcEvalOptions, PtcExecutionResult, PtcPluginConfig, PtcToolDispatcher,
-    apply_post_hook, apply_pre_hook, authorize_tool, build_child_request, finalize_output,
-    read_ptc_artifact, spill_intermediate_if_needed,
+    apply_pre_hook, authorize_tool, build_child_request, finalize_output, read_ptc_artifact,
+    run_calls, spill_intermediate_if_needed,
 };
 
 /// JavaScript/ES2020 PTC program executed inside an embedded QuickJS sandbox.
@@ -41,6 +41,8 @@ impl PtcScriptProgram {
     }
 }
 
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(20);
+
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -49,21 +51,24 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// One result per call, or why none of them ran.
+type CallResults = Result<Vec<Result<Value, PtcError>>, PtcError>;
+
 enum BridgeCommand {
-    CallSingle {
-        tool: String,
-        input: Value,
-        reply: mpsc::Sender<Result<Value, PtcError>>,
-    },
-    CallParallel {
+    Call {
         calls: Vec<(String, Value)>,
-        reply: mpsc::Sender<Result<Vec<Value>, PtcError>>,
-    },
-    CallParallelSettled {
-        calls: Vec<(String, Value)>,
-        reply: mpsc::Sender<Vec<Result<Value, PtcError>>>,
+        kind: CallKind,
+        reply: mpsc::Sender<CallResults>,
     },
     Finished(Result<ScriptWorkerResult, PtcError>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CallKind {
+    Single,
+    /// Runs nothing if one of the calls is refused.
+    Parallel,
+    ParallelSettled,
 }
 
 struct ScriptWorkerResult {
@@ -293,6 +298,8 @@ pub async fn evaluate_script(
         let _ = cmd_tx.send(BridgeCommand::Finished(outcome));
     });
 
+    // Counts refused calls too, so that a script cannot go on forever by catching the refusals.
+    let mut calls_attempted = 0usize;
     let mut tool_calls_executed = 0usize;
     let mut parallel_batches = 0usize;
     let mut first_fatal_error: Option<PtcError> = None;
@@ -301,205 +308,70 @@ pub async fn evaluate_script(
     let script_result: Result<ScriptWorkerResult, PtcError> = loop {
         let now = Instant::now();
         if now >= deadline {
-            cancelled.store(true, Ordering::Release);
             break Err(PtcError::ExecutionTimeout { timeout_ms });
         }
-        let remaining = deadline.saturating_duration_since(now);
+        if options.is_stopped() {
+            break Err(PtcError::Stopped);
+        }
+        let wait_end = deadline.min(now + STOP_CHECK_INTERVAL);
         let next_cmd = if in_tokio_runtime {
-            match tokio::time::timeout(remaining, cmd_rx.recv()).await {
+            match tokio::time::timeout_at(wait_end.into(), cmd_rx.recv()).await {
                 Ok(Some(cmd)) => Ok(cmd),
                 Ok(None) => Err(mpsc::RecvTimeoutError::Disconnected),
                 Err(_) => Err(mpsc::RecvTimeoutError::Timeout),
             }
         } else {
-            recv_command_non_tokio(&mut cmd_rx, deadline)
+            recv_command_non_tokio(&mut cmd_rx, wait_end)
         };
         match next_cmd {
-            Ok(BridgeCommand::CallSingle { tool, input, reply }) => {
-                if tool_calls_executed + 1 > max_steps {
-                    let err = PtcError::StepLimitExceeded {
-                        steps: tool_calls_executed + 1,
+            Ok(BridgeCommand::Call { calls, kind, reply }) => {
+                let is_too_wide = calls.len() > max_parallel_calls;
+                calls_attempted += if is_too_wide { 1 } else { calls.len() };
+                if calls_attempted > max_steps {
+                    // A script that catches the refusal would only be refused again.
+                    break Err(PtcError::StepLimitExceeded {
+                        steps: calls_attempted,
                         max_steps,
-                    };
-                    if first_fatal_error.is_none() {
-                        first_fatal_error = Some(PtcError::StepLimitExceeded {
-                            steps: tool_calls_executed + 1,
-                            max_steps,
-                        });
-                    }
-                    let _ = reply.send(Err(err));
-                    continue;
+                    });
                 }
-                let remaining_call = deadline.saturating_duration_since(Instant::now());
-                let call_fut = execute_validated_single(
-                    &tool,
-                    input,
-                    registry,
-                    dispatcher,
-                    config,
-                    options,
-                    active_hook,
-                );
-                let call_res = if tokio::runtime::Handle::try_current().is_ok() {
-                    match tokio::time::timeout(remaining_call, call_fut).await {
-                        Ok(res) => res,
-                        Err(_) => {
-                            cancelled.store(true, Ordering::Release);
-                            let err = PtcError::ExecutionTimeout { timeout_ms };
-                            let _ = reply.send(Err(clone_ptc_error(&err)));
-                            break Err(err);
-                        }
-                    }
-                } else {
-                    call_fut.await
-                };
-                match call_res {
-                    Ok(val) => {
-                        tool_calls_executed += 1;
-                        let _ = reply.send(Ok(val));
-                    }
-                    Err(err) => {
-                        if first_fatal_error.is_none() {
-                            first_fatal_error = Some(clone_ptc_error(&err));
-                        }
-                        let _ = reply.send(Err(err));
-                    }
-                }
-            }
-            Ok(BridgeCommand::CallParallel { calls, reply }) => {
-                if calls.is_empty() {
-                    let _ = reply.send(Ok(Vec::new()));
-                    continue;
-                }
-                if calls.len() > max_parallel_calls {
-                    let err = PtcError::ParallelLimitExceeded {
+                let results = if is_too_wide {
+                    Err(PtcError::ParallelLimitExceeded {
                         calls: calls.len(),
                         max_parallel_calls,
-                    };
-                    if first_fatal_error.is_none() {
-                        first_fatal_error = Some(PtcError::ParallelLimitExceeded {
-                            calls: calls.len(),
-                            max_parallel_calls,
-                        });
-                    }
-                    let _ = reply.send(Err(err));
-                    continue;
-                }
-                if tool_calls_executed + calls.len() > max_steps {
-                    let err = PtcError::StepLimitExceeded {
-                        steps: tool_calls_executed + calls.len(),
-                        max_steps,
-                    };
-                    if first_fatal_error.is_none() {
-                        first_fatal_error = Some(PtcError::StepLimitExceeded {
-                            steps: tool_calls_executed + calls.len(),
-                            max_steps,
-                        });
-                    }
-                    let _ = reply.send(Err(err));
-                    continue;
-                }
-                let remaining_batch = deadline.saturating_duration_since(Instant::now());
-                let batch_fut = execute_validated_parallel(
-                    calls,
-                    registry,
-                    dispatcher,
-                    config,
-                    options,
-                    active_hook,
-                );
-                let batch_res = if tokio::runtime::Handle::try_current().is_ok() {
-                    match tokio::time::timeout(remaining_batch, batch_fut).await {
-                        Ok(res) => res,
-                        Err(_) => {
-                            cancelled.store(true, Ordering::Release);
-                            let err = PtcError::ExecutionTimeout { timeout_ms };
-                            let _ = reply.send(Err(clone_ptc_error(&err)));
-                            break Err(err);
-                        }
-                    }
+                    })
                 } else {
-                    batch_fut.await
+                    let calls = execute_validated_calls(
+                        calls,
+                        kind,
+                        registry,
+                        dispatcher,
+                        config,
+                        options,
+                        active_hook,
+                    );
+                    if in_tokio_runtime {
+                        match tokio::time::timeout_at(deadline.into(), calls).await {
+                            Ok(results) => results,
+                            Err(_) => break Err(PtcError::ExecutionTimeout { timeout_ms }),
+                        }
+                    } else {
+                        calls.await
+                    }
                 };
-                match batch_res {
-                    Ok(vals) => {
-                        tool_calls_executed += vals.len();
+                if let Ok(results) = &results {
+                    tool_calls_executed += results.iter().filter(|result| result.is_ok()).count();
+                    if kind != CallKind::Single && !results.is_empty() {
                         parallel_batches += 1;
-                        let _ = reply.send(Ok(vals));
-                    }
-                    Err(err) => {
-                        if first_fatal_error.is_none() {
-                            first_fatal_error = Some(clone_ptc_error(&err));
-                        }
-                        let _ = reply.send(Err(err));
                     }
                 }
-            }
-            Ok(BridgeCommand::CallParallelSettled { calls, reply }) => {
-                if calls.len() > max_parallel_calls {
-                    let err = PtcError::ParallelLimitExceeded {
-                        calls: calls.len(),
-                        max_parallel_calls,
-                    };
-                    if first_fatal_error.is_none() {
-                        first_fatal_error = Some(PtcError::ParallelLimitExceeded {
-                            calls: calls.len(),
-                            max_parallel_calls,
-                        });
-                    }
-                    let count = calls.len();
-                    let _ = reply.send((0..count).map(|_| Err(clone_ptc_error(&err))).collect());
-                    continue;
-                }
-                if tool_calls_executed + calls.len() > max_steps {
-                    let err = PtcError::StepLimitExceeded {
-                        steps: tool_calls_executed + calls.len(),
-                        max_steps,
-                    };
-                    if first_fatal_error.is_none() {
-                        first_fatal_error = Some(PtcError::StepLimitExceeded {
-                            steps: tool_calls_executed + calls.len(),
-                            max_steps,
-                        });
-                    }
-                    let count = calls.len();
-                    let _ = reply.send((0..count).map(|_| Err(clone_ptc_error(&err))).collect());
-                    continue;
-                }
-                let remaining_batch = deadline.saturating_duration_since(Instant::now());
-                let settled_fut = execute_validated_parallel_settled(
-                    calls,
-                    registry,
-                    dispatcher,
-                    config,
-                    options,
-                    active_hook,
-                );
-                let settled_res = if tokio::runtime::Handle::try_current().is_ok() {
-                    match tokio::time::timeout(remaining_batch, settled_fut).await {
-                        Ok(res) => res,
-                        Err(_) => {
-                            cancelled.store(true, Ordering::Release);
-                            let err = PtcError::ExecutionTimeout { timeout_ms };
-                            let _ = reply.send(vec![Err(clone_ptc_error(&err))]);
-                            break Err(err);
-                        }
-                    }
-                } else {
-                    settled_fut.await
+                let error = match &results {
+                    Ok(results) => results.iter().find_map(|result| result.as_ref().err()),
+                    Err(error) => Some(error),
                 };
-                for item in &settled_res {
-                    match item {
-                        Ok(_) => tool_calls_executed += 1,
-                        Err(err) => {
-                            if first_fatal_error.is_none() {
-                                first_fatal_error = Some(clone_ptc_error(err));
-                            }
-                        }
-                    }
+                if first_fatal_error.is_none() {
+                    first_fatal_error = error.map(clone_ptc_error);
                 }
-                parallel_batches += 1;
-                let _ = reply.send(settled_res);
+                let _ = reply.send(results);
             }
             Ok(BridgeCommand::Finished(res)) => {
                 break match res {
@@ -517,10 +389,7 @@ pub async fn evaluate_script(
                     }
                 };
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                cancelled.store(true, Ordering::Release);
-                break Err(PtcError::ExecutionTimeout { timeout_ms });
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 break Err(PtcError::ScriptError(
                     "QuickJS worker thread terminated unexpectedly".to_owned(),
@@ -529,7 +398,9 @@ pub async fn evaluate_script(
         }
     };
 
+    // The worker may be waiting for an answer or running JavaScript; both have to end.
     cancelled.store(true, Ordering::Release);
+    drop(cmd_rx);
     if in_tokio_runtime {
         let _ = tokio::task::spawn_blocking(move || {
             let _ = worker.join();
@@ -557,130 +428,45 @@ pub async fn evaluate_script(
     })
 }
 
-async fn execute_validated_single(
-    tool: &str,
-    input: Value,
-    registry: &ToolRegistry,
-    dispatcher: &dyn PtcToolDispatcher,
-    config: &PtcPluginConfig,
-    options: &PtcEvalOptions,
-    hook: Option<&dyn crate::evaluator::PtcToolHook>,
-) -> Result<Value, PtcError> {
-    let (descriptor, approval) = authorize_tool(tool, registry, options)?;
-    let input = apply_pre_hook(hook, &descriptor, input, approval.is_some(), options)?;
-    let request = build_child_request(&descriptor, input.clone(), approval, options);
-    let output = dispatcher
-        .call_tool(&descriptor, request)
-        .await
-        .map_err(|err| PtcError::ToolExecutionFailed {
-            tool: descriptor.name.clone(),
-            code: err.code,
-            message: err.message,
-        })?;
-    apply_post_hook(hook, &descriptor.name, &input, &output, options)?;
-    spill_intermediate_if_needed(output, config)
-}
-
-async fn execute_validated_parallel(
+async fn execute_validated_calls(
     calls: Vec<(String, Value)>,
+    kind: CallKind,
     registry: &ToolRegistry,
     dispatcher: &dyn PtcToolDispatcher,
     config: &PtcPluginConfig,
     options: &PtcEvalOptions,
     hook: Option<&dyn crate::evaluator::PtcToolHook>,
-) -> Result<Vec<Value>, PtcError> {
+) -> CallResults {
     let mut prepared = Vec::with_capacity(calls.len());
+    let mut refusals = Vec::with_capacity(calls.len());
     for (tool, input) in calls {
-        let (descriptor, approval) = authorize_tool(&tool, registry, options)?;
-        let input = apply_pre_hook(hook, &descriptor, input, approval.is_some(), options)?;
-        let request = build_child_request(&descriptor, input, approval, options);
-        prepared.push((descriptor, request));
-    }
-    let meta: Vec<(String, Value)> = prepared
-        .iter()
-        .map(|(d, r)| (d.name.clone(), r.input.clone()))
-        .collect();
-    let results =
-        dispatcher
-            .call_batch(prepared)
-            .await
-            .map_err(|err| PtcError::ToolExecutionFailed {
-                tool: "parallel".to_owned(),
-                code: err.code,
-                message: err.message,
-            })?;
-    let mut out = Vec::with_capacity(results.len());
-    for ((tool_name, inp), res) in meta.into_iter().zip(results) {
-        apply_post_hook(hook, &tool_name, &inp, &res, options)?;
-        out.push(spill_intermediate_if_needed(res, config)?);
-    }
-    Ok(out)
-}
-
-async fn execute_validated_parallel_settled(
-    calls: Vec<(String, Value)>,
-    registry: &ToolRegistry,
-    dispatcher: &dyn PtcToolDispatcher,
-    config: &PtcPluginConfig,
-    options: &PtcEvalOptions,
-    hook: Option<&dyn crate::evaluator::PtcToolHook>,
-) -> Vec<Result<Value, PtcError>> {
-    let mut final_slots: Vec<Option<Result<Value, PtcError>>> = (0..calls.len()).map(|_| None).collect();
-    let mut dispatch_indices = Vec::new();
-    let mut prepared = Vec::new();
-    let mut meta = Vec::new();
-
-    for (idx, (tool, input)) in calls.into_iter().enumerate() {
-        match authorize_tool(&tool, registry, options) {
-            Ok((descriptor, approval)) => {
-                match apply_pre_hook(hook, &descriptor, input, approval.is_some(), options) {
-                    Ok(resolved_input) => {
-                        let request =
-                            build_child_request(&descriptor, resolved_input.clone(), approval, options);
-                        dispatch_indices.push(idx);
-                        meta.push((descriptor.name.clone(), resolved_input));
-                        prepared.push((descriptor, request));
-                    }
-                    Err(err) => {
-                        final_slots[idx] = Some(Err(err));
-                    }
-                }
+        let call = authorize_tool(&tool, registry, options).and_then(|(descriptor, approval)| {
+            let input = apply_pre_hook(hook, &descriptor, input, options)?;
+            let request = build_child_request(&descriptor, input, approval, options);
+            Ok((descriptor, request))
+        });
+        match call {
+            Ok(call) => {
+                prepared.push(call);
+                refusals.push(None);
             }
-            Err(err) => {
-                final_slots[idx] = Some(Err(err));
-            }
+            Err(error) if kind == CallKind::ParallelSettled => refusals.push(Some(error)),
+            Err(error) => return Err(error),
         }
     }
-
-    if !prepared.is_empty() {
-        let settled = dispatcher.call_batch_settled(prepared).await;
-        for ((idx, (tool_name, inp)), outcome) in
-            dispatch_indices.into_iter().zip(meta).zip(settled)
-        {
-            let resolved = match outcome {
-                Ok(val) => {
-                    if let Err(err) = apply_post_hook(hook, &tool_name, &inp, &val, options) {
-                        Err(err)
-                    } else {
-                        spill_intermediate_if_needed(val, config)
-                    }
-                }
-                Err(err) => Err(PtcError::ToolExecutionFailed {
-                    tool: tool_name,
-                    code: err.code,
-                    message: err.message,
-                }),
-            };
-            final_slots[idx] = Some(resolved);
-        }
-    }
-
-    final_slots
+    let mut results = run_calls(prepared, dispatcher, hook, options)
+        .await
+        .into_iter();
+    Ok(refusals
         .into_iter()
-        .map(|slot| {
-            slot.unwrap_or_else(|| Err(PtcError::ScriptError("missing settled slot".to_owned())))
+        .map(|refusal| match refusal {
+            Some(error) => Err(error),
+            None => results
+                .next()
+                .unwrap_or(Err(PtcError::Stopped))
+                .and_then(|output| spill_intermediate_if_needed(output, config)),
         })
-        .collect()
+        .collect())
 }
 
 fn recv_command_non_tokio(
@@ -757,31 +543,9 @@ fn run_quickjs_worker(
         let single_tx = cmd_tx.clone();
         let host_call = Function::new(ctx.clone(), move |tool: String, args_json: String| {
             let input: Value = serde_json::from_str(&args_json).unwrap_or_else(|_| json!({}));
-            let (reply_tx, reply_rx) = mpsc::channel();
-            if single_tx
-                .send(BridgeCommand::CallSingle {
-                    tool,
-                    input,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                return json!({
-                    "ok": false,
-                    "code": "ptc.bridge_closed",
-                    "message": "PTC host bridge closed"
-                })
-                .to_string();
-            }
-            match reply_rx.recv() {
-                Ok(Ok(val)) => json!({ "ok": true, "value": val }).to_string(),
-                Ok(Err(err)) => encode_host_error_envelope(&err),
-                Err(_) => json!({
-                    "ok": false,
-                    "code": "ptc.bridge_closed",
-                    "message": "PTC host bridge disconnected"
-                })
-                .to_string(),
+            match request_calls(&single_tx, vec![(tool, input)], CallKind::Single) {
+                Ok(mut results) => encode_call_result(results.remove(0)).to_string(),
+                Err(envelope) => envelope,
             }
         })
         .map_err(|err| PtcError::ScriptError(format!("failed binding __ptc_host_call: {err}")))?;
@@ -791,62 +555,14 @@ fn run_quickjs_worker(
 
         let parallel_tx = cmd_tx.clone();
         let host_parallel = Function::new(ctx.clone(), move |calls_json: String| {
-            let raw_calls: Value = match serde_json::from_str(&calls_json) {
-                Ok(v) => v,
-                Err(err) => {
-                    return json!({
-                        "ok": false,
-                        "code": "ptc.invalid_program",
-                        "message": format!("invalid parallel calls payload: {err}")
-                    })
-                    .to_string();
-                }
-            };
-            let Some(arr) = raw_calls.as_array() else {
-                return json!({
-                    "ok": false,
-                    "code": "ptc.invalid_program",
-                    "message": "parallel calls must be an array"
-                })
-                .to_string();
-            };
-            let mut parsed = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(tool) = item.get("tool").and_then(Value::as_str) else {
-                    return json!({
-                        "ok": false,
-                        "code": "ptc.invalid_program",
-                        "message": "each parallel call requires a string `tool`"
-                    })
-                    .to_string();
-                };
-                let input = item.get("input").cloned().unwrap_or_else(|| json!({}));
-                parsed.push((tool.to_owned(), input));
-            }
-            let (reply_tx, reply_rx) = mpsc::channel();
-            if parallel_tx
-                .send(BridgeCommand::CallParallel {
-                    calls: parsed,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                return json!({
-                    "ok": false,
-                    "code": "ptc.bridge_closed",
-                    "message": "PTC host bridge closed"
-                })
-                .to_string();
-            }
-            match reply_rx.recv() {
-                Ok(Ok(vals)) => json!({ "ok": true, "value": vals }).to_string(),
-                Ok(Err(err)) => encode_host_error_envelope(&err),
-                Err(_) => json!({
-                    "ok": false,
-                    "code": "ptc.bridge_closed",
-                    "message": "PTC host bridge disconnected"
-                })
-                .to_string(),
+            let results = parse_parallel_calls(&calls_json)
+                .and_then(|calls| request_calls(&parallel_tx, calls, CallKind::Parallel));
+            match results {
+                Ok(results) => match results.into_iter().collect::<Result<Vec<_>, _>>() {
+                    Ok(values) => json!({ "ok": true, "value": values }).to_string(),
+                    Err(error) => encode_host_error_envelope(&error).to_string(),
+                },
+                Err(envelope) => envelope,
             }
         })
         .map_err(|err| {
@@ -860,71 +576,15 @@ fn run_quickjs_worker(
 
         let parallel_settled_tx = cmd_tx.clone();
         let host_parallel_settled = Function::new(ctx.clone(), move |calls_json: String| {
-            let raw_calls: Value = match serde_json::from_str(&calls_json) {
-                Ok(v) => v,
-                Err(err) => {
-                    return json!({
-                        "ok": false,
-                        "code": "ptc.invalid_program",
-                        "message": format!("invalid parallel calls payload: {err}")
-                    })
-                    .to_string();
-                }
-            };
-            let Some(arr) = raw_calls.as_array() else {
-                return json!({
-                    "ok": false,
-                    "code": "ptc.invalid_program",
-                    "message": "parallel calls must be an array"
-                })
-                .to_string();
-            };
-            let mut parsed = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(tool) = item.get("tool").and_then(Value::as_str) else {
-                    return json!({
-                        "ok": false,
-                        "code": "ptc.invalid_program",
-                        "message": "each parallel call requires a string `tool`"
-                    })
-                    .to_string();
-                };
-                let input = item.get("input").cloned().unwrap_or_else(|| json!({}));
-                parsed.push((tool.to_owned(), input));
-            }
-            let (reply_tx, reply_rx) = mpsc::channel();
-            if parallel_settled_tx
-                .send(BridgeCommand::CallParallelSettled {
-                    calls: parsed,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
-                return json!({
-                    "ok": false,
-                    "code": "ptc.bridge_closed",
-                    "message": "PTC host bridge closed"
-                })
-                .to_string();
-            }
-            match reply_rx.recv() {
-                Ok(outcomes) => {
-                    let results: Vec<Value> = outcomes
-                        .into_iter()
-                        .map(|res| match res {
-                            Ok(val) => json!({ "ok": true, "value": val }),
-                            Err(err) => serde_json::from_str::<Value>(&encode_host_error_envelope(&err))
-                                .unwrap_or_else(|_| json!({ "ok": false, "message": err.to_string() })),
-                        })
-                        .collect();
+            let results = parse_parallel_calls(&calls_json).and_then(|calls| {
+                request_calls(&parallel_settled_tx, calls, CallKind::ParallelSettled)
+            });
+            match results {
+                Ok(results) => {
+                    let results: Vec<Value> = results.into_iter().map(encode_call_result).collect();
                     json!({ "ok": true, "results": results }).to_string()
                 }
-                Err(_) => json!({
-                    "ok": false,
-                    "code": "ptc.bridge_closed",
-                    "message": "PTC host bridge disconnected"
-                })
-                .to_string(),
+                Err(envelope) => envelope,
             }
         })
         .map_err(|err| {
@@ -933,21 +593,24 @@ fn run_quickjs_worker(
         globals
             .set("__ptc_host_parallel_settled", host_parallel_settled)
             .map_err(|err| {
-                PtcError::ScriptError(format!(
-                    "failed setting __ptc_host_parallel_settled: {err}"
-                ))
+                PtcError::ScriptError(format!("failed setting __ptc_host_parallel_settled: {err}"))
             })?;
 
-        let read_artifact_fn =
-            Function::new(ctx.clone(), move |path: String, offset: usize, max_bytes: usize| {
-                match read_ptc_artifact(artifacts_dir.as_deref(), &path, offset, max_bytes) {
-                    Ok(value) => json!({ "ok": true, "value": value }).to_string(),
-                    Err(err) => encode_host_error_envelope(&err),
-                }
-            })
-            .map_err(|err| {
-                PtcError::ScriptError(format!("failed binding __ptc_host_read_artifact: {err}"))
-            })?;
+        let read_artifact_fn = Function::new(
+            ctx.clone(),
+            move |path: String, offset: usize, max_bytes: usize| match read_ptc_artifact(
+                artifacts_dir.as_deref(),
+                &path,
+                offset,
+                max_bytes,
+            ) {
+                Ok(value) => json!({ "ok": true, "value": value }).to_string(),
+                Err(err) => encode_host_error_envelope(&err).to_string(),
+            },
+        )
+        .map_err(|err| {
+            PtcError::ScriptError(format!("failed binding __ptc_host_read_artifact: {err}"))
+        })?;
         globals
             .set("__ptc_host_read_artifact", read_artifact_fn)
             .map_err(|err| {
@@ -1058,12 +721,66 @@ globalThis.__ptc_error = null;
     Ok(ScriptWorkerResult { value, logs })
 }
 
-fn encode_host_error_envelope(err: &PtcError) -> String {
+/// Has the host run the calls and waits for it. `Err` is what the script gets when none ran.
+fn request_calls(
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<BridgeCommand>,
+    calls: Vec<(String, Value)>,
+    kind: CallKind,
+) -> Result<Vec<Result<Value, PtcError>>, String> {
+    let (reply, results) = mpsc::channel();
+    let answer = cmd_tx
+        .send(BridgeCommand::Call { calls, kind, reply })
+        .ok()
+        .and_then(|()| results.recv().ok());
+    match answer {
+        Some(results) => results.map_err(|error| encode_host_error_envelope(&error).to_string()),
+        None => Err(json!({
+            "ok": false,
+            "code": "ptc.bridge_closed",
+            "message": "PTC host bridge closed"
+        })
+        .to_string()),
+    }
+}
+
+fn parse_parallel_calls(calls_json: &str) -> Result<Vec<(String, Value)>, String> {
+    let invalid = |message: String| {
+        json!({
+            "ok": false,
+            "code": "ptc.invalid_program",
+            "message": message
+        })
+        .to_string()
+    };
+    let calls: Vec<Value> = serde_json::from_str(calls_json)
+        .map_err(|err| invalid(format!("invalid parallel calls payload: {err}")))?;
+    calls
+        .into_iter()
+        .map(|mut call| {
+            let input = call.get_mut("input").map_or_else(|| json!({}), Value::take);
+            match call.get("tool").and_then(Value::as_str) {
+                Some(tool) => Ok((tool.to_owned(), input)),
+                None => Err(invalid(
+                    "each parallel call requires a string `tool`".to_owned(),
+                )),
+            }
+        })
+        .collect()
+}
+
+fn encode_call_result(result: Result<Value, PtcError>) -> Value {
+    match result {
+        Ok(value) => json!({ "ok": true, "value": value }),
+        Err(error) => encode_host_error_envelope(&error),
+    }
+}
+
+fn encode_host_error_envelope(err: &PtcError) -> Value {
     let (approval_required, tool, reason) = match err {
-        PtcError::ApprovalRequired { tool } => (
+        PtcError::ApprovalRequired { tool, reason } => (
             true,
             Some(tool.as_str()),
-            Some("explicit_approval_required"),
+            Some(reason.as_deref().unwrap_or("explicit_approval_required")),
         ),
         PtcError::ApprovalDenied { tool, .. } => {
             (false, Some(tool.as_str()), Some("approval_denied"))
@@ -1084,7 +801,6 @@ fn encode_host_error_envelope(err: &PtcError) -> String {
         "tool": tool,
         "reason": reason,
     })
-    .to_string()
 }
 
 fn classify_quickjs_error(
@@ -1143,7 +859,11 @@ fn clone_ptc_error(err: &PtcError) -> PtcError {
         PtcError::ToolNotAllowed { tool } => PtcError::ToolNotAllowed { tool: tool.clone() },
         PtcError::NonRoutedTool { tool } => PtcError::NonRoutedTool { tool: tool.clone() },
         PtcError::ReadOnlyBlocked { tool } => PtcError::ReadOnlyBlocked { tool: tool.clone() },
-        PtcError::ApprovalRequired { tool } => PtcError::ApprovalRequired { tool: tool.clone() },
+        PtcError::ApprovalRequired { tool, reason } => PtcError::ApprovalRequired {
+            tool: tool.clone(),
+            reason: reason.clone(),
+        },
+        PtcError::Stopped => PtcError::Stopped,
         PtcError::ApprovalDenied { tool, decision } => PtcError::ApprovalDenied {
             tool: tool.clone(),
             decision: decision.clone(),

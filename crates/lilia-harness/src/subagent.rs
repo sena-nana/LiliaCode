@@ -632,6 +632,30 @@ struct BackgroundRuns {
     finished: BTreeMap<String, Vec<SubagentRunOutcome>>,
 }
 
+/// A running turn numbers the events of its session itself, so nothing else may write any. Statuses
+/// wait until it ended. The lock is held while they are written, which keeps a turn from starting.
+#[derive(Default)]
+struct ParentStatuses {
+    running_turns: BTreeSet<String>,
+    pending: BTreeMap<String, Vec<PendingParentStatus>>,
+}
+
+/// While it lives, the session has a running turn.
+pub(crate) struct RunningTurnGuard<'a> {
+    manager: &'a SubagentManager,
+    session_id: String,
+}
+
+impl Drop for RunningTurnGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut statuses) = self.manager.parent_statuses.lock() {
+            statuses.running_turns.remove(&self.session_id);
+            self.manager
+                .write_pending_statuses(&mut statuses, &self.session_id);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PendingParentStatus {
     parent_turn_id: Option<String>,
@@ -649,12 +673,27 @@ pub enum SubagentHookDecision {
 }
 
 pub trait SubagentToolHook: Send + Sync {
+    /// Called while the parent's turn still runs, which a background subagent may outlive.
+    fn on_spawn(&self, _child_session_id: &str, _parent_session_id: &str) {}
+
+    fn on_end(&self, _child_session_id: &str) {}
+
     fn before_tool_call(
         &self,
         tool_name: &str,
         input: &Value,
         session_id: Option<&str>,
     ) -> Result<SubagentHookDecision, AgentError>;
+
+    /// Called right before the tool runs, after any wait for a person.
+    fn before_run(
+        &self,
+        _tool_name: &str,
+        _input: &Value,
+        _session_id: Option<&str>,
+    ) -> Result<(), AgentError> {
+        Ok(())
+    }
 
     fn after_tool_call(
         &self,
@@ -674,6 +713,10 @@ pub trait SubagentToolHook: Send + Sync {
         _session_id: Option<&str>,
     ) {
     }
+
+    /// Nobody waits for the tool any more, which may still have its effect.
+    /// [`Self::on_tool_failure`] follows.
+    fn on_abandoned(&self, _tool_name: &str, _input: &Value, _session_id: Option<&str>) {}
 }
 
 /// Diff snapshot for a preserved isolated subagent Git worktree.
@@ -732,7 +775,7 @@ pub struct SubagentManager {
     turn_timeout: Duration,
     next_seq: AtomicU64,
     entries: Mutex<BTreeMap<String, ActiveSubagentEntry>>,
-    pending_parent_events: Mutex<BTreeMap<String, Vec<PendingParentStatus>>>,
+    parent_statuses: Mutex<ParentStatuses>,
     preserved_worktrees: Mutex<BTreeMap<String, PreservedSubagentWorktree>>,
     parent_sessions: Arc<RwLock<HashMap<String, String>>>,
     tool_hook: Option<Arc<dyn SubagentToolHook>>,
@@ -773,6 +816,17 @@ impl Drop for UnattendedGuard {
     }
 }
 
+struct SubagentEnd<'a> {
+    manager: &'a SubagentManager,
+    subagent_id: &'a str,
+}
+
+impl Drop for SubagentEnd<'_> {
+    fn drop(&mut self) {
+        self.manager.forget_turn(self.subagent_id);
+    }
+}
+
 /// Everything the children of one spawn request share.
 struct SpawnPlan {
     profile: AgentRuntimeProfile,
@@ -782,6 +836,10 @@ struct SpawnPlan {
     scope: DelegationScope,
     inherited_summary: Option<String>,
     task_specs: Vec<SubagentTaskSpec>,
+}
+
+fn child_session_id(subagent_id: &str) -> String {
+    format!("{CHILD_SESSION_PREFIX}{subagent_id}")
 }
 
 fn failed_outcome(
@@ -865,7 +923,7 @@ impl SubagentManager {
             turn_timeout,
             next_seq: AtomicU64::new(0),
             entries: Mutex::new(BTreeMap::new()),
-            pending_parent_events: Mutex::new(BTreeMap::new()),
+            parent_statuses: Mutex::default(),
             preserved_worktrees: Mutex::new(BTreeMap::new()),
             parent_sessions: Arc::new(RwLock::new(HashMap::new())),
             tool_hook: None,
@@ -1253,7 +1311,7 @@ impl SubagentManager {
         let ids: Vec<String> = plan
             .task_specs
             .iter()
-            .map(|_| self.next_subagent_id())
+            .map(|_| self.next_subagent_id(parent_session_id))
             .collect();
         {
             let mut guard = self
@@ -1262,6 +1320,7 @@ impl SubagentManager {
                 .map_err(|_| HarnessError::Runtime("background subagent lock poisoned".into()))?;
             let active = guard.running.values().filter(|id| **id == owner).count();
             if active + ids.len() > MAX_PARALLEL_SUBAGENTS {
+                ids.iter().for_each(|id| self.forget_turn(id));
                 return Err(HarnessError::Agent(format!(
                     "at most {MAX_PARALLEL_SUBAGENTS} background subagents may run at once ({active} running)"
                 )));
@@ -1310,9 +1369,26 @@ impl SubagentManager {
         Ok(ids)
     }
 
-    fn next_subagent_id(&self) -> String {
+    fn next_subagent_id(&self, parent_session_id: &str) -> String {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        format!("sub-{seq}-{}", &Uuid::new_v4().simple().to_string()[..8])
+        let id = format!("sub-{seq}-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        if let Some(hook) = &self.tool_hook {
+            hook.on_spawn(&child_session_id(&id), parent_session_id);
+        }
+        id
+    }
+
+    fn forget_turn(&self, subagent_id: &str) {
+        if let Some(hook) = &self.tool_hook {
+            hook.on_end(&child_session_id(subagent_id));
+        }
+    }
+
+    /// Set once the subagent of `child_session_id` was stopped.
+    pub(crate) fn cancel_flag(&self, child_session_id: &str) -> Option<Arc<AtomicBool>> {
+        let id = child_session_id.strip_prefix(CHILD_SESSION_PREFIX)?;
+        let guard = self.entries.lock().ok()?;
+        Some(Arc::clone(&guard.get(id)?.cancel_flag))
     }
 
     pub fn list_for_parent(&self, parent_session_id: &str) -> Vec<SubagentRecord> {
@@ -1667,19 +1743,29 @@ impl SubagentManager {
         Ok(entries)
     }
 
-    /// Flushes any `SubAgentStatus` updates buffered during an active parent `AgentLoop` turn
-    /// into `parent_session_id` in `SessionStore` without racing the parent turn's event sequence.
-    pub fn flush_pending_parent_events(&self, parent_session_id: &str) {
-        let pending = self
-            .pending_parent_events
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(parent_session_id))
-            .unwrap_or_default();
-        if pending.is_empty() {
-            return;
+    /// Marks the turn of `session_id` as running. There is at most one at a time.
+    pub(crate) fn turn_runs(&self, session_id: &str) -> RunningTurnGuard<'_> {
+        if let Ok(mut statuses) = self.parent_statuses.lock() {
+            statuses.running_turns.insert(session_id.to_owned());
         }
-        self.append_parent_statuses_now(parent_session_id, pending);
+        RunningTurnGuard {
+            manager: self,
+            session_id: session_id.to_owned(),
+        }
+    }
+
+    /// Writes the waiting `SubAgentStatus` updates of `parent_session_id`. Only for the thread that
+    /// runs its turns, while the agent itself does not run.
+    pub(crate) fn flush_pending_parent_events(&self, parent_session_id: &str) {
+        if let Ok(mut statuses) = self.parent_statuses.lock() {
+            self.write_pending_statuses(&mut statuses, parent_session_id);
+        }
+    }
+
+    fn write_pending_statuses(&self, statuses: &mut ParentStatuses, parent_session_id: &str) {
+        if let Some(pending) = statuses.pending.remove(parent_session_id) {
+            self.append_parent_statuses_now(parent_session_id, pending);
+        }
     }
 
     /// Aborts a running subagent by ID, immediately waking its in-flight model call, cancelling
@@ -1706,8 +1792,8 @@ impl SubagentManager {
                 entry.record.status,
                 SubAgentRunStatus::Queued | SubAgentRunStatus::Running
             );
-            entry.cancel_flag.store(true, Ordering::SeqCst);
             if active {
+                entry.cancel_flag.store(true, Ordering::SeqCst);
                 entry.record.status = SubAgentRunStatus::Cancelled;
                 entry.record.summary = "Cancelled by request".into();
                 entry.event_count += 1;
@@ -1881,7 +1967,7 @@ impl SubagentManager {
                     let plan = &plan;
                     handles.push(s.spawn(move || {
                         self.run_single_child(
-                            &self.next_subagent_id(),
+                            &self.next_subagent_id(parent_session_id),
                             parent_session_id,
                             parent_turn_id,
                             parent_call_id,
@@ -1938,7 +2024,7 @@ impl SubagentManager {
             let mut runs = Vec::with_capacity(task_specs.len());
             for spec in task_specs {
                 runs.push(self.run_single_child(
-                    &self.next_subagent_id(),
+                    &self.next_subagent_id(parent_session_id),
                     parent_session_id,
                     parent_turn_id,
                     parent_call_id,
@@ -1969,6 +2055,10 @@ impl SubagentManager {
         is_parallel: bool,
         spec: &SubagentTaskSpec,
     ) -> Result<SubagentRunOutcome, HarnessError> {
+        let _end = SubagentEnd {
+            manager: self,
+            subagent_id,
+        };
         let subagent_id = subagent_id.to_owned();
         let SpawnPlan {
             profile: parent_profile,
@@ -1979,7 +2069,7 @@ impl SubagentManager {
         let parent_plan_mode = plan.plan_mode;
         let parent_permission_mode = plan.permission_mode;
         let inherited_summary = plan.inherited_summary.as_deref();
-        let child_session_id = format!("{CHILD_SESSION_PREFIX}{subagent_id}");
+        let child_session_id = child_session_id(&subagent_id);
         let role = spec
             .role
             .as_deref()
@@ -2470,8 +2560,11 @@ impl SubagentManager {
         if let Ok(mut guard) = self.entries.lock()
             && let Some(entry) = guard.get_mut(&subagent_id)
         {
-            entry.record.status = final_status.clone();
-            entry.record.summary = summary.clone();
+            // It may have been stopped since.
+            if already_cancelled || entry.record.status != SubAgentRunStatus::Cancelled {
+                entry.record.status = final_status.clone();
+                entry.record.summary = summary.clone();
+            }
             entry.active_tool_handle = None;
             if !already_cancelled {
                 entry.event_count += 1;
@@ -2591,6 +2684,7 @@ impl SubagentManager {
     ) {
         if let Ok(mut guard) = self.entries.lock()
             && let Some(entry) = guard.get_mut(subagent_id)
+            && entry.record.status != SubAgentRunStatus::Cancelled
         {
             entry.record.status = SubAgentRunStatus::Failed;
             entry.record.summary = reason.to_owned();
@@ -3128,6 +3222,12 @@ impl SubagentManager {
                         } else {
                             Ok(None)
                         };
+                        let broker_approval = broker_approval.and_then(|approval| {
+                            if let (Some(hook), Ok(input)) = (&self.tool_hook, &effective_input) {
+                                hook.before_run(&tool_call.name, input, Some(child_session_id))?;
+                            }
+                            Ok(approval)
+                        });
                         match (effective_input, broker_approval) {
                             (Err(err), _) | (_, Err(err)) => (
                                 serde_json::to_string(&err).unwrap_or_else(|_| err.message.clone()),
@@ -3202,10 +3302,12 @@ impl SubagentManager {
                                     descriptor.target_protocol_id.clone(),
                                     payload,
                                 );
-                                match self.client.submit_batch(TaskBatch::one(
+                                let batch = TaskBatch::one(
                                     format!("sub-tool-batch:{subagent_id}:{}", tool_call.call_id),
                                     task,
-                                )) {
+                                );
+                                let submitted = self.client.submit_batch(batch);
+                                let (result_text, is_error, err_opt) = match submitted {
                                     Ok(handles) if !handles.is_empty() => {
                                         let handle = handles[0].clone();
                                         if let Ok(mut guard) = self.entries.lock()
@@ -3216,12 +3318,29 @@ impl SubagentManager {
                                         let outcome = self
                                             .client
                                             .wait_outcome(&handle, Some(self.turn_timeout));
+                                        if matches!(outcome, Ok(None) | Err(_)) {
+                                            let _ = self.client.cancel_task(&handle);
+                                        }
+                                        if !matches!(
+                                            outcome,
+                                            Ok(Some(
+                                                TaskOutcome::Completed { .. }
+                                                    | TaskOutcome::Failed { .. }
+                                            ))
+                                        ) && let Some(hook) = &self.tool_hook
+                                        {
+                                            hook.on_abandoned(
+                                                &tool_call.name,
+                                                &effective_input,
+                                                Some(child_session_id),
+                                            );
+                                        }
                                         if let Ok(mut guard) = self.entries.lock()
                                             && let Some(entry) = guard.get_mut(subagent_id)
                                         {
                                             entry.active_tool_handle = None;
                                         }
-                                        let (result_text, is_error, err_opt) = match outcome {
+                                        match outcome {
                                             Ok(Some(TaskOutcome::Completed {
                                                 output: Some(val),
                                                 ..
@@ -3300,19 +3419,7 @@ impl SubagentManager {
                                                     Some(aerr),
                                                 )
                                             }
-                                        };
-                                        if let Some(ref err) = err_opt
-                                            && let Some(hook) = &self.tool_hook
-                                        {
-                                            hook.on_tool_failure(
-                                                &tool_call.name,
-                                                &effective_input,
-                                                &err.code,
-                                                &err.message,
-                                                Some(child_session_id),
-                                            );
                                         }
-                                        (result_text, is_error, err_opt)
                                     }
                                     Ok(_) => {
                                         let err = AgentError::new(
@@ -3336,7 +3443,19 @@ impl SubagentManager {
                                             Some(aerr),
                                         )
                                     }
+                                };
+                                if let Some(ref err) = err_opt
+                                    && let Some(hook) = &self.tool_hook
+                                {
+                                    hook.on_tool_failure(
+                                        &tool_call.name,
+                                        &effective_input,
+                                        &err.code,
+                                        &err.message,
+                                        Some(child_session_id),
+                                    );
                                 }
+                                (result_text, is_error, err_opt)
                             }
                         }
                     }
@@ -3476,16 +3595,29 @@ impl SubagentManager {
             status,
             summary: summary.to_owned(),
         };
-        if defer_parent_persist {
-            if let Ok(mut guard) = self.pending_parent_events.lock() {
-                guard
-                    .entry(parent_session_id.to_owned())
-                    .or_default()
-                    .push(pending);
-            }
-        } else {
-            self.append_parent_statuses_now(parent_session_id, vec![pending]);
+        let Ok(mut statuses) = self.parent_statuses.lock() else {
+            return;
+        };
+        // The subagent may still report a step it was in when it was stopped.
+        if pending.status != SubAgentRunStatus::Cancelled && self.is_stopped(child_run_id) {
+            return;
         }
+        statuses
+            .pending
+            .entry(parent_session_id.to_owned())
+            .or_default()
+            .push(pending);
+        if !defer_parent_persist && !statuses.running_turns.contains(parent_session_id) {
+            self.write_pending_statuses(&mut statuses, parent_session_id);
+        }
+    }
+
+    fn is_stopped(&self, subagent_id: &str) -> bool {
+        self.entries.lock().is_ok_and(|guard| {
+            guard
+                .get(subagent_id)
+                .is_some_and(|entry| entry.cancel_flag.load(Ordering::SeqCst))
+        })
     }
 
     fn append_parent_statuses_now(

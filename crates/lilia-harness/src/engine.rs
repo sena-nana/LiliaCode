@@ -1843,7 +1843,8 @@ impl LiliaAgentEngine {
             active_turn_ids: Arc::clone(&active_turn_ids),
             hook_messages: hook_messages.clone(),
             checkpoint_store: Arc::clone(&checkpoint_store),
-            pending_checkpoints: Mutex::new(HashMap::new()),
+            subagent_turns: Mutex::default(),
+            running_calls: Mutex::default(),
             plan_modes: Arc::clone(&plan_modes),
             permission_modes: Arc::clone(&permission_modes),
             tool_registry: bundle.tools.clone(),
@@ -2260,7 +2261,22 @@ impl LiliaAgentEngine {
         let ptc_permission_modes = Arc::clone(&permission_modes);
         let ptc_product_store = config.product_store.clone();
         let ptc_subagent_parents = config.subagent_parent_sessions.clone();
+        let ptc_subagents = Arc::clone(&subagent_manager);
+        let ptc_cancel_generations = Arc::clone(&cancel_generations);
         let mut ptc_cfg = PtcPluginConfig::new()
+            .with_stop_resolver(Arc::new(move |session_id| {
+                if let Some(flag) = ptc_subagents.cancel_flag(session_id) {
+                    return Arc::new(move || flag.load(Ordering::Acquire));
+                }
+                let generations = Arc::clone(&ptc_cancel_generations);
+                let session_id = session_id.to_owned();
+                let current = move || {
+                    let guard = generations.lock().ok()?;
+                    guard.get(&session_id).copied()
+                };
+                let started = current();
+                Arc::new(move || current() != started)
+            }))
             .with_hook(Arc::clone(&hook_bridge) as Arc<dyn PtcToolHook>)
             .with_allowed_tools_resolver(Arc::new(move |session_id| {
                 let profile_id =
@@ -3594,7 +3610,12 @@ impl LiliaAgentEngine {
             request.turn_id = Some(format!("turn-{}", uuid::Uuid::new_v4()));
         }
         let started_at = Instant::now();
+        let running = request
+            .session_id
+            .as_deref()
+            .map(|sid| self.subagent_manager.turn_runs(sid));
         let result = self.run_locked_turn(&request);
+        drop(running);
         self.settle_turn_summary(&request, started_at.elapsed(), &result);
         result
     }
@@ -6251,6 +6272,19 @@ fn capture_checkpoints_for_tool_if_first_touch(
     snapshots
 }
 
+/// A bridged call that changes something the turn keeps track of.
+struct RunningCall {
+    owner: (String, String),
+    staged: Vec<StagedFileSnapshot>,
+}
+
+enum CallEnd<'a> {
+    Completed(&'a Value),
+    Failed,
+    /// Nobody waited for it. It may have had its effect.
+    Unknown,
+}
+
 struct HarnessPtcHookBridge {
     extensions: ExtensionSources,
     workspace_root: Option<PathBuf>,
@@ -6258,7 +6292,10 @@ struct HarnessPtcHookBridge {
     active_turn_ids: Arc<Mutex<BTreeMap<String, String>>>,
     hook_messages: ScopedHookMessageBuffer,
     checkpoint_store: Arc<WorkspaceCheckpointStore>,
-    pending_checkpoints: Mutex<HashMap<(String, String, String), Vec<StagedFileSnapshot>>>,
+    /// The conversation session and turn that each subagent works for.
+    subagent_turns: Mutex<HashMap<String, (String, String)>>,
+    /// By [`bridged_call`]; equal calls may run beside each other.
+    running_calls: Mutex<HashMap<String, VecDeque<RunningCall>>>,
     plan_modes: Arc<PlanModeRegistry>,
     permission_modes: Arc<PermissionModeRegistry>,
     tool_registry: ToolRegistry,
@@ -6336,29 +6373,6 @@ fn resolve_ptc_profile_id(
         })
         .map(|sess| sess.profile_id)
         .unwrap_or_else(|| fallback_profile.to_owned())
-}
-
-/// The conversation turn that file changes of `session_id` belong to. Subagents have no turn of
-/// their own: working in the parent's directory they change the parent's files, so undoing the
-/// parent's turn has to cover them. One with its own worktree has no owner.
-fn checkpoint_owner(
-    active_turn_ids: &Mutex<BTreeMap<String, String>>,
-    subagent_parent_sessions: Option<&Arc<RwLock<HashMap<String, String>>>>,
-    session_id: Option<&str>,
-    workspace_of: impl Fn(&str) -> Option<PathBuf>,
-) -> Option<(String, String)> {
-    let session_id = session_id?;
-    let mut owner = session_id.to_owned();
-    for _ in 0..8 {
-        let turn = active_turn_ids.lock().ok()?.get(&owner).cloned();
-        if let Some(turn) = turn {
-            let shares_directory =
-                owner == session_id || workspace_of(&owner) == workspace_of(session_id);
-            return shares_directory.then_some((owner, turn));
-        }
-        owner = subagent_parent_sessions?.read().ok()?.get(&owner)?.clone();
-    }
-    None
 }
 
 pub(crate) fn resolve_conversation_id_for_session(
@@ -6452,18 +6466,9 @@ fn unsaved_changes_refusal(
     ))
 }
 
-fn checkpoint_batch_key(tool_name: &str, input: &Value) -> Option<String> {
-    let paths = extract_checkpoint_target_paths(tool_name, input);
-    if paths.is_empty() {
-        None
-    } else {
-        Some(format!("{tool_name}:{}", paths.join("|")))
-    }
-}
-
 /// Bridged calls carry no id of their own.
-fn bridged_call(session_id: Option<&str>, input: &Value) -> String {
-    format!("{}:{input}", session_id.unwrap_or_default())
+fn bridged_call(session_id: Option<&str>, tool_name: &str, input: &Value) -> String {
+    format!("{}:{tool_name}:{input}", session_id.unwrap_or_default())
 }
 
 impl HarnessPtcHookBridge {
@@ -6482,13 +6487,17 @@ impl HarnessPtcHookBridge {
             .map(|sandbox| sandbox.root().to_path_buf())
     }
 
+    /// The conversation turn that file changes of `session_id` belong to. Subagents have no turn of
+    /// their own: working in the parent's directory they change the parent's files, so undoing the
+    /// parent's turn has to cover them. One with its own worktree has no owner.
     fn checkpoint_owner(&self, session_id: Option<&str>) -> Option<(String, String)> {
-        checkpoint_owner(
-            &self.active_turn_ids,
-            self.subagent_parent_sessions.as_ref(),
-            session_id,
-            |session| self.resolve_workspace(Some(session)),
-        )
+        let session = session_id?;
+        if let Some(turn) = self.active_turn_id(session_id) {
+            return Some((session.to_owned(), turn));
+        }
+        let owner = self.subagent_turns.lock().ok()?.get(session)?.clone();
+        (self.resolve_workspace(Some(&owner.0)) == self.resolve_workspace(session_id))
+            .then_some(owner)
     }
 
     fn active_turn_id(&self, session_id: Option<&str>) -> Option<String> {
@@ -6506,6 +6515,101 @@ impl HarnessPtcHookBridge {
         messages: Vec<String>,
     ) {
         self.hook_messages.push(Some(scope), session_id, messages);
+    }
+
+    fn unsaved_changes_refusal(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        session_id: Option<&str>,
+    ) -> Option<String> {
+        unsaved_changes_refusal(
+            &self.unsaved_files,
+            || self.resolve_workspace_sandbox(session_id),
+            tool_name,
+            input,
+        )
+    }
+
+    /// The last check of a call that is allowed. Then keeps what the call is about to change, so
+    /// that it can be undone. [`Self::finish_call`] follows.
+    fn start_call(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        session_id: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(reason) = self.unsaved_changes_refusal(tool_name, input, session_id) {
+            return Err(reason);
+        }
+        let Some(owner) = self.checkpoint_owner(session_id) else {
+            return Ok(());
+        };
+        let (sid, tid) = &owner;
+        let staged = self
+            .resolve_workspace_sandbox(Some(sid))
+            .map(|sandbox| {
+                capture_checkpoints_for_tool_if_first_touch(
+                    &self.checkpoint_store,
+                    &sandbox,
+                    sid,
+                    tid,
+                    tool_name,
+                    input,
+                )
+            })
+            .unwrap_or_default();
+        let call = bridged_call(session_id, tool_name, input);
+        self.checkpoint_store
+            .record_command_start(sid, tid, &call, tool_name, input);
+        if let Ok(mut guard) = self.running_calls.lock() {
+            guard
+                .entry(call)
+                .or_default()
+                .push_back(RunningCall { owner, staged });
+        }
+        Ok(())
+    }
+
+    fn finish_call(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        session_id: Option<&str>,
+        end: CallEnd<'_>,
+    ) {
+        let call = bridged_call(session_id, tool_name, input);
+        let running = self.running_calls.lock().ok().and_then(|mut guard| {
+            let calls = guard.get_mut(&call)?;
+            // The first of several equal calls saw the state before all of them.
+            let running = calls.pop_front();
+            if calls.is_empty() {
+                guard.remove(&call);
+            }
+            running
+        });
+        let Some(RunningCall {
+            owner: (sid, tid),
+            staged,
+        }) = running
+        else {
+            return;
+        };
+        let output = match end {
+            CallEnd::Completed(output) => Some(output),
+            CallEnd::Failed | CallEnd::Unknown => None,
+        };
+        if !matches!(end, CallEnd::Failed) {
+            for staged in staged {
+                let _ = self
+                    .checkpoint_store
+                    .record_staged_snapshot(&sid, &tid, staged);
+            }
+        }
+        if !matches!(end, CallEnd::Unknown) {
+            self.checkpoint_store
+                .record_command_end(&sid, &tid, &call, tool_name, output);
+        }
     }
 
     fn before_tool_call_scoped(
@@ -6526,6 +6630,9 @@ impl HarnessPtcHookBridge {
                 });
             }
             Some(PermissionRuleAction::Ask) => {
+                if let Some(reason) = self.unsaved_changes_refusal(tool_name, input, session_id) {
+                    return Ok(PtcHookDecision::Deny { reason });
+                }
                 return Ok(PtcHookDecision::Ask {
                     reason: format!("permission rule requires approval for `{tool_name}`"),
                 });
@@ -6613,6 +6720,12 @@ impl HarnessPtcHookBridge {
                 &outcome.injected_messages,
             ),
         };
+        let effective = outcome.modified_input.as_ref().unwrap_or(input);
+        if outcome.decision != HookDecisionKind::Deny
+            && let Some(reason) = self.unsaved_changes_refusal(tool_name, effective, session_id)
+        {
+            return Ok(PtcHookDecision::Deny { reason });
+        }
         match outcome.decision {
             HookDecisionKind::Deny => Ok(PtcHookDecision::Deny {
                 reason: append_hook_notices_to_reason(
@@ -6637,7 +6750,6 @@ impl HarnessPtcHookBridge {
                 ),
             }),
             HookDecisionKind::Allow => {
-                let effective = outcome.modified_input.as_ref().unwrap_or(input);
                 if outcome.modified_input.is_some() {
                     let (mod_cmd, mod_paths) = extract_command_and_paths_from_args(effective);
                     let mod_rule = self.permission_modes.evaluate_rule_for_paths(
@@ -6696,49 +6808,6 @@ impl HarnessPtcHookBridge {
                 {
                     return Ok(changed_input_refusal());
                 }
-                if let Some(reason) = unsaved_changes_refusal(
-                    &self.unsaved_files,
-                    || self.resolve_workspace_sandbox(session_id),
-                    tool_name,
-                    effective,
-                ) {
-                    return Ok(PtcHookDecision::Deny { reason });
-                }
-                if let Some(batch_key) = checkpoint_batch_key(tool_name, effective)
-                    && let Some((sid, tid)) = self.checkpoint_owner(session_id)
-                {
-                    let staged = self
-                        .resolve_workspace_sandbox(Some(&sid))
-                        .map(|sandbox| {
-                            capture_checkpoints_for_tool_if_first_touch(
-                                &self.checkpoint_store,
-                                &sandbox,
-                                &sid,
-                                &tid,
-                                tool_name,
-                                effective,
-                            )
-                        })
-                        .unwrap_or_default();
-                    if let Ok(mut guard) = self.pending_checkpoints.lock() {
-                        guard.retain(|(s, t, _), _| *s != sid || *t == tid);
-                        let key = (sid, tid, batch_key);
-                        if staged.is_empty() {
-                            guard.remove(&key);
-                        } else {
-                            guard.insert(key, staged);
-                        }
-                    }
-                }
-                if let Some((sid, tid)) = self.checkpoint_owner(session_id) {
-                    self.checkpoint_store.record_command_start(
-                        &sid,
-                        &tid,
-                        &bridged_call(session_id, effective),
-                        tool_name,
-                        effective,
-                    );
-                }
                 if let Some(modified) = outcome.modified_input {
                     Ok(PtcHookDecision::ModifyInput { input: modified })
                 } else {
@@ -6757,26 +6826,7 @@ impl HarnessPtcHookBridge {
         session_id: Option<&str>,
     ) -> Result<(), PtcError> {
         let turn_id = self.active_turn_id(session_id);
-        if let Some(batch_key) = checkpoint_batch_key(tool_name, input)
-            && let Some((sid, tid)) = self.checkpoint_owner(session_id)
-            && let Ok(mut guard) = self.pending_checkpoints.lock()
-            && let Some(staged_list) = guard.remove(&(sid.clone(), tid.clone(), batch_key))
-        {
-            for staged in staged_list {
-                let _ = self
-                    .checkpoint_store
-                    .record_staged_snapshot(&sid, &tid, staged);
-            }
-        }
-        if let Some((sid, tid)) = self.checkpoint_owner(session_id) {
-            self.checkpoint_store.record_command_end(
-                &sid,
-                &tid,
-                &bridged_call(session_id, input),
-                tool_name,
-                Some(output),
-            );
-        }
+        self.finish_call(tool_name, input, session_id, CallEnd::Completed(output));
         if let Ok(engine) = self
             .extensions
             .hook_engine(self.resolve_workspace(session_id))
@@ -6803,21 +6853,7 @@ impl HarnessPtcHookBridge {
         session_id: Option<&str>,
     ) {
         let turn_id = self.active_turn_id(session_id);
-        if let Some(batch_key) = checkpoint_batch_key(tool_name, input)
-            && let Some((sid, tid)) = self.checkpoint_owner(session_id)
-            && let Ok(mut guard) = self.pending_checkpoints.lock()
-        {
-            guard.remove(&(sid, tid, batch_key));
-        }
-        if let Some((sid, tid)) = self.checkpoint_owner(session_id) {
-            self.checkpoint_store.record_command_end(
-                &sid,
-                &tid,
-                &bridged_call(session_id, input),
-                tool_name,
-                None,
-            );
-        }
+        self.finish_call(tool_name, input, session_id, CallEnd::Failed);
         if let Ok(engine) = self
             .extensions
             .hook_engine(self.resolve_workspace(session_id))
@@ -6845,6 +6881,19 @@ impl PtcToolHook for HarnessPtcHookBridge {
         self.before_tool_call_scoped(PTC_HOOK_SCOPE, tool_name, input, session_id)
     }
 
+    fn before_run(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        session_id: Option<&str>,
+    ) -> Result<(), PtcError> {
+        self.start_call(tool_name, input, session_id)
+            .map_err(|reason| PtcError::HookDenied {
+                tool: tool_name.to_owned(),
+                reason,
+            })
+    }
+
     fn after_tool_call(
         &self,
         tool_name: &str,
@@ -6854,9 +6903,51 @@ impl PtcToolHook for HarnessPtcHookBridge {
     ) -> Result<(), PtcError> {
         self.after_tool_call_scoped(PTC_HOOK_SCOPE, tool_name, input, output, session_id)
     }
+
+    fn on_tool_failure(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        error: &AgentError,
+        session_id: Option<&str>,
+    ) {
+        self.on_tool_failure_scoped(
+            PTC_HOOK_SCOPE,
+            tool_name,
+            input,
+            &error.code,
+            &error.message,
+            session_id,
+        );
+    }
+
+    fn on_abandoned(&self, tool_name: &str, input: &serde_json::Value, session_id: Option<&str>) {
+        self.finish_call(tool_name, input, session_id, CallEnd::Unknown);
+    }
 }
 
 impl SubagentToolHook for HarnessPtcHookBridge {
+    fn on_end(&self, child_session_id: &str) {
+        if let Ok(mut guard) = self.subagent_turns.lock() {
+            guard.remove(child_session_id);
+        }
+    }
+
+    fn on_abandoned(&self, tool_name: &str, input: &serde_json::Value, session_id: Option<&str>) {
+        self.finish_call(tool_name, input, session_id, CallEnd::Unknown);
+    }
+
+    fn on_spawn(&self, child_session_id: &str, parent_session_id: &str) {
+        if let Some(turn) = self.active_turn_id(Some(parent_session_id))
+            && let Ok(mut guard) = self.subagent_turns.lock()
+        {
+            guard.insert(
+                child_session_id.to_owned(),
+                (parent_session_id.to_owned(), turn),
+            );
+        }
+    }
+
     fn before_tool_call(
         &self,
         tool_name: &str,
@@ -6874,6 +6965,16 @@ impl SubagentToolHook for HarnessPtcHookBridge {
             Ok(PtcHookDecision::Deny { reason }) => Ok(SubagentHookDecision::Deny(reason)),
             Err(err) => Err(err.into_agent_error()),
         }
+    }
+
+    fn before_run(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        session_id: Option<&str>,
+    ) -> Result<(), AgentError> {
+        self.start_call(tool_name, input, session_id)
+            .map_err(|reason| AgentError::new("workspace.unsaved_changes", reason))
     }
 
     fn after_tool_call(
@@ -7131,12 +7232,7 @@ impl HookInterceptingToolRunner {
     }
 
     fn checkpoint_owner(&self, session_id: Option<&str>) -> Option<(String, String)> {
-        checkpoint_owner(
-            &self.active_turn_ids,
-            self.subagent_parent_sessions.as_ref(),
-            session_id,
-            |session| self.resolve_workspace(Some(session)),
-        )
+        Some((session_id?.to_owned(), self.active_turn_id(session_id)?))
     }
 
     fn active_turn_id(&self, session_id: Option<&str>) -> Option<String> {
@@ -7789,7 +7885,8 @@ mod wave1_tests {
             active_turn_ids: Arc::clone(&engine.active_turn_ids),
             hook_messages: ScopedHookMessageBuffer::default(),
             checkpoint_store: Arc::clone(&engine.checkpoint_store),
-            pending_checkpoints: Mutex::new(HashMap::new()),
+            subagent_turns: Mutex::default(),
+            running_calls: Mutex::default(),
             plan_modes: Arc::clone(&engine.plan_modes),
             permission_modes: Arc::clone(&engine.permission_modes),
             tool_registry: engine.bundle.tools.clone(),
