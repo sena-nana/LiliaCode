@@ -2068,7 +2068,7 @@ pub(crate) fn run_git_with_stdin_timeout(
         .stdout
         .take()
         .ok_or_else(|| CodingError::InvalidInput("failed to capture git stdout".into()))?;
-    let stderr_pipe = child
+    let mut stderr_pipe = child
         .stderr
         .take()
         .ok_or_else(|| CodingError::InvalidInput("failed to capture git stderr".into()))?;
@@ -2091,7 +2091,9 @@ pub(crate) fn run_git_with_stdin_timeout(
     });
     let (err_tx, err_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = err_tx.send(read_bounded(stderr_pipe, MAX_STDERR_BYTES));
+        let _ = err_tx.send(read_bounded(&mut stderr_pipe, MAX_STDERR_BYTES));
+        // Hooks print here. One that is cut off fails for that alone.
+        let _ = std::io::copy(&mut stderr_pipe, &mut std::io::sink());
     });
 
     let status = wait_child_with_timeout(&mut child, &mut tree_guard, timeout, args)?;
@@ -2141,7 +2143,7 @@ pub(crate) fn run_git_bounded(
     )
 }
 
-fn run_git_bounded_with_env(
+pub(crate) fn run_git_bounded_with_env(
     sandbox: &WorkspaceSandbox,
     args: &[&str],
     envs: &[(&str, &str)],
@@ -2198,7 +2200,7 @@ where
         .stdout
         .take()
         .ok_or_else(|| CodingError::InvalidInput("failed to capture git stdout".into()))?;
-    let stderr_pipe = child
+    let mut stderr_pipe = child
         .stderr
         .take()
         .ok_or_else(|| CodingError::InvalidInput("failed to capture git stderr".into()))?;
@@ -2209,7 +2211,9 @@ where
     });
     let (err_tx, err_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = err_tx.send(read_bounded(stderr_pipe, MAX_STDERR_BYTES));
+        let _ = err_tx.send(read_bounded(&mut stderr_pipe, MAX_STDERR_BYTES));
+        // Hooks print here. One that is cut off fails for that alone.
+        let _ = std::io::copy(&mut stderr_pipe, &mut std::io::sink());
     });
 
     let deadline = Instant::now() + timeout;
@@ -2262,6 +2266,39 @@ where
     })
 }
 
+/// Runs a hook the way git does: with the settings and language of the user, not those that make
+/// git's own output readable here. What it prints goes to `log`; one that prints more than `limit`
+/// bytes is stopped.
+pub(crate) fn run_git_hook(
+    sandbox: &WorkspaceSandbox,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    log: &Path,
+    limit: usize,
+    timeout: Duration,
+) -> Result<ExitStatus, CodingError> {
+    let output = std::fs::File::create(log)?;
+    let mut command = Command::new("git");
+    command
+        .current_dir(sandbox.root())
+        .args(["hook", "run", "--ignore-missing"])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(envs.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output);
+    ProcessTreeGuard::configure_command(&mut command, true);
+    let mut child = command.spawn().map_err(CodingError::GitSpawn)?;
+    let mut tree_guard = ProcessTreeGuard::attach(&child);
+    let status = wait_child_until(&mut child, &mut tree_guard, timeout, args, || {
+        let printed = std::fs::metadata(log).map_or(0, |meta| meta.len());
+        (printed > limit as u64).then_some(CodingError::OutputTooLarge { limit })
+    });
+    tree_guard.terminate();
+    status
+}
+
 /// Creates or removes worktrees, whose paths need not be valid UTF-8.
 fn run_git_on_worktree<I, S>(
     sandbox: &WorkspaceSandbox,
@@ -2281,20 +2318,34 @@ fn wait_child_with_timeout(
     timeout: Duration,
     args: &[&str],
 ) -> Result<ExitStatus, CodingError> {
+    wait_child_until(child, tree_guard, timeout, args, || None)
+}
+
+/// Stops the child on a timeout and as soon as `stop` gives a reason.
+fn wait_child_until(
+    child: &mut std::process::Child,
+    tree_guard: &mut ProcessTreeGuard,
+    timeout: Duration,
+    args: &[&str],
+    stop: impl Fn() -> Option<CodingError>,
+) -> Result<ExitStatus, CodingError> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        if Instant::now() >= deadline {
-            tree_guard.terminate();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(CodingError::GitFailed {
+        let reason = stop().or_else(|| {
+            (Instant::now() >= deadline).then(|| CodingError::GitFailed {
                 command: format!("git {}", args.join(" ")),
                 code: None,
                 stderr: format!("git command timed out after {}ms", timeout.as_millis()),
-            });
+            })
+        });
+        if let Some(reason) = reason {
+            tree_guard.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(reason);
         }
         std::thread::sleep(Duration::from_millis(10));
     }

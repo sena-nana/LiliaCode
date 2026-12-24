@@ -3,9 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs::{File, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::iter::Peekable;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::str::Chars;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -18,8 +21,8 @@ use crate::CodingError;
 use crate::git::{
     BoundedProcessOutput, DEFAULT_GIT_TIMEOUT_MS, DEFAULT_MAX_GIT_OUTPUT_BYTES, check_git_success,
     ensure_git_repo, git_worktree_add_under, is_inside_work_tree, read_bounded, run_git_bounded,
-    run_git_bounded_with_timeout, run_git_with_stdin, run_git_with_stdin_timeout,
-    validate_branch_name, validate_remote_name,
+    run_git_bounded_with_env, run_git_bounded_with_timeout, run_git_hook, run_git_with_stdin,
+    run_git_with_stdin_timeout, validate_branch_name, validate_remote_name,
 };
 
 const MAX_PATH_LIST_BYTES: usize = 32 * 1024 * 1024;
@@ -29,6 +32,49 @@ const MAX_BRANCH_SLUG_CHARS: usize = 48;
 /// Killing git while it updates the target directory leaves `index.lock` behind, so this limit only
 /// guards against a checkout that never ends.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Hooks may lint or test.
+const HOOK_TIMEOUT: Duration = Duration::from_secs(600);
+/// What a hook may write to disk before it is stopped.
+const HOOK_LOG_BYTES: usize = 16 * 1024 * 1024;
+const HOOK_OUTPUT_BYTES: u64 = 16 * 1024;
+const HOOK_OUTPUT_LINES: usize = 5;
+const HOOK_OUTPUT_CHARS: usize = 400;
+/// How often an undo tries again while another git process holds the index, 100 ms apart.
+const INDEX_LOCK_RETRIES: usize = 20;
+/// Hooks that a merge runs, the first three only for a merge commit.
+const MERGE_HOOKS: [&str; 6] = [
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-merge",
+    "post-index-change",
+    "reference-transaction",
+];
+/// Hooks of git that a merge here never runs, so changing them says nothing about it.
+const OTHER_HOOKS: [&str; 22] = [
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-rewrite",
+    "pre-push",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "push-to-checkout",
+    "pre-auto-gc",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+];
 const GH_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const GH_CREATE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -83,6 +129,9 @@ pub enum MergeRejection {
     SourceMissing { branch: String },
     #[error("目标目录有尚未完成的合并、拣选或还原")]
     OperationInProgress,
+    /// The app went away during a merge; the listed files still hold what that merge wrote.
+    #[error("上次合入被中断，这些文件仍是合入后的内容，请先还原或提交：{}", files.join("、"))]
+    Interrupted { files: Vec<String> },
     /// Either branch moved after the preflight; carries the current commits.
     #[error("分支在检查后发生了变化，请重新检查")]
     Stale {
@@ -102,6 +151,7 @@ impl MergeRejection {
             Self::TargetNotOnBase { .. } => "coding.merge_target_not_on_base",
             Self::SourceMissing { .. } => "coding.merge_source_missing",
             Self::OperationInProgress => "coding.merge_operation_in_progress",
+            Self::Interrupted { .. } => "coding.merge_interrupted",
             Self::Stale { .. } => "coding.merge_stale",
             Self::Conflicts { .. } => "coding.merge_conflicts",
             Self::LocalChanges { .. } => "coding.merge_local_changes",
@@ -162,6 +212,9 @@ pub struct MergePreflight {
     pub conflicts: Vec<String>,
     /// Uncommitted, untracked or ignored files in the target directory that the merge would touch.
     pub blocking_files: Vec<String>,
+    /// Files of the hooks this merge runs, scripts next to them included, that it brings a new
+    /// version of. The hooks run after the files are in place.
+    pub changed_hooks: Vec<String>,
 }
 
 impl MergePreflight {
@@ -532,7 +585,9 @@ struct MergeInspection {
     base_ref: String,
     source_branch: String,
     report: MergePreflight,
-    merged_tree: String,
+    kind: MergeKind,
+    /// What the directory holds afterwards: the source commit for a fast-forward, else a tree.
+    merged: String,
     changes: TreeChanges,
 }
 
@@ -557,6 +612,9 @@ fn inspect_merge(
     }
     if operation_in_progress(&root)? {
         return Err(MergeRejection::OperationInProgress.into());
+    }
+    if let Some(rejection) = MergeScratch::left_behind(&root)? {
+        return Err(rejection.into());
     }
     let base_ref = format!("refs/heads/{base_branch}");
     let target_commit = resolve_commit(&root, &base_ref)?.ok_or(WorktreeUnavailable::NoCommits)?;
@@ -587,23 +645,49 @@ fn inspect_merge(
             pending_commits,
             conflicts: Vec::new(),
             blocking_files: Vec::new(),
+            changed_hooks: Vec::new(),
         },
-        merged_tree: String::new(),
+        kind: MergeKind::AlreadyMerged,
+        merged: String::new(),
         changes: TreeChanges::default(),
     };
     if pending_commits > 0 {
         let report = &mut inspection.report;
-        (inspection.merged_tree, report.conflicts) = merge_trees(
+        let behind = count_commits(
+            &inspection.root,
+            &[
+                "rev-list",
+                "--count",
+                &report.target_commit,
+                "--not",
+                &report.source_commit,
+                "--",
+            ],
+        )?;
+        let merged_tree;
+        (merged_tree, report.conflicts) = merge_trees(
             &inspection.root,
             &report.target_commit,
             &report.source_commit,
         )?;
-        inspection.changes = TreeChanges::between(
-            &inspection.root,
-            &report.target_commit,
-            &inspection.merged_tree,
-        )?;
+        (inspection.merged, inspection.kind) = if behind == 0 {
+            (report.source_commit.clone(), MergeKind::FastForward)
+        } else {
+            (merged_tree, MergeKind::MergeCommit)
+        };
+        inspection.changes =
+            TreeChanges::between(&inspection.root, &report.target_commit, &inspection.merged)?;
         report.blocking_files = blocking_files(&inspection.root, &inspection.changes)?;
+        if report.can_merge() {
+            // Only worth a remark, so a failure to find out does not stop the merge.
+            report.changed_hooks = changed_hooks(
+                &inspection.root,
+                &report.target_commit,
+                &inspection.merged,
+                inspection.kind,
+            )
+            .unwrap_or_default();
+        }
     }
     Ok(inspection)
 }
@@ -611,9 +695,12 @@ fn inspect_merge(
 /// Merges as confirmed by the user, refusing when either branch moved since the preflight.
 ///
 /// Uses a fast-forward when possible. Uncommitted changes that the merge does not touch stay as
-/// they are, and staged ones stay staged without entering the merge commit. Merge hooks do not run.
+/// they are, and staged ones stay staged without entering the merge commit. The hooks that `git merge`
+/// runs also run here, with the merged files in place: `pre-merge-commit`, `prepare-commit-msg` and
+/// `commit-msg` for a merge commit, and `post-merge` in any case.
 /// A failure part-way is undone; if a file cannot be put back safely, for example because it was
-/// edited at the same moment, the result is [`CodingError::MergeRollbackIncomplete`].
+/// edited at the same moment, the result is [`CodingError::MergeRollbackIncomplete`]. Nothing is
+/// undone when the merged files were committed meanwhile: [`CodingError::MergeOvertaken`].
 ///
 /// Only commits are merged: check [`worktree_unfinished`] before removing the worktree.
 pub fn merge_execute(
@@ -625,9 +712,12 @@ pub fn merge_execute(
         root,
         base_ref,
         report,
+        kind,
+        merged,
         changes,
         ..
     } = &inspection;
+    let kind = *kind;
     let old = report.target_commit.as_str();
     if report.source_commit != request.expected_source || old != request.expected_target {
         return Err(MergeRejection::Stale {
@@ -655,42 +745,31 @@ pub fn merge_execute(
         .into());
     }
 
-    let behind = count_commits(
-        root,
-        &[
-            "rev-list",
-            "--count",
-            old,
-            "--not",
-            &report.source_commit,
-            "--",
-        ],
-    )?;
-    let (new, kind) = if behind == 0 {
-        (report.source_commit.clone(), MergeKind::FastForward)
-    } else {
-        (
-            write_merge_commit(&inspection, request.message.as_deref())?,
-            MergeKind::MergeCommit,
-        )
-    };
-
     // read-tree trusts the index's file stats; stale ones look like local edits.
     refresh_index(root)?;
     let dry_run = run_git_bounded(
         root,
-        &["read-tree", "-n", "-m", "-u", old, &new],
+        &["read-tree", "-n", "-m", "-u", old, merged],
         DEFAULT_MAX_GIT_OUTPUT_BYTES,
     )?;
     check_git_success(&dry_run, "git read-tree -n -m -u")?;
 
+    let scratch = MergeScratch::prepare(root, old, merged)?;
     let before = DiskState::capture(root, changes);
-    if let Err(error) = switch_tree(root, old, &new) {
+    if let Err(error) = switch_tree(root, old, merged) {
         return Err(finish_rollback(
             error,
-            undo_partial_checkout(root, changes, &before, &new),
+            undo_partial_checkout(root, changes, &before, merged, Checkout::Interrupted),
         ));
     }
+    let undo = |error| undo_checkout(root, changes, &before, merged, old, error);
+    let new = match kind {
+        MergeKind::MergeCommit => {
+            write_merge_commit(&inspection, &scratch, request.message.as_deref()).map_err(undo)?
+        }
+        _ => merged.to_owned(),
+    };
+    require_unmoved(&inspection).map_err(undo)?;
     let moved = run_git_bounded(
         root,
         &[
@@ -707,13 +786,40 @@ pub fn merge_execute(
     if let Err(error) = moved {
         // A timeout can hit after the ref was already written.
         if resolve_commit(root, base_ref).ok().flatten().as_deref() != Some(new.as_str()) {
-            let undone = refresh_index(root)
-                .and_then(|()| switch_tree(root, &new, old))
-                .map_err(|_| changes.paths().map(display_path).collect::<Vec<_>>());
-            return Err(finish_rollback(error, undone));
+            return Err(undo(refused_by_hook(error)));
         }
     }
+    // The merge is done, so this one has no say any more.
+    let _ = scratch.run_hook("post-merge", &["0"], &[]);
     Ok(MergeOutcome { commit: new, kind })
+}
+
+/// A hook takes long enough for someone to commit or to switch branches next to it.
+fn require_unmoved(inspection: &MergeInspection) -> Result<(), CodingError> {
+    let MergeInspection {
+        root,
+        base_ref,
+        report,
+        ..
+    } = inspection;
+    let actual = current_branch(root)?;
+    let expected = base_ref.trim_start_matches("refs/heads/");
+    if actual.as_deref() != Some(expected) {
+        return Err(MergeRejection::TargetNotOnBase {
+            expected: expected.to_owned(),
+            actual,
+        }
+        .into());
+    }
+    let target_commit = resolve_commit(root, base_ref)?.ok_or(WorktreeUnavailable::NoCommits)?;
+    if target_commit != report.target_commit {
+        return Err(MergeRejection::Stale {
+            source_commit: report.source_commit.clone(),
+            target_commit,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn finish_rollback(error: CodingError, undone: Result<(), Vec<String>>) -> CodingError {
@@ -726,8 +832,367 @@ fn finish_rollback(error: CodingError, undone: Result<(), Vec<String>>) -> Codin
     }
 }
 
+/// The hook that watches refs reports through the git command it stopped.
+fn refused_by_hook(error: CodingError) -> CodingError {
+    match error {
+        // The wording depends on the version of git.
+        CodingError::GitFailed { stderr, .. }
+            if stderr.contains("aborted by hook")
+                || stderr.contains("aborted by the reference-transaction hook") =>
+        {
+            CodingError::HookFailed {
+                hook: String::from("reference-transaction"),
+                output: shortened(&stderr),
+            }
+        }
+        error => error,
+    }
+}
+
+/// Files a merge keeps in the git directory while it runs. Without a running merge they mean that the
+/// app went away during one.
+struct MergeScratch<'a> {
+    root: &'a WorkspaceSandbox,
+    dir: PathBuf,
+    lock: Option<File>,
+}
+
+impl Drop for MergeScratch<'_> {
+    fn drop(&mut self) {
+        // Windows keeps the directory while a file in it is open.
+        self.lock = None;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl<'a> MergeScratch<'a> {
+    fn prepare(root: &'a WorkspaceSandbox, old: &str, new: &str) -> Result<Self, CodingError> {
+        let dir = git_dir_path(root, "lilia-merge")?;
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir)?;
+        let lock = File::create(dir.join("lock"))?;
+        lock.lock()?;
+        let scratch = Self {
+            root,
+            dir,
+            lock: Some(lock),
+        };
+        std::fs::write(scratch.dir.join("merge"), format!("{old} {new}"))?;
+        Ok(scratch)
+    }
+
+    /// Why another merge has to wait for an earlier one, if it does. An earlier one whose files were
+    /// committed or restored since is no reason.
+    fn left_behind(root: &WorkspaceSandbox) -> Result<Option<MergeRejection>, CodingError> {
+        let dir = git_dir_path(root, "lilia-merge")?;
+        let running = File::open(dir.join("lock"))
+            .is_ok_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+        if running {
+            return Ok(Some(MergeRejection::OperationInProgress));
+        }
+        let Ok(trees) = std::fs::read_to_string(dir.join("merge")) else {
+            return Ok(None);
+        };
+        let Some((old, new)) = trees.split_once(' ') else {
+            return Ok(None);
+        };
+        // Git may have cleared the trees of a merge that is long gone.
+        let (Ok(merged), Ok(uncommitted)) = (
+            TreeChanges::between(root, old, new),
+            TreeChanges::between(root, "HEAD", new),
+        ) else {
+            return Ok(None);
+        };
+        let output = run_git_bounded(
+            root,
+            &[
+                "diff-index",
+                "--cached",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                new,
+                "--",
+            ],
+            MAX_PATH_LIST_BYTES,
+        )?;
+        let raw = complete_stdout(output, "git diff-index", MAX_PATH_LIST_BYTES)?;
+        let differs: BTreeSet<&[u8]> = raw.split(|byte| *byte == 0).collect();
+        let files: Vec<String> = merged
+            .paths()
+            .filter(|path| uncommitted.contains(path) && !differs.contains(path.as_slice()))
+            .map(display_path)
+            .collect();
+        Ok((!files.is_empty()).then_some(MergeRejection::Interrupted { files }))
+    }
+
+    /// Fails when the hook does. Hooks get no input to wait for.
+    fn run_hook(
+        &self,
+        hook: &str,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> Result<(), CodingError> {
+        let log = self.dir.join("log");
+        let mut command = vec![hook, "--"];
+        command.extend(args);
+        let output = match run_git_hook(
+            self.root,
+            &command,
+            envs,
+            &log,
+            HOOK_LOG_BYTES,
+            HOOK_TIMEOUT,
+        ) {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(_) => shortened(&log_end(&log)?),
+            Err(CodingError::GitFailed { .. }) => {
+                format!("超过 {} 分钟没有结束，已停止", HOOK_TIMEOUT.as_secs() / 60)
+            }
+            Err(CodingError::OutputTooLarge { limit }) => {
+                format!("输出超过 {} MB，已停止", limit / 1024 / 1024)
+            }
+            Err(error) => return Err(error),
+        };
+        Err(CodingError::HookFailed {
+            hook: hook.to_owned(),
+            output,
+        })
+    }
+
+    /// Runs the hooks for committing `tree` and returns the message they left.
+    fn run_for_commit(&self, tree: &str, message: &str) -> Result<String, CodingError> {
+        // Hooks look at the index for what is committed, where other staged changes do not belong.
+        let index = self.dir.join("index");
+        std::fs::copy(git_dir_path(self.root, "index")?, &index)?;
+        let index = index.display().to_string();
+        let envs = [("GIT_INDEX_FILE", index.as_str())];
+        let git = |args: &[&str]| {
+            run_git_bounded_with_env(self.root, args, &envs, DEFAULT_MAX_GIT_OUTPUT_BYTES)
+        };
+        // Files with local changes are no reason to refuse here, only the index is replaced.
+        check_git_success(
+            &git(&["read-tree", "-i", "-m", tree])?,
+            "git read-tree -i -m",
+        )?;
+        git(&["update-index", "-q", "--refresh"])?;
+
+        let hook = "pre-merge-commit";
+        self.run_hook(hook, &[], &envs)?;
+        let written = git(&["write-tree"])?;
+        check_git_success(&written, "git write-tree")?;
+        if stdout_line(&written) != tree {
+            return Err(CodingError::HookFailed {
+                hook: hook.to_owned(),
+                output: String::from("它改动了要合入的内容，请在终端中完成合入"),
+            });
+        }
+        // There is no MERGE_HEAD either: with it, `git merge --abort` would drop staged changes that
+        // have nothing to do with the merge.
+        let file = self.dir.join("MERGE_MSG");
+        std::fs::write(&file, format!("{message}\n"))?;
+        let path = file.display().to_string();
+        self.run_hook("prepare-commit-msg", &[&path, "merge"], &envs)?;
+        self.run_hook("commit-msg", &[&path], &envs)?;
+        let message = std::fs::read_to_string(&file)?.trim().to_owned();
+        if message.is_empty() {
+            return Err(CodingError::HookFailed {
+                hook: String::from("commit-msg"),
+                output: String::from("提交说明为空"),
+            });
+        }
+        Ok(message)
+    }
+}
+
+/// See [`MergePreflight::changed_hooks`].
+fn changed_hooks(
+    root: &WorkspaceSandbox,
+    old: &str,
+    merged: &str,
+    kind: MergeKind,
+) -> Result<Vec<String>, CodingError> {
+    let Some(hooks_dir) = hooks_dir_in_tree(root)? else {
+        return Ok(Vec::new());
+    };
+    // Husky points git at generated files in `_`, which run the file of that name one level up.
+    let husky = hooks_dir.strip_suffix("/_");
+    let dir = husky.unwrap_or(&hooks_dir);
+
+    let output = run_git_bounded(
+        root,
+        &[
+            "--literal-pathspecs",
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--raw",
+            old,
+            merged,
+            "--",
+            dir,
+        ],
+        MAX_PATH_LIST_BYTES,
+    )?;
+    let raw = complete_stdout(output, "git diff-tree", MAX_PATH_LIST_BYTES)?;
+    let raw = String::from_utf8_lossy(&raw);
+    let mut fields = raw.split('\0');
+    let mut modes = BTreeMap::new();
+    while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
+        modes.insert(path, change.split(' ').nth(1).unwrap_or_default());
+    }
+
+    // Git skips a hook that is not executable, except on Windows.
+    let present = |path: &str, executable: bool| match modes.get(path) {
+        Some(&"000000" | &"160000") => false,
+        Some(&mode) => !executable || cfg!(windows) || mode != "100644",
+        None => std::fs::metadata(root.root().join(path))
+            .is_ok_and(|meta| meta.is_file() && (!executable || is_executable(&meta))),
+    };
+    let runs = |hook: &str| {
+        present(&format!("{hooks_dir}/{hook}"), true)
+            && (husky.is_none() || present(&format!("{dir}/{hook}"), false))
+    };
+    let names = match kind {
+        MergeKind::MergeCommit => &MERGE_HOOKS[..],
+        _ => &MERGE_HOOKS[3..],
+    };
+    let unused = |name: &str| !names.contains(&name) || !runs(name);
+    if names.iter().all(|name| unused(name)) {
+        return Ok(Vec::new());
+    }
+
+    let (mut hooks, mut scripts) = (Vec::new(), Vec::new());
+    for (path, mode) in &modes {
+        if matches!(*mode, "000000" | "160000") {
+            continue;
+        }
+        let name = path[dir.len()..].trim_start_matches('/');
+        let name = name.strip_prefix("_/").unwrap_or(name);
+        // The sample that git ships for the hook before a merge runs the one for commits.
+        let by_sample = name == "pre-commit" && !unused("pre-merge-commit");
+        let hook = MERGE_HOOKS.contains(&name) || OTHER_HOOKS.contains(&name);
+        if hook && (by_sample || !unused(name)) {
+            hooks.push((*path).to_owned());
+        } else if !hook && !name.ends_with(".md") && !name.starts_with(".git") {
+            scripts.push((*path).to_owned());
+        }
+    }
+    hooks.append(&mut scripts);
+    Ok(hooks)
+}
+
+/// Where git looks for hooks, from the root of the repository, if that is among its files.
+fn hooks_dir_in_tree(root: &WorkspaceSandbox) -> Result<Option<String>, CodingError> {
+    let configured = git_dir_path(root, "hooks")?;
+    // The merge may be what brings the directory.
+    let (top, dir) = match (root.root().canonicalize(), configured.canonicalize()) {
+        (Ok(top), Ok(dir)) => (top, dir),
+        _ => (root.root().to_path_buf(), configured),
+    };
+    let Ok(inside) = dir.strip_prefix(top) else {
+        return Ok(None);
+    };
+    let names: Option<Vec<&str>> = inside
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    Ok(names
+        .filter(|names| names.first().is_some_and(|first| *first != ".git"))
+        .map(|names| names.join("/")))
+}
+
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+/// Where git keeps `name` for this checkout.
+fn git_dir_path(root: &WorkspaceSandbox, name: &str) -> Result<PathBuf, CodingError> {
+    let output = run_git_bounded(root, &["rev-parse", "--git-path", name], 64 * 1024)?;
+    check_git_success(&output, "git rev-parse --git-path")?;
+    Ok(root.root().join(stdout_line(&output)))
+}
+
+fn log_end(path: &Path) -> Result<String, CodingError> {
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(HOOK_OUTPUT_BYTES)))?;
+    let mut end = Vec::new();
+    file.take(HOOK_OUTPUT_BYTES).read_to_end(&mut end)?;
+    Ok(String::from_utf8_lossy(&end).into_owned())
+}
+
+/// The last lines, where hooks say what is wrong, without what steers a terminal or the direction of
+/// text.
+fn shortened(output: &str) -> String {
+    let mut plain = String::new();
+    let mut chars = output.chars().peekable();
+    while let Some(char) = chars.next() {
+        match char {
+            '\u{1b}' => skip_escape(&mut chars),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
+            char if char == '\n' || !char.is_control() => plain.push(char),
+            _ => {}
+        }
+    }
+    let lines: Vec<&str> = plain
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut end = lines[lines.len().saturating_sub(HOOK_OUTPUT_LINES)..].join("\n");
+    let excess = end.chars().count().saturating_sub(HOOK_OUTPUT_CHARS);
+    if excess > 0 {
+        end = end.chars().skip(excess).collect();
+    }
+    match (
+        end.is_empty(),
+        excess > 0 || lines.len() > HOOK_OUTPUT_LINES,
+    ) {
+        (true, _) => String::from("没有给出原因"),
+        (false, true) => format!("…\n{end}"),
+        (false, false) => end,
+    }
+}
+
+/// Skips the rest of a terminal sequence. One that is not finished ends with its line.
+fn skip_escape(chars: &mut Peekable<Chars<'_>>) {
+    match chars.next_if(|char| *char != '\n') {
+        Some('[') => {
+            while chars.next_if(|char| matches!(char, ' '..='?')).is_some() {}
+            chars.next_if(|char| matches!(char, '@'..='~'));
+        }
+        // Titles, links and other text for the terminal, up to a bell or `ESC \`.
+        Some(']' | 'P' | 'X' | '^' | '_') => {
+            while let Some(char) = chars.next_if(|char| *char != '\n') {
+                if char == '\u{7}' || (char == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                    break;
+                }
+            }
+        }
+        Some(' '..='/') => {
+            chars.next_if(|char| matches!(char, '0'..='~'));
+        }
+        _ => {}
+    }
+}
+
 fn write_merge_commit(
     inspection: &MergeInspection,
+    scratch: &MergeScratch<'_>,
     message: Option<&str>,
 ) -> Result<String, CodingError> {
     let report = &inspection.report;
@@ -738,6 +1203,7 @@ fn write_merge_commit(
             || format!("Merge branch '{}'", inspection.source_branch),
             str::to_owned,
         );
+    let message = scratch.run_for_commit(&inspection.merged, &message)?;
     let mut args = vec![
         "commit-tree",
         "-p",
@@ -749,7 +1215,7 @@ fn write_merge_commit(
     if config_enabled(&inspection.root, "commit.gpgSign")? {
         args.push("-S");
     }
-    args.push(&inspection.merged_tree);
+    args.push(&inspection.merged);
     let output = run_git_with_stdin(&inspection.root, &args, format!("{message}\n").as_bytes())?;
     check_git_success(&output, "git commit-tree")?;
     Ok(stdout_line(&output))
@@ -819,6 +1285,10 @@ impl TreeChanges {
             }
         }
         Ok(changes)
+    }
+
+    fn contains(&self, path: &[u8]) -> bool {
+        self.added.contains(path) || self.replaced.contains(path)
     }
 
     fn paths(&self) -> impl Iterator<Item = &Vec<u8>> {
@@ -942,22 +1412,89 @@ impl DiskState {
     }
 }
 
-/// Undoes a checkout that stopped before the index was replaced: the index still describes the old
-/// tree, only files differ. Files whose content did not come from the merge are left alone and
-/// returned.
+/// Undoes a complete checkout after `error` and returns what to report. Files that something, for
+/// example a hook, changed since are left alone, and everything is when the merged files were committed.
+fn undo_checkout(
+    root: &WorkspaceSandbox,
+    changes: &TreeChanges,
+    before: &DiskState,
+    new: &str,
+    old: &str,
+    error: CodingError,
+) -> CodingError {
+    let all = || changes.paths().map(display_path).collect::<Vec<_>>();
+    let mut retries = INDEX_LOCK_RETRIES;
+    let index_only = loop {
+        // Whoever holds the index may be committing, so this is asked again each time.
+        let committed = match TreeChanges::between(root, old, "HEAD") {
+            Ok(committed) => committed,
+            Err(_) => return finish_rollback(error, Err(all())),
+        };
+        let files: Vec<String> = changes
+            .paths()
+            .filter(|path| committed.contains(path))
+            .map(display_path)
+            .collect();
+        if !files.is_empty() {
+            return CodingError::MergeOvertaken {
+                files,
+                reason: error.to_string(),
+            };
+        }
+        if refresh_index(root)
+            .and_then(|()| switch_tree(root, new, old))
+            .is_ok()
+        {
+            return error;
+        }
+        let index_only = run_git_bounded_with_timeout(
+            root,
+            ["read-tree", "-i", "-m", new, old],
+            DEFAULT_MAX_GIT_OUTPUT_BYTES,
+            CHECKOUT_TIMEOUT,
+        )
+        .and_then(|output| check_git_success(&output, "git read-tree -i -m"));
+        match &index_only {
+            Err(CodingError::GitFailed { stderr, .. })
+                if retries > 0 && stderr.contains("index.lock") =>
+            {
+                retries -= 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => break index_only,
+        }
+    };
+    let undone = match index_only {
+        Ok(()) => undo_partial_checkout(root, changes, before, new, Checkout::Complete),
+        Err(_) => Err(all()),
+    };
+    finish_rollback(error, undone)
+}
+
+/// How far the checkout got whose files are to be recognised.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checkout {
+    Complete,
+    /// The last file may hold just the beginning of its content.
+    Interrupted,
+}
+
+/// Undoes a checkout whose files are there while the index still, or again, describes the old tree.
+/// Files whose content did not come from the merge are left alone and returned.
 fn undo_partial_checkout(
     root: &WorkspaceSandbox,
     changes: &TreeChanges,
     before: &DiskState,
     new: &str,
+    checkout: Checkout,
 ) -> Result<(), Vec<String>> {
     let mut kept = BTreeSet::new();
     for path in &changes.added {
         let disk = disk_path(root, path);
         match std::fs::symlink_metadata(&disk) {
             Ok(meta) if !meta.is_dir() => {
-                let undone =
-                    written_by_merge(root, new, path) && std::fs::remove_file(&disk).is_ok();
+                let undone = written_by_merge(root, new, path, checkout)
+                    && std::fs::remove_file(&disk).is_ok();
                 if !undone {
                     kept.insert(path.clone());
                 }
@@ -982,7 +1519,7 @@ fn undo_partial_checkout(
     let mut batches: BTreeMap<bool, Vec<u8>> = BTreeMap::new();
     for path in dirty(root).unwrap_or_else(|_| before.present.clone()) {
         let missing = std::fs::symlink_metadata(disk_path(root, &path)).is_err();
-        if missing || written_by_merge(root, new, &path) {
+        if missing || written_by_merge(root, new, &path, checkout) {
             let batch = batches
                 .entry(!path.ends_with(b".gitattributes"))
                 .or_default();
@@ -1006,9 +1543,7 @@ fn undo_partial_checkout(
     }
 }
 
-/// True when the file holds the merged content or the beginning of it, as an interrupted write
-/// leaves behind.
-fn written_by_merge(root: &WorkspaceSandbox, new: &str, path: &[u8]) -> bool {
+fn written_by_merge(root: &WorkspaceSandbox, new: &str, path: &[u8], checkout: Checkout) -> bool {
     let disk = disk_path(root, path);
     let Ok(meta) = std::fs::symlink_metadata(&disk) else {
         return false;
@@ -1029,7 +1564,11 @@ fn written_by_merge(root: &WorkspaceSandbox, new: &str, path: &[u8]) -> bool {
     );
     match (current, expected) {
         (Ok(current), Ok(expected)) => {
-            expected.status.success() && expected.stdout.starts_with(&current)
+            expected.status.success()
+                && match checkout {
+                    Checkout::Complete => expected.stdout == current,
+                    Checkout::Interrupted => expected.stdout.starts_with(&current),
+                }
         }
         _ => false,
     }
@@ -1810,6 +2349,10 @@ mod tests {
         write(project.dir(), "staged.txt", "staged\n");
         write(project.dir(), "other.txt", "staged edit\n");
         git(project.dir(), &["add", "staged.txt", "other.txt"]);
+        write(project.dir(), "staged.txt", "staged, then edited\n");
+        write(project.dir(), "other.txt", "staged, then edited\n");
+        write(project.dir(), "intended.txt", "intended\n");
+        git(project.dir(), &["add", "-N", "intended.txt"]);
         write(project.dir(), "main-only.txt", "unstaged edit\n");
         write(project.dir(), "untracked.txt", "untracked\n");
         let status = git(project.dir(), &["status", "--porcelain"]);
@@ -2000,9 +2543,337 @@ mod tests {
         let request = project.request("session");
         let before = project.state();
         let error = merge_execute(&project.sandbox(), &request).expect_err("hook refuses");
-        assert!(matches!(error, CodingError::GitFailed { .. }), "{error}");
+        assert!(matches!(error, CodingError::HookFailed { .. }), "{error}");
         assert_eq!(project.state(), before);
         assert!(!project.dir().join("a").exists());
+    }
+
+    /// Two branches that need a merge commit, and a staged edit that has no part in it.
+    #[cfg(unix)]
+    fn diverged() -> (Project, MergeRequest) {
+        let project = Project::new();
+        let session = project.worktree("session");
+        commit(&session.path, "a/new.txt", "new\n");
+        commit(&session.path, "shared.txt", "session\n");
+        commit(project.dir(), "later.txt", "later\n");
+        write(project.dir(), "other.txt", "staged edit\n");
+        git(project.dir(), &["add", "other.txt"]);
+        let request = project.request("session");
+        (project, request)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_see_the_merge_and_stop_it_without_a_trace() {
+        let (project, request) = diverged();
+        let hooks = project.home.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        let configured = hooks.display().to_string();
+        git(project.dir(), &["config", "core.hooksPath", &configured]);
+        let seen = project.home.path().join("seen");
+        let refuse = |hook: &str| {
+            let body = format!(
+                "read line\n{{ cat a/new.txt; git diff --cached --name-only; }} > '{}'\n\
+                 i=0; while [ $i -lt 9000 ]; do echo \"checked file $i\"; i=$((i+1)); done\n\
+                 printf '\\033]0;title\\007\\033]8;;https://example.com\\033\\\\' >&2\n\
+                 printf '\\033[31mbad\u{202e} style\\033[0m\\n' >&2\nexit 1",
+                seen.display()
+            );
+            install_script(&hooks.join(hook), &body);
+        };
+        let before = project.state();
+        for hook in ["pre-merge-commit", "prepare-commit-msg", "commit-msg"] {
+            refuse(hook);
+            let error = merge_execute(&project.sandbox(), &request).expect_err(hook);
+            let CodingError::HookFailed {
+                hook: named,
+                output,
+            } = &error
+            else {
+                panic!("{error}");
+            };
+            assert_eq!(named, hook);
+            assert!(output.ends_with("checked file 8999\nbad style"), "{output}");
+            assert!(output.lines().count() < 20, "{output}");
+            assert_eq!(
+                fs::read_to_string(&seen).unwrap(),
+                "new\na/new.txt\nshared.txt\n"
+            );
+            assert_eq!(project.state(), before);
+            assert!(!project.dir().join("a").exists());
+            assert!(!project.dir().join(".git/lilia-merge").exists());
+            fs::remove_file(hooks.join(hook)).unwrap();
+        }
+
+        install_script(&hooks.join("commit-msg"), "echo 'Reviewed: yes' >> \"$1\"");
+        install_script(
+            &hooks.join("post-merge"),
+            &format!(
+                "{{ echo \"$LC_ALL,$GIT_OPTIONAL_LOCKS,$GIT_CONFIG_PARAMETERS\"; \
+                 git log -1 --format=%B; }} > '{}'; exit 1",
+                seen.display()
+            ),
+        );
+        let outcome = merge_execute(&project.sandbox(), &request).expect("merge");
+        assert_eq!(outcome.kind, MergeKind::MergeCommit);
+        let told = fs::read_to_string(&seen).unwrap();
+        let own = |name| std::env::var(name).unwrap_or_default();
+        let own = ["LC_ALL", "GIT_OPTIONAL_LOCKS", "GIT_CONFIG_PARAMETERS"].map(own);
+        assert!(told.starts_with(&own.join(",")), "{told}");
+        assert!(
+            told.contains("Merge branch 'session'\nReviewed: yes"),
+            "{told}"
+        );
+        assert_eq!(
+            git(
+                project.dir(),
+                &["status", "--porcelain", "--untracked-files=no"]
+            ),
+            "M  other.txt"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_a_failing_hook_edited_are_named_and_the_rest_goes_back() {
+        let (project, request) = diverged();
+        let hook = project.dir().join(".git/hooks/pre-merge-commit");
+        install_script(&hook, "echo formatted >> shared.txt; : > a/new.txt\nexit 1");
+        let [head, ..] = project.state();
+        let error = merge_execute(&project.sandbox(), &request).expect_err("hook refuses");
+        let CodingError::MergeRollbackIncomplete { files, .. } = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(files, &["a/new.txt", "shared.txt"]);
+        assert!(error.to_string().contains("pre-merge-commit"), "{error}");
+        assert_eq!(project.state()[0], head);
+        assert_eq!(
+            git(project.dir(), &["status", "--porcelain"]),
+            "M  other.txt\n M shared.txt\n?? a/"
+        );
+        assert_eq!(
+            fs::read_to_string(project.dir().join("shared.txt")).unwrap(),
+            "session\nformatted\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_rewrites_the_merge_stops_it() {
+        let (project, request) = diverged();
+        let hook = project.dir().join(".git/hooks/pre-merge-commit");
+        install_script(&hook, "echo x > extra.txt; git add extra.txt");
+        let before = git(project.dir(), &["diff", "--cached"]);
+        let error = merge_execute(&project.sandbox(), &request).expect_err("rewritten");
+        assert!(matches!(error, CodingError::HookFailed { .. }), "{error}");
+        assert_eq!(git(project.dir(), &["diff", "--cached"]), before);
+        assert_eq!(
+            git(project.dir(), &["rev-parse", "HEAD"]),
+            request.expected_target
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_versions_of_the_hooks_that_a_merge_runs_are_named() {
+        let changed = |project: &Project| {
+            merge_preflight(&project.sandbox(), "main", "session")
+                .expect("preflight")
+                .changed_hooks
+        };
+        let project = Project::new();
+        let dir = project.dir();
+        install_script(&dir.join(".githooks/commit-msg"), "exit 0");
+        install_script(&dir.join(".githooks/gone.sh"), "exit 0");
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", "hooks"]);
+        let session = project.worktree("session").path;
+        install_script(
+            &session.join(".githooks/commit-msg"),
+            ". .githooks/lib/check.sh",
+        );
+        install_script(&session.join(".githooks/pre-push"), "exit 0");
+        write(&session, ".githooks/lib/check.sh", "exit 0\n");
+        write(&session, ".githooks/README.md", "hooks\n");
+        fs::remove_file(session.join(".githooks/gone.sh")).unwrap();
+        git(&session, &["add", "-A"]);
+        git(&session, &["commit", "-qm", "more"]);
+        commit(dir, "later.txt", "later\n");
+        assert!(changed(&project).is_empty(), "git does not look there");
+
+        git(dir, &["config", "core.hooksPath", "./.githooks"]);
+        assert_eq!(
+            changed(&project),
+            [".githooks/commit-msg", ".githooks/lib/check.sh"]
+        );
+
+        // A fast-forward makes no commit, so it has no message to check.
+        git(
+            &session,
+            &["merge", "-q", "--no-verify", "--no-edit", "main"],
+        );
+        assert!(changed(&project).is_empty());
+        commit(&session, ".githooks/post-merge", "#!/bin/sh\n");
+        assert!(changed(&project).is_empty(), "git skips it");
+        git(
+            &session,
+            &["update-index", "--chmod=+x", ".githooks/post-merge"],
+        );
+        git(&session, &["commit", "-qm", "mode"]);
+        assert_eq!(
+            changed(&project),
+            [".githooks/post-merge", ".githooks/lib/check.sh"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_that_the_merge_brings_and_those_behind_husky_are_named() {
+        let changed = |project: &Project| {
+            merge_preflight(&project.sandbox(), "main", "session")
+                .expect("preflight")
+                .changed_hooks
+        };
+        let project = Project::new();
+        let session = project.worktree("session").path;
+        install_script(&session.join(".husky/pre-commit"), "exit 0");
+        install_script(&session.join(".husky/pre-merge-commit"), "exit 0");
+        git(&session, &["add", "."]);
+        git(&session, &["commit", "-qm", "hooks"]);
+        commit(project.dir(), "later.txt", "later\n");
+        let both = [".husky/pre-commit", ".husky/pre-merge-commit"];
+        git(project.dir(), &["config", "core.hooksPath", ".husky"]);
+        assert_eq!(changed(&project), both);
+
+        git(project.dir(), &["config", "core.hooksPath", ".husky/_"]);
+        assert!(changed(&project).is_empty(), "nothing runs them yet");
+        write(project.dir(), ".husky/_/.gitignore", "*\n");
+        install_script(&project.dir().join(".husky/_/pre-merge-commit"), "exit 0");
+        assert_eq!(changed(&project), both);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_made_during_a_hook_is_not_reverted() {
+        for exit in [0, 1] {
+            let (project, request) = diverged();
+            let hook = project.dir().join(".git/hooks/pre-merge-commit");
+            install_script(
+                &hook,
+                &format!("unset GIT_INDEX_FILE\ngit commit -qm mine\nexit {exit}"),
+            );
+            let error = merge_execute(&project.sandbox(), &request).expect_err("overtaken");
+            let CodingError::MergeOvertaken { files, .. } = &error else {
+                panic!("{error}");
+            };
+            assert_eq!(files, &["a/new.txt", "shared.txt"]);
+            assert_eq!(git(project.dir(), &["status", "--porcelain"]), "");
+            assert_eq!(git(project.dir(), &["show", "main:shared.txt"]), "session");
+        }
+
+        // A commit without the merged files does not stand in the way of the undo.
+        let (project, request) = diverged();
+        let hook = project.dir().join(".git/hooks/pre-merge-commit");
+        install_script(
+            &hook,
+            "unset GIT_INDEX_FILE\ngit commit -qm mine --only other.txt",
+        );
+        let error = merge_execute(&project.sandbox(), &request).expect_err("overtaken");
+        assert!(
+            matches!(
+                error,
+                CodingError::MergeRejected(MergeRejection::Stale { .. })
+            ),
+            "{error}"
+        );
+        assert_eq!(git(project.dir(), &["status", "--porcelain"]), "");
+        assert_eq!(git(project.dir(), &["show", "main:shared.txt"]), "base");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_switched_during_a_hook_keeps_the_base_where_it_was() {
+        let (project, request) = diverged();
+        let hook = project.dir().join(".git/hooks/pre-merge-commit");
+        install_script(&hook, "unset GIT_INDEX_FILE\ngit checkout -qb elsewhere");
+        let before = project.state();
+        let error = merge_execute(&project.sandbox(), &request).expect_err("switched");
+        assert!(
+            matches!(
+                error,
+                CodingError::MergeRejected(MergeRejection::TargetNotOnBase { .. })
+            ),
+            "{error}"
+        );
+        assert_eq!(project.state(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_prints_without_end_is_stopped() {
+        let (project, request) = diverged();
+        let hook = project.dir().join(".git/hooks/pre-merge-commit");
+        install_script(&hook, "exec yes");
+        let before = project.state();
+        let error = merge_execute(&project.sandbox(), &request).expect_err("stopped");
+        assert!(matches!(error, CodingError::HookFailed { .. }), "{error}");
+        assert_eq!(project.state(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undoing_waits_for_another_git_process() {
+        let (project, request) = diverged();
+        let hook = project.dir().join(".git/hooks/pre-merge-commit");
+        install_script(&hook, "touch .git/index.lock\nexit 1");
+        let before = project.state();
+        let lock = project.dir().join(".git/index.lock");
+        let other = std::thread::spawn(move || {
+            while !lock.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            fs::remove_file(lock).unwrap();
+        });
+        let error = merge_execute(&project.sandbox(), &request).expect_err("hook refuses");
+        other.join().unwrap();
+        assert!(matches!(error, CodingError::HookFailed { .. }), "{error}");
+        assert_eq!(project.state(), before);
+    }
+
+    #[test]
+    fn a_merge_cut_short_is_named_until_its_files_are_dealt_with() {
+        let project = Project::new();
+        let session = project.worktree("session");
+        commit(&session.path, "a/new.txt", "new\n");
+        commit(&session.path, "shared.txt", "session\n");
+        let request = project.request("session");
+        let root = repository_root(&project.sandbox()).unwrap();
+        let (old, new) = (&request.expected_target, &request.expected_source);
+        let mut scratch = MergeScratch::prepare(&root, old, new).unwrap();
+        switch_tree(&root, old, new).unwrap();
+        assert_eq!(
+            project.rejection(&request),
+            MergeRejection::OperationInProgress
+        );
+
+        // The lock goes with the process, the directory stays.
+        scratch.lock = None;
+        std::mem::forget(scratch);
+        let interrupted = |files: &[&str]| MergeRejection::Interrupted {
+            files: files.iter().map(|file| (*file).to_owned()).collect(),
+        };
+        assert_eq!(
+            project.rejection(&request),
+            interrupted(&["a/new.txt", "shared.txt"])
+        );
+        git(project.dir(), &["reset", "-q", "HEAD", "--", "shared.txt"]);
+        git(project.dir(), &["checkout", "--", "shared.txt"]);
+        assert_eq!(project.rejection(&request), interrupted(&["a/new.txt"]));
+
+        git(project.dir(), &["reset", "-q", "--hard"]);
+        merge_execute(&project.sandbox(), &request).expect("merge");
+        assert!(!project.dir().join(".git/lilia-merge").exists());
     }
 
     #[test]

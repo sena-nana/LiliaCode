@@ -17,11 +17,12 @@ use nana_ui_platform::{InputModifiers, KeyInput, KeyState, LogicalKey, PhysicalK
 
 use super::desk::{Desk, snapshot};
 use super::support::{ScriptedAdapter, text};
-use crate::messages::{DesktopMessage, ProjectPageMsg, ShellMsg};
+use crate::messages::{ConversationMsg, DesktopMessage, ProjectPageMsg, ShellMsg};
 use crate::store::{
-    ApprovalRow, ConversationStoreStoreFields, InteractionsStoreStoreFields,
-    LiveStreamStoreStoreFields, ProjectPageStoreStoreFields, ShellStoreStoreFields,
-    SidebarMenuKind, TaskDraft, TaskField, WorkbenchStoreStoreFields, WorkbenchTab,
+    ApprovalRow, ComposerStoreStoreFields, ConversationStoreStoreFields,
+    InteractionsStoreStoreFields, LiveStreamStoreStoreFields, ProjectPageStoreStoreFields,
+    ShellStoreStoreFields, SidebarMenuKind, TaskDraft, TaskField, WorkbenchStoreStoreFields,
+    WorkbenchTab,
 };
 use crate::target_ids;
 
@@ -891,6 +892,46 @@ fn two_tasks_can_start_a_conversation_at_once() {
     for task in [&first, &second] {
         assert_eq!(service.conversations_of_task(&task.id).unwrap().len(), 1);
     }
+}
+
+#[test]
+fn a_conversation_from_a_task_begins_with_what_the_task_says() {
+    let mut page = Page::open();
+    let task = page.add("统一写入入口", |task| {
+        task.description = Some("所有写入走同一个入口。\n".into());
+        task.completion_criteria = vec!["旧入口删除".into(), "测试通过".into()];
+    });
+    let bare = page.add("固定字段名", |_| {});
+    let done = task.completion_criteria[0].id.clone();
+    page.change(
+        &task.id,
+        TaskChange::SetCriterionChecked {
+            id: done,
+            checked: true,
+        },
+    );
+    let start = |page: &mut Page, task: &ProductTask| {
+        page.desk.send(ProjectPageMsg::StartConversation(
+            task.id.as_str().to_owned(),
+        ));
+        let composer = page.desk.store().conversation().composer();
+        composer.draft_prompt().get_untracked()
+    };
+    assert_eq!(
+        start(&mut page, &task),
+        "所有写入走同一个入口。\n\n完成条件：\n- 测试通过"
+    );
+    let first = page.desk.active();
+    let edited = String::from("先看旧入口");
+    page.desk
+        .send(ConversationMsg::DraftPromptChanged(edited.clone()));
+    assert_eq!(start(&mut page, &bare), "");
+    page.desk.send(ShellMsg::SelectConversation(first.clone()));
+    let composer = page.desk.store().conversation().composer();
+    assert_eq!(composer.draft_prompt().get_untracked(), edited);
+    let first = ConversationId::new(first).unwrap();
+    let messages = page.with_harness(|harness| harness.conversation_messages(&first).unwrap());
+    assert!(messages.is_empty());
 }
 
 #[test]

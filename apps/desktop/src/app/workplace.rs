@@ -67,7 +67,7 @@ const NAMED_FILES: usize = 3;
 
 /// Names the files that only the worktree has although Git does not count them as changes.
 pub(crate) fn ignored_files_note(files: &[String]) -> Option<String> {
-    named_files(files).map(|files| format!("这些内容没有纳入 Git，会一起删除：{files}。"))
+    named_files(files).map(|files| format!("删除工作树会一起删除没有纳入 Git 的内容：{files}。"))
 }
 
 pub(crate) fn kept_worktree_note(shared_with: &[String]) -> String {
@@ -104,6 +104,10 @@ pub(super) fn removal_as_told(left: WorktreeLeft, shared_with: &[String]) -> Wor
     }
 }
 
+pub(super) fn forked_message(title: &str) -> String {
+    format!("已分叉新会话：{title}")
+}
+
 pub(crate) fn unsaved_files_note(files: &[String]) -> Option<String> {
     named_files(files).map(|files| format!("这些文件的修改还没有保存，会一起丢失：{files}。"))
 }
@@ -117,7 +121,7 @@ fn named_files(files: &[String]) -> Option<String> {
         .join("、");
     match files.len() {
         0 => None,
-        count if count > NAMED_FILES => Some(format!("{named} 等 {count} 处")),
+        count if count > NAMED_FILES => Some(format!("{named} 等 {count} 项")),
         _ => Some(named),
     }
 }
@@ -300,6 +304,20 @@ impl LiliaDesktopApp {
                 {
                     let refresh = CodingMsg::GitRefreshWorktrees;
                     self.handle_coding_message(window_id, cx, context, refresh)?;
+                }
+            }
+            WorkplaceMsg::Forked {
+                title,
+                uncommitted_files,
+            } => {
+                let forked = forked_message(&title);
+                match named_files(&uncommitted_files) {
+                    Some(files) => self.show_toast(
+                        store,
+                        "warning",
+                        format!("{forked}。原工作树中没有提交的修改不会带过去：{files}"),
+                    ),
+                    None => self.show_toast(store, "success", forked),
                 }
             }
             WorkplaceMsg::LoadWorktrees => self.load_worktree_rows(window_id, cx, context)?,
@@ -995,6 +1013,29 @@ impl LiliaDesktopApp {
                 Ok(ConversationWorkspace::Worktree(_))
             )
         })
+    }
+
+    /// Tells about the fork once it is known what the worktree of `source` keeps for itself.
+    pub(super) fn tell_fork_leaves_out(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        source: ConversationId,
+        title: String,
+    ) -> Result<(), DesktopError> {
+        let workspaces = self.harness_read().workspaces();
+        let key = TaskKey::window(window_id, "workplace.forked");
+        self.run_task(
+            cx,
+            None,
+            Task::new(window_id, key, Policy::Queue, move |_| {
+                let left = workspaces.unfinished(&source).ok().flatten();
+                TaskOutcome::done(WorkplaceMsg::Forked {
+                    title,
+                    uncommitted_files: left.map(|left| left.uncommitted_files).unwrap_or_default(),
+                })
+            }),
+        )
     }
 
     fn worktree_in_use(

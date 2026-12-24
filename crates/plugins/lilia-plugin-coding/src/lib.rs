@@ -86,6 +86,14 @@ pub enum CodingError {
     /// A merge failed part-way and the listed files could not be put back.
     #[error("合入中断，部分文件未能恢复：{}（{reason}）", files.join("、"))]
     MergeRollbackIncomplete { files: Vec<String>, reason: String },
+    /// The branch moved on or was left while the merge ran, and the listed files of the merge are not
+    /// what the directory started from any more. Nothing was undone.
+    #[error("合入未完成，期间有新的提交或切换了分支，这些文件保持原样：{}（{reason}）", files.join("、"))]
+    MergeOvertaken { files: Vec<String>, reason: String },
+    /// A hook of the repository refused the merge, which was undone. `output` is the end of what it
+    /// printed.
+    #[error("仓库的 {hook} 钩子阻止了合入：{output}")]
+    HookFailed { hook: String, output: String },
     /// `code` is `None` when `gh` was stopped by the timeout; the request may have reached GitHub.
     #[error("gh command `{command}` failed (exit {code:?}): {stderr}")]
     GhFailed {
@@ -112,6 +120,8 @@ impl CodingError {
             Self::WorktreeUnavailable(reason) => reason.code(),
             Self::MergeRejected(reason) => reason.code(),
             Self::MergeRollbackIncomplete { .. } => "coding.merge_rollback_incomplete",
+            Self::MergeOvertaken { .. } => "coding.merge_overtaken",
+            Self::HookFailed { .. } => "coding.hook_failed",
             Self::GhFailed { .. } => "coding.gh_failed",
             Self::Lsp(_) => "coding.lsp_error",
             Self::InvalidInput(_) => "agent.invalid_input",

@@ -199,6 +199,16 @@ fn blockers(overview: &MergeOverview) -> AnyView {
     ().into_any()
 }
 
+fn changed_hooks_note(overview: &MergeOverview) -> Option<String> {
+    let hooks = &overview.preflight.as_ref().ok()?.changed_hooks;
+    let first = hooks.first()?;
+    let more = match hooks.len() {
+        1 => String::new(),
+        count => format!(" 等 {count} 个文件"),
+    };
+    Some(format!("这次合并改动了 {first}{more}，合并时会运行新版本"))
+}
+
 fn option(
     store: Store<WorkbenchStore>,
     target: MergeTarget,
@@ -386,7 +396,11 @@ pub(super) fn build_merge_dialog(
             Some(overview) => {
                 let ignored = ignored_files_note(&overview.ignored_files).unwrap_or_default();
                 let lost = move || {
-                    let unsaved = unsaved_files_note(&merge.unsaved_files().get());
+                    let unsaved = merge
+                        .remove_worktree()
+                        .get()
+                        .then(|| unsaved_files_note(&merge.unsaved_files().get()))
+                        .flatten();
                     format!("{ignored}{}", unsaved.unwrap_or_default())
                 };
                 let shown = lost.clone();
@@ -396,6 +410,18 @@ pub(super) fn build_merge_dialog(
                         (!overview.files.is_empty()).then(|| files(overview)),
                         blockers(overview),
                         options(store, overview),
+                        changed_hooks_note(overview).map(|note| {
+                            when(
+                                move || merge.target().get() == MergeTarget::BaseBranch,
+                                move || {
+                                    widget(
+                                        Text::new(note.clone())
+                                            .role(TypeRole::Hint)
+                                            .color(SemanticColorRole::Muted),
+                                    )
+                                },
+                            )
+                        }),
                         bind_target(
                             widget(Checkbox::new("完成后删除工作树，保留会话记录", false))
                                 .checked(move || merge.remove_worktree().get())
@@ -407,7 +433,7 @@ pub(super) fn build_merge_dialog(
                             target_ids::MERGE_REMOVE_WORKTREE,
                         ),
                         when(
-                            move || merge.remove_worktree().get() && !shown().is_empty(),
+                            move || !shown().is_empty(),
                             move || {
                                 widget(
                                     Text::new("")

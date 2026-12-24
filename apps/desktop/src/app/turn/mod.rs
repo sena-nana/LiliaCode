@@ -1486,14 +1486,18 @@ impl LiliaDesktopApp {
         if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
-        let msg = format!("已分叉新会话：{}", forked.title);
         self.sync_store_from_harness(
             store,
             (!project_id.is_empty()).then_some(project_id.as_str()),
             Some(forked.id.as_str()),
             None,
         )?;
-        self.show_toast(store, "success", msg);
+        if self.worktree_needs_check(trimmed_conversation_id) {
+            self.tell_fork_leaves_out(window_id, cx, parsed_conversation, forked.title)?;
+        } else {
+            let forked = super::workplace::forked_message(&forked.title);
+            self.show_toast(store, "success", forked);
+        }
         self.sync_window_toast(window_id, cx)?;
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;

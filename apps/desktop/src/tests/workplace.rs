@@ -266,6 +266,71 @@ fn a_conflict_becomes_a_message_for_the_conversation_and_push_needs_a_remote() {
     assert!(worktree.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_hook_of_the_repository_can_stop_the_merge_from_the_dialog() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    let (mut desk, adapter) = open(home.path(), root);
+    let (_, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    git(&worktree, &["commit", "-qam", "work"]);
+    std::fs::write(root.join("src/b.rs"), "other\n").unwrap();
+    git(root, &["commit", "-qam", "other"]);
+    let hook = root.join(".git/hooks/pre-merge-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho 'docs are missing'\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    desk.send(WorkplaceMsg::OpenMerge);
+    let merge = desk.store().conversation().workplace().merge();
+    assert!(merge.remove_worktree().get_untracked());
+    desk.click(target_ids::MERGE_CONFIRM);
+    let error = merge.error().get_untracked();
+    assert!(error.contains("docs are missing"), "{error}");
+    assert!(merge.open().get_untracked());
+    assert!(merge.get_untracked().can_confirm());
+    assert!(worktree.exists());
+    assert_eq!(git(root, &["log", "-1", "--format=%s"]), "other\n");
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+
+    std::fs::remove_file(hook).unwrap();
+    desk.click(target_ids::MERGE_CONFIRM);
+    assert!(!merge.open().get_untracked());
+    assert!(!worktree.exists());
+}
+
+#[test]
+fn a_fork_says_what_stays_behind_in_the_worktree() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let (mut desk, adapter) = open(home.path(), repository.path());
+    let (source, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    let toast = desk.store().shell().toast_message();
+    desk.send(ShellMsg::ForkConversation(source.clone()));
+    assert_ne!(desk.active(), source);
+    let told = toast.get_untracked();
+    assert!(told.contains("已分叉"), "{told}");
+    assert!(told.contains("src/a.rs"), "{told}");
+
+    git(&worktree, &["commit", "-qam", "work"]);
+    desk.send(ShellMsg::ForkConversation(source));
+    let told = toast.get_untracked();
+    assert!(told.contains("已分叉"), "{told}");
+    assert!(!told.contains("没有提交"), "{told}");
+
+    // A fork in the project directory works on the same files.
+    desk.start_new();
+    desk.send(WorkplaceMsg::Choose { worktree: false });
+    desk.submit("看看");
+    std::fs::write(repository.path().join("src/b.rs"), "edited\n").unwrap();
+    let plain = desk.active();
+    desk.send(ShellMsg::ForkConversation(plain));
+    let told = toast.get_untracked();
+    assert!(!told.contains("没有提交"), "{told}");
+}
+
 #[test]
 fn content_that_no_commit_has_keeps_the_worktree_unless_the_user_lets_it_go() {
     let home = tempfile::tempdir().unwrap();
@@ -1017,9 +1082,14 @@ fn places_and_the_merge_dialog_fit_in_both_themes() {
     git(remote.path(), &["init", "-q", "--bare"]);
     let address = remote.path().display().to_string();
     git(root, &["remote", "add", "origin", &address]);
-    std::fs::write(root.join(".git/info/exclude"), "local/\n").unwrap();
-    std::fs::create_dir(worktree.join("local")).unwrap();
-    std::fs::write(worktree.join("local/notes.md"), "only here\n").unwrap();
+    git(root, &["config", "core.hooksPath", ".husky"]);
+    let ignored = "local/\ntarget/\nnode_modules/\n.env\n";
+    std::fs::write(root.join(".git/info/exclude"), ignored).unwrap();
+    for directory in ["local", "target", "node_modules"] {
+        std::fs::create_dir(worktree.join(directory)).unwrap();
+        std::fs::write(worktree.join(directory).join("a"), "only here\n").unwrap();
+    }
+    std::fs::write(worktree.join(".env"), "KEY=1\n").unwrap();
     let mut snapshots = OffscreenSnapshots::new().unwrap();
     for (name, theme) in [
         ("dark", ThemeAppearance::Dark),
@@ -1065,6 +1135,35 @@ fn places_and_the_merge_dialog_fit_in_both_themes() {
         git(&worktree, &["commit", "-qm", "work", "--allow-empty"]);
         desk.send(WorkplaceMsg::OpenMerge);
         shot(&mut desk, "merge");
+        desk.send(WorkplaceMsg::CloseMerge);
+        std::fs::create_dir(worktree.join(".husky")).unwrap();
+        for hook in ["post-merge", "check.sh"] {
+            std::fs::write(worktree.join(".husky").join(hook), "#!/bin/sh\n").unwrap();
+        }
+        git(&worktree, &["add", "--chmod=+x", ".husky"]);
+        git(&worktree, &["checkout", "--", ".husky"]);
+        git(
+            &worktree,
+            &["commit", "-q", "--amend", "--no-edit", "--allow-empty"],
+        );
+        desk.send(WorkplaceMsg::OpenMerge);
+        let overview = desk.store().conversation().workplace().merge().overview();
+        let preflight = overview.get_untracked().unwrap().preflight.clone().unwrap();
+        assert_eq!(
+            preflight.changed_hooks,
+            [".husky/post-merge", ".husky/check.sh"]
+        );
+        shot(&mut desk, "merge-new-hooks");
+        git(&worktree, &["rm", "-rq", ".husky"]);
+        git(
+            &worktree,
+            &["commit", "-q", "--amend", "--no-edit", "--allow-empty"],
+        );
+        let error = desk.store().conversation().workplace().merge().error();
+        error.set(String::from(
+            "仓库的 pre-merge-commit 钩子阻止了合入：…\nsrc/a.rs:12 missing docs\n2 checks failed",
+        ));
+        shot(&mut desk, "merge-hook");
         desk.click(target_ids::MERGE_TARGET_PUSH);
         shot(&mut desk, "merge-push");
         desk.send(WorkplaceMsg::CloseMerge);

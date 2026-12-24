@@ -153,6 +153,11 @@ pub enum WorkplaceMsg {
         left_behind: bool,
         removed: RemovedWorktree,
     },
+    /// A conversation with a worktree was forked, which leaves out what is not committed.
+    Forked {
+        title: String,
+        uncommitted_files: Vec<String>,
+    },
     LoadWorktrees,
     WorktreesLoaded(Vec<crate::store::WorktreeRow>),
 }
@@ -1548,6 +1553,8 @@ pub enum ProjectPageMsg {
     ConversationStarted {
         project_id: String,
         conversation_id: String,
+        /// What the task says about the work, to go on from.
+        prompt: String,
     },
     TaskFromConversation(String),
     LinkConversation {

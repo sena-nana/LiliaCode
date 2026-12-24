@@ -25,9 +25,10 @@ use crate::messages::{
     TaskChangeResult, TasksLoaded,
 };
 use crate::store::{
-    NewTaskDraft, NewTaskDraftStoreFields, ProjectPageStoreStoreFields, ShellStoreStoreFields,
-    TaskField, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, archive_message,
-    delete_message, edit_draft, task_untracked,
+    ComposerStoreStoreFields, ConversationStoreStoreFields, NewTaskDraft, NewTaskDraftStoreFields,
+    ProjectPageStoreStoreFields, ShellStoreStoreFields, TaskField, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab, archive_message, delete_message, edit_draft,
+    task_untracked,
 };
 
 const GONE: &str = "任务已不存在";
@@ -280,6 +281,27 @@ fn start_conversation(
     Ok(conversation)
 }
 
+/// The description of `task` and what is still open in it, as the user would write it down.
+fn task_prompt(task: &ProductTask) -> String {
+    let description = task.description.as_deref().unwrap_or_default().trim();
+    let open: String = task
+        .completion_criteria
+        .iter()
+        .filter(|criterion| criterion.checked_at.is_none() && !criterion.text.trim().is_empty())
+        .map(|criterion| format!("\n- {}", criterion.text.trim()))
+        .collect();
+    let criteria = if open.is_empty() {
+        open
+    } else {
+        format!("完成条件：{open}")
+    };
+    [description, &criteria]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 fn link(
     service: &ProductService,
     conversation: &ConversationId,
@@ -509,9 +531,14 @@ impl LiliaDesktopApp {
             ProjectPageMsg::ConversationStarted {
                 project_id,
                 conversation_id,
+                prompt,
             } => {
                 store.shell().active_tab().set(WorkbenchTab::Conversation);
                 self.activate_created_conversation(window_id, cx, &project_id, &conversation_id)?;
+                let draft = store.conversation().composer().draft_prompt();
+                if draft.get_untracked().trim().is_empty() {
+                    self.set_active_draft_prompt(window_id, cx, prompt);
+                }
                 self.persist_workspace_layout_prefs(window_id);
                 self.sync_breadcrumb(window_id, cx)?;
                 self.load_tasks(window_id, cx, context)?;
@@ -1031,6 +1058,7 @@ impl LiliaDesktopApp {
                     Ok(conversation) => ProjectPageMsg::ConversationStarted {
                         project_id: task.project_id.as_str().to_owned(),
                         conversation_id: conversation.as_str().to_owned(),
+                        prompt: task_prompt(&task),
                     },
                     Err(message) => ProjectPageMsg::Refused(message),
                 })
