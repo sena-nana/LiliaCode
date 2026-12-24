@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      android: ${{ steps.filter.outputs.android }}
     steps:
       - uses: actions/checkout@v6
       - uses: dorny/paths-filter@v3
@@ -37,6 +38,11 @@ jobs:
               - 'tests/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+            android:
+              - 'apps/android/**'
+              - 'crates/lilia-contracts/contracts/**'
+              - 'xtask/src/android.rs'
               - '.github/workflows/ci.yml'
 
   verify:
@@ -79,3 +85,24 @@ jobs:
           name: lilia-agent-debug-${{ github.run_id }}
           path: agent-debug-runs/lilia-*
           if-no-files-found: warn
+
+  android:
+    name: Build and test Android
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.android == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.10
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo xtask android build
+      - run: cargo xtask android test
