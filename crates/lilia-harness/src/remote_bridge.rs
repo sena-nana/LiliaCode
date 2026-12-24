@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use lilia_contracts::{ConversationId, ProductConversation, ProductError, ProjectId};
@@ -16,22 +16,24 @@ use lilia_plugin_remote::{
 use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::{LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_contracts::{
-    AgentEvent, AgentEventEnvelope, AgentRunStatus, AgentSession, InteractionKind,
-    InteractionResolution, ModelStreamEvent, PermissionDecisionKind,
+    AgentEvent, AgentEventEnvelope, AgentRunStatus, AgentSession, InteractionRequest,
+    ModelStreamEvent, PermissionDecisionKind,
 };
 use mutsuki_runtime_host::PluginScopeManager;
 use serde_json::{Value, json};
 
 use crate::HarnessError;
-use crate::ask_user::{parse_ask_user_form, pending_interactions_from_events};
+use crate::ask_user::{AskUserAnswer, pending_interactions_from_events};
 use crate::conversation_bridge::LiliaConversationBridge;
 use crate::conversation_workspace::{has_worktree, prepare_workspace};
 use crate::engine::LiliaAgentEngine;
 use crate::mode::LiliaMode;
 use crate::permission_mode::LiliaPermissionMode;
-use crate::plan_mode::{SUBMIT_PLAN_TOOL_NAME, parse_plan_submission};
 use crate::profile_store::load_profile_spec;
 use crate::provider_config::load_provider_profiles;
+use crate::remote_interaction::{
+    PhoneAnswer, interaction_request_id, pending_interaction_json, read_answer,
+};
 use crate::timeline_projection::{approval_line, approval_lines};
 use crate::waiting_approval::{ApprovalAnswer, PendingApproval};
 
@@ -53,6 +55,8 @@ pub struct HarnessRemoteCommandHandler {
     scope_manager: PluginScopeManager,
     shared_mode: Arc<Mutex<SharedHarnessMode>>,
     remote_manager: Mutex<Option<Arc<RemoteControlManager>>>,
+    /// The first answers to a request with several questions, with the id of that request.
+    first_answers: Mutex<BTreeMap<ConversationId, (String, Vec<AskUserAnswer>)>>,
 }
 
 impl HarnessRemoteCommandHandler {
@@ -70,6 +74,7 @@ impl HarnessRemoteCommandHandler {
             scope_manager,
             shared_mode,
             remote_manager: Mutex::new(None),
+            first_answers: Mutex::default(),
         }
     }
 
@@ -234,17 +239,7 @@ impl HarnessRemoteCommandHandler {
                 );
             }
             AgentRunStatus::WaitingInteraction => {
-                let interactions = self
-                    .bound_session_events(conversation_id)
-                    .ok()
-                    .flatten()
-                    .map(|(_, events)| {
-                        pending_interactions_from_events(&events)
-                            .into_iter()
-                            .map(|req| project_pending_interaction_json(conversation_id, &req))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
+                let interactions = self.pending_questions(conversation_id).unwrap_or_default();
                 self.emit_event(
                     "interaction.requested",
                     Some(conversation_id.as_str()),
@@ -617,6 +612,33 @@ impl HarnessRemoteCommandHandler {
         }))
     }
 
+    fn pending_questions(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<Vec<Value>, RemoteError> {
+        let events = self.bound_session_events(conversation_id)?;
+        let events = events.map_or_else(Vec::new, |(_, events)| events);
+        Ok(pending_interactions_from_events(&events)
+            .iter()
+            .map(|request| {
+                let answered = self.first_answers(conversation_id, request).len();
+                pending_interaction_json(conversation_id.as_str(), request, answered)
+            })
+            .collect())
+    }
+
+    fn first_answers(
+        &self,
+        conversation_id: &ConversationId,
+        request: &InteractionRequest,
+    ) -> Vec<AskUserAnswer> {
+        let first_answers = lock(&self.first_answers);
+        match first_answers.get(conversation_id) {
+            Some((id, answers)) if *id == interaction_request_id(request, 0) => answers.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     fn handle_interaction_pending(&self, request: &Value) -> Result<Value, RemoteError> {
         let conversation_id = parse_conversation_id(request, "taskId")?;
         let _ = self
@@ -647,11 +669,7 @@ impl HarnessRemoteCommandHandler {
                 })
             })
             .collect();
-        if let Some((_, events)) = self.bound_session_events(&conversation_id)? {
-            for req in pending_interactions_from_events(&events) {
-                interactions.push(project_pending_interaction_json(&conversation_id, &req));
-            }
-        }
+        interactions.extend(self.pending_questions(&conversation_id)?);
 
         Ok(json!({
             "type": "interaction.pending",
@@ -763,15 +781,45 @@ impl HarnessRemoteCommandHandler {
         let interaction_req = pending_interactions_from_events(&events)
             .into_iter()
             .find(|req| {
-                remote_request_id(&req.turn_id, &req.interaction_id, req.version) == request_id
+                let id = interaction_request_id(req, 0);
+                request_id
+                    .strip_prefix(&id)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
             })
             .ok_or_else(|| {
                 RemoteError::not_found(format!(
                     "pending interaction `{request_id}` not found for task `{conversation_id}`"
                 ))
             })?;
-
-        let resolution = build_remote_interaction_resolution(&interaction_req, payload)?;
+        let ask_again = || {
+            self.emit_run_outcome_events(
+                &conversation_id,
+                &session_id_for_relay,
+                &AgentRunStatus::WaitingInteraction,
+            );
+        };
+        let answered = self.first_answers(&conversation_id, &interaction_req);
+        if request_id != interaction_request_id(&interaction_req, answered.len()) {
+            ask_again();
+            return Err(RemoteError::invalid_request(
+                "问题已变化，请刷新后重新回答。",
+            ));
+        }
+        let resolution = match read_answer(&interaction_req, answered, payload)? {
+            PhoneAnswer::Resolved(resolution) => resolution,
+            PhoneAnswer::Next(answers) => {
+                let id = interaction_request_id(&interaction_req, 0);
+                lock(&self.first_answers).insert(conversation_id.clone(), (id, answers));
+                ask_again();
+                return Ok(json!({
+                    "type": "interaction.respond",
+                    "accepted": true,
+                    "taskId": conversation_id.as_str(),
+                    "requestId": request_id,
+                    "status": run_status_str(&AgentRunStatus::WaitingInteraction),
+                }));
+            }
+        };
         let accepted = resolution.accepted;
         let mode = self.current_mode()?;
         let relay = self.spawn_session_sse_relay(&conversation_id, &session_id_for_relay);
@@ -788,6 +836,7 @@ impl HarnessRemoteCommandHandler {
             let _ = join.join();
         }
         let result = result?;
+        lock(&self.first_answers).remove(&conversation_id);
 
         let status_label = run_status_str(&result.status);
         self.emit_event(
@@ -1939,108 +1988,12 @@ fn approval_request_id(pending: &PendingApproval) -> String {
 }
 
 /// What a client answers with. The id alone may name another request by the time the answer arrives.
-fn remote_request_id(turn_id: &str, id: &str, version: u64) -> String {
+pub(crate) fn remote_request_id(turn_id: &str, id: &str, version: u64) -> String {
     format!("{turn_id}:{id}:{version}")
 }
 
-fn project_pending_interaction_json(
-    conversation_id: &ConversationId,
-    req: &mutsuki_agent_contracts::InteractionRequest,
-) -> Value {
-    let kind = if req.kind == InteractionKind::PlanConfirm
-        || req.source_tool.as_deref() == Some(SUBMIT_PLAN_TOOL_NAME)
-    {
-        "plan_confirm"
-    } else {
-        "ask_user"
-    };
-    let form = parse_ask_user_form(req);
-    let plan = parse_plan_submission(req);
-    let title = plan
-        .as_ref()
-        .map(|p| p.title.as_str())
-        .unwrap_or_else(|| req.prompt.as_str());
-    json!({
-        "taskId": conversation_id.as_str(),
-        "requestId": remote_request_id(&req.turn_id, &req.interaction_id, req.version),
-        "interactionId": req.interaction_id,
-        "turnId": req.turn_id,
-        "version": req.version,
-        "kind": kind,
-        "backend": "mutsuki-harness",
-        "payload": {
-            "title": title,
-            "prompt": req.prompt,
-            "sourceTool": req.source_tool,
-            "form": form,
-            "plan": plan,
-        },
-    })
-}
-
-fn build_remote_interaction_resolution(
-    req: &mutsuki_agent_contracts::InteractionRequest,
-    payload: &Value,
-) -> Result<InteractionResolution, RemoteError> {
-    let result = payload.get("result").unwrap_or(payload);
-    if result
-        .get("cancelled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || result
-            .get("action")
-            .and_then(Value::as_str)
-            .is_some_and(|a| {
-                matches!(
-                    a.trim().to_ascii_lowercase().as_str(),
-                    "cancel" | "cancelled"
-                )
-            })
-        || payload.get("accepted").and_then(Value::as_bool) == Some(false)
-    {
-        return Ok(InteractionResolution {
-            session_id: req.session_id.clone(),
-            turn_id: req.turn_id.clone(),
-            version: req.version,
-            interaction_id: req.interaction_id.clone(),
-            accepted: false,
-            response: json!({ "cancelled": true }),
-        });
-    }
-
-    let response = if let Some(resp) = result.get("response").or_else(|| payload.get("response")) {
-        if resp.is_object() {
-            resp.clone()
-        } else {
-            json!({ "value": resp })
-        }
-    } else if let Some(answers) = result.get("answers") {
-        json!({ "answers": answers })
-    } else if req.kind == InteractionKind::PlanConfirm
-        || req.source_tool.as_deref() == Some(SUBMIT_PLAN_TOOL_NAME)
-    {
-        let approve = parse_interaction_approval(payload)?;
-        let feedback = result
-            .get("feedback")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if approve {
-            json!({ "decision": "approve", "approved": true })
-        } else {
-            json!({ "decision": "revise", "approved": false, "feedback": feedback })
-        }
-    } else {
-        result.clone()
-    };
-
-    Ok(InteractionResolution {
-        session_id: req.session_id.clone(),
-        turn_id: req.turn_id.clone(),
-        version: req.version,
-        interaction_id: req.interaction_id.clone(),
-        accepted: true,
-        response,
-    })
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn parse_interaction_approval(payload: &Value) -> Result<bool, RemoteError> {

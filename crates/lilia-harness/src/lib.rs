@@ -26,6 +26,7 @@ pub mod prompt_engine;
 pub mod provider_config;
 pub mod proxy_bridge;
 pub mod remote_bridge;
+mod remote_interaction;
 mod run_state;
 pub mod runtime;
 pub mod session_store;

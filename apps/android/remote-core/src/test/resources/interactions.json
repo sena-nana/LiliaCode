@@ -1,0 +1,698 @@
+[
+  {
+    "name": "one choice, first of three",
+    "request": {
+      "session_id": "s",
+      "turn_id": "turn-1",
+      "version": 3,
+      "interaction_id": "call-1",
+      "kind": "clarification",
+      "source_tool": "ask_user",
+      "permission_mode": "ask",
+      "prompt": "先确定几件事",
+      "options": {
+        "prompt": "先确定几件事",
+        "questions": [
+          {
+            "id": "storage",
+            "question": "用哪种存储？",
+            "options": [
+              {
+                "label": "SQLite",
+                "description": "单个文件",
+                "value": "sqlite"
+              },
+              {
+                "label": "JSON",
+                "value": "other"
+              }
+            ]
+          },
+          {
+            "id": "extras",
+            "question": "需要哪些功能？",
+            "options": [
+              "指标",
+              "追踪"
+            ],
+            "multi_select": true,
+            "allow_free_text": false
+          },
+          {
+            "id": "name",
+            "question": "叫什么名字？"
+          }
+        ]
+      }
+    },
+    "answered": [],
+    "pending": {
+      "taskId": "conversation-1",
+      "requestId": "turn-1:call-1:3",
+      "interactionId": "call-1",
+      "turnId": "turn-1",
+      "version": 3,
+      "kind": "ask_user",
+      "backend": "mutsuki-harness",
+      "payload": {
+        "title": "先确定几件事（1/3）",
+        "sourceTool": "ask_user",
+        "questions": [
+          {
+            "id": "storage",
+            "question": "用哪种存储？",
+            "mode": "single",
+            "options": [
+              {
+                "id": "option-1",
+                "label": "SQLite",
+                "description": "单个文件"
+              },
+              {
+                "id": "option-2",
+                "label": "JSON",
+                "description": ""
+              }
+            ],
+            "allowOther": true
+          }
+        ]
+      }
+    },
+    "body": "用哪种存储？",
+    "options": [
+      "option-1",
+      "option-2",
+      "other"
+    ],
+    "acceptsText": true,
+    "actions": [
+      {
+        "approve": true,
+        "text": "",
+        "selected": [
+          "option-1"
+        ],
+        "result": {
+          "answers": {
+            "storage": {
+              "questionId": "storage",
+              "value": "option-1"
+            }
+          },
+          "cancelled": false
+        },
+        "outcome": {
+          "next": [
+            {
+              "question_id": "storage",
+              "selected_options": [
+                "sqlite"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "approve": true,
+        "text": "",
+        "selected": [
+          "option-2"
+        ],
+        "result": {
+          "answers": {
+            "storage": {
+              "questionId": "storage",
+              "value": "option-2"
+            }
+          },
+          "cancelled": false
+        },
+        "outcome": {
+          "next": [
+            {
+              "question_id": "storage",
+              "selected_options": [
+                "other"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "approve": true,
+        "text": " Redis ",
+        "selected": [
+          "other"
+        ],
+        "result": {
+          "answers": {
+            "storage": {
+              "questionId": "storage",
+              "value": "other",
+              "notes": "Redis"
+            }
+          },
+          "cancelled": false
+        },
+        "outcome": {
+          "next": [
+            {
+              "question_id": "storage",
+              "selected_options": [],
+              "free_text": "Redis"
+            }
+          ]
+        }
+      },
+      {
+        "approve": false,
+        "text": "",
+        "selected": [],
+        "result": {
+          "answers": {
+            "storage": {
+              "questionId": "storage",
+              "value": "no"
+            }
+          },
+          "cancelled": true
+        },
+        "outcome": {
+          "accepted": false,
+          "response": {
+            "cancelled": true
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "several choices",
+    "request": {
+      "session_id": "s",
+      "turn_id": "turn-1",
+      "version": 3,
+      "interaction_id": "call-1",
+      "kind": "clarification",
+      "source_tool": "ask_user",
+      "permission_mode": "ask",
+      "prompt": "先确定几件事",
+      "options": {
+        "prompt": "先确定几件事",
+        "questions": [
+          {
+            "id": "storage",
+            "question": "用哪种存储？",
+            "options": [
+              {
+                "label": "SQLite",
+                "description": "单个文件",
+                "value": "sqlite"
+              },
+              {
+                "label": "JSON",
+                "value": "other"
+              }
+            ]
+          },
+          {
+            "id": "extras",
+            "question": "需要哪些功能？",
+            "options": [
+              "指标",
+              "追踪"
+            ],
+            "multi_select": true,
+            "allow_free_text": false
+          },
+          {
+            "id": "name",
+            "question": "叫什么名字？"
+          }
+        ]
+      }
+    },
+    "answered": [
+      {
+        "question_id": "storage",
+        "selected_options": [
+          "sqlite"
+        ]
+      }
+    ],
+    "pending": {
+      "taskId": "conversation-1",
+      "requestId": "turn-1:call-1:3:1",
+      "interactionId": "call-1",
+      "turnId": "turn-1",
+      "version": 3,
+      "kind": "ask_user",
+      "backend": "mutsuki-harness",
+      "payload": {
+        "title": "先确定几件事（2/3）",
+        "sourceTool": "ask_user",
+        "questions": [
+          {
+            "id": "extras",
+            "question": "需要哪些功能？",
+            "mode": "multi",
+            "options": [
+              {
+                "id": "option-1",
+                "label": "指标",
+                "description": ""
+              },
+              {
+                "id": "option-2",
+                "label": "追踪",
+                "description": ""
+              }
+            ],
+            "allowOther": false
+          }
+        ]
+      }
+    },
+    "body": "需要哪些功能？",
+    "options": [
+      "option-1",
+      "option-2"
+    ],
+    "acceptsText": false,
+    "actions": [
+      {
+        "approve": true,
+        "text": "",
+        "selected": [
+          "option-1",
+          "option-2"
+        ],
+        "result": {
+          "answers": {
+            "extras": {
+              "questionId": "extras",
+              "value": [
+                "option-1",
+                "option-2"
+              ]
+            }
+          },
+          "cancelled": false
+        },
+        "outcome": {
+          "next": [
+            {
+              "question_id": "storage",
+              "selected_options": [
+                "sqlite"
+              ]
+            },
+            {
+              "question_id": "extras",
+              "selected_options": [
+                "指标",
+                "追踪"
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "name": "typed answer to the last question",
+    "request": {
+      "session_id": "s",
+      "turn_id": "turn-1",
+      "version": 3,
+      "interaction_id": "call-1",
+      "kind": "clarification",
+      "source_tool": "ask_user",
+      "permission_mode": "ask",
+      "prompt": "先确定几件事",
+      "options": {
+        "prompt": "先确定几件事",
+        "questions": [
+          {
+            "id": "storage",
+            "question": "用哪种存储？",
+            "options": [
+              {
+                "label": "SQLite",
+                "description": "单个文件",
+                "value": "sqlite"
+              },
+              {
+                "label": "JSON",
+                "value": "other"
+              }
+            ]
+          },
+          {
+            "id": "extras",
+            "question": "需要哪些功能？",
+            "options": [
+              "指标",
+              "追踪"
+            ],
+            "multi_select": true,
+            "allow_free_text": false
+          },
+          {
+            "id": "name",
+            "question": "叫什么名字？"
+          }
+        ]
+      }
+    },
+    "answered": [
+      {
+        "question_id": "storage",
+        "selected_options": [
+          "sqlite"
+        ]
+      },
+      {
+        "question_id": "extras",
+        "selected_options": [
+          "指标",
+          "追踪"
+        ]
+      }
+    ],
+    "pending": {
+      "taskId": "conversation-1",
+      "requestId": "turn-1:call-1:3:2",
+      "interactionId": "call-1",
+      "turnId": "turn-1",
+      "version": 3,
+      "kind": "ask_user",
+      "backend": "mutsuki-harness",
+      "payload": {
+        "title": "先确定几件事（3/3）",
+        "sourceTool": "ask_user",
+        "questions": [
+          {
+            "id": "name",
+            "question": "叫什么名字？",
+            "mode": "text",
+            "options": [
+              {
+                "id": "unanswered",
+                "label": "unanswered"
+              }
+            ],
+            "allowOther": true
+          }
+        ]
+      }
+    },
+    "body": "叫什么名字？",
+    "options": null,
+    "acceptsText": true,
+    "actions": [
+      {
+        "approve": true,
+        "text": "yes",
+        "selected": [],
+        "result": {
+          "answers": {
+            "name": {
+              "questionId": "name",
+              "value": "other",
+              "notes": "yes"
+            }
+          },
+          "cancelled": false
+        },
+        "outcome": {
+          "accepted": true,
+          "response": {
+            "answers": [
+              {
+                "question_id": "storage",
+                "selected_options": [
+                  "sqlite"
+                ]
+              },
+              {
+                "question_id": "extras",
+                "selected_options": [
+                  "指标",
+                  "追踪"
+                ]
+              },
+              {
+                "question_id": "name",
+                "selected_options": [],
+                "free_text": "yes"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "approve": true,
+        "text": "  ",
+        "selected": [],
+        "result": {
+          "answers": {
+            "name": {
+              "questionId": "name",
+              "value": "unanswered"
+            }
+          },
+          "cancelled": false
+        },
+        "outcome": {
+          "error": "invalidRequest: 请先回答「叫什么名字？」再提交。"
+        }
+      }
+    ]
+  },
+  {
+    "name": "choices and a typed one",
+    "request": {
+      "session_id": "s",
+      "turn_id": "turn-1",
+      "version": 3,
+      "interaction_id": "call-1",
+      "kind": "clarification",
+      "source_tool": "ask_user",
+      "permission_mode": "ask",
+      "prompt": "选平台",
+      "options": {
+        "questions": [
+          {
+            "id": "os",
+            "question": "选平台",
+            "options": [
+              "Windows",
+              "Linux"
+            ],
+            "multi_select": true
+          }
+        ]
+      }
+    },
+    "answered": [],
+    "pending": {
+      "taskId": "conversation-1",
+      "requestId": "turn-1:call-1:3",
+      "interactionId": "call-1",
+      "turnId": "turn-1",
+      "version": 3,
+      "kind": "ask_user",
+      "backend": "mutsuki-harness",
+      "payload": {
+        "title": "问题",
+        "sourceTool": "ask_user",
+        "questions": [
+          {
+            "id": "os",
+            "question": "选平台",
+            "mode": "multi",
+            "options": [
+              {
+                "id": "option-1",
+                "label": "Windows",
+                "description": ""
+              },
+              {
+                "id": "option-2",
+                "label": "Linux",
+                "description": ""
+              }
+            ],
+            "allowOther": true
+          }
+        ]
+      }
+    },
+    "body": "选平台",
+    "options": [
+      "option-1",
+      "option-2",
+      "other"
+    ],
+    "acceptsText": true,
+    "actions": [
+      {
+        "approve": true,
+        "text": "BSD",
+        "selected": [
+          "option-2",
+          "other"
+        ],
+        "result": {
+          "answers": {
+            "os": {
+              "questionId": "os",
+              "value": [
+                "option-2",
+                "other"
+              ],
+              "notes": "BSD"
+            }
+          },
+          "cancelled": false
+        },
+        "outcome": {
+          "accepted": true,
+          "response": {
+            "answers": [
+              {
+                "question_id": "os",
+                "selected_options": [
+                  "Linux"
+                ],
+                "free_text": "BSD"
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "plan",
+    "request": {
+      "session_id": "s",
+      "turn_id": "turn-1",
+      "version": 3,
+      "interaction_id": "call-1",
+      "kind": "plan_confirm",
+      "source_tool": "submit_plan",
+      "permission_mode": "ask",
+      "prompt": "拆分存储",
+      "options": {
+        "title": "拆分存储",
+        "summary": "先加接口。",
+        "plan": "把读写移到一处。",
+        "steps": [
+          "加接口",
+          {
+            "title": "迁移",
+            "detail": "逐个文件"
+          }
+        ],
+        "risks": [
+          "旧数据"
+        ]
+      }
+    },
+    "answered": [],
+    "pending": {
+      "taskId": "conversation-1",
+      "requestId": "turn-1:call-1:3",
+      "interactionId": "call-1",
+      "turnId": "turn-1",
+      "version": 3,
+      "kind": "plan_approval",
+      "backend": "mutsuki-harness",
+      "payload": {
+        "title": "拆分存储",
+        "sourceTool": "submit_plan",
+        "questions": [
+          {
+            "id": "plan",
+            "mode": "confirm",
+            "question": "先加接口。\n\n把读写移到一处。\n\n步骤\n1. 加接口\n2. 迁移：逐个文件\n\n风险\n- 旧数据"
+          }
+        ]
+      }
+    },
+    "body": "先加接口。\n\n把读写移到一处。\n\n步骤\n1. 加接口\n2. 迁移：逐个文件\n\n风险\n- 旧数据",
+    "options": null,
+    "acceptsText": true,
+    "actions": [
+      {
+        "approve": true,
+        "text": "",
+        "selected": [],
+        "result": {
+          "answers": {
+            "plan": {
+              "questionId": "plan",
+              "value": "yes"
+            }
+          },
+          "cancelled": false
+        },
+        "outcome": {
+          "accepted": true,
+          "response": {
+            "decision": "approved",
+            "approved": true
+          }
+        }
+      },
+      {
+        "approve": true,
+        "text": "先写测试",
+        "selected": [],
+        "result": {
+          "answers": {
+            "plan": {
+              "questionId": "plan",
+              "value": "revision_request",
+              "notes": "先写测试"
+            }
+          },
+          "cancelled": false
+        },
+        "outcome": {
+          "accepted": true,
+          "response": {
+            "decision": "revise",
+            "approved": false,
+            "feedback": "先写测试"
+          }
+        }
+      },
+      {
+        "approve": false,
+        "text": "",
+        "selected": [],
+        "result": {
+          "answers": {
+            "plan": {
+              "questionId": "plan",
+              "value": "no"
+            }
+          },
+          "cancelled": true
+        },
+        "outcome": {
+          "accepted": true,
+          "response": {
+            "decision": "revise",
+            "approved": false,
+            "feedback": ""
+          }
+        }
+      }
+    ]
+  }
+]

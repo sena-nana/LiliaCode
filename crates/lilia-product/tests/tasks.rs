@@ -405,6 +405,60 @@ fn a_task_can_start_once_everything_it_depends_on_is_done() {
 }
 
 #[test]
+fn dependencies_and_a_blocked_reason_are_the_same_after_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = LiliaDataPaths::from_home(home.path());
+    let open = || {
+        let writer = HomeWriter::acquire(&paths, WriterRole::Desktop).unwrap();
+        let store = Arc::new(SqliteProductStore::open(&writer).unwrap());
+        let bench = Bench {
+            service: Arc::new(ProductService::new(store.clone())),
+            store,
+        };
+        (bench, writer)
+    };
+    let (bench, writer) = open();
+    bench
+        .store
+        .upsert_project(&Project::new(project_id("p-1"), "p-1").unwrap())
+        .unwrap();
+    let first = bench.create("first");
+    let waiting = bench.create("waiting");
+    let waiting = bench.change(
+        &waiting,
+        TaskChange::SetDependencies(vec![first.id.clone()]),
+    );
+    let blocked = bench.create("blocked");
+    let blocked = bench.change(
+        &blocked,
+        TaskChange::SetStatus {
+            status: ProductTaskStatus::Blocked,
+            blocked_reason: Some("没有权限".into()),
+        },
+    );
+
+    drop((bench, writer));
+    let (bench, _writer) = open();
+
+    let tasks = bench.service.tasks_in_project(&project_id("p-1")).unwrap();
+    assert_eq!(bench.service.task(&waiting.id).unwrap(), waiting);
+    assert_eq!(bench.service.task(&blocked.id).unwrap(), blocked);
+    assert_eq!(blocked.blocked_reason.as_deref(), Some("没有权限"));
+    let waits = readiness(&waiting, &tasks);
+    assert!(!waits.can_start);
+    assert_eq!(waits.waiting_for, std::slice::from_ref(&first.id));
+    let back = bench.try_change(
+        &first,
+        TaskChange::SetDependencies(vec![waiting.id.clone()]),
+    );
+    assert_eq!(cycle(back).len(), 2);
+
+    bench.change(&first, status(ProductTaskStatus::Done));
+    let tasks = bench.service.tasks_in_project(&project_id("p-1")).unwrap();
+    assert!(readiness(&waiting, &tasks).can_start);
+}
+
+#[test]
 fn a_blocked_reason_exists_only_while_blocked_and_closed_tasks_are_reopened_first() {
     let bench = Bench::new();
     let task = bench.create("Task");

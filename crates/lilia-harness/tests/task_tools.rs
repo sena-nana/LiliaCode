@@ -9,11 +9,13 @@ use lilia_contracts::{
 };
 use lilia_harness::{
     AgentRunResult, AgentRunStatus, ApprovalAnswer, LiliaHarnessOptions, LiliaHarnessRuntime,
-    LiliaMode, LiliaPermissionMode, PendingApproval, PermissionDecisionKind, PermissionRule,
-    PermissionRuleAction, RemoteCommandHandler,
+    LiliaMode, LiliaPermissionMode, LiliaProviderConfig, PendingApproval, PermissionDecisionKind,
+    PermissionRule, PermissionRuleAction, RemoteCommandHandler,
 };
 use lilia_product::{NewTask, ProductCommand, TaskChange, TaskPatch};
-use mutsuki_agent_contracts::{AgentEvent, AgentToolCall, AgentUsage, ModelGenerateRequest};
+use mutsuki_agent_contracts::{
+    AgentEvent, AgentToolCall, AgentUsage, ModelGenerateRequest, ProtocolError, ProtocolErrorClass,
+};
 use serde_json::{Value, json};
 use support::{Reply, ScriptedAdapter, reply, text, tool_call};
 
@@ -31,13 +33,28 @@ fn open(
     workspace: &std::path::Path,
     adapter: &Arc<ScriptedAdapter>,
 ) -> LiliaHarnessRuntime {
+    open_with(
+        home,
+        workspace,
+        adapter.config("scripted", "scripted-model"),
+    )
+}
+
+fn open_with(
+    home: &std::path::Path,
+    workspace: &std::path::Path,
+    provider: LiliaProviderConfig,
+) -> LiliaHarnessRuntime {
     LiliaHarnessRuntime::open_with_options(
         support::writer(home),
         LiliaMode::Code,
         LiliaHarnessOptions {
             workspace_root: Some(workspace.to_path_buf()),
-            providers: vec![adapter.config("scripted", "scripted-model")],
-            default_provider_id: Some("scripted".into()),
+            default_provider_id: Some(match &provider {
+                LiliaProviderConfig::Adapter { descriptor, .. } => descriptor.provider_id.clone(),
+                _ => unreachable!("tests use scripted adapters"),
+            }),
+            providers: vec![provider],
             ..Default::default()
         },
     )
@@ -561,4 +578,71 @@ fn a_call_that_counts_on_the_one_before_shows_its_plain_input() {
     assert_eq!(result.status, AgentRunStatus::Completed);
     assert!(fixture.last_request().contains("does not exist yet"));
     assert_eq!(fixture.stored(), fixture.task);
+}
+
+#[test]
+fn a_finished_run_leaves_the_status_of_its_task() {
+    let fixture = Fixture::new(LiliaPermissionMode::Bypass, |_| {
+        let write = json!({ "path": "made.txt", "content": "x" });
+        vec![
+            tool_call("write", "workspace.write_file", write),
+            text("The task is done."),
+        ]
+    });
+    let start = TaskChange::SetStatus {
+        status: ProductTaskStatus::InProgress,
+        blocked_reason: None,
+    };
+    let id = fixture.task.id.clone();
+    let command = ProductCommand::ChangeTask { id, change: start };
+    let started = execute(&fixture.runtime, command, Some(&fixture.task));
+
+    assert_eq!(fixture.prompt().status, AgentRunStatus::Completed);
+    assert!(fixture.workspace.path().join("made.txt").exists());
+    assert_eq!(fixture.stored(), started);
+
+    fixture.adapter.set_script(|_| {
+        Err(ProtocolError {
+            code: "agent.adapter.http_status".into(),
+            class: ProtocolErrorClass::NonRetryable,
+            message: "refused".into(),
+            retry_after_ms: None,
+        })
+    });
+    let failed = fixture
+        .runtime
+        .run_conversation_prompt(&fixture.conversation, "go");
+    assert!(failed.is_err_and(|error| !error.is_cancelled()));
+    assert_eq!(fixture.stored(), started);
+}
+
+#[test]
+fn a_task_does_not_depend_on_the_model_that_works_on_it() {
+    let mut fixture = Fixture::new(LiliaPermissionMode::Bypass, |_| vec![text("ok")]);
+    fixture.prompt();
+
+    // The provider the conversation used so far is gone.
+    let elsewhere = tempfile::tempdir().unwrap();
+    fixture.runtime = open(elsewhere.path(), elsewhere.path(), &fixture.adapter);
+    let mut replies = vec![
+        tool_call("finish", "task.set_progress", finish(&fixture.task)),
+        text("ok"),
+    ];
+    let other = ScriptedAdapter::with_script(move |_| {
+        if replies.len() > 1 {
+            replies.remove(0)
+        } else {
+            replies[0].clone()
+        }
+    });
+    fixture.runtime = open_with(
+        fixture.home.path(),
+        fixture.workspace.path(),
+        other.config("other", "other-model"),
+    );
+    assert_eq!(fixture.stored(), fixture.task);
+
+    assert_eq!(fixture.prompt().status, AgentRunStatus::Completed);
+    assert!(dump(&other.requests()[0]).contains(fixture.task.id.as_str()));
+    assert_eq!(fixture.stored().status, ProductTaskStatus::Done);
 }
