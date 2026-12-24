@@ -3,9 +3,9 @@ use lilia_contracts::{
     ProductCommandMeta, ProductTask, ProductTaskPriority,
 };
 use lilia_product::{
-    CommandOutcome, NewTask, ProductCommand, ProductService, TaskChange, TaskPatch,
+    CommandError, CommandOutcome, NewTask, ProductCommand, ProductService, TaskChange, TaskPatch,
 };
-use mutsuki_agent_contracts::{AgentError, AgentResult, AgentToolApproval};
+use mutsuki_agent_contracts::{AgentError, AgentResult, PermissionRequest};
 use serde_json::{Value, json};
 
 use crate::TaskScope;
@@ -14,7 +14,7 @@ use crate::scope::{command_error, product_error, task_in_scope};
 use crate::text::shown;
 use crate::view;
 
-/// The approved call. The same call always yields the same key, however often it runs.
+/// A call to be approved. The same call always yields the same key, however often it runs.
 pub(crate) struct Call {
     actor: Actor,
     identity: String,
@@ -23,8 +23,7 @@ pub(crate) struct Call {
 impl Call {
     /// The call id alone would not do: some providers number the calls of every answer from zero.
     /// The turn and the version of the approval tell those apart and survive a resumed turn.
-    pub fn new(approval: &AgentToolApproval) -> AgentResult<Self> {
-        let request = &approval.request;
+    pub fn new(request: &PermissionRequest) -> AgentResult<Self> {
         let session = AgentSessionRef::new(&request.session_id).map_err(product_error)?;
         Ok(Self {
             identity: json!([
@@ -54,8 +53,49 @@ pub(crate) fn run(
     call: &Call,
     input: WriteInput,
 ) -> AgentResult<Value> {
+    let (command, revision) = command(scope, input);
+    let done = match &command {
+        ProductCommand::CreateTask(_) => "created",
+        ProductCommand::ChangeTask { id, .. } => {
+            task_in_scope(service, scope, id)?;
+            "updated"
+        }
+    };
+    match service.execute(&call.meta(revision)?, &command) {
+        Ok(outcome) => Ok(written(&outcome, done)),
+        Err(error) => match error.current_task() {
+            Some(current) => Ok(json!({
+                "result": "stale",
+                "message": "Nothing was written, because the task was changed since you read it. \
+                            `task` is how it is now. Check whether the change still makes sense, \
+                            then call again with its revision.",
+                "task": view::task(&shown(current.clone())),
+            })),
+            None => Err(command_error(error)),
+        },
+    }
+}
+
+/// Refuses what [`run`] would refuse now. `false` if the task was changed since the model read it.
+pub(crate) fn would_apply(
+    service: &ProductService,
+    scope: &TaskScope,
+    call: &Call,
+    input: WriteInput,
+) -> AgentResult<bool> {
+    let (command, revision) = command(scope, input);
+    match service.check(&call.meta(revision)?, &command) {
+        Ok(()) => Ok(true),
+        Err(CommandError::Stale { .. }) => Ok(false),
+        Err(error) => Err(command_error(error)),
+    }
+}
+
+fn command(scope: &TaskScope, input: WriteInput) -> (ProductCommand, Option<ExpectedRevision>) {
     let (id, revision, change) = match input {
-        WriteInput::Create(input) => return create(service, scope, call, input),
+        WriteInput::Create(input) => {
+            return (ProductCommand::CreateTask(new_task(scope, input)), None);
+        }
         WriteInput::Update(input) => (
             input.task_id,
             input.revision,
@@ -72,30 +112,11 @@ pub(crate) fn run(
             },
         ),
     };
-    task_in_scope(service, scope, &id)?;
-    let command = ProductCommand::ChangeTask { id, change };
-    match service.execute(&call.meta(Some(revision))?, &command) {
-        Ok(outcome) => Ok(written(&outcome, "updated")),
-        Err(error) => match error.current_task() {
-            Some(current) => Ok(json!({
-                "result": "stale",
-                "message": "Nothing was written, because the task was changed since you read it. \
-                            `task` is how it is now. Check whether the change still makes sense, \
-                            then call again with its revision.",
-                "task": view::task(&shown(current.clone())),
-            })),
-            None => Err(command_error(error)),
-        },
-    }
+    (ProductCommand::ChangeTask { id, change }, Some(revision))
 }
 
-fn create(
-    service: &ProductService,
-    scope: &TaskScope,
-    call: &Call,
-    input: CreateInput,
-) -> AgentResult<Value> {
-    let new = NewTask {
+fn new_task(scope: &TaskScope, input: CreateInput) -> NewTask {
+    NewTask {
         project_id: scope.project_id.clone(),
         title: input.title,
         description: input.description,
@@ -106,11 +127,7 @@ fn create(
         conversation: input
             .link_conversation
             .then(|| scope.conversation_id.clone()),
-    };
-    let outcome = service
-        .execute(&call.meta(None)?, &ProductCommand::CreateTask(new))
-        .map_err(command_error)?;
-    Ok(written(&outcome, "created"))
+    }
 }
 
 /// The task is as the command left it, also when the command ran before. With a newer revision the

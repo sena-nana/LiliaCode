@@ -228,6 +228,46 @@ fn a_repeated_deletion_succeeds_and_a_rejected_command_does_not_use_up_its_key()
 }
 
 #[test]
+fn a_checked_command_is_judged_like_a_real_one_and_leaves_no_trace() {
+    let bench = Bench::new();
+    let task = bench.create("Task");
+    let chat = bench.conversation("c-1", "p-1");
+    let trace = || {
+        (
+            bench.service.tasks_in_project(&task.project_id).unwrap(),
+            bench.store.get_conversation(&chat.id).unwrap(),
+            bench.events(),
+        )
+    };
+    let before = trace();
+
+    let mut new = NewTask::new(project_id("p-1"), "New");
+    new.conversation = Some(chat.id.clone());
+    new.depends_on = vec![task.id.clone()];
+    let create = ProductCommand::CreateTask(new);
+    let created = meta("create", None);
+    let deleted = meta("delete", Some(task.revision.into()));
+    let delete = change_of(&task, TaskChange::Delete);
+    for (meta, command) in [(&created, &create), (&deleted, &delete)] {
+        bench.service.check(meta, command).unwrap();
+        assert_eq!(trace(), before);
+    }
+    let itself = change_of(&task, TaskChange::SetDependencies(vec![task.id.clone()]));
+    assert_eq!(
+        bench.service.check(&deleted, &itself).unwrap_err(),
+        bench.service.execute(&deleted, &itself).unwrap_err()
+    );
+    let mut anonymous = created.clone();
+    anonymous.actor = None;
+    assert!(bench.service.check(&anonymous, &create).is_err());
+
+    // The key is still free, and the next event has the next number.
+    let done = bench.service.execute(&created, &create).unwrap();
+    assert!(!done.duplicate);
+    assert_eq!(done.events[0].sequence.get(), before.2 as u64 + 1);
+}
+
+#[test]
 fn a_failure_after_the_change_leaves_no_trace() {
     let bench = Bench::new();
     let task = bench.create("Stays");

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use lilia_contracts::{
     Actor, AgentSessionBinding, AgentSessionRef, BindingId, ConversationId, IdempotencyKey,
     ProductCommandMeta, ProductConversation, ProductRevision, ProductTask, ProductTaskStatus,
-    Project, ProjectId, TaskId,
+    Project, ProjectArchiveState, ProjectId, TaskId,
 };
 use lilia_plugin_project::{
     ApprovalChange, ApprovalDescription, TaskScope, TaskTools, WRITE_TOOLS, current_task_context,
@@ -723,55 +723,106 @@ fn an_approval_shows_what_would_change() {
 #[test]
 fn a_call_that_must_fail_gets_no_approval_card() {
     let bench = Bench::new();
-    let open = bench.create("p-1", "Open", &["a"]);
-    let set_status = |task: &ProductTask, status| {
-        bench.change(
-            task,
-            TaskChange::SetStatus {
-                status,
-                blocked_reason: None,
-            },
-        )
+    let create = |title| bench.create("p-1", title, &["a"]);
+    let on = |task: &ProductTask| TaskChange::SetDependencies(vec![task.id.clone()]);
+    let set_done = TaskChange::SetStatus {
+        status: ProductTaskStatus::Done,
+        blocked_reason: None,
     };
-    let done = set_status(
-        &bench.create("p-1", "Done", &["a"]),
-        ProductTaskStatus::Done,
-    );
-    let archived = bench.change(
-        &bench.create("p-1", "Archived", &["a"]),
-        TaskChange::SetArchived(true),
-    );
+    let done = bench.change(&create("Done"), set_done);
+    let archived = bench.change(&create("Archived"), TaskChange::SetArchived(true));
+    let open = create("Open");
+    let last = bench.change(&create("Last"), on(&open));
+    let foreign = bench.create("p-2", "Foreign", &[]);
+    let chat = ConversationId::new("c-1").unwrap();
+    bench.change(&last, TaskChange::LinkConversation(chat));
     let id = |task: &ProductTask| task.completion_criteria[0].id.clone();
-
-    for (task, fields) in [
-        (&done, json!({ "status": "cancelled" })),
-        (&done, json!({ "check": [id(&done)], "status": "blocked" })),
-        (
-            &open,
-            json!({ "check": [id(&open)], "uncheck": [id(&open)] }),
-        ),
-        (&open, json!({ "status": "done", "blocked_reason": "why" })),
-        (
-            &open,
-            json!({ "check": [id(&open)], "blocked_reason": "why" }),
-        ),
-        (&archived, json!({ "status": "done" })),
-    ] {
+    let of = |task: &ProductTask, fields: Value| {
         let mut input = json!({ "task_id": task.id, "revision": task.revision });
         input
             .as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        let asked = request("task.set_progress", "call", input.clone());
+        input
+    };
+    let progress = |task, fields| ("task.set_progress", of(task, fields));
+    let depend = |on: Value| {
+        let fields = json!({ "action": "set_dependencies", "depends_on": on });
+        ("task.update", of(&open, fields))
+    };
+    let new = |fields| ("task.create", fields);
+    let both = [id(&open)];
+    let refused = |(tool, input): (&str, Value), code: &str| {
+        let events = bench.events();
+        let asked = request(tool, "call", input.clone());
         let card = describe_approval(&bench.tools, &asked.approval.unwrap().request, &input);
-        assert_eq!(
-            card.unwrap_err().code,
-            bench.refusal("task.set_progress", input),
-            "{fields}"
-        );
+        let error = card.unwrap_err();
+        assert_eq!(error.code, code, "{input}");
+        assert_eq!(error, bench.call(tool, "call", input).unwrap_err());
+        assert_eq!(bench.events(), events);
+    };
+
+    let (invalid, state) = ("agent.invalid_input", "task.invalid_state");
+    let missing = "agent.not_found";
+    for (call, code) in [
+        (progress(&done, json!({ "status": "cancelled" })), state),
+        (
+            progress(&done, json!({ "check": [id(&done)], "status": "blocked" })),
+            state,
+        ),
+        (progress(&archived, json!({ "status": "done" })), state),
+        (
+            progress(&open, json!({ "check": both, "uncheck": both })),
+            invalid,
+        ),
+        (
+            progress(&open, json!({ "status": "done", "blocked_reason": "why" })),
+            invalid,
+        ),
+        (
+            progress(&open, json!({ "check": both, "blocked_reason": "why" })),
+            invalid,
+        ),
+        (progress(&open, json!({ "check": ["missing"] })), missing),
+        (depend(json!([last.id])), "task.dependency_cycle"),
+        (depend(json!([open.id])), invalid),
+        (depend(json!([foreign.id])), invalid),
+        (depend(json!(["missing"])), missing),
+        (
+            (
+                "task.update",
+                of(&open, json!({ "action": "link_conversation" })),
+            ),
+            state,
+        ),
+        (
+            new(json!({ "title": "New", "link_conversation": true })),
+            state,
+        ),
+        (
+            new(json!({ "title": "New", "depends_on": [foreign.id] })),
+            invalid,
+        ),
+    ] {
+        refused(call, code);
     }
-    let reopen = json!({ "task_id": done.id, "revision": done.revision, "status": "todo" });
+    let reopen = of(&done, json!({ "status": "todo" }));
     assert_eq!(bench.describe("task.set_progress", reopen).changes.len(), 1);
+
+    let mut project = bench.store.get_project(&project("p-1")).unwrap();
+    project.archive = ProjectArchiveState::Archived;
+    bench.store.upsert_project(&project).unwrap();
+    refused(new(json!({ "title": "New" })), state);
+}
+
+/// A resumed turn asks about it again.
+#[test]
+fn a_call_that_already_ran_is_not_described_as_still_to_do() {
+    let bench = Bench::new();
+    let task = bench.create("p-1", "Task", &[]);
+    let input = rename_input(&task, "Renamed");
+    bench.call("task.update", "call", input.clone()).unwrap();
+    assert!(bench.describe("task.update", input).changes.is_empty());
 }
 
 #[test]

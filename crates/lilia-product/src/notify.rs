@@ -142,6 +142,8 @@ mod tests {
         meta.actor = Some(Actor::User);
         let create = ProductCommand::CreateTask(NewTask::new(project.id.clone(), "Task"));
 
+        service.check(&meta, &create).unwrap();
+        assert_eq!(unseen(), None);
         service.execute(&meta, &create).unwrap();
         assert_eq!(unseen(), Some(service.cursor().unwrap()));
         assert!(service.execute(&meta, &create).unwrap().duplicate);

@@ -53,7 +53,7 @@ pub(crate) struct GetInput {
     pub criteria_offset: usize,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateInput {
     pub title: String,
@@ -69,14 +69,14 @@ pub(crate) struct CreateInput {
     pub link_conversation: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct UpdateInput {
     pub task_id: TaskId,
     pub revision: ExpectedRevision,
     pub action: UpdateAction,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum UpdateAction {
     Edit {
@@ -102,7 +102,7 @@ pub(crate) enum UpdateAction {
     LinkConversation {},
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProgressInput {
     pub task_id: TaskId,
@@ -116,6 +116,7 @@ pub(crate) struct ProgressInput {
     pub blocked_reason: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) enum WriteInput {
     Create(CreateInput),
     Update(UpdateInput),

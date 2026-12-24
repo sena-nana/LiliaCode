@@ -292,7 +292,7 @@ pub fn execute_tool_request(
         LIST => view::list(&tools.service, &scope()?, &input::parse(&request.input)?),
         GET => view::get(&tools.service, &scope()?, &input::parse(&request.input)?),
         name if WRITE_TOOLS.contains(&name) => {
-            let call = write::Call::new(approved(request)?)?;
+            let call = write::Call::new(&approved(request)?.request)?;
             let input = WriteInput::parse(name, &request.input)?;
             write::run(&tools.service, &scope()?, &call, input)
         }

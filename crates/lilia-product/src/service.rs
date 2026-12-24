@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -62,27 +63,28 @@ impl ProductService {
     /// actor and command returns the first result again, with another one it is an error. A key is
     /// remembered for the next 4096 successful commands; after that it counts as unused.
     pub fn execute(&self, meta: &ProductCommandMeta, command: &ProductCommand) -> CommandResult {
-        let actor = meta
-            .actor
-            .as_ref()
-            .ok_or_else(|| ProductError::InvalidInput {
-                field: "actor".into(),
-                message: "the host must say who gives the command".into(),
-            })?;
-        let context = Context {
-            actor,
-            now: unix_ms(),
-        };
-        let request = serde_json::to_value((actor, command)).map_err(unusable)?;
-        let outcome = self
-            .store
-            .transact(|tx| run(tx, meta, command, &context, request))?;
+        let outcome = self.store.transact(|tx| run(tx, meta, command))?;
         if let Some(last) = outcome.events.last()
             && !outcome.duplicate
         {
             self.subscribers.announce(last.sequence);
         }
         Ok(outcome)
+    }
+
+    /// Whether [`Self::execute`] would succeed now. The command runs for real and is then undone, so
+    /// every rule counts, and nothing is stored or announced. Must not be called inside `transact`:
+    /// it waits for the same lock.
+    pub fn check(
+        &self,
+        meta: &ProductCommandMeta,
+        command: &ProductCommand,
+    ) -> Result<(), CommandError> {
+        let Err(Undone(result)) = self.store.transact(|tx| {
+            // Only a failure makes the store undo what was written.
+            Err::<Infallible, _>(Undone(run(tx, meta, command)))
+        });
+        result.map(drop)
     }
 
     /// The events after `cursor`, oldest first. The numbers may have gaps. Continue from the last
@@ -152,13 +154,27 @@ impl ProductService {
     }
 }
 
-fn run(
-    tx: &ProductTx<'_>,
-    meta: &ProductCommandMeta,
-    command: &ProductCommand,
-    context: &Context<'_>,
-    request: Value,
-) -> CommandResult {
+struct Undone(CommandResult);
+
+impl From<ProductError> for Undone {
+    fn from(error: ProductError) -> Self {
+        Self(Err(error.into()))
+    }
+}
+
+fn run(tx: &ProductTx<'_>, meta: &ProductCommandMeta, command: &ProductCommand) -> CommandResult {
+    let actor = meta
+        .actor
+        .as_ref()
+        .ok_or_else(|| ProductError::InvalidInput {
+            field: "actor".into(),
+            message: "the host must say who gives the command".into(),
+        })?;
+    let context = &Context {
+        actor,
+        now: unix_ms(),
+    };
+    let request = serde_json::to_value((actor, command)).map_err(unusable)?;
     if let Some(stored) = tx.command_result(&meta.idempotency_key)? {
         let stored: StoredResult = serde_json::from_str(&stored).map_err(unusable)?;
         if stored.request != request {

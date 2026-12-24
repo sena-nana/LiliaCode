@@ -1,10 +1,10 @@
 //! What a person reads before deciding about a write.
 
 use lilia_contracts::{
-    CompletionCriterion, ProductTask, ProductTaskPriority, ProductTaskStatus, TaskId,
+    CompletionCriterion, ExpectedRevision, ProductTask, ProductTaskPriority, ProductTaskStatus,
+    TaskId,
 };
-use lilia_product::allowed_statuses;
-use mutsuki_agent_contracts::{AgentError, AgentResult, PermissionRequest};
+use mutsuki_agent_contracts::{AgentResult, PermissionRequest};
 use serde_json::Value;
 
 use crate::input::{CreateInput, ProgressInput, UpdateAction, WriteInput};
@@ -12,7 +12,7 @@ use crate::scope::{product_error, resolve, task_in_scope};
 use crate::text::line;
 use crate::tools::{TaskTools, WRITE_TOOLS};
 use crate::view::checked;
-use crate::write::criterion;
+use crate::write::{Call, criterion, would_apply};
 
 /// Longer than anything the tools accept, so only an old value is ever cut.
 const MAX_SHOWN: usize = 8_000;
@@ -89,7 +89,7 @@ impl ApprovalDescription {
 }
 
 /// Describes the call behind `request`, whose arguments are `input`, against the task as it is now.
-/// `None` for a tool of another plugin. A call that cannot be described would fail if approved.
+/// `None` for a tool of another plugin. A call that would fail now is refused with the same error.
 pub fn describe_approval(
     tools: &TaskTools,
     request: &PermissionRequest,
@@ -100,6 +100,12 @@ pub fn describe_approval(
     }
     let input = WriteInput::parse(&request.tool, input)?;
     let scope = resolve(&tools.scopes, Some(&request.session_id))?;
+    let call = Call::new(request)?;
+    let would_apply = || would_apply(&tools.service, &scope, &call, input.clone());
+    // A call that already ran would succeed again, so its revision is compared as well.
+    let is_current = |task: &ProductTask, revision: ExpectedRevision| -> AgentResult<bool> {
+        Ok(would_apply()? && revision.matches(task.revision))
+    };
     let siblings = || {
         tools
             .service
@@ -109,6 +115,7 @@ pub fn describe_approval(
     let read_task = |id: &TaskId| task_in_scope(&tools.service, &scope, id);
     let description = match &input {
         WriteInput::Create(input) => {
+            would_apply()?;
             let project = tools.service.project(&scope.project_id);
             let project = line(&project.map_err(product_error)?.name);
             create(input, &project, &siblings()?)
@@ -116,8 +123,7 @@ pub fn describe_approval(
         WriteInput::Update(input) => {
             let task = read_task(&input.task_id)?;
             let mut description = ApprovalDescription::new(update_title(&task, &input.action));
-            if input.revision.matches(task.revision) {
-                not_archived(&task)?;
+            if is_current(&task, input.revision)? {
                 update(&mut description, &task, &input.action, &siblings()?)?;
             } else {
                 description.note = Some(OUTDATED.into());
@@ -127,8 +133,7 @@ pub fn describe_approval(
         WriteInput::Progress(input) => {
             let task = read_task(&input.task_id)?;
             let mut description = ApprovalDescription::new(progress_title(&task, input));
-            if input.revision.matches(task.revision) {
-                not_archived(&task)?;
+            if is_current(&task, input.revision)? {
                 progress(&mut description, &task, input)?;
             } else {
                 description.note = Some(OUTDATED.into());
@@ -137,17 +142,6 @@ pub fn describe_approval(
         }
     };
     Ok(Some(description))
-}
-
-fn not_archived(task: &ProductTask) -> AgentResult<()> {
-    if task.archived {
-        return Err(would_fail("an archived task must be restored first"));
-    }
-    Ok(())
-}
-
-fn would_fail(message: &str) -> AgentError {
-    AgentError::new("task.invalid_state", message)
 }
 
 fn create(input: &CreateInput, project: &str, siblings: &[ProductTask]) -> ApprovalDescription {
@@ -269,11 +263,6 @@ fn progress(
         }
     }
     if let Some(status) = input.status {
-        if status != task.status && !allowed_statuses(task.status).contains(&status) {
-            return Err(would_fail(
-                "a finished or cancelled task must be reopened first",
-            ));
-        }
         description.set(
             "状态",
             Some(status_name(task.status).into()),
