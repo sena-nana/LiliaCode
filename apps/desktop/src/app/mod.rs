@@ -20,7 +20,7 @@ use lilia_harness::{
     AgentMessage, ConversationId, HarnessError, LiliaHarnessRuntime, LiliaMode,
     LiliaTrajectoryView, RemoteBridgeServer, SubagentNode,
 };
-use lilia_product::TaskChange;
+use lilia_product::{MilestoneChange, TaskChange};
 use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
@@ -1377,6 +1377,10 @@ impl LiliaDesktopApp {
             }
             PendingConfirmAction::DeleteTask { task_id, .. } => {
                 self.change_task_by_id(window_id, cx, &task_id, TaskChange::Delete)?;
+            }
+            PendingConfirmAction::DeleteMilestone { milestone_id, .. } => {
+                let change = MilestoneChange::Delete;
+                self.change_milestone(window_id, cx, None, &milestone_id, change)?;
             }
             PendingConfirmAction::ArchiveTask { task_id, .. } => {
                 self.change_task_by_id(window_id, cx, &task_id, TaskChange::SetArchived(true))?;
@@ -2972,6 +2976,11 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("删除任务"),
             message.clone(),
             String::from("删除任务"),
+        ),
+        PendingConfirmAction::DeleteMilestone { message, .. } => (
+            String::from("删除里程碑"),
+            message.clone(),
+            String::from("删除里程碑"),
         ),
         PendingConfirmAction::ArchiveTask { message, .. } => (
             String::from("归档任务"),

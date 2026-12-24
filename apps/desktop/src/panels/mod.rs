@@ -15,7 +15,10 @@ pub use conversation::{build_center_stage, build_timeline_row};
 pub use diff_view::build_diff_view;
 pub use files_view::build_files_view;
 pub use left_rail::{build_left_rail, build_settings_sidebar};
-pub use project_page::{build_new_task_dialog, build_project_page, build_start_early_dialog};
+pub use project_page::{
+    build_complete_early_dialog, build_new_milestone_dialog, build_new_task_dialog,
+    build_project_page, build_start_early_dialog,
+};
 pub use right_rail::build_dock_tool_pane;
 pub use settings::build_settings_view;
 pub use status_bar::build_composer_footer_bar;

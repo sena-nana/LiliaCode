@@ -1,15 +1,16 @@
 //! Tasks as the model reads them. Everything is bounded, and what was left out is said.
 
-use lilia_contracts::{ProductConversation, ProductTask};
-use lilia_product::{ProductService, readiness};
+use lilia_contracts::{ProductConversation, ProductMilestone, ProductTask};
+use lilia_product::{MilestoneProgress, ProductService, milestone_progress, readiness};
 use mutsuki_agent_contracts::{AgentError, AgentResult};
 use serde_json::{Map, Value, json};
 
 use crate::TaskScope;
 use crate::input::{
     GetInput, ListInput, MAX_CRITERION, MAX_DESCRIPTION, MAX_REASON, MAX_TAG, MAX_TAGS, MAX_TITLE,
+    MilestonesInput,
 };
-use crate::scope::{product_error, task_in_scope};
+use crate::scope::{milestone, milestones_in_scope, product_error, task_in_scope};
 use crate::text::line;
 
 const DEFAULT_PAGE: usize = 20;
@@ -34,6 +35,9 @@ pub(crate) fn list(
             "limit must be between 1 and {MAX_PAGE}"
         )));
     }
+    if let Some(id) = &input.milestone_id {
+        milestone(&milestones_in_scope(service, scope)?, id)?;
+    }
     let all = service
         .tasks_in_project(&scope.project_id)
         .map_err(product_error)?;
@@ -45,6 +49,7 @@ pub(crate) fn list(
         .iter()
         .filter(|task| input.include_archived || !task.archived)
         .filter(|task| input.status.is_none_or(|status| task.status == status))
+        .filter(|task| input.milestone_id.is_none() || task.milestone_id == input.milestone_id)
         .collect();
     let tasks: Vec<Value> = matching
         .iter()
@@ -58,6 +63,7 @@ pub(crate) fn list(
                 "status": task.status,
                 "priority": task.priority,
                 "archived": task.archived,
+                "milestone_id": task.milestone_id,
                 "criteria_checked": checked(task),
                 "criteria_total": task.completion_criteria.len(),
                 "can_start": readiness.can_start,
@@ -111,6 +117,15 @@ pub(crate) fn get(
             "status": known.map(|other| other.status),
         })
     });
+    if let Some(id) = &task.milestone_id {
+        let milestones = milestones_in_scope(service, scope)?;
+        let known = milestones.iter().find(|milestone| &milestone.id == id);
+        result["milestone"] = json!({
+            "id": id,
+            "title": known.map(|milestone| cut(&milestone.title, MAX_NAME)),
+            "status": known.map(|milestone| milestone.status),
+        });
+    }
     result["waiting_for"] = limited(&readiness.waiting_for, |id| json!(id));
     result["conversations"] = limited(&conversations, |other: &ProductConversation| {
         json!({
@@ -121,6 +136,67 @@ pub(crate) fn get(
         })
     });
     Ok(result)
+}
+
+/// One milestone in full, or all of them without their descriptions.
+pub(crate) fn milestones(
+    service: &ProductService,
+    scope: &TaskScope,
+    input: &MilestonesInput,
+) -> AgentResult<Value> {
+    let milestones = milestones_in_scope(service, scope)?;
+    let tasks = service
+        .tasks_in_project(&scope.project_id)
+        .map_err(product_error)?;
+    let progress = |milestone: &ProductMilestone| milestone_progress(&milestone.id, &tasks);
+    if let Some(id) = &input.milestone_id {
+        let milestone = milestone(&milestones, id)?;
+        let mut fields = milestone_fields(milestone, MAX_TITLE, &progress(milestone));
+        let mut set = |name: &str, value: Value| {
+            fields.insert(name.into(), value);
+        };
+        set_description(
+            &mut set,
+            milestone.description.as_deref().unwrap_or_default(),
+            input.description_offset,
+        );
+        return Ok(json!({ "milestone": fields }));
+    }
+    let shown: Vec<_> = milestones
+        .iter()
+        .skip(input.offset)
+        .take(MAX_PAGE)
+        .map(|milestone| milestone_fields(milestone, MAX_NAME, &progress(milestone)))
+        .collect();
+    let end = input.offset.saturating_add(shown.len());
+    let more = end < milestones.len() && !shown.is_empty();
+    let mut result = json!({ "milestones": shown, "total": milestones.len() });
+    if more {
+        result["next_offset"] = json!(end);
+    }
+    Ok(result)
+}
+
+fn milestone_fields(
+    milestone: &ProductMilestone,
+    max_title: usize,
+    progress: &MilestoneProgress,
+) -> Map<String, Value> {
+    let fields = json!({
+        "id": milestone.id,
+        "title": cut(&milestone.title, max_title),
+        "status": milestone.status,
+        "start_date": milestone.start_date,
+        "due_date": milestone.due_date,
+        "tasks_done": progress.counts.map(|counts| counts.done),
+        "tasks_total": progress.counts.map(|counts| counts.total),
+        "tasks_blocked": progress.blocked.len(),
+        "tasks_waiting": progress.waiting.len(),
+    });
+    match fields {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
+    }
 }
 
 /// What a write leaves behind, enough for the next one.
@@ -164,19 +240,11 @@ fn full_task(task: &ProductTask, description_offset: usize, criteria_offset: usi
         limited_to(&task.tags, MAX_TAGS, |tag| json!(cut(tag, MAX_TAG))),
     );
 
-    let description = task.description.as_deref().unwrap_or_default();
-    let shown: String = description
-        .chars()
-        .skip(description_offset)
-        .take(MAX_DESCRIPTION)
-        .collect();
-    let length = description.chars().count();
-    let end = description_offset.saturating_add(shown.chars().count());
-    set("description", json!(shown));
-    if end < length && end > description_offset {
-        set("description_length", json!(length));
-        set("next_description_offset", json!(end));
-    }
+    set_description(
+        &mut set,
+        task.description.as_deref().unwrap_or_default(),
+        description_offset,
+    );
 
     let mut length = 0;
     let criteria: Vec<Value> = task
@@ -206,6 +274,21 @@ fn full_task(task: &ProductTask, description_offset: usize, criteria_offset: usi
         set("next_criteria_offset", json!(end));
     }
     Value::Object(fields)
+}
+
+fn set_description(set: &mut impl FnMut(&str, Value), description: &str, offset: usize) {
+    let shown: String = description
+        .chars()
+        .skip(offset)
+        .take(MAX_DESCRIPTION)
+        .collect();
+    let length = description.chars().count();
+    let end = offset.saturating_add(shown.chars().count());
+    set("description", json!(shown));
+    if end < length && end > offset {
+        set("description_length", json!(length));
+        set("next_description_offset", json!(end));
+    }
 }
 
 pub(crate) fn checked(task: &ProductTask) -> usize {

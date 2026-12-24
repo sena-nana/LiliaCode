@@ -360,8 +360,9 @@ fn task_card(row: &ApprovalRow, task: TaskCard) -> impl IntoView {
         title,
         note,
         changes,
-        is_outdated,
+        outdated,
     } = task.shown;
+    let is_outdated = outdated.is_some();
     let changes: Vec<_> = changes
         .iter()
         .map(|change| match change {

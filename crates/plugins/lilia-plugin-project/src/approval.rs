@@ -1,14 +1,14 @@
 //! What a person reads before deciding about a write.
 
 use lilia_contracts::{
-    CompletionCriterion, ExpectedRevision, ProductTask, ProductTaskPriority, ProductTaskStatus,
-    TaskId,
+    CompletionCriterion, ExpectedRevision, MilestoneId, ProductMilestone, ProductTask,
+    ProductTaskPriority, ProductTaskStatus, TaskId,
 };
 use mutsuki_agent_contracts::{AgentResult, PermissionRequest};
 use serde_json::Value;
 
 use crate::input::{CreateInput, ProgressInput, UpdateAction, WriteInput};
-use crate::scope::{product_error, resolve, task_in_scope};
+use crate::scope::{milestones_in_scope, open_milestone, product_error, resolve, task_in_scope};
 use crate::text::line;
 use crate::tools::{TaskTools, WRITE_TOOLS};
 use crate::view::checked;
@@ -16,7 +16,7 @@ use crate::write::{Call, criterion, unknown_revision, would_apply};
 
 /// Longer than anything the tools accept, so only an old value is ever cut.
 const MAX_SHOWN: usize = 8_000;
-const OUTDATED: &str = "任务刚刚有了新的修改，批准后也不会写入。";
+const MILESTONE: &str = "里程碑";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalDescription {
@@ -24,8 +24,39 @@ pub struct ApprovalDescription {
     pub title: String,
     pub note: Option<String>,
     pub changes: Vec<ApprovalChange>,
-    /// The task was changed after the model read it, so the call would not write anything.
-    pub is_outdated: bool,
+    /// The call would not write anything any more.
+    pub outdated: Option<Outdated>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outdated {
+    /// The task was changed after the model read it.
+    Task,
+    /// The milestone it is for is gone or takes no more tasks.
+    Milestone,
+}
+
+impl Outdated {
+    fn note(self) -> &'static str {
+        match self {
+            Self::Task => "任务刚刚有了新的修改，批准后也不会写入。",
+            Self::Milestone => "里程碑已删除或已结束，批准后也不会写入。",
+        }
+    }
+
+    /// What the model gets to hear.
+    pub fn refusal(self) -> &'static str {
+        match self {
+            Self::Task => {
+                "the task was changed since you read it, so nothing was written; read it with \
+                 task.get and check whether the change still makes sense"
+            }
+            Self::Milestone => {
+                "the project has no such open milestone: it was deleted, completed or cancelled, \
+                 so nothing was written; see task.milestones"
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,14 +77,14 @@ impl ApprovalDescription {
             title,
             note: None,
             changes: Vec::new(),
-            is_outdated: false,
+            outdated: None,
         }
     }
 
-    fn outdated(self) -> Self {
+    fn outdated(self, by: Outdated) -> Self {
         Self {
-            note: Some(OUTDATED.into()),
-            is_outdated: true,
+            note: Some(by.note().into()),
+            outdated: Some(by),
             ..self
         }
     }
@@ -151,6 +182,7 @@ pub fn describe_approval(
             .tasks_in_project(&scope.project_id)
             .map_err(product_error)
     };
+    let milestones = || milestones_in_scope(&tools.service, &scope);
     let read_task = |id: &TaskId| task_in_scope(&tools.service, &scope, id);
     let description = match &input {
         WriteInput::Create(input) => {
@@ -161,15 +193,30 @@ pub fn describe_approval(
             } else {
                 siblings()?
             };
-            create(input, &project, &siblings)
+            let milestones = match input.milestone_id {
+                Some(_) => milestones()?,
+                None => Vec::new(),
+            };
+            let description =
+                ApprovalDescription::new(format!("在项目“{project}”中新建任务“{}”？", input.title));
+            let target = input.milestone_id.as_ref();
+            match target.map(|id| open_milestone(&milestones, id)) {
+                Some(None) => description.outdated(Outdated::Milestone),
+                target => create(description, input, &siblings, target.flatten()),
+            }
         }
         WriteInput::Update(input) => {
             let task = read_task(&input.task_id)?;
             let mut description = ApprovalDescription::new(update_title(&task, &input.action));
             if is_current(input.revision, &task)? {
-                update(&mut description, &task, &input.action, &siblings()?)?;
+                if let UpdateAction::SetMilestone { milestone_id } = &input.action {
+                    description =
+                        set_milestone(description, &task, milestone_id.as_ref(), &milestones()?);
+                } else {
+                    update(&mut description, &task, &input.action, &siblings()?)?;
+                }
             } else {
-                description = description.outdated();
+                description = description.outdated(Outdated::Task);
             }
             description
         }
@@ -179,7 +226,7 @@ pub fn describe_approval(
             if is_current(input.revision, &task)? {
                 progress(&mut description, &task, input)?;
             } else {
-                description = description.outdated();
+                description = description.outdated(Outdated::Task);
             }
             description
         }
@@ -196,9 +243,13 @@ fn is_current(given: ExpectedRevision, task: &ProductTask) -> AgentResult<bool> 
     Ok(given.matches(task.revision))
 }
 
-fn create(input: &CreateInput, project: &str, siblings: &[ProductTask]) -> ApprovalDescription {
-    let mut description =
-        ApprovalDescription::new(format!("在项目“{project}”中新建任务“{}”？", input.title));
+fn create(
+    mut description: ApprovalDescription,
+    input: &CreateInput,
+    siblings: &[ProductTask],
+    milestone: Option<&ProductMilestone>,
+) -> ApprovalDescription {
+    description.set(MILESTONE, None, milestone.map(milestone_name));
     description.set("说明", None, input.description.clone());
     if let Some(priority) = input.priority {
         description.set("优先级", None, Some(priority_name(priority).into()));
@@ -219,6 +270,7 @@ fn update_title(task: &ProductTask, action: &UpdateAction) -> String {
     match action {
         UpdateAction::Edit { .. } => format!("修改任务“{title}”？"),
         UpdateAction::SetDependencies { .. } => format!("修改任务“{title}”的依赖？"),
+        UpdateAction::SetMilestone { .. } => format!("修改任务“{title}”的里程碑？"),
         UpdateAction::AddCriterion { .. } => format!("为任务“{title}”添加完成条件？"),
         UpdateAction::EditCriterion { .. } => format!("修改任务“{title}”的完成条件？"),
         UpdateAction::RemoveCriterion { .. } => format!("移除任务“{title}”的完成条件？"),
@@ -275,9 +327,35 @@ fn update(
             let old = criterion(task, criterion_id)?;
             description.set("完成条件", Some(old.text.clone()), None);
         }
-        UpdateAction::LinkConversation {} => {}
+        UpdateAction::SetMilestone { .. } | UpdateAction::LinkConversation {} => {}
     }
     Ok(())
+}
+
+fn set_milestone(
+    mut description: ApprovalDescription,
+    task: &ProductTask,
+    target: Option<&MilestoneId>,
+    milestones: &[ProductMilestone],
+) -> ApprovalDescription {
+    if task.milestone_id.as_ref() == target {
+        return description;
+    }
+    let after = target.map(|id| open_milestone(milestones, id));
+    if after == Some(None) {
+        return description.outdated(Outdated::Milestone);
+    }
+    let before = task.milestone_id.as_ref().map(|id| {
+        let known = milestones.iter().find(|milestone| &milestone.id == id);
+        known.map_or_else(|| "无法读取的里程碑".into(), milestone_name)
+    });
+    // Two milestones can have the same name.
+    description.changes.push(ApprovalChange::Set {
+        label: MILESTONE,
+        before,
+        after: after.flatten().map(milestone_name),
+    });
+    description
 }
 
 fn progress_title(task: &ProductTask, input: &ProgressInput) -> String {
@@ -379,6 +457,10 @@ fn task_names(ids: &[TaskId], siblings: &[ProductTask]) -> Option<String> {
         })
         .collect();
     (!names.is_empty()).then(|| names.join("、"))
+}
+
+fn milestone_name(milestone: &ProductMilestone) -> String {
+    format!("“{}”", shortened(&milestone.title))
 }
 
 fn shortened(text: &str) -> String {

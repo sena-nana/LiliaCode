@@ -1,24 +1,27 @@
-//! The tasks of the projects: loading, live updates and the user's changes.
+//! The tasks and milestones of the projects: loading, live updates and the user's changes.
+
+mod milestones;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lilia_contracts::{
-    Actor, ConversationId, IdempotencyKey, ProductCommandMeta, ProductEntityKind, ProductError,
-    ProductEventSequence, ProductResult, ProductRevision, ProductTask, ProductTaskStatus,
-    ProjectId, TaskId,
+    Actor, ConversationId, IdempotencyKey, MilestoneId, ProductCommandMeta, ProductEntityKind,
+    ProductError, ProductEventSequence, ProductResult, ProductRevision, ProductTask,
+    ProductTaskStatus, ProjectId, TaskId,
 };
 use lilia_harness::{HarnessError, LiliaHarnessRuntime};
 use lilia_product::{
-    CommandError, CommandOutcome, NewTask, ProductCommand, ProductService, TaskChange, TaskPatch,
-    readiness,
+    CommandError, CommandOutcome, CommandValue, NewTask, ProductCommand, ProductService,
+    TaskChange, TaskPatch, readiness,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
+use self::milestones::{settle_milestones, show_loaded_milestones};
 use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use super::workbench::apply_project_defaults;
 use super::{DesktopError, LiliaDesktopApp};
@@ -27,10 +30,10 @@ use crate::messages::{
     TaskChangeResult, TasksLoaded,
 };
 use crate::store::{
-    ComposerStoreStoreFields, ConversationStoreStoreFields, NewTaskDraft, NewTaskDraftStoreFields,
-    ProjectPageStoreStoreFields, ShellStoreStoreFields, TaskField, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, archive_message, delete_message, edit_draft,
-    task_untracked,
+    ComposerStoreStoreFields, ConversationStoreStoreFields, MilestoneField, NewTaskDraft,
+    NewTaskDraftStoreFields, ProjectPageStoreStoreFields, ProjectPageView, ShellStoreStoreFields,
+    TaskField, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, archive_message,
+    delete_message, edit_draft, task_untracked,
 };
 
 const GONE: &str = "任务已不存在";
@@ -52,6 +55,7 @@ pub(super) struct ProjectPage {
     following: bool,
     /// The last text sent for each field, until its result is shown.
     saving: HashMap<(WindowId, String, TaskField), (u64, String)>,
+    saving_milestones: HashMap<(WindowId, String, MilestoneField), (u64, String)>,
     saves: u64,
     /// Changes of each window whose results are not shown yet.
     running: HashMap<WindowId, usize>,
@@ -72,6 +76,8 @@ enum Edit {
     RemoveTag(String),
     AddDependency(TaskId),
     RemoveDependency(TaskId),
+    JoinMilestone(MilestoneId),
+    LeaveMilestone(MilestoneId),
 }
 
 impl Edit {
@@ -95,6 +101,14 @@ impl Edit {
             Self::AddTag(tag) if !tags.contains(tag) => tags.push(tag.clone()),
             Self::RemoveTag(tag) if tags.contains(tag) => tags.retain(|other| other != tag),
             Self::AddTag(_) | Self::RemoveTag(_) => return None,
+            Self::JoinMilestone(id) => {
+                let same = task.milestone_id.as_ref() == Some(id);
+                return (!same).then(|| TaskChange::SetMilestone(Some(id.clone())));
+            }
+            Self::LeaveMilestone(id) => {
+                let still_in = task.milestone_id.as_ref() == Some(id);
+                return still_in.then_some(TaskChange::SetMilestone(None));
+            }
             Self::AddDependency(id) | Self::RemoveDependency(id) => {
                 depends_on.retain(|other| other != id);
                 if matches!(self, Self::AddDependency(_)) {
@@ -117,8 +131,6 @@ impl OwnLog {
         log.get(&window).cloned().unwrap_or_default()
     }
 
-    /// Runs `change` on the revision the user saw, or on the last own one if only the user changed
-    /// the task since.
     fn run(
         &self,
         window: WindowId,
@@ -127,28 +139,55 @@ impl OwnLog {
         seen: ProductRevision,
         change: TaskChange,
     ) -> Result<CommandOutcome, CommandError> {
-        let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let own = log.entry(window).or_default();
-        let from = own.get(id.as_str()).filter(|own| covers(**own, seen));
-        let (first, expected) = from.copied().unwrap_or((seen, seen));
         let needs_revision = !matches!(
             change,
             TaskChange::LinkConversation(_) | TaskChange::UnlinkConversation(_)
         );
-        let mut meta = user_command()?;
-        meta.expected_revision = needs_revision.then(|| expected.into());
         let command = ProductCommand::ChangeTask {
             id: id.clone(),
             change,
         };
-        let outcome = service.execute(&meta, &command)?;
-        match outcome.task() {
-            Some(task) if needs_revision => {
-                own.insert(id.as_str().to_owned(), (first, task.revision));
+        if needs_revision {
+            return self.run_on(window, service, id.as_str(), seen, &command);
+        }
+        let _log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        service.execute(&user_command()?, &command)
+    }
+
+    /// Runs `command` on the revision of `id` that the user saw, or on the last own one if only the
+    /// user changed it since.
+    fn run_on(
+        &self,
+        window: WindowId,
+        service: &ProductService,
+        id: &str,
+        seen: ProductRevision,
+        command: &ProductCommand,
+    ) -> Result<CommandOutcome, CommandError> {
+        let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = log.entry(window).or_default();
+        let from = own.get(id).filter(|own| covers(**own, seen));
+        let (first, expected) = from.copied().unwrap_or((seen, seen));
+        let mut meta = user_command()?;
+        meta.expected_revision = Some(expected.into());
+        let outcome = service.execute(&meta, command)?;
+        match &outcome.value {
+            CommandValue::Entity(entity) => {
+                own.insert(id.to_owned(), (first, entity.revision()));
             }
-            Some(_) => {}
-            None => {
-                own.remove(id.as_str());
+            CommandValue::Deleted { .. } => {
+                own.remove(id);
+                // What referred to it changed along.
+                for event in &outcome.events {
+                    let Some(revision) = event.revision else {
+                        continue;
+                    };
+                    let after = ProductRevision::new(revision)?;
+                    let before = ProductRevision::new(revision.saturating_sub(1).max(1))?;
+                    let earlier = own.get(&event.entity_id).filter(|own| own.1 == before);
+                    let first = earlier.map_or(before, |own| own.0);
+                    own.insert(event.entity_id.clone(), (first, after));
+                }
             }
         }
         Ok(outcome)
@@ -198,6 +237,9 @@ impl OwnLog {
                             TaskChange::LinkConversation(_) | TaskChange::UnlinkConversation(_),
                         ) => link_refusal(&error),
                         (CommandError::DependencyCycle { .. }, _) => CYCLE.into(),
+                        (CommandError::Product(error), TaskChange::SetMilestone(_)) => {
+                            milestones::joining_refusal(error, before.archived)
+                        }
                         (CommandError::Product(error), _) => refusal(error, before.archived),
                         _ => SAVE_FAILED.into(),
                     }),
@@ -246,7 +288,16 @@ fn load(service: &ProductService, harness: &LiliaHarnessRuntime) -> ProductResul
         let id = project.id.as_str().to_owned();
         loaded.projects.insert(id.clone());
         match service.tasks_in_project(&project.id) {
-            Ok(tasks) => loaded.tasks.extend(tasks),
+            Ok(tasks) => match service.milestones_in_project(&project.id) {
+                Ok(milestones) => {
+                    loaded.tasks.extend(tasks);
+                    loaded.milestones.extend(milestones);
+                }
+                Err(_) => {
+                    loaded.failed_projects.insert(id);
+                    continue;
+                }
+            },
             Err(_) => {
                 loaded.failed_projects.insert(id);
                 continue;
@@ -269,10 +320,30 @@ fn load(service: &ProductService, harness: &LiliaHarnessRuntime) -> ProductResul
     Ok(loaded)
 }
 
-/// Creates a conversation for `task` in its project. Nothing stays behind if that fails.
+/// Creates a conversation for `task` in its project.
 fn start_conversation(
     harness: &LiliaHarnessRuntime,
     task: &ProductTask,
+) -> Result<ConversationId, String> {
+    let service = harness.product_service();
+    let conversation = create_conversation(harness, &task.project_id, &task.title, |id| {
+        link(service, id, &task.id)
+    })?;
+    if let Ok(meta) = user_command() {
+        let (id, change) = (task.id.clone(), TaskChange::ForgoReadyNotice);
+        let command = ProductCommand::ChangeTask { id, change };
+        // If that fails they are told about a task they already started.
+        let _ = service.execute(&meta, &command);
+    }
+    Ok(conversation)
+}
+
+/// Nothing stays behind if the creation or `prepare` fails.
+fn create_conversation(
+    harness: &LiliaHarnessRuntime,
+    project: &ProjectId,
+    title: &str,
+    prepare: impl FnOnce(&ConversationId) -> Result<(), String>,
 ) -> Result<ConversationId, String> {
     let failed = |error: HarnessError| match error {
         HarnessError::Storage(ProductError::NotFound { .. }) => GONE.to_owned(),
@@ -280,26 +351,20 @@ fn start_conversation(
     };
     let store = harness.product_store();
     let project = store
-        .get_project(&task.project_id)
+        .get_project(project)
         .map_err(|error| failed(error.into()))?;
     let conversation = harness
-        .create_conversation(Some(&project.id), &task.title)
+        .create_conversation(Some(&project.id), title)
         .map_err(failed)?
         .id;
     let started = harness
         .ensure_conversation_session(&conversation)
         .map_err(failed)
-        .and_then(|_| link(harness.product_service(), &conversation, &task.id));
+        .and_then(|_| prepare(&conversation));
     if let Err(message) = started {
         // The user is told what went wrong; an empty conversation left over does no harm.
         let _ = harness.delete_conversation(&conversation);
         return Err(message);
-    }
-    if let Ok(meta) = user_command() {
-        let (id, change) = (task.id.clone(), TaskChange::ForgoReadyNotice);
-        let command = ProductCommand::ChangeTask { id, change };
-        // If that fails they are told about a task they already started.
-        let _ = harness.product_service().execute(&meta, &command);
     }
     apply_project_defaults(harness, &project, &conversation);
     Ok(conversation)
@@ -360,6 +425,7 @@ impl LiliaDesktopApp {
                 let changed: Option<Vec<(String, bool)>> = news.ok().and_then(|news| {
                     let relevant = |entity: &str| {
                         entity == ProductEntityKind::Task.as_str()
+                            || entity == ProductEntityKind::Milestone.as_str()
                             || entity == ProductEntityKind::Conversation.as_str()
                     };
                     let events = news.events.into_iter();
@@ -446,6 +512,21 @@ impl LiliaDesktopApp {
                     let edit = Edit::RemoveDependency(dependency);
                     self.change_task(window_id, cx, context, seen, edit, None)?;
                 }
+            }
+            ProjectPageMsg::JoinMilestone { task_id, milestone } => {
+                if let Some(seen) = task_untracked(store, &task_id) {
+                    let edit = Edit::JoinMilestone(milestone);
+                    self.change_task(window_id, cx, context, seen, edit, None)?;
+                }
+            }
+            ProjectPageMsg::LeaveMilestone { task_id, milestone } => {
+                if let Some(seen) = task_untracked(store, &task_id) {
+                    let edit = Edit::LeaveMilestone(milestone);
+                    self.change_task(window_id, cx, context, seen, edit, None)?;
+                }
+            }
+            ProjectPageMsg::Milestone(message) => {
+                self.handle_milestone_message(window_id, cx, context, store, message)?
             }
             ProjectPageMsg::Opened(task_id) => {
                 self.see_ready(window_id, cx, context, store, &task_id)?
@@ -648,9 +729,12 @@ impl LiliaDesktopApp {
             page.search().set(String::new());
             page.priority_filter().set(None);
             page.tag_filter().set(None);
+            page.milestone_filter().set(None);
+            page.selected_milestone().set(String::new());
             page.new_task().tags().set(Vec::new());
         }
         if another || selected.is_some() {
+            page.view().set(ProjectPageView::Tasks);
             page.selected().set(selected.unwrap_or_default());
         }
         page.project_id().set(project_id);
@@ -706,6 +790,7 @@ impl LiliaDesktopApp {
             .into_iter()
             .filter(|task| loaded.failed_projects.contains(task.project_id.as_str()));
         loaded.tasks.extend(kept);
+        show_loaded_milestones(store, &mut loaded);
         let ids: Vec<String> = page
             .drafts()
             .with(|drafts| drafts.keys().cloned().collect());
@@ -714,6 +799,7 @@ impl LiliaDesktopApp {
         page.unreadable().set(loaded.unreadable);
         page.conversation_tasks().set(loaded.conversation_tasks);
         page.loaded().set(true);
+        settle_milestones(store, &loaded.own);
         for id in ids {
             settle_draft(store, &id, &loaded.own);
         }
@@ -904,6 +990,7 @@ impl LiliaDesktopApp {
                 self.record_error_status(window_id, cx, &error);
             }
         }
+        self.save_all_typed_milestones(window_id, cx, store);
     }
 
     /// Whether the window has to stay until its changes are done. It then goes on closing by
@@ -943,6 +1030,8 @@ impl LiliaDesktopApp {
         page.running.remove(&window_id);
         page.closing.remove(&window_id);
         page.saving.retain(|(window, ..), _| *window != window_id);
+        page.saving_milestones
+            .retain(|(window, ..), _| *window != window_id);
     }
 
     fn keep_edits(
@@ -1144,7 +1233,26 @@ impl LiliaDesktopApp {
         let Some(task) = task_untracked(store, task_id) else {
             return Ok(());
         };
-        let id = task_id.to_owned();
+        self.open_new_conversation(window_id, cx, context, store, task_id, move |harness| {
+            let conversation = start_conversation(harness, &task)?;
+            Ok((task.project_id.clone(), conversation, task_prompt(&task)))
+        })
+    }
+
+    /// Opens the conversation that `create` makes for a task or milestone, one at a time for each.
+    /// Besides it `create` returns its project and what to put into its composer.
+    fn open_new_conversation(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        store: Store<WorkbenchStore>,
+        id: &str,
+        create: impl FnOnce(&LiliaHarnessRuntime) -> Result<(ProjectId, ConversationId, String), String>
+        + Send
+        + 'static,
+    ) -> Result<(), DesktopError> {
+        let id = id.to_owned();
         let starting = store.project_page().starting();
         if starting.with(|tasks| tasks.contains(&id)) {
             return Ok(());
@@ -1160,11 +1268,11 @@ impl LiliaDesktopApp {
             Policy::Queue,
             move |_| {
                 let harness = harness.read().unwrap_or_else(PoisonError::into_inner);
-                TaskOutcome::done(match start_conversation(&harness, &task) {
-                    Ok(conversation) => ProjectPageMsg::ConversationStarted {
-                        project_id: task.project_id.as_str().to_owned(),
+                TaskOutcome::done(match create(&harness) {
+                    Ok((project, conversation, prompt)) => ProjectPageMsg::ConversationStarted {
+                        project_id: project.as_str().to_owned(),
                         conversation_id: conversation.as_str().to_owned(),
-                        prompt: task_prompt(&task),
+                        prompt,
                     },
                     Err(message) => ProjectPageMsg::Refused(message),
                 })

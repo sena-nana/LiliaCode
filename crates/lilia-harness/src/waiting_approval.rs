@@ -11,6 +11,7 @@ use lilia_plugin_project::{
     ApprovalChange, ApprovalDescription, SET_PROGRESS, TaskTools, WRITE_TOOLS, criteria_only,
     describe_approval,
 };
+use lilia_product::show_hidden_characters;
 use mutsuki_agent_contracts::{
     AgentError, AgentMessage, AgentSession, AgentToolCall, PermissionDecision,
     PermissionDecisionKind, PermissionRequest,
@@ -25,8 +26,6 @@ pub(crate) const APPROVAL_DENIED_CODE: &str = "agent.approval.denied";
 const CRITERIA_ONLY_NOTICE: &str = "The user approved only the completion criteria. The status of \
      the task was not changed, so it is not finished. Do not ask to finish it again unless \
      something changed or the user asks for it.";
-const OUTDATED_REFUSAL: &str = "the task was changed since you read it, so nothing was written; \
-     read it with task.get and check whether the change still makes sense";
 const NOT_FINISHED_YET: &str = "the user does not want to finish the task yet";
 
 /// A tool call that waits for a person.
@@ -89,13 +88,13 @@ impl TaskApproval {
         })
     }
 
-    /// Whether the call would not write, because the task was changed since the agent read it.
+    /// Whether the call would not write any more, see [`ApprovalDescription::outdated`].
     pub(crate) fn is_outdated(
         tools: &TaskTools,
         request: &PermissionRequest,
         input: &Value,
     ) -> bool {
-        matches!(describe_approval(tools, request, input), Ok(Some(shown)) if shown.is_outdated)
+        matches!(describe_approval(tools, request, input), Ok(Some(shown)) if shown.outdated.is_some())
     }
 }
 
@@ -201,38 +200,6 @@ pub(crate) fn decision_for(
 
 pub(crate) fn is_answer(decision: &PermissionDecision, request: &PermissionRequest) -> bool {
     *decision == decision_for(request, decision.decision.clone())
-}
-
-/// Writes out what a reader would not see, or what would reorder or merge the text around it.
-/// Line breaks and tabs stay.
-pub fn show_hidden_characters(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\n' | '\t' => shown.push(c),
-            _ if c.is_control() => shown.extend(c.escape_debug()),
-            '\u{ad}'
-            | '\u{34f}'
-            | '\u{61c}'
-            | '\u{115f}'..='\u{1160}'
-            | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{2800}'
-            | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fffb}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}' => shown.extend(c.escape_unicode()),
-            _ => shown.push(c),
-        }
-    }
-    shown
 }
 
 /// The whole input: the command the way it would be typed, then the path and the directory, then
@@ -611,13 +578,12 @@ impl JudgedCalls {
                     call.keep_only_criteria();
                 }
             }
-            let was_shown_outdated = |task: &TaskApproval| task.shown.is_outdated;
-            if call.task.as_ref().is_some_and(was_shown_outdated)
+            if let Some(outdated) = call.task.as_ref().and_then(|task| task.shown.outdated)
                 && (answer.decision.decision == PermissionDecisionKind::Approved
                     || answer.reason.is_none() && answer.shown == Some(call.pending().digest()))
             {
                 // The card said that nothing would be written, so there was nothing to decide.
-                call.refusal = Some(OUTDATED_REFUSAL.into());
+                call.refusal = Some(outdated.refusal().into());
                 continue;
             }
             call.answer = Some(Answer {

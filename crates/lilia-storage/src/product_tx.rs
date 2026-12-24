@@ -2,14 +2,16 @@
 //! they write. This module stores what it is given; the rules are in `lilia-product`.
 
 use lilia_contracts::{
-    Actor, ConversationId, IdempotencyKey, Page, PageRequest, ProductEntityKind, ProductError,
-    ProductEvent, ProductEventSequence, ProductResult, ProductRevision, ProductTask,
-    ProductTaskPriority, ProductTaskStatus, Project, ProjectId, TaskId, WorkflowRunId,
+    Actor, ConversationId, IdempotencyKey, MilestoneId, Page, PageRequest, ProductEntity,
+    ProductEntityKind, ProductError, ProductEvent, ProductEventSequence, ProductMilestone,
+    ProductResult, ProductRevision, ProductTask, ProductTaskPriority, ProductTaskStatus, Project,
+    ProjectId, TaskId, WorkflowRunId,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::product::{
-    TASK_COLUMNS, db_err, encode_json, invalid_id, load_deps, load_project_on, map_task_row,
+    TASK_COLUMNS, db_err, encode_json, entity_on, insert_entity_on, invalid_id, load_deps,
+    load_project_on, map_task_row, milestones_on, update_entity_on,
 };
 use crate::{SqliteProductStore, ensure_expected_revision};
 
@@ -100,6 +102,14 @@ impl SqliteProductStore {
         Ok(self
             .with_conn(|conn| read_project_tasks(conn, project_id))?
             .1)
+    }
+
+    /// The milestones of a project in their order, without those that cannot be read.
+    pub fn list_project_milestones(
+        &self,
+        project_id: &ProjectId,
+    ) -> ProductResult<Vec<ProductMilestone>> {
+        self.with_conn(|conn| milestones_on(conn, project_id))
     }
 
     /// The events after `page.after`, oldest first. `next` is set while more follow.
@@ -310,13 +320,13 @@ impl ProductTx<'_> {
             conversations: self.raise_revisions(
                 "UPDATE conversations SET task_id = NULL, revision = revision + 1
                  WHERE task_id = ?1 RETURNING id, revision",
-                id,
+                id.as_str(),
             )?,
             tasks: self.raise_revisions(
                 "UPDATE tasks SET revision = revision + 1
                  WHERE id IN (SELECT task_id FROM task_dependencies WHERE depends_on_id = ?1)
                  RETURNING id, revision",
-                id,
+                id.as_str(),
             )?,
         };
         self.conn
@@ -328,14 +338,14 @@ impl ProductTx<'_> {
     fn raise_revisions(
         &self,
         sql: &str,
-        task: &TaskId,
+        referred_to: &str,
     ) -> ProductResult<Vec<(String, ProductRevision)>> {
         let mut raised = self
             .conn
             .prepare(sql)
             .and_then(|mut statement| {
                 statement
-                    .query_map(params![task.as_str()], |row| {
+                    .query_map(params![referred_to], |row| {
                         Ok((row.get(0)?, map_revision(row, 1)?))
                     })
                     .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
@@ -343,6 +353,70 @@ impl ProductTx<'_> {
             .map_err(db_err)?;
         raised.sort();
         Ok(raised)
+    }
+
+    pub fn milestone(&self, id: &MilestoneId) -> ProductResult<Option<ProductMilestone>> {
+        let entity = entity_on(self.conn, ProductEntityKind::Milestone, id.as_str())?;
+        Ok(entity.and_then(|entity| match entity {
+            ProductEntity::Milestone(milestone) => Some(milestone),
+            _ => None,
+        }))
+    }
+
+    /// In their order, finished and cancelled ones included.
+    pub fn project_milestones(
+        &self,
+        project_id: &ProjectId,
+    ) -> ProductResult<Vec<ProductMilestone>> {
+        milestones_on(self.conn, project_id)
+    }
+
+    pub fn insert_milestone(&self, milestone: &ProductMilestone) -> ProductResult<()> {
+        insert_entity_on(self.conn, &ProductEntity::Milestone(milestone.clone()))
+    }
+
+    /// Stores `milestone` if the stored one still has the revision `expected`, and gives it the next
+    /// one.
+    pub fn update_milestone(
+        &self,
+        mut milestone: ProductMilestone,
+        expected: ProductRevision,
+    ) -> ProductResult<ProductMilestone> {
+        milestone.revision = expected.next();
+        let entity = ProductEntity::Milestone(milestone.clone());
+        update_entity_on(self.conn, &entity, expected.into())?;
+        Ok(milestone)
+    }
+
+    /// As [`Self::renumber_task`].
+    pub fn renumber_milestone(
+        &self,
+        mut milestone: ProductMilestone,
+        sort_order: i64,
+    ) -> ProductResult<()> {
+        milestone.sort_order = sort_order;
+        let expected = milestone.revision.into();
+        update_entity_on(self.conn, &ProductEntity::Milestone(milestone), expected)
+    }
+
+    /// Deletes a milestone. Its tasks stay, lose the reference and have their revisions raised.
+    /// Returns them.
+    pub fn delete_milestone(
+        &self,
+        id: &MilestoneId,
+    ) -> ProductResult<Vec<(String, ProductRevision)>> {
+        let tasks = self.raise_revisions(
+            "UPDATE tasks SET milestone_id = NULL, revision = revision + 1
+             WHERE milestone_id = ?1 RETURNING id, revision",
+            id.as_str(),
+        )?;
+        self.conn
+            .execute(
+                "DELETE FROM product_entities WHERE kind = 'milestone' AND id = ?1",
+                params![id.as_str()],
+            )
+            .map_err(db_err)?;
+        Ok(tasks)
     }
 
     /// Also answers for a conversation whose other fields cannot be read.

@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::HarnessError;
 use crate::ask_user::{AskUserAnswer, pending_interactions_from_events};
-use crate::conversation_bridge::{CRITERIA_ONLY_SOURCE, LiliaConversationBridge};
+use crate::conversation_bridge::{LiliaConversationBridge, is_criteria_only_note};
 use crate::conversation_workspace::{has_worktree, prepare_workspace};
 use crate::engine::LiliaAgentEngine;
 use crate::mode::LiliaMode;
@@ -1791,7 +1791,7 @@ fn project_remote_timeline_events(
                 text,
                 provenance,
                 ..
-            } if provenance.provider_id == CRITERIA_ONLY_SOURCE => Some((
+            } if is_criteria_only_note(provenance) => Some((
                 "context",
                 "Context",
                 text.clone(),
@@ -2078,6 +2078,7 @@ fn harness_to_remote_error(err: HarnessError) -> RemoteError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{Ipv4Addr, TcpStream};
     use std::sync::atomic::{AtomicU16, Ordering};
@@ -2088,10 +2089,39 @@ mod tests {
         AndroidEndpoint, PROTOCOL_VERSION, PairDeviceInput, RemoteDispatchEnvelope,
         sign_remote_request,
     };
+    use mutsuki_agent_contracts::{
+        AgentEvent, AgentEventEnvelope, AgentEventMeta, ContextInjectionPlacement,
+        ContextProvenance,
+    };
     use serde_json::{Value, json};
     use tempfile::tempdir;
 
     use crate::{LiliaHarnessRuntime, LiliaMode};
+
+    #[test]
+    fn context_of_a_plugin_stays_on_this_computer_whatever_its_id() {
+        let shown = |kind: &str| {
+            let event = AgentEventEnvelope {
+                session_id: "session".into(),
+                sequence: 1,
+                meta: AgentEventMeta::new("event", "test"),
+                event: AgentEvent::ContextInjected {
+                    turn_id: "turn".into(),
+                    text: "text".into(),
+                    provenance: ContextProvenance::new(
+                        "lilia.approval.criteria_only",
+                        kind,
+                        "call",
+                        "1",
+                    ),
+                    placement: ContextInjectionPlacement::Trailing,
+                },
+            };
+            super::project_remote_timeline_events(&[event], &BTreeMap::new()).len()
+        };
+        assert_eq!(shown("approval"), 1);
+        assert_eq!(shown("context_provider"), 0);
+    }
 
     fn now_ms() -> u64 {
         SystemTime::now()

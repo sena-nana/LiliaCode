@@ -1,32 +1,49 @@
-//! The tasks of a project: a list by status and, beside it, the task being looked at.
+//! The tasks and milestones of a project: a list by status and, beside it, the one being looked at.
 
+mod date_field;
 mod dependencies;
 mod detail;
 mod list;
+mod milestone_detail;
+mod milestone_dialogs;
+mod milestones;
 mod new_task;
+mod parts;
+mod picker;
 
 pub use dependencies::build_start_early_dialog;
+pub use milestone_dialogs::{build_complete_early_dialog, build_new_milestone_dialog};
 pub use new_task::build_new_task_dialog;
 
-use lilia_contracts::ProductTaskStatus;
-use nana_ui::Icon;
-use nana_ui::icons_tabler as tabler;
-use nana_ui::runtime::view::{IntoView, Store, StorePath, signal, when, widget};
-use nana_ui::runtime::{
-    IconGlyph, LengthSpec, SemanticColorRole, SizeChanged, Stack, View, ViewContext,
-};
+use std::sync::Arc;
 
-use crate::messages::DesktopMessage;
+use lilia_contracts::ProductTaskStatus;
+use lilia_product::accepts_tasks;
+use nana_ui::icons_tabler as tabler;
+use nana_ui::runtime::view::{
+    Computed, IntoView, Signal, Store, StorePath, button, computed, dynamic, segmented_option,
+    signal, when, widget,
+};
+use nana_ui::runtime::{
+    Activate, AlignSpec, ControlSize, IconGlyph, LengthSpec, SegmentedControl,
+    SegmentedOptionChosen, SelectionChrome, SemanticColorRole, SizeChanged, Stack, View,
+    ViewContext,
+};
+use nana_ui::theme::HAIRLINE;
+use nana_ui::{ButtonKind, Icon};
+
+use crate::messages::{DesktopMessage, MilestoneMsg, ProjectPageMsg};
 use crate::panels::left_rail::format_relative_time_compact;
 use crate::store::{
-    ConversationAttention, ConversationRow, ProjectPageStoreStoreFields, ShellStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, conversation_attention,
+    ConversationAttention, ConversationRow, ProjectPageStoreStoreFields, ProjectPageView,
+    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, conversation_attention,
 };
 use crate::target_ids::{self, bind_target};
 
 const DETAIL_WIDTH_PX: f32 = 372.0;
 /// Below this the detail takes the place of the list.
 const SIDE_BY_SIDE_MIN_WIDTH_PX: f32 = 760.0;
+const TABS_INSET_PX: f32 = 12.0;
 const STATUS_ICON_PX: f32 = 14.0;
 
 fn send<V: View>(cx: &mut ViewContext<'_, V>, message: impl Into<DesktopMessage>) {
@@ -36,7 +53,15 @@ fn send<V: View>(cx: &mut ViewContext<'_, V>, message: impl Into<DesktopMessage>
 pub fn build_project_page(store: Store<WorkbenchStore>) -> impl IntoView {
     let page = store.project_page();
     let narrow = signal(false);
-    let has_detail = move || !page.selected().with(String::is_empty);
+    let shown = move || {
+        let view = page.view().get();
+        let id = match view {
+            ProjectPageView::Tasks => page.selected().get(),
+            ProjectPageView::Milestones => page.selected_milestone().get(),
+        };
+        (view, id)
+    };
+    let has_detail = move || !shown().1.is_empty();
     bind_target(
         widget(
             Stack::row(0.0)
@@ -60,10 +85,163 @@ pub fn build_project_page(store: Store<WorkbenchStore>) -> impl IntoView {
     .children((
         when(
             move || !(narrow.get() && has_detail()),
-            move || list::build_list(store),
+            move || build_side(store),
         ),
-        when(has_detail, move || detail::build_detail(store, narrow)),
+        when(has_detail, move || {
+            let detail = dynamic(shown, move |(view, id)| match view {
+                ProjectPageView::Tasks => detail::build_task(store, id).into_any(),
+                ProjectPageView::Milestones => {
+                    milestone_detail::build_milestone(store, id).into_any()
+                }
+            });
+            build_aside(narrow, detail)
+        }),
     ))
+}
+
+/// The list, and above it what it lists.
+fn build_side(store: Store<WorkbenchStore>) -> impl IntoView {
+    let page = store.project_page();
+    widget(Stack::column(0.0).with_layout(|layout| {
+        layout.width = Some(LengthSpec::Px(0.0));
+        layout.height = Some(LengthSpec::Fill);
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        layout.min_height = Some(LengthSpec::Px(0.0));
+        layout.flex_grow = Some(1.0);
+        layout.flex_shrink = Some(1.0);
+    }))
+    .children((
+        build_header(store),
+        dynamic(
+            move || page.view().get(),
+            move |view| match view {
+                ProjectPageView::Tasks => list::build_list(store).into_any(),
+                ProjectPageView::Milestones => milestones::build_milestones(store).into_any(),
+            },
+        ),
+    ))
+}
+
+fn build_header(store: Store<WorkbenchStore>) -> impl IntoView {
+    let page = store.project_page();
+    let tab = |view: ProjectPageView, name: &'static str, count: Computed<usize>, target| {
+        bind_target(
+            segmented_option(move || {
+                Arc::<str>::from(match count.get() {
+                    0 => String::from(name),
+                    count => format!("{name} {count}"),
+                })
+            })
+            .selected(move || page.view().get() == view)
+            .on(move |_: &SegmentedOptionChosen| page.view().set(view)),
+            target,
+        )
+    };
+    let tasks = computed(move || {
+        let project = page.project_id().get();
+        page.tasks().with(|tasks| {
+            let own = tasks
+                .iter()
+                .filter(|task| task.project_id.as_str() == project && !task.archived);
+            own.count()
+        })
+    });
+    let milestones = computed(move || {
+        let project = page.project_id().get();
+        page.milestones().with(|milestones| {
+            let open = milestones
+                .iter()
+                .filter(|one| one.project_id.as_str() == project && accepts_tasks(one));
+            open.count()
+        })
+    });
+    let create = dynamic(
+        move || page.view().get(),
+        |&view| {
+            let (label, target) = match view {
+                ProjectPageView::Tasks => ("新建任务", target_ids::TASKS_NEW),
+                ProjectPageView::Milestones => ("新建里程碑", target_ids::MILESTONES_NEW),
+            };
+            bind_target(
+                button(label)
+                    .kind(ButtonKind::Primary)
+                    .icon(tabler::PLUS)
+                    .on_cx(move |_, _: &Activate, cx| match view {
+                        ProjectPageView::Tasks => send(cx, ProjectPageMsg::OpenNewTask),
+                        ProjectPageView::Milestones => send(cx, MilestoneMsg::OpenNew),
+                    }),
+                target,
+            )
+        },
+    );
+    widget(
+        Stack::row(8.0)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill)
+            .shrink(0.0)
+            .with_layout(|layout| {
+                layout.padding_top = Some(LengthSpec::Px(12.0));
+                layout.padding_right = Some(LengthSpec::Px(list::EDGE_RIGHT_PX));
+                layout.padding_bottom = Some(LengthSpec::Px(10.0));
+                layout.padding_left = Some(LengthSpec::Px(TABS_INSET_PX));
+            }),
+    )
+    .children((
+        widget(
+            SegmentedControl::new()
+                .chrome(SelectionChrome::Tabs)
+                .size(ControlSize::Medium)
+                .label("任务与里程碑"),
+        )
+        .children((
+            tab(ProjectPageView::Tasks, "任务", tasks, target_ids::TASKS_TAB),
+            tab(
+                ProjectPageView::Milestones,
+                "里程碑",
+                milestones,
+                target_ids::MILESTONES_TAB,
+            ),
+        )),
+        widget(Stack::spacer()),
+        create,
+    ))
+}
+
+/// Where the task or milestone being looked at is shown.
+fn build_aside(narrow: Signal<bool>, detail: impl IntoView) -> impl IntoView {
+    bind_target(
+        widget(
+            Stack::column(0.0)
+                .border(SemanticColorRole::BorderSoft, 0.0)
+                .with_layout(|layout| {
+                    layout.height = Some(LengthSpec::Fill);
+                    layout.min_width = Some(LengthSpec::Px(0.0));
+                    layout.min_height = Some(LengthSpec::Px(0.0));
+                    layout.border_sides.left_width = Some(HAIRLINE);
+                }),
+        ),
+        target_ids::TASK_DETAIL,
+    )
+    .bind(move |aside| {
+        let layout = aside.layout_mut();
+        let narrow = narrow.get();
+        layout.width = Some(if narrow {
+            LengthSpec::Fill
+        } else {
+            LengthSpec::Px(DETAIL_WIDTH_PX)
+        });
+        layout.flex_shrink = Some(if narrow { 1.0 } else { 0.0 });
+    })
+    .children(detail)
+}
+
+fn flag_glyph() -> impl IntoView {
+    widget(
+        IconGlyph::new(tabler::FLAG)
+            .size(STATUS_ICON_PX)
+            .role(SemanticColorRole::Muted)
+            .decorative(),
+    )
 }
 
 fn status_icon(status: ProductTaskStatus) -> (Icon, SemanticColorRole) {

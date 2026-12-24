@@ -10,6 +10,7 @@ pub use lilia_contracts::{
     TimelineStepKind, TimelineTone,
 };
 use lilia_plugin_project::{TaskTools, describe_approval};
+use lilia_product::show_hidden_characters;
 use mutsuki_agent_contracts::{
     AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentSession, PermissionRequest,
 };
@@ -19,7 +20,7 @@ use crate::editor_context::EditorContext;
 use crate::engine::LiliaAgentEngine;
 use crate::permission_mode::extract_command_and_paths_from_args;
 use crate::trajectory::LiliaTrajectoryView;
-use crate::waiting_approval::{calls_to_approve, show_hidden_characters};
+use crate::waiting_approval::calls_to_approve;
 
 struct TrajItemView<'a> {
     sequence: Option<u64>,

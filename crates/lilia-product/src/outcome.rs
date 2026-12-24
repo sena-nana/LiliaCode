@@ -1,5 +1,6 @@
 use lilia_contracts::{
-    ProductEntity, ProductEntityKind, ProductError, ProductEvent, ProductTask, TaskId,
+    ProductEntity, ProductEntityKind, ProductError, ProductEvent, ProductMilestone, ProductTask,
+    TaskId,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -35,6 +36,9 @@ pub enum CommandError {
     /// Each task depends on the next one and the last one on the first.
     #[error("the dependencies would form a cycle: {}", describe_cycle(tasks))]
     DependencyCycle { tasks: Vec<TaskName> },
+    /// These tasks of the milestone are neither done nor cancelled.
+    #[error("the milestone still has {} unfinished tasks", tasks.len())]
+    UnfinishedTasks { tasks: Vec<TaskName> },
     #[error(transparent)]
     Product(#[from] ProductError),
 }
@@ -53,6 +57,14 @@ impl CommandOutcome {
             CommandValue::Deleted { .. } => None,
         }
     }
+
+    /// The milestone as the command left it, if it was about a milestone that still exists.
+    pub fn milestone(&self) -> Option<&ProductMilestone> {
+        match &self.value {
+            CommandValue::Entity(entity) => as_milestone(entity),
+            CommandValue::Deleted { .. } => None,
+        }
+    }
 }
 
 impl CommandError {
@@ -62,6 +74,21 @@ impl CommandError {
             Self::Stale { current } => as_task(current),
             _ => None,
         }
+    }
+
+    /// The milestone as it is now, if that is what made the command stale.
+    pub fn current_milestone(&self) -> Option<&ProductMilestone> {
+        match self {
+            Self::Stale { current } => as_milestone(current),
+            _ => None,
+        }
+    }
+}
+
+fn as_milestone(entity: &ProductEntity) -> Option<&ProductMilestone> {
+    match entity {
+        ProductEntity::Milestone(milestone) => Some(milestone),
+        _ => None,
     }
 }
 

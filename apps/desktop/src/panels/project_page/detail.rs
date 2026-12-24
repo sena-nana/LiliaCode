@@ -1,48 +1,45 @@
 use std::sync::Arc;
 
 use lilia_contracts::{ConversationId, ProductTask, ProductTaskStatus};
-use lilia_product::{TaskChange, TaskPatch, allowed_statuses, readiness};
+use lilia_product::{TaskChange, TaskPatch, accepts_tasks, allowed_statuses, readiness};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     Computed, El, IntoView, Signal, Store, StorePath, button, callout, chip, computed, dynamic,
-    each, inline_edit_field, node_ref, on_cleanup, on_mount, signal, status_badge, untrack,
-    use_context, when, widget,
+    each, inline_edit_field, node_ref, on_cleanup, signal, status_badge, untrack, use_context,
+    when, widget,
 };
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AlignSpec, Checkbox, ChipDismissed, ControlSize, Entity,
-    FlexWrap, FocusWithinChanged, IconButton, IconGlyph, LengthSpec, LineHeightSpec, ListItem,
-    ListItemRole, MenuItemMark, PointerHoverChanged, PopoverAlignment, PopoverPlacement,
-    ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone, Text, TextArea, TextChanged,
-    TextSubmitted, ToggleChanged, TrailingAlign,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Checkbox, ChipDismissed, ControlSize,
+    FlexWrap, FocusWithinChanged, IconButton, IconGlyph, LengthSpec, ListItem, ListItemRole,
+    MenuItemMark, PointerHoverChanged, PopoverAlignment, PopoverPlacement, SemanticColorRole,
+    Stack, StatusTone, Text, ToggleChanged, TrailingAlign,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, TextWeight, ThemeToken, TypeRole};
+use nana_ui::theme::{HAIRLINE, RadiusTier};
 
 use super::dependencies::build_dependencies;
+use super::parts::{
+    EditableText, TEXT_LINE_PX, TextKind, conflict_note, deleted_note, detail_frame, detail_top,
+    editable_text, field_row, hint, row, section_heading, select_chip, unsaved_note,
+};
+use super::picker::{ChoiceList, build_picker, picker_popover};
 use super::{
-    DETAIL_WIDTH_PX, attention_of, conversations_of, relative_time, send, status_glyph, status_icon,
+    attention_of, conversations_of, flag_glyph, relative_time, send, status_glyph, status_icon,
 };
 use crate::messages::{ProjectPageMsg, ShellMsg};
 use crate::panels::truncating_text;
 use crate::store::{
-    ConversationAttention, ConversationRow, PRIORITIES, ProjectPageStoreStoreFields, TaskField,
-    WorkbenchStore, WorkbenchStoreStoreFields, can_offer_completion, checked_criteria, edit_draft,
-    priority_label, saved_text, shown_task, status_label,
+    ConversationAttention, ConversationRow, MilestoneChoice, PRIORITIES,
+    ProjectPageStoreStoreFields, TaskField, WorkbenchStore, WorkbenchStoreStoreFields,
+    can_offer_completion, checked_criteria, edit_draft, milestone_choices, priority_label,
+    saved_text, shown_task, status_label,
 };
 use crate::target_ids::{self, bind_target};
 use crate::view::DesktopDispatcher;
 
-const INSET_PX: f32 = 18.0;
-const SECTION_GAP_PX: f32 = 20.0;
-const LABEL_WIDTH_PX: f32 = 64.0;
-const FIELD_HEIGHT_PX: f32 = 32.0;
-const CHIP_HEIGHT_PX: f32 = 28.0;
-const CHEVRON_PX: f32 = 12.0;
 const TAG_INPUT_WIDTH_PX: f32 = 112.0;
 const NOTE_ICON_PX: f32 = 16.0;
 const CHECK_PX: f32 = 15.0;
-const DONE_OPACITY: f32 = 0.6;
-const TEXT_LINE_PX: f32 = 21.0;
 /// The box of a small checkbox; the first line of the text beside it is centered on it.
 const CRITERION_HEIGHT_PX: f32 = 28.0;
 
@@ -77,38 +74,7 @@ impl Shown {
     }
 }
 
-pub(super) fn build_detail(store: Store<WorkbenchStore>, narrow: Signal<bool>) -> impl IntoView {
-    let page = store.project_page();
-    bind_target(
-        widget(
-            Stack::column(0.0)
-                .border(SemanticColorRole::BorderSoft, 0.0)
-                .with_layout(|layout| {
-                    layout.height = Some(LengthSpec::Fill);
-                    layout.min_width = Some(LengthSpec::Px(0.0));
-                    layout.min_height = Some(LengthSpec::Px(0.0));
-                    layout.border_sides.left_width = Some(HAIRLINE);
-                }),
-        ),
-        target_ids::TASK_DETAIL,
-    )
-    .bind(move |aside| {
-        let layout = aside.layout_mut();
-        let narrow = narrow.get();
-        layout.width = Some(if narrow {
-            LengthSpec::Fill
-        } else {
-            LengthSpec::Px(DETAIL_WIDTH_PX)
-        });
-        layout.flex_shrink = Some(if narrow { 1.0 } else { 0.0 });
-    })
-    .children(dynamic(
-        move || page.selected().get(),
-        move |id| build_task(store, id).into_any(),
-    ))
-}
-
-fn build_task(store: Store<WorkbenchStore>, id: &str) -> impl IntoView + use<> {
+pub(super) fn build_task(store: Store<WorkbenchStore>, id: &str) -> impl IntoView + use<> {
     let id: Arc<str> = Arc::from(id);
     let shown_id = Arc::clone(&id);
     let task = computed(move || shown_task(store, &shown_id));
@@ -132,55 +98,26 @@ fn build_task(store: Store<WorkbenchStore>, id: &str) -> impl IntoView + use<> {
         dispatcher.dispatch(ProjectPageMsg::Opened(opened).into());
         on_cleanup(move || dispatcher.dispatch(ProjectPageMsg::LeaveTask(left).into()));
     }
-    widget(Stack::column(0.0).with_layout(|layout| {
-        layout.width = Some(LengthSpec::Fill);
-        layout.height = Some(LengthSpec::Fill);
-        layout.min_width = Some(LengthSpec::Px(0.0));
-        layout.min_height = Some(LengthSpec::Px(0.0));
-    }))
-    .children((
+    detail_frame(
+        "任务详情",
         build_top(&shown),
-        widget(
-            ScrollView::new(ScrollAxes::Vertical)
-                .label("任务详情")
-                .with_layout(|layout| {
-                    layout.width = Some(LengthSpec::Fill);
-                    layout.min_width = Some(LengthSpec::Px(0.0));
-                    layout.min_height = Some(LengthSpec::Px(0.0));
-                    layout.flex_grow = Some(1.0);
-                    layout.flex_shrink = Some(1.0);
-                }),
-        )
-        .children(
-            widget(
-                Stack::column(SECTION_GAP_PX)
-                    .width(LengthSpec::Fill)
-                    .min_width(LengthSpec::Px(0.0))
-                    .with_layout(|layout| {
-                        layout.padding_top = Some(LengthSpec::Px(4.0));
-                        layout.padding_right = Some(LengthSpec::Px(INSET_PX));
-                        layout.padding_bottom = Some(LengthSpec::Px(INSET_PX));
-                        layout.padding_left = Some(LengthSpec::Px(INSET_PX));
-                    }),
-            )
-            .children((
-                edit_field(
-                    &shown,
-                    TaskField::Title,
-                    || String::from("标题"),
-                    "标题",
-                    target_ids::TASK_TITLE.to_owned(),
-                    None,
-                ),
-                build_notes(&shown),
-                build_conversations(&shown),
-                build_fields(&shown),
-                build_description(&shown),
-                build_dependencies(&shown),
-                build_criteria(&shown),
-            )),
+        (
+            edit_field(
+                &shown,
+                TaskField::Title,
+                || String::from("标题"),
+                "标题",
+                target_ids::TASK_TITLE.to_owned(),
+                None,
+            ),
+            build_notes(&shown),
+            build_conversations(&shown),
+            build_fields(&shown),
+            build_description(&shown),
+            build_dependencies(&shown),
+            build_criteria(&shown),
         ),
-    ))
+    )
 }
 
 fn build_top(shown: &Shown) -> impl IntoView + use<> {
@@ -242,34 +179,9 @@ fn build_top(shown: &Shown) -> impl IntoView + use<> {
             },
         )
     };
-    widget(
-        Stack::row(0.0)
-            .align(AlignSpec::Center)
-            .width(LengthSpec::Fill)
-            .shrink(0.0)
-            .with_layout(|layout| {
-                layout.padding_top = Some(LengthSpec::Px(10.0));
-                layout.padding_right = Some(LengthSpec::Px(10.0));
-                layout.padding_left = Some(LengthSpec::Px(INSET_PX));
-            }),
-    )
-    .children((
-        widget(hint()).value(updated),
-        widget(Stack::spacer()),
-        menu,
-        bind_target(
-            widget(IconButton::tool(tabler::X, "关闭详情"))
-                .on(move |_: &Activate| page.selected().set(String::new())),
-            target_ids::TASK_CLOSE,
-        ),
-    ))
-}
-
-pub(super) fn hint() -> Text {
-    Text::new("")
-        .role(TypeRole::Hint)
-        .color(SemanticColorRole::Muted)
-        .nowrap(true)
+    detail_top(widget(hint()).value(updated), menu, move || {
+        page.selected().set(String::new())
+    })
 }
 
 /// "刚刚" and "昨天" already say when; amounts of time need the "前".
@@ -281,12 +193,57 @@ fn with_ago(time: String) -> String {
     }
 }
 
-pub(super) fn section_heading(text: impl Fn() -> String + Send + 'static) -> impl IntoView {
-    widget(hint().weight(TextWeight::Medium)).value(text)
+#[derive(Clone)]
+struct TaskText {
+    shown: Shown,
+    field: TaskField,
 }
 
-/// Text that looks like text and is edited in place. What is typed goes to the draft at once and
-/// is saved when the user leaves the field.
+impl EditableText for TaskText {
+    fn typed(&self) -> Option<String> {
+        let drafts = self.shown.store.project_page().drafts();
+        drafts.with(|drafts| {
+            let draft = drafts.get(&*self.shown.id);
+            draft.and_then(|draft| draft.text(&self.field).cloned())
+        })
+    }
+
+    fn saved(&self) -> String {
+        let task = self.shown.task;
+        task.with(|task| task.as_ref().map(|task| saved_text(task, &self.field)))
+            .unwrap_or_default()
+    }
+
+    fn set_typed(&self, text: Option<String>) {
+        edit_draft(self.shown.store, &self.shown.id, |draft| {
+            draft.set_text(&self.field, text);
+        });
+    }
+
+    fn save(&self) -> ProjectPageMsg {
+        ProjectPageMsg::Save {
+            task_id: self.shown.id.to_string(),
+            field: self.field.clone(),
+        }
+    }
+
+    fn is_editable(&self) -> bool {
+        self.shown.editable.get()
+    }
+
+    fn is_done(&self) -> bool {
+        let TaskField::Criterion(id) = &self.field else {
+            return false;
+        };
+        self.shown.task.with(|task| {
+            let criteria = task.iter().flat_map(|task| &task.completion_criteria);
+            criteria
+                .filter(|criterion| &criterion.id == id)
+                .any(|criterion| criterion.checked_at.is_some())
+        })
+    }
+}
+
 fn edit_field<L: Fn() -> String + Send + 'static>(
     shown: &Shown,
     field: TaskField,
@@ -295,126 +252,16 @@ fn edit_field<L: Fn() -> String + Send + 'static>(
     target: String,
     adding: Option<Signal<bool>>,
 ) -> impl IntoView + use<L> {
-    let store = shown.store;
-    let drafts = store.project_page().drafts();
-    let input = node_ref();
-    let single_line = field != TaskField::Description;
-    let done_field = field.clone();
-    let mut area = TextArea::new("")
-        .bare(true)
-        .auto_grow(1, if single_line { 4 } else { 24 })
-        .submit_on_enter(single_line);
-    {
-        let layout = area.style.layout_mut();
-        layout.line_height = Some(LineHeightSpec::Absolute(TEXT_LINE_PX));
-        layout.theme.line_height = None;
-        if field == TaskField::Title {
-            layout.theme.font_size = Some(ThemeToken::Type(TypeRole::Section).into());
-            layout.theme.font_weight = Some(ThemeToken::Weight(TextWeight::Semibold).into());
-        }
-        layout.width = Some(LengthSpec::Fill);
-        layout.min_width = Some(LengthSpec::Px(0.0));
-    }
-    let value = {
-        let (id, field, task) = (Arc::clone(&shown.id), field.clone(), shown.task);
-        move || {
-            let typed = drafts.with(|drafts| {
-                drafts
-                    .get(&*id)
-                    .and_then(|draft| draft.text(&field).cloned())
-            });
-            typed.unwrap_or_else(|| {
-                task.with(|task| task.as_ref().map(|task| saved_text(task, &field)))
-                    .unwrap_or_default()
-            })
-        }
+    let kind = match field {
+        TaskField::Title => TextKind::Title,
+        TaskField::Description => TextKind::Paragraphs,
+        _ => TextKind::Line,
     };
-    let (cancel_id, cancel_field) = (Arc::clone(&shown.id), field.clone());
-    on_mount(move |cx| {
-        let Some(node) = input.get_untracked() else {
-            return;
-        };
-        let entity = Entity::<TextArea>::from_stable_id(node);
-        if adding.is_some()
-            && let Some(document) = cx.world().document_of(node)
-        {
-            let _ = cx.focus_node(document, node);
-        }
-        let _ = cx.on_key(entity, move |key| {
-            if key.state != nana_ui::KeyState::Pressed || key.logical.0.as_ref() != "Escape" {
-                return false;
-            }
-            let typed = drafts.with(|drafts| {
-                let draft = drafts.get(&*cancel_id);
-                draft.is_some_and(|draft| draft.text(&cancel_field).is_some())
-            });
-            if typed {
-                edit_draft(store, &cancel_id, |draft| {
-                    draft.set_text(&cancel_field, None)
-                });
-            }
-            if let Some(adding) = adding {
-                adding.set(false);
-            }
-            typed || adding.is_some()
-        });
-    });
-    let (typed_id, typed_field) = (Arc::clone(&shown.id), field.clone());
-    let save = {
-        let (id, field) = (Arc::clone(&shown.id), field);
-        move || {
-            let typed = drafts.with(|drafts| {
-                let draft = drafts.get(&*id);
-                draft.is_some_and(|draft| draft.text(&field).is_some())
-            });
-            typed.then(|| ProjectPageMsg::Save {
-                task_id: id.to_string(),
-                field: field.clone(),
-            })
-        }
+    let text = TaskText {
+        shown: shown.clone(),
+        field,
     };
-    let submit = save.clone();
-    let done = {
-        let field = TaskField::clone(&done_field);
-        shown.read(move |task| match &field {
-            TaskField::Criterion(id) => {
-                let criterion = task.completion_criteria.iter().find(|c| &c.id == id);
-                criterion.is_some_and(|c| c.checked_at.is_some())
-            }
-            _ => false,
-        })
-    };
-    let editable = shown.editable;
-    bind_target(
-        widget(area)
-            .label(move || Some(Arc::from(label())))
-            .placeholder(placeholder)
-            .value(value)
-            .bind(move |area| {
-                area.read_only = !editable.get();
-                area.style.layout_mut().opacity = done().then_some(DONE_OPACITY);
-            })
-            .on(move |changed: &TextChanged| {
-                let text = changed.value.to_string();
-                edit_draft(store, &typed_id, |draft| {
-                    draft.set_text(&typed_field, Some(text));
-                });
-            })
-            .on_cx(move |_, _: &TextSubmitted, cx| {
-                if let Some(message) = submit() {
-                    send(cx, message);
-                }
-            })
-            .on_cx(move |_, focus: &FocusWithinChanged, cx| {
-                if !focus.focused
-                    && let Some(message) = save()
-                {
-                    send(cx, message);
-                }
-            }),
-        target,
-    )
-    .node_ref(input)
+    editable_text(text, kind, label, placeholder, target, adding)
 }
 
 /// What the user has to know or decide about the task before its content.
@@ -469,70 +316,28 @@ fn build_notes(shown: &Shown) -> impl IntoView + use<> {
         Note::None => ().into_any(),
         Note::Conflict { title, text } => {
             let (keep_id, drop_id) = (shown.id.to_string(), shown.id.to_string());
-            note_box(
+            conflict_note(
                 title,
                 text.clone(),
-                (
-                    bind_target(
-                        button("在新版本上保留我的修改")
-                            .kind(ButtonKind::Subtle)
-                            .on_cx(move |_, _: &Activate, cx| {
-                                send(cx, ProjectPageMsg::KeepEdits(keep_id.clone()));
-                            }),
-                        target_ids::TASK_KEEP_EDITS,
-                    ),
-                    bind_target(
-                        button("放弃我的修改").kind(ButtonKind::Ghost).on_cx(
-                            move |_, _: &Activate, cx| {
-                                send(cx, ProjectPageMsg::DropEdits(drop_id.clone()));
-                            },
-                        ),
-                        target_ids::TASK_DROP_EDITS,
-                    ),
-                ),
+                move || ProjectPageMsg::KeepEdits(keep_id.clone()),
+                move || ProjectPageMsg::DropEdits(drop_id.clone()),
             )
             .into_any()
         }
         Note::Unsaved(text) => {
             let (save_id, drop_id) = (shown.id.to_string(), shown.id.to_string());
-            note_box(
-                "没有保存成功",
+            unsaved_note(
                 text.clone(),
-                (
-                    bind_target(
-                        button("再试一次").kind(ButtonKind::Subtle).on_cx(
-                            move |_, _: &Activate, cx| {
-                                send(cx, ProjectPageMsg::SaveEdits(save_id.clone()));
-                            },
-                        ),
-                        target_ids::TASK_SAVE_EDITS,
-                    ),
-                    bind_target(
-                        button("放弃我的修改").kind(ButtonKind::Ghost).on_cx(
-                            move |_, _: &Activate, cx| {
-                                send(cx, ProjectPageMsg::DropEdits(drop_id.clone()));
-                            },
-                        ),
-                        target_ids::TASK_DROP_EDITS,
-                    ),
-                ),
+                move || ProjectPageMsg::SaveEdits(save_id.clone()),
+                move || ProjectPageMsg::DropEdits(drop_id.clone()),
             )
             .into_any()
         }
         Note::Deleted => {
             let id = shown.id.to_string();
-            note_box(
-                "这个任务已被删除",
-                String::from("你没保存的内容还在下面，需要时可以先复制。"),
-                bind_target(
-                    button("放弃我的修改").kind(ButtonKind::Subtle).on_cx(
-                        move |_, _: &Activate, cx| {
-                            send(cx, ProjectPageMsg::DropEdits(id.clone()));
-                        },
-                    ),
-                    target_ids::TASK_DROP_EDITS,
-                ),
-            )
+            deleted_note("这个任务已被删除", move || {
+                ProjectPageMsg::DropEdits(id.clone())
+            })
             .into_any()
         }
         Note::Complete => {
@@ -559,52 +364,6 @@ fn build_notes(shown: &Shown) -> impl IntoView + use<> {
             .into_any()
         }
     })
-}
-
-fn note_box(title: &'static str, text: String, actions: impl IntoView) -> impl IntoView {
-    widget(
-        Stack::column(10.0)
-            .surface(SemanticColorRole::WarningSoft)
-            .radius(RadiusTier::Lg)
-            .width(LengthSpec::Fill)
-            .min_width(LengthSpec::Px(0.0))
-            .padding(12.0),
-    )
-    .children((
-        widget(
-            Stack::row(8.0)
-                .align(AlignSpec::Start)
-                .width(LengthSpec::Fill)
-                .min_width(LengthSpec::Px(0.0)),
-        )
-        .children((
-            widget(
-                IconGlyph::new(tabler::ALERT_TRIANGLE)
-                    .size(NOTE_ICON_PX)
-                    .role(SemanticColorRole::Warning)
-                    .decorative(),
-            ),
-            widget(
-                Stack::column(2.0)
-                    .grow(1.0)
-                    .shrink(1.0)
-                    .width(LengthSpec::Px(0.0))
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children((
-                widget(Text::new(title).weight(TextWeight::Medium)),
-                widget(Text::new(text).color(SemanticColorRole::Muted)),
-            )),
-        )),
-        widget(
-            Stack::row(8.0)
-                .align(AlignSpec::Center)
-                .with_layout(|layout| {
-                    layout.padding_left = Some(LengthSpec::Px(NOTE_ICON_PX + 8.0));
-                }),
-        )
-        .children(actions),
-    ))
 }
 
 fn build_conversations(shown: &Shown) -> impl IntoView + use<> {
@@ -763,29 +522,6 @@ fn build_conversation(shown: &Shown, row: ConversationRow) -> impl IntoView + us
     )
 }
 
-fn field_row(label: &'static str, content: impl IntoView) -> impl IntoView {
-    widget(
-        Stack::row(8.0)
-            .align(AlignSpec::Center)
-            .width(LengthSpec::Fill)
-            .min_width(LengthSpec::Px(0.0))
-            .with_layout(|layout| layout.min_height = Some(LengthSpec::Px(FIELD_HEIGHT_PX))),
-    )
-    .children((
-        widget(
-            Stack::row(0.0)
-                .shrink(0.0)
-                .width(LengthSpec::Px(LABEL_WIDTH_PX)),
-        )
-        .children(widget(
-            Text::new(label)
-                .color(SemanticColorRole::Muted)
-                .nowrap(true),
-        )),
-        content,
-    ))
-}
-
 fn build_fields(shown: &Shown) -> impl IntoView + use<> {
     let reason_visible = {
         let blocked = shown.read(|task| task.status == ProductTaskStatus::Blocked);
@@ -823,26 +559,8 @@ fn build_fields(shown: &Shown) -> impl IntoView + use<> {
         field_row("状态", build_status(shown)),
         reason,
         field_row("优先级", build_priority(shown)),
+        field_row("里程碑", build_milestone_field(shown)),
         field_row("标签", build_tags(shown)),
-    ))
-}
-
-pub(super) fn select_chip(status: Option<ProductTaskStatus>, label: &'static str) -> impl IntoView {
-    widget(
-        Stack::row(6.0)
-            .align(AlignSpec::Center)
-            .height(LengthSpec::Px(CHIP_HEIGHT_PX))
-            .padding_xy(8.0, 0.0),
-    )
-    .children((
-        status.map(status_glyph),
-        widget(Text::new(label).nowrap(true)),
-        widget(
-            IconGlyph::new(tabler::CHEVRON_DOWN)
-                .size(CHEVRON_PX)
-                .role(SemanticColorRole::Muted)
-                .decorative(),
-        ),
     ))
 }
 
@@ -875,7 +593,7 @@ fn build_status(shown: &Shown) -> impl IntoView + use<> {
                         .trigger_kind(ButtonKind::Subtle)
                         .compact_trigger(true),
                 )
-                .trigger(select_chip(Some(status), status_label(status)))
+                .trigger(select_chip(status_glyph(status), status_label(status)))
                 .with(move |menu| {
                     for &next in allowed_statuses(status) {
                         let shown = shown.clone();
@@ -928,7 +646,7 @@ fn build_priority(shown: &Shown) -> impl IntoView + use<> {
                         .trigger_kind(ButtonKind::Subtle)
                         .compact_trigger(true),
                 )
-                .trigger(select_chip(None, priority_label(priority)))
+                .trigger(select_chip((), priority_label(priority)))
                 .with(move |menu| {
                     for next in PRIORITIES {
                         let shown = shown.clone();
@@ -953,6 +671,80 @@ fn build_priority(shown: &Shown) -> impl IntoView + use<> {
                     }
                 }),
                 target_ids::TASK_PRIORITY,
+            )
+            .into_any()
+        },
+    )
+}
+
+fn build_milestone_field(shown: &Shown) -> impl IntoView + use<> {
+    const NONE: &str = "无";
+    let shown = shown.clone();
+    let editable = shown.editable;
+    let milestones = shown.store.project_page().milestones();
+    let task = shown.task;
+    let own = computed(shown.read(|task| task.milestone_id.clone()));
+    let label = computed(move || {
+        let own = own.get();
+        let title = milestones.with(|all| {
+            let one = all.iter().find(|one| Some(&one.id) == own.as_ref())?;
+            Some(one.title.clone())
+        });
+        title.unwrap_or_else(|| String::from(NONE))
+    });
+    let flag = move || when(move || own.get().is_some(), flag_glyph);
+    dynamic(
+        move || editable.get(),
+        move |&editable| {
+            if !editable {
+                return widget(row(6.0))
+                    .children((flag(), truncating_text(label)))
+                    .into_any();
+            }
+            let shown = shown.clone();
+            let dispatcher = use_context::<DesktopDispatcher>();
+            let popover = picker_popover(PopoverAlignment::Start)
+                .trigger("里程碑")
+                .trigger_kind(ButtonKind::Subtle);
+            build_picker(
+                widget(popover)
+                    .bind(move |popover| {
+                        popover.accessible_name = format!("里程碑：{}", label.get()).into();
+                    })
+                    .trigger(select_chip(flag(), label)),
+                target_ids::TASK_MILESTONE,
+                ChoiceList {
+                    label: "里程碑",
+                    search_label: "搜索里程碑",
+                    search_target: target_ids::MILESTONE_SEARCH,
+                    nothing: "没有里程碑",
+                    no_match: "没有符合条件的里程碑",
+                    choice_target: target_ids::task_milestone_choice_target_id,
+                    choices: move |search: &str| {
+                        let project = task.with(|task| Some(task.as_ref()?.project_id.clone()));
+                        let own = own.get();
+                        milestones.with(|all| {
+                            let offered = all.iter().filter(|one| {
+                                Some(&one.project_id) == project.as_ref()
+                                    && (accepts_tasks(one) || Some(&one.id) == own.as_ref())
+                            });
+                            milestone_choices(
+                                NONE,
+                                offered,
+                                own.as_ref().map(|own| own.as_str()),
+                                search,
+                            )
+                        })
+                    },
+                    choose: move |choice: &MilestoneChoice| {
+                        if !choice.chosen
+                            && let Some(dispatcher) = &dispatcher
+                        {
+                            let change = TaskChange::SetMilestone(choice.id.clone());
+                            dispatcher.dispatch(shown.change(change).into());
+                        }
+                    },
+                },
             )
             .into_any()
         },

@@ -11,6 +11,7 @@ use lilia_product::{NewTask, ProductCommand, ProductService, TaskChange, TaskPat
 use nana_ui::runtime::view::StorePath;
 use nana_ui::runtime::{Checkbox, Entity, ScrollView, ToggleChanged};
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
+use nana_ui::{HeadlessInput, InputPayload};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, gpu_probe};
 use nana_ui_platform::host::WindowCommand;
 use nana_ui_platform::{InputModifiers, KeyInput, KeyState, LogicalKey, PhysicalKey, WindowId};
@@ -25,6 +26,8 @@ use crate::store::{
     WorkbenchTab,
 };
 use crate::target_ids;
+
+mod milestones;
 
 struct Page {
     desk: Desk,
@@ -242,6 +245,25 @@ impl Page {
         self.handle_program_messages();
     }
 
+    /// A key on the way it takes from the window, where the framework looks at it first.
+    fn route(&mut self, name: &'static str, alt: bool) {
+        let session = self.desk.app.window_session(WindowId::PRIMARY).unwrap();
+        let document = session.document;
+        let mut key = key(name, false);
+        key.modifiers.alt = alt;
+        let cx = self.desk.document.context_mut();
+        let mut input = HeadlessInput::bind(cx, document);
+        assert!(input.route(cx, InputPayload::Key(key)).unwrap().handled);
+        self.handle_program_messages();
+    }
+
+    /// Whether the control at `target` has the focus.
+    fn is_focused(&self, target: &str) -> bool {
+        let session = self.desk.app.window_session(WindowId::PRIMARY).unwrap();
+        let world = self.desk.document.context().world();
+        world.focused(session.document) == session.targets.mounted_node_id(world, target)
+    }
+
     fn toast(&self) -> String {
         self.desk.store().shell().toast_message().get_untracked()
     }
@@ -279,6 +301,27 @@ impl Page {
             .targets
             .mounted_node_id(self.desk.document.context().world(), target)
             .is_some()
+    }
+
+    /// Whether the scrolled list around the control at `target` shows it whole.
+    fn is_in_view(&mut self, target: &str) -> bool {
+        self.desk.layout();
+        let context = self.desk.document.context();
+        let world = context.world();
+        let session = self.desk.app.window_session(WindowId::PRIMARY).unwrap();
+        let node = session.targets.mounted_node_id(world, target).unwrap();
+        let at = world.layout_box(node).unwrap();
+        let mut scroll = world.parent_id(node).unwrap();
+        let is_scroll = |node| {
+            let view = Entity::<ScrollView>::from_stable_id(node);
+            context.read(view, |_| ()).is_ok()
+        };
+        while !is_scroll(scroll) {
+            scroll = world.parent_id(scroll).unwrap();
+        }
+        let port = world.layout_box(scroll).unwrap();
+        let top = at.y - world.scroll_offset(scroll).unwrap().y;
+        top >= port.y - 0.5 && top + at.height <= port.y + port.height + 0.5
     }
 
     fn draft_text(&self, id: &TaskId, field: &TaskField) -> Option<String> {
@@ -1045,30 +1088,9 @@ fn the_highlighted_choice_stays_in_view_and_the_focus_returns_to_the_button() {
         .collect();
     page.select(&task);
     let visible = |page: &mut Page, task: &ProductTask| {
-        page.desk.layout();
-        let target = target_ids::task_dependency_choice_target_id(task.id.as_str());
-        let world = page.desk.document.context().world();
-        let session = page.desk.app.window_session(WindowId::PRIMARY).unwrap();
-        let node = session.targets.mounted_node_id(world, &target).unwrap();
-        let at = world.layout_box(node).unwrap();
-        let mut scroll = world.parent_id(node).unwrap();
-        let is_scroll = |node| {
-            let context = page.desk.document.context();
-            let view = Entity::<ScrollView>::from_stable_id(node);
-            context.read(view, |_| ()).is_ok()
-        };
-        while !is_scroll(scroll) {
-            scroll = world.parent_id(scroll).unwrap();
-        }
-        let port = world.layout_box(scroll).unwrap();
-        let offset = world.scroll_offset(scroll).unwrap();
-        let top = at.y - offset.y;
-        top >= port.y - 0.5 && top + at.height <= port.y + port.height + 0.5
-    };
-    let focused = |page: &Page, target: &str| {
-        let session = page.desk.app.window_session(WindowId::PRIMARY).unwrap();
-        let world = page.desk.document.context().world();
-        world.focused(session.document) == session.targets.mounted_node_id(world, target)
+        page.is_in_view(&target_ids::task_dependency_choice_target_id(
+            task.id.as_str(),
+        ))
     };
     page.desk.click(target_ids::TASK_ADD_DEPENDENCY);
     page.handle_program_messages();
@@ -1087,14 +1109,15 @@ fn the_highlighted_choice_stays_in_view_and_the_focus_returns_to_the_button() {
         page.task(&task.id).depends_on,
         std::slice::from_ref(&others[1].id)
     );
-    assert!(focused(&page, target_ids::TASK_ADD_DEPENDENCY));
+    assert!(page.is_focused(target_ids::TASK_ADD_DEPENDENCY));
 
     page.desk.click(target_ids::TASK_ADD_DEPENDENCY);
     page.handle_program_messages();
-    assert!(!focused(&page, target_ids::TASK_ADD_DEPENDENCY));
-    page.escape();
+    assert!(!page.is_focused(target_ids::TASK_ADD_DEPENDENCY));
+    page.type_text("没有的任务");
+    page.route("Escape", false);
     assert!(!page.is_shown(target_ids::TASK_DEPENDENCY_SEARCH));
-    assert!(focused(&page, target_ids::TASK_ADD_DEPENDENCY));
+    assert!(page.is_focused(target_ids::TASK_ADD_DEPENDENCY));
 }
 
 #[test]

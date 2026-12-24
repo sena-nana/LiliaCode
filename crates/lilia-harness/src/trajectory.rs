@@ -10,7 +10,7 @@ use mutsuki_agent_contracts::{
 use serde::{Deserialize, Serialize};
 
 use crate::compact::ContextBudgetPlan;
-use crate::conversation_bridge::CRITERIA_ONLY_SOURCE;
+use crate::conversation_bridge::is_criteria_only_note;
 use crate::editor_context::EditorContext;
 use crate::pricing::{
     ResolvedModelLimits, estimate_usage_cost_usd_for_protocol,
@@ -388,7 +388,7 @@ pub(crate) fn without_choices_never_applied(
 ) -> Cow<'_, [AgentEventEnvelope]> {
     let is_note = |envelope: &AgentEventEnvelope| {
         matches!(&envelope.event, AgentEvent::ContextInjected { provenance, .. }
-            if provenance.provider_id == CRITERIA_ONLY_SOURCE)
+            if is_criteria_only_note(provenance))
     };
     if !events.iter().any(is_note) {
         return Cow::Borrowed(events);

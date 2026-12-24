@@ -107,6 +107,9 @@ pub const TASKS_NEW: &str = "lilia.tasks.new";
 pub const TASKS_SEARCH: &str = "lilia.tasks.search";
 pub const TASKS_PRIORITY_FILTER: &str = "lilia.tasks.filter.priority";
 pub const TASKS_TAG_FILTER: &str = "lilia.tasks.filter.tag";
+pub const TASKS_MILESTONE_FILTER: &str = "lilia.tasks.filter.milestone";
+pub const TASKS_TAB: &str = "lilia.tasks.tab.tasks";
+pub const MILESTONES_TAB: &str = "lilia.tasks.tab.milestones";
 pub const TASKS_RETRY: &str = "lilia.tasks.retry";
 pub const TASK_DETAIL: &str = "lilia.tasks.detail";
 pub const TASK_CLOSE: &str = "lilia.tasks.detail.close";
@@ -118,6 +121,8 @@ pub const TASK_DESCRIPTION: &str = "lilia.tasks.detail.description";
 pub const TASK_STATUS: &str = "lilia.tasks.detail.status";
 pub const TASK_BLOCKED_REASON: &str = "lilia.tasks.detail.blocked-reason";
 pub const TASK_PRIORITY: &str = "lilia.tasks.detail.priority";
+pub const MILESTONE_SEARCH: &str = "lilia.tasks.milestone.search";
+pub const TASK_MILESTONE: &str = "lilia.tasks.detail.milestone";
 pub const TASK_ADD_TAG: &str = "lilia.tasks.detail.tag.add";
 pub const TASK_NEW_TAG: &str = "lilia.tasks.detail.tag.new";
 pub const TASK_ADD_CRITERION: &str = "lilia.tasks.detail.criterion.add";
@@ -133,6 +138,29 @@ pub const TASK_READY_REMINDER: &str = "lilia.tasks.detail.ready-reminder";
 pub const START_EARLY_DIALOG: &str = "lilia.tasks.start-early";
 pub const START_EARLY_CANCEL: &str = "lilia.tasks.start-early.cancel";
 pub const START_EARLY_CONFIRM: &str = "lilia.tasks.start-early.confirm";
+pub const MILESTONES_NEW: &str = "lilia.milestones.new";
+pub const MILESTONE_TITLE: &str = "lilia.milestones.detail.title";
+pub const MILESTONE_DESCRIPTION: &str = "lilia.milestones.detail.description";
+pub const MILESTONE_STATUS: &str = "lilia.milestones.detail.status";
+pub const MILESTONE_START: &str = "lilia.milestones.detail.start";
+pub const MILESTONE_DUE: &str = "lilia.milestones.detail.due";
+pub const MILESTONE_ADD_TASK: &str = "lilia.milestones.detail.task.add";
+pub const MILESTONE_COMPLETE: &str = "lilia.milestones.detail.complete";
+pub const MILESTONE_SPLIT: &str = "lilia.milestones.detail.split";
+pub const MILESTONE_MENU: &str = "lilia.milestones.detail.menu";
+pub const MILESTONE_DELETE: &str = "lilia.milestones.detail.delete";
+pub const NEW_MILESTONE_DIALOG: &str = "lilia.milestones.new-dialog";
+pub const NEW_MILESTONE_TITLE: &str = "lilia.milestones.new-dialog.title";
+pub const NEW_MILESTONE_DESCRIPTION: &str = "lilia.milestones.new-dialog.description";
+pub const NEW_MILESTONE_START: &str = "lilia.milestones.new-dialog.start";
+pub const NEW_MILESTONE_DUE: &str = "lilia.milestones.new-dialog.due";
+pub const NEW_MILESTONE_CANCEL: &str = "lilia.milestones.new-dialog.cancel";
+pub const NEW_MILESTONE_CREATE: &str = "lilia.milestones.new-dialog.create";
+pub const COMPLETE_EARLY_DIALOG: &str = "lilia.milestones.complete-early";
+pub const COMPLETE_EARLY_CANCEL: &str = "lilia.milestones.complete-early.cancel";
+pub const COMPLETE_EARLY_CONFIRM: &str = "lilia.milestones.complete-early.confirm";
+pub const DATE_PICKER: &str = "lilia.date-picker";
+pub const DATE_CLEAR: &str = "lilia.date-picker.clear";
 pub const NEW_TASK_DIALOG: &str = "lilia.tasks.new-dialog";
 pub const NEW_TASK_TITLE: &str = "lilia.tasks.new-dialog.title";
 pub const NEW_TASK_DESCRIPTION: &str = "lilia.tasks.new-dialog.description";
@@ -1199,6 +1227,26 @@ pub fn link_task_choice_target_id(id: &str) -> String {
 
 pub fn task_status_choice_target_id(id: &str) -> String {
     format!("lilia.tasks.detail.status.choice.{id}")
+}
+
+pub fn task_milestone_choice_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.milestone.choice.{id}")
+}
+
+pub fn tasks_milestone_filter_choice_target_id(id: &str) -> String {
+    format!("lilia.tasks.filter.milestone.choice.{id}")
+}
+
+pub fn milestone_row_target_id(id: &str) -> String {
+    format!("lilia.milestones.row.{id}")
+}
+
+pub fn milestone_task_remove_target_id(id: &str) -> String {
+    format!("lilia.milestones.detail.task.remove.{id}")
+}
+
+pub fn milestone_status_choice_target_id(id: &str) -> String {
+    format!("lilia.milestones.detail.status.choice.{id}")
 }
 
 pub fn task_priority_choice_target_id(id: &str) -> String {

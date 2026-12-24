@@ -1,6 +1,8 @@
 //! What the model may pass, and nothing else.
 
-use lilia_contracts::{ExpectedRevision, ProductTaskPriority, ProductTaskStatus, TaskId};
+use lilia_contracts::{
+    ExpectedRevision, MilestoneId, ProductTaskPriority, ProductTaskStatus, TaskId,
+};
 use mutsuki_agent_contracts::{AgentError, AgentResult};
 use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer};
@@ -36,6 +38,7 @@ const FROM_HOST: &[&str] = &[
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListInput {
     pub status: Option<ProductTaskStatus>,
+    pub milestone_id: Option<MilestoneId>,
     #[serde(default)]
     pub include_archived: bool,
     #[serde(default)]
@@ -53,6 +56,16 @@ pub(crate) struct GetInput {
     pub criteria_offset: usize,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MilestonesInput {
+    pub milestone_id: Option<MilestoneId>,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub description_offset: usize,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateInput {
@@ -65,6 +78,7 @@ pub(crate) struct CreateInput {
     pub completion_criteria: Vec<String>,
     #[serde(default)]
     pub depends_on: Vec<TaskId>,
+    pub milestone_id: Option<MilestoneId>,
     #[serde(default)]
     pub link_conversation: bool,
 }
@@ -88,6 +102,11 @@ pub(crate) enum UpdateAction {
     },
     SetDependencies {
         depends_on: Vec<TaskId>,
+    },
+    SetMilestone {
+        /// Empty for none. Left out it is an error, so that a model cannot unlink by forgetting it.
+        #[serde(deserialize_with = "milestone")]
+        milestone_id: Option<MilestoneId>,
     },
     AddCriterion {
         text: String,
@@ -163,6 +182,11 @@ fn given(input: &Value) -> AgentResult<Map<String, Value>> {
 fn read<T: DeserializeOwned>(fields: Map<String, Value>) -> AgentResult<T> {
     serde_json::from_value(Value::Object(fields))
         .map_err(|error| AgentError::invalid_input(error.to_string()))
+}
+
+fn milestone<'de, D: Deserializer<'de>>(from: D) -> Result<Option<MilestoneId>, D::Error> {
+    let id = String::deserialize(from)?;
+    Ok(MilestoneId::new(id.trim()).ok())
 }
 
 /// Some models put numbers in quotes.
@@ -243,7 +267,9 @@ fn update(input: &Value) -> AgentResult<UpdateInput> {
         UpdateAction::AddCriterion { text } | UpdateAction::EditCriterion { text, .. } => {
             clean_line("text", text, MAX_CRITERION)?;
         }
-        UpdateAction::RemoveCriterion { .. } | UpdateAction::LinkConversation {} => {}
+        UpdateAction::SetMilestone { .. }
+        | UpdateAction::RemoveCriterion { .. }
+        | UpdateAction::LinkConversation {} => {}
     }
     Ok(UpdateInput {
         task_id,

@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{MilestoneId, ProductRevision, ProjectId};
+use crate::{LocalDate, MilestoneId, ProductRevision, ProjectId};
 
+/// Set by the user, never by the state of the tasks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProductMilestoneStatus {
@@ -19,9 +20,11 @@ pub struct ProductMilestone {
     pub title: String,
     pub description: Option<String>,
     pub status: ProductMilestoneStatus,
+    /// Position among the milestones of the project, whatever their status.
     pub sort_order: i64,
-    pub start_date: Option<String>,
-    pub due_date: Option<String>,
+    pub start_date: Option<LocalDate>,
+    /// The last day, not before `start_date`.
+    pub due_date: Option<LocalDate>,
     pub revision: ProductRevision,
 }
 

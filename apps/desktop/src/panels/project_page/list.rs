@@ -5,8 +5,8 @@ use lilia_product::readiness;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    Computed, IntoView, Store, StorePath, button, callout, computed, dynamic, each, empty_state,
-    search_input, signal, status_badge, when, widget,
+    Computed, El, IntoView, Store, StorePath, button, callout, computed, dynamic, each,
+    empty_state, search_input, signal, status_badge, when, widget,
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec,
@@ -15,22 +15,23 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole};
 
+use super::picker::{ChoiceList, build_picker, picker_popover};
 use super::{attention_of, conversations_of, relative_time, send, status_glyph};
 use crate::messages::ProjectPageMsg;
 use crate::panels::{centered_empty_slot, truncating_text};
 use crate::store::{
-    ConversationAttention, PRIORITIES, ProjectPageStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, checked_criteria, deleted_with_edits, is_open, priority_label,
-    status_label, tags_of, waits_for_user,
+    ConversationAttention, MilestoneChoice, PRIORITIES, ProjectPageStoreStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, checked_criteria, deleted_with_edits, is_open,
+    milestone_choices, priority_label, shortened, status_label, tags_of, waits_for_user,
 };
 use crate::target_ids::{self, bind_target};
 
-const EDGE_LEFT_PX: f32 = 20.0;
+pub(super) const EDGE_LEFT_PX: f32 = 20.0;
 const LIST_INSET_PX: f32 = 8.0;
-const EDGE_RIGHT_PX: f32 = 16.0;
+pub(super) const EDGE_RIGHT_PX: f32 = 16.0;
 const SEARCH_WIDTH_PX: f32 = 280.0;
 const ROW_HEIGHT_PX: f32 = 38.0;
-const ROW_INSET_PX: f32 = 12.0;
+pub(super) const ROW_INSET_PX: f32 = 12.0;
 const HEADING_HEIGHT_PX: f32 = 24.0;
 const MENU_WIDTH_PX: f32 = 168.0;
 const PRIORITY_COLUMN: f32 = 14.0;
@@ -84,6 +85,10 @@ fn is_wanted(store: Store<WorkbenchStore>, task: &ProductTask) -> bool {
             .tag_filter()
             .get()
             .is_none_or(|tag| task.tags.contains(&tag))
+        && page.milestone_filter().get().is_none_or(|wanted| {
+            let own = task.milestone_id.as_ref();
+            own.is_some_and(|own| own.as_str() == wanted)
+        })
         && (search.is_empty() || texts().any(|text| text.to_lowercase().contains(&search)))
 }
 
@@ -144,18 +149,7 @@ pub(super) fn build_list(store: Store<WorkbenchStore>) -> impl IntoView {
     let content = dynamic(state, move |state| match state {
         ListState::Tasks => build_rows(store, groups).into_any(),
         ListState::Loading => ().into_any(),
-        ListState::Failed => widget(centered_empty_slot())
-            .children(
-                empty_state("任务没有读取成功").action(bind_target(
-                    button("重试")
-                        .kind(ButtonKind::Subtle)
-                        .on_cx(|_, _: &Activate, cx| {
-                            send(cx, ProjectPageMsg::Reload);
-                        }),
-                    target_ids::TASKS_RETRY,
-                )),
-            )
-            .into_any(),
+        ListState::Failed => load_failed("任务没有读取成功").into_any(),
         ListState::Empty => widget(centered_empty_slot())
             .children((
                 build_damaged_note(store),
@@ -170,15 +164,20 @@ pub(super) fn build_list(store: Store<WorkbenchStore>) -> impl IntoView {
             .into_any(),
     });
 
-    widget(Stack::column(0.0).with_layout(|layout| {
-        layout.width = Some(LengthSpec::Px(0.0));
-        layout.height = Some(LengthSpec::Fill);
-        layout.min_width = Some(LengthSpec::Px(0.0));
-        layout.min_height = Some(LengthSpec::Px(0.0));
-        layout.flex_grow = Some(1.0);
-        layout.flex_shrink = Some(1.0);
-    }))
-    .children((build_header(), build_filters(store), content))
+    (build_filters(store), content)
+}
+
+pub(super) fn load_failed(title: &'static str) -> impl IntoView {
+    widget(centered_empty_slot()).children(
+        empty_state(title).action(bind_target(
+            button("重试")
+                .kind(ButtonKind::Subtle)
+                .on_cx(|_, _: &Activate, cx| {
+                    send(cx, ProjectPageMsg::Reload);
+                }),
+            target_ids::TASKS_RETRY,
+        )),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,9 +210,23 @@ fn build_damaged_note(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 fn build_rows(store: Store<WorkbenchStore>, groups: Computed<Vec<Group>>) -> impl IntoView {
+    scrolled_groups(
+        "任务列表",
+        (
+            build_damaged_note(store),
+            each(
+                groups,
+                |group| *group,
+                move |group| build_group(store, group),
+            ),
+        ),
+    )
+}
+
+pub(super) fn scrolled_groups(label: &'static str, groups: impl IntoView) -> impl IntoView {
     widget(
         ScrollView::new(ScrollAxes::Vertical)
-            .label("任务列表")
+            .label(label)
             .with_layout(|layout| {
                 layout.width = Some(LengthSpec::Fill);
                 layout.min_width = Some(LengthSpec::Px(0.0));
@@ -233,46 +246,8 @@ fn build_rows(store: Store<WorkbenchStore>, groups: Computed<Vec<Group>>) -> imp
                     layout.padding_bottom = Some(LengthSpec::Px(EDGE_RIGHT_PX));
                 }),
         )
-        .children((
-            build_damaged_note(store),
-            each(
-                groups,
-                |group| *group,
-                move |group| build_group(store, group),
-            ),
-        )),
+        .children(groups),
     )
-}
-
-fn build_header() -> impl IntoView {
-    widget(
-        Stack::row(8.0)
-            .align(AlignSpec::Center)
-            .width(LengthSpec::Fill)
-            .shrink(0.0)
-            .with_layout(|layout| {
-                layout.padding_top = Some(LengthSpec::Px(14.0));
-                layout.padding_right = Some(LengthSpec::Px(EDGE_RIGHT_PX));
-                layout.padding_bottom = Some(LengthSpec::Px(10.0));
-                layout.padding_left = Some(LengthSpec::Px(EDGE_LEFT_PX));
-            }),
-    )
-    .children((
-        widget(
-            Text::new("任务")
-                .role(TypeRole::Heading)
-                .weight(TextWeight::Semibold)
-                .nowrap(true),
-        ),
-        widget(Stack::spacer()),
-        bind_target(
-            button("新建任务")
-                .kind(ButtonKind::Primary)
-                .icon(tabler::PLUS)
-                .on_cx(|_, _: &Activate, cx| send(cx, ProjectPageMsg::OpenNewTask)),
-            target_ids::TASKS_NEW,
-        ),
-    ))
 }
 
 fn filter_menu(name: &'static str, label: String) -> ActionMenu {
@@ -289,10 +264,67 @@ fn filter_item(
     label: impl Into<Arc<str>>,
     chosen: bool,
     choose: impl Fn() + Send + 'static,
-) -> impl IntoView {
+) -> El<ActionMenuItem> {
     widget(ActionMenuItem::new(label))
         .bind(move |item| item.mark = MenuItemMark::Radio(chosen))
         .on(move |_: &Activate| choose())
+}
+
+fn build_milestone_filter(store: Store<WorkbenchStore>) -> impl IntoView {
+    let page = store.project_page();
+    let has_any = move || {
+        let project = page.project_id().get();
+        page.milestones()
+            .with(|all| all.iter().any(|one| one.project_id.as_str() == project))
+    };
+    let label = computed(move || {
+        let chosen = page.milestone_filter().get();
+        let title = page.milestones().with(|all| {
+            let one = all
+                .iter()
+                .find(|one| Some(one.id.as_str()) == chosen.as_deref())?;
+            Some(shortened(&one.title))
+        });
+        title.map_or_else(
+            || String::from("里程碑"),
+            |title| format!("里程碑：{title}"),
+        )
+    });
+    when(has_any, move || {
+        let popover = picker_popover(PopoverAlignment::Start).trigger_picker(
+            None,
+            "里程碑",
+            ButtonKind::Subtle,
+        );
+        build_picker(
+            widget(popover).bind(move |popover| {
+                let label = label.get();
+                popover.accessible_name = format!("按里程碑筛选：{label}").into();
+                popover.trigger = label.into();
+            }),
+            target_ids::TASKS_MILESTONE_FILTER,
+            ChoiceList {
+                label: "里程碑",
+                search_label: "搜索里程碑",
+                search_target: target_ids::MILESTONE_SEARCH,
+                nothing: "没有里程碑",
+                no_match: "没有符合条件的里程碑",
+                choice_target: target_ids::tasks_milestone_filter_choice_target_id,
+                choices: move |search: &str| {
+                    let chosen = page.milestone_filter().get();
+                    let project = page.project_id().get();
+                    page.milestones().with(|all| {
+                        let own = all.iter().filter(|one| one.project_id.as_str() == project);
+                        milestone_choices("全部", own, chosen.as_deref(), search)
+                    })
+                },
+                choose: move |choice: &MilestoneChoice| {
+                    let id = choice.id.as_ref().map(|id| id.as_str().to_owned());
+                    page.milestone_filter().set(id);
+                },
+            },
+        )
+    })
 }
 
 fn build_filters(store: Store<WorkbenchStore>) -> impl IntoView {
@@ -388,7 +420,30 @@ fn build_filters(store: Store<WorkbenchStore>) -> impl IntoView {
         ),
         priorities,
         tags,
+        build_milestone_filter(store),
     ))
+}
+
+pub(super) fn group_heading(text: impl Fn() -> String + Send + 'static) -> impl IntoView {
+    widget(
+        Stack::row(0.0)
+            .align(AlignSpec::Center)
+            .shrink(0.0)
+            .with_layout(|layout| {
+                layout.height = Some(LengthSpec::Px(HEADING_HEIGHT_PX));
+                layout.padding_left = Some(LengthSpec::Px(ROW_INSET_PX));
+            }),
+    )
+    .children(
+        widget(
+            Text::new("")
+                .role(TypeRole::Hint)
+                .weight(TextWeight::Medium)
+                .color(SemanticColorRole::Muted)
+                .nowrap(true),
+        )
+        .value(text),
+    )
 }
 
 fn build_group(store: Store<WorkbenchStore>, group: Group) -> impl IntoView {
@@ -408,25 +463,7 @@ fn build_group(store: Store<WorkbenchStore>, group: Group) -> impl IntoView {
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
-        widget(
-            Stack::row(0.0)
-                .align(AlignSpec::Center)
-                .shrink(0.0)
-                .with_layout(|layout| {
-                    layout.height = Some(LengthSpec::Px(HEADING_HEIGHT_PX));
-                    layout.padding_left = Some(LengthSpec::Px(ROW_INSET_PX));
-                }),
-        )
-        .children(
-            widget(
-                Text::new("")
-                    .role(TypeRole::Hint)
-                    .weight(TextWeight::Medium)
-                    .color(SemanticColorRole::Muted)
-                    .nowrap(true),
-            )
-            .value(move || format!("{} · {}", group.label(), rows.with(Vec::len))),
-        ),
+        group_heading(move || format!("{} · {}", group.label(), rows.with(Vec::len))),
         each(rows, Clone::clone, move |row| build_row(store, row)),
     ))
 }

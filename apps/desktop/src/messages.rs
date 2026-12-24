@@ -1,16 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use lilia_contracts::{ProductRevision, ProductTask, TaskId};
+use lilia_contracts::{MilestoneId, ProductMilestone, ProductRevision, ProductTask, TaskId};
 use lilia_harness::{
     BrowserScope, ConversationChanges, DiscoveredProviderModel, ProviderConnectionTestResult,
 };
-use lilia_product::TaskChange;
+use lilia_product::{MilestoneChange, TaskChange};
 use nana_ui::runtime::{ActionId, StableNodeId};
 use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
 
-use crate::store::{ChangeView, ReviewComment, SettingsSection, TaskField, WorkbenchTab};
+use crate::store::{
+    ChangeView, MilestoneField, ReviewComment, SettingsSection, TaskField, WorkbenchTab,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingConfirmAction {
@@ -20,6 +22,10 @@ pub enum PendingConfirmAction {
     DeleteConversation(String),
     DeleteTask {
         task_id: String,
+        message: String,
+    },
+    DeleteMilestone {
+        milestone_id: String,
         message: String,
     },
     ArchiveTask {
@@ -1518,7 +1524,7 @@ pub enum ProjectPageMsg {
     Reload,
     Loaded(Box<TasksLoaded>),
     LoadFailed,
-    /// Tasks changed anywhere, each with whether an agent did it.
+    /// Tasks and milestones changed anywhere, each with whether an agent did it.
     Changed(Vec<(String, bool)>),
     Select(String),
     Change {
@@ -1537,6 +1543,15 @@ pub enum ProjectPageMsg {
         task_id: String,
         dependency: TaskId,
     },
+    JoinMilestone {
+        task_id: String,
+        milestone: MilestoneId,
+    },
+    LeaveMilestone {
+        task_id: String,
+        milestone: MilestoneId,
+    },
+    Milestone(MilestoneMsg),
     /// The detail of the task came into view.
     Opened(String),
     /// Shows a task that the user was told about.
@@ -1584,19 +1599,83 @@ pub enum ProjectPageMsg {
     Refused(String),
 }
 
+#[derive(Debug)]
+pub enum MilestoneMsg {
+    /// Shows the milestones, with this one open.
+    Select(String),
+    Change {
+        id: String,
+        change: MilestoneChange,
+    },
+    /// Asks first while tasks are unfinished.
+    Complete(String),
+    CompleteAnyway(String),
+    /// Puts the milestone before another of its status or, without one, behind them all.
+    Move {
+        id: String,
+        before: Option<String>,
+    },
+    /// The user left the field or pressed Enter in it.
+    Save {
+        id: String,
+        field: MilestoneField,
+    },
+    /// The detail of the milestone went away, with whatever was typed in it.
+    Leave(String),
+    /// Tries again what could not be saved.
+    SaveEdits(String),
+    KeepEdits(String),
+    DropEdits(String),
+    ChangeDone(Box<MilestoneChangeDone>),
+    Delete(String),
+    OpenNew,
+    /// Keeps what was typed for the next time.
+    HideNew,
+    CancelNew,
+    Create,
+    /// `None` if the creation failed, which was already said.
+    Created(Option<Box<ProductMilestone>>),
+    /// Opens a conversation about splitting the milestone into tasks.
+    SplitIntoTasks(String),
+}
+
+#[derive(Debug)]
+pub struct MilestoneChangeDone {
+    pub id: String,
+    pub change: MilestoneChange,
+    /// The text of the draft the change was made from.
+    pub typed: Option<(MilestoneField, String)>,
+    /// The milestone the change was made to.
+    pub before: Box<ProductMilestone>,
+    pub result: MilestoneChangeResult,
+    pub own: OwnChanges,
+}
+
+#[derive(Debug)]
+pub enum MilestoneChangeResult {
+    Saved(Box<ProductMilestone>),
+    Deleted,
+    /// Somebody else changed the milestone first. This is how it is now.
+    Late(Box<ProductMilestone>),
+    /// Tasks are unfinished and the user was not asked about them yet.
+    Unfinished,
+    Refused(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewTaskFrom {
     Dialog { start_conversation: bool },
     Conversation,
 }
 
-/// What of a window changed a task, as the first and the last revision with nobody else between.
+/// What of a window changed a task or milestone, as the first and the last revision with nobody else between.
 pub type OwnChanges = BTreeMap<String, (ProductRevision, ProductRevision)>;
 
 #[derive(Debug, Default)]
 pub struct TasksLoaded {
     pub projects: BTreeSet<String>,
     pub tasks: Vec<ProductTask>,
+    pub milestones: Vec<ProductMilestone>,
     pub failed_projects: BTreeSet<String>,
     pub unreadable: BTreeMap<String, usize>,
     pub conversation_tasks: BTreeMap<String, String>,
@@ -1660,6 +1739,12 @@ impl From<WorkplaceMsg> for DesktopMessage {
 impl From<ProjectPageMsg> for DesktopMessage {
     fn from(msg: ProjectPageMsg) -> Self {
         Self::ProjectPage(msg)
+    }
+}
+
+impl From<MilestoneMsg> for DesktopMessage {
+    fn from(msg: MilestoneMsg) -> Self {
+        ProjectPageMsg::Milestone(msg).into()
     }
 }
 

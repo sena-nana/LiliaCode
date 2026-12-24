@@ -2511,6 +2511,7 @@ dependencies = [
  "mutsuki-agent-adapter-api",
  "mutsuki-agent-contracts",
  "nana-ui",
+ "nana-ui-core",
  "nana-ui-devtools",
  "nana-ui-platform",
  "notify",

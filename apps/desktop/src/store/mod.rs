@@ -1,5 +1,6 @@
 pub mod attention;
 pub mod conversation;
+pub mod milestones;
 pub mod overlay;
 pub mod project_page;
 pub mod settings;
@@ -18,6 +19,7 @@ use crate::timeline::timeline_entries_from_harness;
 
 pub use attention::*;
 pub use conversation::*;
+pub use milestones::*;
 pub use overlay::*;
 pub use project_page::*;
 pub use settings::*;

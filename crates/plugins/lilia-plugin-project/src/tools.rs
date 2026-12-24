@@ -31,6 +31,8 @@ pub const TASK_TOOL_PROTOCOL: &str = "lilia.task.tool/execute@1";
 
 const LIST: &str = "task.list";
 const GET: &str = "task.get";
+/// Also under `task.`, because that name decides which sessions get these tools.
+const MILESTONES: &str = "task.milestones";
 pub(crate) const CREATE: &str = "task.create";
 pub(crate) const UPDATE: &str = "task.update";
 pub const SET_PROGRESS: &str = "task.set_progress";
@@ -49,6 +51,11 @@ impl ProtocolSpec for TaskToolProtocol {}
 
 pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
     let task_id = json!({ "type": "string", "minLength": 1 });
+    let milestone_id = json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "An id from task.milestones"
+    });
     let status = json!({
         "type": "string",
         "enum": ["todo", "in_progress", "blocked", "done", "cancelled"]
@@ -76,6 +83,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                 "type": "object",
                 "properties": {
                     "status": status,
+                    "milestone_id": milestone_id,
                     "include_archived": { "type": "boolean" },
                     "offset": { "type": "integer", "minimum": 0 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
@@ -85,7 +93,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         read(
             GET,
-            "Read one task with its revision, completion criteria, dependencies and \
+            "Read one task with its revision, completion criteria, dependencies, milestone and \
              conversations. Without task_id it is the task this conversation is linked to. If the \
              result has next_description_offset or next_criteria_offset, call again with it to \
              read on",
@@ -95,6 +103,21 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                     "task_id": task_id,
                     "description_offset": { "type": "integer", "minimum": 0 },
                     "criteria_offset": { "type": "integer", "minimum": 0 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        read(
+            MILESTONES,
+            "List the milestones of this conversation's project with their dates and how far their \
+             tasks are. With milestone_id, read one of them with its description. Continue from \
+             next_offset or next_description_offset. Milestones cannot be changed by tools",
+            json!({
+                "type": "object",
+                "properties": {
+                    "milestone_id": milestone_id,
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "description_offset": { "type": "integer", "minimum": 0 }
                 },
                 "additionalProperties": false
             }),
@@ -117,6 +140,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                         "items": criterion
                     },
                     "depends_on": ids,
+                    "milestone_id": milestone_id,
                     "link_conversation": {
                         "type": "boolean",
                         "description": "Link this conversation to the new task"
@@ -129,7 +153,8 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
             UPDATE,
             "Change one thing about a task (requires approval). Fields by action: edit takes \
              title, description, priority, tags (an empty description removes it, tags replace \
-             all tags); set_dependencies takes depends_on, the full new list; add_criterion \
+             all tags); set_dependencies takes depends_on, the full new list; set_milestone \
+             takes milestone_id (an empty one takes the task out of its milestone); add_criterion \
              takes text; edit_criterion takes criterion_id and text and unchecks it; \
              remove_criterion takes criterion_id; link_conversation takes nothing and links this \
              conversation. Make one change at a time: every change raises the revision, so take the \
@@ -146,6 +171,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                         "enum": [
                             "edit",
                             "set_dependencies",
+                            "set_milestone",
                             "add_criterion",
                             "edit_criterion",
                             "remove_criterion",
@@ -157,6 +183,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                     "priority": priority,
                     "tags": tags,
                     "depends_on": ids,
+                    "milestone_id": { "type": "string" },
                     "criterion_id": { "type": "string" },
                     "text": criterion
                 },
@@ -290,6 +317,7 @@ pub fn execute_tool_request(
     let scope = || resolve(&tools.scopes, request.session_id.as_deref());
     match request.name.as_str() {
         LIST => view::list(&tools.service, &scope()?, &input::parse(&request.input)?),
+        MILESTONES => view::milestones(&tools.service, &scope()?, &input::parse(&request.input)?),
         GET => view::get(&tools.service, &scope()?, &input::parse(&request.input)?),
         name if WRITE_TOOLS.contains(&name) => {
             let call = write::Call::new(&approved(request)?.request)?;

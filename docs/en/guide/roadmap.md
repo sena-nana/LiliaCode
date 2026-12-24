@@ -7,7 +7,7 @@ LiliaCode's roadmap is organized around one goal: letting one developer run seve
 - Project management: open local projects, rename, pin, archive, and delete.
 - Conversations and tasks: separate records that can be linked; tasks are managed on the project page, and agents can read them and, once approved, change them.
 - Task dependencies: persisted, with cycles refused; shown and set on the project page, with a reminder once all are done.
-- Milestone storage: milestones and task links are persisted; the desktop roadmap page is still to come.
+- Milestones: managed on the project page, with task progress, overdue dates, and a hint once all tasks are done.
 - Plugin and toolchain integration: MCP, Skill, Plugin, and Hook management plus runtime injection are available.
 - Agent execution: long-running processes, command isolation, background subagents, todo lists, fallback providers, and cost limits.
 - Memory baseline: user-level and project-level memories can be saved manually and injected at session startup as the Layer 1 baseline.

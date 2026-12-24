@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
-    Actor, ConflictKind, Page, PageRequest, ProductCommandMeta, ProductConversation,
-    ProductEntityKind, ProductError, ProductEvent, ProductEventSequence, ProductResult,
-    ProductRevision, ProductTask, Project, ProjectId, TaskId,
+    Actor, ConflictKind, LocalDate, Page, PageRequest, ProductCommandMeta, ProductConversation,
+    ProductEntityKind, ProductError, ProductEvent, ProductEventSequence, ProductMilestone,
+    ProductResult, ProductRevision, ProductTask, Project, ProjectId, TaskId,
 };
 use lilia_storage::{NewProductEvent, ProductTx, SqliteProductStore, UnreadableTask};
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,8 @@ use serde_json::Value;
 
 use crate::notify::Subscribers;
 use crate::{
-    CommandError, CommandOutcome, CommandResult, CommandValue, ProductCommand, Subscription, task,
+    CommandError, CommandOutcome, CommandResult, CommandValue, MilestoneOverview, ProductCommand,
+    Subscription, milestone, milestone_overview, task,
 };
 
 /// Subscribers hear only of the commands of their own service, so a store must have one service.
@@ -146,6 +147,29 @@ impl ProductService {
         self.store.list_unreadable_project_tasks(project_id)
     }
 
+    /// In their order, completed and cancelled ones included.
+    pub fn milestones_in_project(
+        &self,
+        project_id: &ProjectId,
+    ) -> ProductResult<Vec<ProductMilestone>> {
+        self.store.list_project_milestones(project_id)
+    }
+
+    /// The milestones as [`Self::milestones_in_project`], each with what follows from its tasks.
+    /// `today` is the date where the user is.
+    pub fn milestone_overviews(
+        &self,
+        project_id: &ProjectId,
+        today: LocalDate,
+    ) -> ProductResult<Vec<MilestoneOverview>> {
+        let milestones = self.milestones_in_project(project_id)?;
+        let tasks = self.tasks_in_project(project_id)?;
+        Ok(milestones
+            .into_iter()
+            .map(|one| milestone_overview(one, &tasks, today))
+            .collect())
+    }
+
     /// Archived ones included.
     pub fn conversations_of_task(&self, id: &TaskId) -> ProductResult<Vec<ProductConversation>> {
         let mut conversations = self.store.list_conversations()?;
@@ -197,6 +221,13 @@ fn run(tx: &ProductTx<'_>, meta: &ProductCommandMeta, command: &ProductCommand) 
         }
         ProductCommand::ChangeTask { id, change } => {
             task::change(tx, context, id, meta.expected_revision, change)?
+        }
+        ProductCommand::CreateMilestone(new) => {
+            expect_nothing(meta)?;
+            milestone::create(tx, new)?
+        }
+        ProductCommand::ChangeMilestone { id, change } => {
+            milestone::change(tx, id, meta.expected_revision, change)?
         }
     };
 

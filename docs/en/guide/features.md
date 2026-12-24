@@ -38,7 +38,7 @@ Checked items are currently usable as user-facing features. Unchecked items stil
 - [ ] Automatic orchestration: framework exists; multi-agent scheduling targets `v2.0`.
 - [ ] Plugin system (partial): official Claude/Codex extension management removed; AgentKit-native MCP/Skill/Hook surface is still iterating.
 - [x] Memory: manual user/project memories with Layer 1 injection at session start.
-- [ ] Roadmap and milestones: milestones are stored; the desktop app has no roadmap page yet.
+- [x] Milestones: create, order, and edit them on the project page, with task progress, blocked and waiting tasks, and overdue dates; agents can read milestones and, once approved, put tasks into them.
 - [ ] Helper agents: lower-cost assistants target `v2.0`.
 - [x] Built-in Lilia protocol: single product backend path `native-agentkit`.
 

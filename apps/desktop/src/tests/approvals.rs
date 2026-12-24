@@ -273,7 +273,7 @@ fn a_card_whose_task_changed_can_only_be_dismissed() {
         shown: before.shown_digest(),
     });
     let row = card.row().unwrap();
-    assert!(row.task.unwrap().shown.is_outdated);
+    assert!(row.task.unwrap().shown.outdated.is_some());
     for target in [
         target_ids::approval_approve_target_id,
         target_ids::approval_criteria_only_target_id,

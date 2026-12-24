@@ -24,7 +24,8 @@ const DEFAULT_CODING_MAX_STEPS: u32 = 24;
 const MAX_TRANSIENT_TURN_RETRIES: usize = 2;
 const PERMISSION_REQUEST_LABEL: &str = "PermissionRequest";
 /// Marks the event that stores that only the criteria of a call were approved.
-pub(crate) const CRITERIA_ONLY_SOURCE: &str = "lilia.approval.criteria_only";
+const CRITERIA_ONLY_SOURCE: &str = "lilia.approval.criteria_only";
+const APPROVAL_KIND: &str = "approval";
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -1848,13 +1849,14 @@ impl<'a> LiliaConversationBridge<'a> {
     }
 
     /// Puts the changes of tasks among `calls`, which are those of one answer in its order, into
-    /// words. Leaves out what is settled without a person. With `try_first`, a call that cannot
-    /// succeed is refused instead of asked about; that takes the write lock of the store.
+    /// words. Leaves out what is settled without a person. With `answers`, a call that cannot
+    /// succeed is refused instead of asked about, unless one of them is for a card that may already
+    /// have said so; that takes the write lock of the store.
     fn describe_task_calls(
         &self,
         conversation_id: &ConversationId,
         calls: &mut [JudgedCall],
-        try_first: bool,
+        answers: Option<&[ApprovalAnswer]>,
     ) {
         let Some(tools) = self.engine.task_tools() else {
             return;
@@ -1872,10 +1874,12 @@ impl<'a> LiliaConversationBridge<'a> {
                     && !TaskApproval::is_outdated(tools, request, call.input());
                 continue;
             }
-            if try_first
+            let is_outdated = || TaskApproval::is_outdated(tools, request, call.input());
+            if let Some(answers) = answers
                 && !follows_another
                 && let Err(error) = check_call(tools, request, call.input())
                 && error.code != "task.unavailable"
+                && !(answers.iter().any(|it| is_answer(&it.decision, request)) && is_outdated())
             {
                 call.refusal = Some(format!("the call cannot succeed: {}", error.message));
                 continue;
@@ -1907,7 +1911,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 text: format!("只批准了完成条件：{}", approved.shown.to_text()),
                 provenance: ContextProvenance::new(
                     CRITERIA_ONLY_SOURCE,
-                    "approval",
+                    APPROVAL_KIND,
                     &request.action_id,
                     request.version.to_string(),
                 ),
@@ -2064,7 +2068,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 .iter()
                 .filter_map(|request| judged.find(request))
                 .collect();
-            self.describe_task_calls(conversation_id, &mut calls, true);
+            self.describe_task_calls(conversation_id, &mut calls, Some(&answers));
             for call in calls {
                 judged.update(call);
             }
@@ -2155,7 +2159,7 @@ impl<'a> LiliaConversationBridge<'a> {
             }
             calls.push(call);
         }
-        self.describe_task_calls(conversation_id, &mut calls, false);
+        self.describe_task_calls(conversation_id, &mut calls, None);
         for call in calls {
             if let Some(pending) = view
                 .pending_approvals
@@ -3352,10 +3356,10 @@ impl<'a> LiliaConversationBridge<'a> {
                     }
                 }
             }
-            let leaves_plan_mode = plan_approved && self.is_conversation_plan_mode(conversation_id);
-            if plan_approved {
-                self.engine.plan_modes().approve_and_exit(conversation_id)?;
-            }
+            let plan_modes = self.engine.plan_modes();
+            let plan_mode_exit = plan_approved
+                .then(|| plan_modes.exit_until_dropped(conversation_id))
+                .transpose()?;
 
             let session = self.ensure_conversation_session(conversation_id)?;
             let pre_resolve_seq = session.next_event_sequence;
@@ -3380,8 +3384,10 @@ impl<'a> LiliaConversationBridge<'a> {
                 model_override.as_deref(),
                 reasoning_effort,
             );
-            if leaves_plan_mode && !self.has_answer_since(&session.session_id, pre_resolve_seq) {
-                let _ = self.engine.plan_modes().restore_active(conversation_id);
+            if let Some(exit) = plan_mode_exit
+                && self.has_answer_since(&session.session_id, pre_resolve_seq)
+            {
+                exit.keep();
             }
             match result {
                 Ok(result) => {
@@ -3963,12 +3969,18 @@ fn transient_retry_backoff(attempt: usize) -> Duration {
     }
 }
 
+/// Whether this is the note that a person approved only the criteria of a call. A plugin can take
+/// the same id for its context, but not the kind.
+pub(crate) fn is_criteria_only_note(provenance: &ContextProvenance) -> bool {
+    provenance.provider_id == CRITERIA_ONLY_SOURCE && provenance.source_kind == APPROVAL_KIND
+}
+
 /// Whether a person approved only the criteria of the call before. It was asked again because the
 /// program was restarted since then.
 fn chose_criteria_only(session: &AgentSession, request: &PermissionRequest) -> bool {
     session.events.iter().any(|envelope| {
         matches!(&envelope.event, AgentEvent::ContextInjected { turn_id, provenance, .. }
-            if provenance.provider_id == CRITERIA_ONLY_SOURCE
+            if is_criteria_only_note(provenance)
                 && *turn_id == request.turn_id
                 && provenance.source_id == request.action_id
                 && provenance.source_version == request.version.to_string())

@@ -1,4 +1,7 @@
-use lilia_contracts::{ConversationId, ProductTaskPriority, ProductTaskStatus, ProjectId, TaskId};
+use lilia_contracts::{
+    ConversationId, LocalDate, MilestoneId, ProductMilestoneStatus, ProductTaskPriority,
+    ProductTaskStatus, ProjectId, TaskId,
+};
 use serde::Serialize;
 
 /// What someone wants to change. Who wants it is in [`lilia_contracts::ProductCommandMeta`].
@@ -11,6 +14,12 @@ pub enum ProductCommand {
         id: TaskId,
         change: TaskChange,
     },
+    /// Takes no expected revision. The new milestone is the last one of its project.
+    CreateMilestone(NewMilestone),
+    ChangeMilestone {
+        id: MilestoneId,
+        change: MilestoneChange,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -22,6 +31,9 @@ pub struct NewTask {
     pub tags: Vec<String>,
     pub completion_criteria: Vec<String>,
     pub depends_on: Vec<TaskId>,
+    /// Of the same project and still open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone_id: Option<MilestoneId>,
     /// The conversation the task is made from. It is linked together with the creation.
     pub conversation: Option<ConversationId>,
 }
@@ -36,6 +48,7 @@ impl NewTask {
             tags: Vec::new(),
             completion_criteria: Vec::new(),
             depends_on: Vec::new(),
+            milestone_id: None,
             conversation: None,
         }
     }
@@ -94,6 +107,9 @@ pub enum TaskChange {
     },
     /// Replaces all dependencies.
     SetDependencies(Vec<TaskId>),
+    /// Puts the task into a milestone of its project that is still open, in place of the one it has,
+    /// or into none.
+    SetMilestone(Option<MilestoneId>),
     /// Whether to tell the user once everything the task depends on is done.
     SetReadyReminder(bool),
     /// The user knows that the task can start. Does nothing while it cannot, and leaves the
@@ -110,4 +126,58 @@ pub enum TaskChange {
     Delete,
     LinkConversation(ConversationId),
     UnlinkConversation(ConversationId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NewMilestone {
+    pub project_id: ProjectId,
+    pub title: String,
+    pub description: Option<String>,
+    pub start_date: Option<LocalDate>,
+    pub due_date: Option<LocalDate>,
+}
+
+impl NewMilestone {
+    pub fn new(project_id: ProjectId, title: impl Into<String>) -> Self {
+        Self {
+            project_id,
+            title: title.into(),
+            description: None,
+            start_date: None,
+            due_date: None,
+        }
+    }
+}
+
+/// Fields left at `None` stay as they are, `Some(None)` removes the value.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MilestonePatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<Option<LocalDate>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<Option<LocalDate>>,
+}
+
+/// Every change needs the expected revision of the milestone. None of them changes a task, except
+/// that [`MilestoneChange::Delete`] takes its tasks out of the milestone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MilestoneChange {
+    Edit(MilestonePatch),
+    /// See [`crate::allowed_milestone_statuses`].
+    SetStatus {
+        status: ProductMilestoneStatus,
+        /// The user knows that tasks are unfinished and completes the milestone all the same.
+        /// Without it that is [`crate::CommandError::UnfinishedTasks`].
+        despite_unfinished: bool,
+    },
+    /// Moves the milestone behind `after`, which is of the same project, or to the front.
+    Reorder {
+        after: Option<MilestoneId>,
+    },
+    Delete,
 }

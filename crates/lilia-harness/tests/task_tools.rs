@@ -5,14 +5,17 @@ mod support;
 use std::sync::Arc;
 
 use lilia_contracts::{
-    Actor, ConversationId, IdempotencyKey, ProductCommandMeta, ProductTask, ProductTaskStatus,
+    Actor, ConversationId, ExpectedRevision, IdempotencyKey, ProductCommandMeta, ProductTask,
+    ProductTaskStatus,
 };
 use lilia_harness::{
     AgentRunResult, AgentRunStatus, ApprovalAnswer, LiliaHarnessOptions, LiliaHarnessRuntime,
     LiliaMode, LiliaPermissionMode, LiliaProviderConfig, PendingApproval, PermissionDecisionKind,
     PermissionRule, PermissionRuleAction, RemoteCommandHandler,
 };
-use lilia_product::{NewTask, ProductCommand, TaskChange, TaskPatch};
+use lilia_product::{
+    CommandOutcome, MilestoneChange, NewMilestone, NewTask, ProductCommand, TaskChange, TaskPatch,
+};
 use mutsuki_agent_contracts::{
     AgentEvent, AgentToolCall, AgentUsage, ModelGenerateRequest, ProtocolError, ProtocolErrorClass,
 };
@@ -168,13 +171,21 @@ fn execute(
     command: ProductCommand,
     task: Option<&ProductTask>,
 ) -> ProductTask {
+    let revision = task.map(|task| task.revision.into());
+    run(runtime, command, revision).task().unwrap().clone()
+}
+
+fn run(
+    runtime: &LiliaHarnessRuntime,
+    command: ProductCommand,
+    revision: Option<ExpectedRevision>,
+) -> CommandOutcome {
     let key = format!("user-{:?}", runtime.product_service().cursor().unwrap());
     let mut meta =
         ProductCommandMeta::create(key.clone(), IdempotencyKey::new(key).unwrap()).unwrap();
     meta.actor = Some(Actor::User);
-    meta.expected_revision = task.map(|task| task.revision.into());
-    let outcome = runtime.product_service().execute(&meta, &command).unwrap();
-    outcome.task().unwrap().clone()
+    meta.expected_revision = revision;
+    runtime.product_service().execute(&meta, &command).unwrap()
 }
 
 fn dump(request: &ModelGenerateRequest) -> String {
@@ -338,7 +349,7 @@ fn an_answer_counts_only_for_what_its_card_offered() {
         assert_eq!(result.status, AgentRunStatus::WaitingApproval);
     }
     let new = fixture.pending().remove(0);
-    assert!(new.task.unwrap().shown.is_outdated);
+    assert!(new.task.unwrap().shown.outdated.is_some());
     assert_eq!(fixture.checked(), 0);
 }
 
@@ -507,13 +518,51 @@ fn a_change_between_approval_and_last_answer_does_not_let_a_call_write() {
     edit(&outdated, "改名");
     outdated.prompt();
     let open = outdated.pending();
-    assert!(open[0].task.as_ref().unwrap().shown.is_outdated);
+    assert!(open[0].task.as_ref().unwrap().shown.outdated.is_some());
     outdated.answer(&open[0], open[0].digest());
     edit(&outdated, "再改名");
     outdated.submit(&open[1], PermissionDecisionKind::Approved, None);
     assert_eq!(outdated.stored().status, ProductTaskStatus::Todo);
     let heard = outdated.last_request();
     assert!(heard.contains("the task was changed since you read it, so nothing was written"));
+}
+
+#[test]
+fn a_waiting_card_and_the_model_hear_that_the_milestone_is_gone() {
+    for restart in [false, true] {
+        let mut fixture = Fixture::new(LiliaPermissionMode::Ask, |_| vec![text("unused")]);
+        let project = fixture.task.project_id.clone();
+        let new = ProductCommand::CreateMilestone(NewMilestone::new(project, "首个版本"));
+        let milestone = run(&fixture.runtime, new, None)
+            .milestone()
+            .unwrap()
+            .clone();
+        let input = json!({ "title": "打包", "milestone_id": milestone.id });
+        let mut calls = vec![tool_call("create", "task.create", input)];
+        fixture
+            .adapter
+            .set_script(move |_| calls.pop().unwrap_or_else(|| text("ok")));
+        assert_eq!(fixture.prompt().status, AgentRunStatus::WaitingApproval);
+        let before = fixture.pending().remove(0);
+        assert!(before.task.as_ref().unwrap().shown.outdated.is_none());
+
+        let delete = ProductCommand::ChangeMilestone {
+            id: milestone.id.clone(),
+            change: MilestoneChange::Delete,
+        };
+        run(&fixture.runtime, delete, Some(milestone.revision.into()));
+        if restart {
+            fixture.restart();
+        }
+        let card = fixture.pending().remove(0);
+        let shown = &card.task.as_ref().unwrap().shown;
+        assert!(shown.outdated.is_some());
+        let seen = Some(card.digest());
+        let result = fixture.submit(&card, PermissionDecisionKind::Rejected, seen);
+        assert_eq!(result.status, AgentRunStatus::Completed, "{restart}");
+        let heard = fixture.last_request();
+        assert!(heard.contains("it was deleted, completed or cancelled"));
+    }
 }
 
 /// An edit, and a finish that expects the task as the edit leaves it.

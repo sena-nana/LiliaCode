@@ -99,6 +99,7 @@ mutsuki-agent-testkit = { git = "https://github.com/sena-nana/Mutsuki.git", rev 
 
 # NanaUI (pinned immutable Git revision)
 nana-ui = { git = "https://github.com/sena-nana/NanaUI.git", rev = "19dd3099f9bcddd957decbcd2458989b247b5847", features = ["full", "icons-tabler", "view-macro"] }
+nana-ui-core = { git = "https://github.com/sena-nana/NanaUI.git", rev = "19dd3099f9bcddd957decbcd2458989b247b5847", package = "nana-ui-core" }
 nana-ui-platform = { git = "https://github.com/sena-nana/NanaUI.git", rev = "19dd3099f9bcddd957decbcd2458989b247b5847", package = "nana-ui-platform" }
 nana-ui-devtools = { git = "https://github.com/sena-nana/NanaUI.git", rev = "19dd3099f9bcddd957decbcd2458989b247b5847", features = ["offscreen", "headless-host"] }
 

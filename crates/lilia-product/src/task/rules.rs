@@ -107,7 +107,7 @@ pub(super) fn criterion_text(text: &str) -> ProductResult<String> {
         .ok_or_else(|| invalid("text", "completion criterion must not be empty"))
 }
 
-pub(super) fn optional_text(text: Option<&str>) -> Option<String> {
+pub(crate) fn optional_text(text: Option<&str>) -> Option<String> {
     text.map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned)

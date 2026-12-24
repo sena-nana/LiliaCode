@@ -11,11 +11,13 @@ use lilia_contracts::{
 use lilia_storage::{ProductTx, ensure_expected_revision};
 
 use crate::service::{Applied, AppliedEvent, Context};
-use crate::{CommandError, CommandValue, NewTask, TaskChange, readiness};
+use crate::{CommandError, CommandValue, NewTask, TaskChange, milestone, readiness};
 
 pub use rules::allowed_statuses;
+pub(crate) use rules::optional_text;
 
 const DEPENDENCIES_CHANGED: &str = "dependencies_changed";
+pub(crate) const MILESTONE_CHANGED: &str = "milestone_changed";
 const STATUS_CHANGED: &str = "status_changed";
 const LINKED: &str = "linked_to_task";
 const UNLINKED: &str = "unlinked_from_task";
@@ -54,6 +56,10 @@ pub(crate) fn create(
         )?;
         let tasks = tx.project_tasks(&task.project_id)?;
         task.ready_notice = !readiness(&task, &tasks).waiting_for.is_empty();
+    }
+    if let Some(id) = &new.milestone_id {
+        milestone::expect_open(tx, &task.project_id, id)?;
+        task.milestone_id = Some(id.clone());
     }
     task.sort_order = tx.next_sort_order(&task.project_id, task.status)?;
     task.created_at = context.now;
@@ -177,6 +183,15 @@ pub(crate) fn change(
             task.depends_on =
                 dependencies::validate(id, &task.project_id, depends_on, &tx.task_dependencies()?)?;
             DEPENDENCIES_CHANGED
+        }
+        TaskChange::SetMilestone(milestone) => {
+            if let Some(id) = milestone
+                && task.milestone_id != *milestone
+            {
+                milestone::expect_open(tx, &task.project_id, id)?;
+            }
+            task.milestone_id = milestone.clone();
+            MILESTONE_CHANGED
         }
         TaskChange::SetReadyReminder(remind) => {
             task.remind_when_ready = *remind;
@@ -452,19 +467,19 @@ fn no_revision() -> CommandError {
     )
 }
 
-fn not_found(entity: &str, id: &str) -> CommandError {
+pub(crate) fn not_found(entity: &str, id: &str) -> CommandError {
     CommandError::Product(ProductError::NotFound {
         entity: entity.into(),
         id: id.into(),
     })
 }
 
-fn refused(message: &str) -> CommandError {
+pub(crate) fn refused(message: &str) -> CommandError {
     CommandError::Product(ProductError::InvalidState {
         message: message.into(),
     })
 }
 
-fn invalid(field: &str, message: &str) -> CommandError {
+pub(crate) fn invalid(field: &str, message: &str) -> CommandError {
     CommandError::Product(rules::invalid(field, message))
 }

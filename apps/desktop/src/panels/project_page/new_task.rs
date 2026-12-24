@@ -20,10 +20,10 @@ use crate::store::{
 };
 use crate::target_ids::{self, bind_target};
 
-const DIALOG_WIDTH_PX: f32 = 520.0;
-const DESCRIPTION_HEIGHT_PX: f32 = 72.0;
+pub(super) const DIALOG_WIDTH_PX: f32 = 520.0;
+pub(super) const DESCRIPTION_HEIGHT_PX: f32 = 72.0;
 
-fn field(label: &'static str, input: impl IntoView) -> impl IntoView {
+pub(super) fn field(label: &'static str, input: impl IntoView) -> impl IntoView {
     widget(
         Stack::column(6.0)
             .width(LengthSpec::Fill)

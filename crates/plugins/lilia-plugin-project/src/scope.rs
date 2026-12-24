@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use lilia_contracts::{
-    ConflictKind, ConversationId, ProductConversation, ProductError, ProductResult, ProductTask,
-    ProjectId, TaskId,
+    ConflictKind, ConversationId, MilestoneId, ProductConversation, ProductError, ProductMilestone,
+    ProductResult, ProductTask, ProjectId, TaskId,
 };
-use lilia_product::{CommandError, ProductService};
+use lilia_product::{CommandError, ProductService, accepts_tasks};
 use mutsuki_agent_contracts::{AgentError, AgentResult};
 
-use crate::text::shown;
+use crate::text::{block, line, shown};
 
 /// Where a session works, as the host has stored it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +65,38 @@ pub(crate) fn task_in_scope(
     Ok(shown(task))
 }
 
+/// All milestones of the project, with text that is safe to show.
+pub(crate) fn milestones_in_scope(
+    service: &ProductService,
+    scope: &TaskScope,
+) -> AgentResult<Vec<ProductMilestone>> {
+    let mut milestones = service
+        .milestones_in_project(&scope.project_id)
+        .map_err(product_error)?;
+    for milestone in &mut milestones {
+        milestone.title = line(&milestone.title);
+        milestone.description = milestone.description.as_deref().map(block);
+    }
+    Ok(milestones)
+}
+
+pub(crate) fn milestone<'a>(
+    milestones: &'a [ProductMilestone],
+    id: &MilestoneId,
+) -> AgentResult<&'a ProductMilestone> {
+    let found = milestones.iter().find(|milestone| &milestone.id == id);
+    found.ok_or_else(|| AgentError::not_found(format!("the project has no milestone `{id}`")))
+}
+
+/// `None` for a milestone that takes no tasks of the project, whatever the reason.
+pub(crate) fn open_milestone<'a>(
+    milestones: &'a [ProductMilestone],
+    id: &MilestoneId,
+) -> Option<&'a ProductMilestone> {
+    let mut open = milestones.iter().filter(|one| accepts_tasks(one));
+    open.find(|milestone| &milestone.id == id)
+}
+
 pub(crate) fn product_error(error: ProductError) -> AgentError {
     let message = error.to_string();
     match error {
@@ -89,6 +121,9 @@ pub(crate) fn command_error(error: CommandError) -> AgentError {
         CommandError::Product(error) => product_error(error),
         CommandError::DependencyCycle { .. } => {
             AgentError::new("task.dependency_cycle", error.to_string())
+        }
+        CommandError::UnfinishedTasks { .. } => {
+            AgentError::new("task.invalid_state", error.to_string())
         }
         CommandError::Stale { .. } => AgentError::new("task.stale", error.to_string()),
     }

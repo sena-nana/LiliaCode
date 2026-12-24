@@ -459,6 +459,21 @@ impl PlanModeRegistry {
         self.persist(&snapshot)
     }
 
+    /// Exits Plan Mode like [`Self::approve_and_exit`], for the time being: until the exit is kept,
+    /// dropping it restores the state from before.
+    pub(crate) fn exit_until_dropped<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> Result<PlanModeExit<'a>, HarnessError> {
+        let exit = PlanModeExit {
+            modes: self,
+            conversation_id,
+            restores: self.is_enabled(conversation_id),
+        };
+        self.approve_and_exit(conversation_id)?;
+        Ok(exit)
+    }
+
     /// Consumes a pending one-shot manual Plan Mode exit reminder for `conversation_id`.
     pub fn take_pending_exit_reminder(&self, conversation_id: &ConversationId) -> bool {
         self.state
@@ -499,6 +514,26 @@ impl PlanModeRegistry {
         let encoded = serde_json::to_string_pretty(snapshot)?;
         std::fs::write(path, encoded)?;
         Ok(())
+    }
+}
+
+pub(crate) struct PlanModeExit<'a> {
+    modes: &'a PlanModeRegistry,
+    conversation_id: &'a ConversationId,
+    restores: bool,
+}
+
+impl PlanModeExit<'_> {
+    pub(crate) fn keep(mut self) {
+        self.restores = false;
+    }
+}
+
+impl Drop for PlanModeExit<'_> {
+    fn drop(&mut self) {
+        if self.restores {
+            let _ = self.modes.restore_active(self.conversation_id);
+        }
     }
 }
 

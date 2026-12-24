@@ -41,6 +41,8 @@ const HOOK_OUTPUT_LINES: usize = 5;
 const HOOK_OUTPUT_CHARS: usize = 400;
 /// How often an undo tries again while another git process holds the index, 100 ms apart.
 const INDEX_LOCK_RETRIES: usize = 20;
+/// How many links one path may lead through, as on Linux.
+const MAX_LINKS: usize = 40;
 /// Hooks that a merge runs, the first three only for a merge commit.
 const MERGE_HOOKS: [&str; 6] = [
     "pre-merge-commit",
@@ -918,9 +920,24 @@ impl<'a> MergeScratch<'a> {
         )?;
         let raw = complete_stdout(output, "git diff-index", MAX_PATH_LIST_BYTES)?;
         let differs: BTreeSet<&[u8]> = raw.split(|byte| *byte == 0).collect();
+        // Git writes the index after the files, so it does not know of a checkout that was cut off.
+        let changed: BTreeSet<Vec<u8>> = changed_paths(root, "--untracked-files=no")?
+            .into_iter()
+            .collect();
+        let in_place = |path: &Vec<u8>| {
+            if !differs.contains(path.as_slice()) {
+                return true;
+            }
+            if merged.deleted.contains(path) {
+                return changed.contains(path)
+                    && std::fs::symlink_metadata(disk_path(root, path)).is_err();
+            }
+            (merged.added.contains(path) || changed.contains(path))
+                && written_by_merge(root, new, path, Checkout::Interrupted)
+        };
         let files: Vec<String> = merged
             .paths()
-            .filter(|path| uncommitted.contains(path) && !differs.contains(path.as_slice()))
+            .filter(|path| uncommitted.contains(path) && in_place(path))
             .map(display_path)
             .collect();
         Ok((!files.is_empty()).then_some(MergeRejection::Interrupted { files }))
@@ -1012,98 +1029,201 @@ fn changed_hooks(
     merged: &str,
     kind: MergeKind,
 ) -> Result<Vec<String>, CodingError> {
-    let Some(hooks_dir) = hooks_dir_in_tree(root)? else {
+    let mut configured = git_dir_path(root, "hooks")?;
+    if !configured.starts_with(root.root()) {
+        // Written another way, it can still be a directory of the repository.
+        configured = configured.canonicalize().unwrap_or(configured);
+    }
+    let tree = MergedTree::read(root, old, merged)?;
+    // The merge may be what brings the directory.
+    let Some(hooks_dir) = tree.follow(&configured) else {
         return Ok(Vec::new());
     };
     // Husky points git at generated files in `_`, which run the file of that name one level up.
-    let husky = hooks_dir.strip_suffix("/_");
-    let dir = husky.unwrap_or(&hooks_dir);
-
-    let output = run_git_bounded(
-        root,
-        &[
-            "--literal-pathspecs",
-            "diff-tree",
-            "-r",
-            "-z",
-            "--no-renames",
-            "--raw",
-            old,
-            merged,
-            "--",
-            dir,
-        ],
-        MAX_PATH_LIST_BYTES,
-    )?;
-    let raw = complete_stdout(output, "git diff-tree", MAX_PATH_LIST_BYTES)?;
-    let raw = String::from_utf8_lossy(&raw);
-    let mut fields = raw.split('\0');
-    let mut modes = BTreeMap::new();
-    while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
-        modes.insert(path, change.split(' ').nth(1).unwrap_or_default());
-    }
+    let husky = hooks_dir
+        .path
+        .ends_with("_")
+        .then(|| hooks_dir.path.parent());
+    let husky = husky.flatten().map(Path::to_path_buf);
 
     // Git skips a hook that is not executable, except on Windows.
-    let present = |path: &str, executable: bool| match modes.get(path) {
-        Some(&"000000" | &"160000") => false,
-        Some(&mode) => !executable || cfg!(windows) || mode != "100644",
-        None => std::fs::metadata(root.root().join(path))
-            .is_ok_and(|meta| meta.is_file() && (!executable || is_executable(&meta))),
+    let present = |path: &Path, executable: bool| {
+        let Some(found) = tree.follow(path) else {
+            return false;
+        };
+        match tree.mode(&found.path) {
+            Some("000000" | "160000") => false,
+            Some(mode) => !executable || cfg!(windows) || mode != "100644",
+            None => std::fs::metadata(&found.path)
+                .is_ok_and(|meta| meta.is_file() && (!executable || is_executable(&meta))),
+        }
     };
-    let runs = |hook: &str| {
-        present(&format!("{hooks_dir}/{hook}"), true)
-            && (husky.is_none() || present(&format!("{dir}/{hook}"), false))
+    let runs = |hook: &&str| {
+        present(&hooks_dir.path.join(hook), true)
+            && husky
+                .as_ref()
+                .is_none_or(|dir| present(&dir.join(hook), false))
     };
     let names = match kind {
         MergeKind::MergeCommit => &MERGE_HOOKS[..],
         _ => &MERGE_HOOKS[3..],
     };
-    let unused = |name: &str| !names.contains(&name) || !runs(name);
-    if names.iter().all(|name| unused(name)) {
+    let mut used: Vec<&str> = names.iter().copied().filter(runs).collect();
+    if used.is_empty() {
         return Ok(Vec::new());
     }
-
-    let (mut hooks, mut scripts) = (Vec::new(), Vec::new());
-    for (path, mode) in &modes {
-        if matches!(*mode, "000000" | "160000") {
-            continue;
-        }
-        let name = path[dir.len()..].trim_start_matches('/');
-        let name = name.strip_prefix("_/").unwrap_or(name);
+    if used.contains(&"pre-merge-commit") {
         // The sample that git ships for the hook before a merge runs the one for commits.
-        let by_sample = name == "pre-commit" && !unused("pre-merge-commit");
-        let hook = MERGE_HOOKS.contains(&name) || OTHER_HOOKS.contains(&name);
-        if hook && (by_sample || !unused(name)) {
-            hooks.push((*path).to_owned());
-        } else if !hook && !name.ends_with(".md") && !name.starts_with(".git") {
-            scripts.push((*path).to_owned());
+        used.push("pre-commit");
+    }
+
+    let mut hooks: BTreeSet<&str> = hooks_dir.changed.iter().copied().collect();
+    for dir in std::iter::once(&hooks_dir.path).chain(&husky) {
+        for hook in &used {
+            let found = tree.follow(&dir.join(hook));
+            hooks.extend(found.into_iter().flat_map(|found| found.changed));
         }
     }
-    hooks.append(&mut scripts);
-    Ok(hooks)
+    let mut scripts = Vec::new();
+    let dir = husky.as_ref().unwrap_or(&hooks_dir.path);
+    for (path, mode) in &tree.modes {
+        let Ok(name) = tree.top.join(path).strip_prefix(dir).map(Path::to_path_buf) else {
+            continue;
+        };
+        let name = name.strip_prefix("_").unwrap_or(&name).to_string_lossy();
+        let hook = MERGE_HOOKS.contains(&&*name) || OTHER_HOOKS.contains(&&*name);
+        let left = matches!(mode.as_str(), "000000" | "160000");
+        if !hook
+            && *dir != tree.top
+            && !left
+            && !name.ends_with(".md")
+            && !name.starts_with(".git")
+            && !hooks.contains(path.as_str())
+        {
+            scripts.push(path.clone());
+        }
+    }
+    Ok(hooks
+        .into_iter()
+        .map(str::to_owned)
+        .chain(scripts)
+        .collect())
 }
 
-/// Where git looks for hooks, from the root of the repository, if that is among its files.
-fn hooks_dir_in_tree(root: &WorkspaceSandbox) -> Result<Option<String>, CodingError> {
-    let configured = git_dir_path(root, "hooks")?;
-    // The merge may be what brings the directory.
-    let (top, dir) = match (root.root().canonicalize(), configured.canonicalize()) {
-        (Ok(top), Ok(dir)) => (top, dir),
-        _ => (root.root().to_path_buf(), configured),
-    };
-    let Ok(inside) = dir.strip_prefix(top) else {
-        return Ok(None);
-    };
-    let names: Option<Vec<&str>> = inside
-        .components()
-        .map(|part| match part {
-            Component::Normal(name) => name.to_str(),
-            _ => None,
+/// The files of the repository as a merge leaves them, before it does.
+struct MergedTree<'a> {
+    root: &'a WorkspaceSandbox,
+    top: PathBuf,
+    merged: &'a str,
+    /// Of what the merge changes, by path from the root of the repository; `000000` if it goes.
+    modes: BTreeMap<String, String>,
+}
+
+/// Where a path leads.
+struct Followed<'a> {
+    path: PathBuf,
+    /// The links on the way and the file at its end, those that the merge brings or changes.
+    changed: Vec<&'a str>,
+}
+
+impl<'a> MergedTree<'a> {
+    fn read(root: &'a WorkspaceSandbox, old: &str, merged: &'a str) -> Result<Self, CodingError> {
+        let output = run_git_bounded(
+            root,
+            &[
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-renames",
+                "--raw",
+                old,
+                merged,
+            ],
+            MAX_PATH_LIST_BYTES,
+        )?;
+        let raw = complete_stdout(output, "git diff-tree", MAX_PATH_LIST_BYTES)?;
+        let raw = String::from_utf8_lossy(&raw);
+        let mut fields = raw.split('\0');
+        let mut modes = BTreeMap::new();
+        while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
+            let mode = change.split(' ').nth(1).unwrap_or_default();
+            modes.insert(path.to_owned(), mode.to_owned());
+        }
+        Ok(Self {
+            root,
+            top: root.root().to_path_buf(),
+            merged,
+            modes,
         })
-        .collect();
-    Ok(names
-        .filter(|names| names.first().is_some_and(|first| *first != ".git"))
-        .map(|names| names.join("/")))
+    }
+
+    /// The path in the repository and its mode, if the merge changes it.
+    fn change(&self, path: &Path) -> Option<(&str, &str)> {
+        let inside = path.strip_prefix(&self.top).ok()?;
+        let names: Option<Vec<&str>> = inside.iter().map(|name| name.to_str()).collect();
+        let (path, mode) = self.modes.get_key_value(&names?.join("/"))?;
+        Some((path, mode))
+    }
+
+    fn mode(&self, path: &Path) -> Option<&str> {
+        self.change(path).map(|(_, mode)| mode)
+    }
+
+    fn link(&self, path: &Path) -> Option<PathBuf> {
+        match self.change(path) {
+            Some((path, "120000")) => {
+                let object = format!("{}:{path}", self.merged);
+                let args = ["cat-file", "blob", &object];
+                let output = run_git_bounded(self.root, &args, 64 * 1024).ok()?;
+                let target = String::from_utf8(output.stdout).ok()?;
+                output.status.success().then(|| PathBuf::from(target))
+            }
+            Some(_) => None,
+            None => std::fs::read_link(path).ok(),
+        }
+    }
+
+    /// `None` for links that lead in a circle.
+    fn follow(&self, path: &Path) -> Option<Followed<'_>> {
+        let mut rest: Vec<OsString> = Vec::new();
+        let ahead = |rest: &mut Vec<OsString>, path: &Path| {
+            let parts = path.components().rev();
+            rest.extend(parts.map(|part| part.as_os_str().to_owned()));
+        };
+        ahead(&mut rest, path);
+        let mut at = PathBuf::new();
+        let mut changed = Vec::new();
+        let mut links = 0;
+        while let Some(part) = rest.pop() {
+            match Path::new(&part).components().next() {
+                Some(Component::ParentDir) => {
+                    at.pop();
+                    continue;
+                }
+                Some(Component::Normal(_)) => at.push(&part),
+                Some(Component::CurDir) | None => continue,
+                // The start of an absolute path.
+                Some(_) => {
+                    at.push(&part);
+                    continue;
+                }
+            }
+            if let Some((path, mode)) = self.change(&at)
+                && !matches!(mode, "000000" | "160000")
+            {
+                changed.push(path);
+            }
+            if let Some(target) = self.link(&at) {
+                links += 1;
+                if links > MAX_LINKS {
+                    return None;
+                }
+                at.pop();
+                ahead(&mut rest, &target);
+            }
+        }
+        Some(Followed { path: at, changed })
+    }
 }
 
 fn is_executable(meta: &std::fs::Metadata) -> bool {
@@ -1142,7 +1262,16 @@ fn shortened(output: &str) -> String {
     let mut chars = output.chars().peekable();
     while let Some(char) = chars.next() {
         match char {
-            '\u{1b}' => skip_escape(&mut chars),
+            '\u{1b}' => {
+                let kind = chars.next_if(|char| *char != '\n');
+                skip_escape(kind, &mut chars);
+            }
+            // The same in one character.
+            '\u{80}'..='\u{9f}' => {
+                let kind = char::from_u32(char as u32 - 0x40);
+                skip_escape(kind, &mut chars);
+            }
+            '\u{61c}' | '\u{200e}' | '\u{200f}' => {}
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
             char if char == '\n' || !char.is_control() => plain.push(char),
             _ => {}
@@ -1168,9 +1297,9 @@ fn shortened(output: &str) -> String {
     }
 }
 
-/// Skips the rest of a terminal sequence. One that is not finished ends with its line.
-fn skip_escape(chars: &mut Peekable<Chars<'_>>) {
-    match chars.next_if(|char| *char != '\n') {
+/// Skips the rest of a terminal sequence of this kind. One that is not finished ends with its line.
+fn skip_escape(kind: Option<char>, chars: &mut Peekable<Chars<'_>>) {
+    match kind {
         Some('[') => {
             while chars.next_if(|char| matches!(char, ' '..='?')).is_some() {}
             chars.next_if(|char| matches!(char, '@'..='~'));
@@ -1178,7 +1307,9 @@ fn skip_escape(chars: &mut Peekable<Chars<'_>>) {
         // Titles, links and other text for the terminal, up to a bell or `ESC \`.
         Some(']' | 'P' | 'X' | '^' | '_') => {
             while let Some(char) = chars.next_if(|char| *char != '\n') {
-                if char == '\u{7}' || (char == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                if matches!(char, '\u{7}' | '\u{9c}')
+                    || (char == '\u{1b}' && chars.next_if_eq(&'\\').is_some())
+                {
                     break;
                 }
             }
@@ -2576,7 +2707,7 @@ mod tests {
                 "read line\n{{ cat a/new.txt; git diff --cached --name-only; }} > '{}'\n\
                  i=0; while [ $i -lt 9000 ]; do echo \"checked file $i\"; i=$((i+1)); done\n\
                  printf '\\033]0;title\\007\\033]8;;https://example.com\\033\\\\' >&2\n\
-                 printf '\\033[31mbad\u{202e} style\\033[0m\\n' >&2\nexit 1",
+                 printf '\\033[31mbad\u{202e} \u{200e}\u{61c}\u{9b}1mstyle\u{9d}title\u{9c}\\033[0m\\n' >&2\nexit 1",
                 seen.display()
             );
             install_script(&hooks.join(hook), &body);
@@ -2754,6 +2885,60 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn hooks_behind_links_are_named_by_what_changes() {
+        use std::os::unix::fs::symlink;
+        let changed = |project: &Project| {
+            merge_preflight(&project.sandbox(), "main", "session")
+                .expect("preflight")
+                .changed_hooks
+        };
+        let record = |dir: &Path| {
+            git(dir, &["add", "-A"]);
+            git(dir, &["commit", "-qm", "hooks"]);
+        };
+        let project = Project::new();
+        let dir = project.dir();
+        install_script(&dir.join("tools/check.sh"), "exit 0");
+        install_script(&dir.join("tools/hooks/commit-msg"), "exit 0");
+        fs::create_dir(dir.join(".githooks")).unwrap();
+        symlink("../tools/check.sh", dir.join(".githooks/commit-msg")).unwrap();
+        record(dir);
+        let session = project.worktree("session").path;
+        install_script(&session.join("tools/check.sh"), "true; exit 0");
+        record(&session);
+        commit(dir, "later.txt", "later\n");
+        assert!(changed(&project).is_empty(), "no hook leads there");
+
+        // A link in the git directory, which is not a file of the repository.
+        let linked = dir.join(".git/hooks/commit-msg");
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        symlink("../../tools/check.sh", &linked).unwrap();
+        assert_eq!(changed(&project), ["tools/check.sh"]);
+        fs::remove_file(linked).unwrap();
+        git(dir, &["config", "core.hooksPath", ".githooks"]);
+        assert_eq!(changed(&project), ["tools/check.sh"]);
+
+        // The directory becomes a link to one whose files stay as they are.
+        fs::remove_dir_all(session.join(".githooks")).unwrap();
+        symlink("tools/hooks", session.join(".githooks")).unwrap();
+        record(&session);
+        assert_eq!(changed(&project), [".githooks"]);
+        git(dir, &["merge", "-q", "--no-edit", "session"]);
+        // And is one afterwards.
+        install_script(&session.join("tools/hooks/commit-msg"), "true; exit 0");
+        record(&session);
+        commit(dir, "later.txt", "even later\n");
+        assert_eq!(changed(&project), ["tools/hooks/commit-msg"]);
+
+        // Links in a circle lead to no hook.
+        fs::remove_file(session.join(".githooks")).unwrap();
+        symlink(".githooks", session.join(".githooks")).unwrap();
+        record(&session);
+        assert!(changed(&project).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_commit_made_during_a_hook_is_not_reverted() {
         for exit in [0, 1] {
             let (project, request) = diverged();
@@ -2874,6 +3059,45 @@ mod tests {
         git(project.dir(), &["reset", "-q", "--hard"]);
         merge_execute(&project.sandbox(), &request).expect("merge");
         assert!(!project.dir().join(".git/lilia-merge").exists());
+    }
+
+    #[test]
+    fn a_merge_cut_short_while_it_wrote_files_is_named_as_well() {
+        let project = Project::new();
+        commit(project.dir(), "gone.txt", "gone\n");
+        let session = project.worktree("session");
+        commit(&session.path, "a/new.txt", "new\n");
+        commit(&session.path, "shared.txt", "session, a longer text\n");
+        commit(&session.path, "z.txt", "last\n");
+        git(&session.path, &["rm", "-q", "gone.txt"]);
+        git(&session.path, &["commit", "-qm", "gone"]);
+        let request = project.request("session");
+        let root = repository_root(&project.sandbox()).unwrap();
+        let (old, new) = (&request.expected_target, &request.expected_source);
+        let mut scratch = MergeScratch::prepare(&root, old, new).unwrap();
+        // The index still describes the old files, and the last file is not complete.
+        fs::remove_file(project.dir().join("gone.txt")).unwrap();
+        write(project.dir(), "a/new.txt", "new\n");
+        write(project.dir(), "shared.txt", "session, a lon");
+        scratch.lock = None;
+        std::mem::forget(scratch);
+        let files = ["a/new.txt", "gone.txt", "shared.txt"];
+        assert_eq!(
+            project.rejection(&request),
+            MergeRejection::Interrupted {
+                files: files.map(str::to_owned).into()
+            }
+        );
+
+        git(project.dir(), &["checkout", "-q", "--", "."]);
+        fs::remove_dir_all(project.dir().join("a")).unwrap();
+        write(project.dir(), "shared.txt", "my own edit\n");
+        assert!(matches!(
+            project.rejection(&request),
+            MergeRejection::LocalChanges { .. }
+        ));
+        git(project.dir(), &["checkout", "-q", "--", "."]);
+        merge_execute(&project.sandbox(), &request).expect("merge");
     }
 
     #[test]

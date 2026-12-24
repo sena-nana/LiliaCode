@@ -14,10 +14,10 @@ use crate::repository::{ProductRepository, ensure_expected_revision};
 use lilia_contracts::{
     AgentSessionBinding, AssignmentId, BindingId, ConflictKind, ConversationId,
     ConversationWorkspace, DEFAULT_WORKSPACE_PROJECT_NAME, ExpectedRevision, MilestoneId,
-    ProductConversation, ProductEntity, ProductEntityKind, ProductError, ProductResult,
-    ProductRevision, ProductTask, ProductTaskPriority, ProductTaskStatus, ProductWorkflow,
-    ProductWorkflowRun, Project, ProjectArchiveState, ProjectId, TaskId, WorkflowId,
-    default_workspace_project_id, is_default_workspace_project_id,
+    ProductConversation, ProductEntity, ProductEntityKind, ProductError, ProductMilestone,
+    ProductResult, ProductRevision, ProductTask, ProductTaskPriority, ProductTaskStatus,
+    ProductWorkflow, ProductWorkflowRun, Project, ProjectArchiveState, ProjectId, TaskId,
+    WorkflowId, default_workspace_project_id, is_default_workspace_project_id,
 };
 
 use crate::{Db, DbError, HomeWriter, LiliaDataPaths, open_owned_for_reading};
@@ -258,7 +258,7 @@ impl SqliteProductStore {
         })
     }
 
-    /// Deletes a project. Its tasks and conversations move to the default workspace.
+    /// Deletes a project. Its tasks, milestones and conversations move to the default workspace.
     pub fn delete_project(&self, project_id: &ProjectId) -> ProductResult<()> {
         if is_default_workspace_project_id(project_id.as_str()) {
             return Err(ProductError::InvalidState {
@@ -287,6 +287,7 @@ impl SqliteProductStore {
                     )
                     .map_err(db_err)?;
             }
+            move_milestones_on(&transaction, project_id, &default_project.id)?;
             transaction
                 .execute(
                     "DELETE FROM projects WHERE id = ?1",
@@ -435,18 +436,7 @@ impl ProductRepository for SqliteProductStore {
                     })
             }
             _ => self.with_conn(|conn| {
-                conn.query_row(
-                    r#"SELECT payload_json FROM product_entities
-                       WHERE kind = ?1 AND id = ?2"#,
-                    params![kind.as_str(), id],
-                    |row| {
-                        let payload_json: String = row.get(0)?;
-                        decode_json(&payload_json)
-                    },
-                )
-                .optional()
-                .map_err(db_err)?
-                .ok_or_else(|| ProductError::NotFound {
+                entity_on(conn, kind, id)?.ok_or_else(|| ProductError::NotFound {
                     entity: kind.as_str().into(),
                     id: id.into(),
                 })
@@ -660,7 +650,7 @@ fn insert_project_on(conn: &Connection, project: &Project) -> ProductResult<()> 
     Ok(())
 }
 
-fn insert_entity_on(conn: &Connection, entity: &ProductEntity) -> ProductResult<()> {
+pub(crate) fn insert_entity_on(conn: &Connection, entity: &ProductEntity) -> ProductResult<()> {
     let payload_json = encode_json(entity)?;
     match conn.execute(
         r#"INSERT INTO product_entities(kind, id, payload_json, revision)
@@ -685,7 +675,7 @@ fn insert_entity_on(conn: &Connection, entity: &ProductEntity) -> ProductResult<
     }
 }
 
-fn update_entity_on(
+pub(crate) fn update_entity_on(
     conn: &Connection,
     entity: &ProductEntity,
     expected: ExpectedRevision,
@@ -719,6 +709,80 @@ fn update_entity_on(
     Ok(())
 }
 
+/// A field of a stored milestone. `NULL` if the row is no JSON.
+macro_rules! milestone_field {
+    ($name:literal) => {
+        concat!(
+            "CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.value.",
+            $name,
+            "') END"
+        )
+    };
+}
+
+/// The milestones of a project in their order, without those that cannot be read.
+pub(crate) fn milestones_on(
+    conn: &Connection,
+    project_id: &ProjectId,
+) -> ProductResult<Vec<ProductMilestone>> {
+    let rows = conn
+        .prepare(concat!(
+            "SELECT payload_json FROM product_entities WHERE kind = 'milestone' AND ",
+            milestone_field!("projectId"),
+            " = ?1"
+        ))
+        .and_then(|mut statement| {
+            statement
+                .query_map([project_id.as_str()], |row| {
+                    Ok(decode_json(&row.get::<_, String>(0)?).ok())
+                })?
+                .collect::<rusqlite::Result<Vec<Option<ProductEntity>>>>()
+        })
+        .map_err(db_err)?;
+    let mut milestones: Vec<ProductMilestone> = rows
+        .into_iter()
+        .filter_map(|entity| match entity {
+            Some(ProductEntity::Milestone(milestone)) => Some(milestone),
+            _ => None,
+        })
+        .collect();
+    milestones.sort_by(|a, b| (a.sort_order, &a.id).cmp(&(b.sort_order, &b.id)));
+    Ok(milestones)
+}
+
+/// Puts the milestones of `from` behind those of `to`, in their order. One that cannot be read
+/// moves as well.
+fn move_milestones_on(conn: &Connection, from: &ProjectId, to: &ProjectId) -> ProductResult<()> {
+    conn.execute(
+        concat!(
+            "WITH milestones AS (
+               SELECT id, ",
+            milestone_field!("projectId"),
+            " AS project_id, CAST(",
+            milestone_field!("sortOrder"),
+            " AS INTEGER) AS place
+               FROM product_entities WHERE kind = 'milestone'
+             ), moved AS (
+               SELECT id, ROW_NUMBER() OVER (ORDER BY place, id)
+                 + (SELECT COALESCE(MAX(place), -1) FROM milestones WHERE project_id = ?2) AS place
+               FROM milestones WHERE project_id = ?1
+             )
+             UPDATE product_entities SET
+               revision = product_entities.revision + 1,
+               payload_json = json_set(
+                 payload_json,
+                 '$.value.projectId', ?2,
+                 '$.value.sortOrder', moved.place,
+                 '$.value.revision', product_entities.revision + 1
+               )
+             FROM moved WHERE kind = 'milestone' AND product_entities.id = moved.id"
+        ),
+        [from.as_str(), to.as_str()],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
 pub(crate) fn db_err(err: rusqlite::Error) -> ProductError {
     ProductError::Unavailable {
         message: format!("sqlite product: {err}"),
@@ -731,6 +795,20 @@ pub(crate) fn is_constraint_violation(err: &rusqlite::Error) -> bool {
         rusqlite::Error::SqliteFailure(code, _)
             if code.code == rusqlite::ErrorCode::ConstraintViolation
     )
+}
+
+pub(crate) fn entity_on(
+    conn: &Connection,
+    kind: ProductEntityKind,
+    id: &str,
+) -> ProductResult<Option<ProductEntity>> {
+    conn.query_row(
+        "SELECT payload_json FROM product_entities WHERE kind = ?1 AND id = ?2",
+        params![kind.as_str(), id],
+        |row| decode_json(&row.get::<_, String>(0)?),
+    )
+    .optional()
+    .map_err(db_err)
 }
 
 pub(crate) fn invalid_id(err: impl std::fmt::Display) -> rusqlite::Error {

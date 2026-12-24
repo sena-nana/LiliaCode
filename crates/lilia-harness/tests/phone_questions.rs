@@ -277,7 +277,7 @@ fn of_two_answers_to_a_first_question_at_once_one_counts() {
 
 #[test]
 fn hidden_characters_of_a_question_are_shown_and_its_answer_stays_as_it_is() {
-    let label = "keep\u{202e}all";
+    let label = "⚠\u{fe0f} keep\u{202e}all";
     let questions = json!([{
         "id": "q", "question": "Which\u{200b}?", "options": [{ "label": label }]
     }]);
@@ -292,8 +292,51 @@ fn hidden_characters_of_a_question_are_shown_and_its_answer_stays_as_it_is() {
     );
     assert_eq!(
         question["options"][0]["label"],
-        show_hidden_characters(label)
+        "⚠\u{fe0f} keep\\u{202e}all"
     );
     fixture.answer(&shown, json!("option-1"), "").unwrap();
     assert!(fixture.last_request().contains(label));
+}
+
+#[test]
+fn an_approval_that_never_reaches_the_agent_leaves_plan_mode_on() {
+    let fixture = Fixture::new(vec![plan("draft"), text("done")]);
+    let (runtime, conversation) = (&fixture.runtime, &fixture.conversation);
+    runtime
+        .set_conversation_plan_mode(conversation, true)
+        .unwrap();
+    fixture.prompt();
+    let shown = fixture.shown();
+    let refuse = || {
+        fixture.answer(&shown, json!("yes"), "").unwrap_err();
+        assert!(runtime.is_conversation_plan_mode(conversation));
+        assert_eq!(fixture.adapter.requests().len(), 1);
+    };
+
+    // The end of plan mode cannot be stored.
+    let stored = fixture._dirs[0].path().join("agent/plan_modes.json");
+    std::fs::remove_file(&stored).unwrap();
+    std::fs::create_dir(&stored).unwrap();
+    refuse();
+    std::fs::remove_dir(&stored).unwrap();
+
+    // The session cannot change to the mode that was chosen in the meantime.
+    let sql = |statement: &str| {
+        let db = runtime.product_store().db();
+        db.lock().execute_batch(statement).unwrap();
+    };
+    sql("CREATE TRIGGER fail BEFORE INSERT ON agent_session_bindings
+         BEGIN SELECT RAISE(ABORT, 'no'); END");
+    let choose = |mode| {
+        runtime
+            .set_conversation_mode_override(conversation, mode)
+            .unwrap();
+    };
+    choose(Some(LiliaMode::Minimal));
+    refuse();
+    choose(None);
+    sql("DROP TRIGGER fail");
+
+    fixture.answer(&shown, json!("yes"), "").unwrap();
+    assert!(!runtime.is_conversation_plan_mode(conversation));
 }

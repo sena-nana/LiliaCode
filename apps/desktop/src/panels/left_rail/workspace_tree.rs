@@ -368,7 +368,7 @@ fn build_tasks_row(store: Store<WorkbenchStore>, project_id: &str) -> impl IntoV
         })
     };
     bind_target(
-        widget(SidebarRow::new("任务").depth(1))
+        widget(SidebarRow::new("任务与里程碑").depth(1))
             .leading(widget(SidebarRowIcon::new(tabler::LIST)))
             .trailing(
                 widget(

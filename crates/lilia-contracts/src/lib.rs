@@ -14,6 +14,7 @@ mod browser;
 mod command;
 mod context;
 mod conversation;
+mod date;
 mod entity;
 mod error;
 mod execution;
@@ -81,6 +82,7 @@ pub use context::ChatContextUsage;
 pub use conversation::{
     ChatConversationReference, ConversationWorkspace, ConversationWorktree, ProductConversation,
 };
+pub use date::LocalDate;
 pub use entity::{ProductEntity, ProductEntityKind};
 pub use error::{ConflictKind, ProductError, ProductResult};
 pub use execution::ExecutionPermission;

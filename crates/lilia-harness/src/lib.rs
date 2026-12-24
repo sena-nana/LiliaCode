@@ -177,6 +177,7 @@ pub use lilia_plugin_workspace::{
     WorkspaceSandbox, WorkspaceSearchContextLine, WorkspaceSearchMatch, WorkspaceSearchOptions,
     WorkspaceSearchResult, WorkspaceSkippedFile, WorkspaceTreeEntry,
 };
+pub use lilia_product::show_hidden_characters;
 pub use lilia_storage::{
     LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
 };
@@ -276,8 +277,7 @@ pub use usage_stats::{
     UsageRangeStats,
 };
 pub use waiting_approval::{
-    ApprovalAnswer, CriteriaOnly, PendingApproval, TaskApproval, describe_tool_input,
-    show_hidden_characters, shown_digest,
+    ApprovalAnswer, CriteriaOnly, PendingApproval, TaskApproval, describe_tool_input, shown_digest,
 };
 
 #[cfg(test)]

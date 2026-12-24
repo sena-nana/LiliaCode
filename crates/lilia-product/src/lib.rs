@@ -5,15 +5,24 @@
 //! Whoever follows the changes reads the events through a [`Subscription`] and the data itself.
 
 mod command;
+mod milestone;
 mod notify;
 mod outcome;
 mod query;
 mod service;
 mod task;
+mod text;
 
-pub use command::{NewTask, ProductCommand, TaskChange, TaskPatch};
+pub use command::{
+    MilestoneChange, MilestonePatch, NewMilestone, NewTask, ProductCommand, TaskChange, TaskPatch,
+};
+pub use milestone::{
+    MilestoneOverview, MilestoneProgress, TaskCounts, accepts_tasks, allowed_milestone_statuses,
+    milestone_overview, milestone_progress, milestone_prompt, tasks_to_add,
+};
 pub use notify::{News, Subscription};
 pub use outcome::{CommandError, CommandOutcome, CommandResult, CommandValue, TaskName};
 pub use query::{Readiness, readiness, waiting_tasks};
 pub use service::ProductService;
 pub use task::allowed_statuses;
+pub use text::{show_hidden_characters, visible_block, visible_line};

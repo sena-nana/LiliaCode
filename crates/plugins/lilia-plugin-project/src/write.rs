@@ -3,16 +3,18 @@ use lilia_contracts::{
     ProductCommandMeta, ProductTask, ProductTaskPriority,
 };
 use lilia_product::{
-    CommandOutcome, NewTask, ProductCommand, ProductService, TaskChange, TaskPatch,
+    CommandError, CommandOutcome, NewTask, ProductCommand, ProductService, TaskChange, TaskPatch,
 };
 use mutsuki_agent_contracts::{AgentError, AgentResult, PermissionRequest};
 use serde_json::{Value, json};
 
-use crate::TaskScope;
 use crate::input::{CreateInput, UpdateAction, WriteInput};
-use crate::scope::{command_error, product_error, task_in_scope};
+use crate::scope::{
+    command_error, milestones_in_scope, open_milestone, product_error, task_in_scope,
+};
 use crate::text::shown;
 use crate::view;
+use crate::{Outdated, TaskScope};
 
 /// A call to be approved. The same call always yields the same key, however often it runs.
 pub(crate) struct Call {
@@ -60,6 +62,9 @@ pub(crate) fn run(
             task_in_scope(service, scope, id)?;
             "updated"
         }
+        ProductCommand::CreateMilestone(_) | ProductCommand::ChangeMilestone { .. } => {
+            unreachable!("no tool changes milestones")
+        }
     };
     match service.execute(&call.meta(revision)?, &command) {
         Ok(outcome) => Ok(written(&outcome, done)),
@@ -71,7 +76,7 @@ pub(crate) fn run(
                             then call again with its revision.",
                 "task": view::task(&shown(current.clone())),
             })),
-            None => Err(command_error(error)),
+            None => Err(refusal(service, scope, &command, error)),
         },
     }
 }
@@ -93,8 +98,31 @@ pub(crate) fn would_apply(
             Err(unknown_revision(given, task))
         }
         (_, Some(_)) => Ok(()),
-        _ => Err(command_error(error)),
+        _ => Err(refusal(service, scope, &command, error)),
     }
+}
+
+fn refusal(
+    service: &ProductService,
+    scope: &TaskScope,
+    command: &ProductCommand,
+    error: CommandError,
+) -> AgentError {
+    let target = match command {
+        ProductCommand::CreateTask(new) => new.milestone_id.as_ref(),
+        ProductCommand::ChangeTask {
+            change: TaskChange::SetMilestone(id),
+            ..
+        } => id.as_ref(),
+        _ => None,
+    };
+    if let Some(id) = target
+        && let Ok(milestones) = milestones_in_scope(service, scope)
+        && open_milestone(&milestones, id).is_none()
+    {
+        return AgentError::new("task.milestone_closed", Outdated::Milestone.refusal());
+    }
+    command_error(error)
 }
 
 pub(crate) fn unknown_revision(given: ExpectedRevision, task: &ProductTask) -> AgentError {
@@ -141,6 +169,7 @@ fn new_task(scope: &TaskScope, input: CreateInput) -> NewTask {
         tags: input.tags,
         completion_criteria: input.completion_criteria,
         depends_on: input.depends_on,
+        milestone_id: input.milestone_id,
         conversation: input
             .link_conversation
             .then(|| scope.conversation_id.clone()),
@@ -174,6 +203,7 @@ fn update_change(scope: &TaskScope, action: UpdateAction) -> TaskChange {
             tags,
         }),
         UpdateAction::SetDependencies { depends_on } => TaskChange::SetDependencies(depends_on),
+        UpdateAction::SetMilestone { milestone_id } => TaskChange::SetMilestone(milestone_id),
         UpdateAction::AddCriterion { text } => TaskChange::AddCriterion { text },
         UpdateAction::EditCriterion { criterion_id, text } => TaskChange::EditCriterion {
             id: criterion_id,

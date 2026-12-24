@@ -2,14 +2,18 @@ use std::sync::Arc;
 
 use lilia_contracts::{
     Actor, AgentSessionBinding, AgentSessionRef, BindingId, ConversationId, IdempotencyKey,
-    ProductCommandMeta, ProductConversation, ProductRevision, ProductTask, ProductTaskStatus,
-    Project, ProjectArchiveState, ProjectId, TaskId,
+    ProductCommandMeta, ProductConversation, ProductMilestone, ProductMilestoneStatus,
+    ProductRevision, ProductTask, ProductTaskStatus, Project, ProjectArchiveState, ProjectId,
+    TaskId,
 };
 use lilia_plugin_project::{
-    ApprovalChange, ApprovalDescription, TaskScope, TaskTools, WRITE_TOOLS, check_call,
+    ApprovalChange, ApprovalDescription, Outdated, TaskScope, TaskTools, WRITE_TOOLS, check_call,
     criteria_only, current_task_context, describe_approval, execute_tool_request, tool_descriptors,
 };
-use lilia_product::{NewTask, ProductCommand, ProductService, TaskChange, TaskPatch};
+use lilia_product::{
+    CommandOutcome, MilestoneChange, NewMilestone, NewTask, ProductCommand, ProductService,
+    TaskChange, TaskPatch,
+};
 use lilia_storage::SqliteProductStore;
 use mutsuki_agent_contracts::{
     AgentPermissionMode, AgentResult, AgentToolApproval, AgentToolExecuteRequest,
@@ -101,13 +105,24 @@ impl Bench {
 
     /// As the user.
     fn execute(&self, command: ProductCommand, revision: Option<ProductRevision>) -> ProductTask {
+        self.run(command, revision).task().unwrap().clone()
+    }
+
+    fn milestone(&self, project_id: &str, title: &str, text: &str) -> ProductMilestone {
+        let mut new = NewMilestone::new(project(project_id), title);
+        new.description = Some(text.into());
+        new.due_date = Some("2026-02-01".parse().unwrap());
+        let outcome = self.run(ProductCommand::CreateMilestone(new), None);
+        outcome.milestone().unwrap().clone()
+    }
+
+    fn run(&self, command: ProductCommand, revision: Option<ProductRevision>) -> CommandOutcome {
         let key = format!("user-{}", self.events());
         let mut meta =
             ProductCommandMeta::create(key.clone(), IdempotencyKey::new(key).unwrap()).unwrap();
         meta.actor = Some(Actor::User);
         meta.expected_revision = revision.map(Into::into);
-        let outcome = self.tools.service.execute(&meta, &command).unwrap();
-        outcome.task().unwrap().clone()
+        self.tools.service.execute(&meta, &command).unwrap()
     }
 
     fn create(&self, project_id: &str, title: &str, criteria: &[&str]) -> ProductTask {
@@ -719,7 +734,7 @@ fn an_approval_shows_what_would_change() {
     bench.rename(&task, "已改名");
     let outdated = progress(json!({ "check": ids, "status": "done" }));
     assert!(outdated.changes.is_empty());
-    assert!(outdated.is_outdated);
+    assert_eq!(outdated.outdated, Some(Outdated::Task));
 }
 
 #[test]
@@ -895,4 +910,133 @@ fn the_prompt_gets_the_linked_task_as_bounded_data() {
     let data: Value = serde_json::from_str(data).unwrap();
     assert_eq!(data["criteria_total"], 200);
     assert!(data["description"].as_str().unwrap().starts_with(attack));
+}
+
+#[test]
+fn an_agent_reads_milestones_and_puts_tasks_into_them_with_approval() {
+    let bench = Bench::new();
+    let title = "首个\u{202e} 版本";
+    let release = bench.milestone("p-1", title, &"长".repeat(9_000));
+    let next = bench.milestone("p-1", "下个版本", "");
+    let foreign = bench.milestone("p-2", "Foreign", "");
+    let shown = |change: &ApprovalChange| change.to_text();
+
+    let input = json!({ "title": "打包", "milestone_id": release.id });
+    let card = bench.describe("task.create", input.clone());
+    assert_eq!(
+        card.changes.iter().map(shown).collect::<Vec<_>>(),
+        ["里程碑：“首个 版本”"]
+    );
+    let created = bench.call("task.create", "c", input).unwrap();
+    let id: TaskId = serde_json::from_value(created["task"]["id"].clone()).unwrap();
+    let get = || {
+        bench
+            .call("task.get", "g", json!({ "task_id": id }))
+            .unwrap()
+    };
+    assert_eq!(get()["milestone"]["title"], "首个 版本");
+
+    let listed = bench.call("task.milestones", "m", json!({})).unwrap();
+    let first = &listed["milestones"][0];
+    assert_eq!(
+        (&first["due_date"], &first["tasks_total"]),
+        (&json!("2026-02-01"), &json!(1))
+    );
+    assert_eq!(listed["milestones"][1]["tasks_total"], Value::Null);
+    assert_eq!(listed["total"], 2);
+    let read = |fields: Value| bench.call("task.milestones", "m", fields).unwrap();
+    let one = read(json!({ "milestone_id": release.id }));
+    let offset = &one["milestone"]["next_description_offset"];
+    let rest = read(json!({ "milestone_id": release.id, "description_offset": offset }));
+    assert_eq!(rest["milestone"]["description"], "长".repeat(1_000));
+
+    let set = |milestone: &str| {
+        let revision = bench.stored(&id).revision;
+        json!({
+            "task_id": id, "revision": revision, "action": "set_milestone", "milestone_id": milestone
+        })
+    };
+    let card = bench.describe("task.update", set(next.id.as_str()));
+    assert_eq!(
+        card.changes.iter().map(shown).collect::<Vec<_>>(),
+        ["里程碑\n  原来：“首个 版本”\n  改为：“下个版本”"]
+    );
+    bench
+        .call("task.update", "u-1", set(next.id.as_str()))
+        .unwrap();
+    assert_eq!(bench.stored(&id).milestone_id, Some(next.id.clone()));
+    let inside = |id: &str| {
+        let list = bench.call("task.list", "l", json!({ "milestone_id": id }));
+        list.unwrap()["total"].clone()
+    };
+    assert_eq!(
+        (inside(release.id.as_str()), inside(next.id.as_str())),
+        (json!(0), json!(1))
+    );
+    bench.call("task.update", "u-2", set("")).unwrap();
+    assert_eq!(bench.stored(&id).milestone_id, None);
+
+    let missing = "agent.not_found";
+    let mut forgotten = set("");
+    forgotten.as_object_mut().unwrap().remove("milestone_id");
+    assert_eq!(
+        bench.refusal("task.update", forgotten),
+        "agent.invalid_input"
+    );
+    let into_foreign = set(foreign.id.as_str());
+    let asked = request("task.update", "call", into_foreign.clone());
+    let asked = asked.approval.unwrap().request;
+    let card = describe_approval(&bench.tools, &asked, &into_foreign);
+    let card = card.unwrap().unwrap().to_text();
+    assert!(!card.contains("Foreign") && !card.contains(foreign.id.as_str()));
+    let closed = "task.milestone_closed";
+    assert_eq!(bench.refusal("task.update", into_foreign), closed);
+    for tool in ["task.milestones", "task.list"] {
+        let input = json!({ "milestone_id": foreign.id });
+        assert_eq!(bench.refusal(tool, input), missing);
+    }
+    let close = |status| MilestoneChange::SetStatus {
+        status,
+        despite_unfinished: false,
+    };
+    let ends = [
+        close(ProductMilestoneStatus::Cancelled),
+        close(ProductMilestoneStatus::Completed),
+        MilestoneChange::Delete,
+    ];
+    for change in ends {
+        let target = bench.milestone("p-1", "结束", "");
+        let id = target.id.clone();
+        bench.run(
+            ProductCommand::ChangeMilestone { id, change },
+            Some(target.revision),
+        );
+        let create = json!({ "title": "打包", "milestone_id": target.id });
+        for (tool, input) in [
+            ("task.create", create),
+            ("task.update", set(target.id.as_str())),
+        ] {
+            let asked = request(tool, "call", input.clone());
+            let asked = asked.approval.unwrap().request;
+            let card = describe_approval(&bench.tools, &asked, &input);
+            let card = card.unwrap().unwrap();
+            assert_eq!(card.outdated, Some(Outdated::Milestone));
+            assert!(card.to_text().contains("里程碑已删除或已结束"));
+            assert!(!card.to_text().contains(target.id.as_str()));
+            assert_eq!(bench.refusal(tool, input), closed);
+        }
+    }
+
+    // Only a change of the milestone needs milestones, and a broken one stands alone.
+    bench
+        .store
+        .db()
+        .lock()
+        .execute_batch("UPDATE product_entities SET payload_json = '{' WHERE kind = 'milestone'")
+        .unwrap();
+    let mut rename = set("");
+    rename["action"] = json!("edit");
+    rename["title"] = json!("改名");
+    rename.as_object_mut().unwrap().remove("milestone_id");
+    assert_eq!(bench.describe("task.update", rename).changes.len(), 1);
 }

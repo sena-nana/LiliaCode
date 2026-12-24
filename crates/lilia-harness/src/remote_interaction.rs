@@ -4,6 +4,7 @@
 //! request with several questions is sent one question at a time.
 
 use lilia_plugin_remote::RemoteError;
+use lilia_product::show_hidden_characters;
 use mutsuki_agent_contracts::{InteractionRequest, InteractionResolution};
 use serde_json::{Value, json};
 
@@ -16,7 +17,6 @@ use crate::plan_mode::{
     reject_plan_with_feedback_resolution,
 };
 use crate::remote_bridge::remote_request_id;
-use crate::waiting_approval::show_hidden_characters;
 
 const PLAN_QUESTION_ID: &str = "plan";
 /// What the app calls the choice to type an answer.

@@ -1,38 +1,57 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use lilia_contracts::{ProductTask, ProductTaskPriority, ProductTaskStatus, TaskId};
+use lilia_contracts::{
+    ProductMilestone, ProductTask, ProductTaskPriority, ProductTaskStatus, TaskId,
+};
 use lilia_product::{TaskChange, TaskPatch, allowed_statuses, readiness, waiting_tasks};
 use nana_ui::runtime::view::{Store, StorePath, untrack};
 
-use super::{WorkbenchStore, WorkbenchStoreStoreFields};
+use super::{MilestoneDraft, NewMilestoneDraft, WorkbenchStore, WorkbenchStoreStoreFields};
 
-/// The tasks of all projects, and what the window shows and edits of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProjectPageView {
+    #[default]
+    Tasks,
+    Milestones,
+}
+
+/// The tasks and milestones of all projects, and what the window shows and edits of them.
 #[derive(Clone, Debug, Default, PartialEq, Store)]
 pub struct ProjectPageStore {
     pub project_id: String,
+    pub view: ProjectPageView,
     pub loaded: bool,
     pub tasks: Vec<ProductTask>,
+    /// Those of a project in their order.
+    pub milestones: Vec<ProductMilestone>,
     /// Projects whose tasks could not be read.
     pub failed_projects: BTreeSet<String>,
     /// How many tasks of a project are damaged.
     pub unreadable: BTreeMap<String, usize>,
     /// The task of each linked conversation.
     pub conversation_tasks: BTreeMap<String, String>,
-    /// Tasks whose last known change came from an agent.
+    /// Tasks and milestones whose last known change came from an agent.
     pub changed_by_agent: BTreeSet<String>,
     pub search: String,
     pub priority_filter: Option<ProductTaskPriority>,
     pub tag_filter: Option<String>,
+    pub milestone_filter: Option<String>,
     pub selected: String,
     pub drafts: BTreeMap<String, TaskDraft>,
-    /// Tasks for which a conversation is being created.
+    pub selected_milestone: String,
+    pub milestone_drafts: BTreeMap<String, MilestoneDraft>,
+    /// Tasks and milestones for which a conversation is being created.
     pub starting: BTreeSet<String>,
     /// The task whose open dependencies the user is asked about before starting it.
     pub start_early: Option<String>,
+    /// The milestone the user wants to complete although tasks are unfinished.
+    pub complete_early: Option<String>,
     /// Counts the changes that did not go through, after which controls show the task again.
     pub refusals: u64,
     pub new_task_open: bool,
     pub new_task: NewTaskDraft,
+    pub new_milestone_open: bool,
+    pub new_milestone: NewMilestoneDraft,
 }
 
 #[derive(Clone, Debug, PartialEq, Store)]
@@ -184,6 +203,11 @@ impl TaskDraft {
         );
         follow(&mut base.priority, &before.priority, &after.priority);
         follow(&mut base.tags, &before.tags, &after.tags);
+        follow(
+            &mut base.milestone_id,
+            &before.milestone_id,
+            &after.milestone_id,
+        );
         follow(&mut base.depends_on, &before.depends_on, &after.depends_on);
         follow(
             &mut base.completion_criteria,
@@ -289,6 +313,7 @@ impl TaskDraft {
                 TaskChange::Edit(patch) if patch.priority.is_some() => "优先级",
                 TaskChange::SetStatus { .. } => "状态",
                 TaskChange::SetArchived(_) => "归档",
+                TaskChange::SetMilestone(_) => "里程碑",
                 TaskChange::SetCriterionChecked { .. } | TaskChange::RemoveCriterion { .. } => {
                     "完成条件"
                 }
@@ -344,6 +369,7 @@ impl TaskDraft {
         let changed: Vec<&str> = [
             ("标签", old.tags != new.tags),
             ("说明", old.description != new.description),
+            ("里程碑", old.milestone_id != new.milestone_id),
             ("依赖", old.depends_on != new.depends_on),
             ("受阻原因", old.blocked_reason != new.blocked_reason),
             (
@@ -457,12 +483,13 @@ pub fn waiting_for<'a>(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct DependencyChoice {
+pub struct TaskChoice {
     pub id: TaskId,
     pub title: String,
     pub status: ProductTaskStatus,
-    /// Why the task cannot depend on it.
-    pub refusal: Option<String>,
+    pub can_choose: bool,
+    /// Why it cannot be chosen, or what else choosing it changes.
+    pub note: Option<String>,
 }
 
 /// The tasks whose title contains `search`, those that can be chosen first.
@@ -470,10 +497,10 @@ pub fn dependency_choices(
     task: &ProductTask,
     tasks: &[ProductTask],
     search: &str,
-) -> Vec<DependencyChoice> {
+) -> Vec<TaskChoice> {
     let search = search.trim().to_lowercase();
     let waiting = waiting_tasks(&task.id, tasks);
-    let mut choices: Vec<DependencyChoice> = tasks
+    let mut choices: Vec<TaskChoice> = tasks
         .iter()
         .filter(|other| {
             other.project_id == task.project_id
@@ -482,11 +509,12 @@ pub fn dependency_choices(
                 && !task.depends_on.contains(&other.id)
                 && other.title.to_lowercase().contains(&search)
         })
-        .map(|other| DependencyChoice {
+        .map(|other| TaskChoice {
             id: other.id.clone(),
             title: other.title.clone(),
             status: other.status,
-            refusal: waiting.get(&other.id).map(|through| match through {
+            can_choose: !waiting.contains_key(&other.id),
+            note: waiting.get(&other.id).map(|through| match through {
                 None => String::from("它在等待当前任务，不能互相依赖"),
                 Some(next) => format!(
                     "它要等“{}”，后者在等待当前任务，不能互相依赖",
@@ -495,20 +523,24 @@ pub fn dependency_choices(
             }),
         })
         .collect();
+    sort_choices(&mut choices);
+    choices
+}
+
+pub(super) fn sort_choices(choices: &mut [TaskChoice]) {
     choices.sort_by_key(|choice| {
         let finished = matches!(
             choice.status,
             ProductTaskStatus::Done | ProductTaskStatus::Cancelled
         );
-        (choice.refusal.is_some(), finished)
+        (!choice.can_choose, finished)
     });
-    choices
 }
 
 const NAMED_TASKS: usize = 3;
 const TITLE_CHARS: usize = 20;
 
-fn shortened(title: &str) -> String {
+pub fn shortened(title: &str) -> String {
     let mut rest = title.chars();
     let start: String = rest.by_ref().take(TITLE_CHARS).collect();
     match rest.next() {
@@ -619,7 +651,12 @@ pub fn waits_for_user(store: Store<WorkbenchStore>, id: &str) -> bool {
 
 pub fn has_unsaved_text(store: Store<WorkbenchStore>) -> bool {
     let page = store.project_page();
-    untrack(|| !page.drafts().with(BTreeMap::is_empty) || page.new_task().get().has_text())
+    untrack(|| {
+        !page.drafts().with(BTreeMap::is_empty)
+            || !page.milestone_drafts().with(BTreeMap::is_empty)
+            || page.new_task().get().has_text()
+            || page.new_milestone().get().has_text()
+    })
 }
 
 pub fn edit_draft(store: Store<WorkbenchStore>, id: &str, edit: impl FnOnce(&mut TaskDraft)) {
