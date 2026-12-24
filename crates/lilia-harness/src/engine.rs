@@ -6731,8 +6731,8 @@ impl HarnessPtcHookBridge {
             return Ok(PtcHookDecision::Deny { reason });
         }
 
-        // Nobody can be asked about a single call of a tool program, and a session grant does not
-        // cover unsafe commands.
+        // Nobody can be asked about a single call of a tool program, and whatever lets it use the
+        // terminal does not cover unsafe commands.
         let conversation_id = session_id.and_then(|sid| {
             resolve_conversation_id_for_session(
                 self.product_store.as_deref(),
@@ -6745,13 +6745,8 @@ impl HarnessPtcHookBridge {
             .and_then(|id| self.permission_modes.lilia_mode_for(id))
             .or_else(|| self.permission_modes.global_default())
             == Some(LiliaPermissionMode::Bypass);
-        let is_granted = scope == PTC_HOOK_SCOPE
-            && conversation_id.as_ref().is_some_and(|id| {
-                self.permission_modes
-                    .is_tool_allowed_for_session(id, tool_name)
-            });
         if runs_shell_command(tool_name)
-            && (is_bypassed || is_granted)
+            && (is_bypassed || scope == PTC_HOOK_SCOPE)
             && rule_action != Some(PermissionRuleAction::Allow)
             && !cmd.as_deref().is_some_and(is_safe_bypass_command)
         {

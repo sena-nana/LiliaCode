@@ -226,47 +226,53 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                             target_ids::approval_allow_session_target_id(&action_id),
                         );
 
-                        let allow_durable_btn = bind_target(
-                            widget(
-                                Button::new("始终允许此类操作")
-                                    .kind(ButtonKind::Text)
-                                    .size(ControlSize::Small),
-                            )
-                            .label(move || {
-                                let (cmd_prefix, path_glob) =
-                                    crate::app::turn::extract_approval_rule_scope(
-                                        &item.tool().get(),
-                                        &item.get().rule_subject(),
-                                        None,
-                                    );
-                                match cmd_prefix.or(path_glob) {
-                                    Some(scope) => format!(
-                                        "始终允许: {}",
-                                        lilia_harness::show_hidden_characters(&scope)
-                                    ),
-                                    None => String::from("始终允许此类操作"),
-                                }
-                            })
-                            .on_cx(move |_, _: &Activate, cx| {
-                                let tool_name = item.tool().get_untracked();
-                                let subject = item.get_untracked().rule_subject();
-                                let (cmd_prefix, path_glob) =
-                                    crate::app::turn::extract_approval_rule_scope(
-                                        &tool_name, &subject, None,
-                                    );
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    ConversationMsg::AllowToolDurablyAndApprove {
-                                        session_id: item.session_id().get_untracked(),
-                                        turn_id: item.turn_id().get_untracked(),
-                                        action_id: item.action_id().get_untracked(),
-                                        version: item.version().get_untracked(),
-                                        tool: tool_name,
-                                        pattern: cmd_prefix.or(path_glob),
+                        let durable_target =
+                            target_ids::approval_allow_durable_target_id(&action_id);
+                        let allow_durable_btn = move || {
+                            bind_target(
+                                widget(
+                                    Button::new("始终允许此类操作")
+                                        .kind(ButtonKind::Text)
+                                        .size(ControlSize::Small),
+                                )
+                                .label(move || {
+                                    let (cmd_prefix, path_glob) =
+                                        crate::app::turn::extract_approval_rule_scope(
+                                            &item.tool().get(),
+                                            &item.get().rule_subject(),
+                                            None,
+                                        );
+                                    match cmd_prefix.or(path_glob) {
+                                        Some(scope) => format!(
+                                            "始终允许: {}",
+                                            lilia_harness::show_hidden_characters(&scope)
+                                        ),
+                                        None => String::from("始终允许此类操作"),
+                                    }
+                                })
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        let tool_name = item.tool().get_untracked();
+                                        let subject = item.get_untracked().rule_subject();
+                                        let (cmd_prefix, path_glob) =
+                                            crate::app::turn::extract_approval_rule_scope(
+                                                &tool_name, &subject, None,
+                                            );
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            ConversationMsg::AllowToolDurablyAndApprove {
+                                                session_id: item.session_id().get_untracked(),
+                                                turn_id: item.turn_id().get_untracked(),
+                                                action_id: item.action_id().get_untracked(),
+                                                version: item.version().get_untracked(),
+                                                tool: tool_name,
+                                                pattern: cmd_prefix.or(path_glob),
+                                            },
+                                        ));
                                     },
-                                ));
-                            }),
-                            target_ids::approval_allow_durable_target_id(&action_id),
-                        );
+                                ),
+                                durable_target.clone(),
+                            )
+                        };
 
                         let approve_btn = bind_target(
                             widget(
@@ -298,7 +304,7 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                         .children((
                             deny_btn,
                             can_last.then_some(allow_session_btn),
-                            can_last.then_some(allow_durable_btn),
+                            when(move || item.get().can_always_allow(), allow_durable_btn),
                             approve_btn,
                         ));
 
