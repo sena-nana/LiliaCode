@@ -7487,6 +7487,23 @@ impl SessionLogRunner {
     }
 }
 
+/// Takes out the copies of the whole log that the runtime would keep of every task until it stops.
+/// Nothing reads the events, and the agent loop only needs to know that an append succeeded.
+fn drop_kept_logs(completions: &mut CompletionBatch, appends: &HashSet<RuntimeTaskId>) {
+    for completion in &mut completions.results {
+        let Some(result) = &mut completion.result else {
+            continue;
+        };
+        result.events.clear();
+        if appends.contains(&completion.task_id)
+            && let Some(Value::Object(session)) = &mut result.output
+        {
+            session.insert("messages".into(), json!([]));
+            session.insert("events".into(), json!([]));
+        }
+    }
+}
+
 fn with_payload(task: &Task, request: &AgentSessionAppendRequest) -> Option<Task> {
     let mut task = task.clone();
     task.payload = serde_json::to_value(request).ok()?.into();
@@ -7508,12 +7525,16 @@ impl Runner for SessionLogRunner {
         let settled = lock_settled(&settled_turns);
         let mut tasks = Vec::with_capacity(batch.entries.len());
         let mut sent = Vec::new();
+        let mut appends = HashSet::new();
         let mut is_changed = false;
         for entry in &batch.entries {
             let Ok(task) = batch.payload_task(entry.payload_index) else {
                 self.give_back_refused(sent);
                 return self.inner.run_batch(ctx, batch);
             };
+            if task.protocol_id == AGENT_SESSION_APPEND_PROTOCOL {
+                appends.insert(entry.task_id.clone());
+            }
             let corrected = self.corrected(&task, &settled, &mut sent);
             is_changed |= corrected.is_some();
             tasks.push(corrected.unwrap_or_else(|| task.into_owned()));
@@ -7524,8 +7545,11 @@ impl Runner for SessionLogRunner {
             }
             batch.payload = BatchPayload::from_local_tasks(tasks);
         }
-        let result = self.inner.run_batch(ctx, batch);
+        let mut result = self.inner.run_batch(ctx, batch);
         self.give_back_refused(sent);
+        if let Ok(completions) = &mut result {
+            drop_kept_logs(completions, &appends);
+        }
         result
     }
 
@@ -8490,6 +8514,25 @@ mod wave1_tests {
 
         let outcome = append_by_loop(&engine, state_event(&session, 2, "turn-2", "running"));
         assert!(matches!(outcome, TaskOutcome::Completed { .. }));
+    }
+
+    #[test]
+    fn the_runtime_keeps_no_copy_of_the_log_for_an_append() {
+        let home = tempfile::tempdir().unwrap();
+        let (engine, session) = log_engine(home.path());
+        append(&engine.bundle.sessions, &session, "other", "running");
+        let outcome = append_by_loop(&engine, state_event(&session, 2, TURN, "running"));
+        let TaskOutcome::Completed {
+            output: Some(output),
+            ..
+        } = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        let kept: AgentSession = serde_json::from_value(output).unwrap();
+        assert_eq!((kept.next_event_sequence, kept.events.len()), (2, 0));
+        assert_eq!(engine.runtime.task_snapshots().unwrap().len(), 1);
+        assert_eq!(engine.get_session(&session).unwrap().events.len(), 2);
     }
 
     #[test]
