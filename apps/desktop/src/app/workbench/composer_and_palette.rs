@@ -1380,13 +1380,17 @@ impl LiliaDesktopApp {
             .is_none()
         {
             if primary && !key.modifiers.shift && !key.modifiers.alt && logical == "Enter" {
-                if let Some(approval) = store
+                let approvals = store
                     .conversation()
                     .interactions()
                     .approvals()
-                    .get_untracked()
-                    .first()
-                {
+                    .get_untracked();
+                if !approvals.is_empty() {
+                    // Like "approve all", it leaves finishing a task to the card.
+                    let Some(approval) = approvals.iter().find(|row| row.counts_for_approve_all())
+                    else {
+                        return Ok(true);
+                    };
                     let resolution = crate::app::ApprovalResolution {
                         session_id: approval.session_id.clone(),
                         turn_id: approval.turn_id.clone(),

@@ -9,7 +9,7 @@ use mutsuki_agent_contracts::{AgentToolCall, AgentUsage};
 use nana_ui::runtime::view::StorePath;
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, gpu_probe};
-use nana_ui_platform::WindowId;
+use nana_ui_platform::{InputModifiers, KeyInput, KeyState, LogicalKey, PhysicalKey, WindowId};
 use serde_json::{Value, json};
 
 use super::desk::{Desk, snapshot};
@@ -119,6 +119,24 @@ impl Card {
         assert_eq!(self.row(), None);
     }
 
+    fn approve_with_the_keyboard(&mut self) -> bool {
+        let key = KeyInput {
+            logical: LogicalKey("Enter".into()),
+            physical: PhysicalKey("Enter".into()),
+            state: KeyState::Pressed,
+            repeat: false,
+            modifiers: InputModifiers {
+                control: true,
+                ..InputModifiers::default()
+            },
+        };
+        let cx = self.desk.document.context_mut();
+        self.desk
+            .app
+            .handle_key_shortcut(WindowId::PRIMARY, cx, None, &key, false)
+            .unwrap()
+    }
+
     fn has(&self, file: &str) -> bool {
         self.workspace().join(file).exists()
     }
@@ -194,6 +212,27 @@ fn approving_everything_leaves_finishing_a_task_to_its_own_card() {
     card.press(target_ids::approval_approve_target_id);
     assert!(card.has("a.txt"));
     assert_eq!(card.stored(), (ProductTaskStatus::Done, 2));
+}
+
+#[test]
+fn the_approve_shortcut_leaves_finishing_a_task_to_its_card() {
+    let mut card = Card::with_calls(|task| {
+        vec![
+            ("task.set_progress", finish_input(task)),
+            write("a.txt"),
+            write("b.txt"),
+        ]
+    });
+    for waiting in [2, 1, 1] {
+        assert!(card.approve_with_the_keyboard());
+        assert_eq!(card.rows().len(), waiting);
+        assert_eq!(card.rows()[0].tool, "task.set_progress");
+    }
+    assert_eq!(card.stored(), (ProductTaskStatus::Todo, 0));
+
+    card.press(target_ids::approval_deny_target_id);
+    assert!(card.has("a.txt") && card.has("b.txt"));
+    assert_eq!(card.stored(), (ProductTaskStatus::Todo, 0));
 }
 
 #[test]
