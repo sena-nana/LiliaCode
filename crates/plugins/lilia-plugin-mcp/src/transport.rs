@@ -15,8 +15,8 @@ use serde_json::Value;
 use url::Url;
 
 use crate::config::{
-    KeyringCredentialResolver, McpCredentialResolver, McpOAuthConfig, expand_env_vars,
-    resolve_oauth_token_set,
+    KeyringCredentialResolver, McpCredentialResolver, McpOAuthConfig, expand_env_vars, moved,
+    resolve_oauth_token_set, same_origin, same_service,
 };
 use crate::error::McpError;
 use crate::protocol::{JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse, McpElicitationRequest};
@@ -80,6 +80,7 @@ impl McpEventHub {
                 let params = val.get("params").cloned().unwrap_or(Value::Null);
                 let server_name = self.server_name.lock().ok().and_then(|g| g.clone());
                 let req = McpElicitationRequest {
+                    directory: None,
                     id: val.get("id").cloned().unwrap_or(Value::Null),
                     server_name,
                     message: params
@@ -283,6 +284,10 @@ impl StdioTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(dir) = cwd {
+            // cmd.exe refuses to start in a verbatim path.
+            #[cfg(windows)]
+            cmd.current_dir(clean_windows_cmd_path(dir));
+            #[cfg(not(windows))]
             cmd.current_dir(dir);
         }
 
@@ -556,13 +561,18 @@ impl McpTransport for StdioTransport {
 
     fn shutdown(&self) -> Result<(), McpError> {
         self.closed.store(true, Ordering::Release);
-        if let Ok(mut stdin_guard) = self.stdin.lock() {
-            stdin_guard.take();
-        }
+        // A server that no longer reads blocks whoever writes, and would never notice the end.
+        let grace = match self.stdin.try_lock() {
+            Ok(mut stdin) => {
+                stdin.take();
+                Duration::from_millis(SHUTDOWN_GRACE_MS)
+            }
+            Err(_) => Duration::ZERO,
+        };
         if let Ok(mut child_guard) = self.child.lock()
             && let Some(mut child) = child_guard.take()
         {
-            let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_GRACE_MS);
+            let deadline = Instant::now() + grace;
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
@@ -797,16 +807,14 @@ impl StreamableHttpTransport {
             return;
         };
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        let builder = self.client_builder();
         let endpoint_owned = endpoint.to_owned();
         let closed = Arc::clone(&self.sse_closed);
         let events = Arc::clone(&self.events);
         let _ = std::thread::Builder::new()
             .name("mcp-streamable-sse".to_owned())
             .spawn(move || {
-                let Ok(client) = reqwest::blocking::Client::builder()
-                    .connect_timeout(Duration::from_secs(10))
-                    .build()
-                else {
+                let Ok(client) = builder.connect_timeout(Duration::from_secs(10)).build() else {
                     return;
                 };
                 let Ok(resp) = client.get(&endpoint_owned).headers(headers).send() else {
@@ -874,7 +882,8 @@ impl StreamableHttpTransport {
         let endpoint = self.effective_endpoint()?;
         let mut headers = self.build_headers()?;
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-        let client = reqwest::blocking::Client::builder()
+        let client = self
+            .client_builder()
             .connect_timeout(timeout)
             .build()
             .map_err(|err| {
@@ -884,7 +893,10 @@ impl StreamableHttpTransport {
             .get(&endpoint)
             .headers(headers)
             .send()
-            .map_err(|err| McpError::Transport(format!("HTTP GET `{endpoint}` failed: {err}")))?;
+            .map_err(|err| {
+                request_error(&err, || format!("HTTP GET `{endpoint}` failed: {err}"))
+            })?;
+        let answered_by = response.url().clone();
         self.capture_session_header(response.headers());
         let status = response.status();
         if !status.is_success() {
@@ -899,6 +911,11 @@ impl StreamableHttpTransport {
         let base_url = Url::parse(&endpoint).map_err(|err| {
             McpError::InvalidConfig(format!("invalid MCP SSE URL `{endpoint}`: {err}"))
         })?;
+        let base_url = if same_service(&base_url, &answered_by) {
+            answered_by
+        } else {
+            base_url
+        };
         let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<JsonRpcResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -939,6 +956,11 @@ impl StreamableHttpTransport {
                         if event_name == "endpoint" && !endpoint_sent {
                             endpoint_sent = true;
                             match base_url.join(trimmed) {
+                                Ok(resolved) if !same_service(&base_url, &resolved) => {
+                                    let address = lilia_storage::visible(resolved.as_str());
+                                    let _ =
+                                        endpoint_tx.send(Err(McpError::EndpointElsewhere(address)));
+                                }
                                 Ok(resolved) => {
                                     let _ = endpoint_tx.send(Ok(resolved.into()));
                                 }
@@ -1013,7 +1035,7 @@ impl StreamableHttpTransport {
             map.insert(id, tx);
         }
         let headers = self.build_headers()?;
-        let client = Self::client_with_timeout(timeout)?;
+        let client = self.client_with_timeout(timeout)?;
         let response = client
             .post(&session.post_endpoint)
             .headers(headers)
@@ -1029,10 +1051,9 @@ impl StreamableHttpTransport {
                         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                     }
                 } else {
-                    McpError::Transport(format!(
-                        "HTTP POST `{}` failed: {err}",
-                        session.post_endpoint
-                    ))
+                    request_error(&err, || {
+                        format!("HTTP POST `{}` failed: {err}", session.post_endpoint)
+                    })
                 }
             })?;
         self.capture_session_header(response.headers());
@@ -1177,8 +1198,24 @@ impl StreamableHttpTransport {
         }
     }
 
-    fn client_with_timeout(timeout: Duration) -> Result<reqwest::blocking::Client, McpError> {
-        reqwest::blocking::Client::builder()
+    /// Redirects to other addresses lose the usual authorization header, but no other one.
+    fn client_builder(&self) -> reqwest::blocking::ClientBuilder {
+        let usual = |name: &str| name.eq_ignore_ascii_case("authorization");
+        let client = reqwest::blocking::Client::builder().referer(false);
+        if self.headers.keys().all(|name| usual(name))
+            && (self.auth_credential_key.is_none() || usual(&self.auth_header))
+        {
+            client
+        } else {
+            same_origin(client)
+        }
+    }
+
+    fn client_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<reqwest::blocking::Client, McpError> {
+        self.client_builder()
             .timeout(timeout)
             .build()
             .map_err(|err| McpError::Transport(format!("failed to build HTTP client: {err}")))
@@ -1200,7 +1237,7 @@ impl McpTransport for StreamableHttpTransport {
 
         let endpoint = self.effective_endpoint()?;
         let headers = self.build_headers()?;
-        let client = Self::client_with_timeout(timeout)?;
+        let client = self.client_with_timeout(timeout)?;
         let response = client
             .post(&endpoint)
             .headers(headers)
@@ -1213,7 +1250,7 @@ impl McpTransport for StreamableHttpTransport {
                         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                     }
                 } else {
-                    McpError::Transport(format!("HTTP POST `{endpoint}` failed: {err}"))
+                    request_error(&err, || format!("HTTP POST `{endpoint}` failed: {err}"))
                 }
             })?;
 
@@ -1270,7 +1307,7 @@ impl McpTransport for StreamableHttpTransport {
     fn send_notification(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         let rpc = JsonRpcRequest::notification(method, params);
         let headers = self.build_headers()?;
-        let client = Self::client_with_timeout(Duration::from_secs(10))?;
+        let client = self.client_with_timeout(Duration::from_secs(10))?;
         let target_url = if let Some(session) = self.active_legacy_session() {
             session.post_endpoint
         } else if self.legacy_sse {
@@ -1285,9 +1322,9 @@ impl McpTransport for StreamableHttpTransport {
             .json(&rpc)
             .send()
             .map_err(|err| {
-                McpError::Transport(format!(
-                    "HTTP notification `{method}` failed on `{target_url}`: {err}",
-                ))
+                request_error(&err, || {
+                    format!("HTTP notification `{method}` failed on `{target_url}`: {err}")
+                })
             })?;
         self.capture_session_header(response.headers());
         let status = response.status();
@@ -1317,7 +1354,7 @@ impl McpTransport for StreamableHttpTransport {
             "result": result,
         });
         let headers = self.build_headers()?;
-        let client = Self::client_with_timeout(Duration::from_secs(10))?;
+        let client = self.client_with_timeout(Duration::from_secs(10))?;
         let target_url = if let Some(session) = self.active_legacy_session() {
             session.post_endpoint
         } else if self.legacy_sse {
@@ -1332,9 +1369,9 @@ impl McpTransport for StreamableHttpTransport {
             .json(&payload)
             .send()
             .map_err(|err| {
-                McpError::Transport(format!(
-                    "HTTP response POST failed on `{target_url}`: {err}"
-                ))
+                request_error(&err, || {
+                    format!("HTTP response POST failed on `{target_url}`: {err}")
+                })
             })?;
         let status = response.status();
         if !status.is_success() {
@@ -1386,7 +1423,7 @@ impl McpTransport for StreamableHttpTransport {
         }
         if let Some(session_id) = session
             && let Ok(endpoint) = self.effective_endpoint()
-            && let Ok(client) = Self::client_with_timeout(Duration::from_secs(5))
+            && let Ok(client) = self.client_with_timeout(Duration::from_secs(5))
             && let Ok(mut headers) = self.build_headers()
             && let Ok(val) = HeaderValue::from_str(&session_id)
         {
@@ -1528,6 +1565,10 @@ fn expand_runtime_template(
     }
     out.push_str(rest);
     Ok(out)
+}
+
+fn request_error(err: &reqwest::Error, otherwise: impl FnOnce() -> String) -> McpError {
+    moved(err, "MCP 服务").unwrap_or_else(|| McpError::Transport(otherwise()))
 }
 
 fn unwrap_jsonrpc_response(response: JsonRpcResponse) -> Result<Value, McpError> {

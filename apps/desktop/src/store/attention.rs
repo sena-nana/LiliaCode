@@ -63,10 +63,7 @@ fn pending_detail(store: Store<WorkbenchStore>, conversation_id: &str) -> Option
         .mcp_elicitations()
         .get()
         .iter()
-        .any(|row| {
-            row.target_conversation_id == conversation_id
-                || (row.target_conversation_id.is_empty() && is_active)
-        })
+        .any(|row| row.concerns(conversation_id, &shell.active_conversation_id().get()))
         .then(|| String::from("待填写"))
 }
 

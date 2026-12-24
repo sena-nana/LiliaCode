@@ -858,6 +858,10 @@ impl LiliaDesktopApp {
             .is_some_and(|deadline| now >= deadline)
         {
             self.workspace_tree.watch_flush_at = None;
+            if let Some(session) = self.windows.get(&window_id) {
+                self.refresh_project_commands(session.store);
+                let _ = cx.flush_reactive();
+            }
             let (dirty_dirs, invalidate_all) = self
                 .workspace_tree
                 .dirty_dirs

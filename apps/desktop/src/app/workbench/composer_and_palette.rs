@@ -715,6 +715,7 @@ impl LiliaDesktopApp {
                 Ok(true)
             }
             ParsedSlashCommand::McpPrompt { server, name, args } => {
+                let workspace = self.window_workspace(store)?;
                 let args_val =
                     (!args.trim().is_empty()).then(|| serde_json::json!({ "input": args.trim() }));
                 if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
@@ -722,7 +723,9 @@ impl LiliaDesktopApp {
                     let label = format!("mcp:{server}:{name}");
                     std::thread::spawn(move || {
                         let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                        let loaded = guard.get_mcp_prompt(&server, &name, args_val);
+                        let loaded = guard
+                            .settings_of(&workspace)
+                            .get_mcp_prompt(&server, &name, args_val);
                         drop(guard);
                         if let Ok(val) = loaded {
                             let prompt = crate::composer::format_mcp_prompt_value(&val, &label);
@@ -739,6 +742,7 @@ impl LiliaDesktopApp {
                 }
                 let val = self
                     .harness_read()
+                    .settings_of(&workspace)
                     .get_mcp_prompt(&server, &name, args_val)?;
                 let prompt =
                     crate::composer::format_mcp_prompt_value(&val, &format!("mcp:{server}:{name}"));
@@ -1646,6 +1650,9 @@ impl LiliaDesktopApp {
                         .set(false);
                     cx.flush_reactive()?;
                 }
+            }
+            ModalSurface::ProjectCommands => {
+                self.answer_project_commands(window_id, cx, false)?;
             }
             ModalSurface::MergeConversation => {
                 self.handle_workplace_message(window_id, cx, context, WorkplaceMsg::CloseMerge)?;

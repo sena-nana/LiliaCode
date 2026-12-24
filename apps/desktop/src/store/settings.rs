@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use lilia_harness::{
     DetectedEnvProvider, LiliaMode, LiliaModelLimits, LiliaProviderProfile, LiliaTrajectoryView,
-    RuntimeIntrospection, RuntimeScopeSummary, UserPluginSummary, has_provider_credential,
-    is_local_keyless_endpoint,
+    ProjectCommand, RuntimeIntrospection, RuntimeScopeSummary, UserPluginSummary,
+    has_provider_credential, is_local_keyless_endpoint,
 };
 use nana_ui::runtime::view::{Store, StorePath};
 
@@ -22,8 +22,12 @@ pub struct McpServerRow {
     pub scope: String,
     pub has_auth_token: bool,
     pub connected: bool,
+    /// One of a project does not start until the user allows it.
+    pub allowed: bool,
     pub tool_names: Vec<String>,
     pub last_error: String,
+    /// The definition behind this row if it belongs to the project, which a click allows.
+    pub shown: Option<ProjectCommand>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -34,7 +38,11 @@ pub struct HookRuleRow {
     pub command: String,
     pub args_text: String,
     pub enabled: bool,
+    /// One of a project stays off until the user allows it.
+    pub allowed: bool,
     pub scope: String,
+    /// The definition behind this row if it belongs to the project, which a click allows.
+    pub shown: Option<ProjectCommand>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,14 +92,28 @@ pub struct McpElicitationFieldRow {
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct McpElicitationRow {
+    /// The directory of the server; servers of several directories may share a name.
+    pub directory: Option<std::path::PathBuf>,
     pub key: String,
     pub server_name: String,
     pub request_id_json: String,
     pub message: String,
     pub schema_preview: String,
     pub fields: Vec<McpElicitationFieldRow>,
-    pub target_conversation_id: String,
+    /// The conversations that may have caused it, or none if it did not come from one.
+    pub conversations: Vec<String>,
     pub received_at_ms: u64,
+}
+
+impl McpElicitationRow {
+    /// Whether to ask in `conversation`, given the one that is `active`.
+    pub fn concerns(&self, conversation: &str, active: &str) -> bool {
+        if self.conversations.is_empty() {
+            conversation == active
+        } else {
+            self.conversations.iter().any(|id| id == conversation)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]

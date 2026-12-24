@@ -9,14 +9,13 @@ use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
-use crate::messages::{DesktopMessage, SettingsMsg};
+use crate::messages::{DesktopMessage, SettingsMsg, reply};
 use crate::store::{
-    ContextProviderRow, ConversationStoreStoreFields, LiveStreamStoreStoreFields, RuntimeScopeRow,
-    RuntimeToolRow, SettingsEditor, SettingsSection, SettingsStoreStoreFields,
-    ShellStoreStoreFields, TelemetrySnapshot, UserPluginRow, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, context_provider_rows_from_introspection,
-    runtime_scope_rows_from_introspection, runtime_tool_rows_from_introspection,
-    user_plugin_rows_from_summaries,
+    ContextProviderRow, RuntimeScopeRow, RuntimeToolRow, SettingsEditor, SettingsSection,
+    SettingsStoreStoreFields, ShellStoreStoreFields, TelemetrySnapshot, UserPluginRow,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    context_provider_rows_from_introspection, runtime_scope_rows_from_introspection,
+    runtime_tool_rows_from_introspection, user_plugin_rows_from_summaries,
 };
 
 use super::file_dialog::FileDialogPurpose;
@@ -228,8 +227,8 @@ impl LiliaDesktopApp {
                 scope,
                 enabled,
             } => self.toggle_mcp_server(window_id, cx, &name, &scope, enabled),
-            SettingsMsg::ReconnectMcpServer(name) => {
-                self.reconnect_mcp_server(window_id, cx, &name)
+            SettingsMsg::ReconnectMcpServer { name, scope } => {
+                self.reconnect_mcp_server(window_id, cx, &name, &scope)
             }
             SettingsMsg::OAuthLoginMcpServer { name, scope } => {
                 self.oauth_login_mcp_server(window_id, cx, &name, &scope)
@@ -886,6 +885,7 @@ impl LiliaDesktopApp {
                         Self::apply_runtime_introspection(store, &intro);
                     }
                     let _ = self.sync_extensions_config_lightweight(store);
+                    self.refresh_project_commands(store);
                     if let Some(err) = error {
                         self.show_toast(store, "error", err);
                     } else if let Some(diag) = diagnostics {
@@ -1060,12 +1060,9 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<(), DesktopError> {
-        let workspace = self.active_project_root(store)?;
-        let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
-        drop(guard);
+        let workspace = self.use_window_workspace(store)?;
         let settings = store.settings();
-        let (hooks, hook_extras) = self.load_hook_rule_rows_and_extras();
+        let (hooks, hook_extras) = self.load_hook_rule_rows_and_extras(&workspace);
         if settings.hook_rules().get_untracked() != hooks {
             settings.hook_rules().set(hooks);
         }
@@ -1086,23 +1083,25 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
-            let workspace = self.active_project_root(store)?;
+            let workspace = self.use_window_workspace(store)?;
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                guard.set_active_workspace_root(workspace);
                 let introspection = guard.inspect_runtime().ok();
-                let mcp_rows = collect_mcp_server_rows(&guard);
-                let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+                let mcp_rows = collect_mcp_server_rows(&guard, &workspace);
+                let (extras, elicitations) =
+                    collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                dispatch_ctx.dispatch(
+                reply(
+                    &dispatch_ctx,
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
                     }
                     .into(),
                 );
-                dispatch_ctx.dispatch(
+                reply(
+                    &dispatch_ctx,
                     SettingsMsg::McpRowsLoaded {
                         rows: mcp_rows,
                         toast: None,
@@ -1110,7 +1109,8 @@ impl LiliaDesktopApp {
                     }
                     .into(),
                 );
-                dispatch_ctx.dispatch(
+                reply(
+                    &dispatch_ctx,
                     SettingsMsg::PluginOperationCompleted {
                         toast_tone: "info",
                         toast_msg: String::from("已刷新运行环境与扩展配置"),
@@ -1172,13 +1172,13 @@ impl LiliaDesktopApp {
                 section,
                 SettingsSection::Capabilities | SettingsSection::Advanced
             );
-            let workspace = self.active_project_root(store)?;
+            let workspace = self.use_window_workspace(store)?;
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                guard.set_active_workspace_root(workspace);
                 if let Ok(providers) = collect_providers_sync_payload(&guard) {
-                    dispatch_ctx.dispatch(
+                    reply(
+                        &dispatch_ctx,
                         SettingsMsg::ProvidersSynced {
                             payload: Box::new(providers),
                             toast: None,
@@ -1189,19 +1189,25 @@ impl LiliaDesktopApp {
                     );
                 }
                 let m10 = collect_m10_settings_payload(&guard);
-                dispatch_ctx.dispatch(SettingsMsg::M10SettingsLoaded(Box::new(m10)).into());
+                reply(
+                    &dispatch_ctx,
+                    SettingsMsg::M10SettingsLoaded(Box::new(m10)).into(),
+                );
                 if needs_extensions {
-                    let mcp_rows = collect_mcp_server_rows(&guard);
-                    let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+                    let mcp_rows = collect_mcp_server_rows(&guard, &workspace);
+                    let (extras, elicitations) =
+                        collect_mcp_extras_and_elicitations(&guard, &workspace);
                     let introspection = guard.inspect_runtime().ok();
-                    dispatch_ctx.dispatch(
+                    reply(
+                        &dispatch_ctx,
                         SettingsMsg::McpExtrasSynced {
                             extras,
                             elicitations,
                         }
                         .into(),
                     );
-                    dispatch_ctx.dispatch(
+                    reply(
+                        &dispatch_ctx,
                         SettingsMsg::McpRowsLoaded {
                             rows: mcp_rows,
                             toast: None,
@@ -1210,7 +1216,8 @@ impl LiliaDesktopApp {
                         .into(),
                     );
                     if introspection.is_some() {
-                        dispatch_ctx.dispatch(
+                        reply(
+                            &dispatch_ctx,
                             SettingsMsg::PluginOperationCompleted {
                                 toast_tone: "info",
                                 toast_msg: String::new(),
@@ -1222,7 +1229,10 @@ impl LiliaDesktopApp {
                     }
                 } else {
                     let elicitations = collect_mcp_elicitation_rows(&guard);
-                    dispatch_ctx.dispatch(SettingsMsg::McpElicitationsSynced(elicitations).into());
+                    reply(
+                        &dispatch_ctx,
+                        SettingsMsg::McpElicitationsSynced(elicitations).into(),
+                    );
                 }
             });
             self.sync_breadcrumb(window_id, cx)?;
@@ -1364,19 +1374,6 @@ impl LiliaDesktopApp {
     ) {
         let settings = store.settings();
         let prev = settings.mcp_elicitations().get_untracked();
-        let running_conversation = {
-            let active = store.shell().active_conversation_id().get_untracked();
-            let generating = store
-                .conversation()
-                .live()
-                .generating_conversation_ids()
-                .get_untracked();
-            if !active.is_empty() && generating.iter().any(|id| id == &active) {
-                active
-            } else {
-                generating.last().cloned().unwrap_or_default()
-            }
-        };
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -1385,12 +1382,13 @@ impl LiliaDesktopApp {
         for row in &mut elicitations {
             if let Some(existing) = prev.iter().find(|p| p.key == row.key) {
                 row.received_at_ms = existing.received_at_ms;
-                row.target_conversation_id = existing.target_conversation_id.clone();
-            } else if !running_conversation.is_empty() && row.target_conversation_id.is_empty() {
-                row.target_conversation_id = running_conversation.clone();
             }
             if row.received_at_ms > 0 && now_ms.saturating_sub(row.received_at_ms) >= 180_000 {
-                timed_out.push((row.server_name.clone(), row.request_id_json.clone()));
+                timed_out.push((
+                    row.directory.clone(),
+                    row.server_name.clone(),
+                    row.request_id_json.clone(),
+                ));
             }
         }
         if !timed_out.is_empty() {
@@ -1400,9 +1398,15 @@ impl LiliaDesktopApp {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                for (srv, id_json) in timed_out {
+                for (directory, srv, id_json) in timed_out {
                     if let Ok(req_id) = serde_json::from_str::<serde_json::Value>(&id_json) {
-                        let _ = guard.respond_mcp_elicitation(&srv, req_id, "cancel", None);
+                        let _ = guard.respond_mcp_elicitation(
+                            directory.as_deref(),
+                            &srv,
+                            req_id,
+                            "cancel",
+                            None,
+                        );
                     }
                 }
             });

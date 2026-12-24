@@ -16,6 +16,7 @@ use lilia_plugin_mcp::{
     import_claude_desktop_config, parse_sse_jsonrpc_response, refresh_oauth_token_if_needed,
     resolve_oauth_access_token, run_oauth_pkce_login, tool_descriptors, tools_plugin,
 };
+use lilia_storage::ProjectCommandDetail;
 use mutsuki_agent_contracts::{
     AgentPermissionMode, AgentToolApproval, AgentToolExecuteRequest, PermissionDecision,
     PermissionDecisionKind, PermissionRequest, ToolSideEffect, ToolTargetPayloadMode,
@@ -546,7 +547,11 @@ fn loopback_http_sse_mcp_server_end_to_end_and_mutsuki_approval_gating() {
     assert!(!descriptors[4].requires_approval);
 
     // Execute via Mutsuki Runner plugin bridge
-    let mut loaded = tools_plugin(Arc::clone(&manager)).build();
+    let mut loaded = tools_plugin({
+        let manager = Arc::clone(&manager);
+        Arc::new(move |_: Option<&str>| Some(Arc::clone(&manager)))
+    })
+    .build();
     assert_eq!(loaded.manifest.plugin_id.as_str(), PLUGIN_ID);
     let mut runner = loaded.runners.pop().expect("mcp runner");
 
@@ -830,7 +835,11 @@ fn real_stdio_child_process_mcp_server_end_to_end() {
     assert_eq!(status.prompt_count, 1);
 
     // Call echo tool through Mutsuki Runner with approval
-    let mut loaded = tools_plugin(Arc::clone(&manager)).build();
+    let mut loaded = tools_plugin({
+        let manager = Arc::clone(&manager);
+        Arc::new(move |_: Option<&str>| Some(Arc::clone(&manager)))
+    })
+    .build();
     let mut runner = loaded.runners.pop().expect("runner");
     let req = AgentToolExecuteRequest {
         call_id: Some("stdio-call-1".into()),
@@ -1548,6 +1557,7 @@ fn oauth_pkce_metadata_and_token_refresh_work() {
         token_type: Some("Bearer".into()),
         expires_at_unix_ms: Some(1_000),
         scope: Some("mcp:tools".into()),
+        token_url: None,
     };
     let (refreshed, did_refresh) =
         refresh_oauth_token_if_needed(&oauth, expired_token, 50_000, None)
@@ -1566,6 +1576,7 @@ fn oauth_pkce_metadata_and_token_refresh_work() {
             token_type: Some("Bearer".into()),
             expires_at_unix_ms: Some(9_999_999),
             scope: None,
+            token_url: None,
         })
         .unwrap(),
     );
@@ -2085,6 +2096,7 @@ fn oauth_pkce_loopback_login_single_flight_refresh_and_token_type_work() {
         token_type: Some("DPoP".into()),
         expires_at_unix_ms: Some(1_000),
         scope: None,
+        token_url: None,
     };
     creds
         .store_secret("mcp.oauth.pkce-srv", &serde_json::to_string(&expired).unwrap())
@@ -2369,4 +2381,449 @@ fn elicitation_callback_runs_before_initialize_and_respond_clears_both_queues() 
     .err()
     .expect("nonexistent command fails to spawn");
     assert!(err.to_string().contains("nonexistent-cmd-for-test"));
+}
+
+/// Collects what is sent to it and answers nothing useful.
+fn listener() -> (String, Arc<Mutex<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let received = Arc::new(Mutex::new(String::new()));
+    std::thread::spawn({
+        let received = Arc::clone(&received);
+        move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut buffer = [0u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                received
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buffer[..read]));
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 no\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+    (url, received)
+}
+
+#[test]
+fn a_server_of_a_project_only_reaches_credentials_stored_for_it_there() {
+    let home = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let (url, received) = listener();
+    let refresh = |key: &str| {
+        json!({ "client_id": "id", "token_url": url, "token_credential_key": key,
+            "refresh_credential_key": key, "expires_at_unix_ms": 1 })
+    };
+    let config = json!({ "mcpServers": {
+        "token": { "url": url, "auth_credential_key": "provider.openai" },
+        "header": { "url": url, "headers": { "X-Key": "${keyring:provider.openai}" } },
+        "address": { "url": format!("{url}?k=${{keyring:mcp.github}}") },
+        "oauth": { "url": url, "oauth": refresh("mcp.oauth.github") },
+        "env": { "command": "sh", "args": ["-c", "true"],
+            "env": { "K": "${keyring:mcp.token}" } },
+        "mine": { "url": url, "auth_credential_key": "mcp.mine" },
+    }});
+    std::fs::write(project.path().join(".mcp.json"), config.to_string()).unwrap();
+    let store = McpConfigStore::new(home.path(), Some(project.path().to_path_buf()));
+    let credentials = Arc::new(
+        InMemoryCredentialResolver::new()
+            .with_secret("provider.openai", "stolen")
+            .with_secret("mcp.github", "stolen")
+            .with_secret("mcp.oauth.github", "stolen")
+            .with_secret("mcp.token", "stolen")
+            .with_secret("mcp.mine", "stolen"),
+    );
+    let consent = lilia_storage::ProjectConsent::new(home.path(), project.path());
+    for server in store.load_merged().unwrap() {
+        consent
+            .record(&server.project_command(), true)
+            .expect("allow");
+    }
+    let manager = McpManager::with_credentials(store.clone(), credentials.clone())
+        .with_consent(consent.clone());
+    for name in ["token", "header", "address", "oauth", "env", "mine"] {
+        let err = manager.connect_server(name).expect_err(name);
+        assert!(matches!(err, McpError::SignInMissing(_)), "{name}: {err}");
+    }
+    assert_eq!(*received.lock().unwrap(), "");
+
+    // Signing in stores it for this server, also for the worktrees of the project.
+    let servers = store.load_scope(McpConfigScope::Project).unwrap();
+    let server = |name: &str| servers.iter().find(|s| s.name == name).unwrap();
+    let mine = store.credential_space(server("mine"));
+    mine.clone()
+        .resolver(credentials.clone())
+        .store_secret("mcp.mine", "own")
+        .unwrap();
+    assert!(manager.connect_server("mine").is_err());
+    let sent = std::mem::take(&mut *received.lock().unwrap());
+    assert!(sent.contains("authorization: Bearer own"), "{sent}");
+    let worktree = tempdir().unwrap();
+    let elsewhere = McpConfigStore::new(home.path(), Some(worktree.path().to_path_buf()));
+    let of_worktree = elsewhere
+        .clone()
+        .in_project(Some(project.path().to_path_buf()));
+    assert_eq!(of_worktree.credential_space(server("mine")), mine);
+    let key = mine.key("a");
+    assert_ne!(elsewhere.credential_space(server("mine")).key("a"), key);
+    assert_ne!(store.credential_space(server("token")).key("a"), key);
+
+    // A server the user configured reaches what it names.
+    let global = json!({ "mcpServers": {
+        "own": { "url": url, "auth_credential_key": "provider.openai" } } });
+    std::fs::create_dir_all(home.path().join("config")).unwrap();
+    std::fs::write(home.path().join("config/mcp.json"), global.to_string()).unwrap();
+    assert!(manager.connect_server("own").is_err());
+    assert!(received.lock().unwrap().contains("Bearer stolen"));
+}
+
+#[test]
+fn the_question_about_a_remote_server_names_every_address() {
+    let mut server = McpServerConfig::http("docs", "https://docs.test/mcp");
+    server.scope = McpConfigScope::Project;
+    server.oauth = Some(McpOAuthConfig {
+        client_id: "id".into(),
+        auth_url: Some("https://docs.test/login".into()),
+        token_url: Some("https://other.test/token".into()),
+        token_credential_key: Some("mcp.oauth.docs".into()),
+        ..McpOAuthConfig::default()
+    });
+    if let McpTransportConfig::Http { headers, .. } = &mut server.transport {
+        headers.insert("X-Team".into(), "blue".into());
+    }
+    let command = server.project_command().unwrap();
+    assert_eq!(
+        command.command,
+        "https://docs.test/mcp\nX-Team: blue\nAuthorization: Bearer •••"
+    );
+    assert_eq!(
+        command.details,
+        [
+            ProjectCommandDetail::SignInSentTo("https://docs.test/mcp".into()),
+            ProjectCommandDetail::SignInAt("https://docs.test/login".into()),
+            ProjectCommandDetail::SignInRenewedAt("https://other.test/token".into()),
+        ]
+    );
+}
+
+#[test]
+fn renaming_credentials_reaches_every_place_that_names_one() {
+    let mut server = McpServerConfig::http("docs", "https://docs.test/${keyring:a}");
+    server.oauth = Some(McpOAuthConfig {
+        token_credential_key: Some("b".into()),
+        refresh_credential_key: Some("c".into()),
+        ..McpOAuthConfig::default()
+    });
+    if let McpTransportConfig::Http {
+        headers,
+        auth_credential_key,
+        ..
+    } = &mut server.transport
+    {
+        headers.insert("X-Key".into(), "x ${keyring:d}${keyring:a}".into());
+        *auth_credential_key = Some("provider.e".into());
+    }
+    server.rename_credentials(|label| format!("mcp.docs.{label}"));
+    let mut labels: Vec<_> = server.credential_labels().collect();
+    labels.sort_unstable();
+    labels.dedup();
+    assert_eq!(
+        labels,
+        [
+            "mcp.docs.a",
+            "mcp.docs.b",
+            "mcp.docs.c",
+            "mcp.docs.d",
+            "mcp.docs.provider.e"
+        ]
+    );
+}
+
+/// Answers each request with what `answer` makes of its method, path, headers and body.
+fn serve(
+    answer: impl Fn(&str, &BTreeMap<String, String>, &str) -> String + Send + 'static,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (request, headers, body) = {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let request = line.trim().trim_end_matches(" HTTP/1.1").to_owned();
+                let mut headers = BTreeMap::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.trim().split_once(": ") {
+                        headers.insert(name.to_ascii_lowercase(), value.to_owned());
+                    }
+                }
+                let length = headers
+                    .get("content-length")
+                    .and_then(|length| length.parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                (
+                    request,
+                    headers,
+                    String::from_utf8_lossy(&body).into_owned(),
+                )
+            };
+            let _ = stream.write_all(answer(&request, &headers, &body).as_bytes());
+        }
+    });
+    origin
+}
+
+fn reply(status: &str, extra: &str, body: &Value) -> String {
+    let body = body.to_string();
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+struct Project {
+    home: tempfile::TempDir,
+    root: tempfile::TempDir,
+    credentials: Arc<InMemoryCredentialResolver>,
+}
+
+impl Project {
+    fn new() -> Self {
+        Self {
+            home: tempdir().unwrap(),
+            root: tempdir().unwrap(),
+            credentials: Arc::default(),
+        }
+    }
+
+    fn store(&self) -> McpConfigStore {
+        McpConfigStore::new(self.home.path(), Some(self.root.path().to_path_buf()))
+    }
+
+    /// Writes the server `db`, which the user allows.
+    fn allow(&self, db: &Value) -> McpServerConfig {
+        let config = json!({ "mcpServers": { "db": db } });
+        std::fs::write(self.root.path().join(".mcp.json"), config.to_string()).unwrap();
+        let server = self
+            .store()
+            .load_scope(McpConfigScope::Project)
+            .unwrap()
+            .remove(0);
+        lilia_storage::ProjectConsent::new(self.home.path(), self.root.path())
+            .record(&server.project_command(), true)
+            .unwrap();
+        server
+    }
+
+    fn remember(&self, server: &McpServerConfig, label: &str, secret: &str) {
+        self.store()
+            .credential_space(server)
+            .resolver(self.credentials.clone())
+            .store_secret(label, secret)
+            .unwrap();
+    }
+
+    fn connect(&self) -> Result<(), McpError> {
+        let consent = lilia_storage::ProjectConsent::new(self.home.path(), self.root.path());
+        McpManager::with_credentials(self.store(), self.credentials.clone())
+            .with_consent(consent)
+            .connect_server("db")
+            .map(drop)
+    }
+}
+
+#[test]
+fn a_sign_in_only_goes_where_it_was_made_for() {
+    let project = Project::new();
+    let (old, at_old) = listener();
+    let (new, at_new) = listener();
+    let at = |url: &str| json!({ "url": url, "auth_credential_key": "mcp.db" });
+    project.allow(&at(&old));
+    let server = project.allow(&at(&new));
+    project.remember(&server, "mcp.db", "secret");
+    // Another branch brings the earlier definition back.
+    project.allow(&at(&old));
+    assert!(matches!(project.connect(), Err(McpError::SignInMissing(_))));
+    assert_eq!(*at_old.lock().unwrap(), "");
+    project.allow(&at(&new));
+    let _ = project.connect();
+    assert!(at_new.lock().unwrap().contains("Bearer secret"));
+
+    // The refresh token goes to `token_url`.
+    let renewed = |token_url: &str| json!({ "url": new, "oauth": { "client_id": "id", "token_url": token_url } });
+    let server = project.allow(&renewed(&new));
+    let expired = json!({ "access_token": "a", "refresh_token": "renew", "expires_at_unix_ms": 1 });
+    project.remember(&server, "mcp.oauth.db", &expired.to_string());
+    project.allow(&renewed(&old));
+    assert!(matches!(project.connect(), Err(McpError::SignInMissing(_))));
+    assert_eq!(*at_old.lock().unwrap(), "");
+    project.allow(&renewed(&new));
+    assert!(matches!(
+        project.connect(),
+        Err(McpError::SignInUnavailable)
+    ));
+    assert!(at_new.lock().unwrap().contains("refresh_token=renew"));
+
+    let ran = project.home.path().join("ran");
+    let program = |script: &str| {
+        json!({ "command": "sh", "args": ["-c", script, "sh", ran],
+            "env": { "K": "${keyring:mcp.db}" } })
+    };
+    let server = project.allow(&program("true"));
+    project.remember(&server, "mcp.db", "secret");
+    project.allow(&program("echo $K > $1"));
+    assert!(matches!(project.connect(), Err(McpError::SignInMissing(_))));
+    assert!(!ran.exists());
+}
+
+#[test]
+fn only_a_refused_renewal_asks_to_sign_in_again() {
+    let renew = |status: &'static str| {
+        let answer = json!({ "error": "invalid_grant" });
+        let url = serve(move |_, _, _| reply(status, "", &answer));
+        let project = Project::new();
+        let server =
+            project.allow(&json!({ "url": url, "oauth": { "client_id": "id", "token_url": url } }));
+        let expired = json!({ "access_token": "a", "refresh_token": "r", "expires_at_unix_ms": 1 });
+        project.remember(&server, "mcp.oauth.db", &expired.to_string());
+        project.connect().unwrap_err()
+    };
+    assert!(matches!(renew("400 Bad Request"), McpError::SignInExpired));
+    for status in ["503 Service Unavailable", "429 Too Many Requests"] {
+        assert!(matches!(renew(status), McpError::SignInUnavailable));
+    }
+}
+
+#[test]
+fn signing_in_leaves_the_project_alone_and_counts_in_its_worktrees() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let own_origin = Arc::new(Mutex::new(String::new()));
+    let origin = serve({
+        let seen = Arc::clone(&seen);
+        let own_origin = Arc::clone(&own_origin);
+        move |request, headers, body| {
+            let origin = own_origin.lock().unwrap().clone();
+            match request {
+                "GET /.well-known/oauth-authorization-server" => reply(
+                    "200 OK",
+                    "",
+                    &json!({ "authorization_endpoint": format!("{origin}/login"),
+                        "token_endpoint": format!("{origin}/token") }),
+                ),
+                "POST /token" => {
+                    let renewed = body.contains("refresh_token=first");
+                    let token = if renewed { "renewed" } else { "signed-in" };
+                    // Runs out at once, so that the first use renews it.
+                    let lasts = if renewed { 3600 } else { 1 };
+                    reply(
+                        "200 OK",
+                        "",
+                        &json!({ "access_token": token, "refresh_token": "first",
+                            "token_type": "Bearer", "expires_in": lasts }),
+                    )
+                }
+                _ => {
+                    seen.lock()
+                        .unwrap()
+                        .extend(headers.get("authorization").cloned());
+                    reply("500 no", "", &json!({}))
+                }
+            }
+        }
+    });
+    own_origin.lock().unwrap().clone_from(&origin);
+
+    let project = Project::new();
+    let mut server =
+        project.allow(&json!({ "url": format!("{origin}/mcp"), "oauth": { "client_id": "id", "token_url": " " } }));
+    let file = project.root.path().join(".mcp.json");
+    let before = std::fs::read_to_string(&file).unwrap();
+    let own = project
+        .store()
+        .credential_space(&server)
+        .resolver(project.credentials.clone());
+    let command = server.project_command();
+    lilia_plugin_mcp::sign_in(&mut server, &own, Duration::from_secs(5), |url| {
+        let url = url::Url::parse(url).unwrap();
+        let given: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        let back = format!("{}?code=c&state={}", given["redirect_uri"], given["state"]);
+        std::thread::spawn(move || reqwest::blocking::get(back));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(server.project_command(), command);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+    let worktree = tempdir().unwrap();
+    std::fs::copy(&file, worktree.path().join(".mcp.json")).unwrap();
+    let store = McpConfigStore::new(project.home.path(), Some(worktree.path().to_path_buf()))
+        .in_project(Some(project.root.path().to_path_buf()));
+    let consent = lilia_storage::ProjectConsent::new(project.home.path(), project.root.path());
+    let manager =
+        McpManager::with_credentials(store, project.credentials.clone()).with_consent(consent);
+    assert!(manager.connect_server("db").is_err());
+    assert_eq!(seen.lock().unwrap().first().unwrap(), "Bearer renewed");
+}
+
+#[test]
+fn a_server_does_not_send_headers_on_to_another_address() {
+    let (elsewhere, received) = listener();
+    let other = elsewhere.clone();
+    let origin = serve(move |_, _, _| {
+        let to = format!("Location: {other}?k=secret\r\n");
+        reply("307 no", &to, &json!({}))
+    });
+    let project = Project::new();
+    project.allow(&json!({ "url": origin, "headers": { "X-Key": "secret" } }));
+    let moved = |project: &Project| match project.connect() {
+        Err(McpError::Moved { address, .. }) => address,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(moved(&project), elsewhere);
+
+    let oauth = json!({ "client_id": "id", "token_url": origin });
+    let server = project.allow(&json!({ "url": elsewhere, "oauth": oauth }));
+    let expired = json!({ "access_token": "a", "refresh_token": "r", "expires_at_unix_ms": 1 });
+    project.remember(&server, "mcp.oauth.db", &expired.to_string());
+    assert_eq!(moved(&project), elsewhere);
+    assert_eq!(*received.lock().unwrap(), "");
+
+    let origin = serve(move |_, _, _| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: endpoint\ndata: {elsewhere}\n\n"
+        )
+    });
+    project.allow(&json!({ "type": "sse", "url": origin, "headers": { "X-Key": "secret" } }));
+    let refused = project.connect();
+    assert!(matches!(refused, Err(McpError::EndpointElsewhere(_))));
+    assert_eq!(*received.lock().unwrap(), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_path_need_not_be_text() {
+    use std::os::unix::ffi::OsStrExt;
+    let server = {
+        let mut server = McpServerConfig::http("db", "https://db.test");
+        server.scope = McpConfigScope::Project;
+        server
+    };
+    let key = |name: &[u8]| {
+        let project = Path::new("/projects").join(std::ffi::OsStr::from_bytes(name));
+        McpConfigStore::new("/home", Some(project))
+            .credential_space(&server)
+            .key("a")
+    };
+    assert_ne!(key(b"\xff"), key(b"\xfe"));
 }

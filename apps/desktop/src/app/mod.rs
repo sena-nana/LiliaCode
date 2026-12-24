@@ -1,6 +1,7 @@
 mod coding;
 mod file_dialog;
 mod persistence;
+mod project_commands;
 mod project_page;
 mod settings;
 mod tasks;
@@ -743,6 +744,7 @@ impl LiliaDesktopApp {
         let store = session.store;
         let workspace_id = active_workspace_id(store);
         let active_conversation = store.shell().active_conversation_id().get_untracked();
+        let workspace = self.window_workspace(store).ok();
         let _ = self.sync_workspace_tree_for_project(window_id, Some(context), true);
         let dispatch_ctx = context.clone();
         let harness = self.harness_arc();
@@ -793,15 +795,6 @@ impl LiliaDesktopApp {
                     );
                 }
             }
-            let mcp_rows = settings::collect_mcp_server_rows(&guard);
-            dispatch_ctx.dispatch(
-                crate::messages::SettingsMsg::McpRowsLoaded {
-                    rows: mcp_rows,
-                    toast: None,
-                    clear_draft: false,
-                }
-                .into(),
-            );
             let m10 = settings::collect_m10_settings_payload(&guard);
             dispatch_ctx
                 .dispatch(crate::messages::SettingsMsg::M10SettingsLoaded(Box::new(m10)).into());
@@ -810,6 +803,10 @@ impl LiliaDesktopApp {
                 dispatch_ctx.dispatch(
                     crate::messages::ConversationMsg::GlobalUsageLoaded(Box::new(overview)).into(),
                 );
+            }
+            drop(guard);
+            if let Some(workspace) = workspace {
+                workbench::reconcile_servers(&harness, &workspace, &dispatch_ctx);
             }
             let _ = active_conversation;
         });
@@ -973,7 +970,8 @@ impl LiliaDesktopApp {
     ) -> Result<(), DesktopError> {
         install_theme_definition(cx, &self.theme_definition())?;
         let explicit_selection = self.pending_window_initial_selection.remove(&window_id);
-        let initial_state = self.build_initial_store_for_selection(
+        let mut initial_state = self.build_initial_store_for_selection(
+            window_id,
             defer_heavy_io,
             explicit_selection
                 .as_ref()
@@ -990,6 +988,7 @@ impl LiliaDesktopApp {
                 initial_state.shell.toast_message.clone(),
             )
         });
+        initial_state.shell.window = window_id.0;
         let handles = mount_workbench_view_with_handles(cx, document, initial_state)?;
         let registry = build_action_registry();
         let keymap = build_action_keymap();
@@ -1031,6 +1030,8 @@ impl LiliaDesktopApp {
             },
         );
         self.sync_dock_targets(window_id, cx);
+        self.refresh_project_commands(handles.store);
+        cx.flush_reactive()?;
         if let Some((tone, message)) = initial_toast {
             self.ui.pending_toasts.push_back(PendingToast {
                 tone,
@@ -2076,6 +2077,8 @@ impl ApplicationState for LiliaDesktopApp {
         self.windows.remove(&id);
         self.sync_unsaved_files();
         self.tasks.close_window(id);
+        self.harness_read().close_window_workspace(id.0);
+        self.tell_other_windows(id, || ShellMsg::RefreshProjectCommands.into());
         self.forget_project_page(id);
         self.pending_window_initial_selection.remove(&id);
         self.dedicated_conversation_windows

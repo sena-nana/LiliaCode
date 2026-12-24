@@ -208,27 +208,30 @@ pub fn tool_descriptors(manager: &McpManager) -> Vec<AgentToolDescriptor> {
     manager.tool_descriptors()
 }
 
+/// Finds the servers that belong to a session.
+pub type McpManagerLookup = Arc<dyn Fn(Option<&str>) -> Option<Arc<McpManager>> + Send + Sync>;
+
 /// Builds the Mutsuki `PluginBuilder` hosting the MCP tools bridge runner.
-pub fn tools_plugin(manager: Arc<McpManager>) -> PluginBuilder {
+pub fn tools_plugin(managers: McpManagerLookup) -> PluginBuilder {
     PluginBuilder::new(PLUGIN_ID)
         .protocol::<McpToolProtocol>()
-        .runner(Box::new(McpToolRunner::new(manager)))
+        .runner(Box::new(McpToolRunner::new(managers)))
 }
 
-/// Mutsuki [`Runner`] dispatching `mcp.<server>.<tool>` tool executions via [`McpManager`].
+/// Mutsuki [`Runner`] dispatching `mcp.<server>.<tool>` tool executions to the [`McpManager`] of the calling session.
 pub struct McpToolRunner {
     descriptor: RunnerDescriptor,
-    manager: Arc<McpManager>,
+    managers: McpManagerLookup,
 }
 
 impl McpToolRunner {
-    pub fn new(manager: Arc<McpManager>) -> Self {
+    pub fn new(managers: McpManagerLookup) -> Self {
         let descriptor = orchestration_runner(TOOLS_RUNNER_ID, PLUGIN_ID)
             .accepts::<McpToolProtocol>()
             .build();
         Self {
             descriptor,
-            manager,
+            managers,
         }
     }
 
@@ -237,7 +240,11 @@ impl McpToolRunner {
             return Err(unsupported_protocol(PLUGIN_ID, task));
         }
         let request: AgentToolExecuteRequest = task_payload(PLUGIN_ID, task)?;
-        let output = execute_tool_request(&self.manager, &request)
+        let output = (self.managers)(request.session_id.as_deref())
+            .ok_or_else(|| {
+                AgentError::not_found(format!("no MCP server provides `{}` here", request.name))
+            })
+            .and_then(|manager| execute_tool_request(&manager, &request))
             .map_err(|err| runtime_failure(PLUGIN_ID, &task.task_id, err))?;
         result_event(task.task_id.clone(), "lilia.mcp.tool.executed", output)
     }

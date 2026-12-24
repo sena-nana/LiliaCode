@@ -6,8 +6,11 @@ use lilia_plugin_extensions::{
     ExtensionsError, HOOK_PROMPT_SYSTEM_PROMPT, HookConfigStore, HookEngine, HookPromptEvaluator,
     HookPromptVerdict, SkillDiscoveryReport, SkillRegistry, SkillRoots,
 };
+use lilia_storage::ProjectConsent;
 use mutsuki_agent_bundle::ModelGateway;
 use mutsuki_agent_contracts::{AgentMessage, AgentModelGenerateRequest};
+
+use crate::project_commands::SessionProjects;
 
 const PROMPT_HOOK_MAX_OUTPUT_TOKENS: u64 = 2_048;
 
@@ -17,6 +20,7 @@ pub(crate) struct ExtensionSources {
     pub(crate) lilia_home: PathBuf,
     pub(crate) user_home: Option<PathBuf>,
     pub(crate) prompt_evaluator: Option<HookPromptEvaluator>,
+    pub(crate) projects: Arc<SessionProjects>,
 }
 
 impl ExtensionSources {
@@ -35,11 +39,20 @@ impl ExtensionSources {
         SkillRegistry::discover_in(&self.skill_roots(workspace))
     }
 
+    /// The hooks of `workspace` that a session runs.
     pub(crate) fn hook_engine(
         &self,
         workspace: Option<PathBuf>,
+        session_id: Option<&str>,
     ) -> Result<HookEngine, ExtensionsError> {
-        let engine = HookEngine::from_store(&HookConfigStore::new(&self.lilia_home, workspace))?;
+        let consent = self
+            .projects
+            .of_session(session_id)
+            .map(|project| ProjectConsent::new(&self.lilia_home, project));
+        let engine = HookEngine::from_store(
+            &HookConfigStore::new(&self.lilia_home, workspace),
+            consent.as_ref(),
+        )?;
         Ok(match &self.prompt_evaluator {
             Some(evaluator) => engine.with_prompt_evaluator(Arc::clone(evaluator)),
             None => engine,

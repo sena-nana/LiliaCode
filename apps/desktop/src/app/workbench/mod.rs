@@ -51,7 +51,7 @@ use crate::composer::{
 use crate::messages::{
     ArchivedConversationUndoItem, CodingMsg, ConversationCheckpointInfo, ConversationMsg,
     ConversationSelectionPayload, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg,
-    TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
+    TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd, reply,
 };
 use crate::store::{
     ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields,
@@ -95,7 +95,54 @@ use super::{
 use crate::store::WorkplaceStore;
 use crate::store::active_workspace_id;
 use lilia_contracts::ConversationWorkspace;
-use lilia_harness::WorkspaceRef;
+use lilia_harness::{WindowWorkspace, WorkspaceRef};
+
+/// What a window shows with `conversation_id`: its worktree, or the directory of the project.
+fn shown_workspace(
+    guard: &LiliaHarnessRuntime,
+    window: u64,
+    project: Option<PathBuf>,
+    conversation_id: &str,
+) -> WindowWorkspace {
+    let worktree = ConversationId::new(conversation_id)
+        .ok()
+        .and_then(|conversation| guard.conversation_workspace(&conversation).ok())
+        .and_then(|workspace| match workspace {
+            ConversationWorkspace::Worktree(worktree) => Some(worktree.directory.into()),
+            _ => None,
+        });
+    WindowWorkspace {
+        window,
+        directory: worktree.or_else(|| project.clone()),
+        project,
+    }
+}
+
+/// Starting servers takes a while, for which the harness is not kept locked.
+pub(in crate::app) fn reconcile_servers(
+    harness: &std::sync::RwLock<LiliaHarnessRuntime>,
+    workspace: &WindowWorkspace,
+    dispatch_ctx: &RuntimeProgramContext<DesktopMessage>,
+) {
+    let engine = harness
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .shared_engine();
+    engine.reconcile_servers(workspace);
+    let rows = crate::app::settings::collect_mcp_server_rows(
+        &harness.read().unwrap_or_else(|e| e.into_inner()),
+        workspace,
+    );
+    reply(
+        dispatch_ctx,
+        crate::messages::SettingsMsg::McpRowsLoaded {
+            rows,
+            toast: None,
+            clear_draft: false,
+        }
+        .into(),
+    );
+}
 
 pub(in crate::app) fn apply_project_defaults(
     guard: &LiliaHarnessRuntime,
@@ -462,6 +509,15 @@ impl LiliaDesktopApp {
             }
             ShellMsg::ResumeInterruptedConversation(conversation_id) => {
                 self.resume_interrupted_conversation(window_id, cx, context, &conversation_id)?;
+            }
+            ShellMsg::RefreshProjectCommands => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    self.refresh_project_commands(session.store);
+                    cx.flush_reactive()?;
+                }
+            }
+            ShellMsg::AnswerProjectCommands(allowed) => {
+                self.answer_project_commands(window_id, cx, allowed)?;
             }
             ShellMsg::RunStatesChanged => {
                 self.sync_run_states(window_id, cx)?;
@@ -949,6 +1005,7 @@ impl LiliaDesktopApp {
 
     pub(in crate::app) fn build_initial_store_for_selection(
         &self,
+        window_id: WindowId,
         defer_heavy_io: bool,
         initial_selection: Option<(&str, &str)>,
     ) -> Result<WorkbenchStore, DesktopError> {
@@ -1290,15 +1347,22 @@ impl LiliaDesktopApp {
             .iter()
             .find(|project| project.id.as_str() == active_project_id)
             .and_then(project_workspace_root);
-        guard.set_active_workspace_root(active_workspace);
+        let workspace = shown_workspace(
+            &guard,
+            window_id.0,
+            active_workspace,
+            &initial.shell.active_conversation_id,
+        );
+        guard.switch_window_workspace(workspace.clone());
         initial.conversation.composer.discovered_skills = guard
             .list_skills()
             .map(|skills| skill_rows_from_descriptors(&skills))
             .unwrap_or_default();
         if !defer_heavy_io {
+            guard.engine().reconcile_servers(&workspace);
             drop(guard);
-            initial.settings.mcp_servers = self.load_mcp_server_rows();
-            initial.settings.hook_rules = self.load_hook_rule_rows();
+            initial.settings.mcp_servers = self.load_mcp_server_rows(&workspace);
+            initial.settings.hook_rules = self.load_hook_rule_rows_and_extras(&workspace).0;
             let web_cfg = self.load_web_search_settings_state();
             initial.settings.web_search_provider = web_cfg.provider;
             initial.settings.web_search_endpoint = web_cfg.endpoint_override;
@@ -1333,6 +1397,7 @@ impl LiliaDesktopApp {
                     guard.workspace_git_diff_unstaged(&workspace),
                 ) {
                     initial.tools.git.git_is_repo = snapshot.is_git_repo;
+                    initial.tools.git.git_has_commits = snapshot.has_commits;
                     initial.tools.git.git_branch = snapshot.branch.clone().unwrap_or_default();
                     initial.tools.git.git_status_summary = git_status_summary_text(&snapshot);
                     initial.tools.git.git_diff_truncated = diff.truncated;
@@ -1350,7 +1415,7 @@ impl LiliaDesktopApp {
                 .unwrap_or_default()
                 .to_owned();
             drop(guard);
-            initial.settings.hook_rules = self.load_hook_rule_rows();
+            initial.settings.hook_rules = self.load_hook_rule_rows_and_extras(&workspace).0;
         }
 
         if !initial.tools.browser.browser_host_requests.is_empty() {
@@ -1465,9 +1530,9 @@ impl LiliaDesktopApp {
             .iter()
             .find(|project| project.id.as_str() == active_project_id)
             .and_then(project_workspace_root);
-        if guard.switch_active_workspace_root(active_workspace) {
-            guard.reconcile_workspace_servers();
-        }
+        let window = store.shell().window().get_untracked();
+        let workspace = shown_workspace(&guard, window, active_workspace, &active_conversation_id);
+        let workspace_changed = guard.switch_window_workspace(workspace.clone());
         let skills = guard
             .list_skills()
             .map(|list| skill_rows_from_descriptors(&list))
@@ -1486,6 +1551,9 @@ impl LiliaDesktopApp {
                 .set(skills);
         }
         drop(guard);
+        if workspace_changed {
+            self.start_servers(store, workspace.clone());
+        }
         self.persistence
             .update_layout_prefs(|prefs| prefs.active_mode = mode_str, false, false);
 
@@ -1510,11 +1578,11 @@ impl LiliaDesktopApp {
             last_copied_turn,
         );
 
-        let mcp_servers = self.load_mcp_server_rows();
+        let mcp_servers = self.load_mcp_server_rows(&workspace);
         if store.settings().mcp_servers().get_untracked() != mcp_servers {
             store.settings().mcp_servers().set(mcp_servers);
         }
-        let hooks = self.load_hook_rule_rows();
+        let hooks = self.load_hook_rule_rows_and_extras(&workspace).0;
         if store.settings().hook_rules().get_untracked() != hooks {
             store.settings().hook_rules().set(hooks);
         }
@@ -2148,6 +2216,7 @@ impl LiliaDesktopApp {
         }
         self.sync_subagents_live_state(store, subagents);
 
+        self.refresh_project_commands(store);
         workspace_switched
     }
 
@@ -2216,10 +2285,16 @@ impl LiliaDesktopApp {
             .iter()
             .find(|project| project.id.as_str() == active_project_id)
             .and_then(project_workspace_root);
-        let workspace_changed = guard.switch_active_workspace_root(active_workspace);
+        let workspace = shown_workspace(
+            &guard,
+            window_id.0,
+            active_workspace,
+            &active_conversation_id,
+        );
+        let workspace_changed = guard.switch_window_workspace(workspace.clone());
         drop(guard);
         if workspace_changed {
-            self.reconcile_workspace_servers(window_id);
+            self.start_servers(store, workspace);
         }
         self.begin_conversation_selection(store);
         let workspace_switched = self.apply_conversation_selection_to_store(
@@ -2271,37 +2346,37 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    fn reconcile_workspace_servers(&self, window_id: WindowId) {
-        let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) else {
-            let rows = {
-                let guard = self.harness_read();
-                guard.reconcile_workspace_servers();
-                crate::app::settings::collect_mcp_server_rows(&guard)
-            };
-            if let Some(session) = self.windows.get(&window_id) {
-                let settings = session.store.settings();
-                if settings.mcp_servers().get_untracked() != rows {
-                    settings.mcp_servers().set(rows);
-                }
-            }
+    /// Makes what `store` shows the workspace of its window, whose servers start in the background.
+    pub(in crate::app) fn use_window_workspace(
+        &self,
+        store: Store<WorkbenchStore>,
+    ) -> Result<WindowWorkspace, DesktopError> {
+        let workspace = self.window_workspace(store)?;
+        let changed = self
+            .harness_read()
+            .switch_window_workspace(workspace.clone());
+        if changed {
+            self.start_servers(store, workspace.clone());
+        }
+        Ok(workspace)
+    }
+
+    pub(in crate::app) fn start_servers(
+        &self,
+        store: Store<WorkbenchStore>,
+        workspace: WindowWorkspace,
+    ) {
+        let window = WindowId(workspace.window);
+        let Some(dispatch_ctx) = self.dispatch_context_for(window, None) else {
+            self.harness_read().engine().reconcile_servers(&workspace);
+            store
+                .settings()
+                .mcp_servers()
+                .set(self.load_mcp_server_rows(&workspace));
             return;
         };
         let harness = self.harness_arc();
-        std::thread::spawn(move || {
-            let rows = {
-                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                guard.reconcile_workspace_servers();
-                crate::app::settings::collect_mcp_server_rows(&guard)
-            };
-            dispatch_ctx.dispatch(
-                crate::messages::SettingsMsg::McpRowsLoaded {
-                    rows,
-                    toast: None,
-                    clear_draft: false,
-                }
-                .into(),
-            );
-        });
+        std::thread::spawn(move || reconcile_servers(&harness, &workspace, &dispatch_ctx));
     }
 
     /// Numbers a selection of the window of `store`; results of its earlier ones are dropped.
@@ -2416,13 +2491,6 @@ impl LiliaDesktopApp {
                     Vec::new(),
                 )
             };
-            let active_workspace = projects
-                .iter()
-                .find(|project| project.id.as_str() == project_id)
-                .and_then(project_workspace_root);
-            if guard.switch_active_workspace_root(active_workspace) {
-                guard.reconcile_workspace_servers();
-            }
             drop(guard);
             Ok(ConversationSelectionPayload {
                 request_seq,
@@ -2444,13 +2512,11 @@ impl LiliaDesktopApp {
             })
         };
         std::thread::spawn(move || {
-            dispatch_ctx.dispatch(match load() {
-                Ok(payload) => ShellMsg::ConversationSelectionLoaded(Box::new(payload)).into(),
-                Err(_) => {
-                    let failed = ShellMsg::ConversationSelectionFailed { request_seq };
-                    DesktopMessage::ForWindow(dispatch_ctx.window_id(), Box::new(failed.into()))
-                }
-            });
+            let answer = match load() {
+                Ok(payload) => ShellMsg::ConversationSelectionLoaded(Box::new(payload)),
+                Err(_) => ShellMsg::ConversationSelectionFailed { request_seq },
+            };
+            reply(&dispatch_ctx, answer.into());
         });
     }
 
@@ -2513,6 +2579,7 @@ impl LiliaDesktopApp {
             &payload.checkpoints,
             payload.last_copied_turn,
         );
+        self.use_window_workspace(store)?;
         // Complete end-of-turn streaming handoff atomically in the same flush as the reloaded timeline.
         let gen_ids = store
             .conversation()
@@ -2644,9 +2711,14 @@ impl LiliaDesktopApp {
                     }
                 }
             }
-            if rows != current {
+            let changed = rows != current;
+            if changed {
                 session.store.shell().conversations().set(rows);
-                cx.flush_reactive()?;
+            }
+            // The agent may have changed what the project runs.
+            self.refresh_project_commands(session.store);
+            cx.flush_reactive()?;
+            if changed {
                 self.search_again_soon();
             }
         }

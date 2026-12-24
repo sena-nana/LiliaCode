@@ -1108,6 +1108,10 @@ return results;
                 McpServerConfig::http("slowmcp", &mcp_url),
             )
             .expect("seed mcp config");
+        let seeded = seed_store.load_scope(McpConfigScope::Project).unwrap();
+        lilia_storage::ProjectConsent::new(paths.home(), workspace.path())
+            .record(&seeded[0].project_command(), true)
+            .expect("allow the project server");
     }
 
     let runtime = LiliaHarnessRuntime::open_with_options(
@@ -1123,7 +1127,10 @@ return results;
     .expect("open runtime");
 
     // Verify boot auto-connected `slowmcp` without manual `connect_mcp_server`.
-    let statuses = runtime.list_mcp_servers().expect("list mcp servers");
+    let statuses = runtime
+        .window_settings()
+        .list_mcp_servers()
+        .expect("list mcp servers");
     assert!(
         statuses.iter().any(|s| s.name == "slowmcp" && s.connected),
         "expected slowmcp auto-connected at boot, got: {statuses:?}"

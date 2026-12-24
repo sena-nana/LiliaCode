@@ -109,6 +109,7 @@ impl Fixture {
 
     fn script(&self, event: HookEvent, tool: &str, script: String, enabled: bool) {
         self.runtime
+            .window_settings()
             .upsert_hook(
                 HookScope::Global,
                 HookRule {

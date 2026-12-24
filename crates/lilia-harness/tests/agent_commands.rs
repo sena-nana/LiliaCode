@@ -6,8 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lilia_harness::{
-    AgentRunStatus, CommandIsolationPrefs, HookDecisionKind, HookEvent, HookRule, HookScope,
-    LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, isolation_support,
+    AgentRunStatus, CommandIsolationPrefs, HookConfigStore, HookDecisionKind, HookEngine,
+    HookEvent, HookRule, HookScope, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
+    LiliaPermissionMode, isolation_support,
 };
 use serde_json::json;
 use support::{ScriptedAdapter, text, tool_call};
@@ -108,6 +109,7 @@ fn hooks_for_terminal_exec_also_guard_started_processes() {
     let adapter = ScriptedAdapter::new(vec![text("ok")]);
     let runtime = open(home.path(), workspace.path(), &adapter);
     runtime
+        .window_settings()
         .upsert_hook(
             HookScope::Global,
             HookRule {
@@ -120,7 +122,8 @@ fn hooks_for_terminal_exec_also_guard_started_processes() {
             },
         )
         .unwrap();
-    let engine = runtime.hook_engine().unwrap();
+    let hooks = HookConfigStore::new(home.path(), Some(workspace.path().to_path_buf()));
+    let engine = HookEngine::from_store(&hooks, None).unwrap();
 
     for (tool, expected) in [
         ("terminal.start", HookDecisionKind::Deny),

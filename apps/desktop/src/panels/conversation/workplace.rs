@@ -34,10 +34,11 @@ pub(crate) fn build_workplace_menu(store: Store<WorkbenchStore>) -> impl IntoVie
                 place.kind().get(),
                 !place.started().get() || place.kind().get() == Workplace::PlannedWorktree,
                 !shell.active_project_id().get().is_empty() && git.git_is_repo().get(),
+                git.git_has_commits().get(),
                 !shell.active_project_id().get().is_empty(),
             )
         },
-        move |&(kind, open, is_repo, has_project)| {
+        move |&(kind, open, is_repo, has_commits, has_project)| {
             let nothing_to_offer = kind == Workplace::ProjectDirectory && !open && !is_repo;
             if !has_project || nothing_to_offer {
                 return ().into_any();
@@ -93,7 +94,13 @@ pub(crate) fn build_workplace_menu(store: Store<WorkbenchStore>) -> impl IntoVie
                                 widget(ActionMenuItem::new(label.to_owned()))
                                     .bind(move |item| {
                                         item.mark = mark;
-                                        item.disabled = worktree && !is_repo;
+                                        item.disabled = worktree && !(is_repo && has_commits);
+                                        if worktree && is_repo && !has_commits {
+                                            const REASON: &str = "需要先有一次提交";
+                                            item.hint = Some(REASON.into());
+                                            item.accessible_name =
+                                                format!("{}，{REASON}", item.label).into();
+                                        }
                                     })
                                     .on_cx(move |_, _: &Activate, cx| {
                                         cx.dispatch_program_all(DesktopMessage::from(
@@ -254,7 +261,7 @@ pub(super) fn build_parallel_card(store: Store<WorkbenchStore>) -> impl IntoView
     };
     dynamic(
         move || {
-            let can_move = !place.started().get() && git.git_is_repo().get();
+            let can_move = !place.started().get() && git.git_has_commits().get();
             let editing = store.conversation().composer().editing_user_turn_index();
             let can_wait = editing.get().is_none();
             place

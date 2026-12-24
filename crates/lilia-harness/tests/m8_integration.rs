@@ -1330,20 +1330,27 @@ fn m8_ecosystem_plugins_wire_mcp_web_skills_and_hooks_end_to_end() {
         ..Default::default()
     };
     runtime
+        .window_settings()
         .upsert_hook(HookScope::Global, hook)
         .expect("upsert hook");
-    assert_eq!(runtime.list_hooks().expect("list hooks").len(), 1);
+    assert_eq!(
+        runtime
+            .window_settings()
+            .list_hooks()
+            .expect("list hooks")
+            .len(),
+        1
+    );
 
     // Connect MCP server -> discovers `echo_note` -> registers `mcp.demo.echo_note` into profiles
-    runtime
+    let status = runtime
+        .window_settings()
         .upsert_mcp_server(
             McpConfigScope::Global,
             McpServerConfig::http("demo", mcp_url),
+            None,
         )
         .expect("upsert mcp server");
-    let status = runtime
-        .connect_mcp_server("demo")
-        .expect("connect mcp server");
     assert!(status.connected);
     assert_eq!(status.tool_names, vec!["mcp.demo.echo_note"]);
 
@@ -1386,9 +1393,11 @@ fn m8_ecosystem_plugins_wire_mcp_web_skills_and_hooks_end_to_end() {
     );
 
     runtime
+        .window_settings()
         .disconnect_mcp_server("demo")
         .expect("disconnect mcp");
     runtime
+        .window_settings()
         .remove_hook(HookScope::Global, "audit-turn-end")
         .expect("remove hook");
 
@@ -1562,6 +1571,7 @@ fn m8_pre_and_post_tool_use_hooks_intercept_normal_tool_calls() {
         ..Default::default()
     };
     runtime
+        .window_settings()
         .upsert_hook(HookScope::Global, pre_hook)
         .expect("upsert pre hook");
 
@@ -1592,6 +1602,7 @@ fn m8_pre_and_post_tool_use_hooks_intercept_normal_tool_calls() {
         ..Default::default()
     };
     runtime
+        .window_settings()
         .upsert_hook(HookScope::Global, post_hook)
         .expect("upsert post hook");
 
@@ -1956,10 +1967,10 @@ fn m8_hot_reload_web_search_mcp_auth_skills_custom_profile_and_live_terminal_str
             .expect("delete absent skill is idempotent")
     );
 
-    // 3. `upsert_mcp_server_with_auth` auto-connects and syncs tools into profiles
-    assert!(!runtime.has_mcp_auth_token("mcp.nonexistent-test-token"));
+    // 3. `upsert_mcp_server` auto-connects and syncs tools into profiles
     let mcp_status = runtime
-        .upsert_mcp_server_with_auth(
+        .window_settings()
+        .upsert_mcp_server(
             McpConfigScope::Global,
             McpServerConfig::http("hotmcp", mcp_url),
             None,
@@ -1969,6 +1980,7 @@ fn m8_hot_reload_web_search_mcp_auth_skills_custom_profile_and_live_terminal_str
     assert_eq!(mcp_status.tool_names, vec!["mcp.hotmcp.ping_tool"]);
     assert!(
         runtime
+            .window_settings()
             .list_mcp_server_configs()
             .expect("list mcp configs")
             .iter()
@@ -2044,7 +2056,7 @@ fn m8_hot_reload_web_search_mcp_auth_skills_custom_profile_and_live_terminal_str
         "expected live terminal chunk on turn_executor subscription, got: {collected_exec:?}"
     );
 
-    let _ = runtime.disconnect_mcp_server("hotmcp");
+    let _ = runtime.window_settings().disconnect_mcp_server("hotmcp");
     model_server.join().expect("model server thread");
     mcp_server.join().expect("mcp server thread");
 

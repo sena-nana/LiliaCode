@@ -36,6 +36,7 @@ pub struct GitStatusSnapshot {
     pub unstaged: Vec<String>,
     pub untracked: Vec<String>,
     pub is_git_repo: bool,
+    pub has_commits: bool,
 }
 
 /// Unmerged/conflicted path entry with two-letter git porcelain status code (e.g. `UU`, `AA`).
@@ -57,6 +58,7 @@ pub struct GitDetailedStatusSnapshot {
     pub untracked: Vec<String>,
     pub unmerged: Vec<GitStatusEntry>,
     pub is_git_repo: bool,
+    pub has_commits: bool,
 }
 
 /// Conflict resolution side for [`git_resolve_conflict`].
@@ -2567,6 +2569,7 @@ pub fn parse_git_status_porcelain_z_detailed(raw: &[u8]) -> GitDetailedStatusSna
         if let Some(branch_bytes) = record.strip_prefix(b"## ") {
             let line = String::from_utf8_lossy(branch_bytes);
             let (branch, upstream, ahead, behind, _) = parse_branch_header_detailed(&line);
+            snapshot.has_commits = !UNBORN_HEADERS.iter().any(|text| line.starts_with(text));
             snapshot.branch = branch;
             snapshot.upstream = upstream;
             snapshot.ahead = ahead;
@@ -2632,6 +2635,8 @@ pub fn parse_git_status_porcelain_v2_z(raw: &[u8]) -> GitDetailedStatusSnapshot 
                 } else {
                     Some(h.to_owned())
                 };
+            } else if let Some(commit) = line.strip_prefix("branch.oid ") {
+                snapshot.has_commits = commit.trim() != "(initial)";
             } else if let Some(up) = line.strip_prefix("branch.upstream ") {
                 let u = up.trim();
                 if !u.is_empty() {
@@ -2734,8 +2739,12 @@ fn parse_git_status_porcelain_z(raw: &[u8]) -> GitStatusSnapshot {
         unstaged: detailed.unstaged,
         untracked: detailed.untracked,
         is_git_repo: detailed.is_git_repo,
+        has_commits: detailed.has_commits,
     }
 }
+
+/// How git introduces the branch of a repository without commits.
+const UNBORN_HEADERS: [&str; 2] = ["No commits yet on ", "Initial commit on "];
 
 fn parse_branch_header_detailed(
     header: &str,
@@ -2744,10 +2753,10 @@ fn parse_branch_header_detailed(
     if trimmed.starts_with("HEAD (no branch)") || trimmed.is_empty() {
         return (None, None, 0, 0, false);
     }
-    if let Some(branch) = trimmed.strip_prefix("No commits yet on ") {
-        return (Some(branch.trim().to_owned()), None, 0, 0, false);
-    }
-    if let Some(branch) = trimmed.strip_prefix("Initial commit on ") {
+    if let Some(branch) = UNBORN_HEADERS
+        .iter()
+        .find_map(|text| trimmed.strip_prefix(text))
+    {
         return (Some(branch.trim().to_owned()), None, 0, 0, false);
     }
     let (ahead, behind, gone) = if let Some(bracket_start) = trimmed.rfind(" [") {

@@ -16,6 +16,7 @@ mod paths;
 mod product;
 mod product_schema;
 mod product_tx;
+mod project_consent;
 mod repository;
 mod runtime_state;
 mod sqlite;
@@ -53,6 +54,10 @@ pub use product::{LegacySessionProvenance, SqliteProductStore};
 pub use product_schema::{PRODUCT_SCHEMA_VERSION, ensure_product_schema_supported};
 pub use product_tx::{
     ConversationLink, NewProductEvent, ProductTx, TaskDependencies, UnreadableTask, Unreferenced,
+};
+pub use project_consent::{
+    HIDDEN, ProjectCommand, ProjectCommandDetail, ProjectCommandForm, ProjectCommandKind,
+    ProjectConsent, Runs, visible,
 };
 pub use repository::{ProductRepository, ensure_expected_revision};
 pub use runtime_state::SqliteAgentRuntimeStateStore;

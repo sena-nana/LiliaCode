@@ -147,6 +147,7 @@ impl LiliaDesktopApp {
         Self::apply_git_state(
             store,
             payload.is_repo,
+            payload.has_commits,
             payload.branch,
             payload.branches,
             payload.summary,
@@ -162,6 +163,7 @@ impl LiliaDesktopApp {
     pub(super) fn apply_git_state(
         store: Store<WorkbenchStore>,
         is_repo: bool,
+        has_commits: bool,
         branch: String,
         branches: Vec<String>,
         summary: String,
@@ -173,6 +175,9 @@ impl LiliaDesktopApp {
     ) {
         if store.tools().git().git_is_repo().get_untracked() != is_repo {
             store.tools().git().git_is_repo().set(is_repo);
+        }
+        if store.tools().git().git_has_commits().get_untracked() != has_commits {
+            store.tools().git().git_has_commits().set(has_commits);
         }
         if store.tools().git().git_branch().get_untracked() != branch {
             store.tools().git().git_branch().set(branch);
@@ -277,6 +282,7 @@ impl LiliaDesktopApp {
         }
         Self::apply_git_state(
             store,
+            false,
             false,
             String::new(),
             Vec::new(),
@@ -2271,6 +2277,7 @@ pub(in crate::app) fn compute_git_refresh_payload(
         .unwrap_or_default();
     Ok(GitRefreshPayload {
         is_repo: snapshot.is_git_repo,
+        has_commits: snapshot.has_commits,
         branch,
         branches,
         upstream,

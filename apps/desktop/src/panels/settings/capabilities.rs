@@ -16,6 +16,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::{SpacingRole, SpacingStep};
 
 use crate::messages::{ConversationMsg, PendingConfirmAction, SettingsMsg, ShellMsg};
+use crate::panels::project_command::{command_text, kind_label};
 use crate::panels::{single_line_segmented, surface_item_card, truncating_text};
 use crate::store::{
     HookRuleRowStoreFields, McpElicitationRowStoreFields, McpServerRowStoreFields, SettingsEditor,
@@ -33,7 +34,7 @@ use super::{
     subtle_small_button,
 };
 
-fn hook_event_label_zh(event: &str) -> &'static str {
+pub(crate) fn hook_event_label_zh(event: &str) -> &'static str {
     match event {
         "PreToolUse" | "pre_tool_use" => "工具调用前",
         "PostToolUse" | "post_tool_use" => "工具调用后",
@@ -51,11 +52,20 @@ fn hook_event_label_zh(event: &str) -> &'static str {
     }
 }
 
-fn hook_matcher_kind_label_zh(kind: &str) -> &'static str {
+pub(crate) fn hook_matcher_kind_label_zh(kind: &str) -> &'static str {
     match kind {
         "exact" => "精确匹配",
         "regex" => "正则匹配",
         _ => "通配匹配",
+    }
+}
+
+/// A project may use the names of the user, whose rows are there as well then.
+fn row_target(name: String, scope: &str) -> String {
+    if scope == "project" {
+        format!("project.{name}")
+    } else {
+        name
     }
 }
 
@@ -108,8 +118,7 @@ pub(crate) fn build_mcp_elicitation_section(
             settings.mcp_elicitations().with(|rows| {
                 rows.iter().any(|row| {
                     !only_active_conversation
-                        || row.target_conversation_id.is_empty()
-                        || row.target_conversation_id == active_conversation
+                        || row.concerns(&active_conversation, &active_conversation)
                 })
             })
         },
@@ -120,11 +129,11 @@ pub(crate) fn build_mcp_elicitation_section(
                     .mcp_elicitations()
                     .keyed(|row| row.key.clone())
                     .each(move |row| {
-                        let target_conversation = row.target_conversation_id().get_untracked();
                         let active_conversation = shell.active_conversation_id().get_untracked();
                         let visible = !only_active_conversation
-                            || target_conversation.is_empty()
-                            || target_conversation == active_conversation;
+                            || row
+                                .get_untracked()
+                                .concerns(&active_conversation, &active_conversation);
                         if !visible {
                             return None;
                         }
@@ -490,6 +499,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
             .mcp_servers()
             .keyed(|row| format!("{}::{}", row.scope, row.name))
             .each(move |row| {
+                let awaits_consent = move || !row.connected().get() && !row.allowed().get();
                 let name_val = row.name().get_untracked();
                 let scope_val = row.scope().get_untracked();
                 let extra_key = format!("{scope_val}::{name_val}");
@@ -507,6 +517,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                 let toggle_name = name_val.clone();
                 let toggle_scope = scope_val.clone();
                 let reconnect_name = name_val.clone();
+                let reconnect_scope = scope_val.clone();
                 let oauth_name = name_val.clone();
                 let oauth_scope = scope_val.clone();
                 let edit_name = name_val.clone();
@@ -514,6 +525,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                 let delete_name = name_val.clone();
                 let delete_scope = scope_val.clone();
 
+                let name_val = row_target(name_val, &scope_val);
                 let toggle_target =
                     format!("{}{}", target_ids::SETTINGS_MCP_TOGGLE_PREFIX, name_val);
                 let reconnect_target =
@@ -604,6 +616,8 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                 Arc::from("已停用")
                             } else if row.connected().get() {
                                 Arc::from("已连接")
+                            } else if !row.allowed().get() {
+                                Arc::from("未允许")
                             } else if !row.last_error().get().trim().is_empty() {
                                 Arc::from("连接失败")
                             } else {
@@ -615,6 +629,8 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                 StatusTone::Neutral
                             } else if row.connected().get() {
                                 StatusTone::Success
+                            } else if !row.allowed().get() {
+                                StatusTone::Warning
                             } else if !row.last_error().get().trim().is_empty() {
                                 StatusTone::Danger
                             } else {
@@ -623,12 +639,29 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                         })
                         .compact(true),
                     )),
-                    text(row.target_summary()).foreground(Some(SemanticColorRole::Muted)),
+                    dynamic(
+                        move || (row.shown().get(), row.target_summary().get()),
+                        |(shown, summary)| match shown {
+                            Some(command) => command_text(command),
+                            None => text(summary.clone())
+                                .foreground(Some(SemanticColorRole::Muted))
+                                .into_any(),
+                        },
+                    ),
                     when(
-                        move || row.enabled().get() && !row.last_error().get().trim().is_empty(),
+                        move || {
+                            row.enabled().get()
+                                && (awaits_consent() || !row.last_error().get().trim().is_empty())
+                        },
                         move || {
                             callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, move || {
-                                row.last_error().get()
+                                if !awaits_consent() {
+                                    row.last_error().get()
+                                } else if row.transport().get() == "stdio" {
+                                    String::from("还没有允许运行这个服务，点击“连接”后才会启动")
+                                } else {
+                                    String::from("还没有允许连接这个服务，点击“连接”后才会连接")
+                                }
                             })
                             .quiet()
                         },
@@ -731,6 +764,7 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                             move || row.enabled().get(),
                             move || {
                                 let reconnect_name = reconnect_name.clone();
+                                let reconnect_scope = reconnect_scope.clone();
                                 bind_target_dynamic(
                                     widget(
                                         Button::new("")
@@ -750,9 +784,10 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                                     move |_, _: &Activate, cx| {
                                         cx.dispatch_program_all(
                                             crate::messages::DesktopMessage::from(
-                                                SettingsMsg::ReconnectMcpServer(
-                                                    reconnect_name.clone(),
-                                                ),
+                                                SettingsMsg::ReconnectMcpServer {
+                                                    name: reconnect_name.clone(),
+                                                    scope: reconnect_scope.clone(),
+                                                },
                                             ),
                                         );
                                     },
@@ -1806,6 +1841,7 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                 let delete_id = id_val.clone();
                 let delete_scope = scope_val.clone();
 
+                let id_val = row_target(id_val, &scope_val);
                 let toggle_target =
                     format!("{}{}", target_ids::SETTINGS_HOOK_TOGGLE_PREFIX, id_val);
                 let edit_target = format!("{}{}", target_ids::SETTINGS_HOOK_EDIT_PREFIX, id_val);
@@ -1814,8 +1850,18 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
 
                 widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        truncating_text(rule.id()).foreground(Some(SemanticColorRole::Text)),
+                        truncating_text(move || lilia_harness::visible(&rule.id().get()))
+                            .foreground(Some(SemanticColorRole::Text)),
                         widget(Stack::spacer()),
+                        dynamic(
+                            move || rule.shown().get(),
+                            |shown| {
+                                shown
+                                    .as_ref()
+                                    .map(|command| tag(kind_label(command)))
+                                    .into_any()
+                            },
+                        ),
                         reactive_tag(move || hook_event_label_zh(&rule.event().get()).to_owned()),
                         reactive_tag(move || {
                             let kind = settings.hook_extras().with(|m| {
@@ -1827,14 +1873,18 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                         }),
                         reactive_tag(move || scope_label_zh(&rule.scope().get()).to_owned()),
                         status_badge(move || {
-                            if rule.enabled().get() {
+                            if rule.enabled().get() && !rule.allowed().get() {
+                                Arc::from("未允许")
+                            } else if rule.enabled().get() {
                                 Arc::from("已启用")
                             } else {
                                 Arc::from("已停用")
                             }
                         })
                         .tone(move || {
-                            if rule.enabled().get() {
+                            if rule.enabled().get() && !rule.allowed().get() {
+                                StatusTone::Warning
+                            } else if rule.enabled().get() {
                                 StatusTone::Success
                             } else {
                                 StatusTone::Neutral
@@ -1843,30 +1893,29 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                         .compact(true),
                     )),
                     text(move || {
-                        let args = rule.args_text().get();
                         let timeout_ms = settings.hook_extras().with(|m| {
                             m.get(&extra_key_timeout)
                                 .map(|e| e.timeout_ms)
                                 .unwrap_or(lilia_harness::DEFAULT_HOOK_TIMEOUT_MS)
                         });
+                        let matcher = lilia_harness::visible(&rule.matcher().get());
+                        let when = format!("匹配：{matcher} · 超时：{timeout_ms}ms");
+                        if rule.shown().get().is_some() {
+                            return when;
+                        }
+                        let command = rule.command().get();
+                        let args = rule.args_text().get();
                         if args.is_empty() {
-                            format!(
-                                "匹配：{} · 超时：{}ms · 命令：{}",
-                                rule.matcher().get(),
-                                timeout_ms,
-                                rule.command().get()
-                            )
+                            format!("{when} · 命令：{command}")
                         } else {
-                            format!(
-                                "匹配：{} · 超时：{}ms · 命令：{} {}",
-                                rule.matcher().get(),
-                                timeout_ms,
-                                rule.command().get(),
-                                args
-                            )
+                            format!("{when} · 命令：{command} {args}")
                         }
                     })
                     .foreground(Some(SemanticColorRole::Muted)),
+                    dynamic(
+                        move || rule.shown().get(),
+                        |shown| shown.as_ref().map(command_text).into_any(),
+                    ),
                     widget(settings_row_actions_bar()).children((
                         bind_target_dynamic(
                             widget(
@@ -1875,7 +1924,7 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                                     .size(ControlSize::Small),
                             )
                             .label(move || {
-                                if rule.enabled().get() {
+                                if rule.enabled().get() && rule.allowed().get() {
                                     String::from("停用")
                                 } else {
                                     String::from("启用")
@@ -1888,7 +1937,8 @@ pub(super) fn build_hooks_management_card(store: Store<WorkbenchStore>) -> impl 
                                 SettingsMsg::ToggleHookRule {
                                     id: toggle_id.clone(),
                                     scope: toggle_scope.clone(),
-                                    enabled: !rule.enabled().get_untracked(),
+                                    enabled: !(rule.enabled().get_untracked()
+                                        && rule.allowed().get_untracked()),
                                 },
                             ));
                         }),

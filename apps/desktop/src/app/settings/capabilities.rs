@@ -5,8 +5,8 @@ use std::time::Duration;
 use lilia_harness::{
     DEFAULT_HOOK_TIMEOUT_MS, HarnessError, HookEvent, HookHandler, HookMatcherKind, HookPayload,
     HookRule, HookScope, LiliaHarnessRuntime, McpConfigScope, McpOAuthConfig, McpServerConfig,
-    McpTransportConfig, ScaffoldPluginRequest, SkillDescriptor, SkillScope, UserPluginKind,
-    WorkspaceSandbox,
+    McpTransportConfig, ProjectCommand, ScaffoldPluginRequest, SkillDescriptor, SkillScope,
+    UserPluginKind, WindowWorkspace, WorkspaceSandbox,
 };
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
@@ -14,7 +14,7 @@ use nana_ui_platform::WindowId;
 
 use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::composer::skill_rows_from_descriptors;
-use crate::messages::SettingsMsg;
+use crate::messages::{SettingsMsg, reply};
 use crate::store::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, HookRuleExtra, HookRuleRow,
     McpElicitationFieldRow, McpElicitationRow, McpServerExtra, McpServerRow, SettingsEditor,
@@ -60,6 +60,9 @@ fn draft_hook_handler(store: Store<WorkbenchStore>, existing: Option<&HookHandle
     }
 }
 
+/// How long the user may take in the browser.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(180);
+
 impl LiliaDesktopApp {
     pub fn scaffold_plugin(
         &mut self,
@@ -101,7 +104,7 @@ impl LiliaDesktopApp {
                         error: Some(err.to_string()),
                     },
                 };
-                dispatch_ctx.dispatch(msg.into());
+                reply(&dispatch_ctx, msg.into());
             });
             return Ok(());
         }
@@ -158,7 +161,7 @@ impl LiliaDesktopApp {
                         error: Some(err.to_string()),
                     },
                 };
-                dispatch_ctx.dispatch(msg.into());
+                reply(&dispatch_ctx, msg.into());
             });
             return Ok(());
         }
@@ -213,7 +216,7 @@ impl LiliaDesktopApp {
                         error: Some(err.to_string()),
                     },
                 };
-                dispatch_ctx.dispatch(msg.into());
+                reply(&dispatch_ctx, msg.into());
             });
             return Ok(());
         }
@@ -277,7 +280,7 @@ impl LiliaDesktopApp {
                         error: Some(err),
                     },
                 };
-                dispatch_ctx.dispatch(msg.into());
+                reply(&dispatch_ctx, msg.into());
             });
             return Ok(());
         }
@@ -337,7 +340,7 @@ impl LiliaDesktopApp {
                         error: Some(err),
                     },
                 };
-                dispatch_ctx.dispatch(msg.into());
+                reply(&dispatch_ctx, msg.into());
             });
             return Ok(());
         }
@@ -393,7 +396,7 @@ impl LiliaDesktopApp {
                         error: Some(err),
                     },
                 };
-                dispatch_ctx.dispatch(msg.into());
+                reply(&dispatch_ctx, msg.into());
             });
             return Ok(());
         }
@@ -404,19 +407,20 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    pub(in crate::app) fn load_mcp_server_rows(&self) -> Vec<McpServerRow> {
-        let guard = self.harness_read();
-        collect_mcp_server_rows(&guard)
-    }
-
-    pub(in crate::app) fn load_hook_rule_rows(&self) -> Vec<HookRuleRow> {
-        self.load_hook_rule_rows_and_extras().0
+    pub(in crate::app) fn load_mcp_server_rows(
+        &self,
+        workspace: &WindowWorkspace,
+    ) -> Vec<McpServerRow> {
+        collect_mcp_server_rows(&self.harness_read(), workspace)
     }
 
     pub(in crate::app) fn load_hook_rule_rows_and_extras(
         &self,
+        workspace: &WindowWorkspace,
     ) -> (Vec<HookRuleRow>, BTreeMap<String, HookRuleExtra>) {
-        let Ok(rules) = self.harness_read().list_hooks() else {
+        let guard = self.harness_read();
+        let hooks = guard.settings_of(workspace);
+        let Ok(rules) = hooks.list_hooks() else {
             return (Vec::new(), BTreeMap::new());
         };
         let mut rows = Vec::with_capacity(rules.len());
@@ -456,6 +460,8 @@ impl LiliaDesktopApp {
                 },
             );
             rows.push(HookRuleRow {
+                allowed: hooks.hook_is_allowed(&rule),
+                shown: rule.project_command(),
                 id: rule.id,
                 event: rule.event.as_str().to_owned(),
                 matcher: rule.matcher.unwrap_or_else(|| String::from("*")),
@@ -522,11 +528,11 @@ impl LiliaDesktopApp {
         &self,
         store: Store<WorkbenchStore>,
     ) -> Result<(), DesktopError> {
-        let workspace = self.active_project_root(store)?;
+        let workspace = self.use_window_workspace(store)?;
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
-        let mcp_servers = collect_mcp_server_rows(&guard);
-        let (mcp_extras, mcp_elicitations) = collect_mcp_extras_and_elicitations(&guard);
+        let mcp_servers = collect_mcp_server_rows(&guard, &workspace);
+        let (mcp_extras, mcp_elicitations) =
+            collect_mcp_extras_and_elicitations(&guard, &workspace);
         drop(guard);
 
         let settings = store.settings();
@@ -539,7 +545,7 @@ impl LiliaDesktopApp {
         if settings.mcp_elicitations().get_untracked() != mcp_elicitations {
             settings.mcp_elicitations().set(mcp_elicitations);
         }
-        let (hooks, hook_extras) = self.load_hook_rule_rows_and_extras();
+        let (hooks, hook_extras) = self.load_hook_rule_rows_and_extras(&workspace);
         if settings.hook_rules().get_untracked() != hooks {
             settings.hook_rules().set(hooks);
         }
@@ -588,7 +594,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_project_root(store)?;
+        let workspace = self.window_workspace(store)?;
 
         let name = settings.draft_mcp_name().get_untracked();
         let trimmed_name = name.trim();
@@ -646,6 +652,8 @@ impl LiliaDesktopApp {
             trimmed_name
         };
 
+        let seen = seen_server(store, lookup_name, old_scope);
+
         let parsed_args = parse_shell_args(&args_text);
         let parsed_cwd = (!cwd_text.trim().is_empty()).then(|| PathBuf::from(cwd_text.trim()));
         let parsed_env = parse_kv_lines(&env_text, '=');
@@ -671,11 +679,27 @@ impl LiliaDesktopApp {
             let token_owned = (!token.trim().is_empty()).then_some(token);
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                guard.set_active_workspace_root(workspace);
-                let existing = guard.list_mcp_server_configs().ok().and_then(|list| {
-                    list.into_iter()
-                        .find(|s| s.scope == old_scope && s.name == lookup_name_owned)
-                });
+                let existing = guard
+                    .settings_of(&workspace)
+                    .list_mcp_server_configs()
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter()
+                            .find(|s| s.scope == old_scope && s.name == lookup_name_owned)
+                    });
+                if let Err(err) = check_seen(&trimmed_name_owned, existing.as_ref(), seen.as_ref())
+                {
+                    reply(
+                        &dispatch_ctx,
+                        SettingsMsg::McpRowsLoaded {
+                            rows: collect_mcp_server_rows(&guard, &workspace),
+                            toast: Some(("error", err.to_string())),
+                            clear_draft: false,
+                        }
+                        .into(),
+                    );
+                    return;
+                }
                 let mut cfg = build_mcp_server_config(
                     is_remote,
                     is_sse,
@@ -695,18 +719,23 @@ impl LiliaDesktopApp {
                 cfg.enabled = preserved_enabled;
                 cfg.requires_approval = requires_approval;
                 cfg.scope = target_scope;
-                let res =
-                    guard.upsert_mcp_server_with_auth(target_scope, cfg, token_owned.as_deref());
-                if res.is_ok()
-                    && is_editing
-                    && (editing_trimmed_owned != trimmed_name_owned || old_scope != target_scope)
-                {
-                    let _ = guard.remove_mcp_server(old_scope, &editing_trimmed_owned);
-                }
-                let rows = collect_mcp_server_rows(&guard);
-                let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+                let directory = guard.settings_of(&workspace);
+                let res = if is_editing {
+                    directory.replace_mcp_server(
+                        (old_scope, &editing_trimmed_owned),
+                        target_scope,
+                        cfg,
+                        token_owned.as_deref(),
+                    )
+                } else {
+                    directory.upsert_mcp_server(target_scope, cfg, token_owned.as_deref())
+                };
+                let rows = collect_mcp_server_rows(&guard, &workspace);
+                let (extras, elicitations) =
+                    collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                dispatch_ctx.dispatch(
+                reply(
+                    &dispatch_ctx,
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
@@ -728,17 +757,21 @@ impl LiliaDesktopApp {
                         clear_draft: false,
                     },
                 };
-                dispatch_ctx.dispatch(msg.into());
+                reply(&dispatch_ctx, msg.into());
             });
             return Ok(());
         }
 
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
-        let existing = guard.list_mcp_server_configs().ok().and_then(|list| {
-            list.into_iter()
-                .find(|s| s.scope == old_scope && s.name == lookup_name)
-        });
+        let existing = guard
+            .settings_of(&workspace)
+            .list_mcp_server_configs()
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|s| s.scope == old_scope && s.name == lookup_name)
+            });
+        check_seen(trimmed_name, existing.as_ref(), seen.as_ref())?;
 
         let mut cfg = build_mcp_server_config(
             is_remote,
@@ -760,14 +793,14 @@ impl LiliaDesktopApp {
         cfg.requires_approval = requires_approval;
         cfg.scope = target_scope;
 
-        let _status = guard.upsert_mcp_server_with_auth(
-            target_scope,
-            cfg,
-            (!token.trim().is_empty()).then_some(token.as_str()),
-        )?;
-        if is_editing && (editing_trimmed != trimmed_name || old_scope != target_scope) {
-            let _ = guard.remove_mcp_server(old_scope, editing_trimmed);
+        let token = (!token.trim().is_empty()).then_some(token.as_str());
+        let directory = guard.settings_of(&workspace);
+        if is_editing {
+            directory.replace_mcp_server((old_scope, editing_trimmed), target_scope, cfg, token)?;
+        } else {
+            directory.upsert_mcp_server(target_scope, cfg, token)?;
         }
+        drop(directory);
         drop(guard);
 
         Self::reset_mcp_form(store);
@@ -801,6 +834,7 @@ impl LiliaDesktopApp {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
+        let workspace = self.window_workspace(session.store)?;
         let settings = session.store.settings();
         if let Some(found) = settings
             .mcp_servers()
@@ -811,6 +845,7 @@ impl LiliaDesktopApp {
             let target_scope = parse_mcp_scope(&found.scope);
             let full_cfg = self
                 .harness_read()
+                .settings_of(&workspace)
                 .list_mcp_server_configs()
                 .ok()
                 .and_then(|list| {
@@ -923,19 +958,26 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let workspace = self.active_project_root(store)?;
+        let workspace = self.window_workspace(store)?;
         let parsed_scope = parse_mcp_scope(scope);
+        let seen = seen_server(store, name, parsed_scope);
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
             let name_owned = name.to_owned();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                guard.set_active_workspace_root(workspace);
-                let res = guard.set_mcp_server_enabled(parsed_scope, &name_owned, enabled);
-                let rows = collect_mcp_server_rows(&guard);
-                let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+                let res = guard.settings_of(&workspace).set_mcp_server_enabled(
+                    parsed_scope,
+                    &name_owned,
+                    enabled,
+                    seen.as_ref(),
+                );
+                let rows = collect_mcp_server_rows(&guard, &workspace);
+                let (extras, elicitations) =
+                    collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                dispatch_ctx.dispatch(
+                reply(
+                    &dispatch_ctx,
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
@@ -961,13 +1003,17 @@ impl LiliaDesktopApp {
                         clear_draft: false,
                     },
                 };
-                dispatch_ctx.dispatch(msg.into());
+                reply(&dispatch_ctx, msg.into());
             });
             return Ok(());
         }
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
-        guard.set_mcp_server_enabled(parsed_scope, name, enabled)?;
+        guard.settings_of(&workspace).set_mcp_server_enabled(
+            parsed_scope,
+            name,
+            enabled,
+            seen.as_ref(),
+        )?;
         drop(guard);
         self.sync_extensions_config(store)?;
         let _ = self.sync_runtime_introspection(store);
@@ -996,7 +1042,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_project_root(store)?;
+        let workspace = self.window_workspace(store)?;
         let parsed_scope = parse_mcp_scope(scope);
         let clear_draft = settings.draft_mcp_editing_name().get_untracked() == name
             && settings.draft_mcp_editing_scope().get_untracked() == scope;
@@ -1005,12 +1051,15 @@ impl LiliaDesktopApp {
             let name_owned = name.to_owned();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                guard.set_active_workspace_root(workspace);
-                let res = guard.remove_mcp_server(parsed_scope, &name_owned);
-                let rows = collect_mcp_server_rows(&guard);
-                let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+                let res = guard
+                    .settings_of(&workspace)
+                    .remove_mcp_server(parsed_scope, &name_owned);
+                let rows = collect_mcp_server_rows(&guard, &workspace);
+                let (extras, elicitations) =
+                    collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                dispatch_ctx.dispatch(
+                reply(
+                    &dispatch_ctx,
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
@@ -1029,13 +1078,14 @@ impl LiliaDesktopApp {
                         clear_draft: false,
                     },
                 };
-                dispatch_ctx.dispatch(msg.into());
+                reply(&dispatch_ctx, msg.into());
             });
             return Ok(());
         }
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
-        guard.remove_mcp_server(parsed_scope, name)?;
+        guard
+            .settings_of(&workspace)
+            .remove_mcp_server(parsed_scope, name)?;
         drop(guard);
         if clear_draft {
             Self::reset_mcp_form(store);
@@ -1083,8 +1133,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_project_root(store)?;
-        self.harness_read().set_active_workspace_root(workspace);
+        let workspace = self.window_workspace(store)?;
 
         let id = settings.draft_hook_id().get_untracked();
         let trimmed_id = id.trim();
@@ -1131,7 +1180,9 @@ impl LiliaDesktopApp {
         } else {
             trimmed_id
         };
-        let existing = self.harness_read().list_hooks().ok().and_then(|list| {
+        let guard = self.harness_read();
+        let hooks = guard.settings_of(&workspace);
+        let existing = hooks.list_hooks().ok().and_then(|list| {
             list.into_iter().find(|r| {
                 r.id == lookup_id
                     && (if is_editing {
@@ -1141,6 +1192,17 @@ impl LiliaDesktopApp {
                     })
             })
         });
+        if existing.as_ref().and_then(HookRule::project_command)
+            != seen_hook(
+                store,
+                lookup_id,
+                if is_editing { prev_scope } else { target_scope },
+            )
+        {
+            return Err(DesktopError::Harness(lilia_harness::changed_hook(
+                lookup_id,
+            )));
+        }
 
         let handler = draft_hook_handler(store, existing.as_ref().map(|rule| &rule.handler));
         let matcher_opt = {
@@ -1173,16 +1235,12 @@ impl LiliaDesktopApp {
             scope: target_scope,
         };
         if is_editing {
-            self.harness_read().upsert_hook_with_previous_scope(
-                Some(prev_scope),
-                Some(editing_trimmed),
-                target_scope,
-                rule,
-            )?;
+            hooks.replace_hook(Some(prev_scope), Some(editing_trimmed), target_scope, rule)?;
         } else {
-            self.harness_read()
-                .upsert_hook_with_previous_scope(None, None, target_scope, rule)?;
+            hooks.upsert_hook(target_scope, rule)?;
         }
+        drop(hooks);
+        drop(guard);
 
         Self::reset_hook_form(store);
         self.sync_extensions_config(store)?;
@@ -1264,7 +1322,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_project_root(store)?;
+        let workspace = self.window_workspace(store)?;
         let id = {
             let raw = settings.draft_hook_id().get_untracked();
             let trimmed = raw.trim();
@@ -1302,9 +1360,14 @@ impl LiliaDesktopApp {
         let scope = parse_hook_scope(&settings.draft_hook_scope().get_untracked());
         let editing_id = settings.draft_editing_hook_id().get_untracked();
         let editing_scope = parse_hook_scope(&settings.draft_hook_editing_scope().get_untracked());
-        let existing = self.harness_read().list_hooks()?.into_iter().find(|rule| {
-            !editing_id.is_empty() && rule.id == editing_id && rule.scope == editing_scope
-        });
+        let existing = self
+            .harness_read()
+            .settings_of(&workspace)
+            .list_hooks()?
+            .into_iter()
+            .find(|rule| {
+                !editing_id.is_empty() && rule.id == editing_id && rule.scope == editing_scope
+            });
         let handler = draft_hook_handler(store, existing.as_ref().map(|rule| &rule.handler));
         let rule = HookRule {
             id,
@@ -1349,7 +1412,10 @@ impl LiliaDesktopApp {
             tool_name,
             tool_input,
             tool_output: None,
-            workspace_root: workspace.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            workspace_root: workspace
+                .directory
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
             metadata: serde_json::Value::Null,
         };
         let execute = settings.draft_hook_test_execute().get_untracked();
@@ -1357,8 +1423,9 @@ impl LiliaDesktopApp {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                guard.set_active_workspace_root(workspace);
-                let res = guard.test_hook_dry_run(&rule, &payload, execute);
+                let res = guard
+                    .settings_of(&workspace)
+                    .test_hook_dry_run(&rule, &payload, execute);
                 drop(guard);
                 let msg = match res {
                     Ok(result) => SettingsMsg::HookDryRunCompleted {
@@ -1374,13 +1441,14 @@ impl LiliaDesktopApp {
                         error: Some(err.to_string()),
                     },
                 };
-                dispatch_ctx.dispatch(msg.into());
+                reply(&dispatch_ctx, msg.into());
             });
             return Ok(());
         }
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
-        let result = guard.test_hook_dry_run(&rule, &payload, execute)?;
+        let result = guard
+            .settings_of(&workspace)
+            .test_hook_dry_run(&rule, &payload, execute)?;
         drop(guard);
 
         let summary = format_hook_dry_run_summary(&result);
@@ -1411,17 +1479,19 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_project_root(store)?;
+        let workspace = self.window_workspace(store)?;
         let scope = parse_hook_scope(&settings.draft_hook_scope().get_untracked());
         let custom_path = settings.draft_hook_import_path().get_untracked();
         let path = if !custom_path.trim().is_empty() {
             PathBuf::from(custom_path.trim())
         } else {
-            default_claude_settings_hooks_path(scope, workspace.as_deref()).ok_or_else(|| {
-                DesktopError::Harness(HarnessError::Agent(String::from(
-                    "无法定位 .claude/settings.json，请手动输入文件路径",
-                )))
-            })?
+            default_claude_settings_hooks_path(scope, workspace.directory.as_deref()).ok_or_else(
+                || {
+                    DesktopError::Harness(HarnessError::Agent(String::from(
+                        "无法定位 .claude/settings.json，请手动输入文件路径",
+                    )))
+                },
+            )?
         };
         if !path.exists() {
             return Err(DesktopError::Harness(HarnessError::Agent(format!(
@@ -1430,14 +1500,12 @@ impl LiliaDesktopApp {
             ))));
         }
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
         let imported = guard.import_claude_settings_hooks(&path, scope)?;
         let count = imported.len();
-        for rule in imported {
-            guard.upsert_hook(scope, rule)?;
-        }
+        guard.settings_of(&workspace).add_hooks(scope, imported)?;
         drop(guard);
         self.sync_extensions_config(store)?;
+        self.refresh_project_commands(store);
         self.show_toast(
             store,
             if count > 0 { "success" } else { "info" },
@@ -1476,11 +1544,15 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let workspace = self.active_project_root(store)?;
-        self.harness_read().set_active_workspace_root(workspace);
-        self.harness_read()
-            .set_hook_enabled(parse_hook_scope(scope), id, enabled)?;
+        let workspace = self.window_workspace(store)?;
+        let hook_scope = parse_hook_scope(scope);
+        let seen = seen_hook(store, id, hook_scope);
+        let updated = self
+            .harness_read()
+            .settings_of(&workspace)
+            .set_hook_enabled(hook_scope, id, enabled, seen.as_ref());
         self.sync_extensions_config(store)?;
+        updated?;
         self.show_toast(
             store,
             "info",
@@ -1506,9 +1578,9 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_project_root(store)?;
-        self.harness_read().set_active_workspace_root(workspace);
+        let workspace = self.window_workspace(store)?;
         self.harness_read()
+            .settings_of(&workspace)
             .remove_hook(parse_hook_scope(scope), id)?;
         if settings.draft_editing_hook_id().get_untracked() == id
             && settings.draft_hook_scope().get_untracked() == scope
@@ -1544,7 +1616,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_project_root(store)?;
+        let workspace = self.use_window_workspace(store)?;
         let name = settings.draft_skill_name().get_untracked();
         let trimmed_name = name.trim().to_owned();
         let desc = settings.draft_skill_description().get_untracked();
@@ -1573,7 +1645,6 @@ impl LiliaDesktopApp {
 
         {
             let guard = self.harness_read();
-            guard.set_active_workspace_root(workspace.clone());
             let old_source_path = if is_editing {
                 guard
                     .discover_skills_with_report()
@@ -1597,7 +1668,7 @@ impl LiliaDesktopApp {
                         .join(&trimmed_name)
                         .join("SKILL.md"),
                 ),
-                SkillScope::Workspace => workspace.as_ref().map(|w| {
+                SkillScope::Workspace => workspace.project.as_ref().map(|w| {
                     w.join(".lilia")
                         .join("skills")
                         .join(&trimmed_name)
@@ -1667,9 +1738,8 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_project_root(store)?;
+        self.use_window_workspace(store)?;
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
         let skills = guard.discover_skills_with_report()?.all_skills;
         drop(guard);
         let want_scope = parse_skill_scope_opt(source);
@@ -1707,9 +1777,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let workspace = self.active_project_root(store)?;
+        self.use_window_workspace(store)?;
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
         guard.set_skill_enabled(name, enabled)?;
         drop(guard);
         self.sync_skills_from_report(store);
@@ -1750,9 +1819,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let workspace = self.active_project_root(store)?;
+        self.use_window_workspace(store)?;
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
         let skills = guard.discover_skills_with_report()?.all_skills;
         drop(guard);
 
@@ -1814,7 +1882,8 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let parsed_scope = parse_mcp_scope(scope);
-        let workspace = self.active_project_root(store)?;
+        let workspace = self.window_workspace(store)?;
+        let seen = seen_server(store, &name_trimmed, parsed_scope);
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             self.show_toast(
                 store,
@@ -1827,77 +1896,48 @@ impl LiliaDesktopApp {
             std::thread::spawn(move || {
                 let cfg_opt = {
                     let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                    guard.set_active_workspace_root(workspace);
-                    guard.list_mcp_server_configs().ok().and_then(|list| {
-                        list.into_iter()
-                            .find(|s| s.scope == parsed_scope && s.name == name_trimmed)
-                    })
+                    guard
+                        .settings_of(&workspace)
+                        .list_mcp_server_configs()
+                        .ok()
+                        .and_then(|list| {
+                            list.into_iter()
+                                .find(|s| s.scope == parsed_scope && s.name == name_trimmed)
+                        })
                 };
                 let outcome = match cfg_opt {
                     None => Err(format!("未找到 MCP 服务 `{name_trimmed}`")),
-                    Some(mut cfg) => match cfg.oauth.clone() {
-                        None => Err(format!("MCP 服务 `{name_trimmed}` 未配置 OAuth")),
-                        Some(mut oauth) => {
-                            if (oauth.auth_url.is_none() || oauth.token_url.is_none())
-                                && let McpTransportConfig::Http { ref url, .. } = cfg.transport
-                                && let Ok(meta) = lilia_harness::discover_oauth_metadata(url)
-                            {
-                                if oauth.auth_url.is_none() {
-                                    oauth.auth_url = meta.authorization_endpoint;
-                                }
-                                if oauth.token_url.is_none() {
-                                    oauth.token_url = meta.token_endpoint;
-                                }
-                                if oauth.scopes.is_empty() && !meta.scopes_supported.is_empty() {
-                                    oauth.scopes = meta.scopes_supported;
-                                }
-                            }
-                            lilia_harness::run_oauth_pkce_login(
-                                &name_trimmed,
-                                &oauth,
-                                &lilia_harness::KeyringCredentialResolver,
-                                Duration::from_secs(180),
-                                |url| {
-                                    lilia_platform::launcher::open_external(url).map_err(|err| {
-                                        lilia_harness::McpError::Transport(err.to_string())
-                                    })
-                                },
-                            )
-                            .map_err(|err| err.to_string())
-                            .and_then(|tokens| {
-                                let hint = oauth.auth_url.as_deref().or(oauth.token_url.as_deref());
-                                if let Some(oauth_mut) = cfg.oauth.as_mut() {
-                                    if oauth_mut
-                                        .token_credential_key
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .is_none()
-                                    {
-                                        oauth_mut.token_credential_key =
-                                            Some(lilia_harness::scoped_oauth_credential_key(
-                                                &name_trimmed,
-                                                hint,
-                                            ));
-                                    }
-                                    oauth_mut.auth_url = oauth.auth_url;
-                                    oauth_mut.token_url = oauth.token_url;
-                                    oauth_mut.scopes = oauth.scopes;
-                                    oauth_mut.expires_at_unix_ms = tokens.expires_at_unix_ms;
-                                }
-                                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                                guard
-                                    .upsert_mcp_server_with_auth(parsed_scope, cfg, None)
-                                    .map_err(|err| err.to_string())
-                            })
-                        }
-                    },
+                    Some(cfg) if cfg.project_command() != seen => {
+                        Err(changed_server(&name_trimmed).to_string())
+                    }
+                    Some(mut cfg) => {
+                        let credentials = harness
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .settings_of(&workspace)
+                            .credentials(&cfg);
+                        lilia_harness::sign_in(&mut cfg, &credentials, SIGN_IN_WAIT, |url| {
+                            lilia_platform::launcher::open_external(url)
+                                .map_err(|err| lilia_harness::McpError::Transport(err.to_string()))
+                        })
+                        .map_err(|err| err.to_string())
+                        .and_then(|()| {
+                            harness
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .settings_of(&workspace)
+                                .use_sign_in(cfg)
+                                .map_err(|err| err.to_string())
+                        })
+                    }
                 };
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                let rows = collect_mcp_server_rows(&guard);
-                let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+                let rows = collect_mcp_server_rows(&guard, &workspace);
+                let (extras, elicitations) =
+                    collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                dispatch_ctx.dispatch(
+                reply(
+                    &dispatch_ctx,
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
@@ -1912,7 +1952,8 @@ impl LiliaDesktopApp {
                     Ok(_) => Some(("success", format!("已完成 `{name_trimmed}` OAuth 授权登录"))),
                     Err(err) => Some(("error", format!("OAuth 授权失败：{err}"))),
                 };
-                dispatch_ctx.dispatch(
+                reply(
+                    &dispatch_ctx,
                     SettingsMsg::McpRowsLoaded {
                         rows,
                         toast,
@@ -1924,8 +1965,8 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
         let mut cfg = guard
+            .settings_of(&workspace)
             .list_mcp_server_configs()
             .ok()
             .and_then(|list| {
@@ -1937,56 +1978,18 @@ impl LiliaDesktopApp {
                     "未找到 MCP 服务 `{name_trimmed}`"
                 )))
             })?;
-        let mut oauth = cfg.oauth.clone().ok_or_else(|| {
-            DesktopError::Harness(HarnessError::Agent(format!(
-                "MCP 服务 `{name_trimmed}` 未配置 OAuth"
-            )))
-        })?;
-        if (oauth.auth_url.is_none() || oauth.token_url.is_none())
-            && let McpTransportConfig::Http { ref url, .. } = cfg.transport
-            && let Ok(meta) = lilia_harness::discover_oauth_metadata(url)
-        {
-            if oauth.auth_url.is_none() {
-                oauth.auth_url = meta.authorization_endpoint;
-            }
-            if oauth.token_url.is_none() {
-                oauth.token_url = meta.token_endpoint;
-            }
-            if oauth.scopes.is_empty() && !meta.scopes_supported.is_empty() {
-                oauth.scopes = meta.scopes_supported;
-            }
-        }
-        let tokens = guard.run_mcp_oauth_pkce_login(
-            &name_trimmed,
-            &oauth,
-            Duration::from_secs(180),
-            |url| {
-                lilia_platform::launcher::open_external(url)
-                    .map_err(|err| HarnessError::Agent(err.to_string()))
-            },
-        )?;
-        let hint = oauth.auth_url.as_deref().or(oauth.token_url.as_deref());
-        if let Some(oauth_mut) = cfg.oauth.as_mut() {
-            if oauth_mut
-                .token_credential_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
-            {
-                oauth_mut.token_credential_key = Some(lilia_harness::scoped_oauth_credential_key(
-                    &name_trimmed,
-                    hint,
-                ));
-            }
-            oauth_mut.auth_url = oauth.auth_url;
-            oauth_mut.token_url = oauth.token_url;
-            oauth_mut.scopes = oauth.scopes;
-            oauth_mut.expires_at_unix_ms = tokens.expires_at_unix_ms;
-        }
-        guard.upsert_mcp_server_with_auth(parsed_scope, cfg, None)?;
-        let rows = collect_mcp_server_rows(&guard);
-        let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+        check_seen(&name_trimmed, Some(&cfg), seen.as_ref())?;
+        let directory = guard.settings_of(&workspace);
+        let credentials = directory.credentials(&cfg);
+        lilia_harness::sign_in(&mut cfg, &credentials, SIGN_IN_WAIT, |url| {
+            lilia_platform::launcher::open_external(url)
+                .map_err(|err| lilia_harness::McpError::Transport(err.to_string()))
+        })
+        .map_err(HarnessError::from)?;
+        directory.use_sign_in(cfg)?;
+        drop(directory);
+        let rows = collect_mcp_server_rows(&guard, &workspace);
+        let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard, &workspace);
         drop(guard);
         store.settings().mcp_servers().set(rows);
         store.settings().mcp_extras().set(extras);
@@ -2005,6 +2008,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         name: &str,
+        scope: &str,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -2014,17 +2018,24 @@ impl LiliaDesktopApp {
         if name_trimmed.is_empty() {
             return Ok(());
         }
+        let workspace = self.window_workspace(store)?;
+        let scope = parse_mcp_scope(scope);
+        let seen = seen_server(store, &name_trimmed, scope);
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
-            let workspace = self.active_project_root(store)?;
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                guard.set_active_workspace_root(workspace);
-                let outcome = guard.connect_mcp_server(&name_trimmed);
-                let rows = collect_mcp_server_rows(&guard);
-                let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+                let outcome = guard.settings_of(&workspace).connect_mcp_server(
+                    scope,
+                    &name_trimmed,
+                    seen.as_ref(),
+                );
+                let rows = collect_mcp_server_rows(&guard, &workspace);
+                let (extras, elicitations) =
+                    collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                dispatch_ctx.dispatch(
+                reply(
+                    &dispatch_ctx,
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
@@ -2050,7 +2061,8 @@ impl LiliaDesktopApp {
                         format!("连接 MCP 服务 `{name_trimmed}` 失败：{err}"),
                     )),
                 };
-                dispatch_ctx.dispatch(
+                reply(
+                    &dispatch_ctx,
                     SettingsMsg::McpRowsLoaded {
                         rows,
                         toast,
@@ -2061,12 +2073,13 @@ impl LiliaDesktopApp {
             });
             return Ok(());
         }
-        let workspace = self.active_project_root(store)?;
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
-        let outcome = guard.connect_mcp_server(&name_trimmed);
-        let rows = collect_mcp_server_rows(&guard);
-        let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+        let outcome =
+            guard
+                .settings_of(&workspace)
+                .connect_mcp_server(scope, &name_trimmed, seen.as_ref());
+        let rows = collect_mcp_server_rows(&guard, &workspace);
+        let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard, &workspace);
         drop(guard);
         store.settings().mcp_servers().set(rows);
         store.settings().mcp_extras().set(extras);
@@ -2134,10 +2147,9 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let workspace = self.active_project_root(store)?;
+        self.use_window_workspace(store)?;
         let target_scope = parse_skill_scope_opt(source).unwrap_or(SkillScope::Global);
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
         let (removed, label) = match target_scope {
             SkillScope::Workspace => (guard.delete_workspace_skill(name)?, "工作区"),
             SkillScope::Global => (guard.delete_global_skill(name)?, "全局"),
@@ -2176,7 +2188,7 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let settings = store.settings();
-        let workspace = self.active_project_root(store)?;
+        let workspace = self.window_workspace(store)?;
         let scope = parse_mcp_scope(&settings.draft_mcp_scope().get_untracked());
         let custom_path = settings.draft_mcp_import_path().get_untracked();
         let path = if !custom_path.trim().is_empty() {
@@ -2198,10 +2210,12 @@ impl LiliaDesktopApp {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                guard.set_active_workspace_root(workspace);
-                let imported = guard.import_claude_desktop_mcp_config_with_report(&path, scope);
-                let rows = collect_mcp_server_rows(&guard);
-                let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+                let imported = guard
+                    .settings_of(&workspace)
+                    .import_claude_desktop_mcp_config(&path, scope);
+                let rows = collect_mcp_server_rows(&guard, &workspace);
+                let (extras, elicitations) =
+                    collect_mcp_extras_and_elicitations(&guard, &workspace);
                 let introspection = guard.inspect_runtime().ok();
                 drop(guard);
                 let msg = match imported {
@@ -2252,14 +2266,14 @@ impl LiliaDesktopApp {
                         error: Some(err.to_string()),
                     },
                 };
-                dispatch_ctx.dispatch(msg.into());
+                reply(&dispatch_ctx, msg.into());
             });
             return Ok(());
         }
         let guard = self.harness_read();
-        guard.set_active_workspace_root(workspace);
-        let (report, statuses) =
-            guard.import_claude_desktop_mcp_config_with_report(&path, scope)?;
+        let (report, statuses) = guard
+            .settings_of(&workspace)
+            .import_claude_desktop_mcp_config(&path, scope)?;
         let count = report.imported.len();
         let connected_count = statuses.iter().filter(|s| s.connected).count();
         drop(guard);
@@ -2293,6 +2307,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
+        let workspace = self.window_workspace(store)?;
         let settings = store.settings();
         let request_id: serde_json::Value =
             serde_json::from_str(request_id_json).map_err(|err| {
@@ -2310,13 +2325,16 @@ impl LiliaDesktopApp {
             .get(key)
             .cloned()
             .unwrap_or_default();
-        let row_fields = settings
+        let Some(row) = settings
             .mcp_elicitations()
             .get_untracked()
             .into_iter()
-            .find(|r| r.key == key)
-            .map(|r| r.fields)
-            .unwrap_or_default();
+            .find(|row| row.key == key)
+        else {
+            return Ok(());
+        };
+        let directory = row.directory;
+        let row_fields = row.fields;
         let content = if action == "accept" {
             if !row_fields.is_empty() {
                 let mut obj = serde_json::Map::new();
@@ -2414,14 +2432,17 @@ impl LiliaDesktopApp {
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
                 let res = guard.respond_mcp_elicitation(
+                    directory.as_deref(),
                     &server_owned,
                     request_id,
                     &action_owned,
                     content,
                 );
-                let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+                let (extras, elicitations) =
+                    collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                dispatch_ctx.dispatch(
+                reply(
+                    &dispatch_ctx,
                     SettingsMsg::McpElicitationResponded {
                         key: key_owned,
                         server_name: server_owned,
@@ -2436,8 +2457,14 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let guard = self.harness_read();
-        guard.respond_mcp_elicitation(server_name, request_id, action, content)?;
-        let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard);
+        guard.respond_mcp_elicitation(
+            directory.as_deref(),
+            server_name,
+            request_id,
+            action,
+            content,
+        )?;
+        let (extras, elicitations) = collect_mcp_extras_and_elicitations(&guard, &workspace);
         drop(guard);
         settings.mcp_extras().set(extras);
         settings.mcp_elicitations().set(elicitations);
@@ -2478,8 +2505,12 @@ impl LiliaDesktopApp {
     }
 }
 
-pub(in crate::app) fn collect_mcp_server_rows(harness: &LiliaHarnessRuntime) -> Vec<McpServerRow> {
-    let live_statuses = harness.list_mcp_servers().unwrap_or_default();
+pub(in crate::app) fn collect_mcp_server_rows(
+    harness: &LiliaHarnessRuntime,
+    workspace: &WindowWorkspace,
+) -> Vec<McpServerRow> {
+    let directory = harness.settings_of(workspace);
+    let live_statuses = directory.list_mcp_servers().unwrap_or_default();
     let mut status_by_scope_name = std::collections::HashMap::new();
     let mut status_by_name = std::collections::HashMap::new();
     for status in &live_statuses {
@@ -2491,7 +2522,7 @@ pub(in crate::app) fn collect_mcp_server_rows(harness: &LiliaHarnessRuntime) -> 
         status_by_name.insert(status.name.as_str(), status);
     }
 
-    let Ok(configs) = harness.list_mcp_server_configs() else {
+    let Ok(configs) = directory.list_mcp_server_configs() else {
         return Vec::new();
     };
     configs
@@ -2505,6 +2536,9 @@ pub(in crate::app) fn collect_mcp_server_rows(harness: &LiliaHarnessRuntime) -> 
                 .get(&(scope, cfg.name.as_str()))
                 .or_else(|| status_by_name.get(cfg.name.as_str()))
                 .copied();
+            let shown = cfg.project_command();
+            let allowed = directory.server_is_allowed(&cfg);
+            let has_auth_token = directory.has_auth_token(&cfg);
             let connected = live.is_some_and(|s| s.connected);
             let tool_names = live.map(|s| s.tool_names.clone()).unwrap_or_default();
             let last_error = live.and_then(|s| s.last_error.clone()).unwrap_or_default();
@@ -2526,17 +2560,15 @@ pub(in crate::app) fn collect_mcp_server_rows(harness: &LiliaHarnessRuntime) -> 
                         enabled: cfg.enabled,
                         requires_approval: cfg.requires_approval,
                         scope: scope.to_owned(),
-                        has_auth_token: false,
+                        has_auth_token,
                         connected,
+                        allowed,
                         tool_names,
                         last_error,
+                        shown,
                     }
                 }
-                McpTransportConfig::Http {
-                    url,
-                    auth_credential_key,
-                    ..
-                } => McpServerRow {
+                McpTransportConfig::Http { url, .. } => McpServerRow {
                     name: cfg.name,
                     transport: if cfg.legacy_sse {
                         String::from("sse")
@@ -2550,16 +2582,52 @@ pub(in crate::app) fn collect_mcp_server_rows(harness: &LiliaHarnessRuntime) -> 
                     enabled: cfg.enabled,
                     requires_approval: cfg.requires_approval,
                     scope: scope.to_owned(),
-                    has_auth_token: auth_credential_key
-                        .as_deref()
-                        .is_some_and(|key| harness.has_mcp_auth_token(key)),
+                    has_auth_token,
                     connected,
+                    allowed,
                     tool_names,
                     last_error,
+                    shown,
                 },
             }
         })
         .collect()
+}
+
+/// What the settings show of a server of the project.
+fn seen_server(
+    store: Store<WorkbenchStore>,
+    name: &str,
+    scope: McpConfigScope,
+) -> Option<ProjectCommand> {
+    let rows = store.settings().mcp_servers().get_untracked();
+    rows.into_iter()
+        .find(|row| row.name == name && parse_mcp_scope(&row.scope) == scope)
+        .and_then(|row| row.shown)
+}
+
+fn seen_hook(store: Store<WorkbenchStore>, id: &str, scope: HookScope) -> Option<ProjectCommand> {
+    let rows = store.settings().hook_rules().get_untracked();
+    rows.into_iter()
+        .find(|row| row.id == id && parse_hook_scope(&row.scope) == scope)
+        .and_then(|row| row.shown)
+}
+
+fn changed_server(name: &str) -> HarnessError {
+    HarnessError::from(lilia_harness::McpError::ServerChanged(name.to_owned()))
+}
+
+/// Saving and signing in keep parts of the configuration as it `is`, which allows them too.
+fn check_seen(
+    name: &str,
+    is: Option<&McpServerConfig>,
+    seen: Option<&ProjectCommand>,
+) -> Result<(), HarnessError> {
+    if is.and_then(McpServerConfig::project_command).as_ref() == seen {
+        Ok(())
+    } else {
+        Err(changed_server(name))
+    }
 }
 
 fn uninstall_plugin_blocking(harness: &LiliaHarnessRuntime, trimmed: &str) -> Result<(), String> {
@@ -2692,8 +2760,10 @@ struct McpOAuthDraft {
 
 pub(in crate::app) fn collect_mcp_extras_and_elicitations(
     harness: &LiliaHarnessRuntime,
+    workspace: &WindowWorkspace,
 ) -> (BTreeMap<String, McpServerExtra>, Vec<McpElicitationRow>) {
-    let live_statuses = harness.list_mcp_servers().unwrap_or_default();
+    let directory = harness.settings_of(workspace);
+    let live_statuses = directory.list_mcp_servers().unwrap_or_default();
     let mut status_by_scope_name = std::collections::HashMap::new();
     let mut status_by_name = std::collections::HashMap::new();
     for status in &live_statuses {
@@ -2706,7 +2776,7 @@ pub(in crate::app) fn collect_mcp_extras_and_elicitations(
     }
 
     let mut extras = BTreeMap::new();
-    if let Ok(configs) = harness.list_mcp_server_configs() {
+    if let Ok(configs) = directory.list_mcp_server_configs() {
         for cfg in configs {
             let scope = match cfg.scope {
                 McpConfigScope::Global => "global",
@@ -2801,7 +2871,14 @@ pub(in crate::app) fn collect_mcp_elicitation_rows(
                 .unwrap_or_else(|| String::from("mcp-server"));
             let request_id_json =
                 serde_json::to_string(&req.id).unwrap_or_else(|_| String::from("null"));
-            let key = format!("{server_name}::{request_id_json}");
+            let directory = req.directory;
+            let key = format!(
+                "{}::{server_name}::{request_id_json}",
+                directory
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default()
+            );
             let message = req
                 .message
                 .filter(|m| !m.trim().is_empty())
@@ -2816,14 +2893,21 @@ pub(in crate::app) fn collect_mcp_elicitation_rows(
                 .as_ref()
                 .and_then(|v| serde_json::to_string_pretty(v).ok())
                 .unwrap_or_default();
+            let mut conversations: Vec<String> = harness
+                .mcp_elicitation_conversations(directory.as_deref())
+                .iter()
+                .map(|conversation| conversation.as_str().to_owned())
+                .collect();
+            conversations.sort();
             McpElicitationRow {
+                directory,
                 key,
                 server_name,
                 request_id_json,
                 message,
                 schema_preview,
                 fields,
-                target_conversation_id: String::new(),
+                conversations,
                 received_at_ms: now_ms,
             }
         })

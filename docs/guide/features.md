@@ -15,6 +15,7 @@
 - [x] 非打断交互切换：将权限请求、Agent 提问和计划确认收进待处理区，不抢占输入框。
 - [x] 引导功能：提供优先级操作队列，让用户消息和插件行为进入统一引导队列。
 - [x] MCP / 共享服务接入：经 AgentKit plugin 与 shared services 发现 MCP、Git、代码索引、LSP、Memory 等能力。
+- [x] 项目命令需要允许：项目自带的 MCP 服务和钩子在你允许后才会运行；命令新增或改动后会再次询问。选择“暂不运行”后，可在设置中启用。
 - [x] 统一交互协议：计划确认、工具确认和 Agent 提问使用 Lilia 中性 interaction 契约。
 - [x] 统一 Lilia 协议：界面层只暴露 Lilia workflow / runtime command；实现层由 Mutsuki 兑现。
 - [ ] 内置工作流类型：契约已定义 `ChatWorkflow`，桌面端尚无选择入口。

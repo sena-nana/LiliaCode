@@ -1615,6 +1615,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
         .settings
         .mcp_servers
         .push(crate::store::McpServerRow {
+            shown: None,
             name: String::from("filesystem"),
             transport: String::from("stdio"),
             command: String::from("npx"),
@@ -1626,6 +1627,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
             scope: String::from("global"),
             has_auth_token: false,
             connected: true,
+            allowed: true,
             tool_names: vec![String::from("read_file"), String::from("list_directory")],
             last_error: String::new(),
         });
@@ -1633,6 +1635,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
         .settings
         .mcp_servers
         .push(crate::store::McpServerRow {
+            shown: None,
             name: String::from("github-remote"),
             transport: String::from("http"),
             command: String::new(),
@@ -1644,6 +1647,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
             scope: String::from("project"),
             has_auth_token: true,
             connected: false,
+            allowed: true,
             tool_names: Vec::new(),
             last_error: String::new(),
         });
@@ -1667,11 +1671,13 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
         .settings
         .hook_rules
         .push(crate::store::HookRuleRow {
+            shown: None,
             id: String::from("guard-force-push"),
             event: String::from("PreToolUse"),
             matcher: String::from("terminal.*"),
             command: String::from("python"),
             args_text: String::from("scripts/check_git.py"),
+            allowed: true,
             enabled: true,
             scope: String::from("global"),
         });

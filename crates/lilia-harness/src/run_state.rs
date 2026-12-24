@@ -70,11 +70,13 @@ pub(crate) fn reported_status(state: Option<ConversationRunState>) -> &'static s
 }
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
+type Settled = Arc<dyn Fn(&ConversationId) + Send + Sync>;
 
 #[derive(Default)]
 pub struct ConversationRunStates {
     entries: Mutex<HashMap<ConversationId, Entry>>,
     listener: Mutex<Option<Listener>>,
+    settled: Mutex<Option<Settled>>,
 }
 
 #[derive(Default)]
@@ -97,6 +99,19 @@ impl ConversationRunStates {
     /// Called after a state changed, from the thread that changed it.
     pub fn set_listener(&self, listener: Option<Listener>) {
         *lock(&self.listener) = listener;
+    }
+
+    /// Called like the listener when a conversation neither runs nor waits for the user any more.
+    pub(crate) fn set_settled(&self, settled: Settled) {
+        *lock(&self.settled) = Some(settled);
+    }
+
+    /// Whether the conversation runs or waits for the user.
+    pub(crate) fn is_busy(&self, conversation_id: &ConversationId) -> bool {
+        matches!(
+            self.state(conversation_id),
+            ConversationRunState::Running | ConversationRunState::WaitingUser
+        )
     }
 
     pub fn state(&self, conversation_id: &ConversationId) -> ConversationRunState {
@@ -160,6 +175,7 @@ impl ConversationRunStates {
 
     pub(crate) fn forget(&self, conversation_id: &ConversationId) {
         lock(&self.entries).remove(conversation_id);
+        self.report_settled(conversation_id);
     }
 
     /// Marks the conversation as running until the returned value is finished or dropped. Runs can
@@ -193,6 +209,16 @@ impl ConversationRunStates {
         let listener = lock(&self.listener).clone();
         if let Some(listener) = listener.filter(|_| changed) {
             listener();
+        }
+        if changed && !self.is_busy(conversation_id) {
+            self.report_settled(conversation_id);
+        }
+    }
+
+    fn report_settled(&self, conversation_id: &ConversationId) {
+        let settled = lock(&self.settled).clone();
+        if let Some(settled) = settled {
+            settled(conversation_id);
         }
     }
 }

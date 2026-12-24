@@ -8,8 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lilia_platform::credential::{
     DEFAULT_CREDENTIAL_SERVICE, delete_secret, has_secret, read_secret, store_secret,
 };
-use lilia_storage::LiliaDataPaths;
+use lilia_storage::{
+    LiliaDataPaths, ProjectCommand, ProjectCommandDetail, ProjectCommandKind, Runs, visible,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use url::Url;
 
 use crate::error::McpError;
@@ -36,6 +39,75 @@ pub trait McpCredentialResolver: Send + Sync {
         Err(McpError::Credential(
             "MCP credential resolver does not support storing secrets".into(),
         ))
+    }
+}
+
+impl<T: McpCredentialResolver + ?Sized> McpCredentialResolver for &T {
+    fn read_secret(&self, credential_key: &str) -> Result<Option<String>, McpError> {
+        (**self).read_secret(credential_key)
+    }
+
+    fn store_secret(&self, credential_key: &str, secret: &str) -> Result<(), McpError> {
+        (**self).store_secret(credential_key, secret)
+    }
+}
+
+impl<T: McpCredentialResolver + ?Sized> McpCredentialResolver for Arc<T> {
+    fn read_secret(&self, credential_key: &str) -> Result<Option<String>, McpError> {
+        (**self).read_secret(credential_key)
+    }
+
+    fn store_secret(&self, credential_key: &str, secret: &str) -> Result<(), McpError> {
+        (**self).store_secret(credential_key, secret)
+    }
+}
+
+/// Where the credentials of one server are kept. What the configuration of a project calls them
+/// cannot be trusted, so its servers only reach what was stored for them in this project, and only
+/// while it goes where it went then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpCredentialSpace {
+    server: String,
+    prefix: Option<String>,
+}
+
+impl McpCredentialSpace {
+    /// The actual key of what the configuration calls `label`.
+    pub fn key(&self, label: &str) -> String {
+        let label = label.trim();
+        match &self.prefix {
+            Some(prefix) if !label.is_empty() => format!("{prefix}{label}"),
+            _ => label.to_owned(),
+        }
+    }
+
+    pub fn resolver<C: McpCredentialResolver>(self, credentials: C) -> impl McpCredentialResolver {
+        SpaceCredentials {
+            space: self,
+            credentials,
+        }
+    }
+}
+
+struct SpaceCredentials<C> {
+    space: McpCredentialSpace,
+    credentials: C,
+}
+
+impl<C: McpCredentialResolver> McpCredentialResolver for SpaceCredentials<C> {
+    fn read_secret(&self, credential_key: &str) -> Result<Option<String>, McpError> {
+        let secret = self
+            .credentials
+            .read_secret(&self.space.key(credential_key))?;
+        if secret.is_none() && self.space.prefix.is_some() {
+            return Err(McpError::SignInMissing(self.space.server.clone()));
+        }
+        Ok(secret)
+    }
+
+    fn store_secret(&self, credential_key: &str, secret: &str) -> Result<(), McpError> {
+        self.credentials
+            .store_secret(&self.space.key(credential_key), secret)
     }
 }
 
@@ -263,6 +335,9 @@ pub struct McpOAuthTokenSet {
     pub expires_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// Where it is renewed, if the configuration does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
 }
 
 pub fn store_oauth_tokens(
@@ -301,6 +376,7 @@ pub fn read_oauth_tokens(credential_key: &str) -> Result<Option<McpOAuthTokenSet
             token_type: Some("Bearer".to_owned()),
             expires_at_unix_ms: None,
             scope: None,
+            token_url: None,
         }))
     }
 }
@@ -372,25 +448,30 @@ pub fn refresh_oauth_token_if_needed(
         .or(refresh_override)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            McpError::Credential("MCP OAuth access token expired and no refresh_token available".into())
-        })?
+        .ok_or(McpError::SignInExpired)?
         .to_owned();
     let token_url = oauth
         .token_url
         .as_deref()
+        .or(current.token_url.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             McpError::InvalidConfig("MCP OAuth `token_url` is required to refresh expired token".into())
         })?;
-    let refreshed = exchange_refresh_token(
+    let mut refreshed = exchange_refresh_token(
         token_url,
         oauth.client_id.trim(),
         &refresh_token,
         &oauth.scopes,
         now_unix_ms,
-    )?;
+    )
+    .map_err(|err| match err {
+        // Signing in again would not help.
+        McpError::Transport(_) | McpError::Moved { .. } | McpError::SignInUnavailable => err,
+        _ => McpError::SignInExpired,
+    })?;
+    refreshed.token_url = current.token_url;
     Ok((refreshed, true))
 }
 
@@ -455,6 +536,7 @@ pub fn resolve_oauth_token_set(
             token_type: Some("Bearer".to_owned()),
             expires_at_unix_ms: oauth.expires_at_unix_ms,
             scope: None,
+            token_url: None,
         }
     };
     let refresh_override = oauth
@@ -517,7 +599,7 @@ pub fn exchange_oauth_authorization_code(
         ));
     }
 
-    let client = reqwest::blocking::Client::builder()
+    let client = same_origin(reqwest::blocking::Client::builder())
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|err| McpError::Transport(format!("failed building OAuth HTTP client: {err}")))?;
@@ -547,7 +629,9 @@ pub fn exchange_oauth_authorization_code(
         .body(body)
         .send()
         .map_err(|err| {
-            McpError::Transport(format!("OAuth authorization_code request failed: {err}"))
+            moved(&err, SIGN_IN_SERVICE).unwrap_or_else(|| {
+                McpError::Transport(format!("OAuth authorization_code request failed: {err}"))
+            })
         })?;
     let status = resp.status();
     let payload: serde_json::Value = resp.json().map_err(|err| {
@@ -741,6 +825,111 @@ where
     Ok(tokens)
 }
 
+/// Signs in to `config` as [`run_oauth_pkce_login`] does, asking the server for addresses that the
+/// configuration does not give. A global server remembers these. The configuration of a project may
+/// be shared, so there everything is stored with the token.
+pub fn sign_in(
+    config: &mut McpServerConfig,
+    credentials: &dyn McpCredentialResolver,
+    timeout: Duration,
+    open_authorize_url: impl FnOnce(&str) -> Result<(), McpError>,
+) -> Result<(), McpError> {
+    let Some(mut oauth) = config.oauth.clone() else {
+        return Err(McpError::InvalidConfig(format!(
+            "MCP 服务 `{}` 未配置 OAuth",
+            config.name
+        )));
+    };
+    let token_url_given = oauth.token_url.is_some();
+    if (oauth.auth_url.is_none() || oauth.token_url.is_none())
+        && let McpTransportConfig::Http { url, .. } = &config.transport
+        && let Ok(found) = discover_oauth_metadata(url)
+    {
+        oauth.auth_url = oauth.auth_url.or(found.authorization_endpoint);
+        oauth.token_url = oauth.token_url.or(found.token_endpoint);
+        if oauth.scopes.is_empty() {
+            oauth.scopes = found.scopes_supported;
+        }
+    }
+    if oauth_label(&oauth).is_none() {
+        let hint = oauth.auth_url.as_deref().or(oauth.token_url.as_deref());
+        oauth.token_credential_key = Some(scoped_oauth_credential_key(&config.name, hint));
+    }
+    let mut tokens = run_oauth_pkce_login(
+        &config.name,
+        &oauth,
+        credentials,
+        timeout,
+        open_authorize_url,
+    )?;
+    if config.scope == McpConfigScope::Global {
+        oauth.expires_at_unix_ms = tokens.expires_at_unix_ms;
+        config.oauth = Some(oauth);
+    } else if !token_url_given && let Some(label) = oauth_label(&oauth) {
+        tokens.token_url = oauth.token_url.clone();
+        persist_oauth_tokens(&oauth, label, &tokens, credentials)?;
+    }
+    Ok(())
+}
+
+fn oauth_label(oauth: &McpOAuthConfig) -> Option<&str> {
+    let label = oauth.token_credential_key.as_deref()?.trim();
+    (!label.is_empty()).then_some(label)
+}
+
+const SIGN_IN_SERVICE: &str = "登录服务";
+
+/// A redirect that was not followed.
+#[derive(Debug, thiserror::Error)]
+#[error("redirected to another address")]
+struct Redirected(Url);
+
+/// Says where the service went if that is why the request failed.
+pub(crate) fn moved(err: &reqwest::Error, what: &'static str) -> Option<McpError> {
+    let mut source = std::error::Error::source(err);
+    while let Some(err) = source {
+        if let Some(Redirected(url)) = err.downcast_ref() {
+            // It may repeat a secret of the address that was asked.
+            let mut url = url.clone();
+            url.set_query(None);
+            url.set_fragment(None);
+            let address = visible(url.as_str());
+            return Some(McpError::Moved { what, address });
+        }
+        source = err.source();
+    }
+    None
+}
+
+/// Whether `to` is served by whoever serves `from`, possibly now encrypted.
+pub(crate) fn same_service(from: &Url, to: &Url) -> bool {
+    let encrypted = from.scheme() == "http"
+        && to.scheme() == "https"
+        && from.host_str() == to.host_str()
+        && from.port_or_known_default() == Some(80)
+        && to.port_or_known_default() == Some(443);
+    encrypted || from.origin() == to.origin()
+}
+
+/// Redirects may not carry off what a request contains.
+pub(crate) fn same_origin(
+    client: reqwest::blocking::ClientBuilder,
+) -> reqwest::blocking::ClientBuilder {
+    client
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let from = attempt.previous().last();
+            if !from.is_some_and(|from| same_service(from, attempt.url())) {
+                let to = attempt.url().clone();
+                attempt.error(Redirected(to))
+            } else if attempt.previous().len() > 10 {
+                attempt.error("too many redirects")
+            } else {
+                attempt.follow()
+            }
+        }))
+}
+
 fn exchange_refresh_token(
     token_url: &str,
     client_id: &str,
@@ -748,7 +937,7 @@ fn exchange_refresh_token(
     scopes: &[String],
     now_unix_ms: u64,
 ) -> Result<McpOAuthTokenSet, McpError> {
-    let client = reqwest::blocking::Client::builder()
+    let client = same_origin(reqwest::blocking::Client::builder())
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|err| McpError::Transport(format!("failed building OAuth HTTP client: {err}")))?;
@@ -768,8 +957,15 @@ fn exchange_refresh_token(
         )
         .body(body)
         .send()
-        .map_err(|err| McpError::Transport(format!("OAuth token refresh request failed: {err}")))?;
+        .map_err(|err| {
+            moved(&err, SIGN_IN_SERVICE).unwrap_or_else(|| {
+                McpError::Transport(format!("OAuth token refresh request failed: {err}"))
+            })
+        })?;
     let status = resp.status();
+    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(McpError::SignInUnavailable);
+    }
     let payload: serde_json::Value = resp.json().map_err(|err| {
         McpError::Protocol(format!(
             "invalid JSON from OAuth token endpoint (status={}): {err}",
@@ -823,6 +1019,7 @@ fn parse_oauth_token_response(
             .get("scope")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
+        token_url: None,
     })
 }
 
@@ -922,6 +1119,223 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
+    /// Whether it depends on the directory it is used in. Global servers do only if they say so.
+    pub(crate) fn runs_in_workspace(&self) -> bool {
+        match &self.transport {
+            McpTransportConfig::Stdio { cwd, .. } => {
+                self.scope == McpConfigScope::Project
+                    || cwd.as_ref().is_some_and(|cwd| cwd.is_relative())
+            }
+            McpTransportConfig::Http { .. } => false,
+        }
+    }
+
+    /// Everything that decides who receives the credentials.
+    pub fn destination(&self) -> serde_json::Value {
+        match &self.transport {
+            McpTransportConfig::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => json!([command, args, env, cwd]),
+            McpTransportConfig::Http { url, .. } => {
+                let token_url = self
+                    .oauth
+                    .as_ref()
+                    .and_then(|oauth| oauth.token_url.as_deref())
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty());
+                json!([url, token_url])
+            }
+        }
+    }
+
+    /// The configurable texts in which `${…}` is replaced.
+    fn templates(&self) -> Vec<&str> {
+        let texts: Vec<&String> = match &self.transport {
+            McpTransportConfig::Stdio {
+                command, args, env, ..
+            } => [command]
+                .into_iter()
+                .chain(args)
+                .chain(env.values())
+                .collect(),
+            McpTransportConfig::Http { url, headers, .. } => {
+                [url].into_iter().chain(headers.values()).collect()
+            }
+        };
+        texts
+            .into_iter()
+            .flat_map(|text| text.split("${").skip(1))
+            .filter_map(|rest| rest.split_once('}').map(|(inside, _)| inside))
+            .collect()
+    }
+
+    /// The environment variables of the user whose values it receives.
+    fn used_variables(&self) -> Vec<String> {
+        let names: BTreeSet<&str> = self
+            .templates()
+            .into_iter()
+            .map(|inside| {
+                inside
+                    .split_once(":-")
+                    .map_or(inside, |(name, _)| name)
+                    .trim()
+            })
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            })
+            .collect();
+        names.into_iter().map(str::to_owned).collect()
+    }
+
+    /// What the configuration calls the stored credentials it uses.
+    pub fn credential_labels(&self) -> impl Iterator<Item = &str> {
+        let key = match &self.transport {
+            McpTransportConfig::Stdio { .. } => None,
+            McpTransportConfig::Http {
+                auth_credential_key,
+                ..
+            } => auth_credential_key.as_deref(),
+        };
+        let oauth = self.oauth.as_ref();
+        key.into_iter()
+            .chain(oauth.and_then(|oauth| oauth.token_credential_key.as_deref()))
+            .chain(oauth.and_then(|oauth| oauth.refresh_credential_key.as_deref()))
+            .chain(
+                self.templates()
+                    .into_iter()
+                    .filter_map(|inside| inside.strip_prefix("keyring:")),
+            )
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+    }
+
+    /// Calls the stored credentials something else.
+    pub fn rename_credentials(&mut self, rename: impl Fn(&str) -> String) {
+        let labels: BTreeSet<String> = self.credential_labels().map(str::to_owned).collect();
+        let named = |key: &mut Option<String>| {
+            if let Some(key) = key.as_mut().filter(|key| !key.trim().is_empty()) {
+                *key = rename(key.trim());
+            }
+        };
+        let in_text = |text: &mut String| {
+            for label in &labels {
+                let reference = format!("${{keyring:{label}}}");
+                *text = text.replace(&reference, &format!("${{keyring:{}}}", rename(label)));
+            }
+        };
+        match &mut self.transport {
+            McpTransportConfig::Stdio {
+                command, args, env, ..
+            } => {
+                in_text(command);
+                args.iter_mut().for_each(in_text);
+                env.values_mut().for_each(in_text);
+            }
+            McpTransportConfig::Http {
+                url,
+                headers,
+                auth_credential_key,
+                ..
+            } => {
+                in_text(url);
+                headers.values_mut().for_each(in_text);
+                named(auth_credential_key);
+            }
+        }
+        if let Some(oauth) = &mut self.oauth {
+            named(&mut oauth.token_credential_key);
+            named(&mut oauth.refresh_credential_key);
+        }
+    }
+
+    /// What the user is asked about before a server of a project starts. Environment references
+    /// count as written, so another value does not ask again.
+    pub fn project_command(&self) -> Option<ProjectCommand> {
+        if self.scope == McpConfigScope::Global {
+            return None;
+        }
+        let runs = match &self.transport {
+            McpTransportConfig::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => Runs::Program {
+                directory: cwd.as_deref(),
+                env,
+                program: command,
+                args,
+            },
+            McpTransportConfig::Http {
+                url,
+                headers,
+                auth_credential_key,
+                auth_header,
+                auth_scheme,
+            } => {
+                let own_token = auth_credential_key.is_some();
+                let sent = auth_header
+                    .as_deref()
+                    .filter(|_| own_token)
+                    .unwrap_or("Authorization");
+                let scheme = auth_scheme
+                    .as_deref()
+                    .filter(|_| own_token)
+                    .unwrap_or("Bearer");
+                Runs::Address {
+                    url,
+                    headers: headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str()))
+                        .collect(),
+                    sign_in: (own_token || self.oauth.is_some()).then_some((sent, scheme.trim())),
+                }
+            }
+        };
+        let definition = json!({
+            "name": self.name,
+            "transport": self.transport,
+            "requires_approval": self.requires_approval,
+            "legacy_sse": self.legacy_sse,
+            "oauth": self.oauth,
+        });
+        let mut command = ProjectCommand::new(
+            ProjectCommandKind::McpServer,
+            &self.name,
+            &runs,
+            &definition,
+        );
+        command.unasked = !self.requires_approval;
+        if self.credential_labels().next().is_some() {
+            command.details.push(match &self.transport {
+                McpTransportConfig::Stdio { .. } => ProjectCommandDetail::SignInHandedOver,
+                McpTransportConfig::Http { url, .. } => {
+                    ProjectCommandDetail::SignInSentTo(url.clone())
+                }
+            });
+        }
+        let used = self.used_variables();
+        if !used.is_empty() {
+            command.details.push(ProjectCommandDetail::Uses(used));
+        }
+        if let Some(oauth) = &self.oauth {
+            let address = |url: &Option<String>| url.clone().filter(|url| !url.trim().is_empty());
+            command
+                .details
+                .extend(address(&oauth.auth_url).map(ProjectCommandDetail::SignInAt));
+            command
+                .details
+                .extend(address(&oauth.token_url).map(ProjectCommandDetail::SignInRenewedAt));
+        }
+        Some(command)
+    }
+
     pub fn stdio(name: impl Into<String>, command: impl Into<String>, args: Vec<String>) -> Self {
         Self {
             name: name.into(),
@@ -1004,6 +1418,27 @@ impl McpServerConfig {
                 "MCP server `{}` timeout_ms must be greater than zero",
                 self.name
             )));
+        }
+        if self.scope == McpConfigScope::Project
+            && matches!(self.transport, McpTransportConfig::Http { .. })
+            && let Some(oauth) = &mut self.oauth
+        {
+            // Earlier versions wrote these into the file, which the worktrees do not get.
+            let own = scoped_oauth_credential_key(&self.name, None);
+            let generated = |label: &str| {
+                label
+                    .strip_prefix(own.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+            };
+            if oauth_label(oauth).is_none_or(generated) {
+                oauth.token_credential_key = Some(own);
+            }
+            oauth.expires_at_unix_ms = None;
+        }
+        if let Some(oauth) = &mut self.oauth {
+            for url in [&mut oauth.auth_url, &mut oauth.token_url] {
+                url.take_if(|url| url.trim().is_empty());
+            }
         }
         match &mut self.transport {
             McpTransportConfig::Stdio { command, .. } => {
@@ -1161,6 +1596,13 @@ impl<'de> Deserialize<'de> for McpServerDiskEntry {
 
 impl McpServerDiskEntry {
     fn from_config(config: &McpServerConfig) -> Self {
+        let mut oauth = config.oauth.clone();
+        if config.scope == McpConfigScope::Project
+            && let Some(oauth) = &mut oauth
+            && oauth_label(oauth) == Some(&scoped_oauth_credential_key(&config.name, None))
+        {
+            oauth.token_credential_key = None;
+        }
         match &config.transport {
             McpTransportConfig::Stdio {
                 command,
@@ -1178,7 +1620,7 @@ impl McpServerDiskEntry {
                 auth_credential_key: None,
                 auth_header: None,
                 auth_scheme: None,
-                oauth: config.oauth.clone(),
+                oauth,
                 enabled: config.enabled,
                 timeout_ms: config.timeout_ms,
                 requires_approval: config.requires_approval,
@@ -1201,7 +1643,7 @@ impl McpServerDiskEntry {
                 auth_credential_key: auth_credential_key.clone(),
                 auth_header: auth_header.clone(),
                 auth_scheme: auth_scheme.clone(),
-                oauth: config.oauth.clone(),
+                oauth,
                 enabled: config.enabled,
                 timeout_ms: config.timeout_ms,
                 requires_approval: config.requires_approval,
@@ -1277,6 +1719,8 @@ impl McpServerDiskEntry {
 pub struct McpConfigStore {
     lilia_home: PathBuf,
     workspace_root: Option<PathBuf>,
+    /// The directory `workspace_root` is a worktree of.
+    main_worktree: Option<PathBuf>,
 }
 
 impl McpConfigStore {
@@ -1284,7 +1728,25 @@ impl McpConfigStore {
         Self {
             lilia_home: lilia_home.into(),
             workspace_root,
+            main_worktree: None,
         }
+    }
+
+    /// Git does not bring untracked files along into a worktree, so the servers saved in one of
+    /// `project` count there as well.
+    pub fn in_project(mut self, project: Option<PathBuf>) -> Self {
+        self.main_worktree =
+            project.filter(|project| Some(project) != self.workspace_root.as_ref());
+        self
+    }
+
+    fn untracked_project_config(&self) -> Option<PathBuf> {
+        let main = self
+            .main_worktree
+            .as_ref()
+            .filter(|_| self.workspace_root.is_some())?;
+        let path = main.join(".lilia").join(MCP_CONFIG_FILE_NAME);
+        (path.is_file() && is_untracked(main, &path)).then_some(path)
     }
 
     pub fn from_data_paths(paths: &LiliaDataPaths, workspace_root: Option<PathBuf>) -> Self {
@@ -1303,6 +1765,7 @@ impl McpConfigStore {
         Self {
             lilia_home: self.lilia_home.clone(),
             workspace_root,
+            main_worktree: None,
         }
     }
 
@@ -1334,16 +1797,90 @@ impl McpConfigStore {
         }
     }
 
+    fn project(&self) -> Option<&PathBuf> {
+        self.main_worktree.as_ref().or(self.workspace_root.as_ref())
+    }
+
+    /// Where the credentials of `server` are kept.
+    pub fn credential_space(&self, server: &McpServerConfig) -> McpCredentialSpace {
+        let prefix = (server.scope == McpConfigScope::Project).then(|| {
+            let project = self.project().cloned().unwrap_or_default();
+            let project = project.canonicalize().unwrap_or(project);
+            let path = project.as_os_str();
+            let project = match path.to_str() {
+                Some(path) => json!(path),
+                None => json!(path.as_encoded_bytes()),
+            };
+            let owner = json!([project, server.name.trim(), server.destination()]);
+            let digest = sha256_bytes(owner.to_string().as_bytes());
+            let owner: String = digest[..16]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            format!("mcp.project.{owner}.")
+        });
+        McpCredentialSpace {
+            server: server.name.trim().to_owned(),
+            prefix,
+        }
+    }
+
+    /// Everywhere a server of `scope` may use the same credentials as here: also the other
+    /// worktrees of the project. `None` if that cannot be told.
+    pub(crate) fn stores_sharing_credentials(&self, scope: McpConfigScope) -> Option<Vec<Self>> {
+        let mut stores = vec![self.clone()];
+        let Some(project) = self.project().filter(|_| scope == McpConfigScope::Project) else {
+            return Some(stores);
+        };
+        let git = |args: &[&str]| -> Option<String> {
+            let output = git_in(project).args(args).output().ok()?;
+            let text = String::from_utf8(output.stdout).ok()?;
+            // Not a repository: there are no worktrees.
+            Some(if output.status.success() {
+                text
+            } else {
+                String::new()
+            })
+        };
+        let within = git(&["rev-parse", "--show-prefix"])?;
+        let worktrees = git(&["worktree", "list", "--porcelain", "-z"])?;
+        let roots = worktrees
+            .split('\0')
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(PathBuf::from);
+        let directories = roots
+            .flat_map(|root| [root.join(within.trim_end_matches('\n')), root])
+            .chain([project.clone()]);
+        for directory in directories {
+            stores.push(
+                self.with_workspace_root(Some(directory))
+                    .in_project(Some(project.clone())),
+            );
+        }
+        Some(stores)
+    }
+
     /// Loads global config and overlays `<workspace>/.mcp.json` and `<workspace>/.lilia/mcp.json`
     /// cleanly by server name.
     pub fn load_merged(&self) -> Result<Vec<McpServerConfig>, McpError> {
+        self.load_merged_where(|_| true)
+    }
+
+    /// Like [`Self::load_merged`], but a project server only takes the place of a global one if it
+    /// `may`.
+    pub fn load_merged_where(
+        &self,
+        may: impl Fn(&McpServerConfig) -> bool,
+    ) -> Result<Vec<McpServerConfig>, McpError> {
         let mut merged = BTreeMap::new();
         for server in self.load_scope(McpConfigScope::Global)? {
             merged.insert(server.name.clone(), server);
         }
         if self.project_config_path().is_some() {
             for server in self.load_scope(McpConfigScope::Project)? {
-                merged.insert(server.name.clone(), server);
+                if !merged.contains_key(&server.name) || may(&server) {
+                    merged.insert(server.name.clone(), server);
+                }
             }
         }
         Ok(merged.into_values().collect())
@@ -1353,6 +1890,14 @@ impl McpConfigStore {
     /// beneath `<workspace>/.lilia/mcp.json`).
     pub fn load_scope(&self, scope: McpConfigScope) -> Result<Vec<McpServerConfig>, McpError> {
         let mut merged = BTreeMap::new();
+        if scope == McpConfigScope::Project
+            && let Some(path) = self.untracked_project_config()
+        {
+            for (name, entry) in read_config_file(&path)?.mcp_servers {
+                let cfg = entry.into_config(name, scope, Some(path.clone()))?;
+                merged.insert(cfg.name.clone(), cfg);
+            }
+        }
         if scope == McpConfigScope::Project
             && let Some(ws_mcp_json) = self.workspace_mcp_json_path()
             && ws_mcp_json.exists()
@@ -1381,6 +1926,7 @@ impl McpConfigStore {
                 if let Some(ws_mcp) = self.workspace_mcp_json_path() {
                     paths.push(ws_mcp);
                 }
+                paths.extend(self.untracked_project_config());
                 Ok(paths)
             }
         }
@@ -1514,23 +2060,41 @@ impl McpConfigStore {
                 report.skipped.push(server.name);
                 continue;
             }
-            if options.migrate_secrets {
-                migrate_server_secrets(
-                    &mut server,
-                    Some(credentials),
-                    &mut report.warnings,
-                );
-            }
             server.scope = scope;
-            server.source_path = None;
-            let name = server.name.clone();
-            let merged = self.upsert_server(scope, server)?;
-            if let Some(saved) = merged.into_iter().find(|s| s.name == name) {
-                report.imported.push(saved);
+            if options.migrate_secrets {
+                // Where they are kept depends on what the server looks like afterwards.
+                let mut migrated = server.clone();
+                let nowhere = InMemoryCredentialResolver::new();
+                migrate_server_secrets(&mut migrated, Some(&nowhere), &mut Vec::new());
+                let own = self
+                    .credential_space(&migrated.normalized()?)
+                    .resolver(credentials);
+                migrate_server_secrets(&mut server, Some(&own), &mut report.warnings);
             }
+            server.source_path = None;
+            let server = server.normalized()?;
+            self.upsert_server(scope, server.clone())?;
+            report.imported.push(server);
         }
         Ok(report)
     }
+}
+
+fn git_in(repository: &Path) -> std::process::Command {
+    let mut git = std::process::Command::new("git");
+    git.args(["-c", "core.fsmonitor=false"])
+        .current_dir(repository)
+        .stdin(std::process::Stdio::null());
+    lilia_platform::process_tree::ProcessTreeGuard::configure_command(&mut git, true);
+    git
+}
+
+fn is_untracked(repository: &Path, file: &Path) -> bool {
+    git_in(repository)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(file)
+        .output()
+        .is_ok_and(|output| output.status.code() == Some(1))
 }
 
 /// Options controlling Claude Desktop MCP config import behavior.
@@ -1810,6 +2374,11 @@ pub fn validate_server_name(name: &str) -> Result<(), McpError> {
     Ok(())
 }
 
+/// A name for a credential of `server` that nothing refers to yet.
+pub fn new_credential_label(server: &str) -> Result<String, McpError> {
+    Ok(format!("mcp.{server}.{}", random_base64url_token(12)?))
+}
+
 fn validate_credential_key(key: &str) -> Result<(), McpError> {
     if key.trim().is_empty() {
         return Err(McpError::Credential(
@@ -1985,4 +2554,26 @@ fn sha256_bytes(input: &[u8]) -> [u8; 32] {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_redirect_may_only_encrypt_the_same_service() {
+        let same = |from: &str, to: &str| {
+            same_service(&Url::parse(from).unwrap(), &Url::parse(to).unwrap())
+        };
+        assert!(same("http://a.test/mcp", "https://a.test/v2"));
+        assert!(same("https://a.test:8443/", "https://a.test:8443/v2"));
+        for (from, to) in [
+            ("https://a.test", "http://a.test"),
+            ("http://a.test", "https://b.test"),
+            ("http://a.test:8080", "https://a.test"),
+            ("http://a.test", "https://a.test:8443"),
+        ] {
+            assert!(!same(from, to), "{from} {to}");
+        }
+    }
 }

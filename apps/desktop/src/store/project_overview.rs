@@ -93,14 +93,7 @@ pub fn asked_elsewhere(store: Store<WorkbenchStore>) -> Vec<Attention> {
         let mut own = approvals
             .iter()
             .filter(|approval| approval.conversation_id == row.id);
-        let form = || {
-            forms
-                .iter()
-                .find(|form| match form.target_conversation_id.as_str() {
-                    "" => row.id == active,
-                    target => row.id == target,
-                })
-        };
+        let form = || forms.iter().find(|form| form.concerns(&row.id, &active));
         let (reason, since) = if let Some(first) = own.next() {
             let approval = AttentionReason::Approval {
                 tool: first.tool.clone(),

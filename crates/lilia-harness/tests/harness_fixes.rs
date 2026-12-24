@@ -802,6 +802,7 @@ fn post_tool_use_hook_injected_message_is_surfaced_in_tool_output() {
     );
 
     runtime
+        .window_settings()
         .upsert_hook(
             HookScope::Global,
             HookRule {
@@ -2000,6 +2001,7 @@ fn post_tool_use_failure_hook_fires_on_tool_error_and_surfaces_injected_message(
     );
 
     runtime
+        .window_settings()
         .upsert_hook(
             HookScope::Global,
             HookRule {
@@ -2090,6 +2092,7 @@ fn scoped_hook_message_buffer_isolates_subagent_hooks_from_unrelated_ptc_runs() 
         r#"{"decision":"allow","injected_message":"SUBAGENT_ONLY_NOTICE_73"}"#,
     );
     runtime
+        .window_settings()
         .upsert_hook(
             HookScope::Global,
             HookRule {
@@ -2180,6 +2183,7 @@ fn session_start_hook_injects_context_and_deny_blocks_session_creation() {
             r#"{"decision":"allow","injected_message":"SESSION_BOOT_CONTEXT_77"}"#,
         );
         runtime
+            .window_settings()
             .upsert_hook(
                 HookScope::Global,
                 HookRule {
@@ -2255,6 +2259,7 @@ fn session_start_hook_injects_context_and_deny_blocks_session_creation() {
             r#"{"decision":"deny","reason":"workspace policy blocked","injected_message":"CONTACT_ADMIN"}"#,
         );
         runtime
+            .window_settings()
             .upsert_hook(
                 HookScope::Global,
                 HookRule {
@@ -2320,6 +2325,7 @@ fn turn_end_hook_consumes_injected_messages_decision_and_reason() {
             r#"{"decision":"allow","injected_message":"TURN_AUDIT_COMPLETE_88"}"#,
         );
         runtime
+            .window_settings()
             .upsert_hook(
                 HookScope::Global,
                 HookRule {
@@ -2387,6 +2393,7 @@ fn turn_end_hook_consumes_injected_messages_decision_and_reason() {
             r#"{"decision":"deny","reason":"missing verification","injected_message":"RUN_TESTS"}"#,
         );
         runtime
+            .window_settings()
             .upsert_hook(
                 HookScope::Global,
                 HookRule {
@@ -3531,13 +3538,14 @@ fn plan_mode_readonly_dynamic_tools_and_full_profile_spec_editing() {
     )
     .expect("open runtime");
 
-    runtime
+    let status = runtime
+        .window_settings()
         .upsert_mcp_server(
             McpConfigScope::Global,
             McpServerConfig::http("srv", mcp_url),
+            None,
         )
         .expect("upsert mcp");
-    let status = runtime.connect_mcp_server("srv").expect("connect mcp");
     assert!(status.connected);
     let _ = mcp_srv.join();
 
@@ -4000,6 +4008,7 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
         ("h-ups", HookEvent::UserPromptSubmit, ups_cmd, ups_args),
     ] {
         runtime
+            .window_settings()
             .upsert_hook(
                 HookScope::Global,
                 HookRule {
@@ -4077,6 +4086,7 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
         .expect("enable skill");
 
     let dry = runtime
+        .window_settings()
         .test_hook_dry_run(
             &HookRule {
                 id: "dry".into(),
@@ -4398,24 +4408,25 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         enabled: true,
     })
     .expect("add deny rule");
-    rt1.upsert_hook(
-        HookScope::Global,
-        HookRule {
-            id: "pre-rw".into(),
-            event: HookEvent::PreToolUse,
-            matcher: Some("workspace.read_file".into()),
-            matcher_kind: HookMatcherKind::Exact,
-            command: rewrite_cmd,
-            args: rewrite_args,
-            timeout_ms: 5_000,
-            enabled: true,
-            env: BTreeMap::new(),
-            cwd: None,
-            scope: HookScope::Global,
-            ..Default::default()
-        },
-    )
-    .expect("add rewrite hook");
+    rt1.window_settings()
+        .upsert_hook(
+            HookScope::Global,
+            HookRule {
+                id: "pre-rw".into(),
+                event: HookEvent::PreToolUse,
+                matcher: Some("workspace.read_file".into()),
+                matcher_kind: HookMatcherKind::Exact,
+                command: rewrite_cmd,
+                args: rewrite_args,
+                timeout_ms: 5_000,
+                enabled: true,
+                env: BTreeMap::new(),
+                cwd: None,
+                scope: HookScope::Global,
+                ..Default::default()
+            },
+        )
+        .expect("add rewrite hook");
     let conversation1 = rt1
         .create_conversation(None, "Rewrite Denied")
         .expect("task1");
@@ -4464,24 +4475,25 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
         },
     )
     .expect("open rt2");
-    rt2.upsert_hook(
-        HookScope::Global,
-        HookRule {
-            id: "pre-fail".into(),
-            event: HookEvent::PreToolUse,
-            matcher: Some("workspace.write_file".into()),
-            matcher_kind: HookMatcherKind::Exact,
-            command: fail_cmd,
-            args: fail_args,
-            timeout_ms: 5_000,
-            enabled: true,
-            env: BTreeMap::new(),
-            cwd: None,
-            scope: HookScope::Global,
-            ..Default::default()
-        },
-    )
-    .expect("add fail hook");
+    rt2.window_settings()
+        .upsert_hook(
+            HookScope::Global,
+            HookRule {
+                id: "pre-fail".into(),
+                event: HookEvent::PreToolUse,
+                matcher: Some("workspace.write_file".into()),
+                matcher_kind: HookMatcherKind::Exact,
+                command: fail_cmd,
+                args: fail_args,
+                timeout_ms: 5_000,
+                enabled: true,
+                env: BTreeMap::new(),
+                cwd: None,
+                scope: HookScope::Global,
+                ..Default::default()
+            },
+        )
+        .expect("add fail hook");
     let conversation2 = rt2
         .create_conversation(None, "Hook Error Fail Closed")
         .expect("task2");
@@ -4495,24 +4507,25 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
     assert!(!ws.path().join("out.txt").exists());
 
     // Non-exit-2 hook execution error (e.g. nonexistent hook binary) must fail closed via Err.
-    rt2.upsert_hook(
-        HookScope::Global,
-        HookRule {
-            id: "pre-fail".into(),
-            event: HookEvent::PreToolUse,
-            matcher: Some("workspace.write_file".into()),
-            matcher_kind: HookMatcherKind::Exact,
-            command: "nonexistent_lilia_hook_bin_xyz".into(),
-            args: Vec::new(),
-            timeout_ms: 5_000,
-            enabled: true,
-            env: BTreeMap::new(),
-            cwd: None,
-            scope: HookScope::Global,
-            ..Default::default()
-        },
-    )
-    .expect("replace with broken hook");
+    rt2.window_settings()
+        .upsert_hook(
+            HookScope::Global,
+            HookRule {
+                id: "pre-fail".into(),
+                event: HookEvent::PreToolUse,
+                matcher: Some("workspace.write_file".into()),
+                matcher_kind: HookMatcherKind::Exact,
+                command: "nonexistent_lilia_hook_bin_xyz".into(),
+                args: Vec::new(),
+                timeout_ms: 5_000,
+                enabled: true,
+                env: BTreeMap::new(),
+                cwd: None,
+                scope: HookScope::Global,
+                ..Default::default()
+            },
+        )
+        .expect("replace with broken hook");
     adapter2.responses.lock().unwrap().clear();
     adapter2.responses.lock().unwrap().extend([
         tool_call_result(
@@ -4540,25 +4553,30 @@ fn hook_modified_input_revalidates_rules_and_hook_error_fails_closed() {
     let conversation3 = rt2
         .create_conversation(None, "PermissionRequest Error")
         .expect("task3");
-    assert!(rt2.remove_hook(HookScope::Global, "pre-fail").unwrap());
-    rt2.upsert_hook(
-        HookScope::Global,
-        HookRule {
-            id: "perm-fail".into(),
-            event: HookEvent::PermissionRequest,
-            matcher: Some("workspace.write_file".into()),
-            matcher_kind: HookMatcherKind::Exact,
-            command: "nonexistent_lilia_perm_hook_xyz".into(),
-            args: Vec::new(),
-            timeout_ms: 5_000,
-            enabled: true,
-            env: BTreeMap::new(),
-            cwd: None,
-            scope: HookScope::Global,
-            ..Default::default()
-        },
-    )
-    .expect("add broken PermissionRequest hook");
+    assert!(
+        rt2.window_settings()
+            .remove_hook(HookScope::Global, "pre-fail")
+            .unwrap()
+    );
+    rt2.window_settings()
+        .upsert_hook(
+            HookScope::Global,
+            HookRule {
+                id: "perm-fail".into(),
+                event: HookEvent::PermissionRequest,
+                matcher: Some("workspace.write_file".into()),
+                matcher_kind: HookMatcherKind::Exact,
+                command: "nonexistent_lilia_perm_hook_xyz".into(),
+                args: Vec::new(),
+                timeout_ms: 5_000,
+                enabled: true,
+                env: BTreeMap::new(),
+                cwd: None,
+                scope: HookScope::Global,
+                ..Default::default()
+            },
+        )
+        .expect("add broken PermissionRequest hook");
     adapter2.responses.lock().unwrap().clear();
     adapter2.responses.lock().unwrap().extend([
         tool_call_result(
@@ -5008,6 +5026,7 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
 
     // 1. Empty exit-0 PermissionRequest hook leaves WaitingApproval.
     runtime
+        .window_settings()
         .upsert_hook(
             HookScope::Global,
             HookRule {
@@ -5038,6 +5057,7 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
 
     // 2. `{ "modified_input": ... }` without explicit decision still requires approval, then applies modified_input.
     runtime
+        .window_settings()
         .upsert_hook(
             HookScope::Global,
             HookRule {
@@ -5090,6 +5110,7 @@ fn permission_request_hook_requires_explicit_decision_to_auto_approve() {
 
     // 3. Explicit `{"decision": "allow"}` auto-approves without WaitingApproval.
     runtime
+        .window_settings()
         .upsert_hook(
             HookScope::Global,
             HookRule {

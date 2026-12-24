@@ -443,7 +443,8 @@ fn lifecycle_hooks_real_os_scripts_allow_modify_ask_deny_and_timeout() {
         )
         .expect("upsert slow turn end hook");
 
-    let engine = HookEngine::from_store(&store).expect("load hook engine");
+    let engine =
+        HookEngine::from_store(&store, Some(&allow_all(&store))).expect("load hook engine");
 
     // 1. PreToolUse on workspace.write_file chains modify(Allow) + ask(Ask)
     let write_outcome = engine
@@ -540,7 +541,8 @@ fn lifecycle_hooks_real_os_scripts_allow_modify_ask_deny_and_timeout() {
             },
         )
         .expect("upsert post hook");
-    let engine2 = HookEngine::from_store(&store).expect("reload hook engine");
+    let engine2 =
+        HookEngine::from_store(&store, Some(&allow_all(&store))).expect("reload hook engine");
     let post_out = engine2
         .run_post_tool_use(
             Some("sess-1"),
@@ -1039,7 +1041,8 @@ fn hooks_extended_events_claude_settings_import_dry_run_and_scope_change_work() 
     let merged = store.load_merged().expect("load merged with .claude/settings.json");
     assert_eq!(merged.len(), 7);
 
-    let engine = HookEngine::from_store(&store).expect("engine from store");
+    let engine =
+        HookEngine::from_store(&store, Some(&allow_all(&store))).expect("engine from store");
     assert_eq!(
         engine
             .run_user_prompt_submit(Some("s1"), Some("t1"), "hi")
@@ -1519,4 +1522,17 @@ fn hooks_dry_run_event_check_local_settings_ids_regex_and_decision_explicit_work
     assert!(explicit_out.decision_explicit);
     assert!(explicit_out.hook_results[0].decision_explicit);
     assert_eq!(explicit_out.reason.as_deref(), Some("blocked by policy"));
+}
+
+/// Lets everything that the project of `store` configures run.
+fn allow_all(store: &HookConfigStore) -> lilia_storage::ProjectConsent {
+    let hooks = store.project_config_path().unwrap();
+    let project = hooks.parent().unwrap().parent().unwrap();
+    let home = store.global_config_path();
+    let home = home.parent().unwrap().parent().unwrap();
+    let consent = lilia_storage::ProjectConsent::new(home, project);
+    consent
+        .record(&store.project_commands().unwrap(), true)
+        .unwrap();
+    consent
 }

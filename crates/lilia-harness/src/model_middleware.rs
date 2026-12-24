@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::UNIX_EPOCH;
 
 use lilia_plugin_browser::BrowserSessionManager;
@@ -33,6 +33,7 @@ use crate::engine::{
     ConversationLiveStreamHub, ConversationModelSettingsRegistry, StepContextAnchor,
     main_session_of, opencode_session_header_value, resolve_limits_and_protocol_from_maps,
 };
+use crate::mcp_directories::McpDirectories;
 use crate::pricing::{
     estimate_usage_cost_usd_for_protocol, input_tokens_exclude_cache_for_protocol,
     model_accepts_images,
@@ -377,6 +378,8 @@ pub(crate) struct AdapterMiddlewareContext {
     pub(crate) cost_ledger: Arc<CostLedger>,
     pub(crate) answering_models: Arc<AnsweringModels>,
     pub(crate) tool_media: Arc<ToolMediaSources>,
+    /// The callback of the servers keeps the adapters alive, so this must not keep the servers.
+    mcp: Weak<McpDirectories>,
     routes: Arc<RwLock<ProviderRoutes>>,
 }
 
@@ -393,6 +396,7 @@ impl AdapterMiddlewareContext {
         subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
         stream_hub: Arc<ConversationLiveStreamHub>,
         tool_media: ToolMediaSources,
+        mcp: Arc<McpDirectories>,
     ) -> Self {
         Self {
             pending_denials,
@@ -407,6 +411,7 @@ impl AdapterMiddlewareContext {
             cost_ledger: Arc::default(),
             answering_models: Arc::default(),
             tool_media: Arc::new(tool_media),
+            mcp: Arc::downgrade(&mcp),
             routes: Arc::default(),
         }
     }
@@ -694,6 +699,9 @@ impl AdapterMiddlewareContext {
         sink: Option<ModelStreamSink>,
     ) -> Result<ModelGenerateResult, ProtocolError> {
         let conversation_id = self.conversation_for_session(request.request.session_id.as_deref());
+        if let Some(mcp) = self.mcp.upgrade() {
+            mcp.scope_tools(request.request.session_id.as_deref(), &mut request.tools);
+        }
         let mut tried = Vec::new();
         loop {
             self.check_cost_limit(conversation_id.as_deref())?;

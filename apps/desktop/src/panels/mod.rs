@@ -3,6 +3,7 @@ pub mod conversation;
 pub mod diff_view;
 pub mod files_view;
 pub mod left_rail;
+pub(crate) mod project_command;
 pub mod project_page;
 pub mod right_rail;
 pub mod settings;

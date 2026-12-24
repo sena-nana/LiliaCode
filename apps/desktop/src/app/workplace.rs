@@ -20,7 +20,7 @@ use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use super::{DesktopError, LiliaDesktopApp};
 use crate::messages::{
     CodingMsg, DesktopMessage, MergeDone, ParallelChoice, PendingConfirmAction, RemovedWorktree,
-    ShellMsg, WorkplaceMsg, WorktreeEnd, WorktreeLeft,
+    ShellMsg, WorkplaceMsg, WorktreeEnd, WorktreeLeft, reply,
 };
 use crate::store::{
     ChangeView, ComposerStoreStoreFields, ConversationStoreStoreFields, GitStoreStoreFields,
@@ -431,7 +431,7 @@ impl LiliaDesktopApp {
             if *id != window_id
                 && let Some(context) = &session.program_context
             {
-                context.dispatch(message());
+                reply(context, message());
             }
         }
     }

@@ -46,6 +46,7 @@ use crate::engine::{
     resolve_conversation_id_for_session,
 };
 use crate::extension_sources::ExtensionSources;
+use crate::mcp_directories::{McpDirectories, McpUser};
 use crate::permission_mode::{
     LiliaPermissionMode, PermissionModeRegistry, extract_command_and_paths_from_args,
     is_safe_bypass_command, runs_shell_command,
@@ -846,6 +847,7 @@ pub struct SubagentManager {
     workspace_root: Option<PathBuf>,
     workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
     session_workspace_overrides: SessionWorkspaceOverrides,
+    mcp: Option<Arc<McpDirectories>>,
     worktree_git_lock: Arc<Mutex<()>>,
     product_store: Option<Arc<SqliteProductStore>>,
     conversation_overrides: Option<Arc<ConversationModelSettingsRegistry>>,
@@ -994,6 +996,7 @@ impl SubagentManager {
             workspace_root: None,
             workspace_resolver: None,
             session_workspace_overrides: SessionWorkspaceOverrides::new(),
+            mcp: None,
             worktree_git_lock: Arc::new(Mutex::new(())),
             product_store: None,
             conversation_overrides: None,
@@ -1166,6 +1169,11 @@ impl SubagentManager {
         self.workspace_root = workspace_root;
         self.workspace_resolver = workspace_resolver;
         self.session_workspace_overrides = session_workspace_overrides;
+        self
+    }
+
+    pub(crate) fn with_mcp(mut self, mcp: Arc<McpDirectories>) -> Self {
+        self.mcp = Some(mcp);
         self
     }
 
@@ -2307,19 +2315,6 @@ impl SubagentManager {
             parent_permission_mode
         };
 
-        let child_tools = LiliaContextPrefixOrder::order_tool_descriptors(
-            &self
-                .tools
-                .list(AgentToolListRequest {
-                    profile_id: Some(child_profile.profile_id.clone()),
-                })
-                .tools,
-        );
-        let child_tool_map: BTreeMap<String, AgentToolDescriptor> = child_tools
-            .iter()
-            .map(|d| (d.name.clone(), d.clone()))
-            .collect();
-
         let parent_conversation_id = resolve_conversation_id_for_session(
             self.product_store.as_deref(),
             Some(&self.parent_sessions),
@@ -2448,7 +2443,7 @@ impl SubagentManager {
                 let ws = self
                     .resolve_parent_workspace_sandbox(parent_session_id)
                     .map(|s| s.root().to_path_buf());
-                match sources.hook_engine(ws) {
+                match sources.hook_engine(ws, Some(parent_session_id)) {
                     Ok(engine) => Some(engine),
                     Err(err) => {
                         if let Some(mut guard) = worktree_guard.take() {
@@ -2549,6 +2544,23 @@ impl SubagentManager {
 
         child_system_instructions.extend(self.parent_prefix_provider_injections(parent_session_id));
 
+        let mcp_servers = self
+            .mcp
+            .as_ref()
+            .map(|mcp| ChildMcpServers::start(mcp, &child_session_id));
+        let child_tools = LiliaContextPrefixOrder::order_tool_descriptors(
+            &self
+                .tools
+                .list(AgentToolListRequest {
+                    profile_id: Some(child_profile.profile_id.clone()),
+                })
+                .tools,
+        );
+        let child_tool_map: BTreeMap<String, AgentToolDescriptor> = child_tools
+            .iter()
+            .map(|d| (d.name.clone(), d.clone()))
+            .collect();
+
         let (status, summary, mut output) = self.execute_child_loop(ChildLoopParams {
             subagent_id: &subagent_id,
             child_session_id: &child_session_id,
@@ -2573,6 +2585,12 @@ impl SubagentManager {
             cancel_flag: &cancel_flag,
             cancel_notify: &cancel_notify,
         });
+
+        drop(mcp_servers);
+        if let (Some(mcp), Some(guard)) = (&self.mcp, &worktree_guard) {
+            // Windows does not remove a directory that processes work in.
+            drop(mcp.clear_for_removal(&guard.worktree_path));
+        }
 
         let already_cancelled = cancel_flag.load(Ordering::SeqCst);
         let final_status = if already_cancelled {
@@ -3986,6 +4004,30 @@ fn subagent_tool_auto_approved(
         return true;
     }
     descriptor.side_effect == ToolSideEffect::WorkspaceWrite
+}
+
+/// The MCP servers a child uses, in its worktree or the directory of its parent.
+struct ChildMcpServers<'a> {
+    mcp: &'a McpDirectories,
+    user: McpUser,
+}
+
+impl<'a> ChildMcpServers<'a> {
+    fn start(mcp: &'a McpDirectories, child_session_id: &str) -> Self {
+        let user = McpUser::Work(child_session_id.to_owned());
+        mcp.start(
+            user.clone(),
+            mcp.place_of_session(child_session_id),
+            &|| false,
+        );
+        Self { mcp, user }
+    }
+}
+
+impl Drop for ChildMcpServers<'_> {
+    fn drop(&mut self) {
+        self.mcp.leave(&self.user, || false);
+    }
 }
 
 struct WorktreeIsolationGuard {

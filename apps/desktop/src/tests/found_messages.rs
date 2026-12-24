@@ -20,11 +20,11 @@ use super::desk::{Desk, open_app, snapshot};
 use super::project_page::run;
 use super::snapshots::{Host, host_of};
 use super::support::{ScriptedAdapter, text};
-use crate::messages::{ConversationMsg, DesktopMessage, ProjectPageMsg, ShellMsg};
+use crate::messages::{ConversationMsg, DesktopMessage, ProjectPageMsg, SettingsMsg, ShellMsg};
 use crate::store::{
     AwaitedMessage, ConversationRow, ConversationStoreStoreFields, MessageHits,
-    ProjectPageStoreStoreFields, ShellStoreStoreFields, SidebarMenuKind, TimelineStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, edit_draft,
+    ProjectPageStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields, SidebarMenuKind,
+    TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, edit_draft,
 };
 use crate::target_ids;
 
@@ -593,6 +593,47 @@ fn a_message_of_a_deleted_conversation_is_not_awaited() {
     let timeline = running.store(WindowId::PRIMARY).conversation().timeline();
     assert!(timeline.awaited_message().get_untracked().is_none());
     assert_eq!(running.active(), ids[1]);
+}
+
+#[test]
+fn what_a_second_window_opens_stays_in_it() {
+    let (mut running, ids) = Running::open(&[("统一写入入口", &[(QUESTION, REPLY)])]);
+    let main = WindowId::PRIMARY;
+    let directory = tempfile::tempdir().unwrap();
+    let servers = r#"{ "mcpServers": { "tools": { "command": "true" } } }"#;
+    std::fs::write(directory.path().join(".mcp.json"), servers).unwrap();
+    let theirs = {
+        let harness = running.host.program().state.inner.harness_arc();
+        let harness = harness.read().unwrap();
+        let path = directory.path().display().to_string();
+        let project = harness.create_project("另一个项目", Some(&path)).unwrap();
+        let made = harness
+            .create_conversation(Some(&project.id), "命名约定")
+            .unwrap();
+        made.id.as_str().to_owned()
+    };
+    let other = running.open_window(&ids[0]);
+    running.send(other, ShellMsg::SelectConversation(theirs.clone()));
+    running.turn_until("the second window shows it", |running| {
+        let shell = running.store(other).shell();
+        shell.active_conversation_id().get_untracked() == theirs
+    });
+    running.send(other, SettingsMsg::RefreshRuntime);
+    let asks = |running: &Running, window| {
+        let asked = running.store(window).shell().project_commands();
+        asked.with(Option::is_some)
+    };
+    let lists_it = |running: &Running, window| {
+        let servers = running.store(window).settings().mcp_servers();
+        servers.with(|rows| rows.iter().any(|row| row.name == "tools"))
+    };
+    running.turn_until("the second window lists the server", |running| {
+        lists_it(running, other)
+    });
+    assert!(asks(&running, other));
+    running.turn_for(Duration::from_millis(500));
+    assert_eq!(running.active(), ids[0]);
+    assert!(!asks(&running, main) && !lists_it(&running, main));
 }
 
 #[test]

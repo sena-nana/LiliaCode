@@ -255,6 +255,7 @@ fn editing_an_http_hook_keeps_its_headers() {
     bench
         .app
         .harness()
+        .window_settings()
         .upsert_hook(
             HookScope::Global,
             HookRule {
@@ -286,6 +287,7 @@ fn editing_an_http_hook_keeps_its_headers() {
     let rule = bench
         .app
         .harness()
+        .window_settings()
         .list_hooks()
         .expect("hooks")
         .into_iter()

@@ -15,6 +15,7 @@ Checked items are currently usable as user-facing features. Unchecked items stil
 - [x] Non-interruptive interaction: permission requests, agent questions, and plan confirmations move into a pending area.
 - [x] Guidance queue: priority actions for user messages and plugin behavior.
 - [x] MCP / shared services: MCP, Git, code index, LSP, and Memory via AgentKit plugins and shared services.
+- [x] Consent for project commands: MCP servers and hooks that come with a project run only after you allow them, and new or changed ones ask again. After "暂不运行" (not now) they can be enabled in the settings.
 - [x] Unified interaction protocol: plan confirmation, tool consent, and agent questions use Lilia-neutral interactions.
 - [x] Unified Lilia protocol: UI exposes Lilia workflows and runtime commands only; Mutsuki implements them.
 - [ ] Built-in workflow types: `ChatWorkflow` is defined in the contracts; the desktop app has no picker yet.

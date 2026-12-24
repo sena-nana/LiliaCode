@@ -853,7 +853,7 @@ impl LiliaDesktopApp {
         let expanded_prompt =
             expand_prompt_mentions_with_mcp(&prompt, workspace_root.as_deref(), |server, uri| {
                 guard
-                    .read_mcp_resource(server, uri)
+                    .read_mcp_resource(&parsed_conversation, server, uri)
                     .map(|val| format_mcp_resource_value(&val))
                     .map_err(|e| e.to_string())
             });
@@ -1303,7 +1303,7 @@ impl LiliaDesktopApp {
                     &trimmed_raw,
                     workspace_root.as_deref(),
                     |server, uri| {
-                        exec.read_mcp_resource(server, uri)
+                        exec.read_mcp_resource(tid, server, uri)
                             .map(|val| format_mcp_resource_value(&val))
                             .map_err(|e| e.to_string())
                     },
@@ -1375,7 +1375,7 @@ impl LiliaDesktopApp {
                         prepared.directory.as_deref(),
                         |server, uri| {
                             guard
-                                .read_mcp_resource(server, uri)
+                                .read_mcp_resource(&parsed_conversation, server, uri)
                                 .map(|val| format_mcp_resource_value(&val))
                                 .map_err(|e| e.to_string())
                         },

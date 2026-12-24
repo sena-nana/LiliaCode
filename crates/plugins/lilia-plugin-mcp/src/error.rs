@@ -10,6 +10,20 @@ pub enum McpError {
     ServerNotFound(String),
     #[error("MCP server `{0}` is disabled")]
     ServerDisabled(String),
+    #[error("还没有允许运行 MCP 服务 `{0}` 的启动命令，点击“连接”后才会启动")]
+    ServerNotAccepted(String),
+    #[error("MCP 服务 `{0}` 的配置刚刚有改动，请核对后再试")]
+    ServerChanged(String),
+    #[error("没有找到 MCP 服务 `{0}` 的登录信息，请在设置中重新登录或填写")]
+    SignInMissing(String),
+    #[error("登录信息已失效，请在设置中重新登录")]
+    SignInExpired,
+    #[error("登录服务暂时不可用，请稍后再试")]
+    SignInUnavailable,
+    #[error("{what}现在位于 {address}，请在设置中改用这个地址")]
+    Moved { what: &'static str, address: String },
+    #[error("服务要求把消息发送到另一个地址 {0}，已停止连接")]
+    EndpointElsewhere(String),
     #[error("MCP server `{0}` is not connected")]
     ServerNotConnected(String),
     #[error("MCP HTTP session expired (status {status}): {message}")]
@@ -42,6 +56,13 @@ impl McpError {
             Self::InvalidConfig(_) => "mcp.invalid_config",
             Self::ServerNotFound(_) => "mcp.server_not_found",
             Self::ServerDisabled(_) => "mcp.server_disabled",
+            Self::ServerNotAccepted(_) => "mcp.server_not_accepted",
+            Self::ServerChanged(_) => "mcp.server_changed",
+            Self::SignInMissing(_) => "mcp.sign_in_missing",
+            Self::SignInExpired => "mcp.sign_in_expired",
+            Self::SignInUnavailable => "mcp.sign_in_unavailable",
+            Self::Moved { .. } => "mcp.moved",
+            Self::EndpointElsewhere(_) => "mcp.endpoint_elsewhere",
             Self::ServerNotConnected(_) => "mcp.server_not_connected",
             Self::SessionExpired { .. } => "mcp.session_expired",
             Self::Transport(_) => "mcp.transport_error",

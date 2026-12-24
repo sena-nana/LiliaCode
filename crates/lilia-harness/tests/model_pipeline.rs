@@ -651,6 +651,7 @@ fn stop_hook_feedback_continues_a_turn_resumed_from_approval() {
     }))
     .expect("rule");
     runtime
+        .window_settings()
         .upsert_hook(HookScope::Global, rule)
         .expect("save hook");
 

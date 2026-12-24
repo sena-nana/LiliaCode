@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use lilia_storage::LiliaDataPaths;
+use lilia_storage::{
+    LiliaDataPaths, ProjectCommand, ProjectCommandDetail, ProjectCommandKind, ProjectConsent, Runs,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -316,6 +318,78 @@ impl From<HookRule> for HookRuleWire {
 }
 
 impl HookRule {
+    /// What the user is asked about before a hook of a project runs.
+    pub fn project_command(&self) -> Option<ProjectCommand> {
+        if self.scope == HookScope::Global {
+            return None;
+        }
+        let (kind, runs) = match &self.handler {
+            HookHandler::Command => (
+                json!("command"),
+                Runs::Program {
+                    directory: self.cwd.as_deref(),
+                    env: &self.env,
+                    program: &self.command,
+                    args: &self.args,
+                },
+            ),
+            HookHandler::Http {
+                url,
+                headers,
+                allowed_env_vars,
+            } => (
+                json!({ "headers": headers, "allowed_env_vars": allowed_env_vars }),
+                Runs::Address {
+                    url,
+                    headers: headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str()))
+                        .collect(),
+                    sign_in: None,
+                },
+            ),
+            HookHandler::Prompt { prompt, model } => {
+                (json!({ "model": model }), Runs::Prompt(prompt))
+            }
+        };
+        let definition = json!({
+            "id": self.id,
+            "event": self.event,
+            "matcher": self.matcher,
+            "matcher_kind": self.matcher_kind,
+            "handler": kind,
+            "command": self.command,
+            "args": self.args,
+            "env": self.env,
+            "cwd": self.cwd,
+        });
+        let mut command =
+            ProjectCommand::new(ProjectCommandKind::Hook, &self.id, &runs, &definition);
+        command.event = self.event.as_str().to_owned();
+        command.matcher.clone_from(&self.matcher);
+        if self.matcher.is_some() {
+            command.details.extend(match self.matcher_kind {
+                HookMatcherKind::Exact => Some(ProjectCommandDetail::Matching("exact")),
+                HookMatcherKind::Glob => None,
+                HookMatcherKind::Regex => Some(ProjectCommandDetail::Matching("regex")),
+            });
+        }
+        match &self.handler {
+            HookHandler::Http {
+                allowed_env_vars, ..
+            } if !allowed_env_vars.is_empty() => command
+                .details
+                .push(ProjectCommandDetail::Variables(allowed_env_vars.clone())),
+            HookHandler::Prompt {
+                model: Some(model), ..
+            } => command
+                .details
+                .push(ProjectCommandDetail::Model(model.clone())),
+            _ => {}
+        }
+        Some(command)
+    }
+
     pub fn normalized(mut self) -> Result<Self, ExtensionsError> {
         self.id = self.id.trim().to_owned();
         if self.id.is_empty() {
@@ -550,9 +624,41 @@ impl HookConfigStore {
 
     /// Merges global and project hooks; project hooks with the same `id` override global hooks.
     pub fn load_merged(&self) -> Result<Vec<HookRule>, ExtensionsError> {
+        self.merge(|_| true)
+    }
+
+    /// Like [`Self::load_merged`], but a project hook that `consent` does not allow neither counts
+    /// nor overrides anything.
+    pub fn load_allowed(
+        &self,
+        consent: Option<&ProjectConsent>,
+    ) -> Result<Vec<HookRule>, ExtensionsError> {
+        self.merge(|rule| {
+            rule.project_command()
+                .is_some_and(|command| consent.is_some_and(|consent| consent.allows(&command)))
+        })
+    }
+
+    /// The enabled project hooks that need consent.
+    pub fn project_commands(&self) -> Result<Vec<ProjectCommand>, ExtensionsError> {
+        if self.workspace_root.is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .load_scope(HookScope::Project)?
+            .iter()
+            .filter(|rule| rule.enabled)
+            .filter_map(HookRule::project_command)
+            .collect())
+    }
+
+    fn merge(&self, wanted: impl Fn(&HookRule) -> bool) -> Result<Vec<HookRule>, ExtensionsError> {
         let mut merged = self.load_scope(HookScope::Global)?;
         if self.project_config_path().is_some() {
             for project_rule in self.load_scope(HookScope::Project)? {
+                if !wanted(&project_rule) {
+                    continue;
+                }
                 if let Some(existing) = merged.iter_mut().find(|r| r.id == project_rule.id) {
                     *existing = project_rule;
                 } else {
@@ -676,6 +782,10 @@ impl HookConfigStore {
         let path = self.path_for_scope(scope)?;
         let mut file = read_hooks_file(&path)?;
         if let Some(target) = file.hooks.iter_mut().find(|r| r.id == key) {
+            if target.enabled == enabled {
+                target.scope = scope;
+                return target.clone().normalized();
+            }
             target.enabled = enabled;
             target.scope = scope;
             let updated = target.clone().normalized()?;
@@ -688,6 +798,7 @@ impl HookConfigStore {
             .rfind(|r| r.id == key)
             && !file.removed_external_ids.iter().any(|r| r == key)
         {
+            let was_enabled = !file.disabled_external_ids.iter().any(|r| r == key);
             file.disabled_external_ids.retain(|r| r != key);
             if !enabled {
                 file.disabled_external_ids.push(key.to_owned());
@@ -695,7 +806,9 @@ impl HookConfigStore {
             ext_rule.enabled = enabled;
             ext_rule.scope = scope;
             let updated = ext_rule.normalized()?;
-            write_hooks_file(&path, &file)?;
+            if was_enabled != enabled {
+                write_hooks_file(&path, &file)?;
+            }
             return Ok(updated);
         }
         Err(ExtensionsError::InvalidHookConfig(format!(
@@ -1189,8 +1302,12 @@ impl std::fmt::Debug for HookEngine {
 }
 
 impl HookEngine {
-    pub fn from_store(store: &HookConfigStore) -> Result<Self, ExtensionsError> {
-        let rules = store.load_merged()?;
+    /// Without `consent` no project hook runs.
+    pub fn from_store(
+        store: &HookConfigStore,
+        consent: Option<&ProjectConsent>,
+    ) -> Result<Self, ExtensionsError> {
+        let rules = store.load_allowed(consent)?;
         Ok(Self {
             rules,
             workspace_root: store.workspace_root.clone(),

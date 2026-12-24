@@ -4473,6 +4473,7 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
         .settings
         .mcp_servers
         .push(crate::store::McpServerRow {
+            shown: None,
             name: String::from("filesystem"),
             scope: String::from("global"),
             transport: String::from("stdio"),
@@ -4484,16 +4485,19 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
             requires_approval: false,
             has_auth_token: false,
             connected: true,
+            allowed: true,
             tool_names: vec![String::from("read_file")],
             last_error: String::new(),
         });
     initial.settings.hook_rules.push(crate::store::HookRuleRow {
+        shown: None,
         id: String::from("guard-push"),
         scope: String::from("project"),
         event: String::from("PreToolUse"),
         matcher: String::from("terminal.*"),
         command: String::from("python"),
         args_text: String::from("guard.py"),
+        allowed: true,
         enabled: true,
     });
 
@@ -10345,6 +10349,7 @@ fn wave2_git_conflicts_amend_tracking_stash_and_subagent_diff_view() {
             status: String::from("UU"),
         }],
         is_git_repo: true,
+        has_commits: true,
     };
     let (entries, truncated) = git_detailed_status_entries_from_snapshot_with_truncated(&detailed);
     assert!(!truncated);
@@ -10944,6 +10949,7 @@ fn p1_1_mcp_edit_preserves_existing_dot_mcp_json_source_path() {
     );
     let configs = app
         .harness_read()
+        .window_settings()
         .list_mcp_server_configs()
         .expect("list mcp configs");
     let cfg = configs
@@ -11760,13 +11766,14 @@ fn sidebar_wiring_persists_dock_height_marks_mcp_attention_and_renders_readonly_
         .settings()
         .mcp_elicitations()
         .set(vec![crate::store::McpElicitationRow {
+            directory: None,
             key: String::from("mcp-1"),
             server_name: String::from("demo"),
             request_id_json: String::from("1"),
             message: String::from("Confirm"),
             schema_preview: String::from("{}"),
             fields: Vec::new(),
-            target_conversation_id: conversation.id.as_str().to_owned(),
+            conversations: vec![conversation.id.as_str().to_owned()],
             received_at_ms: 1,
         }]);
     document.context_mut().flush_reactive().expect("flush");

@@ -1138,7 +1138,10 @@ impl HarnessRemoteCommandHandler {
             RemoteError::invalid_request(format!("unknown harness mode `{mode_str}`"))
         })?;
         let spec = load_profile_spec(&self.paths, mode).map_err(harness_to_remote_error)?;
-        let mcp_tools: Vec<String> = lilia_plugin_mcp::tool_descriptors(&self.engine.mcp_manager())
+        let mcp_tools: Vec<String> = self
+            .engine
+            .mcp()
+            .tool_descriptors()
             .into_iter()
             .map(|d| d.name)
             .collect();

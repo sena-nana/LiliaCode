@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use lilia_contracts::ConversationWorkspace;
 use lilia_harness::{
     ConversationId, ConversationRunState, GitConflictSide, GitDiffResult, HarnessError,
-    LiliaHarnessRuntime, Project, ShownHunk, SubagentNode, WorkspaceRef, WorkspaceSandbox,
-    WorkspaceSearchOptions, is_private_file,
+    LiliaHarnessRuntime, Project, ShownHunk, SubagentNode, WindowWorkspace, WorkspaceRef,
+    WorkspaceSandbox, WorkspaceSearchOptions, is_private_file,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -1938,13 +1938,18 @@ impl LiliaDesktopApp {
         workspace_root(&self.harness_read(), &active_workspace_id(store))
     }
 
-    /// The directory of the active project, which its settings and MCP servers belong to.
-    pub(in crate::app) fn active_project_root(
+    /// The directory of the active project, which its settings belong to, and the one the window
+    /// shows, which its MCP servers belong to.
+    pub(in crate::app) fn window_workspace(
         &self,
         store: Store<WorkbenchStore>,
-    ) -> Result<Option<PathBuf>, DesktopError> {
+    ) -> Result<WindowWorkspace, DesktopError> {
         let project = store.shell().active_project_id().get_untracked();
-        workspace_root(&self.harness_read(), &project)
+        Ok(WindowWorkspace {
+            window: store.shell().window().get_untracked(),
+            project: workspace_root(&self.harness_read(), &project)?,
+            directory: self.active_workspace_root(store)?,
+        })
     }
 
     pub(in crate::app) fn sync_subagents_live_state_from_store(

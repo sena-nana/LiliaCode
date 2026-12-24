@@ -33,18 +33,13 @@ use lilia_plugin_creator::{
     validate_user_plugin_with_options as creator_validate_user_plugin_with_options,
 };
 use lilia_plugin_extensions::{
-    HookConfigStore, HookDryRunResult, HookEngine, HookPayload, HookRule, HookScope,
-    SkillDescriptor, SkillDiscoveryReport, SkillRegistry, SkillsConfig, SlashSkillInvocation,
-    create_global_skill as write_global_skill, delete_global_skill as remove_global_skill,
+    HookRule, HookScope, SkillDescriptor, SkillDiscoveryReport, SkillRegistry, SkillsConfig,
+    SlashSkillInvocation, create_global_skill as write_global_skill,
+    delete_global_skill as remove_global_skill,
     import_claude_settings_hooks as parse_claude_settings_hooks,
     is_skill_enabled as check_skill_enabled, set_skill_enabled as write_skill_enabled,
-    test_hook_dry_run_with_evaluator as run_hook_dry_run,
 };
-use lilia_plugin_mcp::{
-    KeyringCredentialResolver, McpConfigScope, McpElicitationRequest, McpError, McpManager,
-    McpOAuthConfig, McpOAuthTokenSet, McpServerConfig, McpServerStatus, McpTransportConfig,
-    delete_server_auth_token, has_server_auth_token, run_oauth_pkce_login, store_server_auth_token,
-};
+use lilia_plugin_mcp::{McpElicitationRequest, McpError};
 use lilia_plugin_remote::{
     ActivePairingView, PairDeviceInput, PairedDeviceSummary, RemoteBridgeHandle,
     RemoteCommandHandler, RemoteControlManager, RemoteControlStatus, RemoteDispatchEnvelope,
@@ -60,9 +55,9 @@ use lilia_plugin_workspace::{WorkspaceError, WorkspaceResolver, WorkspaceSandbox
 use lilia_product::ProductService;
 use lilia_storage::{
     DbError, HomeWriter, HomeWriterError, LegacyImportPreview, LegacyImportReport, LiliaDataPaths,
-    MigrationRunRecord, SqliteProductStore, WriterRole, ensure_product_schema_supported,
-    execute_legacy_import as run_legacy_import, list_migration_runs as query_migration_runs,
-    preview_legacy_import as inspect_legacy_import,
+    MigrationRunRecord, ProjectCommand, ProjectConsent, SqliteProductStore, WriterRole,
+    ensure_product_schema_supported, execute_legacy_import as run_legacy_import,
+    list_migration_runs as query_migration_runs, preview_legacy_import as inspect_legacy_import,
 };
 use mutsuki_agent_contracts::{
     AgentContentPart, AgentMessage, AgentPermissionMode, AgentRole, AgentRunResult, AgentRunStatus,
@@ -90,6 +85,7 @@ use crate::conversation_bridge::{
 use crate::conversation_workspace::{
     PreparedWorkspace, WorkspaceRef, has_worktree, load_workspace, open_worktree, prepare_workspace,
 };
+use crate::directory_settings::DirectorySettings;
 use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
 use crate::editor_context::EditorContext;
 use crate::engine::{
@@ -97,6 +93,7 @@ use crate::engine::{
     LiliaAgentEngine, LiliaAgentEngineConfig, LiliaProviderConfig, ReasoningEffort,
     SessionStreamHandle, TerminalStreamSubscription,
 };
+use crate::mcp_directories::WindowWorkspace;
 use crate::memory_service::{MemoryRecord, MemoryScope, MemoryService, SaveMemoryInput};
 use crate::mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
 use crate::permission_mode::{LiliaPermissionMode, PermissionRule};
@@ -106,6 +103,7 @@ use crate::profile_store::{
     load_custom_profile as read_custom_profile, load_profile_spec,
     save_custom_profile as write_custom_profile, save_profile_spec,
 };
+use crate::project_commands::{self, ProjectCommandRequest};
 use crate::prompt_engine::PromptAssemblyInspection;
 use crate::provider_config::{
     DetectedEnvProvider, DiscoveredProviderModel, LiliaProviderPreset, LiliaProviderProfile,
@@ -219,7 +217,6 @@ pub struct LiliaHarnessOptions {
     pub browser_backend: Option<Arc<dyn BrowserBackend>>,
     pub browser_user_data_dir: Option<PathBuf>,
     pub web_plugin_config: Option<WebPluginConfig>,
-    pub mcp_manager: Option<Arc<McpManager>>,
     pub terminal_stream_listener: Option<TerminalStreamListener>,
     /// Used in place of the `gh` that is installed.
     pub github_cli: Option<PathBuf>,
@@ -235,7 +232,6 @@ impl Default for LiliaHarnessOptions {
             browser_backend: None,
             browser_user_data_dir: None,
             web_plugin_config: None,
-            mcp_manager: None,
             terminal_stream_listener: None,
             github_cli: None,
         }
@@ -522,7 +518,6 @@ impl LiliaHarnessRuntime {
         engine_cfg.browser_user_data_dir = options.browser_user_data_dir;
         engine_cfg.browser_backend = options.browser_backend;
         engine_cfg.web_plugin_config = options.web_plugin_config;
-        engine_cfg.mcp_manager = options.mcp_manager;
         engine_cfg.product_store = Some(Arc::clone(&product_store));
         engine_cfg.product_service = Some(Arc::clone(&product_service));
         engine_cfg.memory_service = Some(Arc::clone(&memory_service));
@@ -581,7 +576,10 @@ impl LiliaHarnessRuntime {
             conversation_recovery_diagnostics: Vec::new(),
             github_cli: options.github_cli,
         };
-        let _ = runtime.engine.mcp_manager().connect_all_enabled();
+        // A host without a fixed directory names one later.
+        if runtime.active_workspace_dir().is_some() {
+            runtime.reconcile_workspace_servers();
+        }
         let mut boot_diagnostics = Vec::new();
         match creator_list_user_plugins(&runtime.plugins_dir()) {
             Ok(installed_plugins) => {
@@ -772,29 +770,38 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn set_active_workspace_root(&self, path: Option<PathBuf>) {
-        self.switch_active_workspace_root(path);
-        self.reconcile_workspace_servers();
+        self.set_window_workspace(WindowWorkspace {
+            window: 0,
+            project: path.clone(),
+            directory: path,
+        });
     }
 
-    /// Records the active workspace root without touching MCP connections; returns whether it changed.
-    pub fn switch_active_workspace_root(&self, path: Option<PathBuf>) -> bool {
-        match self.active_workspace_fallback.lock() {
-            Ok(guard) if *guard == path => false,
-            Ok(mut guard) => {
-                *guard = path;
-                true
-            }
-            Err(_) => true,
+    pub fn set_window_workspace(&self, workspace: WindowWorkspace) {
+        self.switch_window_workspace(workspace.clone());
+        self.engine.reconcile_servers(&workspace);
+    }
+
+    /// Records what a window shows, which makes it the one whose settings and MCP servers are
+    /// managed; returns whether [`LiliaAgentEngine::reconcile_servers`] is due.
+    pub fn switch_window_workspace(&self, workspace: WindowWorkspace) -> bool {
+        let changed = self.engine.mcp().show(&workspace);
+        if let Ok(mut root) = self.active_workspace_fallback.lock() {
+            *root = workspace.project;
         }
+        changed
     }
 
-    /// Reconciles MCP connections and profile tool lists with the current workspace root.
+    /// Ends the MCP servers only this window used.
+    pub fn close_window_workspace(&self, window: u64) {
+        self.engine.mcp().close_window(window);
+    }
+
+    /// Brings the MCP servers of the window used last in line with their configuration.
     pub fn reconcile_workspace_servers(&self) {
-        let _ = self
-            .engine
-            .mcp_manager()
-            .sync_workspace_servers(self.active_workspace_dir());
-        let _ = self.sync_mcp_tools_into_profiles();
+        let workspace = self.engine.mcp().current_window();
+        self.engine.mcp().show(&workspace);
+        self.engine.reconcile_servers(&workspace);
     }
 
     pub fn register_session_workspace_override(
@@ -853,7 +860,7 @@ impl LiliaHarnessRuntime {
         self.github_cli.clone()
     }
 
-    pub(crate) fn shared_engine(&self) -> Arc<LiliaAgentEngine> {
+    pub fn shared_engine(&self) -> Arc<LiliaAgentEngine> {
         Arc::clone(&self.engine)
     }
 
@@ -1035,7 +1042,7 @@ impl LiliaHarnessRuntime {
         Ok(spec)
     }
 
-    fn sync_mcp_tools_into_profiles(&self) -> Result<Vec<String>, HarnessError> {
+    pub(crate) fn sync_mcp_tools_into_profiles(&self) -> Result<Vec<String>, HarnessError> {
         let mcp_tools = self.engine.register_mcp_tool_descriptors()?;
         let user_plugin_tools = self.engine.loaded_user_plugin_tool_names();
         for spec in load_all_profile_specs(&self.paths)? {
@@ -1065,219 +1072,49 @@ impl LiliaHarnessRuntime {
 
     // --- MCP Servers ---
 
-    pub fn mcp_manager(&self) -> Arc<McpManager> {
-        self.engine.mcp_manager()
+    /// The MCP servers and hooks of what a window shows, to look at or change them.
+    pub fn settings_of(&self, workspace: &WindowWorkspace) -> DirectorySettings<'_> {
+        DirectorySettings::new(self, workspace)
     }
 
-    pub fn list_mcp_servers(&self) -> Result<Vec<McpServerStatus>, HarnessError> {
-        Ok(self.engine.mcp_manager().list_servers()?)
+    /// Those of the window used last.
+    pub fn window_settings(&self) -> DirectorySettings<'_> {
+        self.settings_of(&self.engine.mcp().current_window())
     }
 
-    pub fn list_mcp_server_configs(&self) -> Result<Vec<McpServerConfig>, HarnessError> {
-        Ok(self.engine.mcp_manager().load_configured_servers()?)
-    }
-
-    pub fn has_mcp_auth_token(&self, credential_key: &str) -> bool {
-        let trimmed = credential_key.trim();
-        !trimmed.is_empty() && has_server_auth_token(trimmed)
-    }
-
-    pub fn upsert_mcp_server(
-        &self,
-        scope: McpConfigScope,
-        server: McpServerConfig,
-    ) -> Result<Vec<McpServerConfig>, HarnessError> {
-        let updated = self.engine.mcp_manager().upsert_server(scope, server)?;
-        let _ = self.sync_mcp_tools_into_profiles()?;
-        Ok(updated)
-    }
-
-    /// Stores optional HTTP auth token in OS keyring, persists MCP server config,
-    /// best-effort connects when `cfg.enabled` is true, and syncs discovered tools into profiles.
-    pub fn upsert_mcp_server_with_auth(
-        &self,
-        scope: McpConfigScope,
-        mut cfg: McpServerConfig,
-        auth_token: Option<&str>,
-    ) -> Result<McpServerStatus, HarnessError> {
-        let name = cfg.name.trim().to_owned();
-        if let McpTransportConfig::Http {
-            auth_credential_key,
-            ..
-        } = &mut cfg.transport
-        {
-            if auth_credential_key.is_none()
-                && let Ok(existing_list) =
-                    self.engine.mcp_manager().config_store().load_scope(scope)
-                && let Some(existing) = existing_list.into_iter().find(|s| s.name == name)
-                && let McpTransportConfig::Http {
-                    auth_credential_key: prev_key,
-                    ..
-                } = existing.transport
-            {
-                *auth_credential_key = prev_key;
-            }
-            if let Some(secret) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
-                let key = auth_credential_key
-                    .clone()
-                    .filter(|k| !k.trim().is_empty())
-                    .unwrap_or_else(|| format!("mcp.{name}"));
-                store_server_auth_token(&key, secret)?;
-                *auth_credential_key = Some(key);
-            }
-        }
-        let enabled = cfg.enabled;
-        self.engine.mcp_manager().upsert_server(scope, cfg)?;
-        if enabled {
-            let _ = self.engine.mcp_manager().connect_server(&name);
-        }
-        let _ = self.sync_mcp_tools_into_profiles()?;
-        self.list_mcp_servers()?
-            .into_iter()
-            .find(|status| status.name == name)
-            .ok_or_else(|| {
-                HarnessError::Agent(format!("MCP server `{name}` not found after upsert"))
-            })
-    }
-
-    pub fn remove_mcp_server(
-        &self,
-        scope: McpConfigScope,
-        name: &str,
-    ) -> Result<bool, HarnessError> {
-        if let Ok(list) = self.engine.mcp_manager().config_store().load_scope(scope)
-            && let Some(found) = list.into_iter().find(|s| s.name == name.trim())
-            && let McpTransportConfig::Http {
-                auth_credential_key: Some(key),
-                ..
-            } = found.transport
-        {
-            let _ = delete_server_auth_token(&key);
-        }
-        let removed = self.engine.mcp_manager().remove_server(scope, name)?;
-        let _ = self.sync_mcp_tools_into_profiles()?;
-        Ok(removed)
-    }
-
-    pub fn set_mcp_server_enabled(
-        &self,
-        scope: McpConfigScope,
-        name: &str,
-        enabled: bool,
-    ) -> Result<McpServerConfig, HarnessError> {
-        let updated = self
-            .engine
-            .mcp_manager()
-            .set_server_enabled(scope, name, enabled)?;
-        if enabled {
-            let _ = self.engine.mcp_manager().connect_server(name.trim());
-        }
-        let _ = self.sync_mcp_tools_into_profiles()?;
-        Ok(updated)
-    }
-
-    pub fn connect_mcp_server(&self, name: &str) -> Result<McpServerStatus, HarnessError> {
-        let status = self.engine.mcp_manager().connect_server(name)?;
-        let _ = self.sync_mcp_tools_into_profiles()?;
-        Ok(status)
-    }
-
-    pub fn disconnect_mcp_server(&self, name: &str) -> Result<(), HarnessError> {
-        let _ = self.engine.mcp_manager().disconnect_server(name);
-        let _ = self.sync_mcp_tools_into_profiles()?;
-        Ok(())
-    }
-
-    pub fn import_claude_desktop_mcp_config(
-        &self,
-        path: &Path,
-        scope: McpConfigScope,
-    ) -> Result<Vec<McpServerConfig>, HarnessError> {
-        let imported = self
-            .engine
-            .mcp_manager()
-            .config_store()
-            .import_claude_desktop_config(path, scope)?;
-        let _ = self.sync_mcp_tools_into_profiles()?;
-        Ok(imported)
-    }
-
-    pub fn import_claude_desktop_mcp_config_with_report(
-        &self,
-        path: &Path,
-        scope: McpConfigScope,
-    ) -> Result<(crate::ClaudeImportReport, Vec<McpServerStatus>), HarnessError> {
-        let mut report = self
-            .engine
-            .mcp_manager()
-            .config_store()
-            .import_claude_desktop_config_with_options(
-                path,
-                scope,
-                crate::ClaudeImportOptions::default(),
-                &KeyringCredentialResolver,
-            )?;
-        let mut connect_statuses = Vec::new();
-        for server in &report.imported {
-            if server.enabled {
-                match self.engine.mcp_manager().connect_server(&server.name) {
-                    Ok(status) => connect_statuses.push(status),
-                    Err(err) => {
-                        if let Ok(all) = self.engine.mcp_manager().list_servers()
-                            && let Some(status) = all.into_iter().find(|s| s.name == server.name)
-                        {
-                            connect_statuses.push(status);
-                        } else {
-                            report.warnings.push(format!(
-                                "failed connecting imported MCP server `{}`: {err}",
-                                server.name
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        let _ = self.sync_mcp_tools_into_profiles()?;
-        Ok((report, connect_statuses))
-    }
-
+    /// The open forms of the MCP servers in all directories.
     pub fn pending_mcp_elicitations(&self) -> Vec<McpElicitationRequest> {
-        self.engine.mcp_manager().pending_elicitations()
+        self.engine
+            .mcp()
+            .all()
+            .iter()
+            .flat_map(|manager| manager.pending_elicitations())
+            .collect()
     }
 
-    pub fn take_mcp_elicitations(&self) -> Vec<McpElicitationRequest> {
-        self.engine.mcp_manager().take_elicitations()
+    /// The conversations that may wait for a form of a server in `directory`.
+    pub fn mcp_elicitation_conversations(
+        &self,
+        directory: Option<&Path>,
+    ) -> Vec<lilia_contracts::ConversationId> {
+        self.engine.mcp().conversations_in(directory)
     }
 
+    /// Answers a form of the server `server_name` in `directory`.
     pub fn respond_mcp_elicitation(
         &self,
+        directory: Option<&Path>,
         server_name: &str,
         request_id: serde_json::Value,
         action: &str,
         content: Option<serde_json::Value>,
     ) -> Result<(), HarnessError> {
-        Ok(self.engine.mcp_manager().respond_elicitation(
-            server_name,
-            request_id,
-            action,
-            content,
-        )?)
-    }
-
-    pub fn run_mcp_oauth_pkce_login(
-        &self,
-        server_name: &str,
-        oauth: &McpOAuthConfig,
-        timeout: Duration,
-        open_url: impl FnOnce(&str) -> Result<(), HarnessError>,
-    ) -> Result<McpOAuthTokenSet, HarnessError> {
-        Ok(run_oauth_pkce_login(
-            server_name,
-            oauth,
-            &KeyringCredentialResolver,
-            timeout,
-            |url| open_url(url).map_err(|err| McpError::Transport(err.to_string())),
-        )?)
+        self.engine
+            .mcp()
+            .asking(directory)
+            .ok_or_else(|| McpError::ServerNotConnected(server_name.to_owned()))?
+            .respond_elicitation(server_name, request_id, action, content)?;
+        Ok(())
     }
 
     // --- Web Search ---
@@ -1408,72 +1245,27 @@ impl LiliaHarnessRuntime {
         Ok(check_skill_enabled(Some(self.paths.home()), name)?)
     }
 
-    // --- Lifecycle Hooks ---
+    // --- Commands of projects ---
 
-    pub fn hook_config_store(&self) -> HookConfigStore {
-        HookConfigStore::from_data_paths(&self.paths, self.active_workspace_dir())
-    }
-
-    pub fn hook_engine(&self) -> Result<HookEngine, HarnessError> {
-        self.engine
-            .hook_engine(self.active_workspace_dir().as_deref())
-    }
-
-    pub fn list_hooks(&self) -> Result<Vec<HookRule>, HarnessError> {
-        Ok(self.hook_config_store().load_merged()?)
-    }
-
-    pub fn upsert_hook(
+    /// The enabled commands of a project that nobody answered for yet. They stay off until then.
+    pub fn unanswered_project_commands(
         &self,
-        scope: HookScope,
-        rule: HookRule,
-    ) -> Result<Vec<HookRule>, HarnessError> {
-        Ok(self.hook_config_store().upsert_hook(scope, rule)?)
+        workspace: &WindowWorkspace,
+    ) -> Vec<ProjectCommandRequest> {
+        project_commands::unanswered(self.paths.home(), workspace)
     }
 
-    pub fn upsert_hook_with_previous_scope(
+    /// Records the answer for exactly these commands. Servers start when
+    /// they are reconciled or a run needs them.
+    pub fn answer_project_commands<'a>(
         &self,
-        previous_scope: Option<HookScope>,
-        previous_id: Option<&str>,
-        target_scope: HookScope,
-        rule: HookRule,
-    ) -> Result<Vec<HookRule>, HarnessError> {
-        Ok(self.hook_config_store().upsert_hook_with_previous_scope(
-            previous_scope,
-            previous_id,
-            target_scope,
-            rule,
-        )?)
-    }
-
-    pub fn remove_hook(&self, scope: HookScope, id: &str) -> Result<bool, HarnessError> {
-        Ok(self.hook_config_store().remove_hook(scope, id)?)
-    }
-
-    pub fn set_hook_enabled(
-        &self,
-        scope: HookScope,
-        id: &str,
-        enabled: bool,
-    ) -> Result<HookRule, HarnessError> {
-        Ok(self
-            .hook_config_store()
-            .set_hook_enabled(scope, id, enabled)?)
-    }
-
-    pub fn test_hook_dry_run(
-        &self,
-        rule: &HookRule,
-        payload: &HookPayload,
-        execute: bool,
-    ) -> Result<HookDryRunResult, HarnessError> {
-        Ok(run_hook_dry_run(
-            rule,
-            payload,
-            self.active_workspace_dir().as_deref(),
-            execute,
-            self.engine.hook_prompt_evaluator(),
-        )?)
+        project: &Path,
+        commands: impl IntoIterator<Item = &'a ProjectCommand>,
+        allowed: bool,
+    ) -> Result<(), HarnessError> {
+        ProjectConsent::new(self.paths.home(), project)
+            .record(commands, allowed)
+            .map_err(|err| HarnessError::Agent(format!("无法保存选择：{err}")))
     }
 
     pub fn import_claude_settings_hooks(
@@ -3325,22 +3117,12 @@ impl LiliaHarnessRuntime {
 
     pub fn read_mcp_resource(
         &self,
+        conversation_id: &lilia_contracts::ConversationId,
         server_name: &str,
         uri: &str,
     ) -> Result<serde_json::Value, HarnessError> {
-        Ok(self.engine.mcp_manager().read_resource(server_name, uri)?)
-    }
-
-    pub fn get_mcp_prompt(
-        &self,
-        server_name: &str,
-        name: &str,
-        arguments: Option<serde_json::Value>,
-    ) -> Result<serde_json::Value, HarnessError> {
-        Ok(self
-            .engine
-            .mcp_manager()
-            .get_prompt(server_name, name, arguments)?)
+        self.engine
+            .read_conversation_mcp_resource(conversation_id, server_name, uri)
     }
 
     pub fn browser_viewport(&self) -> (u32, u32) {
@@ -4590,22 +4372,12 @@ impl LiliaTurnExecutor {
 
     pub fn read_mcp_resource(
         &self,
+        conversation_id: &lilia_contracts::ConversationId,
         server_name: &str,
         uri: &str,
     ) -> Result<serde_json::Value, HarnessError> {
-        Ok(self.engine.mcp_manager().read_resource(server_name, uri)?)
-    }
-
-    pub fn get_mcp_prompt(
-        &self,
-        server_name: &str,
-        name: &str,
-        arguments: Option<serde_json::Value>,
-    ) -> Result<serde_json::Value, HarnessError> {
-        Ok(self
-            .engine
-            .mcp_manager()
-            .get_prompt(server_name, name, arguments)?)
+        self.engine
+            .read_conversation_mcp_resource(conversation_id, server_name, uri)
     }
 
     pub fn browser_viewport(&self) -> (u32, u32) {

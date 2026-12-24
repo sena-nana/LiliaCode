@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use lilia_harness::{
     ConversationId, ConversationRunState, ConversationRunStates, FoundMessages,
-    PairedDeviceSummary, ProductConversation, Project, RemoteControlStatus, WorkspaceRef,
+    PairedDeviceSummary, ProductConversation, Project, ProjectCommandRequest, RemoteControlStatus,
+    WindowWorkspace, WorkspaceRef,
 };
 use lilia_product::{same_label, sort_labels};
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
@@ -458,8 +459,17 @@ pub enum SidebarMenuKind {
     Conversation,
 }
 
+/// Commands of a project that wait for an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectCommandsPrompt {
+    pub workspace: WindowWorkspace,
+    pub requests: Vec<ProjectCommandRequest>,
+}
+
 #[derive(Clone, Debug, PartialEq, Store)]
 pub struct ShellStore {
+    pub window: u64,
+    pub project_commands: Option<ProjectCommandsPrompt>,
     pub active_tab: WorkbenchTab,
     pub theme_name: String,
     pub appearance_settings: AppearanceSettings,
@@ -539,6 +549,8 @@ impl ShellStore {
     pub fn initial() -> Self {
         Self {
             active_tab: WorkbenchTab::Conversation,
+            window: 0,
+            project_commands: None,
             theme_name: String::from("dark"),
             appearance_settings: AppearanceSettings::default(),
             sidebar_visible: true,

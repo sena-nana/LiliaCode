@@ -12,6 +12,7 @@ use super::{
 /// overlay only has to be added here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ModalSurface {
+    ProjectCommands,
     CommandPalette,
     WorkspaceSettings,
     MarkdownLightbox,
@@ -27,7 +28,8 @@ pub enum ModalSurface {
 
 impl ModalSurface {
     /// Front-most first: `Escape` closes the first open entry.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
+        Self::ProjectCommands,
         Self::CommandPalette,
         Self::WorkspaceSettings,
         Self::MarkdownLightbox,
@@ -46,6 +48,7 @@ impl ModalSurface {
         let overlays = store.conversation().overlays();
         let tools = store.tools();
         match self {
+            Self::ProjectCommands => shell.project_commands().get_untracked().is_some(),
             Self::CommandPalette => shell.command_palette_open().get_untracked(),
             Self::WorkspaceSettings => shell.workspace_settings_open().get_untracked(),
             Self::MarkdownLightbox => overlays.markdown_lightbox_open().get_untracked(),

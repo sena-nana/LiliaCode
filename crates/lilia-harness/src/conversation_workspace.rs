@@ -19,6 +19,7 @@ use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::SqliteProductStore;
 
 use crate::conversation_bridge::is_default_conversation_title;
+use crate::mcp_directories::DirectoryRemoval;
 use crate::runtime::project_workspace_sandbox_for_store;
 use crate::turn_summary::turn_summaries;
 use crate::{
@@ -324,12 +325,12 @@ impl ConversationWorkspaces {
             if unfinished(&worktree).is_ok() {
                 return Err(HarnessError::WorktreeChanged);
             }
-            self.end_processes(conversation, &worktree);
+            let _no_servers = self.end_processes(conversation, &worktree);
             from = Some(worktree.branch.clone());
         } else {
             self.check_unoccupied(&worktree)?;
             removal.check(&unfinished(&worktree)?)?;
-            self.end_processes(conversation, &worktree);
+            let _no_servers = self.end_processes(conversation, &worktree);
             delete_worktree(&worktree, &removal, || self.check_unoccupied(&worktree))?;
         }
         replace_workspace(
@@ -341,13 +342,22 @@ impl ConversationWorkspaces {
         Ok(sharing)
     }
 
-    /// Windows does not remove a directory that a process works in.
-    fn end_processes(&self, conversation: &ConversationId, worktree: &ConversationWorktree) {
+    /// Windows does not remove a directory that a process works in. MCP servers stay away until the
+    /// result is dropped.
+    fn end_processes(
+        &self,
+        conversation: &ConversationId,
+        worktree: &ConversationWorktree,
+    ) -> DirectoryRemoval {
         self.engine
             .agent_processes()
             .stop_session(conversation.as_str());
+        let removal = self
+            .engine
+            .mcp()
+            .clear_for_removal(Path::new(&worktree.path));
         let Ok(root) = Path::new(&worktree.path).canonicalize() else {
-            return;
+            return removal;
         };
         let terminals = self.engine.terminal_service();
         for terminal in terminals.list_sessions() {
@@ -358,6 +368,7 @@ impl ConversationWorkspaces {
                 let _ = terminals.close_session(&terminal.session_id);
             }
         }
+        removal
     }
 
     pub fn preflight_merge(

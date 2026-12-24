@@ -9,6 +9,7 @@ use lilia_harness::{
     UsageRange,
 };
 use lilia_product::{MilestoneChange, TaskChange};
+use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::{ActionId, StableNodeId};
 use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
@@ -176,6 +177,7 @@ pub enum WorkplaceMsg {
 #[derive(Debug)]
 pub struct GitRefreshPayload {
     pub is_repo: bool,
+    pub has_commits: bool,
     pub branch: String,
     pub branches: Vec<String>,
     pub upstream: Option<String>,
@@ -345,6 +347,9 @@ pub enum ShellMsg {
     ApplyPendingCliPrompt(String),
     DismissInterruptedConversationsBanner,
     ResumeInterruptedConversation(String),
+    /// Commands of the project may have been added, changed or answered for.
+    RefreshProjectCommands,
+    AnswerProjectCommands(bool),
     /// A conversation started or stopped working, possibly from the phone or an automation.
     RunStatesChanged,
     GlobalPendingRefreshed(Vec<crate::store::GlobalPendingInteractionRow>),
@@ -1315,7 +1320,10 @@ pub enum SettingsMsg {
         scope: String,
         enabled: bool,
     },
-    ReconnectMcpServer(String),
+    ReconnectMcpServer {
+        name: String,
+        scope: String,
+    },
     OAuthLoginMcpServer {
         name: String,
         scope: String,
@@ -1747,6 +1755,14 @@ pub enum DesktopMessage {
     ForWindow(WindowId, Box<DesktopMessage>),
     #[cfg(debug_assertions)]
     AgentDebug(crate::agent_debug::DebugRequestEnvelope),
+}
+
+/// Sends `message` to the window of `context`.
+pub fn reply(context: &RuntimeProgramContext<DesktopMessage>, message: DesktopMessage) {
+    context.dispatch(DesktopMessage::ForWindow(
+        context.window_id(),
+        Box::new(message),
+    ));
 }
 
 impl From<ShellMsg> for DesktopMessage {

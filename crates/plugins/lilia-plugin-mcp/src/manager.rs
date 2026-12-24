@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
+use lilia_storage::{ProjectCommand, ProjectConsent};
 use mutsuki_agent_contracts::{AgentToolDescriptor, ToolSideEffect};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,9 +66,80 @@ pub struct McpManager {
     connections: Arc<Mutex<BTreeMap<String, ConnectedMcpServer>>>,
     last_errors: Mutex<BTreeMap<String, String>>,
     last_stderr_tails: Mutex<BTreeMap<String, Vec<String>>>,
+    consent: Option<ProjectConsent>,
+    /// Runs the global servers for all directories.
+    shared: Option<Arc<McpManager>>,
+    /// The names of servers that do not come from `shared`, as last read.
+    own: Mutex<BTreeSet<String>>,
+    starts: Mutex<Starts>,
+    starts_changed: Condvar,
+    history: Arc<McpStartHistory>,
+    /// Managers of the same directory that still end their servers.
+    predecessors: Mutex<Vec<Arc<McpManager>>>,
+    stopping: Mutex<()>,
+    reconnecting: Mutex<()>,
     elicitations: Arc<Mutex<VecDeque<McpElicitationRequest>>>,
     elicitation_callback: Arc<Mutex<Option<ElicitationCallback>>>,
     tools_changed_callback: Arc<Mutex<Option<ToolsChangedCallback>>>,
+}
+
+/// Servers on their way up.
+#[derive(Default)]
+struct Starts {
+    stopped: bool,
+    last_id: u64,
+    /// Attempts whose process may exist without being known yet.
+    spawning: usize,
+    running: BTreeMap<String, Start>,
+}
+
+struct Start {
+    id: u64,
+    config: McpServerConfig,
+    client: Option<Arc<McpClient>>,
+}
+
+/// Ends the attempt however its thread leaves it.
+struct StartAttempt<'a> {
+    manager: &'a McpManager,
+    config: McpServerConfig,
+    id: u64,
+}
+
+impl Drop for StartAttempt<'_> {
+    fn drop(&mut self) {
+        self.manager.take_start(&self.config.name, Some(self.id));
+    }
+}
+
+/// What became of earlier starts. Outlives the manager, so that a run does not wait for the same
+/// failure again.
+#[derive(Default)]
+pub struct McpStartHistory(Mutex<BTreeMap<String, (McpServerConfig, StartOutcome)>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartOutcome {
+    Failed,
+    Disconnected,
+    /// Took longer than a run waits.
+    Slow,
+}
+
+impl McpStartHistory {
+    fn of(&self, config: &McpServerConfig) -> Option<StartOutcome> {
+        lock(&self.0)
+            .get(&config.name)
+            .filter(|(known, _)| known == config)
+            .map(|(_, outcome)| *outcome)
+    }
+
+    fn record(&self, config: &McpServerConfig, outcome: StartOutcome) {
+        lock(&self.0).insert(config.name.clone(), (config.clone(), outcome));
+    }
+
+    fn forget(&self, name: &str) {
+        lock(&self.0).remove(name);
+    }
 }
 
 impl McpManager {
@@ -85,9 +157,87 @@ impl McpManager {
             connections: Arc::new(Mutex::new(BTreeMap::new())),
             last_errors: Mutex::new(BTreeMap::new()),
             last_stderr_tails: Mutex::new(BTreeMap::new()),
+            consent: None,
+            shared: None,
+            own: Mutex::default(),
+            starts: Mutex::default(),
+            starts_changed: Condvar::new(),
+            history: Arc::default(),
+            predecessors: Mutex::default(),
+            stopping: Mutex::default(),
+            reconnecting: Mutex::default(),
             elicitations: Arc::new(Mutex::new(VecDeque::new())),
             elicitation_callback: Arc::new(Mutex::new(None)),
             tools_changed_callback: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Lets the project servers that `consent` allows start. Without it none does.
+    pub fn with_consent(mut self, consent: ProjectConsent) -> Self {
+        self.consent = Some(consent);
+        self
+    }
+
+    /// Leaves the global servers to `shared`, except those whose directory depends on this one.
+    pub fn with_shared(mut self, shared: Arc<McpManager>) -> Self {
+        self.shared = Some(shared);
+        self
+    }
+
+    pub fn with_history(mut self, history: Arc<McpStartHistory>) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// Starts nothing before `predecessors` have ended their servers, which may hold a port.
+    pub fn after(self, predecessors: Vec<Arc<McpManager>>) -> Self {
+        *lock(&self.predecessors) = predecessors;
+        self
+    }
+
+    fn is_shared(&self, config: &McpServerConfig) -> bool {
+        self.shared.is_some()
+            && config.scope == McpConfigScope::Global
+            && (!config.runs_in_workspace() || self.config_store().workspace_root().is_none())
+    }
+
+    /// The manager that runs `name` for this directory.
+    fn owner(&self, name: &str) -> &McpManager {
+        match &self.shared {
+            Some(shared) if !lock(&self.own).contains(name) => shared,
+            _ => self,
+        }
+    }
+
+    /// Lets the project server `name` run, provided it is still the one the user has `seen`.
+    pub fn accept_server(
+        &self,
+        scope: McpConfigScope,
+        name: &str,
+        seen: Option<&ProjectCommand>,
+    ) -> Result<(), McpError> {
+        let command = self
+            .config_store()
+            .load_scope(scope)?
+            .iter()
+            .find(|server| server.name == name.trim())
+            .ok_or_else(|| McpError::ServerNotFound(name.to_owned()))?
+            .project_command();
+        if command.as_ref() != seen {
+            return Err(McpError::ServerChanged(name.trim().to_owned()));
+        }
+        self.accept(command.as_ref())
+    }
+
+    /// Lets the server run that the user just set up.
+    pub fn accept_saved(&self, server: &McpServerConfig) -> Result<(), McpError> {
+        self.accept(server.project_command().as_ref())
+    }
+
+    fn accept(&self, command: Option<&ProjectCommand>) -> Result<(), McpError> {
+        match (&self.consent, command) {
+            (Some(consent), Some(command)) => Ok(consent.record([command], true)?),
+            _ => Ok(()),
         }
     }
 
@@ -128,19 +278,16 @@ impl McpManager {
     ) -> Result<(), McpError> {
         let client = self.connected_client(server_name)?;
         client.respond_elicitation(request_id.clone(), action, content)?;
-        if let Ok(mut queue) = self.elicitations.lock() {
-            queue.retain(|req| {
-                !(req.server_name.as_deref() == Some(server_name) && req.id == request_id)
-            });
-        }
+        lock(&self.owner(server_name).elicitations).retain(|req| {
+            !(req.server_name.as_deref() == Some(server_name) && req.id == request_id)
+        });
         Ok(())
     }
 
     pub fn refresh_server_tools(&self, name: &str) -> Result<Vec<McpToolDefinition>, McpError> {
         let client = self.connected_client(name)?;
         let tools = client.list_tools()?;
-        if let Ok(mut guard) = self.connections.lock()
-            && let Some(entry) = guard.get_mut(name)
+        if let Some(entry) = lock(&self.owner(name).connections).get_mut(name)
             && Arc::ptr_eq(&entry.client, &client)
         {
             entry.tools = tools.clone();
@@ -148,18 +295,44 @@ impl McpManager {
         Ok(tools)
     }
 
-    pub fn set_workspace_root(&self, workspace_root: Option<PathBuf>) {
-        if let Ok(mut guard) = self.store.lock() {
-            *guard = guard.with_workspace_root(workspace_root);
-        }
-    }
-
     pub fn config_store(&self) -> McpConfigStore {
         self.store.lock().expect("mcp store mutex poisoned").clone()
     }
 
+    /// The servers that count in this directory. One of the project that the user has not allowed
+    /// does not take the place of a global one.
     pub fn load_configured_servers(&self) -> Result<Vec<McpServerConfig>, McpError> {
-        self.config_store().load_merged()
+        let configured = self
+            .config_store()
+            .load_merged_where(|server| self.allows(server))?;
+        *lock(&self.own) = configured
+            .iter()
+            .filter(|config| !self.is_shared(config))
+            .map(|config| config.name.clone())
+            .collect();
+        Ok(configured)
+    }
+
+    /// Also the servers of the project that do not count because of a global one.
+    pub fn load_shown_servers(&self) -> Result<Vec<McpServerConfig>, McpError> {
+        let mut servers = self.load_configured_servers()?;
+        let store = self.config_store();
+        if store.workspace_root().is_some() {
+            for server in store.load_scope(McpConfigScope::Project)? {
+                if !servers.contains(&server) {
+                    servers.push(server);
+                }
+            }
+        }
+        Ok(servers)
+    }
+
+    fn allows(&self, server: &McpServerConfig) -> bool {
+        server.project_command().is_none_or(|command| {
+            self.consent
+                .as_ref()
+                .is_some_and(|consent| consent.allows(&command))
+        })
     }
 
     pub fn upsert_server(
@@ -169,46 +342,55 @@ impl McpManager {
     ) -> Result<Vec<McpServerConfig>, McpError> {
         let name = server.name.trim().to_owned();
         let merged = self.config_store().upsert_server(scope, server)?;
-        let _ = self.disconnect_server(&name);
+        self.end_changed(scope, &name);
         Ok(merged)
     }
 
     pub fn remove_server(&self, scope: McpConfigScope, name: &str) -> Result<bool, McpError> {
         let trimmed = name.trim();
-        if let Ok(list) = self.config_store().load_scope(scope)
-            && let Some(existing) = list.into_iter().find(|s| s.name == trimmed)
-        {
-            if let crate::config::McpTransportConfig::Http {
-                auth_credential_key: Some(key),
-                ..
-            } = existing.transport
-            {
-                let _ = crate::config::delete_server_auth_token(&key);
-            }
-            if let Some(oauth) = existing.oauth {
-                if let Some(key) = oauth
-                    .token_credential_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let _ = crate::config::delete_oauth_tokens(key);
-                }
-                if let Some(key) = oauth
-                    .refresh_credential_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let _ = crate::config::delete_server_auth_token(key);
-                }
-            }
-        }
+        let existing = self
+            .config_store()
+            .load_scope(scope)
+            .ok()
+            .and_then(|list| list.into_iter().find(|server| server.name == trimmed));
         let removed = self.config_store().remove_server(scope, name)?;
         if removed {
-            let _ = self.disconnect_server(name);
+            self.end_changed(scope, trimmed);
+            if let Some(existing) = existing {
+                self.delete_unused_credentials(&existing);
+            }
         }
         Ok(removed)
+    }
+
+    /// The same server may be configured in the project directory and in its worktrees, which then
+    /// share its credentials.
+    fn delete_unused_credentials(&self, removed: &McpServerConfig) {
+        let store = self.config_store();
+        let keys = |server: &McpServerConfig| -> Vec<String> {
+            let space = store.credential_space(server);
+            server
+                .credential_labels()
+                .map(|label| space.key(label))
+                .filter(|key| key.starts_with("mcp."))
+                .collect()
+        };
+        let Some(stores) = store.stores_sharing_credentials(removed.scope) else {
+            return;
+        };
+        let mut used = Vec::new();
+        for store in stores {
+            // One that cannot be read may still use them.
+            let Ok(servers) = store.load_scope(removed.scope) else {
+                return;
+            };
+            used.extend(servers.iter().flat_map(&keys));
+        }
+        for key in keys(removed) {
+            if !used.contains(&key) {
+                let _ = crate::config::delete_server_auth_token(&key);
+            }
+        }
     }
 
     pub fn set_server_enabled(
@@ -221,41 +403,167 @@ impl McpManager {
             .config_store()
             .set_server_enabled(scope, name, enabled)?;
         if !enabled {
-            let _ = self.disconnect_server(name);
+            self.end_changed(scope, name);
         }
         Ok(updated)
     }
 
+    /// Ends `name` where a change of its definition in `scope` matters.
+    fn end_changed(&self, scope: McpConfigScope, name: &str) {
+        let _ = self.end_server(name);
+        if scope == McpConfigScope::Global
+            && let Some(shared) = &self.shared
+        {
+            let _ = shared.end_server(name);
+        }
+    }
+
     /// Connects (or reconnects) a single named MCP server and discovers its tools, resources, and prompts.
     pub fn connect_server(&self, name: &str) -> Result<McpServerStatus, McpError> {
-        let servers = self.load_configured_servers()?;
-        let config = servers
+        let config = self
+            .load_configured_servers()?
             .into_iter()
             .find(|s| s.name == name)
             .ok_or_else(|| McpError::ServerNotFound(name.to_owned()))?;
+        if self.is_shared(&config)
+            && let Some(shared) = &self.shared
+        {
+            return shared.connect_server(name);
+        }
+        let attempt = self.begin_start(config)?;
+        self.run_start(attempt)
+    }
+
+    /// Takes over from any earlier attempt to start the same server.
+    fn begin_start(&self, config: McpServerConfig) -> Result<StartAttempt<'_>, McpError> {
         if !config.enabled {
             return Err(McpError::ServerDisabled(config.name));
         }
-
-        let _ = self.disconnect_server(name);
-        let client = match McpClient::create_uninitialized(&config, Arc::clone(&self.credentials)) {
-            Ok(client) => Arc::new(client),
-            Err(err) => {
-                self.record_error(name, err.to_string());
-                return Err(err);
+        if !self.allows(&config) {
+            let _ = self.end_server(&config.name);
+            let err = McpError::ServerNotAccepted(config.name.clone());
+            self.record_error(&config.name, err.to_string());
+            return Err(err);
+        }
+        let (id, replaced) = {
+            let mut starts = lock(&self.starts);
+            if starts.stopped {
+                return Err(McpError::ServerNotConnected(config.name));
             }
+            starts.last_id += 1;
+            let id = starts.last_id;
+            let start = Start {
+                id,
+                config: config.clone(),
+                client: None,
+            };
+            (id, starts.running.insert(config.name.clone(), start))
         };
+        if let Some(client) = replaced.and_then(|start| start.client) {
+            let _ = client.shutdown();
+        }
+        Ok(StartAttempt {
+            manager: self,
+            config,
+            id,
+        })
+    }
 
+    fn run_start(&self, attempt: StartAttempt<'_>) -> Result<McpServerStatus, McpError> {
+        let predecessors = lock(&self.predecessors).clone();
+        for predecessor in predecessors {
+            predecessor.stop();
+        }
+        lock(&self.predecessors).clear();
+        let config = &attempt.config;
+        self.end_connection(&config.name)?;
+        let result = self
+            .create_client(&attempt)
+            .and_then(|client| self.open_client(&attempt, client));
+        match result {
+            Ok(status) => {
+                self.clear_error(&config.name);
+                self.clear_stderr_tail(&config.name);
+                self.report_tools();
+                Ok(status)
+            }
+            // Someone else stopped or replaced it, which is not a failure of the server.
+            Err(_) if !lock(&self.starts).is_current(&config.name, attempt.id) => {
+                Err(McpError::ServerNotConnected(config.name.clone()))
+            }
+            Err(err) => {
+                self.record_error(&config.name, err.to_string());
+                self.history.record(config, StartOutcome::Failed);
+                Err(err)
+            }
+        }
+    }
+
+    /// Registers the client before it is asked anything, so that stopping ends it at once.
+    fn create_client(&self, attempt: &StartAttempt<'_>) -> Result<Arc<McpClient>, McpError> {
+        let config = &attempt.config;
+        let superseded = || McpError::ServerNotConnected(config.name.clone());
+        {
+            let mut starts = lock(&self.starts);
+            if !starts.is_current(&config.name, attempt.id) {
+                return Err(superseded());
+            }
+            starts.spawning += 1;
+        }
+        let mut launch = config.clone();
+        if let crate::config::McpTransportConfig::Stdio { cwd, .. } = &mut launch.transport
+            && config.runs_in_workspace()
+            && let Some(root) = self.config_store().workspace_root()
+        {
+            *cwd = Some(match cwd.take() {
+                Some(cwd) => root.join(cwd),
+                None => root.to_path_buf(),
+            });
+        }
+        let credentials = self
+            .config_store()
+            .credential_space(config)
+            .resolver(Arc::clone(&self.credentials));
+        let client = McpClient::create_uninitialized(&launch, Arc::new(credentials)).map(Arc::new);
+        let mut starts = lock(&self.starts);
+        let current = starts.is_current(&config.name, attempt.id);
+        if current
+            && let Ok(client) = &client
+            && let Some(start) = starts.running.get_mut(&config.name)
+        {
+            start.client = Some(Arc::clone(client));
+        }
+        drop(starts);
+        if !current && let Ok(client) = &client {
+            let _ = client.shutdown();
+        }
+        lock(&self.starts).spawning -= 1;
+        self.starts_changed.notify_all();
+        if current { client } else { Err(superseded()) }
+    }
+
+    fn open_client(
+        &self,
+        attempt: &StartAttempt<'_>,
+        client: Arc<McpClient>,
+    ) -> Result<McpServerStatus, McpError> {
+        let config = &attempt.config;
+        let name = config.name.as_str();
         // Wire elicitation & tools/list_changed notifications BEFORE initialize() so events
         // emitted during handshake are captured immediately.
         {
             let server_name_elicit = config.name.clone();
             let elicit_queue = Arc::clone(&self.elicitations);
             let elicit_cb_slot = Arc::clone(&self.elicitation_callback);
+            let directory = self
+                .config_store()
+                .workspace_root()
+                .map(std::path::Path::to_path_buf);
             client.set_elicitation_callback(Arc::new(move |mut req| {
                 if req.server_name.is_none() {
                     req.server_name = Some(server_name_elicit.clone());
                 }
+                req.directory.clone_from(&directory);
                 if let Ok(mut queue) = elicit_queue.lock() {
                     if queue.len() >= MAX_MANAGER_ELICITATIONS {
                         queue.pop_front();
@@ -319,7 +627,6 @@ impl McpManager {
         if let Err(err) = client.initialize() {
             self.record_stderr_tail(name, client.stderr_tail(DEFAULT_STDERR_TAIL_LINES));
             let _ = client.shutdown();
-            self.record_error(name, err.to_string());
             return Err(err);
         }
 
@@ -329,7 +636,6 @@ impl McpManager {
             Err(err) => {
                 self.record_stderr_tail(name, client.stderr_tail(DEFAULT_STDERR_TAIL_LINES));
                 let _ = client.shutdown();
-                self.record_error(name, err.to_string());
                 return Err(err);
             }
         };
@@ -353,149 +659,253 @@ impl McpManager {
             resources,
             prompts,
         };
-        let status = status_from_parts(&config, Some(&connected), None, None);
-        if let Ok(mut guard) = self.connections.lock() {
-            guard.insert(config.name.clone(), connected);
+        let status = status_from_parts(config, Some(&connected), None, None);
+        let mut starts = lock(&self.starts);
+        if !starts.is_current(name, attempt.id) {
+            drop(starts);
+            let _ = connected.client.shutdown();
+            return Err(McpError::ServerNotConnected(config.name.clone()));
         }
-        self.clear_error(&config.name);
-        self.clear_stderr_tail(&config.name);
+        self.history.forget(name);
+        lock(&self.connections).insert(config.name.clone(), connected);
+        starts.running.remove(name);
+        drop(starts);
+        self.starts_changed.notify_all();
         Ok(status)
     }
 
-    /// Connects all enabled configured servers, recording per-server errors without aborting others.
-    pub fn connect_all_enabled(&self) -> Vec<McpServerStatus> {
-        let Ok(servers) = self.load_configured_servers() else {
-            return Vec::new();
-        };
-        let mut statuses = Vec::with_capacity(servers.len());
-        for server in servers {
-            if !server.enabled {
-                statuses.push(status_from_parts(&server, None, None, None));
-                continue;
-            }
-            match self.connect_server(&server.name) {
-                Ok(status) => statuses.push(status),
-                Err(err) => {
-                    let tail = self.last_stderr_tail(&server.name);
-                    statuses.push(status_from_parts(
-                        &server,
-                        None,
-                        Some(err.to_string()),
-                        tail,
-                    ));
-                }
-            }
+    /// Removes the attempt `id`, or whichever there is, to start `name`.
+    fn take_start(&self, name: &str, id: Option<u64>) -> Option<Start> {
+        let mut starts = lock(&self.starts);
+        let wanted = starts
+            .running
+            .get(name)
+            .is_some_and(|start| id.is_none_or(|id| id == start.id));
+        let start = wanted.then(|| starts.running.remove(name)).flatten();
+        drop(starts);
+        self.starts_changed.notify_all();
+        start
+    }
+
+    fn report_tools(&self) {
+        let callback = lock(&self.tools_changed_callback).clone();
+        if let Some(callback) = callback {
+            callback();
         }
-        statuses
     }
 
     pub fn disconnect_server(&self, name: &str) -> Result<(), McpError> {
-        let removed = self
-            .connections
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.remove(name));
+        self.owner(name).end_server(name)
+    }
+
+    fn end_server(&self, name: &str) -> Result<(), McpError> {
+        if let Some(client) = self.take_start(name, None).and_then(|start| start.client) {
+            client.shutdown()?;
+        }
+        self.end_connection(name)
+    }
+
+    fn end_connection(&self, name: &str) -> Result<(), McpError> {
+        let removed = lock(&self.connections).remove(name);
         if let Some(entry) = removed {
             entry.client.shutdown()?;
         }
         Ok(())
     }
 
-    pub fn shutdown_all(&self) {
-        if let Ok(mut guard) = self.connections.lock() {
-            for (_, entry) in std::mem::take(&mut *guard) {
-                let _ = entry.client.shutdown();
-            }
+    /// Disconnects `name` until its configuration changes or the directory is opened again.
+    pub fn leave_off(&self, name: &str) -> Result<(), McpError> {
+        let configured = self.load_configured_servers()?;
+        let owner = self.owner(name);
+        if let Some(config) = configured.iter().find(|server| server.name == name) {
+            owner.history.record(config, StartOutcome::Disconnected);
         }
+        owner.end_server(name)
+    }
+
+    pub fn shutdown_all(&self) {
+        let connected = std::mem::take(&mut *lock(&self.connections));
+        let clients: Vec<_> = connected.into_values().map(|entry| entry.client).collect();
+        shut_down(&clients);
+    }
+
+    /// Ends the servers of this directory for good. Returns once none of them runs, also none that
+    /// was just starting.
+    pub fn stop(&self) {
+        let _stopping = lock(&self.stopping);
+        let starting = {
+            let mut starts = lock(&self.starts);
+            starts.stopped = true;
+            std::mem::take(&mut starts.running)
+        };
+        self.starts_changed.notify_all();
+        let mut clients: Vec<_> = starting
+            .into_values()
+            .filter_map(|start| start.client)
+            .collect();
+        let connected = std::mem::take(&mut *lock(&self.connections));
+        clients.extend(connected.into_values().map(|entry| entry.client));
+        shut_down(&clients);
+        let starts = lock(&self.starts);
+        drop(
+            self.starts_changed
+                .wait_while(starts, |starts| starts.spawning > 0),
+        );
     }
 
     /// Lists all configured servers along with live connection status, discovered tools, and errors.
     pub fn list_servers(&self) -> Result<Vec<McpServerStatus>, McpError> {
-        let configs = self.load_configured_servers()?;
-        let conns = self
-            .connections
-            .lock()
-            .map_err(|_| McpError::Transport("MCP connections mutex poisoned".into()))?;
-        let errs = self
-            .last_errors
-            .lock()
-            .map_err(|_| McpError::Transport("MCP errors mutex poisoned".into()))?;
-        let tails = self
-            .last_stderr_tails
-            .lock()
-            .map_err(|_| McpError::Transport("MCP stderr tails mutex poisoned".into()))?;
-        Ok(configs
+        let shown = self.load_shown_servers()?;
+        let effective = self.load_configured_servers()?;
+        Ok(shown
             .iter()
-            .map(|cfg| {
-                status_from_parts(
-                    cfg,
-                    conns.get(&cfg.name),
-                    errs.get(&cfg.name).cloned(),
-                    tails.get(&cfg.name).cloned(),
-                )
+            .map(|config| {
+                let mut status = if effective.contains(config) {
+                    self.owner(&config.name).status_of(config)
+                } else {
+                    status_from_parts(config, None, None, None)
+                };
+                if config.enabled && !status.connected && !self.allows(config) {
+                    let err = McpError::ServerNotAccepted(config.name.clone());
+                    status.last_error = Some(err.to_string());
+                }
+                status
             })
             .collect())
     }
 
-    /// Updates the workspace root and reconciles active MCP connections with the newly merged
-    /// global + project configuration (disconnecting stale/disabled/project-changed servers and
-    /// best-effort connecting enabled servers).
-    pub fn sync_workspace_servers(&self, workspace_root: Option<PathBuf>) -> Vec<McpServerStatus> {
-        self.set_workspace_root(workspace_root);
+    fn status_of(&self, config: &McpServerConfig) -> McpServerStatus {
+        let error = lock(&self.last_errors).get(&config.name).cloned();
+        let tail = lock(&self.last_stderr_tails).get(&config.name).cloned();
+        let connections = lock(&self.connections);
+        status_from_parts(config, connections.get(&config.name), error, tail)
+    }
+
+    /// Brings the connections in line with the configuration: starts what is enabled, also after a
+    /// failure, and ends what is gone, disabled or configured differently. Waits for the outcome.
+    pub fn reconcile(self: &Arc<Self>) -> Vec<McpServerStatus> {
+        for config in self.load_configured_servers().unwrap_or_default() {
+            self.owner(&config.name).history.forget(&config.name);
+        }
+        self.ensure_started();
+        self.wait_started(None, &|| false);
+        self.list_servers().unwrap_or_default()
+    }
+
+    /// Like [`Self::reconcile`], but leaves servers alone that failed or were disconnected, and
+    /// does not wait.
+    pub fn ensure_started(self: &Arc<Self>) {
         let Ok(configured) = self.load_configured_servers() else {
-            return Vec::new();
+            return;
         };
-        let configured_map: BTreeMap<String, McpServerConfig> = configured
-            .iter()
-            .map(|cfg| (cfg.name.clone(), cfg.clone()))
+        let (shared, own): (Vec<_>, Vec<_>) = configured
+            .into_iter()
+            .partition(|config| self.is_shared(config));
+        self.end_outdated(&own);
+        self.start_all(own);
+        if let Some(manager) = &self.shared
+            && let Ok(all) = manager.load_configured_servers()
+        {
+            manager.end_outdated(&all);
+            manager.start_all(shared);
+        }
+    }
+
+    fn end_outdated(&self, configured: &[McpServerConfig]) {
+        let mut running: Vec<McpServerConfig> = lock(&self.connections)
+            .values()
+            .map(|entry| entry.config.clone())
             .collect();
+        running.extend(
+            lock(&self.starts)
+                .running
+                .values()
+                .map(|start| start.config.clone()),
+        );
+        for config in running {
+            if !config.enabled || !configured.contains(&config) {
+                let _ = self.end_server(&config.name);
+            }
+        }
+    }
 
-        let to_disconnect: Vec<String> = self
-            .connections
-            .lock()
-            .map(|guard| {
-                guard
-                    .iter()
-                    .filter(|(name, entry)| match configured_map.get(*name) {
-                        None => true,
-                        Some(new_cfg) => !new_cfg.enabled || new_cfg != &entry.config,
-                    })
-                    .map(|(name, _)| name.clone())
-                    .collect()
+    fn start_all(self: &Arc<Self>, configured: Vec<McpServerConfig>) {
+        for config in configured {
+            let left_off = matches!(
+                self.history.of(&config),
+                Some(StartOutcome::Failed | StartOutcome::Disconnected)
+            );
+            let up = lock(&self.connections).contains_key(&config.name)
+                || lock(&self.starts).running.contains_key(&config.name);
+            if !config.enabled || left_off || up {
+                continue;
+            }
+            // Registered here already, so that whoever waits next sees it.
+            let Ok(attempt) = self.begin_start(config) else {
+                continue;
+            };
+            let (config, id) = (attempt.config.clone(), attempt.id);
+            std::mem::forget(attempt);
+            let manager = Arc::clone(self);
+            std::thread::spawn(move || {
+                let _ = manager.run_start(StartAttempt {
+                    manager: &manager,
+                    config,
+                    id,
+                });
+            });
+        }
+    }
+
+    /// Waits until the servers of this directory that are being started have connected or failed.
+    /// With a `limit`, those that exceeded one before are not waited for.
+    pub fn wait_started(&self, limit: Option<Duration>, cancelled: &dyn Fn() -> bool) {
+        let deadline = limit.map(|limit| Instant::now() + limit);
+        while !cancelled() {
+            let own = lock(&self.own).clone();
+            let mut starting = self.starting(|name| self.shared.is_none() || own.contains(name));
+            if let Some(shared) = &self.shared {
+                starting.extend(shared.starting(|name| !own.contains(name)));
+            }
+            if limit.is_some() {
+                starting.retain(|config| {
+                    self.owner(&config.name).history.of(config) != Some(StartOutcome::Slow)
+                });
+            }
+            if starting.is_empty() {
+                return;
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                for config in &starting {
+                    self.owner(&config.name)
+                        .history
+                        .record(config, StartOutcome::Slow);
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn starting(&self, wanted: impl Fn(&str) -> bool) -> Vec<McpServerConfig> {
+        lock(&self.starts)
+            .running
+            .values()
+            .filter(|start| wanted(&start.config.name))
+            .map(|start| start.config.clone())
+            .collect()
+    }
+
+    /// The servers this directory should have but that failed to start as they are configured.
+    pub fn failed_servers(&self) -> Vec<McpServerConfig> {
+        self.load_configured_servers()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|config| {
+                config.enabled
+                    && self.owner(&config.name).history.of(config) == Some(StartOutcome::Failed)
             })
-            .unwrap_or_default();
-        for name in to_disconnect {
-            let _ = self.disconnect_server(&name);
-        }
-
-        let mut statuses = Vec::with_capacity(configured.len());
-        for server in configured {
-            if !server.enabled {
-                statuses.push(status_from_parts(&server, None, None, None));
-                continue;
-            }
-            let already_connected = self
-                .connections
-                .lock()
-                .ok()
-                .is_some_and(|guard| guard.contains_key(&server.name));
-            if already_connected {
-                if let Ok(guard) = self.connections.lock()
-                    && let Some(entry) = guard.get(&server.name)
-                {
-                    statuses.push(status_from_parts(&server, Some(entry), None, None));
-                }
-                continue;
-            }
-            match self.connect_server(&server.name) {
-                Ok(status) => statuses.push(status),
-                Err(err) => {
-                    let tail = self.last_stderr_tail(&server.name);
-                    statuses.push(status_from_parts(&server, None, Some(err.to_string()), tail));
-                }
-            }
-        }
-        statuses
+            .collect()
     }
 
     /// Returns Mutsuki [`AgentToolDescriptor`] entries for every tool on every connected MCP server,
@@ -503,26 +913,40 @@ impl McpManager {
     /// read-only `mcp.read_resource` and `mcp.get_prompt` meta-tools when at least one server is
     /// connected.
     pub fn tool_descriptors(&self) -> Vec<AgentToolDescriptor> {
-        let Ok(conns) = self.connections.lock() else {
-            return Vec::new();
-        };
-        if conns.is_empty() {
+        let mut descriptors = self.own_tools(|_| true);
+        if let Some(shared) = &self.shared {
+            let own = lock(&self.own).clone();
+            descriptors.extend(shared.own_tools(|name| !own.contains(name)));
+        }
+        if !self.has_connections() {
             return Vec::new();
         }
-        let mut descriptors = Vec::new();
-        for (server_name, entry) in conns.iter() {
-            let mut tools = entry.tools.clone();
-            tools.sort_by(|a, b| a.name.cmp(&b.name));
-            for tool in &tools {
-                descriptors.push(descriptor_for_mcp_tool(
-                    server_name,
-                    tool,
-                    entry.config.requires_approval,
-                ));
-            }
-        }
+        descriptors.sort_by(|a, b| a.name.cmp(&b.name));
         descriptors.extend(builtin_tool_descriptors());
         descriptors
+    }
+
+    fn has_connections(&self) -> bool {
+        !lock(&self.connections).is_empty()
+            || self.shared.as_ref().is_some_and(|shared| {
+                let own = lock(&self.own);
+                lock(&shared.connections)
+                    .keys()
+                    .any(|name| !own.contains(name))
+            })
+    }
+
+    fn own_tools(&self, wanted: impl Fn(&str) -> bool) -> Vec<AgentToolDescriptor> {
+        lock(&self.connections)
+            .iter()
+            .filter(|(name, _)| wanted(name))
+            .flat_map(|(name, entry)| {
+                entry
+                    .tools
+                    .iter()
+                    .map(|tool| descriptor_for_mcp_tool(name, tool, entry.config.requires_approval))
+            })
+            .collect()
     }
 
     /// Returns whether the server hosting `namespaced_name` requires explicit user approval.
@@ -538,10 +962,7 @@ impl McpManager {
                 "invalid MCP tool name `{namespaced_name}`, expected `mcp.<server>.<tool>`"
             ))
         })?;
-        let conns = self
-            .connections
-            .lock()
-            .map_err(|_| McpError::Transport("MCP connections mutex poisoned".into()))?;
+        let conns = lock(&self.owner(server_name).connections);
         let entry = conns
             .get(server_name)
             .ok_or_else(|| McpError::ServerNotConnected(server_name.to_owned()))?;
@@ -567,10 +988,7 @@ impl McpManager {
                 "invalid MCP tool name `{namespaced_name}`, expected `mcp.<server>.<tool>`"
             ))
         })?;
-        let conns = self
-            .connections
-            .lock()
-            .map_err(|_| McpError::Transport("MCP connections mutex poisoned".into()))?;
+        let conns = lock(&self.owner(server_name).connections);
         let entry = conns
             .get(server_name)
             .ok_or_else(|| McpError::ServerNotConnected(server_name.to_owned()))?;
@@ -633,49 +1051,59 @@ impl McpManager {
     where
         F: FnMut(&McpClient) -> Result<T, McpError>,
     {
-        let is_stdio = self
-            .connections
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard.get(server_name).map(|entry| {
-                    matches!(
-                        entry.config.transport,
-                        crate::config::McpTransportConfig::Stdio { .. }
-                    )
-                })
-            })
-            .unwrap_or(false);
-        let client = match self.connected_client(server_name) {
-            Ok(client) if !client.is_closed() => client,
-            Ok(_) => {
-                self.connect_server(server_name)?;
-                self.connected_client(server_name)?
-            }
-            Err(err) => return Err(err),
+        let client = self.connected_client(server_name)?;
+        let client = if client.is_closed() {
+            self.reconnect(server_name, &client)?
+        } else {
+            client
         };
         match op(&client) {
             Ok(res) => Ok(res),
-            Err(McpError::ProcessExited { .. }) | Err(McpError::SessionExpired { .. }) => {
-                self.connect_server(server_name)?;
-                let fresh = self.connected_client(server_name)?;
-                op(&fresh)
+            Err(err) => {
+                let lost = match &err {
+                    McpError::ProcessExited { .. } | McpError::SessionExpired { .. } => true,
+                    McpError::Transport(_) => client.is_closed() || self.is_stdio(server_name),
+                    _ => false,
+                };
+                if !lost {
+                    return Err(err);
+                }
+                op(&*self.reconnect(server_name, &client)?)
             }
-            Err(McpError::Transport(_)) if is_stdio || client.is_closed() => {
-                self.connect_server(server_name)?;
-                let fresh = self.connected_client(server_name)?;
-                op(&fresh)
-            }
-            Err(err) => Err(err),
         }
     }
 
+    /// Several runs may lose the same connection; the first one replaces it for all.
+    fn reconnect(
+        &self,
+        server_name: &str,
+        lost: &Arc<McpClient>,
+    ) -> Result<Arc<McpClient>, McpError> {
+        let owner = self.owner(server_name);
+        let _reconnecting = lock(&owner.reconnecting);
+        if let Ok(client) = owner.connected_client(server_name)
+            && !Arc::ptr_eq(&client, lost)
+            && !client.is_closed()
+        {
+            return Ok(client);
+        }
+        owner.connect_server(server_name)?;
+        owner.connected_client(server_name)
+    }
+
+    fn is_stdio(&self, server_name: &str) -> bool {
+        lock(&self.owner(server_name).connections)
+            .get(server_name)
+            .is_some_and(|entry| {
+                matches!(
+                    entry.config.transport,
+                    crate::config::McpTransportConfig::Stdio { .. }
+                )
+            })
+    }
+
     fn connected_client(&self, server_name: &str) -> Result<Arc<McpClient>, McpError> {
-        let conns = self
-            .connections
-            .lock()
-            .map_err(|_| McpError::Transport("MCP connections mutex poisoned".into()))?;
-        conns
+        lock(&self.owner(server_name).connections)
             .get(server_name)
             .map(|entry| Arc::clone(&entry.client))
             .ok_or_else(|| McpError::ServerNotConnected(server_name.to_owned()))
@@ -706,13 +1134,26 @@ impl McpManager {
             guard.remove(server_name);
         }
     }
+}
 
-    fn last_stderr_tail(&self, server_name: &str) -> Option<Vec<String>> {
-        self.last_stderr_tails
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(server_name).cloned())
+impl Starts {
+    fn is_current(&self, name: &str, id: u64) -> bool {
+        !self.stopped && self.running.get(name).is_some_and(|start| start.id == id)
     }
+}
+
+fn shut_down(clients: &[Arc<McpClient>]) {
+    std::thread::scope(|scope| {
+        for client in clients {
+            scope.spawn(move || client.shutdown());
+        }
+    });
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Drop for McpManager {

@@ -146,6 +146,7 @@ pub fn git_detailed_status_entries_from_snapshot_with_truncated(
         unstaged: snapshot.unstaged.clone(),
         untracked: snapshot.untracked.clone(),
         is_git_repo: snapshot.is_git_repo,
+        has_commits: snapshot.has_commits,
     };
     git_status_entries_from_snapshot_with_truncated(&basic)
 }
@@ -355,6 +356,7 @@ pub fn parse_unified_diff_to_rows(raw: &str) -> (Vec<DiffFileRow>, bool) {
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct GitStore {
     pub git_is_repo: bool,
+    pub git_has_commits: bool,
     pub git_branch: String,
     pub git_branches: Vec<String>,
     pub new_branch_form_open: bool,
@@ -405,6 +407,7 @@ impl GitStore {
     pub fn initial(git_status_summary: String) -> Self {
         Self {
             git_is_repo: false,
+            git_has_commits: false,
             git_branch: String::new(),
             git_branches: Vec::new(),
             new_branch_form_open: false,
@@ -461,6 +464,7 @@ mod tests {
     fn git_status_and_diff_truncation_flags_are_reported_honestly() {
         let mut snapshot = GitStatusSnapshot {
             is_git_repo: true,
+            has_commits: true,
             branch: Some(String::from("main")),
             staged: Vec::new(),
             unstaged: Vec::new(),

@@ -652,6 +652,7 @@ fn execute_cli(
         // Reports the scopes, tools and providers of a booted runtime, which writes on startup.
         ServiceCommand::InspectRuntime => {
             let runtime = LiliaHarnessRuntime::open(acquire_writer()?, parsed.mode)?;
+            runtime.reconcile_workspace_servers();
             serde_json::to_value(runtime.inspect_runtime()?)?
         }
         ServiceCommand::CreateProject { name, root } => {

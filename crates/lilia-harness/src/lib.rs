@@ -10,6 +10,7 @@ pub mod context_cache;
 pub mod conversation_bridge;
 mod conversation_changes;
 mod conversation_workspace;
+mod directory_settings;
 pub mod domain_views;
 mod editor_context;
 pub mod engine;
@@ -19,6 +20,7 @@ mod fork_source;
 mod gemini;
 mod home_editor;
 mod home_reader;
+mod mcp_directories;
 pub mod memory_service;
 mod message_search;
 pub mod mode;
@@ -27,6 +29,7 @@ pub mod permission_mode;
 pub mod plan_mode;
 pub mod pricing;
 pub mod profile_store;
+mod project_commands;
 mod project_overview;
 pub mod prompt_engine;
 pub mod provider_config;
@@ -91,6 +94,7 @@ pub use conversation_workspace::{
     ConversationWorkspaces, MergeFile, MergeOverview, PreparedWorkspace, WorkspaceRef,
     WorktreeRemoval, directory_size,
 };
+pub use directory_settings::{DirectorySettings, changed_hook};
 pub use domain_views::{
     DomainItemSummary, DomainSummary, read_domain_summary, read_domain_summary_with_memories,
 };
@@ -151,8 +155,8 @@ pub use lilia_plugin_mcp::{
     McpResourceDefinition, McpServerConfig, McpServerStatus, McpTransportConfig, TOOL_GET_PROMPT,
     TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE, delete_oauth_tokens,
     delete_server_auth_token, discover_oauth_metadata, persist_oauth_tokens, read_oauth_tokens,
-    read_server_auth_token, run_oauth_pkce_login, scoped_oauth_credential_key, store_oauth_tokens,
-    store_server_auth_token,
+    read_server_auth_token, run_oauth_pkce_login, scoped_oauth_credential_key, sign_in,
+    store_oauth_tokens, store_server_auth_token,
 };
 pub use lilia_plugin_project::{ApprovalChange, ApprovalDescription};
 pub use lilia_plugin_ptc::{
@@ -188,6 +192,10 @@ pub use lilia_product::show_hidden_characters;
 pub use lilia_storage::{
     LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
 };
+pub use lilia_storage::{
+    ProjectCommand, ProjectCommandDetail, ProjectCommandForm, ProjectCommandKind, visible,
+};
+pub use mcp_directories::WindowWorkspace;
 pub use memory_service::{
     ExtractedMemoryCandidate, MEMORY_CONTEXT_PLUGIN_ID, MEMORY_CONTEXT_PROVIDER_ID,
     MEMORY_DELETE_TOOL_NAME, MEMORY_SAVE_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME,
@@ -234,6 +242,7 @@ pub use profile_store::{
     load_all_profile_specs, load_custom_profile, load_profile_spec, profile_override_path,
     profiles_dir, save_custom_profile, save_profile_spec, validate_custom_profile_name,
 };
+pub use project_commands::ProjectCommandRequest;
 pub use project_overview::{
     ConversationUsage, ProjectUsage, ProjectUsageReader, UsageRange, attention_line,
 };

@@ -1,6 +1,7 @@
 mod dialogs;
 mod merge_dialog;
 mod overlays;
+mod project_commands_dialog;
 mod titlebar;
 
 use std::time::Duration;
@@ -113,6 +114,7 @@ pub struct MountedWorkbenchHandles {
     pub artifact_preview_dialog: Entity<Dialog>,
     pub workspace_settings_dialog: Entity<Dialog>,
     pub merge_dialog: Entity<Dialog>,
+    pub project_commands_dialog: Entity<Dialog>,
     pub new_task_dialog: Entity<Dialog>,
     pub start_early_dialog: Entity<Dialog>,
     pub new_milestone_dialog: Entity<Dialog>,
@@ -308,7 +310,7 @@ pub fn mount_workbench_view_with_handles(
                         merge_dialog,
                         new_task_dialog,
                         start_early_dialog,
-                        (new_milestone_dialog, complete_early_dialog),
+                        (new_milestone_dialog, complete_early_dialog, project_commands_dialog),
                         sidebar_context_menu,
                     ),
                 ),
@@ -336,6 +338,7 @@ pub fn mount_workbench_view_with_handles(
         let settings_editor_drawer_ref = entity_ref::<Drawer>();
         let workspace_settings_dialog_ref = entity_ref::<Dialog>();
         let merge_dialog_ref = entity_ref::<Dialog>();
+        let project_commands_dialog_ref = entity_ref::<Dialog>();
         let new_task_dialog_ref = entity_ref::<Dialog>();
         let start_early_dialog_ref = entity_ref::<Dialog>();
         let new_milestone_dialog_ref = entity_ref::<Dialog>();
@@ -370,6 +373,10 @@ pub fn mount_workbench_view_with_handles(
         let workspace_settings_dialog =
             dialogs::build_workspace_settings_dialog(store, workspace_settings_dialog_ref);
         let merge_dialog = merge_dialog::build_merge_dialog(store, merge_dialog_ref);
+        let project_commands_dialog = project_commands_dialog::build_project_commands_dialog(
+            store,
+            project_commands_dialog_ref,
+        );
         let new_task_dialog = build_new_task_dialog(store, new_task_dialog_ref);
         let start_early_dialog = build_start_early_dialog(store, start_early_dialog_ref);
         let new_milestone_dialog = build_new_milestone_dialog(store, new_milestone_dialog_ref);
@@ -430,7 +437,8 @@ pub fn mount_workbench_view_with_handles(
         .overlay(start_early_dialog)
         .overlay(new_milestone_dialog)
         .overlay(complete_early_dialog)
-        .overlay(sidebar_context_menu);
+        .overlay(sidebar_context_menu)
+        .overlay(project_commands_dialog);
 
         let root = widget(Stack::fill_column(0.0).with_layout(|layout| {
             layout.position = PositionSpec::Relative;
@@ -461,7 +469,11 @@ pub fn mount_workbench_view_with_handles(
                             merge_dialog_ref,
                             new_task_dialog_ref,
                             start_early_dialog_ref,
-                            (new_milestone_dialog_ref, complete_early_dialog_ref),
+                            (
+                                new_milestone_dialog_ref,
+                                complete_early_dialog_ref,
+                                project_commands_dialog_ref,
+                            ),
                             sidebar_context_menu_ref,
                         ),
                     ),
@@ -484,6 +496,7 @@ pub fn mount_workbench_view_with_handles(
         let settings_editor_drawer_id = settings_editor_drawer.stable_id();
         let workspace_settings_dialog_id = workspace_settings_dialog.stable_id();
         let merge_dialog_id = merge_dialog.stable_id();
+        let project_commands_dialog_id = project_commands_dialog.stable_id();
         let new_task_dialog_id = new_task_dialog.stable_id();
         let start_early_dialog_id = start_early_dialog.stable_id();
         let new_milestone_dialog_id = new_milestone_dialog.stable_id();
@@ -521,6 +534,13 @@ pub fn mount_workbench_view_with_handles(
                     .is_some()
             {
                 store.project_page().complete_early().set(None);
+            }
+            if closing.root == project_commands_dialog_id
+                && store.shell().project_commands().get_untracked().is_some()
+            {
+                view_cx.dispatch_program_all(DesktopMessage::from(
+                    ShellMsg::AnswerProjectCommands(false),
+                ));
             }
             if closing.root == merge_dialog_id
                 && store
@@ -683,6 +703,7 @@ pub fn mount_workbench_view_with_handles(
         artifact_preview_dialog,
         workspace_settings_dialog,
         merge_dialog,
+        project_commands_dialog,
         new_task_dialog,
         start_early_dialog,
         new_milestone_dialog,

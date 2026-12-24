@@ -9,7 +9,7 @@ use nana_ui::runtime::view::StorePath;
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, gpu_probe};
 use nana_ui_platform::WindowId;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::desk::{Desk, git, repository, snapshot};
 use super::support::{ScriptedAdapter, text, tool_call};
@@ -66,15 +66,20 @@ impl Desk {
         self.send(ConversationMsg::SubmitPrompt);
     }
 
-    pub(super) fn click(&mut self, target: &str) {
+    fn try_click(&mut self, target: &str) -> Value {
         let answer = crate::agent_debug::handle_sync_request(
             &mut self.app,
             WindowId::PRIMARY,
             self.document.context_mut(),
             &json!({ "command": "ui-click", "targetId": target }),
         );
-        assert_eq!(answer["ok"], true, "{target}: {answer}");
         self.layout();
+        answer
+    }
+
+    pub(super) fn click(&mut self, target: &str) {
+        let answer = self.try_click(target);
+        assert_eq!(answer["ok"], true, "{target}: {answer}");
     }
 
     fn allow_edits(&self, conversation: &str) {
@@ -913,12 +918,12 @@ fn files_edited_while_the_worktree_is_removed_are_named_afterwards() {
 }
 
 /// A second window with its document.
-struct Beside(RuntimeDocument);
+pub(super) struct Beside(RuntimeDocument);
 
 impl Beside {
-    const WINDOW: WindowId = WindowId(2);
+    pub(super) const WINDOW: WindowId = WindowId(2);
 
-    fn open(desk: &mut Desk, show: ShellMsg) -> Self {
+    pub(super) fn open(desk: &mut Desk, show: ShellMsg) -> Self {
         let id = DocumentId::new(9_101).unwrap();
         let mut document = RuntimeDocument::new(id);
         desk.app
@@ -929,7 +934,7 @@ impl Beside {
         window
     }
 
-    fn send(&mut self, desk: &mut Desk, message: impl Into<DesktopMessage>) {
+    pub(super) fn send(&mut self, desk: &mut Desk, message: impl Into<DesktopMessage>) {
         let cx = self.0.context_mut();
         desk.app
             .process_desktop_message(Self::WINDOW, cx, None, message.into())
@@ -1341,6 +1346,10 @@ fn a_worktree_that_cannot_be_made_is_not_chosen() {
     let first = desk.active();
     let asked = adapter.requests().len();
     desk.start_new();
+    desk.click(target_ids::STATUS_WORKPLACE);
+    let answer = desk.try_click(target_ids::WORKPLACE_WORKTREE);
+    assert_eq!(answer["ok"], false, "{answer}");
+    desk.click(target_ids::STATUS_WORKPLACE);
     desk.try_send(WorkplaceMsg::Choose { worktree: true })
         .expect_err("refused");
     assert_eq!(desk.kind(), Workplace::ProjectDirectory);
@@ -1496,6 +1505,47 @@ fn terminals_and_settings_follow_the_worktree_across_a_restart() {
     desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
     assert!(!worktree.exists());
     assert_eq!(settings.worktrees().get_untracked(), Some(Vec::new()));
+}
+
+#[test]
+fn settings_show_the_servers_of_the_directory_the_conversation_works_in() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path().canonicalize().unwrap();
+    let servers = |desk: &Desk| -> Vec<String> {
+        let rows = desk.store().settings().mcp_servers().get_untracked();
+        rows.into_iter().map(|row| row.name).collect()
+    };
+    let config = |name: &str| {
+        let server = json!({ "command": "no-such-command", "args": [name] });
+        json!({ "mcpServers": { name: server } }).to_string()
+    };
+    let (mut desk, adapter) = open(home.path(), &root);
+    let plain = desk.conversation(&adapter, "plain", &[]);
+    let (conversation, worktree) =
+        desk.worktree_conversation(&adapter, "work", ".mcp.json", &config("of-worktree"));
+    std::fs::write(root.join(".mcp.json"), config("of-project")).unwrap();
+    let select = |desk: &mut Desk, conversation: &str| {
+        let context = desk.document.context_mut();
+        desk.app
+            .select_conversation(WindowId::PRIMARY, context, conversation)
+            .unwrap();
+        desk.send(ShellMsg::AnswerProjectCommands(false));
+        servers(desk)
+    };
+    assert_eq!(select(&mut desk, &plain), ["of-project"]);
+    assert_eq!(select(&mut desk, &conversation), ["of-worktree"]);
+    drop(desk);
+
+    let (mut desk, _) = open(home.path(), &root);
+    assert_eq!(select(&mut desk, &conversation), ["of-worktree"]);
+    desk.send(WorkplaceMsg::EndWorktree {
+        conversation_id: conversation,
+        end: WorktreeEnd::Remove,
+    });
+    desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
+    assert!(!worktree.exists());
+    assert_eq!(servers(&desk), ["of-project"]);
 }
 
 /// Set `LILIA_WORKPLACE_SNAPSHOT_DIR` to keep the images.

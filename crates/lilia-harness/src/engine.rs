@@ -19,7 +19,7 @@ use lilia_plugin_extensions::{
     SKILLS_CONTEXT_PROVIDER_ID, ScopedHookMessageBuffer, SkillDirectoryWatcher,
     SkillDiscoveryReport, SkillsContextConfig,
 };
-use lilia_plugin_mcp::{MCP_TOOL_PROTOCOL, McpConfigStore, McpManager};
+use lilia_plugin_mcp::{MCP_TOOL_PROTOCOL, McpError};
 use lilia_plugin_project::{
     CONTEXT_PROVIDER_ID as TASK_CONTEXT_PROVIDER_ID, TaskScope, TaskTools, WRITE_TOOLS,
 };
@@ -87,6 +87,7 @@ use crate::compact::{ContextBudgetPlan, estimate_messages_tokens};
 use crate::context_cache::LiliaContextPrefixOrder;
 use crate::extension_sources::{ExtensionSources, model_prompt_evaluator};
 use crate::gemini::{GEMINI_PROTOCOL, GeminiAdapter};
+use crate::mcp_directories::{McpDirectories, McpPlace, McpSources, McpUser, WindowWorkspace};
 use crate::memory_service::{
     MEMORY_CONTEXT_PROVIDER_ID, MemoryService, memory_context_plugin_with_queries,
     memory_tool_descriptors, memory_tools_plugin,
@@ -104,6 +105,7 @@ use crate::plan_mode::{
     submit_plan_tool_descriptor,
 };
 use crate::pricing::{ResolvedModelLimits, resolve_model_limits};
+use crate::project_commands::SessionProjects;
 use crate::prompt_engine::{
     PromptAssemblyInspection, PromptAssemblyInspectionInput, ResolvedPromptTarget,
     assemble_static_system_segments, build_prompt_assembly_inspection,
@@ -653,7 +655,6 @@ pub struct LiliaAgentEngineConfig {
     pub browser_user_data_dir: Option<PathBuf>,
     pub browser_backend: Option<Arc<dyn BrowserBackend>>,
     pub web_plugin_config: Option<WebPluginConfig>,
-    pub mcp_manager: Option<Arc<McpManager>>,
     pub plan_modes: Option<Arc<PlanModeRegistry>>,
     pub permission_modes: Option<Arc<PermissionModeRegistry>>,
     pub product_store: Option<Arc<SqliteProductStore>>,
@@ -689,7 +690,6 @@ impl LiliaAgentEngineConfig {
             browser_user_data_dir: None,
             browser_backend: None,
             web_plugin_config: None,
-            mcp_manager: None,
             plan_modes: None,
             permission_modes: None,
             product_store: None,
@@ -1352,7 +1352,7 @@ pub struct LiliaAgentEngine {
     workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
     plugins_root: Option<PathBuf>,
     browser_sessions: Arc<BrowserSessionManager>,
-    mcp_manager: Arc<McpManager>,
+    mcp: Arc<McpDirectories>,
     lsp_manager: Arc<LspManager>,
     web_search_config: Arc<RwLock<WebSearchConfig>>,
     terminal_execution_tracker: Arc<TerminalExecutionTracker>,
@@ -1506,9 +1506,15 @@ impl LiliaAgentEngine {
                 }),
             };
         let checkpoint_store = Arc::new(WorkspaceCheckpointStore::from_lilia_home(&lilia_home));
-        let mcp_manager = config.mcp_manager.clone().unwrap_or_else(|| {
-            let store = McpConfigStore::new(&lilia_home, config.workspace_root.clone());
-            Arc::new(McpManager::new(store))
+        let projects = Arc::new(SessionProjects {
+            workspace_root: config.workspace_root.clone(),
+            store: config.product_store.clone(),
+            parent_sessions: config.subagent_parent_sessions.clone(),
+        });
+        let mcp = McpDirectories::new(McpSources {
+            lilia_home: lilia_home.clone(),
+            resolver: effective_workspace_resolver.clone(),
+            projects: Arc::clone(&projects),
         });
         let lsp_manager = Arc::new(
             LspManager::from_lilia_home(&lilia_home)
@@ -1620,11 +1626,6 @@ impl LiliaAgentEngine {
                 .map_err(|err| HarnessError::Agent(err.message))?;
         }
         for descriptor in lilia_plugin_mcp::builtin_tool_descriptors() {
-            tools
-                .register(descriptor)
-                .map_err(|err| HarnessError::Agent(err.message))?;
-        }
-        for descriptor in lilia_plugin_mcp::tool_descriptors(&mcp_manager) {
             tools
                 .register(descriptor)
                 .map_err(|err| HarnessError::Agent(err.message))?;
@@ -1835,6 +1836,7 @@ impl LiliaAgentEngine {
                 Arc::clone(&browser_sessions),
                 effective_workspace_resolver.clone(),
             ),
+            Arc::clone(&mcp),
         );
         for provider_cfg in &config.providers {
             let (pid, _, _) = provider_meta(provider_cfg);
@@ -1878,6 +1880,7 @@ impl LiliaAgentEngine {
                 bundle.model.clone(),
                 Arc::clone(&provider_models),
             )),
+            projects,
         };
         let hook_bridge = Arc::new(HarnessPtcHookBridge {
             extensions: extensions.clone(),
@@ -1920,7 +1923,8 @@ impl LiliaAgentEngine {
             effective_workspace_resolver.clone(),
             session_workspace_overrides,
         )
-        .with_active_session_skills(Arc::clone(&active_session_skills));
+        .with_active_session_skills(Arc::clone(&active_session_skills))
+        .with_mcp(Arc::clone(&mcp));
         if let Some(parent_map) = config.subagent_parent_sessions.as_ref() {
             subagent_mgr = subagent_mgr.with_parent_sessions(Arc::clone(parent_map));
         }
@@ -2067,7 +2071,7 @@ impl LiliaAgentEngine {
 
         let sync_bundle = bundle.clone();
         // Both keep this callback, so owning them here would keep the engine's stores alive forever.
-        let sync_mcp = Arc::downgrade(&mcp_manager);
+        let sync_mcp = Arc::downgrade(&mcp);
         let sync_creator = Arc::downgrade(&creator_plugin_runtime);
         let sync_mounted = Arc::clone(&mounted_context_providers);
         let sync_user_providers = Arc::clone(&user_context_providers);
@@ -2077,10 +2081,20 @@ impl LiliaAgentEngine {
             else {
                 return;
             };
-            let mcp_tools: Vec<String> = lilia_plugin_mcp::tool_descriptors(&sync_mcp)
+            let mcp_tools: Vec<String> = sync_mcp
+                .tool_descriptors()
                 .into_iter()
-                .map(|d| d.name)
+                .map(|descriptor| {
+                    let name = descriptor.name.clone();
+                    let _ = sync_bundle.tools.register(descriptor);
+                    name
+                })
                 .collect();
+            lilia_plugin_creator::sync_tool_registry_allowlist_with_extra(
+                &sync_bundle.tools,
+                &sync_creator,
+                &mcp_tools,
+            );
             let mut user_tools: Vec<String> = sync_creator
                 .loaded_plugins()
                 .into_iter()
@@ -2147,7 +2161,7 @@ impl LiliaAgentEngine {
                 .collect();
             sync_bundle.context.set_tools(ordered);
         });
-        mcp_manager.set_tools_changed_callback(Arc::clone(&on_live_reload));
+        mcp.set_tools_changed_callback(Arc::clone(&on_live_reload));
 
         if let Some(plugins_root) = &config.plugins_root {
             let mounted_snapshot_for_creator = mounted_context_providers
@@ -2200,7 +2214,11 @@ impl LiliaAgentEngine {
         enabled_plugins.push(web_tools_loaded.manifest.plugin_id.clone());
         bootstrapper.register_loaded_plugin(web_tools_loaded);
 
-        let mcp_tools_loaded = lilia_plugin_mcp::tools_plugin(Arc::clone(&mcp_manager)).build();
+        let mcp_tools_loaded = lilia_plugin_mcp::tools_plugin({
+            let mcp = Arc::clone(&mcp);
+            Arc::new(move |session_id| mcp.of_session(session_id))
+        })
+        .build();
         enabled_plugins.push(mcp_tools_loaded.manifest.plugin_id.clone());
         bootstrapper.register_loaded_plugin(mcp_tools_loaded);
 
@@ -2326,6 +2344,7 @@ impl LiliaAgentEngine {
         let ptc_product_store = config.product_store.clone();
         let ptc_subagent_parents = config.subagent_parent_sessions.clone();
         let ptc_subagents = Arc::clone(&subagent_manager);
+        let ptc_mcp = Arc::downgrade(&mcp);
         let ptc_cancel_generations = Arc::clone(&cancel_generations);
         let mut ptc_cfg = PtcPluginConfig::new()
             .with_stop_resolver(Arc::new(move |session_id| {
@@ -2354,11 +2373,15 @@ impl LiliaAgentEngine {
                         )
                     })
                     .is_some_and(|tid| ptc_allowed_plan_modes.is_enabled(&tid));
-                let allowed = ptc_tools
+                let mut tools = ptc_tools
                     .list(AgentToolListRequest {
                         profile_id: Some(profile_id),
                     })
-                    .tools
+                    .tools;
+                if let Some(mcp) = ptc_mcp.upgrade() {
+                    mcp.scope_tools(session_id, &mut tools);
+                }
+                let allowed = tools
                     .into_iter()
                     .filter(|tool| {
                         !in_plan_mode
@@ -2547,6 +2570,20 @@ impl LiliaAgentEngine {
             .bind(runtime.host_context())
             .map_err(|err| HarnessError::Runtime(err.to_string()))?;
 
+        let run_states = Arc::<crate::ConversationRunStates>::default();
+        run_states.set_settled({
+            let mcp = Arc::downgrade(&mcp);
+            let run_states = Arc::downgrade(&run_states);
+            Arc::new(move |conversation_id| {
+                let (Some(mcp), Some(run_states)) = (mcp.upgrade(), run_states.upgrade()) else {
+                    return;
+                };
+                mcp.leave(&McpUser::Conversation(conversation_id.clone()), || {
+                    run_states.is_busy(conversation_id)
+                });
+            })
+        });
+
         Ok(Self {
             runtime,
             bundle,
@@ -2558,7 +2595,7 @@ impl LiliaAgentEngine {
             workspace_resolver: effective_workspace_resolver,
             plugins_root: config.plugins_root,
             browser_sessions,
-            mcp_manager,
+            mcp,
             lsp_manager,
             web_search_config,
             terminal_execution_tracker,
@@ -2608,7 +2645,7 @@ impl LiliaAgentEngine {
             conversation_stream_hub,
             adapter_middleware,
             active_tasks: Mutex::new(BTreeMap::new()),
-            run_states: Arc::default(),
+            run_states,
             active_turn_ids,
             active_turn_prompts,
             cancel_generations,
@@ -2771,8 +2808,32 @@ impl LiliaAgentEngine {
         )
     }
 
-    pub fn mcp_manager(&self) -> Arc<McpManager> {
-        Arc::clone(&self.mcp_manager)
+    /// Brings the MCP servers `workspace` uses in line with their configuration, and waits for them.
+    pub fn reconcile_servers(&self, workspace: &WindowWorkspace) {
+        self.mcp.reconcile(&McpPlace::of_window(workspace));
+    }
+
+    /// Reads a resource from a server in the directory of the conversation.
+    pub(crate) fn read_conversation_mcp_resource(
+        &self,
+        conversation_id: &lilia_contracts::ConversationId,
+        server_name: &str,
+        uri: &str,
+    ) -> Result<Value, HarnessError> {
+        let bindings = match &self.product_store {
+            Some(store) => store.list_bindings_for_conversation(conversation_id)?,
+            None => Vec::new(),
+        };
+        let binding = bindings
+            .first()
+            .ok_or_else(|| McpError::ServerNotConnected(server_name.to_owned()))?;
+        Ok(self.mcp.ask(binding.agent_session.as_str(), |servers| {
+            servers.read_resource(server_name, uri)
+        })?)
+    }
+
+    pub(crate) fn mcp(&self) -> &Arc<McpDirectories> {
+        &self.mcp
     }
 
     /// Files with edits the user has not saved. The agent cannot write them until they are gone
@@ -2877,7 +2938,9 @@ impl LiliaAgentEngine {
     }
 
     pub fn sync_context_tools(&self) {
-        let active_mcp: BTreeSet<String> = lilia_plugin_mcp::tool_descriptors(&self.mcp_manager)
+        let active_mcp: BTreeSet<String> = self
+            .mcp
+            .tool_descriptors()
             .into_iter()
             .map(|d| d.name)
             .collect();
@@ -2900,10 +2963,10 @@ impl LiliaAgentEngine {
         }
     }
 
-    /// Registers all tools currently advertised by connected MCP servers into `ToolRegistry`
+    /// Registers the tools of all connected MCP servers, whatever their directory, into `ToolRegistry`
     /// and returns their canonical names (`mcp.<server>.<tool>`).
     pub fn register_mcp_tool_descriptors(&self) -> Result<Vec<String>, HarnessError> {
-        let descriptors = lilia_plugin_mcp::tool_descriptors(&self.mcp_manager);
+        let descriptors = self.mcp.tool_descriptors();
         let mut names = Vec::with_capacity(descriptors.len());
         for descriptor in descriptors {
             names.push(descriptor.name.clone());
@@ -2937,11 +3000,12 @@ impl LiliaAgentEngine {
         Ok(self.extensions.discover_skills(resolved.as_deref())?)
     }
 
-    pub fn hook_engine(&self, workspace_root: Option<&Path>) -> Result<HookEngine, HarnessError> {
-        let resolved = workspace_root
-            .map(Path::to_path_buf)
+    /// The hooks a session runs, which are read again every time.
+    pub(crate) fn hook_engine(&self, session_id: &str) -> Result<HookEngine, HarnessError> {
+        let workspace = self
+            .resolve_effective_workspace(Some(session_id))
             .or_else(|| self.resolve_effective_workspace(None));
-        Ok(self.extensions.hook_engine(resolved)?)
+        Ok(self.extensions.hook_engine(workspace, Some(session_id))?)
     }
 
     pub(crate) fn resolve_effective_workspace(&self, session_id: Option<&str>) -> Option<PathBuf> {
@@ -6925,13 +6989,13 @@ impl HarnessPtcHookBridge {
                 reason: "destructive or unverified terminal command blocked; requires explicit interactive approval".to_owned(),
             });
         }
-        let engine =
-            self.extensions
-                .hook_engine(workspace)
-                .map_err(|err| PtcError::HookDenied {
-                    tool: tool_name.to_owned(),
-                    reason: format!("failed loading hooks: {err}"),
-                })?;
+        let engine = self
+            .extensions
+            .hook_engine(workspace, session_id)
+            .map_err(|err| PtcError::HookDenied {
+                tool: tool_name.to_owned(),
+                reason: format!("failed loading hooks: {err}"),
+            })?;
         let turn_id = self.active_turn_id(session_id);
         let outcome = engine
             .run_pre_tool_use(session_id, turn_id.as_deref(), tool_name, input.clone())
@@ -7057,7 +7121,7 @@ impl HarnessPtcHookBridge {
         self.finish_call(tool_name, input, session_id, CallEnd::Completed(output));
         if let Ok(engine) = self
             .extensions
-            .hook_engine(self.resolve_workspace(session_id))
+            .hook_engine(self.resolve_workspace(session_id), session_id)
             && let Ok(outcome) = engine.run_post_tool_use(
                 session_id,
                 turn_id.as_deref(),
@@ -7084,7 +7148,7 @@ impl HarnessPtcHookBridge {
         self.finish_call(tool_name, input, session_id, CallEnd::Failed);
         if let Ok(engine) = self
             .extensions
-            .hook_engine(self.resolve_workspace(session_id))
+            .hook_engine(self.resolve_workspace(session_id), session_id)
             && let Ok(outcome) = engine.run_post_tool_use_failure(
                 session_id,
                 turn_id.as_deref(),
@@ -7711,7 +7775,7 @@ impl HookInterceptingToolRunner {
         let denied = |reason: String| ("agent.permission.denied", reason);
         let outcome = self
             .extensions
-            .hook_engine(workspace)
+            .hook_engine(workspace, req.session_id.as_deref())
             .map_err(|err| denied(format!("failed loading hooks: {err}")))?
             .run_pre_tool_use(
                 req.session_id.as_deref(),
@@ -8076,7 +8140,10 @@ impl Runner for HookInterceptingToolRunner {
                             .extend(self.drain_ptc_hook_messages(hook_ctx.session_id.as_deref()));
                     }
                     let workspace = self.resolve_workspace(hook_ctx.session_id.as_deref());
-                    let hook_engine = self.extensions.hook_engine(workspace).ok();
+                    let hook_engine = self
+                        .extensions
+                        .hook_engine(workspace, hook_ctx.session_id.as_deref())
+                        .ok();
 
                     if let Some(runner_res) = entry_completion.result.as_mut()
                         && let Some(output_val) = &runner_res.output
