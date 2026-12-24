@@ -504,6 +504,25 @@ pub struct TimelineRecalledMemory {
     pub title: String,
 }
 
+/// A file of the user's editor that was sent along with a message.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineAttachedFile {
+    pub path: String,
+    /// First and last selected line, counted from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<(u32, u32)>,
+    /// The unsaved changes of the file were included.
+    #[serde(default)]
+    pub unsaved: bool,
+    /// Something of the file was too long to include.
+    #[serde(default)]
+    pub omitted: bool,
+    /// The unsaved changes could not be told, because the saved file is binary or unreadable.
+    #[serde(default)]
+    pub unreadable: bool,
+}
+
 /// Strongly typed display payload embedded in [`TimelineProjectionEvent::payload`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimelineDisplayPayload {
@@ -518,6 +537,7 @@ pub struct TimelineDisplayPayload {
     pub key_node: bool,
     pub user_turn_index: Option<usize>,
     pub recalled_memories: Vec<TimelineRecalledMemory>,
+    pub attached_files: Vec<TimelineAttachedFile>,
 }
 
 impl TimelineDisplayPayload {
@@ -561,6 +581,12 @@ impl TimelineDisplayPayload {
                 String::from("recalledMemories"),
                 serde_json::to_value(&self.recalled_memories)
                     .unwrap_or(JsonValue::Array(Vec::new())),
+            );
+        }
+        if !self.attached_files.is_empty() {
+            payload.insert(
+                String::from("attachedFiles"),
+                serde_json::to_value(&self.attached_files).unwrap_or(JsonValue::Array(Vec::new())),
             );
         }
         payload
@@ -635,6 +661,10 @@ impl TimelineDisplayPayload {
                     .collect()
             })
             .unwrap_or_default();
+        let attached_files = payload
+            .and_then(|map| map.get("attachedFiles"))
+            .and_then(|val| serde_json::from_value(val.clone()).ok())
+            .unwrap_or_default();
 
         Self {
             role,
@@ -648,6 +678,7 @@ impl TimelineDisplayPayload {
             key_node,
             user_turn_index,
             recalled_memories,
+            attached_files,
         }
     }
 }

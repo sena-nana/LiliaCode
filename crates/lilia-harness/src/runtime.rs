@@ -91,6 +91,7 @@ use crate::conversation_workspace::{
     PreparedWorkspace, WorkspaceRef, has_worktree, load_workspace, open_worktree, prepare_workspace,
 };
 use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
+use crate::editor_context::EditorContext;
 use crate::engine::{
     ConversationStreamHandle, DEFAULT_MAX_WORKSPACE_READ_BYTES, DEFAULT_TURN_TIMEOUT_SECS,
     LiliaAgentEngine, LiliaAgentEngineConfig, LiliaProviderConfig, ReasoningEffort,
@@ -1600,6 +1601,20 @@ impl LiliaHarnessRuntime {
         self.prepare_conversation_workspace(conversation_id, prompt)?;
         self.conversation_bridge()
             .run_conversation_prompt_with_parts(conversation_id, prompt, parts)
+    }
+
+    /// Like [`Self::run_conversation_prompt_with_parts`], and tells the agent what the user has open
+    /// in the editor.
+    pub fn run_conversation_prompt_with_editor(
+        &self,
+        conversation_id: &ConversationId,
+        prompt: &str,
+        parts: Vec<AgentContentPart>,
+        editor: Option<EditorContext>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.prepare_conversation_workspace(conversation_id, prompt)?;
+        self.conversation_bridge()
+            .run_conversation_prompt_with_editor(conversation_id, prompt, parts, editor)
     }
 
     pub fn run_prepared_turn(
@@ -3892,6 +3907,20 @@ impl LiliaTurnExecutor {
         self.prepare_conversation_workspace(conversation_id, prompt)?;
         self.conversation_bridge()
             .run_conversation_prompt_with_parts(conversation_id, prompt, parts)
+    }
+
+    /// Like [`Self::run_conversation_prompt_with_parts`], and tells the agent what the user has open
+    /// in the editor.
+    pub fn run_conversation_prompt_with_editor(
+        &self,
+        conversation_id: &ConversationId,
+        prompt: &str,
+        parts: Vec<AgentContentPart>,
+        editor: Option<EditorContext>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.prepare_conversation_workspace(conversation_id, prompt)?;
+        self.conversation_bridge()
+            .run_conversation_prompt_with_editor(conversation_id, prompt, parts, editor)
     }
 
     pub fn run_prepared_turn(

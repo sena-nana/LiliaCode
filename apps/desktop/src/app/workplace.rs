@@ -14,7 +14,7 @@ use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
-use super::coding::{Lanes, repository_dir};
+use super::coding::{Lanes, forget_skipped_editor_files, repository_dir, skip_editor_files};
 use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use super::{DesktopError, LiliaDesktopApp};
 use crate::messages::{
@@ -537,6 +537,8 @@ impl LiliaDesktopApp {
         composer.draft_prompt().set(prompt);
         composer.composer_attachments().set(attachments);
         store.conversation().workplace().parallel().set(parallel);
+        let skipped = forget_skipped_editor_files(store, &active);
+        skip_editor_files(store, &conversation, skipped);
         Ok(Some(conversation))
     }
 
@@ -692,10 +694,12 @@ impl LiliaDesktopApp {
         if prompt.trim().is_empty() && attachments.is_empty() {
             return Ok(());
         }
+        let editor = self.capture_editor_context(window_id, cx);
         self.clear_active_draft(window_id, cx);
         self.persistence.remove_conversation_draft(&conversation_id);
         store.conversation().workplace().parallel().set(None);
-        self.enqueue_prompt(store, &conversation_id, prompt, attachments);
+        self.enqueue_prompt(store, &conversation_id, prompt, attachments, editor);
+        forget_skipped_editor_files(store, &conversation_id);
         self.composer
             .waiting_for_directory
             .insert(conversation_id, window_id);

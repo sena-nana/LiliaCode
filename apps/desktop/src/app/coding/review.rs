@@ -327,7 +327,7 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        let id = self.enqueue_prompt(store, &conversation_id, prompt, Vec::new());
+        let id = self.enqueue_prompt(store, &conversation_id, prompt, Vec::new(), None);
         self.set_review_comments(&conversation_id, Vec::new());
         if Self::is_conversation_generating(store, &conversation_id) {
             self.show_toast(store, "info", "已加入待发送队列，当前回复完成后将自动发送");

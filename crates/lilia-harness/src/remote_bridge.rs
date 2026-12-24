@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::HarnessError;
 use crate::ask_user::{AskUserAnswer, pending_interactions_from_events};
-use crate::conversation_bridge::LiliaConversationBridge;
+use crate::conversation_bridge::{CRITERIA_ONLY_SOURCE, LiliaConversationBridge};
 use crate::conversation_workspace::{has_worktree, prepare_workspace};
 use crate::engine::LiliaAgentEngine;
 use crate::mode::LiliaMode;
@@ -1182,7 +1182,7 @@ impl HarnessRemoteCommandHandler {
     }
 
     fn handle_harness_trajectory_read(&self, request: &Value) -> Result<Value, RemoteError> {
-        let view = if let Some(raw_conversation) = optional_non_empty_str(request, "taskId") {
+        let mut view = if let Some(raw_conversation) = optional_non_empty_str(request, "taskId") {
             let conversation_id =
                 ConversationId::new(raw_conversation).map_err(product_to_remote_error)?;
             let mode = self.current_mode()?;
@@ -1198,6 +1198,10 @@ impl HarnessRemoteCommandHandler {
                 "harness.trajectory.read requires `taskId` or `sessionId`",
             ));
         };
+
+        // Only context shown to the model has a provenance.
+        view.groups.retain(|group| group.provenance.is_none());
+        view.recalled_memories_by_turn.clear();
 
         Ok(json!({
             "type": "harness.trajectory.read",
@@ -1766,7 +1770,9 @@ struct RemoteTimelineEvent {
     json: Value,
 }
 
-/// `approvals` has what each approval was about, by the sequence of its event.
+/// `approvals` has what each approval was about, by the sequence of its event. Context shown to the
+/// model stays on this computer: it holds system prompts and unsaved text of the editor. Only the
+/// note that a person approved nothing but criteria is for people as well.
 fn project_remote_timeline_events(
     events: &[AgentEventEnvelope],
     approvals: &BTreeMap<u64, String>,
@@ -1784,7 +1790,7 @@ fn project_remote_timeline_events(
                 text,
                 provenance,
                 ..
-            } => Some((
+            } if provenance.provider_id == CRITERIA_ONLY_SOURCE => Some((
                 "context",
                 "Context",
                 text.clone(),

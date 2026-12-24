@@ -26,7 +26,7 @@ use super::timeline_primitives::{
     StepHeaderProps, build_rail_row, build_step_header, render_markdown_content,
     timeline_body_column, title_weight_for_role,
 };
-use super::timeline_row::BUBBLE_MAX_WIDTH;
+use super::timeline_row::{BUBBLE_MAX_WIDTH, attached_files_note};
 use super::{
     active_live_stream, active_live_tools, is_active_conversation_generating,
     is_active_stream_visible,
@@ -219,7 +219,7 @@ fn build_live_user_bubble(store: Store<WorkbenchStore>, seg_id: &str) -> impl In
         Some(store),
     ));
 
-    widget(
+    let line = widget(
         Stack::bar(0.0)
             .gap_step(SpacingStep::Xs)
             .justify(JustifySpec::End)
@@ -232,7 +232,20 @@ fn build_live_user_bubble(store: Store<WorkbenchStore>, seg_id: &str) -> impl In
                 layout.theme.padding_bottom = Some(ThemeToken::Space(SpacingStep::Sm).into());
             }),
     )
-    .children(widget(bubble).children(body))
+    .children(widget(bubble).children(body));
+    widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        line,
+        attached_files_note(move || {
+            active_live_stream(store)
+                .map(|stream| stream.pending_attached_files)
+                .unwrap_or_default()
+        }),
+    ))
 }
 
 fn build_live_thinking_step(

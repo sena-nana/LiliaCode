@@ -9,6 +9,7 @@ pub mod conversation_bridge;
 mod conversation_changes;
 mod conversation_workspace;
 pub mod domain_views;
+mod editor_context;
 pub mod engine;
 pub mod eval;
 mod extension_sources;
@@ -86,6 +87,7 @@ pub use conversation_workspace::{
 pub use domain_views::{
     DomainItemSummary, DomainSummary, read_domain_summary, read_domain_summary_with_memories,
 };
+pub use editor_context::{EditorContext, EditorFile, EditorSelection, is_private_file};
 pub use engine::{
     ConversationDurableStream, ConversationLiveStream, ConversationModelOverridesState,
     ConversationModelSettingsRegistry, ConversationSessionTracker, ConversationStreamHandle,
@@ -262,8 +264,8 @@ pub use terminal::{
     parse_ansi_to_grid_snapshot,
 };
 pub use timeline_projection::{
-    TimelineDisplayPayload, TimelineRecalledMemory, TimelineRole, TimelineStepKind, TimelineTone,
-    project_trajectory_to_timeline_events,
+    TimelineAttachedFile, TimelineDisplayPayload, TimelineRecalledMemory, TimelineRole,
+    TimelineStepKind, TimelineTone, project_trajectory_to_timeline_events,
 };
 pub use todo::{TODO_WRITE_TOOL_NAME, TodoItem, TodoStatus};
 pub use trajectory::{LiliaTrajectoryView, RecalledMemoryRef, pending_approvals_from_events};

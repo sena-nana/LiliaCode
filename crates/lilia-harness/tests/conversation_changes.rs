@@ -5,9 +5,11 @@ use std::process::Command;
 use std::sync::Arc;
 
 use lilia_harness::{
-    ChangeKind, ChangeScope, ConversationChange, LiliaHarnessOptions, LiliaHarnessRuntime,
-    LiliaMode, LiliaPermissionMode, LineAnchor, ProductConversation,
+    AgentRunStatus, ChangeKind, ChangeScope, ConversationChange, EditorContext, EditorFile,
+    LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, LineAnchor,
+    PermissionDecision, PermissionDecisionKind, ProductConversation,
 };
+use lilia_plugin_remote::RemoteCommandHandler;
 use serde_json::json;
 use support::{Reply, ScriptedAdapter, text, tool_call};
 
@@ -389,4 +391,183 @@ fn the_agent_does_not_write_a_file_the_user_has_not_saved() {
     fixture.runtime.set_unsaved_files(Default::default());
     fixture.turn(&conversation, vec![write_call("a.txt", "agent\n")]);
     assert_eq!(file("a.txt"), "agent\n");
+}
+
+#[test]
+fn the_editor_is_shown_for_one_whole_turn_and_never_moves_what_came_before() {
+    let fixture = Fixture::new();
+    let conversation = fixture.conversation("editor");
+    fixture.turn(&conversation, vec![]);
+    let editor = EditorContext::capture(
+        fixture.workspace.path(),
+        &[EditorFile {
+            path: "a.txt".into(),
+            unsaved_text: Some("one\nTYPED\nthree\n".into()),
+            changed_on_disk: false,
+            selection: None,
+        }],
+    );
+    let mut replies = vec![write_call("b.txt", "agent\n")].into_iter();
+    fixture
+        .adapter
+        .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
+    fixture
+        .runtime
+        .run_conversation_prompt_with_editor(&conversation.id, "look", Vec::new(), editor)
+        .unwrap();
+
+    let contents = || -> Vec<Vec<String>> {
+        fixture
+            .adapter
+            .requests()
+            .into_iter()
+            .map(|request| {
+                request
+                    .request
+                    .messages
+                    .into_iter()
+                    .map(|message| message.content)
+                    .collect()
+            })
+            .collect()
+    };
+    let typed = |messages: &[String]| -> Option<usize> {
+        messages.iter().position(|text| text.contains("+TYPED"))
+    };
+    let seen = contents();
+    let [.., before, first, second] = seen.as_slice() else {
+        panic!("three requests");
+    };
+    assert_eq!(typed(before), None);
+    let at = typed(first).expect("attached");
+    let later = typed(second).expect("attached for the whole turn");
+    assert_eq!(second[later], first[at]);
+    assert_eq!(second[..at], first[..at]);
+    // Ahead of it stand the earlier turn and the instructions, as they were.
+    assert_eq!(first[at - 2..at], ["go", "done"]);
+    assert_eq!(first[..at - 2], before[..at - 2]);
+
+    // Asking for another answer shows the same editor; the next message does not.
+    fixture.adapter.set_script(|_| text("again"));
+    fixture
+        .runtime
+        .regenerate_last_reply(&conversation.id)
+        .unwrap();
+    assert!(typed(contents().last().unwrap()).is_some());
+    fixture.turn(&conversation, vec![]);
+    assert_eq!(typed(contents().last().unwrap()), None);
+}
+
+#[test]
+fn the_editor_of_a_waiting_turn_stays_with_it_and_not_with_a_fork() {
+    let fixture = Fixture::new();
+    let conversation = fixture
+        .runtime
+        .create_conversation(None, "waiting")
+        .unwrap();
+    let editor = EditorContext::capture(
+        fixture.workspace.path(),
+        &[EditorFile {
+            path: "a.txt".into(),
+            unsaved_text: Some("one\nTYPED\nthree\n".into()),
+            changed_on_disk: false,
+            selection: None,
+        }],
+    );
+    let mut replies = vec![write_call("b.txt", "agent\n")].into_iter();
+    fixture
+        .adapter
+        .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
+    let run = fixture
+        .runtime
+        .run_conversation_prompt_with_editor(&conversation.id, "look", Vec::new(), editor)
+        .unwrap();
+    assert_eq!(run.status, AgentRunStatus::WaitingApproval);
+    let shows_editor = || {
+        let request = fixture.adapter.requests().pop().unwrap();
+        request
+            .request
+            .messages
+            .iter()
+            .any(|message| message.content.contains("+TYPED"))
+    };
+
+    let fork = fixture
+        .runtime
+        .fork_conversation(&conversation.id, None)
+        .unwrap();
+    fixture.turn(&fork, vec![]);
+    assert!(!shows_editor());
+
+    let waiting = fixture
+        .runtime
+        .conversation_pending_approvals(&conversation.id)
+        .unwrap()
+        .remove(0)
+        .request;
+    fixture
+        .runtime
+        .submit_conversation_approval(
+            &conversation.id,
+            &waiting.turn_id,
+            vec![PermissionDecision {
+                session_id: waiting.session_id.clone(),
+                turn_id: waiting.turn_id.clone(),
+                action_id: waiting.action_id.clone(),
+                version: waiting.version,
+                decision: PermissionDecisionKind::Approved,
+            }],
+        )
+        .unwrap();
+    assert!(shows_editor());
+}
+
+#[test]
+fn unsaved_text_of_the_editor_never_reaches_the_phone() {
+    let fixture = Fixture::new();
+    let conversation = fixture.conversation("phone");
+    let editor = EditorContext::capture(
+        fixture.workspace.path(),
+        &[EditorFile {
+            path: "a.txt".into(),
+            unsaved_text: Some("one\nTYPED\nthree\n".into()),
+            changed_on_disk: false,
+            selection: None,
+        }],
+    );
+    fixture.adapter.set_script(|_| text("done"));
+    fixture
+        .runtime
+        .run_conversation_prompt_with_editor(&conversation.id, "look", Vec::new(), editor)
+        .unwrap();
+
+    let manager = fixture.runtime.remote_manager();
+    let phone = fixture.runtime.remote_handler();
+    phone.attach_remote_manager(manager.clone());
+    let ask = |kind: &str| {
+        phone
+            .handle(
+                "phone",
+                json!({ "type": kind, "taskId": conversation.id.as_str() }),
+            )
+            .unwrap()
+            .to_string()
+    };
+    // The answer asked for from the phone is shown the same editor.
+    ask("chat.retry");
+    let request = fixture.adapter.requests().pop().unwrap().request;
+    let mut shown = request.messages.iter();
+    assert!(shown.any(|message| message.content.contains("+TYPED")));
+
+    let live = serde_json::to_string(&manager.events_since(0)).unwrap();
+    let kinds = [
+        "timeline.snapshot",
+        "timeline.subscribe",
+        "harness.trajectory.read",
+    ];
+    for sent in kinds.map(ask).into_iter().chain([live]) {
+        assert!(sent.contains("look"), "{sent}");
+        assert!(!sent.contains("TYPED"), "{sent}");
+        assert!(!sent.contains("working directory"), "{sent}");
+    }
 }

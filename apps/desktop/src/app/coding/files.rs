@@ -127,6 +127,7 @@ impl LiliaDesktopApp {
                             );
                             dispatch_ctx.dispatch(
                                 CodingMsg::WorkspaceFileDiskMetaUpdated {
+                                    private: is_private_file(&root, &trimmed),
                                     project_id: active_project,
                                     rel_path: trimmed,
                                     mtime_nanos,
@@ -191,6 +192,7 @@ impl LiliaDesktopApp {
                         );
                         dispatch_ctx.dispatch(
                             CodingMsg::WorkspaceFileDiskMetaUpdated {
+                                private: is_private_file(&root, &trimmed),
                                 project_id: active_project,
                                 rel_path: trimmed,
                                 mtime_nanos,
@@ -227,6 +229,7 @@ impl LiliaDesktopApp {
                 readonly: true,
                 dirty: false,
                 is_image: true,
+                private: is_private_file(&root, &trimmed),
                 image_slot: slot.clone(),
                 image_size: Some([width, height]),
                 disk_mtime_nanos: mtime_nanos,
@@ -259,6 +262,7 @@ impl LiliaDesktopApp {
         let (mtime_nanos, content_hash) =
             compute_workspace_file_mtime_and_hash(&root, &trimmed).unwrap_or((0, 0));
         let tab = OpenFileTab {
+            private: is_private_file(&root, &trimmed),
             path: trimmed,
             content,
             language,
@@ -2235,6 +2239,7 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         project_id: &str,
         rel_path: &str,
+        private: bool,
         mtime_nanos: u128,
         content_hash: u64,
         lsp_status: String,
@@ -2263,6 +2268,7 @@ impl LiliaDesktopApp {
             tab.disk_mtime_nanos = mtime_nanos;
             tab.disk_hash = content_hash;
             tab.is_image = is_image;
+            tab.private = private;
             tab.image_slot = image_slot.clone();
             tab.image_size = image_size;
             store.tools().files().open_files().set(tabs);

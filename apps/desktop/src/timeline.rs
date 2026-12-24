@@ -7,6 +7,7 @@ pub use lilia_contracts::{
     TimelineRecalledMemory as RecalledMemoryPill, TimelineRole, TimelineStepKind as StepKind,
     TimelineTone,
 };
+pub use lilia_harness::TimelineAttachedFile;
 use lilia_harness::{AgentMessage, LiliaTrajectoryView, project_trajectory_to_timeline_events};
 use nana_ui::Icon;
 use nana_ui::icons_tabler as tabler;
@@ -96,6 +97,7 @@ pub struct TimelineEntryRow {
     pub checkpoint_turn_id: Option<String>,
     pub checkpoint_file_count: usize,
     pub recalled_memories: Vec<RecalledMemoryPill>,
+    pub attached_files: Vec<TimelineAttachedFile>,
 }
 
 impl TimelineEntryRow {
@@ -185,6 +187,7 @@ impl TimelineEntryRow {
             checkpoint_turn_id: None,
             checkpoint_file_count: 0,
             recalled_memories: Vec::new(),
+            attached_files: Vec::new(),
         }
     }
 
@@ -209,6 +212,7 @@ impl TimelineEntryRow {
             checkpoint_turn_id: None,
             checkpoint_file_count: 0,
             recalled_memories: Vec::new(),
+            attached_files: Vec::new(),
         }
     }
 
@@ -243,6 +247,7 @@ impl TimelineEntryRow {
             checkpoint_turn_id: None,
             checkpoint_file_count: 0,
             recalled_memories: Vec::new(),
+            attached_files: Vec::new(),
         }
     }
 }
@@ -357,6 +362,7 @@ fn timeline_entry_from_projection_event(
         checkpoint_turn_id: None,
         checkpoint_file_count: 0,
         recalled_memories: display.recalled_memories,
+        attached_files: display.attached_files,
     }
 }
 
@@ -484,6 +490,7 @@ fn build_group_row(steps: &[TimelineEntryRow], expanded_ids: &HashSet<String>) -
         checkpoint_turn_id: None,
         checkpoint_file_count: 0,
         recalled_memories: Vec::new(),
+        attached_files: Vec::new(),
     }
 }
 
@@ -503,5 +510,39 @@ fn single_line_summary(text: &str, max_chars: usize) -> String {
             .take(max_chars.saturating_sub(1))
             .collect();
         format!("{prefix}…")
+    }
+}
+
+/// Says which files of the editor went along with a message.
+pub fn attached_files_text(files: &[TimelineAttachedFile]) -> String {
+    let name = |file: &TimelineAttachedFile| {
+        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+        match file.lines {
+            Some((first, last)) => format!("{name} {}", line_range_label(first, last)),
+            None => name.to_owned(),
+        }
+    };
+    let names: Vec<String> = files.iter().take(2).map(name).collect();
+    let mut text = format!("附带了 {}", names.join("、"));
+    if files.len() > names.len() {
+        text.push_str(&format!(" 等 {} 个文件", files.len()));
+    }
+    if files.iter().any(|file| file.unsaved) {
+        text.push_str("，含未保存的修改");
+    }
+    if files.iter().any(|file| file.omitted) {
+        text.push_str("，过长的内容没有附带");
+    }
+    if files.iter().any(|file| file.unreadable) {
+        text.push_str("，无法读取的内容没有附带");
+    }
+    text
+}
+
+pub fn line_range_label(first: u32, last: u32) -> String {
+    if first == last {
+        format!("{first} 行")
+    } else {
+        format!("{first}–{last} 行")
     }
 }

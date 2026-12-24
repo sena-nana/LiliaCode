@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use lilia_harness::{
     AgentEvent, AskUserAnswer, ContextCompactionReport, ConversationId, ConversationStreamHandle,
-    HarnessError, InteractionRequest, LiveTerminalChunk, ModelStreamEvent, PermissionDecision,
-    PermissionDecisionKind, PermissionRule, PermissionRuleAction, ReasoningEffort,
-    TerminalStreamKind, approve_plan_resolution, build_ask_user_resolution,
-    cancel_interaction_resolution, parse_ask_user_form, parse_plan_submission,
-    reject_plan_with_feedback_resolution,
+    EditorContext, HarnessError, InteractionRequest, LiveTerminalChunk, ModelStreamEvent,
+    PermissionDecision, PermissionDecisionKind, PermissionRule, PermissionRuleAction,
+    ReasoningEffort, TerminalStreamKind, TimelineAttachedFile, approve_plan_resolution,
+    build_ask_user_resolution, cancel_interaction_resolution, parse_ask_user_form,
+    parse_plan_submission, reject_plan_with_feedback_resolution,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::view::StorePath;
@@ -39,9 +39,11 @@ use crate::store::{
 };
 use crate::timeline::{StepKind, TimelineRole};
 
+use self::streaming::attached_files;
+use super::coding::{forget_skipped_editor_files, skip_editor_files};
 use super::file_dialog::FileDialogPurpose;
 use super::workplace::prepare_directory;
-use super::{ApprovalResolution, DesktopError, LiliaDesktopApp};
+use super::{ApprovalResolution, DesktopError, LiliaDesktopApp, SubmittedDraft};
 
 #[cfg(test)]
 pub(crate) use checkpoints_and_media::{
@@ -110,6 +112,16 @@ impl LiliaDesktopApp {
             }
             ConversationMsg::RemoveComposerAttachment(id) => {
                 self.remove_composer_attachment(window_id, cx, &id)
+            }
+            ConversationMsg::ComposerFocused => {
+                self.sync_editor_selection(window_id, cx);
+                cx.flush_reactive()?;
+                Ok(())
+            }
+            ConversationMsg::SkipEditorFile(path) => {
+                self.skip_editor_file(window_id, path);
+                cx.flush_reactive()?;
+                Ok(())
             }
             ConversationMsg::SelectMentionFile(rel_path) => {
                 self.select_mention_file(window_id, cx, &rel_path)
@@ -818,6 +830,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
 
+        let editor = self.capture_editor_context(window_id, cx);
         let current_project = store.shell().active_project_id().get_untracked();
         let current_conversation = store.shell().active_conversation_id().get_untracked();
         if self.guard_conversation_writable(window_id, cx, &current_conversation)? {
@@ -843,8 +856,14 @@ impl LiliaDesktopApp {
                     .map(|val| format_mcp_resource_value(&val))
                     .map_err(|e| e.to_string())
             });
-        let _result = guard.run_conversation_prompt(&parsed_conversation, &expanded_prompt)?;
+        let _result = guard.run_conversation_prompt_with_editor(
+            &parsed_conversation,
+            &expanded_prompt,
+            Vec::new(),
+            editor,
+        )?;
         drop(guard);
+        forget_skipped_editor_files(store, &active_conversation);
         self.record_prompt_history(&prompt);
         self.clear_active_draft(window_id, cx);
         self.persistence.remove_conversation_draft(&conversation_id);
@@ -935,10 +954,12 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
+        let editor = self.capture_editor_context(window_id, cx);
         self.clear_active_draft(window_id, cx);
         self.persistence
             .remove_conversation_draft(&active_conversation);
-        self.enqueue_prompt(store, &active_conversation, raw_prompt, attachments);
+        self.enqueue_prompt(store, &active_conversation, raw_prompt, attachments, editor);
+        forget_skipped_editor_files(store, &active_conversation);
         self.show_toast(store, "info", "已加入待发送队列，当前回复完成后将自动发送");
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;
@@ -951,6 +972,7 @@ impl LiliaDesktopApp {
         conversation_id: &str,
         prompt: String,
         attachments: Vec<crate::store::ComposerAttachmentRow>,
+        editor: Option<EditorContext>,
     ) -> String {
         let seq = self
             .composer
@@ -965,6 +987,7 @@ impl LiliaDesktopApp {
                 id: id.clone(),
                 prompt,
                 attachments,
+                editor,
             });
         self.persist_drafts_sync();
         self.sync_active_queued_prompts_to_store(store, conversation_id);
@@ -1230,6 +1253,8 @@ impl LiliaDesktopApp {
         }
         let trimmed_raw = item.prompt.trim().to_owned();
         let attachments = item.attachments.clone();
+        let editor = item.editor.clone();
+        let attached_files = attached_files(editor.as_ref());
         if attachments.is_empty() && trimmed_raw.starts_with('/') {
             let is_active_conversation = self.windows.get(&window_id).is_some_and(|s| {
                 s.store.shell().active_conversation_id().get_untracked() == conversation_id
@@ -1283,12 +1308,13 @@ impl LiliaDesktopApp {
                     },
                 );
                 let effective_prompt = format_prompt_with_attachments(&expanded_raw, &attachments);
-                exec.run_conversation_prompt_with_parts(tid, &effective_prompt, parts)
+                exec.run_conversation_prompt_with_editor(tid, &effective_prompt, parts, editor)
             },
         );
         if spawn_res.is_err() {
             self.put_back_queued_prompt(window_id, conversation_id, item);
         } else {
+            self.show_attached_files(window_id, conversation_id, attached_files);
             self.record_prompt_history(&item.prompt);
             self.persist_drafts_sync();
             self.composer
@@ -1356,10 +1382,11 @@ impl LiliaDesktopApp {
                     let effective_prompt =
                         format_prompt_with_attachments(&expanded_raw, &item.attachments);
                     let parts = attachments_to_content_parts(&item.attachments);
-                    guard.run_conversation_prompt_with_parts(
+                    guard.run_conversation_prompt_with_editor(
                         &parsed_conversation,
                         &effective_prompt,
                         parts,
+                        item.editor.clone(),
                     )
                 })
         };

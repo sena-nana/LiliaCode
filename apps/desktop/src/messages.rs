@@ -362,6 +362,9 @@ pub enum ConversationMsg {
     AttachComposerFiles(Vec<PathBuf>),
     PasteClipboardAttachments,
     RemoveComposerAttachment(String),
+    /// The user turned to the composer.
+    ComposerFocused,
+    SkipEditorFile(String),
     SelectMentionFile(String),
     ExecuteSlashCommand(String),
     SubmitPrompt,
@@ -609,6 +612,7 @@ impl ConversationMsg {
             | Self::AttachComposerFiles(_)
             | Self::PasteClipboardAttachments
             | Self::RemoveComposerAttachment(_)
+            | Self::SkipEditorFile(_)
             | Self::SelectMentionFile(_)
             | Self::DraftPromptChanged(_)
             | Self::SubmitPrompt
@@ -650,6 +654,7 @@ impl ConversationMsg {
             | Self::StreamToolCallStarted { .. }
             | Self::StreamToolCallFinished { .. }
             | Self::TurnFinished { .. }
+            | Self::ComposerFocused
             | Self::StopGeneration
             | Self::StopConversationGeneration(_)
             | Self::CompactSessionCompleted { .. }
@@ -1061,6 +1066,7 @@ pub enum CodingMsg {
     RefreshSubagents,
     RequestCloseFilesPanel,
     WorkspaceFileDiskMetaUpdated {
+        private: bool,
         project_id: String,
         rel_path: String,
         mtime_nanos: u128,

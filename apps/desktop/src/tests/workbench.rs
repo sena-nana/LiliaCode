@@ -9233,6 +9233,7 @@ fn wave2_queued_prompt_executes_slash_command_on_dequeue() {
             id: String::from("q1"),
             prompt: String::from("/plan"),
             attachments: Vec::new(),
+            editor: None,
         },
     )
     .expect("dispatch queued /plan");

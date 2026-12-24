@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use lilia_contracts::TimelineAttachedFile;
 use mutsuki_agent_contracts::{
     AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentUsage, PermissionRequest,
     SessionTrajectory, SessionTrajectoryGroup, TrajectoryMetrics, derive_model_messages,
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::compact::ContextBudgetPlan;
 use crate::conversation_bridge::CRITERIA_ONLY_SOURCE;
+use crate::editor_context::EditorContext;
 use crate::pricing::{
     ResolvedModelLimits, estimate_usage_cost_usd_for_protocol,
     input_tokens_exclude_cache_for_protocol, resolve_model_limits,
@@ -57,6 +59,8 @@ pub struct LiliaTrajectoryView {
     /// The events of approvals whose call did not run, waiting ones included.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub approvals_not_run: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attached_files_by_turn: BTreeMap<String, Vec<TimelineAttachedFile>>,
 }
 
 impl LiliaTrajectoryView {
@@ -79,6 +83,7 @@ impl LiliaTrajectoryView {
             interrupted_turn_ids: BTreeSet::new(),
             recalled_memories_by_turn: BTreeMap::new(),
             approvals_not_run: BTreeSet::new(),
+            attached_files_by_turn: BTreeMap::new(),
         }
     }
 
@@ -141,6 +146,7 @@ impl LiliaTrajectoryView {
             interrupted_turn_ids,
             recalled_memories_by_turn,
             approvals_not_run,
+            attached_files_by_turn: attached_files_from_events(events),
         }
     }
 
@@ -453,6 +459,23 @@ pub fn export_trajectory_jsonl(events: &[AgentEventEnvelope]) -> String {
         }
     }
     out
+}
+
+fn attached_files_from_events(
+    events: &[AgentEventEnvelope],
+) -> BTreeMap<String, Vec<TimelineAttachedFile>> {
+    events
+        .iter()
+        .filter_map(|env| match &env.event {
+            AgentEvent::UserMessage {
+                turn_id, metadata, ..
+            } => Some((
+                turn_id.clone(),
+                EditorContext::from_metadata(metadata.as_ref())?.files,
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 fn recalled_memories_from_events(

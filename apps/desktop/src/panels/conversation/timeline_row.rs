@@ -22,8 +22,8 @@ use crate::store::{
 };
 use crate::target_ids::{self, bind_target};
 use crate::timeline::{
-    StepKind, TimelineEntryRow, TimelineEntryRowStoreFields, TimelineRole,
-    timeline_inspect_target_tab, timeline_role_icon, timeline_tone_icon_role,
+    StepKind, TimelineAttachedFile, TimelineEntryRow, TimelineEntryRowStoreFields, TimelineRole,
+    attached_files_text, timeline_inspect_target_tab, timeline_role_icon, timeline_tone_icon_role,
 };
 use crate::view::DesktopDispatcher;
 
@@ -293,7 +293,7 @@ where
 
     let actions = actions_row(row, reveal, true);
 
-    reveal
+    let line = reveal
         .listen(widget(
             Stack::bar(0.0)
                 .gap_step(SpacingStep::Xs)
@@ -308,7 +308,59 @@ where
                     layout.theme.padding_bottom = Some(ThemeToken::Space(SpacingStep::Sm).into());
                 }),
         ))
-        .children((actions, widget(bubble).children(body)))
+        .children((actions, widget(bubble).children(body)));
+    widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        line,
+        attached_files_note(move || row.attached_files().get()),
+    ))
+}
+
+/// The line under a message that says which files of the editor went along with it.
+pub(super) fn attached_files_note(
+    files: impl Fn() -> Vec<TimelineAttachedFile> + Clone + Send + 'static,
+) -> impl IntoView {
+    let shown = files.clone();
+    when(
+        move || !shown().is_empty(),
+        move || {
+            let files = files.clone();
+            widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .justify(JustifySpec::End)
+                    .align(AlignSpec::Center)
+                    .width(LengthSpec::Fill)
+                    .min_width(LengthSpec::Px(0.0))
+                    .with_layout(|layout| {
+                        layout.theme.padding_bottom =
+                            Some(ThemeToken::Space(SpacingStep::Sm).into());
+                    }),
+            )
+            .children((
+                widget(
+                    IconGlyph::new(tabler::FILE_TEXT)
+                        .size_role(TypeRole::Hint)
+                        .role(SemanticColorRole::Muted)
+                        .decorative(),
+                )
+                .flex_shrink(0.0),
+                widget(
+                    Text::new("")
+                        .role(TypeRole::Hint)
+                        .color(SemanticColorRole::Muted)
+                        .truncating(),
+                )
+                .value(move || attached_files_text(&files()))
+                .flex_shrink(1.0)
+                .min_width(LengthSpec::Px(0.0)),
+            ))
+        },
+    )
 }
 
 fn reply_row<P>(row: P) -> impl IntoView
