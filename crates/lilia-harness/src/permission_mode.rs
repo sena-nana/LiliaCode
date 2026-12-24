@@ -312,7 +312,7 @@ impl PermissionModeRegistry {
     }
 
     /// Deny and ask rules for `terminal.exec` also bind the tools that run commands as a
-    /// long-lived process.
+    /// long-lived process. An allow rule covers a destructive command only if it names one.
     pub fn evaluate_rule(
         &self,
         tool_name: &str,
@@ -340,7 +340,12 @@ impl PermissionModeRegistry {
         let mut saw_ask = false;
         let mut saw_allow = false;
         for rule in rules.iter() {
-            if !rule.enabled || !rule_matches(rule, tool_name, command, path) {
+            if !rule.enabled
+                || !rule_matches(rule, tool_name, command, path)
+                || (rule.action == PermissionRuleAction::Allow
+                    && needs_person(tool_name, command)
+                    && !names_destructive_command(rule, command))
+            {
                 continue;
             }
             match rule.action {
@@ -549,6 +554,30 @@ fn parse_persisted_permission_modes(raw: &str) -> PersistedPermissionModes {
 /// whether a task is finished; a rule they write themselves still counts.
 pub fn grant_can_last(tool_name: &str) -> bool {
     tool_name != lilia_plugin_project::SET_PROGRESS
+}
+
+/// Whether a rule that covers later calls may come from approving this one. Such a rule only has
+/// the start of the command, which does not tell what makes it destructive.
+pub fn approval_can_become_rule(tool_name: &str, input: Option<&Value>) -> bool {
+    let command = input.and_then(|input| extract_command_and_paths_from_args(input).0);
+    grant_can_last(tool_name)
+        && (!runs_shell_command(tool_name)
+            || command.as_deref().is_some_and(is_safe_bypass_command))
+}
+
+/// Whether the call runs a command that only a person, or a rule naming it, lets through.
+fn needs_person(tool_name: &str, command: Option<&str>) -> bool {
+    runs_shell_command(tool_name) && command.is_some_and(|command| !is_safe_bypass_command(command))
+}
+
+/// Whether the rule, which matches `command`, was written for destructive commands. Letter case
+/// counts here: `git branch -d` is not `git branch -D`.
+fn names_destructive_command(rule: &PermissionRule, command: Option<&str>) -> bool {
+    let (Some(prefix), Some(command)) = (rule.command_prefix.as_deref(), command) else {
+        return false;
+    };
+    let arguments = |text: &str| split_tokens(text).into_iter().skip(1).collect::<Vec<_>>();
+    !is_safe_bypass_command(prefix) && arguments(command).starts_with(&arguments(prefix))
 }
 
 fn ensure_grant_can_last(tool_name: &str) -> Result<(), HarnessError> {
@@ -775,6 +804,11 @@ fn split_shell_segments(command: &str) -> Vec<&str> {
 }
 
 fn tokenize_segment(segment: &str) -> Vec<String> {
+    let tokens = split_tokens(segment).into_iter();
+    tokens.map(|token| token.to_ascii_lowercase()).collect()
+}
+
+fn split_tokens(segment: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
@@ -798,14 +832,14 @@ fn tokenize_segment(segment: &str) -> Vec<String> {
         }
         if ch.is_whitespace() && !in_single && !in_double {
             if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current).to_ascii_lowercase());
+                tokens.push(std::mem::take(&mut current));
             }
             continue;
         }
         current.push(ch);
     }
     if !current.is_empty() {
-        tokens.push(current.to_ascii_lowercase());
+        tokens.push(current);
     }
     tokens
 }
@@ -1894,6 +1928,64 @@ mod tests {
             reopened.lilia_mode_for(&conversation_b),
             Some(LiliaPermissionMode::AutoEdit)
         );
+    }
+
+    #[test]
+    fn an_allow_rule_covers_a_destructive_command_only_if_it_names_one() {
+        let decide = |rule: Option<&str>, tool: &str, command: &str| {
+            let registry = PermissionModeRegistry::in_memory();
+            registry
+                .upsert_rule(PermissionRule {
+                    id: "rule".into(),
+                    tool: tool.into(),
+                    command_prefix: rule.map(str::to_owned),
+                    path_glob: None,
+                    action: PermissionRuleAction::Allow,
+                    enabled: true,
+                })
+                .unwrap();
+            registry.evaluate_rule(TERMINAL_EXEC_TOOL_NAME, Some(command), None)
+        };
+        let allowed = Some(PermissionRuleAction::Allow);
+        for (rule, command) in [
+            ("git push", "git push origin x"),
+            ("git push --force", "git push --force origin x"),
+            ("git branch -D", "git branch -D old"),
+            ("git", "git status --short"),
+            ("cargo test", "cargo test -p app -- --nocapture"),
+            ("cargo", "cargo run --release"),
+            ("RM", "rm old.txt"),
+        ] {
+            assert_eq!(
+                decide(Some(rule), TERMINAL_EXEC_TOOL_NAME, command),
+                allowed,
+                "{rule}: {command}"
+            );
+        }
+        for (rule, command) in [
+            ("git push", "git push --force origin x"),
+            ("git push", "git push -f"),
+            ("git push", "git push origin +x"),
+            ("git push", "git push x && rm -rf y"),
+            ("git push --force", "git push --force && rm -rf y"),
+            ("git branch", "git branch -D old"),
+            ("git branch -d", "git branch -D old"),
+            ("git stash", "git stash drop"),
+            ("rm", "rm -rf y"),
+            ("sh", "sh -c 'rm -rf y'"),
+            ("bash", "bash -lc 'git push x && git push --force'"),
+            ("env", "env A=1 rm -rf y"),
+        ] {
+            assert_eq!(
+                decide(Some(rule), TERMINAL_EXEC_TOOL_NAME, command),
+                None,
+                "{rule}: {command}"
+            );
+        }
+        for tool in [TERMINAL_EXEC_TOOL_NAME, "terminal.*", "**"] {
+            assert_eq!(decide(None, tool, "cargo test && git status"), allowed);
+            assert_eq!(decide(None, tool, "sh -c 'git status; rm -rf y'"), None);
+        }
     }
 
     #[test]

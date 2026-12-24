@@ -876,6 +876,124 @@ fn a_session_grant_for_the_terminal_does_not_let_a_program_delete_files() {
     assert!(fixture.has("made.txt") && fixture.has("keep.txt"));
 }
 
+/// Allows the terminal whatever it runs.
+fn allow_every_command(fixture: &Fixture) {
+    for (id, tool) in [("named", "terminal.exec"), ("pattern", "terminal.*")] {
+        fixture
+            .runtime
+            .upsert_permission_rule(PermissionRule {
+                id: id.into(),
+                tool: tool.into(),
+                command_prefix: None,
+                path_glob: None,
+                action: PermissionRuleAction::Allow,
+                enabled: true,
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn an_allow_rule_covers_a_destructive_command_only_if_it_names_one() {
+    use LiliaPermissionMode::{Ask, AutoEdit, Bypass};
+
+    for mode in [Ask, AutoEdit, Bypass] {
+        for (rule, args, waits) in [
+            (Some("rm"), &["-rf", "keep.txt"][..], true),
+            (None, &["-rf", "keep.txt"], true),
+            (Some("rm"), &["keep.txt"], false),
+            (Some("rm -rf"), &["-rf", "keep.txt"], false),
+        ] {
+            let fixture = Fixture::new(mode, vec![exec("call_0", "rm", args), text("done")]);
+            match rule {
+                Some(rule) => fixture.rule(rule, PermissionRuleAction::Allow),
+                None => allow_every_command(&fixture),
+            }
+            let label = format!("{mode:?}, {rule:?}, {args:?}");
+            let run = fixture.prompt();
+            assert_eq!(
+                run.status == AgentRunStatus::WaitingApproval,
+                waits,
+                "{label}"
+            );
+            assert_eq!(fixture.has("keep.txt"), waits, "{label}");
+        }
+    }
+}
+
+#[test]
+fn an_allow_rule_does_not_cover_what_a_hook_made_destructive() {
+    let fixture = Fixture::new(
+        LiliaPermissionMode::Ask,
+        vec![exec("call_0", "rm", &["other.txt"]), text("done")],
+    );
+    fixture.rule("rm", PermissionRuleAction::Allow);
+    let delete = command("rm", &["-rf", "keep.txt"]);
+    fixture.hook(
+        HookEvent::PreToolUse,
+        "terminal.exec",
+        json!({ "decision": "allow", "modified_input": delete }),
+    );
+    fixture.prompt();
+    assert!(fixture.has("keep.txt"));
+}
+
+#[test]
+fn an_allow_rule_does_not_let_unattended_runs_delete_files() {
+    let fixture = Fixture::new(
+        LiliaPermissionMode::Bypass,
+        vec![
+            calls(&[
+                ("a", "terminal.exec", command("rm", &["-rf", "keep.txt"])),
+                ("b", "terminal.exec", command("touch", &["made.txt"])),
+            ]),
+            text("done"),
+        ],
+    );
+    allow_every_command(&fixture);
+    let automation = fixture
+        .runtime
+        .save_automation(SaveAutomationInput {
+            name: "nightly".into(),
+            prompt: "go".into(),
+            interval_secs: 86_400,
+            permission_mode: Some(LiliaPermissionMode::Bypass),
+            conversation_id: Some(fixture.conversation.as_str().to_owned()),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    fixture.runtime.run_automation_now(&automation.id).unwrap();
+    assert!(fixture.has("keep.txt"));
+}
+
+#[test]
+fn an_allow_rule_for_the_terminal_does_not_let_a_program_delete_files() {
+    let program = |line: &str| {
+        let script = format!("return tools.terminal.exec({line});");
+        tool_call("program", "run_tool_program", json!({ "script": script }))
+    };
+    for mode in [
+        LiliaPermissionMode::Ask,
+        LiliaPermissionMode::AutoEdit,
+        LiliaPermissionMode::Bypass,
+    ] {
+        let fixture = Fixture::with_mode(
+            LiliaMode::Code,
+            mode,
+            vec![
+                program(r#"{ program: "touch", args: ["made.txt"] }"#),
+                program(r#"{ program: "rm", args: ["-rf", "keep.txt"] }"#),
+                text("done"),
+            ],
+        );
+        allow_every_command(&fixture);
+        assert_eq!(fixture.prompt().status, AgentRunStatus::Completed);
+        assert!(fixture.has("made.txt"), "{mode:?}");
+        assert!(fixture.has("keep.txt"), "{mode:?}");
+    }
+}
+
 #[test]
 fn a_program_does_not_run_an_input_that_a_hook_changed_into_an_unapproved_one() {
     let script = r#"return tools.workspace.write_file({ path: "model.txt", content: "x" });"#;

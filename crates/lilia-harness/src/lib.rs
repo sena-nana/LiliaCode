@@ -204,7 +204,7 @@ pub use mutsuki_runtime_contracts::{
 };
 pub use permission_mode::{
     LiliaPermissionMode, PermissionModeRegistry, PermissionRule, PermissionRuleAction,
-    extract_command_and_paths_from_args, grant_can_last,
+    approval_can_become_rule, extract_command_and_paths_from_args, grant_can_last,
 };
 pub use plan_mode::{
     PLAN_PROFILE_SUFFIX, PlanModeRegistry, PlanSubmission, PlanSubmissionStep,

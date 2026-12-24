@@ -291,6 +291,17 @@ fn a_card_offers_only_what_its_call_allows() {
         |_| json!({ "path": "a.txt", "content": "x" }),
     );
     assert_eq!(offered(&write), [false, true, true]);
+    let run = |args: &'static [&'static str]| {
+        Card::open(
+            "terminal.exec",
+            move |_| json!({ "program": "git", "args": args }),
+        )
+    };
+    let push = run(&["push", "origin", "x"]);
+    assert_eq!(offered(&push), [false, true, true]);
+    // A rule for pushing would not cover it.
+    let force = run(&["push", "--force", "origin", "x"]);
+    assert_eq!(offered(&force), [false, true, false]);
 }
 
 /// Set `LILIA_APPROVAL_SNAPSHOT_DIR` to keep the images.

@@ -115,6 +115,11 @@ impl ApprovalRow {
         lilia_harness::grant_can_last(&self.tool)
     }
 
+    /// Whether a lasting rule may come from this approval.
+    pub fn can_always_allow(&self) -> bool {
+        lilia_harness::approval_can_become_rule(&self.tool, self.input.as_ref())
+    }
+
     /// Changes whenever the card has to be built anew.
     pub fn card_key(&self) -> String {
         match &self.task {

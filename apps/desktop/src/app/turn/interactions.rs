@@ -138,15 +138,17 @@ impl LiliaDesktopApp {
         let store = session.store;
         if !tool.trim().is_empty() {
             let trimmed_tool = tool.trim().to_owned();
-            let rule_subject = store
+            let row = store
                 .conversation()
                 .interactions()
                 .approvals()
                 .get_untracked()
                 .into_iter()
-                .find(|item| item.action_id == resolution.action_id)
-                .map(|item| item.rule_subject())
-                .unwrap_or_default();
+                .find(|item| item.action_id == resolution.action_id);
+            if row.as_ref().is_some_and(|row| !row.can_always_allow()) {
+                return Err(HarnessError::Agent("这个操作每次都需要单独批准".into()).into());
+            }
+            let rule_subject = row.map(|row| row.rule_subject()).unwrap_or_default();
             let (command_prefix, path_glob) =
                 extract_approval_rule_scope(&trimmed_tool, &rule_subject, pattern);
             let scope_tag = command_prefix
