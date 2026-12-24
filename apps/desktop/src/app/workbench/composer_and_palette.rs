@@ -1315,6 +1315,7 @@ impl LiliaDesktopApp {
                         action_id: approval.action_id.clone(),
                         version: approval.version,
                         approved: false,
+                        shown: None,
                     };
                     if let Some(ctx) = context {
                         self.start_async_approval_with_reason(
@@ -1392,6 +1393,7 @@ impl LiliaDesktopApp {
                         action_id: approval.action_id.clone(),
                         version: approval.version,
                         approved: true,
+                        shown: None,
                     };
                     if let Some(ctx) = context {
                         self.start_async_approval_with_reason(

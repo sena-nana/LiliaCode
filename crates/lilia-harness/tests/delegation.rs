@@ -8,7 +8,10 @@ use lilia_harness::{
     AgentRunStatus, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode,
     PermissionDecisionKind, SubagentApprovalQueue, TodoStatus,
 };
-use mutsuki_agent_contracts::{AgentEvent, AgentRole, ModelGenerateRequest, SubAgentRunStatus};
+use mutsuki_agent_contracts::{
+    AgentEvent, AgentRole, ModelGenerateRequest, ProtocolError, ProtocolErrorClass,
+    SubAgentRunStatus,
+};
 use serde_json::json;
 use support::{ScriptedAdapter, text, tool_call};
 
@@ -561,4 +564,71 @@ fn stopping_one_subagent_leaves_the_others_and_the_turn_alone() {
         assert_eq!(statuses.iter().filter(cancelled).count(), 1);
         assert_eq!(statuses.last(), Some(&SubAgentRunStatus::Cancelled));
     }
+}
+
+#[test]
+fn a_subagent_that_outlives_the_failed_turn_of_its_parent_is_not_running_after_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut child_steps = 0;
+    let mut parent_steps = 0;
+    let adapter = ScriptedAdapter::with_script(move |request| {
+        if is_child(request) {
+            child_steps += 1;
+            return if child_steps == 1 {
+                let input = json!({ "path": "a.txt", "content": "agent" });
+                tool_call("write", "workspace.write_file", input)
+            } else {
+                text("child finished")
+            };
+        }
+        parent_steps += 1;
+        if parent_steps == 1 {
+            let input = json!({ "prompt": "write", "role": "implementer", "background": true });
+            tool_call("spawn", "subagent.spawn", input)
+        } else {
+            Err(ProtocolError {
+                code: "agent.adapter.http_status".into(),
+                class: ProtocolErrorClass::NonRetryable,
+                message: "refused".into(),
+                retry_after_ms: None,
+            })
+        }
+    });
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    let queue = Arc::new(SubagentApprovalQueue::default());
+    runtime.set_subagent_approval_broker(Some(queue.clone()));
+    let conversation = runtime.create_conversation(None, "delegate").unwrap();
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        assert!(
+            (0..300).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                done()
+            }),
+            "{what}"
+        );
+    };
+    let status = |runtime: &LiliaHarnessRuntime| {
+        let nodes = runtime.conversation_subagents(&conversation.id).unwrap();
+        nodes[0].status.clone()
+    };
+
+    let run = runtime.run_conversation_prompt(&conversation.id, "go");
+    assert!(run.is_err() || run.unwrap().status == AgentRunStatus::Failed);
+    wait_for("the subagent asks", &|| !queue.pending().is_empty());
+    queue.decide(queue.pending()[0].id, PermissionDecisionKind::Approved);
+    wait_for("the subagent ends", &|| {
+        status(&runtime) == SubAgentRunStatus::Completed
+    });
+    wait_for("its end is stored", &|| {
+        let events = runtime.conversation_events(&conversation.id).unwrap();
+        events.iter().any(|event| {
+            matches!(&event.event, AgentEvent::SubAgentStatus { status, .. }
+                if status.status == SubAgentRunStatus::Completed)
+        })
+    });
+    drop(runtime);
+
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    assert_eq!(status(&runtime), SubAgentRunStatus::Completed);
 }

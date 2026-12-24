@@ -517,6 +517,7 @@ impl LiliaHarnessRuntime {
         engine_cfg.web_plugin_config = options.web_plugin_config;
         engine_cfg.mcp_manager = options.mcp_manager;
         engine_cfg.product_store = Some(Arc::clone(&product_store));
+        engine_cfg.product_service = Some(Arc::clone(&product_service));
         engine_cfg.memory_service = Some(Arc::clone(&memory_service));
         engine_cfg.terminal_stream_listener = options.terminal_stream_listener;
         engine_cfg.subagent_parent_sessions = Some(subagent_parent_sessions);
@@ -1735,6 +1736,15 @@ impl LiliaHarnessRuntime {
 
     pub fn upsert_permission_rule(&self, rule: PermissionRule) -> Result<(), HarnessError> {
         self.engine.permission_modes().upsert_rule(rule)
+    }
+
+    /// The lasting rule offered with an approval. Tools without one refuse it, see
+    /// [`crate::grant_can_last`].
+    pub fn add_permission_rule_from_approval(
+        &self,
+        rule: PermissionRule,
+    ) -> Result<(), HarnessError> {
+        self.engine.permission_modes().add_rule_from_approval(rule)
     }
 
     pub fn remove_permission_rule(&self, rule_id: &str) -> Result<bool, HarnessError> {

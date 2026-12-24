@@ -6,8 +6,8 @@ use lilia_contracts::{
     Project, ProjectArchiveState, ProjectId, TaskId,
 };
 use lilia_plugin_project::{
-    ApprovalChange, ApprovalDescription, TaskScope, TaskTools, WRITE_TOOLS, current_task_context,
-    describe_approval, execute_tool_request, tool_descriptors,
+    ApprovalChange, ApprovalDescription, TaskScope, TaskTools, WRITE_TOOLS, check_call,
+    criteria_only, current_task_context, describe_approval, execute_tool_request, tool_descriptors,
 };
 use lilia_product::{NewTask, ProductCommand, ProductService, TaskChange, TaskPatch};
 use lilia_storage::SqliteProductStore;
@@ -148,7 +148,9 @@ impl Bench {
 
     fn describe(&self, tool: &str, input: Value) -> ApprovalDescription {
         let asked = request(tool, "call", input);
-        describe_approval(&self.tools, &asked.approval.unwrap().request, &asked.input)
+        let request = asked.approval.unwrap().request;
+        check_call(&self.tools, &request, &asked.input).unwrap();
+        describe_approval(&self.tools, &request, &asked.input)
             .unwrap()
             .unwrap()
     }
@@ -698,7 +700,7 @@ fn an_approval_shows_what_would_change() {
     assert_eq!(
         complete.to_text(),
         "完成任务“统一写入入口”？\n代理认为剩余条件已满足。\n勾选条件「需要批准」\n\
-         勾选条件「移除旧调用」\n状态\n  原来：待开始\n  改为：已完成"
+         勾选条件「移除旧调用」"
     );
     let early = progress(json!({ "check": [ids[0]], "status": "done" }));
     assert_eq!(early.note.unwrap(), "还有 1 个完成条件没有勾选。");
@@ -717,7 +719,53 @@ fn an_approval_shows_what_would_change() {
     bench.rename(&task, "已改名");
     let outdated = progress(json!({ "check": ids, "status": "done" }));
     assert!(outdated.changes.is_empty());
-    assert!(outdated.note.is_some());
+    assert!(outdated.is_outdated);
+}
+
+#[test]
+fn a_revision_that_does_not_exist_yet_is_no_outdated_one() {
+    let bench = Bench::new();
+    let task = bench.create("p-1", "统一写入入口", &[]);
+    for (tool, fields) in [
+        ("task.set_progress", json!({ "status": "done" })),
+        ("task.update", json!({ "action": "edit", "title": "x" })),
+    ] {
+        let mut input = json!({ "task_id": task.id, "revision": task.revision.get() + 1 });
+        let fields = fields.as_object().unwrap().clone();
+        input.as_object_mut().unwrap().extend(fields);
+        let asked = request(tool, "call", input.clone());
+        let request = asked.approval.unwrap().request;
+        for refused in [
+            describe_approval(&bench.tools, &request, &input).map(|_| ()),
+            check_call(&bench.tools, &request, &input),
+        ] {
+            assert_eq!(refused.unwrap_err().code, "task.revision_unknown", "{tool}");
+        }
+    }
+}
+
+#[test]
+fn only_a_call_that_checks_criteria_and_finishes_has_a_smaller_one() {
+    let smaller = |fields: Value| {
+        let mut input = json!({ "task_id": "t", "revision": 3 });
+        let given = fields.as_object().unwrap().clone();
+        input.as_object_mut().unwrap().extend(given);
+        criteria_only("task.set_progress", &input)
+    };
+    assert_eq!(
+        smaller(json!({ "check": ["a"], "uncheck": [], "status": "done", "blocked_reason": null })),
+        Some(json!({
+            "task_id": "t", "revision": 3, "check": ["a"], "uncheck": [], "blocked_reason": null
+        }))
+    );
+    for fields in [
+        json!({ "status": "done" }),
+        json!({ "check": ["a"] }),
+        json!({ "check": ["a"], "status": "cancelled" }),
+        json!({ "check": ["a"], "uncheck": ["b"], "status": "done" }),
+    ] {
+        assert_eq!(smaller(fields.clone()), None, "{fields}");
+    }
 }
 
 #[test]
@@ -755,8 +803,8 @@ fn a_call_that_must_fail_gets_no_approval_card() {
     let refused = |(tool, input): (&str, Value), code: &str| {
         let events = bench.events();
         let asked = request(tool, "call", input.clone());
-        let card = describe_approval(&bench.tools, &asked.approval.unwrap().request, &input);
-        let error = card.unwrap_err();
+        let error = check_call(&bench.tools, &asked.approval.unwrap().request, &input);
+        let error = error.unwrap_err();
         assert_eq!(error.code, code, "{input}");
         assert_eq!(error, bench.call(tool, "call", input).unwrap_err());
         assert_eq!(bench.events(), events);

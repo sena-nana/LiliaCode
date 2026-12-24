@@ -2535,6 +2535,7 @@ dependencies = [
  "lilia-plugin-creator",
  "lilia-plugin-extensions",
  "lilia-plugin-mcp",
+ "lilia-plugin-project",
  "lilia-plugin-ptc",
  "lilia-plugin-remote",
  "lilia-plugin-terminal",

@@ -16,7 +16,7 @@ use lilia_plugin_remote::{
 use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::{LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_contracts::{
-    AgentEvent, AgentEventEnvelope, AgentRunStatus, InteractionKind,
+    AgentEvent, AgentEventEnvelope, AgentRunStatus, AgentSession, InteractionKind,
     InteractionResolution, ModelStreamEvent, PermissionDecisionKind,
 };
 use mutsuki_runtime_host::PluginScopeManager;
@@ -32,6 +32,7 @@ use crate::permission_mode::LiliaPermissionMode;
 use crate::plan_mode::{SUBMIT_PLAN_TOOL_NAME, parse_plan_submission};
 use crate::profile_store::load_profile_spec;
 use crate::provider_config::load_provider_profiles;
+use crate::timeline_projection::{approval_line, approval_lines};
 use crate::waiting_approval::{ApprovalAnswer, PendingApproval};
 
 const MAX_APPROVAL_DESCRIPTION_CHARS: usize = 4_000;
@@ -114,12 +115,25 @@ impl HarnessRemoteCommandHandler {
         let stop_flag = Arc::clone(&stop);
         let conversation_id_str = conversation_id.as_str().to_owned();
         let session_id_str = session_id.to_owned();
+        let engine = Arc::clone(&self.engine);
 
         let join = std::thread::Builder::new()
             .name("lilia-remote-sse-relay".to_string())
             .spawn(move || {
                 let relay_batch = |envelopes: Vec<AgentEventEnvelope>| {
-                    for projected in project_remote_timeline_events(&envelopes) {
+                    let asks = |envelope: &AgentEventEnvelope| {
+                        matches!(envelope.event, AgentEvent::ApprovalRequest { .. })
+                    };
+                    let approvals = if envelopes.iter().any(asks) {
+                        let session = engine.get_session(&session_id_str);
+                        session.map_or_else(
+                            |_| BTreeMap::new(),
+                            |session| approval_lines(&engine, &session),
+                        )
+                    } else {
+                        BTreeMap::new()
+                    };
+                    for projected in project_remote_timeline_events(&envelopes, &approvals) {
                         manager.publish_event(
                             "turn.event",
                             Some(conversation_id_str.clone()),
@@ -325,6 +339,25 @@ impl HarnessRemoteCommandHandler {
         &self,
         conversation_id: &ConversationId,
     ) -> Result<Option<(String, Vec<AgentEventEnvelope>)>, RemoteError> {
+        let session = self.bound_session(conversation_id)?;
+        Ok(session.map(|session| (session.session_id, session.events)))
+    }
+
+    fn timeline_events(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<Vec<RemoteTimelineEvent>, RemoteError> {
+        let Some(session) = self.bound_session(conversation_id)? else {
+            return Ok(Vec::new());
+        };
+        let approvals = approval_lines(&self.engine, &session);
+        Ok(project_remote_timeline_events(&session.events, &approvals))
+    }
+
+    fn bound_session(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<Option<AgentSession>, RemoteError> {
         let bindings = self
             .product_store
             .list_bindings_for_conversation(conversation_id)
@@ -332,11 +365,10 @@ impl HarnessRemoteCommandHandler {
         let Some(binding) = bindings.first() else {
             return Ok(None);
         };
-        let session = self
-            .engine
+        self.engine
             .get_session(binding.agent_session.as_str())
-            .map_err(harness_to_remote_error)?;
-        Ok(Some((session.session_id, session.events)))
+            .map(Some)
+            .map_err(harness_to_remote_error)
     }
 
     fn pending_approvals(
@@ -493,10 +525,7 @@ impl HarnessRemoteCommandHandler {
             .map(str::trim)
             .filter(|value| !value.is_empty());
 
-        let events = self
-            .bound_session_events(&conversation_id)?
-            .map(|(_, envs)| project_remote_timeline_events(&envs))
-            .unwrap_or_default();
+        let events = self.timeline_events(&conversation_id)?;
 
         let filtered: Vec<&RemoteTimelineEvent> = match (direction, cursor) {
             ("before", Some(raw_cursor)) => {
@@ -548,10 +577,7 @@ impl HarnessRemoteCommandHandler {
             .map(str::trim)
             .filter(|value| !value.is_empty());
 
-        let events = self
-            .bound_session_events(&conversation_id)?
-            .map(|(_, envs)| project_remote_timeline_events(&envs))
-            .unwrap_or_default();
+        let events = self.timeline_events(&conversation_id)?;
 
         let slice: &[RemoteTimelineEvent] = if let Some(after_id) = after_event_id {
             if let Some(pos) = events
@@ -610,7 +636,7 @@ impl HarnessRemoteCommandHandler {
                     "kind": "permission_approval",
                     "backend": "mutsuki-harness",
                     "payload": {
-                        "title": format!("Approve {}", req.tool),
+                        "title": format!("需要审批 · {}", req.tool),
                         "description": description,
                         "toolName": req.tool,
                         "turnId": req.turn_id,
@@ -1689,7 +1715,11 @@ struct RemoteTimelineEvent {
     json: Value,
 }
 
-fn project_remote_timeline_events(events: &[AgentEventEnvelope]) -> Vec<RemoteTimelineEvent> {
+/// `approvals` has what each approval was about, by the sequence of its event.
+fn project_remote_timeline_events(
+    events: &[AgentEventEnvelope],
+    approvals: &BTreeMap<u64, String>,
+) -> Vec<RemoteTimelineEvent> {
     let mut out = Vec::new();
     for env in events {
         let id = if env.meta.event_id.trim().is_empty() {
@@ -1774,18 +1804,24 @@ fn project_remote_timeline_events(events: &[AgentEventEnvelope]) -> Vec<RemoteTi
                     "output": summary,
                 }),
             )),
-            AgentEvent::ApprovalRequest { request } => Some((
-                "tool_consent",
-                "Approval Request",
-                request.summary.clone(),
-                "waiting",
-                Some(request.turn_id.as_str()),
-                json!({
-                    "toolName": request.tool,
-                    "actionId": request.action_id,
-                    "description": request.summary,
-                }),
-            )),
+            AgentEvent::ApprovalRequest { request } => {
+                let line = approvals
+                    .get(&env.sequence)
+                    .cloned()
+                    .unwrap_or_else(|| approval_line(None, request, None));
+                Some((
+                    "tool_consent",
+                    "",
+                    line.clone(),
+                    "waiting",
+                    Some(request.turn_id.as_str()),
+                    json!({
+                        "toolName": request.tool,
+                        "actionId": request.action_id,
+                        "description": line,
+                    }),
+                ))
+            }
             AgentEvent::SubAgentStatus { turn_id, status } => Some((
                 "subagent",
                 "Subagent",

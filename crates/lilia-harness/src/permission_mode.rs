@@ -288,6 +288,12 @@ impl PermissionModeRegistry {
         self.persist_rules(&snapshot)
     }
 
+    /// Adds the rule that makes the approval of one call cover later ones.
+    pub fn add_rule_from_approval(&self, rule: PermissionRule) -> Result<(), HarnessError> {
+        ensure_grant_can_last(rule.tool.trim())?;
+        self.upsert_rule(rule)
+    }
+
     pub fn remove_rule(&self, rule_id: &str) -> Result<bool, HarnessError> {
         let target = rule_id.trim();
         let (removed, snapshot) = {
@@ -389,6 +395,7 @@ impl PermissionModeRegistry {
         if trimmed.is_empty() {
             return Err(HarnessError::Agent("tool name must not be empty".into()));
         }
+        ensure_grant_can_last(trimmed)?;
         let mut guard = self
             .session_allowed_tools
             .lock()
@@ -536,6 +543,21 @@ fn parse_persisted_permission_modes(raw: &str) -> PersistedPermissionModes {
         default_mode: None,
         conversations,
     }
+}
+
+/// Whether the approval of one call may cover later calls of the tool. A person decides each time
+/// whether a task is finished; a rule they write themselves still counts.
+pub fn grant_can_last(tool_name: &str) -> bool {
+    tool_name != lilia_plugin_project::SET_PROGRESS
+}
+
+fn ensure_grant_can_last(tool_name: &str) -> Result<(), HarnessError> {
+    if grant_can_last(tool_name) {
+        return Ok(());
+    }
+    Err(HarnessError::Agent(format!(
+        "approvals of `{tool_name}` cover one call only"
+    )))
 }
 
 /// What rules, session grants and the mode decide about a tool call.

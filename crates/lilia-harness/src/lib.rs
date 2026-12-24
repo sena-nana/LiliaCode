@@ -145,6 +145,7 @@ pub use lilia_plugin_mcp::{
     read_server_auth_token, run_oauth_pkce_login, scoped_oauth_credential_key, store_oauth_tokens,
     store_server_auth_token,
 };
+pub use lilia_plugin_project::{ApprovalChange, ApprovalDescription};
 pub use lilia_plugin_ptc::{
     PtcCallSpec, PtcExecutionInput, PtcExecutionResult, PtcHookDecision, PtcProgram,
     PtcScriptProgram, PtcStep, PtcToolHook,
@@ -186,7 +187,7 @@ pub use memory_service::{
 };
 pub use mode::{
     CURRENT_PROFILE_SCHEMA_VERSION, LiliaMode, LiliaModeCapabilities, LiliaProfileSpec,
-    dedup_context_providers, normalize_context_providers,
+    dedup_context_providers, migrate_context_providers,
 };
 pub use mutsuki_agent_bundle::{
     LiveModelStreamEvent, ModelStreamSubscription, SessionEventSubscription,
@@ -203,7 +204,7 @@ pub use mutsuki_runtime_contracts::{
 };
 pub use permission_mode::{
     LiliaPermissionMode, PermissionModeRegistry, PermissionRule, PermissionRuleAction,
-    extract_command_and_paths_from_args,
+    extract_command_and_paths_from_args, grant_can_last,
 };
 pub use plan_mode::{
     PLAN_PROFILE_SUFFIX, PlanModeRegistry, PlanSubmission, PlanSubmissionStep,
@@ -273,7 +274,8 @@ pub use usage_stats::{
     UsageRangeStats,
 };
 pub use waiting_approval::{
-    ApprovalAnswer, PendingApproval, describe_tool_input, show_hidden_characters, shown_digest,
+    ApprovalAnswer, CriteriaOnly, PendingApproval, TaskApproval, describe_tool_input,
+    show_hidden_characters, shown_digest,
 };
 
 #[cfg(test)]

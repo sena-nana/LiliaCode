@@ -470,6 +470,15 @@ pub enum ConversationMsg {
         version: u64,
         approved: bool,
     },
+    /// The answer to a card about a change of a task, bound to what that card showed.
+    AnswerTaskApproval {
+        session_id: String,
+        turn_id: String,
+        action_id: String,
+        version: u64,
+        approved: bool,
+        shown: String,
+    },
     AllowToolForSession {
         session_id: String,
         turn_id: String,
@@ -623,6 +632,7 @@ impl ConversationMsg {
             | Self::CancelInteraction { .. }
             | Self::ResolveApproval { .. }
             | Self::ResolveApprovalWithReason { .. }
+            | Self::AnswerTaskApproval { .. }
             | Self::AllowToolForSession { .. }
             | Self::AllowToolDurablyAndApprove { .. }
             | Self::ApproveAllPending

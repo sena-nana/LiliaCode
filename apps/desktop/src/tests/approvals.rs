@@ -1,0 +1,331 @@
+//! 代理要改动任务时的审批卡片。
+
+use std::sync::Arc;
+
+use lilia_contracts::{Actor, IdempotencyKey, ProductCommandMeta, ProductTask, ProductTaskStatus};
+use lilia_harness::LiliaPermissionMode;
+use lilia_product::{NewTask, ProductCommand, TaskChange, TaskPatch};
+use mutsuki_agent_contracts::{AgentToolCall, AgentUsage};
+use nana_ui::runtime::view::StorePath;
+use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
+use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, gpu_probe};
+use nana_ui_platform::WindowId;
+use serde_json::{Value, json};
+
+use super::desk::{Desk, snapshot};
+use super::support::{ScriptedAdapter, reply, text};
+use crate::messages::ConversationMsg;
+use crate::store::{
+    ApprovalRow, ConversationStoreStoreFields, InteractionsStoreStoreFields, ShellStoreStoreFields,
+    WorkbenchStoreStoreFields,
+};
+use crate::target_ids;
+
+struct Card {
+    desk: Desk,
+    adapter: Arc<ScriptedAdapter>,
+    task: ProductTask,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl Card {
+    fn open(tool: &'static str, input: impl Fn(&ProductTask) -> Value) -> Self {
+        Self::with_calls(|task| vec![(tool, input(task))])
+    }
+
+    /// A conversation about a task whose agent makes `calls` in one answer and now waits.
+    fn with_calls(calls: impl Fn(&ProductTask) -> Vec<(&'static str, Value)>) -> Self {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let adapter = ScriptedAdapter::new(vec![text("完成")]);
+        let mut desk = Desk::open(dirs[0].path(), dirs[1].path(), &adapter);
+        let harness = desk.app.harness_arc();
+        let (conversation, task) = {
+            let harness = harness.read().unwrap();
+            let project = harness.list_projects().unwrap()[0].id.clone();
+            let conversation = harness
+                .create_conversation(Some(&project), "统一写入入口")
+                .unwrap()
+                .id;
+            let mut new = NewTask::new(project, "统一写入入口");
+            new.completion_criteria = vec![
+                "代理修改任务前需要批准".into(),
+                "移除旧的直接写入调用".into(),
+            ];
+            new.conversation = Some(conversation.clone());
+            let mut meta =
+                ProductCommandMeta::create("user", IdempotencyKey::new("user").unwrap()).unwrap();
+            meta.actor = Some(Actor::User);
+            let command = ProductCommand::CreateTask(new);
+            let outcome = harness.product_service().execute(&meta, &command).unwrap();
+            let task = outcome.task().unwrap().clone();
+            harness
+                .set_conversation_lilia_permission_mode(&conversation, LiliaPermissionMode::Ask)
+                .unwrap();
+            let calls = calls(&task).into_iter().enumerate();
+            let calls = calls.map(|(index, (name, input))| AgentToolCall {
+                call_id: format!("call-{index}"),
+                name: name.into(),
+                input,
+            });
+            let mut batch = Some(reply("", calls.collect(), AgentUsage::new(1, 1)));
+            adapter.set_script(move |_| batch.take().unwrap_or_else(|| text("完成")));
+            harness
+                .run_conversation_prompt(&conversation, "把旧的写入调用都移除，然后收尾。")
+                .unwrap();
+            (conversation, task)
+        };
+        desk.app
+            .select_conversation(
+                WindowId::PRIMARY,
+                desk.document.context_mut(),
+                conversation.as_str(),
+            )
+            .unwrap();
+        desk.layout();
+        Self {
+            desk,
+            adapter,
+            task,
+            _dirs: dirs,
+        }
+    }
+
+    fn finish() -> Self {
+        Self::open("task.set_progress", finish_input)
+    }
+
+    fn rows(&self) -> Vec<ApprovalRow> {
+        let approvals = self.desk.store().conversation().interactions().approvals();
+        approvals.get_untracked()
+    }
+
+    fn row(&self) -> Option<ApprovalRow> {
+        self.rows().into_iter().next()
+    }
+
+    fn mounted(&self, target: &str) -> bool {
+        self.desk
+            .app
+            .window_session(WindowId::PRIMARY)
+            .unwrap()
+            .targets
+            .mounted_node_id(self.desk.document.context().world(), target)
+            .is_some()
+    }
+
+    fn press(&mut self, target: fn(&str) -> String) {
+        let action_id = self.row().expect("an approval").action_id;
+        self.desk.press(&target(&action_id));
+        assert_eq!(self.row(), None);
+    }
+
+    fn has(&self, file: &str) -> bool {
+        self.workspace().join(file).exists()
+    }
+
+    fn workspace(&self) -> &std::path::Path {
+        self._dirs[1].path()
+    }
+
+    /// The status of the task and how many of its criteria are checked.
+    fn stored(&self) -> (ProductTaskStatus, usize) {
+        let harness = self.desk.app.harness_arc();
+        let service = harness.read().unwrap().product_service().clone();
+        let task = service.task(&self.task.id).unwrap();
+        let checked = task.completion_criteria.iter();
+        let checked = checked.filter(|c| c.checked_at.is_some()).count();
+        (task.status, checked)
+    }
+}
+
+fn finish_input(task: &ProductTask) -> Value {
+    let ids: Vec<_> = task.completion_criteria.iter().map(|c| &c.id).collect();
+    json!({ "task_id": task.id, "revision": task.revision, "check": ids, "status": "done" })
+}
+
+fn write(path: &str) -> (&'static str, Value) {
+    let input = json!({ "path": path, "content": "x" });
+    ("workspace.write_file", input)
+}
+
+#[test]
+fn approving_everything_leaves_finishing_a_task_to_its_own_card() {
+    let in_words = |task: &ProductTask| {
+        vec![
+            write("a.txt"),
+            write("b.txt"),
+            ("task.set_progress", finish_input(task)),
+        ]
+    };
+    // The task is finished as the edit before leaves it, which cannot be put into words yet.
+    let raw = |task: &ProductTask| {
+        let edit = json!({
+            "task_id": task.id, "revision": task.revision, "action": "edit", "title": "改名"
+        });
+        let mut finish = finish_input(task);
+        finish["revision"] = json!(task.revision.next());
+        vec![
+            write("a.txt"),
+            ("task.update", edit),
+            ("task.set_progress", finish),
+        ]
+    };
+    for (mut card, has_words) in [
+        (Card::with_calls(in_words), true),
+        (Card::with_calls(raw), false),
+    ] {
+        assert_eq!(card.rows()[2].task.is_some(), has_words);
+        card.desk.press(target_ids::APPROVAL_APPROVE_ALL);
+        let left = card.rows();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].tool, "task.set_progress");
+        assert_eq!(card.stored(), (ProductTaskStatus::Todo, 0));
+
+        card.press(target_ids::approval_deny_target_id);
+        assert!(card.has("a.txt"));
+        assert_eq!(card.stored(), (ProductTaskStatus::Todo, 0));
+    }
+
+    let mut card =
+        Card::with_calls(|task| vec![write("a.txt"), ("task.set_progress", finish_input(task))]);
+    assert!(!card.mounted(target_ids::APPROVAL_APPROVE_ALL));
+    card.desk.send(ConversationMsg::ApproveAllPending);
+    assert_eq!(card.rows().len(), 1);
+    card.press(target_ids::approval_approve_target_id);
+    assert!(card.has("a.txt"));
+    assert_eq!(card.stored(), (ProductTaskStatus::Done, 2));
+}
+
+#[test]
+fn a_card_whose_task_changed_can_only_be_dismissed() {
+    let mut card = Card::finish();
+    let before = card.row().unwrap();
+    let shell = card.desk.store().shell();
+    let conversation = shell.active_conversation_id().get_untracked();
+    {
+        let harness = card.desk.app.harness_arc();
+        let harness = harness.read().unwrap();
+        let mut meta =
+            ProductCommandMeta::create("edit", IdempotencyKey::new("edit").unwrap()).unwrap();
+        meta.actor = Some(Actor::User);
+        meta.expected_revision = Some(card.task.revision.into());
+        let change = TaskChange::Edit(TaskPatch {
+            title: Some("改名".into()),
+            ..TaskPatch::default()
+        });
+        let id = card.task.id.clone();
+        let command = ProductCommand::ChangeTask { id, change };
+        harness.product_service().execute(&meta, &command).unwrap();
+    }
+    let cx = card.desk.document.context_mut();
+    card.desk
+        .app
+        .select_conversation(WindowId::PRIMARY, cx, &conversation)
+        .unwrap();
+    card.desk.layout();
+
+    // A press on the card as it was before does not count for the new one.
+    card.desk.send(ConversationMsg::AnswerTaskApproval {
+        session_id: before.session_id.clone(),
+        turn_id: before.turn_id.clone(),
+        action_id: before.action_id.clone(),
+        version: before.version,
+        approved: true,
+        shown: before.shown_digest(),
+    });
+    let row = card.row().unwrap();
+    assert!(row.task.unwrap().shown.is_outdated);
+    for target in [
+        target_ids::approval_approve_target_id,
+        target_ids::approval_criteria_only_target_id,
+    ] {
+        assert!(!card.mounted(&target(&row.action_id)));
+    }
+
+    card.press(target_ids::approval_deny_target_id);
+    assert_eq!(card.stored(), (ProductTaskStatus::Todo, 0));
+    let requests = card.adapter.requests();
+    let heard = serde_json::to_string(&requests.last().unwrap().request.messages).unwrap();
+    assert!(heard.contains("the task was changed since you read it"));
+}
+
+#[test]
+fn each_button_does_what_it_says_about_finishing_a_task() {
+    for (target, expected) in [
+        (
+            target_ids::approval_approve_target_id as fn(&str) -> String,
+            (ProductTaskStatus::Done, 2),
+        ),
+        (
+            target_ids::approval_criteria_only_target_id,
+            (ProductTaskStatus::Todo, 2),
+        ),
+        (
+            target_ids::approval_deny_target_id,
+            (ProductTaskStatus::Todo, 0),
+        ),
+    ] {
+        let mut card = Card::finish();
+        card.press(target);
+        assert_eq!(card.stored(), expected);
+        assert_eq!(card.adapter.requests().len(), 2, "the turn goes on");
+    }
+}
+
+#[test]
+fn a_card_offers_only_what_its_call_allows() {
+    let offered = |card: &Card| {
+        let action_id = card.row().unwrap().action_id;
+        [
+            target_ids::approval_criteria_only_target_id(&action_id),
+            target_ids::approval_allow_session_target_id(&action_id),
+            target_ids::approval_allow_durable_target_id(&action_id),
+        ]
+        .map(|target| card.mounted(&target))
+    };
+    assert_eq!(offered(&Card::finish()), [true, false, false]);
+    let create = Card::open("task.create", |_| json!({ "title": "新任务" }));
+    assert_eq!(offered(&create), [false, false, false]);
+    let write = Card::open(
+        "workspace.write_file",
+        |_| json!({ "path": "a.txt", "content": "x" }),
+    );
+    assert_eq!(offered(&write), [false, true, true]);
+}
+
+/// Set `LILIA_APPROVAL_SNAPSHOT_DIR` to keep the images.
+#[test]
+fn the_card_fits_wide_and_narrow_windows_in_both_themes() {
+    assert!(gpu_probe().available, "offscreen GPU adapter unavailable");
+    let long = "把界面和代理对任务的修改收到同一个入口，过期的修改要拒绝并把当前内容交给代理。";
+    let edit = Card::open("task.update", |task| {
+        json!({
+            "task_id": task.id, "revision": task.revision,
+            "action": "edit", "title": long.repeat(2), "description": long.repeat(12),
+        })
+    });
+    let mut snapshots = OffscreenSnapshots::new().unwrap();
+    for (name, mut card) in [("finish", Card::finish()), ("edit", edit)] {
+        assert!(card.row().unwrap().task.is_some());
+        for (theme_name, theme) in [
+            ("dark", ThemeAppearance::Dark),
+            ("light", ThemeAppearance::Light),
+        ] {
+            card.desk
+                .document
+                .context_mut()
+                .set_theme_tokens(builtin_theme_arc(theme))
+                .unwrap();
+            for width in [1280, 720] {
+                card.desk.viewport = Size { width, height: 800 };
+                card.desk.layout();
+                snapshot(
+                    &mut card.desk,
+                    &mut snapshots,
+                    "LILIA_APPROVAL_SNAPSHOT_DIR",
+                    &format!("{name}-{theme_name}-{width}"),
+                );
+            }
+        }
+    }
+}

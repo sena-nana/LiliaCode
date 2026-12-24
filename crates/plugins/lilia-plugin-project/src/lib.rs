@@ -13,13 +13,15 @@ mod tools;
 mod view;
 mod write;
 
-pub use approval::{ApprovalChange, ApprovalDescription, describe_approval};
+pub use approval::{
+    ApprovalChange, ApprovalDescription, check_call, criteria_only, describe_approval,
+};
 pub use context::{
     CONTEXT_PLUGIN_ID, CONTEXT_PROVIDER_ID, context_plugin, context_plugin_descriptor,
     current_task_context,
 };
 pub use scope::{ScopeResolver, TaskScope};
 pub use tools::{
-    PLUGIN_ID, TASK_TOOL_PROTOCOL, TOOLS_RUNNER_ID, TaskToolProtocol, TaskTools, WRITE_TOOLS,
-    execute_tool_request, tool_descriptors, tools_plugin, tools_plugin_descriptor,
+    PLUGIN_ID, SET_PROGRESS, TASK_TOOL_PROTOCOL, TOOLS_RUNNER_ID, TaskToolProtocol, TaskTools,
+    WRITE_TOOLS, execute_tool_request, tool_descriptors, tools_plugin, tools_plugin_descriptor,
 };

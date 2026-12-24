@@ -3,7 +3,7 @@ use lilia_contracts::{
     ProductCommandMeta, ProductTask, ProductTaskPriority,
 };
 use lilia_product::{
-    CommandError, CommandOutcome, NewTask, ProductCommand, ProductService, TaskChange, TaskPatch,
+    CommandOutcome, NewTask, ProductCommand, ProductService, TaskChange, TaskPatch,
 };
 use mutsuki_agent_contracts::{AgentError, AgentResult, PermissionRequest};
 use serde_json::{Value, json};
@@ -76,19 +76,36 @@ pub(crate) fn run(
     }
 }
 
-/// Refuses what [`run`] would refuse now. `false` if the task was changed since the model read it.
+/// Refuses what [`run`] would refuse now. A task that was changed since the model read it is no
+/// refusal: the model then gets the current one. A revision that the task never had is one.
 pub(crate) fn would_apply(
     service: &ProductService,
     scope: &TaskScope,
     call: &Call,
     input: WriteInput,
-) -> AgentResult<bool> {
+) -> AgentResult<()> {
     let (command, revision) = command(scope, input);
-    match service.check(&call.meta(revision)?, &command) {
-        Ok(()) => Ok(true),
-        Err(CommandError::Stale { .. }) => Ok(false),
-        Err(error) => Err(command_error(error)),
+    let Err(error) = service.check(&call.meta(revision)?, &command) else {
+        return Ok(());
+    };
+    match (revision, error.current_task()) {
+        (Some(given), Some(task)) if given.get() > task.revision.get() => {
+            Err(unknown_revision(given, task))
+        }
+        (_, Some(_)) => Ok(()),
+        _ => Err(command_error(error)),
     }
+}
+
+pub(crate) fn unknown_revision(given: ExpectedRevision, task: &ProductTask) -> AgentError {
+    AgentError::new(
+        "task.revision_unknown",
+        format!(
+            "revision {} of the task does not exist yet, it is at {}; read it with task.get",
+            given.get(),
+            task.revision.get()
+        ),
+    )
 }
 
 fn command(scope: &TaskScope, input: WriteInput) -> (ProductCommand, Option<ExpectedRevision>) {

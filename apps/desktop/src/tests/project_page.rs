@@ -943,6 +943,7 @@ fn keys_on_the_page_do_not_answer_the_hidden_conversation() {
         summary: "src/a.rs".into(),
         input: None,
         version: 1,
+        task: None,
     }]);
     page.show();
 

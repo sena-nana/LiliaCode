@@ -5,8 +5,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use lilia_harness::{
-    ChangeKind, ChangeScope, ConversationChange, EditorContext, EditorFile, LiliaHarnessOptions,
-    LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, LineAnchor, ProductConversation,
+    AgentRunStatus, ChangeKind, ChangeScope, ConversationChange, EditorContext, EditorFile,
+    LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, LineAnchor,
+    PermissionDecision, PermissionDecisionKind, ProductConversation,
 };
 use serde_json::json;
 use support::{Reply, ScriptedAdapter, text, tool_call};
@@ -453,4 +454,67 @@ fn the_editor_is_shown_for_one_whole_turn_and_never_moves_what_came_before() {
     assert!(typed(contents().last().unwrap()).is_some());
     fixture.turn(&conversation, vec![]);
     assert_eq!(typed(contents().last().unwrap()), None);
+}
+
+#[test]
+fn the_editor_of_a_waiting_turn_stays_with_it_and_not_with_a_fork() {
+    let fixture = Fixture::new();
+    let conversation = fixture
+        .runtime
+        .create_conversation(None, "waiting")
+        .unwrap();
+    let editor = EditorContext::capture(
+        fixture.workspace.path(),
+        &[EditorFile {
+            path: "a.txt".into(),
+            unsaved_text: Some("one\nTYPED\nthree\n".into()),
+            selection: None,
+        }],
+    );
+    let mut replies = vec![write_call("b.txt", "agent\n")].into_iter();
+    fixture
+        .adapter
+        .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
+    let run = fixture
+        .runtime
+        .run_conversation_prompt_with_editor(&conversation.id, "look", Vec::new(), editor)
+        .unwrap();
+    assert_eq!(run.status, AgentRunStatus::WaitingApproval);
+    let shows_editor = || {
+        let request = fixture.adapter.requests().pop().unwrap();
+        request
+            .request
+            .messages
+            .iter()
+            .any(|message| message.content.contains("+TYPED"))
+    };
+
+    let fork = fixture
+        .runtime
+        .fork_conversation(&conversation.id, None)
+        .unwrap();
+    fixture.turn(&fork, vec![]);
+    assert!(!shows_editor());
+
+    let waiting = fixture
+        .runtime
+        .conversation_pending_approvals(&conversation.id)
+        .unwrap()
+        .remove(0)
+        .request;
+    fixture
+        .runtime
+        .submit_conversation_approval(
+            &conversation.id,
+            &waiting.turn_id,
+            vec![PermissionDecision {
+                session_id: waiting.session_id.clone(),
+                turn_id: waiting.turn_id.clone(),
+                action_id: waiting.action_id.clone(),
+                version: waiting.version,
+                decision: PermissionDecisionKind::Approved,
+            }],
+        )
+        .unwrap();
+    assert!(shows_editor());
 }

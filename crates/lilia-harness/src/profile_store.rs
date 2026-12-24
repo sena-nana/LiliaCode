@@ -5,7 +5,7 @@ use lilia_storage::LiliaDataPaths;
 use crate::HarnessError;
 use crate::mode::{
     CURRENT_PROFILE_SCHEMA_VERSION, LiliaMode, LiliaProfileSpec, dedup_context_providers,
-    normalize_context_providers,
+    migrate_context_providers,
 };
 
 const PROFILES_DIR_NAME: &str = "profiles";
@@ -19,13 +19,12 @@ pub fn profile_override_path(paths: &LiliaDataPaths, mode: LiliaMode) -> PathBuf
 }
 
 fn migrate_loaded_profile_spec(mut spec: LiliaProfileSpec) -> LiliaProfileSpec {
-    if spec.schema_version < CURRENT_PROFILE_SCHEMA_VERSION {
-        spec.enabled_context_providers =
-            normalize_context_providers(&spec.enabled_context_providers);
-        spec.schema_version = CURRENT_PROFILE_SCHEMA_VERSION;
-    } else {
-        spec.enabled_context_providers = dedup_context_providers(&spec.enabled_context_providers);
-    }
+    spec.enabled_context_providers = migrate_context_providers(
+        spec.mode,
+        spec.schema_version,
+        &spec.enabled_context_providers,
+    );
+    spec.schema_version = CURRENT_PROFILE_SCHEMA_VERSION;
     spec
 }
 

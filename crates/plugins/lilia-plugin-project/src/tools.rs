@@ -33,7 +33,7 @@ const LIST: &str = "task.list";
 const GET: &str = "task.get";
 pub(crate) const CREATE: &str = "task.create";
 pub(crate) const UPDATE: &str = "task.update";
-pub(crate) const SET_PROGRESS: &str = "task.set_progress";
+pub const SET_PROGRESS: &str = "task.set_progress";
 
 /// The tools that change something, for hosts that must keep them from a session.
 pub const WRITE_TOOLS: [&str; 3] = [CREATE, UPDATE, SET_PROGRESS];

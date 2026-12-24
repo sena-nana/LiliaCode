@@ -72,6 +72,8 @@ pub struct ApprovalResolution {
     pub action_id: String,
     pub version: u64,
     pub approved: bool,
+    /// What the answer is bound to, for a card that knows; otherwise what the row shows now.
+    pub shown: Option<String>,
 }
 
 #[derive(Debug, Error)]
