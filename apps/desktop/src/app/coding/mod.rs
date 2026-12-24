@@ -5,7 +5,7 @@ mod lsp;
 mod review;
 mod tree_controller;
 
-pub(in crate::app) use editor_context::forget_skipped_editor_files;
+pub(in crate::app) use editor_context::{forget_skipped_editor_files, skip_editor_files};
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use lilia_contracts::ConversationWorkspace;
 use lilia_harness::{
     ConversationId, ConversationRunState, GitConflictSide, GitDiffResult, HarnessError,
     LiliaHarnessRuntime, Project, ShownHunk, SubagentNode, WorkspaceRef, WorkspaceSandbox,
-    WorkspaceSearchOptions,
+    WorkspaceSearchOptions, is_private_file,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -613,6 +613,8 @@ impl LiliaDesktopApp {
                             readonly,
                             dirty: false,
                             is_image: false,
+                            // Until the check that follows says otherwise.
+                            private: true,
                             image_slot: String::new(),
                             image_size: None,
                             disk_mtime_nanos: mtime_nanos,
@@ -1576,6 +1578,7 @@ impl LiliaDesktopApp {
                 self.open_workspace_file_at_with_ctx(window_id, cx, context, &path, line, character)
             }
             CodingMsg::WorkspaceFileDiskMetaUpdated {
+                private,
                 project_id,
                 rel_path,
                 mtime_nanos,
@@ -1590,6 +1593,7 @@ impl LiliaDesktopApp {
                 cx,
                 &project_id,
                 &rel_path,
+                private,
                 mtime_nanos,
                 content_hash,
                 lsp_status,

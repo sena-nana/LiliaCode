@@ -718,12 +718,10 @@ impl LiliaDesktopApp {
                 .harness_read()
                 .auto_title_conversation_if_default(&parsed_conversation, &title_seed);
         }
-        let saved_for_recovery = clear_draft.then(|| {
-            (
-                conversation_id.clone(),
-                raw_prompt.clone(),
-                attachments.clone(),
-            )
+        let saved_for_recovery = clear_draft.then(|| SubmittedDraft {
+            prompt: raw_prompt.clone(),
+            attachments: attachments.clone(),
+            skipped_editor_files: forget_skipped_editor_files(store, &active_conversation),
         });
         if clear_draft {
             if !trimmed_raw.is_empty() {
@@ -832,20 +830,18 @@ impl LiliaDesktopApp {
             )
         };
         if spawn_result.is_err() {
-            if let Some((_, prev_prompt, prev_attachments)) = saved_for_recovery {
-                self.set_active_draft_prompt(window_id, cx, prev_prompt);
-                self.set_active_draft_attachments(window_id, cx, prev_attachments);
+            if let Some(draft) = saved_for_recovery {
+                self.set_active_draft_prompt(window_id, cx, draft.prompt);
+                self.set_active_draft_attachments(window_id, cx, draft.attachments);
+                skip_editor_files(store, &sent_conversation, draft.skipped_editor_files);
                 let _ = cx.flush_reactive();
             }
         } else {
             self.show_attached_files(window_id, &sent_conversation, attached_files);
-            if clear_draft {
-                forget_skipped_editor_files(store, &active_conversation);
-            }
-            if let Some((conversation_id, prompt, attachments)) = saved_for_recovery {
+            if let Some(draft) = saved_for_recovery {
                 self.composer
                     .submitted_drafts
-                    .insert(conversation_id, (prompt, attachments));
+                    .insert(sent_conversation, draft);
             }
             store.conversation().workplace().started().set(true);
         }
@@ -1120,7 +1116,11 @@ impl LiliaDesktopApp {
         let submitted = self.composer.submitted_drafts.remove(conversation_id);
         if error.is_some()
             && !had_streamed_reply
-            && let Some((prompt, attachments)) = submitted
+            && let Some(SubmittedDraft {
+                prompt,
+                attachments,
+                skipped_editor_files,
+            }) = submitted
         {
             let composer = store.conversation().composer();
             if is_background_conversation {
@@ -1128,12 +1128,14 @@ impl LiliaDesktopApp {
                     self.persistence
                         .set_conversation_draft(conversation_id, prompt, attachments);
                     self.persist_drafts_sync();
+                    skip_editor_files(store, conversation_id, skipped_editor_files);
                 }
             } else if composer.draft_prompt().get_untracked().trim().is_empty()
                 && composer.composer_attachments().get_untracked().is_empty()
             {
                 self.set_active_draft_prompt(window_id, cx, prompt);
                 self.set_active_draft_attachments(window_id, cx, attachments);
+                skip_editor_files(store, conversation_id, skipped_editor_files);
             }
         }
 

@@ -1,10 +1,13 @@
 //! What the editor holds when the user sends a message.
 
+use std::collections::BTreeSet;
+
 use lilia_harness::{EditorContext, EditorFile, EditorSelection};
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{AppContext, Entity, TextArea};
 use nana_ui_platform::WindowId;
 
+use super::files::compute_workspace_file_mtime_and_hash;
 use crate::app::LiliaDesktopApp;
 use crate::panels::files_view::byte_offset_to_lsp_position;
 use crate::store::{
@@ -64,10 +67,11 @@ impl LiliaDesktopApp {
         let files: Vec<EditorFile> = shown
             .into_iter()
             .filter_map(|file| {
+                let tab = tabs.iter().find(|tab| tab.path == file.path);
                 let text = if file.path == selected_path {
                     &selected_text
                 } else {
-                    &tabs.iter().find(|tab| tab.path == file.path)?.content
+                    &tab?.content
                 };
                 Some(EditorFile {
                     selection: file.lines.map(|(first, last)| EditorSelection {
@@ -80,6 +84,11 @@ impl LiliaDesktopApp {
                             .collect(),
                     }),
                     unsaved_text: file.unsaved.then(|| text.clone()),
+                    changed_on_disk: file.unsaved
+                        && tab.is_some_and(|tab| {
+                            compute_workspace_file_mtime_and_hash(&root, &file.path)
+                                .is_ok_and(|(_, hash)| hash != tab.disk_hash)
+                        }),
                     path: file.path,
                 })
             })
@@ -93,23 +102,38 @@ impl LiliaDesktopApp {
         };
         let store = session.store;
         let conversation = store.shell().active_conversation_id().get_untracked();
-        let skipped = store.conversation().composer().skipped_editor_files();
-        let mut next = skipped.get_untracked();
-        next.entry(conversation).or_default().insert(path);
-        skipped.set(next);
+        skip_editor_files(store, &conversation, BTreeSet::from([path]));
     }
 }
 
-/// What the user took off a message counts for that message only.
+pub(in crate::app) fn skip_editor_files(
+    store: Store<WorkbenchStore>,
+    conversation: &str,
+    paths: BTreeSet<String>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let skipped = store.conversation().composer().skipped_editor_files();
+    let mut next = skipped.get_untracked();
+    next.entry(conversation.to_owned())
+        .or_default()
+        .extend(paths);
+    skipped.set(next);
+}
+
+/// What the user took off a message counts for that message only. Returns what it was.
 pub(in crate::app) fn forget_skipped_editor_files(
     store: Store<WorkbenchStore>,
     conversation: &str,
-) {
+) -> BTreeSet<String> {
     let skipped = store.conversation().composer().skipped_editor_files();
     let mut next = skipped.get_untracked();
-    if next.remove(conversation).is_some() {
-        skipped.set(next);
-    }
+    let Some(paths) = next.remove(conversation) else {
+        return BTreeSet::new();
+    };
+    skipped.set(next);
+    paths
 }
 
 /// The lines between two offsets, counted from 1. A selection that ends at the start of a line does

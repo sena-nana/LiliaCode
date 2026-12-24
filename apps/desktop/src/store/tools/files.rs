@@ -28,6 +28,8 @@ pub struct OpenFileTab {
     pub readonly: bool,
     pub dirty: bool,
     pub is_image: bool,
+    /// Its text never goes along with a message.
+    pub private: bool,
     pub image_slot: String,
     pub image_size: Option<[u32; 2]>,
     pub disk_mtime_nanos: u128,

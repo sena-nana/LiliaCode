@@ -1131,7 +1131,7 @@ impl HarnessRemoteCommandHandler {
     }
 
     fn handle_harness_trajectory_read(&self, request: &Value) -> Result<Value, RemoteError> {
-        let view = if let Some(raw_conversation) = optional_non_empty_str(request, "taskId") {
+        let mut view = if let Some(raw_conversation) = optional_non_empty_str(request, "taskId") {
             let conversation_id =
                 ConversationId::new(raw_conversation).map_err(product_to_remote_error)?;
             let mode = self.current_mode()?;
@@ -1147,6 +1147,10 @@ impl HarnessRemoteCommandHandler {
                 "harness.trajectory.read requires `taskId` or `sessionId`",
             ));
         };
+
+        // Only context shown to the model has a provenance.
+        view.groups.retain(|group| group.provenance.is_none());
+        view.recalled_memories_by_turn.clear();
 
         Ok(json!({
             "type": "harness.trajectory.read",
@@ -1715,7 +1719,8 @@ struct RemoteTimelineEvent {
     json: Value,
 }
 
-/// `approvals` has what each approval was about, by the sequence of its event.
+/// `approvals` has what each approval was about, by the sequence of its event. Context shown to the
+/// model stays on this computer: it holds system prompts and unsaved text of the editor.
 fn project_remote_timeline_events(
     events: &[AgentEventEnvelope],
     approvals: &BTreeMap<u64, String>,
@@ -1728,24 +1733,6 @@ fn project_remote_timeline_events(
             env.meta.event_id.clone()
         };
         let projected = match &env.event {
-            AgentEvent::ContextInjected {
-                turn_id,
-                text,
-                provenance,
-                ..
-            } => Some((
-                "context",
-                "Context",
-                text.clone(),
-                "info",
-                Some(turn_id.as_str()),
-                json!({
-                    "providerId": provenance.provider_id,
-                    "sourceKind": provenance.source_kind,
-                    "sourceId": provenance.source_id,
-                    "summary": text,
-                }),
-            )),
             AgentEvent::UserMessage {
                 turn_id, content, ..
             } => Some((

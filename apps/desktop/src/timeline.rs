@@ -533,6 +533,9 @@ pub fn attached_files_text(files: &[TimelineAttachedFile]) -> String {
     if files.iter().any(|file| file.omitted) {
         text.push_str("，过长的内容没有附带");
     }
+    if files.iter().any(|file| file.unreadable) {
+        text.push_str("，无法读取的内容没有附带");
+    }
     text
 }
 

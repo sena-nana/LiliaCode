@@ -40,10 +40,10 @@ use crate::store::{
 use crate::timeline::{StepKind, TimelineRole};
 
 use self::streaming::attached_files;
-use super::coding::forget_skipped_editor_files;
+use super::coding::{forget_skipped_editor_files, skip_editor_files};
 use super::file_dialog::FileDialogPurpose;
 use super::workplace::prepare_directory;
-use super::{ApprovalResolution, DesktopError, LiliaDesktopApp};
+use super::{ApprovalResolution, DesktopError, LiliaDesktopApp, SubmittedDraft};
 
 #[cfg(test)]
 pub(crate) use checkpoints_and_media::{

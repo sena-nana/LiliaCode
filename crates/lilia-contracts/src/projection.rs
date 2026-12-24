@@ -518,6 +518,9 @@ pub struct TimelineAttachedFile {
     /// Something of the file was too long to include.
     #[serde(default)]
     pub omitted: bool,
+    /// The unsaved changes could not be told, because the saved file is binary or unreadable.
+    #[serde(default)]
+    pub unreadable: bool,
 }
 
 /// Strongly typed display payload embedded in [`TimelineProjectionEvent::payload`].

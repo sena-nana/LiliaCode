@@ -86,7 +86,7 @@ pub use conversation_workspace::{
 pub use domain_views::{
     DomainItemSummary, DomainSummary, read_domain_summary, read_domain_summary_with_memories,
 };
-pub use editor_context::{EditorContext, EditorFile, EditorSelection, is_sensitive_file};
+pub use editor_context::{EditorContext, EditorFile, EditorSelection, is_private_file};
 pub use engine::{
     ConversationDurableStream, ConversationLiveStream, ConversationModelOverridesState,
     ConversationModelSettingsRegistry, ConversationSessionTracker, ConversationStreamHandle,

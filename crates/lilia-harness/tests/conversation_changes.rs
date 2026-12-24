@@ -9,6 +9,7 @@ use lilia_harness::{
     LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, LineAnchor,
     PermissionDecision, PermissionDecisionKind, ProductConversation,
 };
+use lilia_plugin_remote::RemoteCommandHandler;
 use serde_json::json;
 use support::{Reply, ScriptedAdapter, text, tool_call};
 
@@ -402,6 +403,7 @@ fn the_editor_is_shown_for_one_whole_turn_and_never_moves_what_came_before() {
         &[EditorFile {
             path: "a.txt".into(),
             unsaved_text: Some("one\nTYPED\nthree\n".into()),
+            changed_on_disk: false,
             selection: None,
         }],
     );
@@ -468,6 +470,7 @@ fn the_editor_of_a_waiting_turn_stays_with_it_and_not_with_a_fork() {
         &[EditorFile {
             path: "a.txt".into(),
             unsaved_text: Some("one\nTYPED\nthree\n".into()),
+            changed_on_disk: false,
             selection: None,
         }],
     );
@@ -517,4 +520,54 @@ fn the_editor_of_a_waiting_turn_stays_with_it_and_not_with_a_fork() {
         )
         .unwrap();
     assert!(shows_editor());
+}
+
+#[test]
+fn unsaved_text_of_the_editor_never_reaches_the_phone() {
+    let fixture = Fixture::new();
+    let conversation = fixture.conversation("phone");
+    let editor = EditorContext::capture(
+        fixture.workspace.path(),
+        &[EditorFile {
+            path: "a.txt".into(),
+            unsaved_text: Some("one\nTYPED\nthree\n".into()),
+            changed_on_disk: false,
+            selection: None,
+        }],
+    );
+    fixture.adapter.set_script(|_| text("done"));
+    fixture
+        .runtime
+        .run_conversation_prompt_with_editor(&conversation.id, "look", Vec::new(), editor)
+        .unwrap();
+
+    let manager = fixture.runtime.remote_manager();
+    let phone = fixture.runtime.remote_handler();
+    phone.attach_remote_manager(manager.clone());
+    let ask = |kind: &str| {
+        phone
+            .handle(
+                "phone",
+                json!({ "type": kind, "taskId": conversation.id.as_str() }),
+            )
+            .unwrap()
+            .to_string()
+    };
+    // The answer asked for from the phone is shown the same editor.
+    ask("chat.retry");
+    let request = fixture.adapter.requests().pop().unwrap().request;
+    let mut shown = request.messages.iter();
+    assert!(shown.any(|message| message.content.contains("+TYPED")));
+
+    let live = serde_json::to_string(&manager.events_since(0)).unwrap();
+    let kinds = [
+        "timeline.snapshot",
+        "timeline.subscribe",
+        "harness.trajectory.read",
+    ];
+    for sent in kinds.map(ask).into_iter().chain([live]) {
+        assert!(sent.contains("look"), "{sent}");
+        assert!(!sent.contains("TYPED"), "{sent}");
+        assert!(!sent.contains("working directory"), "{sent}");
+    }
 }

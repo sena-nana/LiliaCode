@@ -1061,6 +1061,7 @@ pub enum CodingMsg {
     RefreshSubagents,
     RequestCloseFilesPanel,
     WorkspaceFileDiskMetaUpdated {
+        private: bool,
         project_id: String,
         rel_path: String,
         mtime_nanos: u128,

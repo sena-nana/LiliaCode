@@ -16,7 +16,7 @@ pub struct ComposerEditorFile {
 }
 
 /// The file on screen and every other file with unsaved edits, without those the user took off the
-/// message and those that hold credentials.
+/// message and those that are private.
 pub fn composer_editor_files(store: Store<WorkbenchStore>) -> Vec<ComposerEditorFile> {
     let files = store.tools().files();
     let shown = files.selected_file_path().get();
@@ -36,9 +36,10 @@ pub fn composer_editor_files(store: Store<WorkbenchStore>) -> Vec<ComposerEditor
         });
     }
     files.open_files().with(|tabs| {
+        found.retain(|file| !tabs.iter().any(|tab| tab.path == file.path && tab.private));
         found.extend(
             tabs.iter()
-                .filter(|tab| tab.dirty && tab.path != shown)
+                .filter(|tab| tab.dirty && !tab.private && tab.path != shown)
                 .map(|tab| ComposerEditorFile {
                     path: tab.path.clone(),
                     lines: None,
@@ -53,10 +54,7 @@ pub fn composer_editor_files(store: Store<WorkbenchStore>) -> Vec<ComposerEditor
         .skipped_editor_files()
         .with(|skipped| {
             let skipped = skipped.get(&conversation);
-            found.retain(|file| {
-                !lilia_harness::is_sensitive_file(&file.path)
-                    && !skipped.is_some_and(|paths| paths.contains(&file.path))
-            });
+            found.retain(|file| !skipped.is_some_and(|paths| paths.contains(&file.path)));
         });
     found
 }

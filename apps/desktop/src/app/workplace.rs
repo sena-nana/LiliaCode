@@ -14,7 +14,7 @@ use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
-use super::coding::{Lanes, forget_skipped_editor_files, repository_dir};
+use super::coding::{Lanes, forget_skipped_editor_files, repository_dir, skip_editor_files};
 use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use super::{DesktopError, LiliaDesktopApp};
 use crate::messages::{
@@ -519,6 +519,8 @@ impl LiliaDesktopApp {
         composer.draft_prompt().set(prompt);
         composer.composer_attachments().set(attachments);
         store.conversation().workplace().parallel().set(parallel);
+        let skipped = forget_skipped_editor_files(store, &active);
+        skip_editor_files(store, &conversation, skipped);
         Ok(Some(conversation))
     }
 

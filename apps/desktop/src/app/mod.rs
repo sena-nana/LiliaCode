@@ -335,9 +335,16 @@ pub(in crate::app) struct ComposerRuntimeState {
     pub(super) pre_edit_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     /// Queued messages on their way to the agent, with the latest turn before them.
     pub(super) sent_from_queue: BTreeMap<String, (crate::store::QueuedPromptItem, Option<String>)>,
-    pub(super) submitted_drafts: BTreeMap<String, (String, Vec<ComposerAttachmentRow>)>,
+    pub(super) submitted_drafts: BTreeMap<String, SubmittedDraft>,
     pub(super) pending_cli_prompts: VecDeque<String>,
     pub(super) interrupted_banner_dismissed: bool,
+}
+
+/// What a message was made of, to put it back in the composer when it fails.
+pub(in crate::app) struct SubmittedDraft {
+    pub(super) prompt: String,
+    pub(super) attachments: Vec<ComposerAttachmentRow>,
+    pub(super) skipped_editor_files: BTreeSet<String>,
 }
 
 pub(in crate::app) struct StreamingAndTimersState {

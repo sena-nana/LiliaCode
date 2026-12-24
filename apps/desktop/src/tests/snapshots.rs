@@ -4730,6 +4730,100 @@ fn p0_2_resume_interrupted_conversation_works_for_one_turn_and_two_turn_conversa
 }
 
 #[test]
+fn a_failed_message_comes_back_without_the_editor_files_taken_off_it() {
+    use std::time::{Duration, Instant};
+
+    use nana_ui::runtime::view::StorePath;
+    use nana_ui_devtools::headless::{HeadlessHost, HeadlessOptions, headless_geometry};
+    use nana_ui_platform::WindowId;
+
+    use crate::messages::{CodingMsg, ConversationMsg};
+    use crate::store::{
+        ComposerStoreStoreFields, ConversationStoreStoreFields, FilesStoreStoreFields,
+        ToolsStoreStoreFields, WorkbenchStoreStoreFields, composer_editor_files_untracked,
+    };
+
+    let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = refusing.local_addr().unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in refusing.incoming().flatten() {
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut chunk = [0u8; 4096];
+            while matches!(stream.read(&mut chunk), Ok(read) if read > 0) {}
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).unwrap();
+    std::fs::write(runtime.default_workspace_dir().join("a.rs"), "one\n").unwrap();
+    runtime
+        .save_provider_profile_with_secret(
+            lilia_harness::LiliaProviderProfile {
+                id: String::from("refusing"),
+                label: String::from("Refusing"),
+                protocol_family: String::from("openai.chat-completions"),
+                endpoint: format!("http://{addr}/v1"),
+                model: String::from("mock-model"),
+                is_default: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    drop(runtime);
+    TEST_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(home.path().to_path_buf()));
+    let snapshots = OffscreenSnapshots::new().unwrap();
+    type Host = HeadlessHost<nana_ui::RuntimeApplication<PreseededDesktopApp>>;
+    let mut host = Host::new(
+        snapshots.gpu,
+        nana_ui::WindowDescriptor::new("LiliaCode"),
+        headless_geometry((1280.0, 800.0), 1.0),
+        HeadlessOptions::default(),
+    )
+    .unwrap();
+    host.turn_until_quiescent(Duration::from_millis(16), 24);
+    let app = &host.program().state.inner;
+    let store = app.window_session(WindowId::PRIMARY).unwrap().store;
+    let composer = store.conversation().composer();
+    let wait = |host: &mut Host, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out");
+            host.turn_until_quiescent(Duration::from_millis(16), 8);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+
+    host.update(CodingMsg::SelectWorkspaceFile(String::from("a.rs")).into());
+    wait(&mut host, &|| {
+        !store
+            .tools()
+            .files()
+            .open_files()
+            .get_untracked()
+            .is_empty()
+    });
+    host.update(CodingMsg::ReplaceSelectedFileContent(String::from("two\n")).into());
+    wait(&mut host, &|| {
+        !composer_editor_files_untracked(store).is_empty()
+    });
+    host.update(ConversationMsg::SkipEditorFile(String::from("a.rs")).into());
+    host.update(ConversationMsg::DraftPromptChanged(String::from("看看")).into());
+    host.update(ConversationMsg::SubmitPrompt.into());
+    assert_eq!(composer.draft_prompt().get_untracked(), "");
+    assert!(composer.skipped_editor_files().get_untracked().is_empty());
+
+    wait(&mut host, &|| {
+        !composer.draft_prompt().get_untracked().is_empty()
+    });
+    assert_eq!(composer_editor_files_untracked(store), []);
+}
+
+#[test]
 fn offscreen_snapshots_render_empty_usage_overview_in_light_and_dark_themes() {
     let probe = gpu_probe();
     assert!(
