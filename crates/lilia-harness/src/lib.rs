@@ -118,12 +118,13 @@ pub use lilia_plugin_browser::{
     discover_chromium_executable, map_surface_uv_to_viewport, redact_url,
 };
 pub use lilia_plugin_coding::{
-    DiffFile, DiffHunk, DiffLine, GitBranchDetail, GitBranchInfo, GitCommitResult, GitConflictSide,
-    GitDetailedStatusSnapshot, GitDiffResult, GitLogEntry, GitRemoteBranchInfo, GitStashEntry,
-    GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspCompletionItem,
-    LspDiagnostic, LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition,
-    LspRange, LspServerConfig, MergePreflight, PullRequest, ShownHunk, SymbolEntry, SymbolKind,
-    WorktreeInfo, WorktreeUnfinished, extract_file_outline, git_show_commit,
+    CodingError, DiffFile, DiffHunk, DiffLine, GitBranchDetail, GitBranchInfo, GitCommitResult,
+    GitConflictSide, GitDetailedStatusSnapshot, GitDiffResult, GitLogEntry, GitRemoteBranchInfo,
+    GitStashEntry, GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated,
+    LspCompletionItem, LspDiagnostic, LspFileDiagnostics, LspHoverResult, LspLocation, LspManager,
+    LspPosition, LspRange, LspServerConfig, MergePreflight, PullRequest, PullRequestOutcome,
+    PullRequestSupport, ShownHunk, SymbolEntry, SymbolKind, WorktreeInfo, WorktreeUnfinished,
+    extract_file_outline, git_show_commit,
 };
 pub use lilia_plugin_creator::{
     CreatorPluginRuntime, LoadedPluginSnapshot, PluginDeleteReceipt, PluginReloadReceipt,

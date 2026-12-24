@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use lilia_contracts::ConversationWorkspace;
-use lilia_harness::MergeOverview;
+use lilia_harness::{MergeOverview, PullRequestSupport};
 use nana_ui::runtime::view::Store;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,6 +79,8 @@ pub struct MergeStore {
     pub title: String,
     pub overview: Option<Arc<MergeOverview>>,
     pub target: MergeTarget,
+    /// Creating a pull request was chosen and turned out impossible, so `target` became pushing.
+    pub pull_request_lost: bool,
     pub remove_worktree: bool,
     /// Edits in open files, in any window, that would go with the worktree.
     pub unsaved_files: Vec<String>,
@@ -98,9 +100,31 @@ impl MergeStore {
                 .is_some_and(|overview| overview.ignored_files.is_empty())
     }
 
+    /// Why the chosen way to publish is closed right now.
+    fn publish_blocked(&self) -> Option<String> {
+        let overview = self.overview.as_ref()?;
+        match self.target {
+            MergeTarget::BaseBranch => None,
+            _ if overview.remote.is_none() => Some(String::from("没有可以推送的远端")),
+            MergeTarget::Push => None,
+            MergeTarget::PullRequest => no_pull_request(overview),
+        }
+    }
+
+    /// What the user has to know about the chosen way to publish.
+    pub fn publish_note(&self) -> Option<String> {
+        self.publish_blocked().or_else(|| {
+            let overview = self.overview.as_ref()?;
+            let lost = self.pull_request_lost && self.target == MergeTarget::Push;
+            let reason = no_pull_request(overview).filter(|_| lost)?;
+            Some(format!("{reason}，改为只推送分支"))
+        })
+    }
+
     /// Whether the chosen way out is open right now.
     pub fn can_confirm(&self) -> bool {
         !self.busy
+            && self.publish_blocked().is_none()
             && self.overview.as_ref().is_some_and(|overview| {
                 overview.uncommitted_files.is_empty()
                     && match self.target {
@@ -108,12 +132,27 @@ impl MergeStore {
                             .preflight
                             .as_ref()
                             .is_ok_and(|preflight| preflight.can_merge()),
-                        MergeTarget::PullRequest => {
-                            overview.pull_request && !self.pull_request_title.trim().is_empty()
-                        }
-                        MergeTarget::Push => overview.remote.is_some(),
+                        MergeTarget::PullRequest => !self.pull_request_title.trim().is_empty(),
+                        MergeTarget::Push => true,
                     }
             })
+    }
+}
+
+/// Why no pull request can be created, as far as that is known.
+fn no_pull_request(overview: &MergeOverview) -> Option<String> {
+    match overview.pull_request.as_ref()? {
+        PullRequestSupport::Available { .. } => None,
+        PullRequestSupport::NotInstalled => {
+            Some(String::from("没有找到 GitHub CLI（gh），不能创建 PR"))
+        }
+        PullRequestSupport::NotSignedIn { host } => {
+            Some(format!("GitHub CLI 没有登录 {host}，不能创建 PR"))
+        }
+        PullRequestSupport::UnsupportedRemote => Some(format!(
+            "不能在 {} 上创建 PR",
+            overview.remote.as_deref().unwrap_or_default()
+        )),
     }
 }
 

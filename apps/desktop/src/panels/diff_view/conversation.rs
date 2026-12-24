@@ -1,7 +1,7 @@
 //! 会话范围的变更：文件、差异、行留言与提交，见 `docs/design/v1-product-plan.md` 第 3.2、3.3 节。
 
 use lilia_harness::{ChangeKind, ConversationChange, DiffFile, DiffLine as FileLine};
-use nana_ui::runtime::DiffLineKind;
+use nana_ui::runtime::{DiffLineKind, WordBreakSpec};
 
 use super::detail::open_file_item;
 use super::*;
@@ -494,11 +494,15 @@ fn build_comment_card(comment: &ReviewComment, name_file: bool) -> impl IntoView
     } else {
         format!("第 {} 行", comment.line)
     };
-    let place = if name_file {
-        format!("{} {place}", display_path(&comment.path, false))
-    } else {
-        place
-    };
+    let mut body = Text::new(comment.body.as_str()).role(TypeRole::Body);
+    body.style.layout_mut().text_ext.word_break = Some(WordBreakSpec::BreakWord);
+    let file = name_file.then(|| {
+        let mut path = Text::new(display_path(&comment.path, false))
+            .role(TypeRole::Hint)
+            .color(SemanticColorRole::Muted);
+        path.style.layout_mut().text_ext.word_break = Some(WordBreakSpec::BreakWord);
+        widget(path).min_width(LengthSpec::Px(0.0))
+    });
     let edited = comment.clone();
     let deleted = comment.id.clone();
     widget(comment_card()).children((
@@ -509,7 +513,7 @@ fn build_comment_card(comment: &ReviewComment, name_file: bool) -> impl IntoView
                 .min_width(LengthSpec::Px(0.0)),
         )
         .children((
-            widget(Text::new(comment.body.as_str()).role(TypeRole::Body))
+            widget(body)
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .min_width(LengthSpec::Px(0.0)),
@@ -534,6 +538,7 @@ fn build_comment_card(comment: &ReviewComment, name_file: bool) -> impl IntoView
                 format!("{}{}", target_ids::DIFF_COMMENT_DELETE_PREFIX, comment.id),
             ),
         )),
+        file,
         widget(
             Stack::bar(0.0)
                 .gap_step(SpacingStep::Sm)
@@ -659,6 +664,7 @@ pub(super) fn build_conversation_changes_footer(store: Store<WorkbenchStore>) ->
     );
     let actions = widget(
         Stack::bar(0.0)
+            .wrap(true)
             .gap_step(SpacingRole::Buttons)
             .align(AlignSpec::Center)
             .min_width(LengthSpec::Px(0.0)),
@@ -684,16 +690,10 @@ pub(super) fn build_conversation_changes_footer(store: Store<WorkbenchStore>) ->
                 )
             },
         ),
-        widget(Stack::spacer()),
         when(
             move || changes.commit_open().get(),
             move || {
-                widget(
-                    Stack::row(0.0)
-                        .gap_step(SpacingRole::Buttons)
-                        .align(AlignSpec::Center),
-                )
-                .children((
+                widget(trailing_controls()).children((
                     bind_target(
                         widget(
                             Button::new("取消")
@@ -732,7 +732,7 @@ pub(super) fn build_conversation_changes_footer(store: Store<WorkbenchStore>) ->
         when(
             move || !changes.commit_open().get() && chosen() > 0,
             move || {
-                bind_target(
+                widget(trailing_controls()).children(bind_target(
                     widget(
                         Button::new("提交文件")
                             .kind(ButtonKind::Primary)
@@ -746,7 +746,7 @@ pub(super) fn build_conversation_changes_footer(store: Store<WorkbenchStore>) ->
                         ));
                     }),
                     target_ids::DIFF_CHANGES_COMMIT_TOGGLE,
-                )
+                ))
             },
         ),
     ));

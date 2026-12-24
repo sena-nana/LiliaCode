@@ -7,7 +7,8 @@ use std::sync::Arc;
 use lilia_contracts::ConversationWorkspace;
 use lilia_harness::{
     ConversationId, ConversationRunState, ConversationWorkspaces, HarnessError, LiliaTurnExecutor,
-    MergeOverview, WorktreeRemoval, WorktreeUnfinished, directory_size,
+    MergeOverview, PullRequestOutcome, PullRequestSupport, WorktreeRemoval, WorktreeUnfinished,
+    directory_size,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -199,6 +200,7 @@ impl LiliaDesktopApp {
             }
             WorkplaceMsg::SetMergeTarget(target) => {
                 merge.target().set(target);
+                merge.pull_request_lost().set(false);
                 merge
                     .remove_worktree()
                     .set(merge.get_untracked().removes_by_default());
@@ -832,7 +834,7 @@ impl LiliaDesktopApp {
                     .map(|mut overview| {
                         if let Some(remote) = &overview.remote {
                             overview.pull_request =
-                                workspaces.supports_pull_request(&conversation, remote);
+                                workspaces.pull_request_support(&conversation, remote).ok();
                         }
                         Box::new(overview)
                     });
@@ -969,7 +971,7 @@ impl LiliaDesktopApp {
                 };
                 self.show_done(store, tone, &told, lost);
                 if let Some(address) = done.pull_request
-                    && let Err(error) = lilia_platform::launcher::open_external(&address)
+                    && let Err(error) = (self.open_address)(&address)
                 {
                     self.show_toast(store, "warning", format!("无法打开 {address}：{error}"));
                 }
@@ -1234,23 +1236,28 @@ fn show_overview(
     merge.unsaved_files().set(unsaved);
     match result {
         Ok(overview) => {
-            let target = merge.target().get_untracked();
-            let gone = match target {
-                MergeTarget::BaseBranch => false,
-                MergeTarget::PullRequest => !overview.pull_request,
-                MergeTarget::Push => overview.remote.is_none() || overview.pull_request,
-            };
-            if gone {
-                merge.target().set(MergeTarget::BaseBranch);
+            let without_gh = matches!(
+                overview.pull_request,
+                Some(PullRequestSupport::NotInstalled | PullRequestSupport::NotSignedIn { .. })
+            );
+            if without_gh && merge.target().get_untracked() == MergeTarget::PullRequest {
+                // Pushing is what is left of it, while merging was not asked for.
+                merge.target().set(MergeTarget::Push);
+                merge.pull_request_lost().set(true);
             }
             let shown = merge.overview().get_untracked();
-            let known = shown.is_some_and(|shown| shown.ignored_files == overview.ignored_files);
+            let ignored = overview.ignored_files.clone();
             merge.overview().set(Some(Arc::new(*overview)));
-            if gone || !known {
+            let Some(shown) = shown else {
                 merge
                     .remove_worktree()
                     .set(merge.get_untracked().removes_by_default());
-            } else if more_unsaved {
+                return;
+            };
+            let more_ignored = ignored
+                .iter()
+                .any(|path| !shown.ignored_files.contains(path));
+            if more_ignored || more_unsaved {
                 merge.remove_worktree().set(false);
             }
         }
@@ -1266,10 +1273,17 @@ fn carry_out(
     removed: RemovedWorktree,
 ) -> Result<MergeDone, String> {
     let text = |error: HarnessError| error.to_string();
+    // What the program said, without the command that LiliaCode ran.
+    let said = |error: HarnessError| match error {
+        HarnessError::Coding(error) => error.said().unwrap_or_else(|| error.to_string()),
+        error => error.to_string(),
+    };
     let missing = || text(HarnessError::NoWorktree);
     let push = || {
         let remote = overview.remote.as_deref().ok_or_else(missing)?;
-        workspaces.push(conversation, remote).map_err(text)?;
+        workspaces
+            .push(conversation, remote, &overview.source_commit)
+            .map_err(|error| format!("没有推送：{}", said(error)))?;
         Ok::<_, String>(remote)
     };
     let ignored = overview.ignored_files.clone();
@@ -1286,12 +1300,12 @@ fn carry_out(
         MergeTarget::PullRequest => {
             let title = request.pull_request_title.trim();
             let pull_request = workspaces
-                .create_pull_request(conversation, push()?, title, "")
-                .map_err(|error| format!("分支已推送，但没有创建 PR：{error}"))?;
-            let message = if pull_request.created {
-                "已创建 PR"
-            } else {
-                "已更新 PR"
+                .create_pull_request(conversation, push()?, &overview.source_commit, title, "")
+                .map_err(|error| format!("分支已推送，但没有创建 PR：{}", said(error)))?;
+            let message = match pull_request.outcome {
+                PullRequestOutcome::Created => "已创建 PR",
+                PullRequestOutcome::Updated => "已更新 PR",
+                PullRequestOutcome::Ended => "这些提交的 PR 已经关闭或合并",
             };
             (
                 String::from(message),

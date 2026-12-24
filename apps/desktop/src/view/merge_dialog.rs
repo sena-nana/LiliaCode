@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use lilia_harness::{CheckOutcome, MergeOverview};
+use lilia_harness::{CheckOutcome, MergeOverview, PullRequestSupport};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     AnyView, EntityRef, IntoView, Store, StorePath, button, callout, dynamic, status_badge,
@@ -290,25 +290,33 @@ fn option(
 
 fn options(store: Store<WorkbenchStore>, overview: &MergeOverview) -> impl IntoView + use<> {
     let merge = store.conversation().workplace().merge();
+    // What was chosen stays in sight while it is unclear whether it is still possible.
+    let offers_pull_request = merge.target().get_untracked() == MergeTarget::PullRequest
+        || matches!(
+            overview.pull_request,
+            Some(PullRequestSupport::Available { .. })
+        );
     let publish = overview.remote.as_ref().map(|remote| {
-        if overview.pull_request {
-            option(
-                store,
-                MergeTarget::PullRequest,
-                String::from("推送并创建 PR"),
-                format!("推送 {} 分支，在 GitHub 上继续审阅", overview.branch),
-                target_ids::MERGE_TARGET_PULL_REQUEST,
-            )
-        } else {
+        (
+            offers_pull_request.then(|| {
+                option(
+                    store,
+                    MergeTarget::PullRequest,
+                    String::from("推送并创建 PR"),
+                    format!("推送 {} 分支，在 GitHub 上继续审阅", overview.branch),
+                    target_ids::MERGE_TARGET_PULL_REQUEST,
+                )
+            }),
             option(
                 store,
                 MergeTarget::Push,
                 String::from("只推送分支"),
                 format!("把 {} 推送到 {remote}", overview.branch),
                 target_ids::MERGE_TARGET_PUSH,
-            )
-        }
+            ),
+        )
     });
+    let note = move || merge.get().publish_note().unwrap_or_default();
     widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Sm)
@@ -324,6 +332,10 @@ fn options(store: Store<WorkbenchStore>, overview: &MergeOverview) -> impl IntoV
             target_ids::MERGE_TARGET_BASE,
         ),
         publish,
+        when(
+            move || !note().is_empty(),
+            move || callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, note),
+        ),
         (overview.unpublished_base_commits > 0).then(|| {
             let carried = format!(
                 "{} 上还有 {} 个没有推送的提交，会一起推送。",

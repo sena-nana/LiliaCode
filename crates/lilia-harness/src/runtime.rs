@@ -221,6 +221,8 @@ pub struct LiliaHarnessOptions {
     pub web_plugin_config: Option<WebPluginConfig>,
     pub mcp_manager: Option<Arc<McpManager>>,
     pub terminal_stream_listener: Option<TerminalStreamListener>,
+    /// Used in place of the `gh` that is installed.
+    pub github_cli: Option<PathBuf>,
 }
 
 impl Default for LiliaHarnessOptions {
@@ -235,6 +237,7 @@ impl Default for LiliaHarnessOptions {
             web_plugin_config: None,
             mcp_manager: None,
             terminal_stream_listener: None,
+            github_cli: None,
         }
     }
 }
@@ -291,6 +294,7 @@ pub struct LiliaHarnessRuntime {
     remote_manager: Arc<RemoteControlManager>,
     user_plugin_load_diagnostics: Mutex<Vec<UserPluginLoadDiagnostic>>,
     conversation_recovery_diagnostics: Vec<ConversationRecoveryDiagnostic>,
+    github_cli: Option<PathBuf>,
 }
 
 struct ConversationWorkspaceResolver {
@@ -575,6 +579,7 @@ impl LiliaHarnessRuntime {
             remote_manager,
             user_plugin_load_diagnostics: Mutex::new(Vec::new()),
             conversation_recovery_diagnostics: Vec::new(),
+            github_cli: options.github_cli,
         };
         let _ = runtime.engine.mcp_manager().connect_all_enabled();
         let mut boot_diagnostics = Vec::new();
@@ -842,6 +847,10 @@ impl LiliaHarnessRuntime {
 
     pub(crate) fn shared_product_store(&self) -> Arc<SqliteProductStore> {
         Arc::clone(&self.product_store)
+    }
+
+    pub(crate) fn github_cli(&self) -> Option<PathBuf> {
+        self.github_cli.clone()
     }
 
     pub(crate) fn shared_engine(&self) -> Arc<LiliaAgentEngine> {

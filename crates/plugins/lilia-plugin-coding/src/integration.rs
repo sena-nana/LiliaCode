@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use lilia_platform::process_tree::ProcessTreeGuard;
 use lilia_plugin_workspace::WorkspaceSandbox;
+use lilia_product::visible_block;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -22,7 +23,7 @@ use crate::git::{
     BoundedProcessOutput, DEFAULT_GIT_TIMEOUT_MS, DEFAULT_MAX_GIT_OUTPUT_BYTES, check_git_success,
     ensure_git_repo, git_worktree_add_under, is_inside_work_tree, read_bounded, run_git_bounded,
     run_git_bounded_with_env, run_git_bounded_with_timeout, run_git_hook, run_git_with_stdin,
-    run_git_with_stdin_timeout, validate_branch_name, validate_remote_name,
+    run_git_with_stdin_timeout, validate_branch_name, validate_remote_name, without_credentials,
 };
 
 const MAX_PATH_LIST_BYTES: usize = 32 * 1024 * 1024;
@@ -962,7 +963,7 @@ impl<'a> MergeScratch<'a> {
             HOOK_TIMEOUT,
         ) {
             Ok(status) if status.success() => return Ok(()),
-            Ok(_) => shortened(&log_end(&log)?),
+            Ok(_) => shortened(&without_credentials(self.root, &log_end(&log)?)),
             Err(CodingError::GitFailed { .. }) => {
                 format!("超过 {} 分钟没有结束，已停止", HOOK_TIMEOUT.as_secs() / 60)
             }
@@ -1246,18 +1247,18 @@ fn git_dir_path(root: &WorkspaceSandbox, name: &str) -> Result<PathBuf, CodingEr
     Ok(root.root().join(stdout_line(&output)))
 }
 
-fn log_end(path: &Path) -> Result<String, CodingError> {
+fn log_end(path: &Path) -> Result<Vec<u8>, CodingError> {
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
     file.seek(SeekFrom::Start(length.saturating_sub(HOOK_OUTPUT_BYTES)))?;
     let mut end = Vec::new();
     file.take(HOOK_OUTPUT_BYTES).read_to_end(&mut end)?;
-    Ok(String::from_utf8_lossy(&end).into_owned())
+    Ok(end)
 }
 
-/// The last lines, where hooks say what is wrong, without what steers a terminal or the direction of
-/// text.
-fn shortened(output: &str) -> String {
+/// The last lines, where programs say what is wrong, without what steers a terminal and without
+/// characters that cannot be seen.
+pub(crate) fn shortened(output: &str) -> String {
     let mut plain = String::new();
     let mut chars = output.chars().peekable();
     while let Some(char) = chars.next() {
@@ -1271,12 +1272,10 @@ fn shortened(output: &str) -> String {
                 let kind = char::from_u32(char as u32 - 0x40);
                 skip_escape(kind, &mut chars);
             }
-            '\u{61c}' | '\u{200e}' | '\u{200f}' => {}
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
-            char if char == '\n' || !char.is_control() => plain.push(char),
-            _ => {}
+            char => plain.push(char),
         }
     }
+    let plain = visible_block(&plain);
     let lines: Vec<&str> = plain
         .lines()
         .map(str::trim_end)
@@ -1806,7 +1805,7 @@ fn current_branch(sandbox: &WorkspaceSandbox) -> Result<Option<String>, CodingEr
 }
 
 /// `None` when `revision` does not exist.
-fn resolve_commit(
+pub(crate) fn resolve_commit(
     sandbox: &WorkspaceSandbox,
     revision: &str,
 ) -> Result<Option<String>, CodingError> {
@@ -2019,6 +2018,8 @@ pub struct PullRequestDraft {
     pub body: String,
     pub base: String,
     pub head: String,
+    /// What `head` points to.
+    pub commit: String,
 }
 
 /// The user's own GitHub CLI. Every call is non-interactive and bounded in time.
@@ -2027,11 +2028,29 @@ pub struct GhCli {
     program: Option<PathBuf>,
 }
 
-/// An open pull request; `created` is false when it already existed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullRequest {
     pub url: String,
-    pub created: bool,
+    pub outcome: PullRequestOutcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullRequestOutcome {
+    Created,
+    /// The branch already had an open one, which now has the pushed commits.
+    Updated,
+    /// The same commits already had one that is closed or merged by now.
+    Ended,
+}
+
+/// As `gh pr list` describes it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedPullRequest {
+    url: String,
+    state: String,
+    head_ref_oid: String,
+    is_cross_repository: bool,
 }
 
 fn last_url(output: &str) -> Option<String> {
@@ -2039,7 +2058,7 @@ fn last_url(output: &str) -> Option<String> {
         .lines()
         .rev()
         .map(str::trim)
-        .find(|line| line.starts_with("https://") || line.starts_with("http://"))
+        .find(|line| line.starts_with("https://"))
         .map(str::to_owned)
 }
 
@@ -2076,11 +2095,11 @@ impl GhCli {
         sandbox: &WorkspaceSandbox,
         remote: &str,
     ) -> Result<PullRequestSupport, CodingError> {
-        let Some(program) = self.program.as_deref() else {
-            return Ok(PullRequestSupport::NotInstalled);
-        };
         let Some(repository) = hosted_remote(sandbox, remote)? else {
             return Ok(PullRequestSupport::UnsupportedRemote);
+        };
+        let Some(program) = self.program.as_deref() else {
+            return Ok(PullRequestSupport::NotInstalled);
         };
         let host = repository.host;
         let args = ["auth", "token", "--hostname", &host].map(str::to_owned);
@@ -2093,21 +2112,28 @@ impl GhCli {
             GH_AUTH_TIMEOUT,
         ) {
             Ok(_) => Ok(PullRequestSupport::Available { host }),
-            Err(CodingError::GhFailed { .. }) => Ok(PullRequestSupport::NotSignedIn { host }),
-            Err(CodingError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(PullRequestSupport::NotInstalled)
+            Err(CodingError::GhFailed { code: Some(_), .. }) => {
+                Ok(PullRequestSupport::NotSignedIn { host })
             }
+            Err(CodingError::GhMissing) => Ok(PullRequestSupport::NotInstalled),
             Err(error) => Err(error),
         }
     }
 
-    /// Creates the pull request, unless one is already open for the branch. Does not push.
+    /// Creates the pull request, unless the branch has an open one or `gh` already made one for the
+    /// same commit, which an earlier call may not have heard of. Does not push.
     pub fn create_pull_request(
         &self,
         sandbox: &WorkspaceSandbox,
         draft: &PullRequestDraft,
     ) -> Result<PullRequest, CodingError> {
-        const LABEL: &str = "gh pr create";
+        const LIST: &str = "gh pr list";
+        const CREATE: &str = "gh pr create";
+        let unreadable = |command: &str, reason: String| CodingError::GhFailed {
+            command: command.to_owned(),
+            code: Some(0),
+            stderr: reason,
+        };
         let title = draft.title.trim();
         if title.is_empty() || title.contains('\0') {
             return Err(CodingError::InvalidInput(
@@ -2119,15 +2145,12 @@ impl GhCli {
         let repository = hosted_remote(sandbox, &draft.remote)?.ok_or_else(|| {
             CodingError::InvalidInput("remote does not point to a hosted repository".into())
         })?;
-        let program = self
-            .program
-            .as_deref()
-            .ok_or_else(|| CodingError::from(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
+        let program = self.program.as_deref().ok_or(CodingError::GhMissing)?;
         let repository = format!(
             "--repo={}/{}/{}",
             repository.host, repository.owner, repository.name
         );
-        let open = run_gh(
+        let listed = run_gh(
             program,
             sandbox,
             &[
@@ -2136,20 +2159,31 @@ impl GhCli {
                 &repository,
                 &format!("--base={base}"),
                 &format!("--head={head}"),
-                "--state=open",
-                "--json=url,isCrossRepository",
-                "--jq=.[] | select(.isCrossRepository | not) | .url",
+                "--state=all",
+                "--limit=100",
+                "--json=url,state,headRefOid,isCrossRepository",
             ]
             .map(str::to_owned),
             None,
-            "gh pr list",
+            LIST,
             GH_CREATE_TIMEOUT,
         )?;
-        if let Some(url) = last_url(&open) {
-            return Ok(PullRequest {
-                url,
-                created: false,
-            });
+        let listed: Vec<ListedPullRequest> =
+            serde_json::from_str(&listed).map_err(|error| unreadable(LIST, error.to_string()))?;
+        let mut own = listed
+            .into_iter()
+            .filter(|listed| !listed.is_cross_repository && listed.url.starts_with("https://"));
+        let mut ended = None;
+        let open = own.find(|listed| {
+            let is_open = listed.state == "OPEN";
+            if !is_open && ended.is_none() && listed.head_ref_oid == draft.commit {
+                ended = Some(listed.url.clone());
+            }
+            is_open
+        });
+        let open = open.map(|open| (open.url, PullRequestOutcome::Updated));
+        if let Some((url, outcome)) = open.or_else(|| Some((ended?, PullRequestOutcome::Ended))) {
+            return Ok(PullRequest { url, outcome });
         }
         // `--flag=value` keeps a leading `-` from being read as another flag, and the body goes
         // through stdin because Windows limits the length of a command line.
@@ -2167,16 +2201,15 @@ impl GhCli {
             sandbox,
             &args,
             Some(draft.body.as_bytes()),
-            LABEL,
+            CREATE,
             GH_CREATE_TIMEOUT,
         )?;
         last_url(&stdout)
-            .map(|url| PullRequest { url, created: true })
-            .ok_or_else(|| CodingError::GhFailed {
-                command: LABEL.to_owned(),
-                code: Some(0),
-                stderr: "no pull request URL in the output".to_owned(),
+            .map(|url| PullRequest {
+                url,
+                outcome: PullRequestOutcome::Created,
             })
+            .ok_or_else(|| unreadable(CREATE, "no pull request URL in the output".to_owned()))
     }
 }
 
@@ -2263,7 +2296,10 @@ fn run_gh(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     ProcessTreeGuard::configure_command(&mut command, true);
-    let mut child = command.spawn()?;
+    let mut child = command.spawn().map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => CodingError::GhMissing,
+        _ => error.into(),
+    })?;
     let mut tree_guard = ProcessTreeGuard::attach(&child);
 
     if let (Some(mut pipe), Some(bytes)) = (child.stdin.take(), stdin.map(<[u8]>::to_vec)) {
@@ -2297,24 +2333,24 @@ fn run_gh(
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let text = |rx: mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>>| {
+    let printed = |rx: mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>>| {
         rx.recv_timeout(Duration::from_secs(2))
             .ok()
             .and_then(Result::ok)
-            .map(|(bytes, _)| String::from_utf8_lossy(&bytes).trim().to_owned())
+            .map(|(bytes, _)| bytes)
             .unwrap_or_default()
     };
-    let stdout = text(out_rx);
-    let stderr = text(err_rx);
+    let stdout = printed(out_rx);
+    let stderr = printed(err_rx);
     tree_guard.terminate();
     if !status.success() {
         return Err(CodingError::GhFailed {
             command: label.to_owned(),
             code: status.code(),
-            stderr,
+            stderr: without_credentials(sandbox, &stderr).trim().to_owned(),
         });
     }
-    Ok(stdout)
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
 #[cfg(test)]
@@ -3415,7 +3451,7 @@ if [ "$1" = auth ]; then
   echo "no oauth token found" >&2; exit 1
 fi
 if [ "$2" = list ]; then
-  [ -f "$dir/open" ] && cat "$dir/open"
+  cat "$dir/list" 2>/dev/null || echo '[]'
   exit 0
 fi
 for arg in "$@"; do printf '%s\n' "$arg"; done > "$dir/args"
@@ -3462,14 +3498,13 @@ echo "https://github.com/acme/app/pull/7""#,
             body: "-- \"引用\"\n$HOME\n".into(),
             base: "main".into(),
             head: "session".into(),
+            commit: "c0ffee".into(),
         };
-        assert_eq!(
-            gh.create_pull_request(&sandbox, &draft).unwrap(),
-            PullRequest {
-                url: "https://github.com/acme/app/pull/7".into(),
-                created: true
-            }
-        );
+        let created = PullRequest {
+            url: "https://github.com/acme/app/pull/7".into(),
+            outcome: PullRequestOutcome::Created,
+        };
+        assert_eq!(gh.create_pull_request(&sandbox, &draft).unwrap(), created);
         assert_eq!(
             fs::read_to_string(project.home.path().join("bin/args")).unwrap(),
             "pr\ncreate\n--repo=github.com/acme/app\n--base=main\n--head=session\n\
@@ -3481,19 +3516,77 @@ echo "https://github.com/acme/app/pull/7""#,
         );
         assert!(!project.dir().join("pwned").exists());
 
+        let listed = |number: u32, state: &str, commit: &str, is_fork: bool| {
+            serde_json::json!({
+                "url": format!("https://github.com/acme/app/pull/{number}"),
+                "state": state,
+                "headRefOid": commit,
+                "isCrossRepository": is_fork,
+            })
+        };
+        let after = |listed: &[serde_json::Value]| {
+            let list = serde_json::to_string(listed).unwrap();
+            fs::write(project.home.path().join("bin/list"), list).unwrap();
+            gh.create_pull_request(&sandbox, &draft).unwrap()
+        };
+        let known = |number: u32, outcome| PullRequest {
+            url: format!("https://github.com/acme/app/pull/{number}"),
+            outcome,
+        };
+        let merged = listed(4, "MERGED", "c0ffee", false);
         // Pushing again to a branch that has a pull request updates that one.
-        fs::write(
-            project.home.path().join("bin/open"),
-            "https://github.com/acme/app/pull/3\n",
-        )
-        .unwrap();
         assert_eq!(
-            gh.create_pull_request(&sandbox, &draft).unwrap(),
-            PullRequest {
-                url: "https://github.com/acme/app/pull/3".into(),
-                created: false
-            }
+            after(&[merged.clone(), listed(3, "OPEN", "0ld", false)]),
+            known(3, PullRequestOutcome::Updated)
         );
+        assert_eq!(after(&[merged]), known(4, PullRequestOutcome::Ended));
+        let others = [
+            listed(5, "CLOSED", "0ld", false),
+            listed(6, "OPEN", "c0ffee", true),
+        ];
+        assert_eq!(after(&others), created);
+    }
+
+    #[test]
+    fn a_remote_that_cannot_be_reached_is_named_without_its_credentials() {
+        let project = Project::new();
+        let address = "https://sena:s3cret-pass@127.0.0.1:1/acme/app.git?key=abc";
+        git(project.dir(), &["remote", "add", "origin", address]);
+        let error = crate::git_fetch(&project.sandbox(), None, false).expect_err("unreachable");
+        let error = error.to_string();
+        assert!(
+            error.contains("https://127.0.0.1:1/acme/app.git?key=***"),
+            "{error}"
+        );
+        for secret in ["sena", "s3cret-pass", "abc"] {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+
+    #[test]
+    fn credentials_in_a_mistyped_address_are_not_repeated() {
+        let project = Project::new();
+        let dir = project.dir();
+        git(dir, &["remote", "add", "origin", "lab:app.git"]);
+        let fetch = || {
+            let error = crate::git_fetch(&project.sandbox(), Some("origin"), false);
+            error.expect_err("unreachable").to_string()
+        };
+        for address in [
+            "https://sena:abcd/s3cret-pass@127.0.0.1:1/app.git",
+            "https//sena:abcd/s3cret-pass@127.0.0.1/app.git",
+        ] {
+            git(dir, &["config", "remote.origin.url", address]);
+            let error = fetch();
+            assert!(!error.contains("s3cret"), "{error}");
+            assert!(error.contains("@127.0.0.1"), "{error}");
+        }
+        git(dir, &["config", "remote.origin.url", "lab:app.git"]);
+        let replacement = "url.https://sena:abcd/s3cret-pass@127.0.0.1:1/.insteadOf";
+        git(dir, &["config", replacement, "lab:"]);
+        let error = fetch();
+        assert!(!error.contains("s3cret"), "{error}");
+        assert!(error.contains("@127.0.0.1"), "{error}");
     }
 
     #[cfg(unix)]

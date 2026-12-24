@@ -190,6 +190,7 @@ pub(super) fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoV
     let tools = store.tools();
     let header = widget(
         Stack::bar(0.0)
+            .wrap(true)
             .gap_step(SpacingStep::Sm)
             .align(AlignSpec::Center)
             .padding_step(PANEL_INSET_X, SpacingStep::Sm)
@@ -204,30 +205,31 @@ pub(super) fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoV
                 .nowrap(true),
         )
         .flex_shrink(0.0),
-        widget(Stack::spacer()),
-        widget(
-            Button::new("暂存当前更改")
-                .kind(ButtonKind::Subtle)
-                .size(ControlSize::Small)
-                .icon(tabler::ARCHIVE),
-        )
-        .disabled(move || !tools.git().git_is_repo().get())
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                CodingMsg::GitStashPush(None),
-            ));
-        }),
-        widget(
-            Button::new("刷新")
-                .kind(ButtonKind::Ghost)
-                .size(ControlSize::Small)
-                .icon(tabler::REFRESH),
-        )
-        .on_cx(|_, _: &Activate, cx| {
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                CodingMsg::GitRefreshStashes,
-            ));
-        }),
+        widget(trailing_controls()).children((
+            widget(
+                Button::new("暂存当前更改")
+                    .kind(ButtonKind::Subtle)
+                    .size(ControlSize::Small)
+                    .icon(tabler::ARCHIVE),
+            )
+            .disabled(move || !tools.git().git_is_repo().get())
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    CodingMsg::GitStashPush(None),
+                ));
+            }),
+            widget(
+                Button::new("刷新")
+                    .kind(ButtonKind::Ghost)
+                    .size(ControlSize::Small)
+                    .icon(tabler::REFRESH),
+            )
+            .on_cx(|_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    CodingMsg::GitRefreshStashes,
+                ));
+            }),
+        )),
     ));
 
     let list_body = widget(
@@ -263,6 +265,7 @@ pub(super) fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoV
                 widget(surface_item_card(SpacingStep::Sm)).children((
                     widget(
                         Stack::bar(0.0)
+                            .wrap(true)
                             .gap_step(SpacingStep::Xs)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
@@ -279,61 +282,68 @@ pub(super) fn build_git_stashes_view(store: Store<WorkbenchStore>) -> impl IntoV
                                     .compact(true)
                             },
                         ),
-                        widget(Stack::spacer()),
-                        bind_target_dynamic(
+                        widget(trailing_controls()).children((
+                            bind_target_dynamic(
+                                widget(
+                                    Button::new("预览")
+                                        .kind(ButtonKind::Text)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            CodingMsg::GitStashShow(Some(preview_idx)),
+                                        ));
+                                    },
+                                ),
+                                preview_tid,
+                            ),
+                            bind_target_dynamic(
+                                widget(
+                                    Button::new("应用")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            CodingMsg::GitStashApply(Some(apply_idx)),
+                                        ));
+                                    },
+                                ),
+                                apply_tid,
+                            ),
                             widget(
-                                Button::new("预览")
-                                    .kind(ButtonKind::Text)
-                                    .size(ControlSize::Small),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    CodingMsg::GitStashShow(Some(preview_idx)),
-                                ));
-                            }),
-                            preview_tid,
-                        ),
-                        bind_target_dynamic(
-                            widget(
-                                Button::new("应用")
+                                Button::new("弹出恢复")
                                     .kind(ButtonKind::Subtle)
                                     .size(ControlSize::Small),
                             )
                             .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    CodingMsg::GitStashApply(Some(apply_idx)),
+                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                    ShellMsg::RequestConfirm(PendingConfirmAction::GitStashPop(
+                                        Some(stash_idx),
+                                    )),
                                 ));
                             }),
-                            apply_tid,
-                        ),
-                        widget(
-                            Button::new("弹出恢复")
-                                .kind(ButtonKind::Subtle)
-                                .size(ControlSize::Small),
-                        )
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                ShellMsg::RequestConfirm(PendingConfirmAction::GitStashPop(Some(
-                                    stash_idx,
-                                ))),
-                            ));
-                        }),
-                        bind_target_dynamic(
-                            widget(
-                                Button::new("丢弃")
-                                    .kind(ButtonKind::Text)
-                                    .size(ControlSize::Small),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    CodingMsg::RequestGitInlineConfirm {
-                                        kind: String::from("drop_stash"),
-                                        target: drop_idx.to_string(),
+                            bind_target_dynamic(
+                                widget(
+                                    Button::new("丢弃")
+                                        .kind(ButtonKind::Text)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            CodingMsg::RequestGitInlineConfirm {
+                                                kind: String::from("drop_stash"),
+                                                target: drop_idx.to_string(),
+                                            },
+                                        ));
                                     },
-                                ));
-                            }),
-                            drop_tid,
-                        ),
+                                ),
+                                drop_tid,
+                            ),
+                        )),
                     )),
                     widget(Text::new("").color(SemanticColorRole::Text).truncating())
                         .min_width(LengthSpec::Px(0.0))

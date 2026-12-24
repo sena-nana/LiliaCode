@@ -1,5 +1,8 @@
 use super::*;
 
+/// Room for a file name beside its number of changes; the buttons go below when there is less.
+const PATH_MIN_WIDTH_PX: f32 = 180.0;
+
 pub(super) fn build_diff_detail_pane(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let tools = store.tools();
@@ -162,10 +165,8 @@ fn build_diff_detail_header(
             .gap_step(SpacingStep::Xs)
             .align(AlignSpec::Center)
             .justify(JustifySpec::SpaceBetween)
-            .min_width(LengthSpec::Px(0.0))
-            .with_layout(|layout| {
-                layout.overflow_x = OverflowSpec::Hidden;
-            }),
+            .wrap(true)
+            .min_width(LengthSpec::Px(0.0)),
     )
     .children((
         widget(
@@ -175,7 +176,7 @@ fn build_diff_detail_header(
                 .width(LengthSpec::Px(0.0))
                 .grow(1.0)
                 .shrink(1.0)
-                .min_width(LengthSpec::Px(140.0))
+                .min_width(LengthSpec::Px(PATH_MIN_WIDTH_PX))
                 .with_layout(|layout| {
                     layout.allow_shrink = true;
                 }),

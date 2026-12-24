@@ -1,5 +1,7 @@
 use super::*;
 
+const FIELD_MIN_WIDTH_PX: f32 = 120.0;
+
 pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let tools = store.tools();
     let add_form = widget(
@@ -39,9 +41,11 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
             }),
         )),
         widget(
-            Stack::row(0.0)
+            Stack::bar(0.0)
+                .wrap(true)
                 .gap_step(SpacingStep::Sm)
                 .align(AlignSpec::Center)
+                .justify(JustifySpec::End)
                 .min_width(LengthSpec::Px(0.0)),
         )
         .children((
@@ -50,7 +54,7 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
                     .width(LengthSpec::Px(0.0))
                     .grow(1.0)
                     .shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0))
+                    .min_width(LengthSpec::Px(FIELD_MIN_WIDTH_PX))
                     .with_layout(|layout| {
                         layout.allow_shrink = true;
                     }),
@@ -67,7 +71,7 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
                     .width(LengthSpec::Px(0.0))
                     .grow(1.0)
                     .shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0))
+                    .min_width(LengthSpec::Px(FIELD_MIN_WIDTH_PX))
                     .with_layout(|layout| {
                         layout.allow_shrink = true;
                     }),
@@ -106,6 +110,7 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
         )),
         widget(
             Stack::bar(0.0)
+                .wrap(true)
                 .gap_step(SpacingStep::Sm)
                 .align(AlignSpec::Center)
                 .min_width(LengthSpec::Px(0.0)),
@@ -186,6 +191,7 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
                 widget(surface_item_card(SpacingStep::Sm)).children((
                     widget(
                         Stack::bar(0.0)
+                            .wrap(true)
                             .gap_step(SpacingStep::Xs)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
@@ -216,44 +222,45 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
                                 .compact(true)
                             },
                         ),
-                        widget(Stack::spacer()),
-                        (!is_bare).then(|| {
-                            bind_target_dynamic(
-                                widget(
-                                    Button::new("切入工作区")
-                                        .kind(ButtonKind::Subtle)
-                                        .size(ControlSize::Small),
+                        widget(trailing_controls()).children((
+                            (!is_bare).then(|| {
+                                bind_target_dynamic(
+                                    widget(
+                                        Button::new("切入工作区")
+                                            .kind(ButtonKind::Subtle)
+                                            .size(ControlSize::Small),
+                                    )
+                                    .on_cx(
+                                        move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(DesktopMessage::from(
+                                                ShellMsg::OpenProjectFolder(open_path.clone()),
+                                            ));
+                                        },
+                                    ),
+                                    open_target_id,
                                 )
-                                .on_cx(
-                                    move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            ShellMsg::OpenProjectFolder(open_path.clone()),
-                                        ));
-                                    },
-                                ),
-                                open_target_id,
-                            )
-                        }),
-                        (!is_bare && !is_main).then(|| {
-                            bind_target_dynamic(
-                                widget(
-                                    Button::new("移除")
-                                        .kind(ButtonKind::Subtle)
-                                        .size(ControlSize::Small),
+                            }),
+                            (!is_bare && !is_main).then(|| {
+                                bind_target_dynamic(
+                                    widget(
+                                        Button::new("移除")
+                                            .kind(ButtonKind::Subtle)
+                                            .size(ControlSize::Small),
+                                    )
+                                    .on_cx(
+                                        move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(DesktopMessage::from(
+                                                CodingMsg::RequestGitInlineConfirm {
+                                                    kind: String::from("remove_worktree"),
+                                                    target: remove_path.clone(),
+                                                },
+                                            ));
+                                        },
+                                    ),
+                                    remove_target_id,
                                 )
-                                .on_cx(
-                                    move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            CodingMsg::RequestGitInlineConfirm {
-                                                kind: String::from("remove_worktree"),
-                                                target: remove_path.clone(),
-                                            },
-                                        ));
-                                    },
-                                ),
-                                remove_target_id,
-                            )
-                        }),
+                            }),
+                        )),
                     )),
                     widget(PathText::new(display_path(&wt_path, false)))
                         .flex_shrink(1.0)
@@ -341,6 +348,7 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
                 widget(surface_item_card(SpacingStep::Sm)).children(
                     widget(
                         Stack::bar(0.0)
+                            .wrap(true)
                             .gap_step(SpacingStep::Xs)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
@@ -386,23 +394,44 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
                                 .compact(true)
                             },
                         ),
-                        widget(Stack::spacer()),
-                        (!is_cur).then(|| {
-                            widget(
-                                Button::new("切换")
-                                    .kind(ButtonKind::Subtle)
-                                    .size(ControlSize::Small),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    CodingMsg::GitCheckoutBranch(switch_name.clone()),
-                                ));
-                            })
-                        }),
-                        (!is_cur).then(|| {
-                            bind_target_dynamic(
+                        widget(trailing_controls()).children((
+                            (!is_cur).then(|| {
                                 widget(
-                                    Button::new("删除")
+                                    Button::new("切换")
+                                        .kind(ButtonKind::Subtle)
+                                        .size(ControlSize::Small),
+                                )
+                                .on_cx(
+                                    move |_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            CodingMsg::GitCheckoutBranch(switch_name.clone()),
+                                        ));
+                                    },
+                                )
+                            }),
+                            (!is_cur).then(|| {
+                                bind_target_dynamic(
+                                    widget(
+                                        Button::new("删除")
+                                            .kind(ButtonKind::Text)
+                                            .size(ControlSize::Small),
+                                    )
+                                    .on_cx(
+                                        move |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(DesktopMessage::from(
+                                                CodingMsg::RequestGitInlineConfirm {
+                                                    kind: String::from("delete_branch"),
+                                                    target: del_name.clone(),
+                                                },
+                                            ));
+                                        },
+                                    ),
+                                    del_tid,
+                                )
+                            }),
+                            (!is_cur).then(|| {
+                                widget(
+                                    Button::new("强删")
                                         .kind(ButtonKind::Text)
                                         .size(ControlSize::Small),
                                 )
@@ -410,30 +439,14 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
                                     move |_, _: &Activate, cx| {
                                         cx.dispatch_program_all(DesktopMessage::from(
                                             CodingMsg::RequestGitInlineConfirm {
-                                                kind: String::from("delete_branch"),
-                                                target: del_name.clone(),
+                                                kind: String::from("force_delete_branch"),
+                                                target: force_del_name.clone(),
                                             },
                                         ));
                                     },
-                                ),
-                                del_tid,
-                            )
-                        }),
-                        (!is_cur).then(|| {
-                            widget(
-                                Button::new("强删")
-                                    .kind(ButtonKind::Text)
-                                    .size(ControlSize::Small),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    CodingMsg::RequestGitInlineConfirm {
-                                        kind: String::from("force_delete_branch"),
-                                        target: force_del_name.clone(),
-                                    },
-                                ));
-                            })
-                        }),
+                                )
+                            }),
+                        )),
                     )),
                 )
             })
@@ -466,6 +479,7 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
                 widget(surface_item_card(SpacingStep::Sm)).children(
                     widget(
                         Stack::bar(0.0)
+                            .wrap(true)
                             .gap_step(SpacingStep::Xs)
                             .align(AlignSpec::Center)
                             .min_width(LengthSpec::Px(0.0)),
@@ -487,8 +501,7 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
                                 .tone(StatusTone::Neutral)
                                 .compact(true)
                         }),
-                        widget(Stack::spacer()),
-                        bind_target_dynamic(
+                        widget(trailing_controls()).children(bind_target_dynamic(
                             widget(
                                 Button::new("检出")
                                     .kind(ButtonKind::Subtle)
@@ -500,7 +513,7 @@ pub(super) fn build_git_branches_view(store: Store<WorkbenchStore>) -> impl Into
                                 ));
                             }),
                             tid,
-                        ),
+                        )),
                     )),
                 )
             })

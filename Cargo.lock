@@ -2608,6 +2608,7 @@ version = "0.1.0"
 dependencies = [
  "lilia-platform",
  "lilia-plugin-workspace",
+ "lilia-product",
  "lilia-storage",
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",

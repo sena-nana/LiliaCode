@@ -1440,19 +1440,17 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
-            return Ok(());
-        };
-        let store = session.store;
-        let branch = store.tools().git().git_branch().get_untracked();
-        let branch_opt = (!branch.is_empty()).then_some(branch);
         let write = GitWrite::new("success")
             .changes(GitChange::RemoteRefs)
             .lanes(Lanes::Refs)
             .slow();
         self.run_git_write(window_id, cx, context, write, move |h, pid| {
-            h.workspace_git_push(pid, None, branch_opt.as_deref(), true)
-                .map(|_| String::from("已推送并关联上游分支"))
+            let pushed = h.workspace_git_push(pid, None, None, true)?;
+            Ok(format!(
+                "已推送到 {}/{}",
+                pushed.remote.unwrap_or_default(),
+                pushed.branch.unwrap_or_default()
+            ))
         })
     }
 

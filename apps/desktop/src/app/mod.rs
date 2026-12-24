@@ -401,6 +401,8 @@ pub struct LiliaDesktopApp {
     pub(in crate::app) ui: WindowUiState,
     pub(in crate::app) composer: ComposerRuntimeState,
     project_page: project_page::ProjectPage,
+    /// Shows a web address to the user.
+    pub(crate) open_address: fn(&str) -> lilia_platform::PlatformResult<()>,
     pub(in crate::app) timers: StreamingAndTimersState,
     pub(in crate::app) workspace_tree: coding::WorkspaceTreeController,
     pub(in crate::app) media: MediaAndBrowserRuntimeState,
@@ -571,6 +573,7 @@ impl LiliaDesktopApp {
                 pending_toasts: VecDeque::new(),
             },
             project_page: project_page::ProjectPage::default(),
+            open_address: lilia_platform::launcher::open_external,
             composer: ComposerRuntimeState {
                 expanded_timeline_ids: HashSet::new(),
                 steer_queued_conversation_ids: HashSet::new(),

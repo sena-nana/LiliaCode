@@ -8,11 +8,12 @@ use lilia_contracts::{
     ConversationId, ConversationWorkspace, ConversationWorktree, ProductError, ProjectId,
 };
 use lilia_plugin_coding::{
-    CodingError, GhCli, MergeOutcome, MergePreflight, MergeRequest, PullRequest, PullRequestDraft,
-    PullRequestSupport, SessionWorktreeBase, WorktreeUnavailable, WorktreeUnfinished,
-    create_session_worktree, git_branch_delete, git_default_remote, git_push,
-    git_worktree_remove_under, merge_execute, merge_preflight, session_worktree_base,
-    suggest_branch_name, unpublished_base_commits, worktree_unfinished,
+    CodingError, GhCli, MergeOutcome, MergePreflight, MergeRejection, MergeRequest, PullRequest,
+    PullRequestDraft, PullRequestSupport, SessionWorktreeBase, WorktreeUnavailable,
+    WorktreeUnfinished, create_session_worktree, git_branch_commit, git_branch_delete,
+    git_default_remote, git_publish_branch, git_worktree_remove_under, merge_execute,
+    merge_preflight, session_worktree_base, suggest_branch_name, unpublished_base_commits,
+    worktree_unfinished,
 };
 use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::SqliteProductStore;
@@ -67,6 +68,8 @@ impl From<&WorkspaceRef> for WorkspaceRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeOverview {
     pub branch: String,
+    /// What the branch points to, and the only commit that is pushed once the user agrees.
+    pub source_commit: String,
     pub base_branch: String,
     pub files: Vec<MergeFile>,
     pub uncommitted_files: Vec<String>,
@@ -78,8 +81,9 @@ pub struct MergeOverview {
     pub remote: Option<String>,
     /// Commits of the base branch that `remote` lacks and that pushing the branch brings along.
     pub unpublished_base_commits: usize,
-    /// A pull request can be opened on `remote`; see [`ConversationWorkspaces::supports_pull_request`].
-    pub pull_request: bool,
+    /// Whether a pull request can be opened on `remote`, or `None` as long as nobody knows; see
+    /// [`ConversationWorkspaces::pull_request_support`].
+    pub pull_request: Option<PullRequestSupport>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +196,7 @@ fn titles_sharing(occupants: &[Occupant], conversation: &ConversationId) -> Vec<
 pub struct ConversationWorkspaces {
     pub(crate) store: Arc<SqliteProductStore>,
     pub(crate) engine: Arc<LiliaAgentEngine>,
+    github_cli: Option<PathBuf>,
 }
 
 impl ConversationWorkspaces {
@@ -388,33 +393,52 @@ impl ConversationWorkspaces {
         )?)
     }
 
-    pub fn push(&self, conversation: &ConversationId, remote: &str) -> Result<(), HarnessError> {
+    /// Pushes the branch of `conversation` to the branch of that name on `remote`. Refuses when it
+    /// no longer points to `commit`.
+    pub fn push(
+        &self,
+        conversation: &ConversationId,
+        remote: &str,
+        commit: &str,
+    ) -> Result<(), HarnessError> {
         let worktree = self.worktree_of(conversation)?;
         let sandbox = open_worktree(&worktree)?;
-        git_push(&sandbox, Some(remote), Some(&worktree.branch), true)?;
-        Ok(())
+        Ok(git_publish_branch(
+            &sandbox,
+            remote,
+            &worktree.branch,
+            commit,
+        )?)
+    }
+
+    fn gh(&self) -> GhCli {
+        self.github_cli
+            .as_ref()
+            .map_or_else(GhCli::discover, GhCli::with_program)
     }
 
     /// Whether `gh` can open a pull request on `remote`. Starts a process, so it takes a moment.
-    pub fn supports_pull_request(&self, conversation: &ConversationId, remote: &str) -> bool {
-        let support = || -> Result<PullRequestSupport, HarnessError> {
-            let sandbox = open_worktree(&self.worktree_of(conversation)?)?;
-            Ok(GhCli::discover().support(&sandbox, remote)?)
-        };
-        matches!(support(), Ok(PullRequestSupport::Available { .. }))
+    pub fn pull_request_support(
+        &self,
+        conversation: &ConversationId,
+        remote: &str,
+    ) -> Result<PullRequestSupport, HarnessError> {
+        let sandbox = open_worktree(&self.worktree_of(conversation)?)?;
+        Ok(self.gh().support(&sandbox, remote)?)
     }
 
-    /// Opens a pull request for the pushed branch, unless it already has one.
+    /// Opens a pull request for the pushed `commit`, unless there already is one.
     pub fn create_pull_request(
         &self,
         conversation: &ConversationId,
         remote: &str,
+        commit: &str,
         title: &str,
         body: &str,
     ) -> Result<PullRequest, HarnessError> {
         let worktree = self.worktree_of(conversation)?;
         let sandbox = open_worktree(&worktree)?;
-        Ok(GhCli::discover().create_pull_request(
+        Ok(self.gh().create_pull_request(
             &sandbox,
             &PullRequestDraft {
                 remote: remote.to_owned(),
@@ -422,6 +446,7 @@ impl ConversationWorkspaces {
                 body: body.to_owned(),
                 base: worktree.base_branch,
                 head: worktree.branch,
+                commit: commit.to_owned(),
             },
         )?)
     }
@@ -442,6 +467,7 @@ impl LiliaHarnessRuntime {
         ConversationWorkspaces {
             store: self.shared_product_store(),
             engine: self.shared_engine(),
+            github_cli: self.github_cli(),
         }
     }
 
@@ -625,6 +651,12 @@ impl ConversationWorkspaces {
     ) -> Result<MergeOverview, HarnessError> {
         let worktree = self.worktree_of(conversation)?;
         let sandbox = open_worktree(&worktree)?;
+        // Read first, so that a commit made in between is noticed later on.
+        let source_commit = git_branch_commit(&sandbox, &worktree.branch)?.ok_or_else(|| {
+            CodingError::from(MergeRejection::SourceMissing {
+                branch: worktree.branch.clone(),
+            })
+        })?;
         let changes = self.conversation_changes(conversation, ChangeScope::Conversation)?;
         let remote = git_default_remote(&sandbox)?;
         let unfinished = unfinished(&worktree)?;
@@ -651,10 +683,11 @@ impl ConversationWorkspaces {
                 .map_err(|error| error.to_string()),
             tests: self.latest_test_outcome(conversation)?,
             branch: worktree.branch,
+            source_commit,
             base_branch: worktree.base_branch,
             remote,
             unpublished_base_commits,
-            pull_request: false,
+            pull_request: None,
         })
     }
 

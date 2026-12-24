@@ -14,11 +14,11 @@ use nana_ui::runtime::view::{
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Checkbox, ControlSize, DiffEvent,
-    DiffHunk, DiffLayout, DiffLine, DiffReviewActions, DiffView, IconButton, JustifySpec,
-    LengthSpec, ListItem, ListItemRole, NodeStyle, OverflowSpec, PathText, PointerEventsSpec,
-    PopoverAlignment, PopoverPlacement, ScrollAxes, ScrollView, SegmentedOptionChosen, Select,
-    SelectChanged, SelectOption, SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone,
-    Text, TextArea, TextSubmitted, ToggleChanged,
+    DiffHunk, DiffLayout, DiffLine, DiffReviewActions, DiffView, FlexWrap, IconButton, JustifySpec,
+    LengthSpec, ListItem, ListItemRole, NodeStyle, PathText, PointerEventsSpec, PopoverAlignment,
+    PopoverPlacement, ScrollAxes, ScrollView, SegmentedOptionChosen, Select, SelectChanged,
+    SelectOption, SemanticColorRole, SplitPane, SplitPaneModel, Stack, StatusTone, Text, TextArea,
+    TextSubmitted, ToggleChanged,
 };
 use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole};
 use nana_ui::{ButtonKind, SplitAxis};
@@ -67,7 +67,9 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
             target,
         )
     };
-    let toolbar = widget(panel_toolbar("代码变更工具栏")).children((
+    let mut toolbar = panel_toolbar("代码变更工具栏");
+    toolbar.style.layout_mut().flex_wrap = FlexWrap::Wrap;
+    let toolbar = widget(toolbar).children((
         when(
             move || on_changes_tab() && !store.shell().active_conversation_id().get().is_empty(),
             move || {
@@ -90,154 +92,177 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 ))
             },
         ),
-        widget(Stack::spacer()),
-        when(
-            move || tools.git().git_is_repo().get(),
-            move || {
-                bind_target(
-                    widget(
-                        ActionMenu::new()
-                            .trigger_tool(tabler::GIT_PULL_REQUEST, "Git 工具", ButtonKind::Ghost)
-                            .accessible_name("Git 工具与视图菜单")
-                            .placement(PopoverPlacement::Bottom)
-                            .alignment(PopoverAlignment::End),
-                    )
-                    .children((
-                        bind_target(
-                            widget(ActionMenuItem::new("拉取远端索引").leading(tabler::REFRESH))
+        widget(trailing_controls()).children((
+            when(
+                move || tools.git().git_is_repo().get(),
+                move || {
+                    bind_target(
+                        widget(
+                            ActionMenu::new()
+                                .trigger_tool(
+                                    tabler::GIT_PULL_REQUEST,
+                                    "Git 工具",
+                                    ButtonKind::Ghost,
+                                )
+                                .accessible_name("Git 工具与视图菜单")
+                                .placement(PopoverPlacement::Bottom)
+                                .alignment(PopoverAlignment::End),
+                        )
+                        .children((
+                            bind_target(
+                                widget(
+                                    ActionMenuItem::new("拉取远端索引").leading(tabler::REFRESH),
+                                )
                                 .on_cx(|_, _: &Activate, cx| {
                                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                         CodingMsg::GitFetch,
                                     ));
                                 }),
-                            target_ids::DIFF_GIT_FETCH,
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("拉取并合并").leading(tabler::ARROW_DOWN))
+                                target_ids::DIFF_GIT_FETCH,
+                            ),
+                            bind_target(
+                                widget(
+                                    ActionMenuItem::new("拉取并合并").leading(tabler::ARROW_DOWN),
+                                )
                                 .on_cx(|_, _: &Activate, cx| {
                                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                         CodingMsg::GitPull,
                                     ));
                                 }),
-                            target_ids::DIFF_GIT_PULL,
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("推送至远端").leading(tabler::ARROW_UP))
+                                target_ids::DIFF_GIT_PULL,
+                            ),
+                            bind_target(
+                                widget(ActionMenuItem::new("推送至远端").leading(tabler::ARROW_UP))
+                                    .on_cx(|_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                CodingMsg::GitPush,
+                                            ),
+                                        );
+                                    }),
+                                target_ids::DIFF_GIT_PUSH,
+                            ),
+                            bind_target(
+                                widget(
+                                    ActionMenuItem::new("推送并设置上游分支")
+                                        .leading(tabler::GIT_BRANCH),
+                                )
                                 .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        CodingMsg::GitPush,
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        CodingMsg::GitPushWithUpstream,
                                     ));
                                 }),
-                            target_ids::DIFF_GIT_PUSH,
-                        ),
-                        bind_target(
-                            widget(
-                                ActionMenuItem::new("推送并设置上游分支")
-                                    .leading(tabler::GIT_BRANCH),
-                            )
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    CodingMsg::GitPushWithUpstream,
-                                ));
-                            }),
-                            target_ids::DIFF_GIT_PUSH_UPSTREAM,
-                        ),
-                        when(
-                            move || !tools.git().git_conflicts().is_empty(),
-                            || {
-                                widget(ActionMenuItem::new("继续变基").leading(tabler::PLAYER_PLAY))
-                                    .on_cx(|_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            CodingMsg::GitRebaseContinue,
-                                        ));
-                                    })
-                            },
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("暂存当前更改").leading(tabler::ARCHIVE))
+                                target_ids::DIFF_GIT_PUSH_UPSTREAM,
+                            ),
+                            when(
+                                move || !tools.git().git_conflicts().is_empty(),
+                                || {
+                                    widget(
+                                        ActionMenuItem::new("继续变基")
+                                            .leading(tabler::PLAYER_PLAY),
+                                    )
+                                    .on_cx(
+                                        |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(DesktopMessage::from(
+                                                CodingMsg::GitRebaseContinue,
+                                            ));
+                                        },
+                                    )
+                                },
+                            ),
+                            bind_target(
+                                widget(
+                                    ActionMenuItem::new("暂存当前更改").leading(tabler::ARCHIVE),
+                                )
                                 .on_cx(|_, _: &Activate, cx| {
                                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                                         CodingMsg::GitStashPush(None),
                                     ));
                                 }),
-                            target_ids::DIFF_GIT_STASH_PUSH,
-                        ),
-                        bind_target(
-                            widget(
-                                ActionMenuItem::new("恢复最新暂存").leading(tabler::ARCHIVE_OFF),
-                            )
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    ShellMsg::RequestConfirm(PendingConfirmAction::GitStashPop(
-                                        None,
-                                    )),
-                                ));
-                            }),
-                            target_ids::DIFF_GIT_STASH_POP,
-                        ),
-                        bind_target(
-                            widget(
-                                ActionMenuItem::new("新建本地分支...").leading(tabler::GIT_BRANCH),
-                            )
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    CodingMsg::ToggleNewBranchForm,
-                                ));
-                            }),
-                            target_ids::DIFF_NEW_BRANCH_TOGGLE,
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("分支列表").leading(tabler::GIT_FORK))
+                                target_ids::DIFF_GIT_STASH_PUSH,
+                            ),
+                            bind_target(
+                                widget(
+                                    ActionMenuItem::new("恢复最新暂存")
+                                        .leading(tabler::ARCHIVE_OFF),
+                                )
                                 .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        CodingMsg::SetDiffSubtab("branches"),
+                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                        ShellMsg::RequestConfirm(
+                                            PendingConfirmAction::GitStashPop(None),
+                                        ),
                                     ));
                                 }),
-                            target_ids::DIFF_SUBTAB_BRANCHES,
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("提交历史").leading(tabler::HISTORY)).on_cx(
-                                |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        CodingMsg::SetDiffSubtab("log"),
-                                    ));
-                                },
+                                target_ids::DIFF_GIT_STASH_POP,
                             ),
-                            target_ids::DIFF_SUBTAB_LOG,
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("暂存列表").leading(tabler::LIST)).on_cx(
-                                |_, _: &Activate, cx| {
+                            bind_target(
+                                widget(
+                                    ActionMenuItem::new("新建本地分支...")
+                                        .leading(tabler::GIT_BRANCH),
+                                )
+                                .on_cx(|_, _: &Activate, cx| {
                                     cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        CodingMsg::SetDiffSubtab("stashes"),
+                                        CodingMsg::ToggleNewBranchForm,
                                     ));
-                                },
+                                }),
+                                target_ids::DIFF_NEW_BRANCH_TOGGLE,
                             ),
-                            target_ids::DIFF_SUBTAB_STASHES,
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("工作树").leading(tabler::FOLDERS)).on_cx(
-                                |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        CodingMsg::SetDiffSubtab("worktrees"),
-                                    ));
-                                },
+                            bind_target(
+                                widget(ActionMenuItem::new("分支列表").leading(tabler::GIT_FORK))
+                                    .on_cx(|_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(DesktopMessage::from(
+                                            CodingMsg::SetDiffSubtab("branches"),
+                                        ));
+                                    }),
+                                target_ids::DIFF_SUBTAB_BRANCHES,
                             ),
-                            target_ids::DIFF_SUBTAB_WORKTREES,
-                        ),
-                    )),
-                    target_ids::DIFF_REMOTE_MENU,
-                )
-            },
-        ),
-        bind_target(
-            widget(IconButton::tool(tabler::REFRESH, "刷新变更"))
-                .disabled(move || store.shell().active_project_id().get().is_empty())
-                .on_cx(|_, _: &Activate, cx| {
-                    cx.dispatch_program_all(DesktopMessage::from(CodingMsg::RefreshDiff));
-                }),
-            target_ids::DIFF_REFRESH,
-        ),
+                            bind_target(
+                                widget(ActionMenuItem::new("提交历史").leading(tabler::HISTORY))
+                                    .on_cx(|_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                CodingMsg::SetDiffSubtab("log"),
+                                            ),
+                                        );
+                                    }),
+                                target_ids::DIFF_SUBTAB_LOG,
+                            ),
+                            bind_target(
+                                widget(ActionMenuItem::new("暂存列表").leading(tabler::LIST))
+                                    .on_cx(|_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                CodingMsg::SetDiffSubtab("stashes"),
+                                            ),
+                                        );
+                                    }),
+                                target_ids::DIFF_SUBTAB_STASHES,
+                            ),
+                            bind_target(
+                                widget(ActionMenuItem::new("工作树").leading(tabler::FOLDERS))
+                                    .on_cx(|_, _: &Activate, cx| {
+                                        cx.dispatch_program_all(
+                                            crate::messages::DesktopMessage::from(
+                                                CodingMsg::SetDiffSubtab("worktrees"),
+                                            ),
+                                        );
+                                    }),
+                                target_ids::DIFF_SUBTAB_WORKTREES,
+                            ),
+                        )),
+                        target_ids::DIFF_REMOTE_MENU,
+                    )
+                },
+            ),
+            bind_target(
+                widget(IconButton::tool(tabler::REFRESH, "刷新变更"))
+                    .disabled(move || store.shell().active_project_id().get().is_empty())
+                    .on_cx(|_, _: &Activate, cx| {
+                        cx.dispatch_program_all(DesktopMessage::from(CodingMsg::RefreshDiff));
+                    }),
+                target_ids::DIFF_REFRESH,
+            ),
+        )),
     ));
 
     let repository_bar = when(
@@ -353,6 +378,7 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
 
             widget(
                 Stack::bar(0.0)
+                    .wrap(true)
                     .gap_step(SpacingStep::Sm)
                     .align(AlignSpec::Center)
                     .padding_step(PANEL_INSET_X, SpacingStep::Xs)
@@ -650,7 +676,8 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             target_ids::DIFF_COMMIT_INPUT,
                         ),
                         widget(
-                            Stack::row(0.0)
+                            Stack::bar(0.0)
+                                .wrap(true)
                                 .gap_step(SpacingStep::Xs)
                                 .align(AlignSpec::Center)
                                 .min_width(LengthSpec::Px(0.0)),
@@ -666,62 +693,71 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                     }),
                                 target_ids::DIFF_COMMIT_AMEND,
                             ),
-                            widget(Stack::spacer()),
-                            bind_target(
-                                widget(
-                                    IconButton::new(tabler::ARROWS_MINIMIZE, "收起提交栏")
-                                        .kind(ButtonKind::Ghost)
-                                        .size(ControlSize::Small)
-                                        .with_tooltip("收起为单行提交栏"),
-                                )
-                                .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        CodingMsg::ToggleDiffCommitExpanded,
-                                    ));
-                                }),
-                                target_ids::DIFF_COMMIT_EXPAND,
-                            ),
-                            bind_target(
-                                widget(
-                                    Button::new("AI 生成")
-                                        .kind(ButtonKind::Subtle)
-                                        .size(ControlSize::Small)
-                                        .icon(tabler::SPARKLES),
-                                )
-                                .label(move || {
-                                    if tools.git().git_commit_generating().get() {
-                                        String::from("生成中...")
-                                    } else {
-                                        String::from("AI 生成")
-                                    }
-                                })
-                                .disabled(move || tools.git().git_commit_generating().get())
-                                .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        CodingMsg::GitGenerateCommitMessage,
-                                    ));
-                                }),
-                                target_ids::DIFF_COMMIT_AI_GEN,
-                            ),
-                            bind_target(
-                                widget(
-                                    Button::new("提交")
-                                        .kind(ButtonKind::Primary)
-                                        .size(ControlSize::Small)
-                                        .icon(tabler::GIT_COMMIT),
-                                )
-                                .disabled(move || {
-                                    tools.git().draft_commit_message().get().trim().is_empty()
-                                        || (!has_staged_files()
-                                            && !tools.git().git_commit_amend().get())
-                                })
-                                .on_cx(|_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                        CodingMsg::GitCommitChanges,
-                                    ));
-                                }),
-                                target_ids::DIFF_COMMIT_SUBMIT,
-                            ),
+                            widget(trailing_controls()).children((
+                                bind_target(
+                                    widget(
+                                        IconButton::new(tabler::ARROWS_MINIMIZE, "收起提交栏")
+                                            .kind(ButtonKind::Ghost)
+                                            .size(ControlSize::Small)
+                                            .with_tooltip("收起为单行提交栏"),
+                                    )
+                                    .on_cx(
+                                        |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(DesktopMessage::from(
+                                                CodingMsg::ToggleDiffCommitExpanded,
+                                            ));
+                                        },
+                                    ),
+                                    target_ids::DIFF_COMMIT_EXPAND,
+                                ),
+                                bind_target(
+                                    widget(
+                                        Button::new("AI 生成")
+                                            .kind(ButtonKind::Subtle)
+                                            .size(ControlSize::Small)
+                                            .icon(tabler::SPARKLES),
+                                    )
+                                    .label(move || {
+                                        if tools.git().git_commit_generating().get() {
+                                            String::from("生成中...")
+                                        } else {
+                                            String::from("AI 生成")
+                                        }
+                                    })
+                                    .disabled(move || tools.git().git_commit_generating().get())
+                                    .on_cx(
+                                        |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(DesktopMessage::from(
+                                                CodingMsg::GitGenerateCommitMessage,
+                                            ));
+                                        },
+                                    ),
+                                    target_ids::DIFF_COMMIT_AI_GEN,
+                                ),
+                                bind_target(
+                                    widget(
+                                        Button::new("提交")
+                                            .kind(ButtonKind::Primary)
+                                            .size(ControlSize::Small)
+                                            .icon(tabler::GIT_COMMIT),
+                                    )
+                                    .disabled(move || {
+                                        tools.git().draft_commit_message().get().trim().is_empty()
+                                            || (!has_staged_files()
+                                                && !tools.git().git_commit_amend().get())
+                                    })
+                                    .on_cx(
+                                        |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(
+                                                crate::messages::DesktopMessage::from(
+                                                    CodingMsg::GitCommitChanges,
+                                                ),
+                                            );
+                                        },
+                                    ),
+                                    target_ids::DIFF_COMMIT_SUBMIT,
+                                ),
+                            )),
                         )),
                     ))
                     .into_any()
@@ -829,6 +865,15 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
             move || build_conversation_changes_footer(store),
         ),
     ))
+}
+
+/// Controls at the end of a bar, also when they wrap below the rest of it.
+fn trailing_controls() -> Stack {
+    Stack::row(0.0)
+        .gap_step(SpacingStep::Xs)
+        .align(AlignSpec::Center)
+        .justify(JustifySpec::End)
+        .grow(1.0)
 }
 
 fn build_diff_changes_split(store: Store<WorkbenchStore>) -> impl IntoView {

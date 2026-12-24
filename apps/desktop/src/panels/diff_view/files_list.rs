@@ -8,10 +8,8 @@ pub(super) fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoVi
             .gap_step(SpacingStep::Xs)
             .padding_step(PANEL_INSET_X, SpacingStep::Xs)
             .align(AlignSpec::Center)
-            .min_width(LengthSpec::Px(0.0))
-            .with_layout(|layout| {
-                layout.overflow_x = OverflowSpec::Hidden;
-            }),
+            .wrap(true)
+            .min_width(LengthSpec::Px(0.0)),
     )
     .children((
         widget(
@@ -109,6 +107,7 @@ pub(super) fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoVi
                 .children((
                     widget(
                         Stack::bar(0.0)
+                            .wrap(true)
                             .gap_step(SpacingStep::Xs)
                             .align(AlignSpec::Center),
                     )
@@ -157,37 +156,13 @@ pub(super) fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoVi
                                 format!("{}{}", target_ids::DIFF_CONFLICT_OURS_PREFIX, c_path);
                             let theirs_tid =
                                 format!("{}{}", target_ids::DIFF_CONFLICT_THEIRS_PREFIX, c_path);
-                            widget(
-                                Stack::bar(0.0)
+                            let resolve = widget(
+                                Stack::row(0.0)
+                                    .wrap(true)
                                     .gap_step(SpacingStep::Xs)
-                                    .align(AlignSpec::Center)
                                     .min_width(LengthSpec::Px(0.0)),
                             )
                             .children((
-                                status_badge(move || Arc::<str>::from(c.status().get()))
-                                    .tone(StatusTone::Danger)
-                                    .compact(true),
-                                widget(
-                                    ListItem::new(display_path(&c_path, false))
-                                        .role(ListItemRole::Button)
-                                        .size(ControlSize::Small),
-                                )
-                                .flex_grow(1.0)
-                                .flex_shrink(1.0)
-                                .min_width(LengthSpec::Px(0.0))
-                                .on_cx(
-                                    move |_, _: &Activate, cx| {
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            ShellMsg::OpenActivityDetail {
-                                                tab: WorkbenchTab::Files,
-                                                focus_id: None,
-                                            },
-                                        ));
-                                        cx.dispatch_program_all(DesktopMessage::from(
-                                            CodingMsg::SelectWorkspaceFile(open_path.clone()),
-                                        ));
-                                    },
-                                ),
                                 bind_target_dynamic(
                                     widget(
                                         Button::new("保留当前分支内容")
@@ -224,7 +199,45 @@ pub(super) fn build_diff_files_list(store: Store<WorkbenchStore>) -> impl IntoVi
                                     ),
                                     theirs_tid,
                                 ),
-                            ))
+                            ));
+                            let mut item = ListItem::new(display_path(&c_path, false))
+                                .role(ListItemRole::Button)
+                                .size(ControlSize::Small)
+                                .with_tooltip(display_path(&c_path, false));
+                            item.style.layout_mut().min_width = Some(LengthSpec::Px(0.0));
+                            let mut path_style = NodeStyle::default();
+                            path_style.layout_mut().pointer_events = Some(PointerEventsSpec::None);
+                            let open = widget(item)
+                                .leading(
+                                    status_badge(move || Arc::<str>::from(c.status().get()))
+                                        .tone(StatusTone::Danger)
+                                        .compact(true),
+                                )
+                                .content(
+                                    widget(
+                                        PathText::new(display_path(&c_path, false))
+                                            .style(path_style),
+                                    )
+                                    .flex_shrink(1.0)
+                                    .min_width(LengthSpec::Px(0.0)),
+                                )
+                                .on_cx(move |_, _: &Activate, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        ShellMsg::OpenActivityDetail {
+                                            tab: WorkbenchTab::Files,
+                                            focus_id: None,
+                                        },
+                                    ));
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        CodingMsg::SelectWorkspaceFile(open_path.clone()),
+                                    ));
+                                });
+                            widget(
+                                Stack::column(0.0)
+                                    .gap_step(SpacingStep::Xxs)
+                                    .min_width(LengthSpec::Px(0.0)),
+                            )
+                            .children((open, resolve))
                         })
                         .container(widget(Stack::column(0.0).gap_step(SpacingStep::Xxs))),
                 )),

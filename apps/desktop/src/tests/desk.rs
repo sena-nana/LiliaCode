@@ -32,23 +32,32 @@ pub(super) struct Desk {
 
 impl Desk {
     pub(super) fn open(home: &Path, workspace: &Path, adapter: &Arc<ScriptedAdapter>) -> Self {
-        let runtime = LiliaHarnessRuntime::open_with_options(
-            writer(home),
-            LiliaMode::Code,
-            LiliaHarnessOptions {
-                workspace_root: Some(workspace.to_path_buf()),
-                providers: vec![adapter.config("scripted", "scripted-model")],
-                default_provider_id: Some("scripted".into()),
-                ..Default::default()
-            },
-        )
-        .expect("open runtime");
+        Self::open_with(home, workspace, adapter, |_| {})
+    }
+
+    pub(super) fn open_with(
+        home: &Path,
+        workspace: &Path,
+        adapter: &Arc<ScriptedAdapter>,
+        edit: impl FnOnce(&mut LiliaHarnessOptions),
+    ) -> Self {
+        let mut options = LiliaHarnessOptions {
+            workspace_root: Some(workspace.to_path_buf()),
+            providers: vec![adapter.config("scripted", "scripted-model")],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        };
+        edit(&mut options);
+        let runtime =
+            LiliaHarnessRuntime::open_with_options(writer(home), LiliaMode::Code, options)
+                .expect("open runtime");
         if runtime.list_projects().unwrap().is_empty() {
             runtime
                 .create_project("demo", Some(&workspace.display().to_string()))
                 .unwrap();
         }
         let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+        app.open_address = |_| Ok(());
         let id = DocumentId::new(9_100).unwrap();
         let mut document = RuntimeDocument::new(id);
         app.mount_window(WindowId::PRIMARY, document.context_mut(), id)

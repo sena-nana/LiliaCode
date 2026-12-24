@@ -19,7 +19,7 @@ use crate::messages::{
 };
 use crate::store::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, GitStoreStoreFields,
-    LiveStreamStoreStoreFields, MergeStoreStoreFields, MergeTarget, SettingsSection,
+    LiveStreamStoreStoreFields, MergeStore, MergeStoreStoreFields, MergeTarget, SettingsSection,
     SettingsStoreStoreFields, ShellStoreStoreFields, TerminalStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab, Workplace,
     WorkplaceStoreStoreFields, active_workspace_id, unsaved_files,
@@ -27,6 +27,24 @@ use crate::store::{
 use crate::target_ids;
 
 impl Desk {
+    /// Whether an element of the dialog says this.
+    fn merge_dialog_says(&self, text: &str) -> bool {
+        let world = self.document.context().world();
+        let session = self.app.window_session(WindowId::PRIMARY).unwrap();
+        let dialog = session
+            .targets
+            .mounted_node_id(world, target_ids::MERGE_DIALOG)
+            .unwrap();
+        let mut left = vec![dialog];
+        while let Some(node) = left.pop() {
+            if world.text(node).is_some_and(|shown| shown.contains(text)) {
+                return true;
+            }
+            left.extend(world.node(node).unwrap().children.iter().copied());
+        }
+        false
+    }
+
     fn start_new(&mut self) {
         let project = self.store().shell().active_project_id().get_untracked();
         self.send(ShellMsg::NewConversationInProject(project));
@@ -264,6 +282,421 @@ fn a_conflict_becomes_a_message_for_the_conversation_and_push_needs_a_remote() {
     );
     // Publishing leaves the worktree in place unless asked otherwise.
     assert!(worktree.exists());
+}
+
+/// Written by a child process: a descriptor open for writing here could leak into a process that
+/// another test starts, and then the script cannot run.
+#[cfg(unix)]
+fn install_script(path: &Path, body: &str) {
+    let status = std::process::Command::new("sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod +x "$1""#,
+        ])
+        .arg("sh")
+        .arg(path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// A finished conversation on the branch `work`, a remote on this disk that looks like one on
+/// GitHub, and a `gh` that keeps its pull requests in files.
+#[cfg(unix)]
+struct Publishing {
+    desk: Desk,
+    root: tempfile::TempDir,
+    remote: tempfile::TempDir,
+    github: tempfile::TempDir,
+    worktree: PathBuf,
+    _home: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl Publishing {
+    fn new() -> Self {
+        let [home, remote, github] = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let root = repository();
+        let adapter = ScriptedAdapter::new(vec![text("完成")]);
+        let gh = github.path().join("gh");
+        let mut desk = Desk::open_with(home.path(), root.path(), &adapter, |options| {
+            options.github_cli = Some(gh);
+        });
+        let (_, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+        git(&worktree, &["commit", "-qam", "work"]);
+        git(remote.path(), &["init", "-q", "--bare"]);
+        let address = "https://github.com/acme/app.git";
+        git(root.path(), &["remote", "add", "origin", address]);
+        let push = remote.path().display().to_string();
+        git(
+            root.path(),
+            &["remote", "set-url", "--push", "origin", &push],
+        );
+        Self {
+            desk,
+            root,
+            remote,
+            github,
+            worktree,
+            _home: home,
+        }
+    }
+
+    fn install_gh(&self) {
+        let remote = self.remote.path().display().to_string();
+        std::fs::write(self.github.path().join("remote"), remote).unwrap();
+        install_script(
+            &self.github.path().join("gh"),
+            r#"cd "$(dirname "$0")"
+[ "$1 $2" = "auth token" ] && [ -f hang ] && exec sleep 30
+case "$2" in
+  list)
+    echo '['
+    [ -f open ] && printf '{"url":"%s","state":"%s","headRefOid":"%s","isCrossRepository":false}' \
+      "$(cat open)" "$(cat state)" "$(cat head)"
+    echo ']' ;;
+  create)
+    [ -f refuse ] && { cat refuse >&2; exit 1; }
+    echo created >> created
+    echo "https://github.com/acme/app/pull/$(wc -l < created | tr -d ' ')" > open
+    echo OPEN > state
+    git --git-dir="$(cat remote)" rev-parse work > head
+    [ -f drop ] && { cat drop >&2; exit 1; }
+    cat open ;;
+esac
+exit 0"#,
+        );
+    }
+
+    /// Lets `gh` stop with this at `step`.
+    fn gh_fails(&self, step: &str, says: &str) {
+        std::fs::write(self.github.path().join(step), says).unwrap();
+    }
+
+    fn gh_works(&self) {
+        for step in ["refuse", "drop", "hang"] {
+            let _ = std::fs::remove_file(self.github.path().join(step));
+        }
+    }
+
+    fn created(&self) -> usize {
+        let log = std::fs::read_to_string(self.github.path().join("created"));
+        log.unwrap_or_default().lines().count()
+    }
+
+    /// Asks for the worktree to go as well, which only may happen at the very end.
+    fn publish(&mut self, option: &str) {
+        self.desk.send(WorkplaceMsg::OpenMerge);
+        self.desk.click(option);
+        self.desk
+            .store()
+            .conversation()
+            .workplace()
+            .merge()
+            .remove_worktree()
+            .set(true);
+        self.desk.click(target_ids::MERGE_CONFIRM);
+    }
+
+    /// The dialog says `reason` and nothing on this machine is lost.
+    fn assert_failed(&self, reason: &str, target: MergeTarget) {
+        let merge = self.desk.store().conversation().workplace().merge();
+        let merge = merge.get_untracked();
+        assert!(merge.open && !merge.busy);
+        assert!(merge.error.contains(reason), "{}", merge.error);
+        assert!(!merge.error.contains("Some("), "{}", merge.error);
+        assert_eq!(merge.target, target);
+        assert!(merge.can_confirm());
+        let changed = std::fs::read_to_string(self.worktree.join("src/a.rs")).unwrap();
+        assert_eq!(changed, "changed\n");
+        assert_eq!(self.commits_of_work(self.root.path()), "work\nbase\n");
+        // The base branch did not get the work instead.
+        let base = git(self.root.path(), &["log", "--format=%s"]);
+        assert_eq!(base, "base\n");
+    }
+
+    fn merge(&self) -> MergeStore {
+        let merge = self.desk.store().conversation().workplace().merge();
+        merge.get_untracked()
+    }
+
+    fn assert_published(&self) {
+        let merge = self.desk.store().conversation().workplace().merge();
+        assert!(
+            !merge.open().get_untracked(),
+            "{}",
+            merge.error().get_untracked()
+        );
+        assert_eq!(self.commits_of_work(self.remote.path()), "work\nbase\n");
+        assert_eq!(self.commits_of_work(self.root.path()), "work\nbase\n");
+        assert!(!self.worktree.exists());
+    }
+
+    fn commits_of_work(&self, repository: &Path) -> String {
+        git(repository, &["log", "--format=%s", "work"])
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_push_loses_nothing_and_can_be_repeated() {
+    let mut publishing = Publishing::new();
+    let hook = publishing.remote.path().join("hooks/pre-receive");
+    install_script(&hook, "echo 'work is protected' >&2; exit 1");
+
+    publishing.publish(target_ids::MERGE_TARGET_PUSH);
+    publishing.assert_failed("work is protected", MergeTarget::Push);
+    assert_eq!(git(publishing.remote.path(), &["branch"]), "");
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    publishing.assert_failed("work is protected", MergeTarget::Push);
+
+    std::fs::remove_file(hook).unwrap();
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    publishing.assert_published();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_push_makes_no_pull_request() {
+    let mut publishing = Publishing::new();
+    publishing.install_gh();
+    let hook = publishing.remote.path().join("hooks/pre-receive");
+    install_script(&hook, "echo 'work is protected' >&2; exit 1");
+
+    publishing.publish(target_ids::MERGE_TARGET_PULL_REQUEST);
+    publishing.assert_failed("work is protected", MergeTarget::PullRequest);
+    assert_eq!(publishing.created(), 0);
+
+    std::fs::remove_file(hook).unwrap();
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    publishing.assert_published();
+    assert_eq!(publishing.created(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pull_request_that_failed_after_the_push_is_made_once() {
+    // Either GitHub never made it, or it did and the answer got lost.
+    for step in ["refuse", "drop"] {
+        let mut publishing = Publishing::new();
+        publishing.install_gh();
+        publishing.gh_fails(step, "HTTP 502: Bad Gateway");
+
+        publishing.publish(target_ids::MERGE_TARGET_PULL_REQUEST);
+        publishing.assert_failed("HTTP 502: Bad Gateway", MergeTarget::PullRequest);
+        let error = publishing.desk.store().conversation().workplace().merge();
+        assert!(error.error().get_untracked().starts_with("分支已推送"));
+        let pushed = publishing.commits_of_work(publishing.remote.path());
+        assert_eq!(pushed, "work\nbase\n");
+
+        publishing.gh_works();
+        publishing.desk.click(target_ids::MERGE_CONFIRM);
+        publishing.assert_published();
+        assert_eq!(publishing.created(), 1, "{step}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn without_gh_the_branch_is_pushed_and_nothing_else_is_done_instead() {
+    let mut publishing = Publishing::new();
+    publishing.install_gh();
+    publishing.desk.send(WorkplaceMsg::OpenMerge);
+    publishing.desk.click(target_ids::MERGE_TARGET_PULL_REQUEST);
+    let gh = publishing.github.path().join("gh");
+    std::fs::remove_file(gh).unwrap();
+    let merge = publishing.desk.store().conversation().workplace().merge();
+    merge.remove_worktree().set(true);
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+
+    // Only the push is left to repeat; it never turns into a merge.
+    publishing.assert_failed("没有找到 GitHub CLI", MergeTarget::Push);
+    let pushed = publishing.commits_of_work(publishing.remote.path());
+    assert_eq!(pushed, "work\nbase\n");
+
+    publishing.install_gh();
+    publishing.desk.send(WorkplaceMsg::CloseMerge);
+    publishing.publish(target_ids::MERGE_TARGET_PULL_REQUEST);
+    publishing.assert_published();
+    assert_eq!(publishing.created(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_choice_to_publish_never_becomes_a_merge_when_the_ways_to_publish_change() {
+    // `gh` is installed while the dialog is open, and the push fails.
+    let mut publishing = Publishing::new();
+    let hook = publishing.remote.path().join("hooks/pre-receive");
+    install_script(&hook, "exit 1");
+    publishing.desk.send(WorkplaceMsg::OpenMerge);
+    publishing.desk.click(target_ids::MERGE_TARGET_PUSH);
+    publishing.install_gh();
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    publishing.assert_failed("没有推送", MergeTarget::Push);
+    assert!(!publishing.merge().remove_worktree);
+    std::fs::remove_file(&hook).unwrap();
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    assert!(!publishing.merge().open);
+    let pushed = publishing.commits_of_work(publishing.remote.path());
+    assert_eq!(pushed, "work\nbase\n");
+    assert!(publishing.worktree.exists());
+
+    // Pushing alone stays possible beside a pull request.
+    publishing.desk.send(WorkplaceMsg::OpenMerge);
+    publishing.desk.click(target_ids::MERGE_TARGET_PUSH);
+    assert_eq!(publishing.merge().target, MergeTarget::Push);
+
+    // `gh` takes too long to say whether it is signed in, which is no reason to give up on it.
+    publishing.desk.click(target_ids::MERGE_TARGET_PULL_REQUEST);
+    publishing.gh_fails("refuse", "HTTP 502: Bad Gateway");
+    publishing.gh_fails("hang", "");
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    publishing.assert_failed("HTTP 502", MergeTarget::PullRequest);
+    assert!(!publishing.merge().remove_worktree);
+
+    // The remote is gone.
+    git(publishing.root.path(), &["remote", "remove", "origin"]);
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    let merge = publishing.merge();
+    assert!(merge.open && !merge.can_confirm() && !merge.remove_worktree);
+    assert_eq!(merge.target, MergeTarget::PullRequest);
+    assert!(publishing.desk.merge_dialog_says("没有可以推送的远端"));
+    publishing.desk.send(WorkplaceMsg::ConfirmMerge);
+    let base = git(publishing.root.path(), &["log", "--format=%s"]);
+    assert_eq!(base, "base\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_confirmed_commit_is_pushed_and_only_to_the_branch_that_was_named() {
+    let mut publishing = Publishing::new();
+    let root = publishing.root.path().to_path_buf();
+    let base = git(&root, &["branch", "--show-current"]);
+    let base = base.trim();
+    git(&root, &["push", "-q", "origin", base]);
+    git(&root, &["config", "push.default", "upstream"]);
+    git(&root, &["config", "branch.work.remote", "origin"]);
+    let base_ref = format!("refs/heads/{base}");
+    git(&root, &["config", "branch.work.merge", &base_ref]);
+    let mapped = format!("refs/heads/work:{base_ref}");
+    git(&root, &["config", "remote.origin.push", &mapped]);
+
+    // The merge is impossible, which leaves no commit from that check.
+    git(&root, &["checkout", "-q", "--detach"]);
+    publishing.desk.send(WorkplaceMsg::OpenMerge);
+    assert!(publishing.merge().overview.unwrap().preflight.is_err());
+    publishing.desk.click(target_ids::MERGE_TARGET_PUSH);
+    let late = publishing.worktree.join("src/b.rs");
+    std::fs::write(late, "late\n").unwrap();
+    git(&publishing.worktree, &["commit", "-qam", "late"]);
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    let error = publishing.merge().error;
+    assert!(error.contains("分支有新的提交，请重新确认"), "{error}");
+    let branches = || {
+        git(
+            publishing.remote.path(),
+            &["branch", "--format=%(refname:short)"],
+        )
+    };
+    assert_eq!(branches(), format!("{base}\n"));
+
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    assert!(!publishing.merge().open);
+    let pushed = publishing.commits_of_work(publishing.remote.path());
+    assert_eq!(pushed, "late\nwork\nbase\n");
+    let remote = publishing.remote.path();
+    assert_eq!(git(remote, &["log", "--format=%s", base]), "base\n");
+    let upstream = git(&root, &["config", "branch.work.merge"]);
+    assert_eq!(upstream, "refs/heads/work\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_push_is_told_briefly_and_without_credentials() {
+    let mut publishing = Publishing::new();
+    let address = "https://sena:s3cret-pass@github.com/acme/app.git?key=abc";
+    git(
+        publishing.root.path(),
+        &["remote", "set-url", "origin", address],
+    );
+    let hook = publishing.remote.path().join("hooks/pre-receive");
+    let says = "i=0; while [ $i -lt 200 ]; do echo \"line $i\"; i=$((i+1)); done >&2
+printf '\\033[31mpass\u{200b}word\u{202e} s3cret-pass at %s\\033[0m\\nwork is protected\\n' \\
+  'https://sena:other@example.com/a?token=xyz' >&2
+exit 1";
+    install_script(&hook, says);
+    publishing.publish(target_ids::MERGE_TARGET_PUSH);
+    publishing.assert_failed("work is protected", MergeTarget::Push);
+    let error = publishing.merge().error;
+    assert!(
+        error.contains("password *** at https://***@example.com/a?token=***"),
+        "{error}"
+    );
+    assert!(error.lines().count() < 10, "{error}");
+    for hidden in ["s3cret-pass", "other", "xyz", "line 0", "\u{1b}"] {
+        assert!(!error.contains(hidden), "{hidden} in {error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_remote_branch_with_other_commits_is_left_alone_and_told_in_one_line() {
+    let mut publishing = Publishing::new();
+    let root = publishing.root.path().to_path_buf();
+    let address = publishing.remote.path().display().to_string();
+    let theirs = git(&root, &["commit-tree", "HEAD^{tree}", "-m", "theirs"]);
+    let refspec = format!("{}:refs/heads/work", theirs.trim());
+    git(&root, &["push", "-q", &address, &refspec]);
+    publishing.publish(target_ids::MERGE_TARGET_PUSH);
+    let error = publishing.merge().error;
+    assert_eq!(error, "没有推送：远端分支有本地没有的提交，请先拉取");
+    assert!(publishing.worktree.exists());
+    let remote = publishing.commits_of_work(publishing.remote.path());
+    assert_eq!(remote, "theirs\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn commits_that_already_had_a_pull_request_get_no_second_one() {
+    let mut publishing = Publishing::new();
+    publishing.install_gh();
+    publishing.gh_fails("drop", "HTTP 502: Bad Gateway");
+    publishing.publish(target_ids::MERGE_TARGET_PULL_REQUEST);
+    publishing.assert_failed("HTTP 502: Bad Gateway", MergeTarget::PullRequest);
+
+    // Someone merged it before the second try.
+    publishing.gh_works();
+    std::fs::write(publishing.github.path().join("state"), "MERGED").unwrap();
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    publishing.assert_published();
+    assert_eq!(publishing.created(), 1);
+    let toast = publishing.desk.store().shell().toast_message();
+    let told = toast.get_untracked();
+    assert!(told.contains("已经关闭或合并"), "{told}");
+}
+
+#[test]
+fn the_git_menu_pushes_a_new_branch_and_sets_its_upstream() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare"]);
+    let address = remote.path().display().to_string();
+    git(root, &["remote", "add", "origin", &address]);
+    git(root, &["checkout", "-qb", "topic"]);
+    let (mut desk, _) = open(home.path(), root);
+    desk.send(CodingMsg::RefreshDiff);
+    let branch = desk.store().tools().git().git_branch();
+    assert_eq!(branch.get_untracked(), "topic");
+    desk.send(CodingMsg::GitPushWithUpstream);
+    let toast = desk.store().shell().toast_message().get_untracked();
+    assert_eq!(toast, "已推送到 origin/topic");
+    let pushed = git(remote.path(), &["log", "--format=%s", "topic"]);
+    assert_eq!(pushed, "base\n");
+    let upstream = git(root, &["rev-parse", "--abbrev-ref", "topic@{u}"]);
+    assert_eq!(upstream, "origin/topic\n");
 }
 
 #[cfg(unix)]

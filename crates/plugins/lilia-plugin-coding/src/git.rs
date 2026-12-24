@@ -11,7 +11,9 @@ use lilia_plugin_workspace::{WorkspaceError, WorkspaceSandbox};
 use serde::{Deserialize, Serialize};
 
 use crate::CodingError;
+use crate::credentials::conceal;
 use crate::diff::{DiffFile, ShownHunk, extract_single_hunk_patch_from_raw, parse_unified_diff};
+use crate::integration::resolve_commit;
 
 /// Default byte cap for unified diff output (256 KiB).
 pub const DEFAULT_MAX_DIFF_BYTES: usize = 256 * 1024;
@@ -1026,19 +1028,28 @@ pub fn git_branch_delete(
 
 /// The remote to publish to: `origin`, or the only one there is.
 pub fn git_default_remote(sandbox: &WorkspaceSandbox) -> Result<Option<String>, CodingError> {
+    Ok(default_remote(&git_remotes(sandbox)?).map(str::to_owned))
+}
+
+fn default_remote(remotes: &[String]) -> Option<&str> {
+    match remotes {
+        [only] => Some(only),
+        names => names
+            .iter()
+            .map(String::as_str)
+            .find(|name| *name == "origin"),
+    }
+}
+
+fn git_remotes(sandbox: &WorkspaceSandbox) -> Result<Vec<String>, CodingError> {
     let output = run_git_bounded(sandbox, &["remote"], DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
     check_git_success(&output, "git remote")?;
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let remotes: Vec<&str> = raw
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .collect();
-    Ok(match remotes.as_slice() {
-        names if names.contains(&"origin") => Some("origin".to_owned()),
-        [only] => Some((*only).to_owned()),
-        _ => None,
-    })
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Lists remote tracking branches (optionally filtered to `remote`) excluding `*/HEAD`.
@@ -1284,7 +1295,8 @@ pub fn git_pull(
     })
 }
 
-/// Pushes commits to `remote`/`branch` with optional `-u` (`--set-upstream`).
+/// Pushes to `remote`/`branch`, by default where the settings of git say. With `set_upstream` it
+/// publishes the branch, by default the current one, under its own name.
 pub fn git_push(
     sandbox: &WorkspaceSandbox,
     remote: Option<&str>,
@@ -1292,11 +1304,11 @@ pub fn git_push(
     set_upstream: bool,
 ) -> Result<GitTransferResult, CodingError> {
     ensure_git_repo(sandbox)?;
-    let mut validated_remote = match remote.map(str::trim).filter(|r| !r.is_empty()) {
+    let validated_remote = match remote.map(str::trim).filter(|r| !r.is_empty()) {
         Some(r) => Some(validate_remote_name(r)?),
         None => None,
     };
-    let mut validated_branch = match branch.map(str::trim).filter(|b| !b.is_empty()) {
+    let validated_branch = match branch.map(str::trim).filter(|b| !b.is_empty()) {
         Some(b) => Some(validate_branch_name(b)?),
         None => None,
     };
@@ -1305,45 +1317,27 @@ pub fn git_push(
             "git_push requires `remote` when `branch` is specified".into(),
         ));
     }
-    if set_upstream && validated_remote.is_none() && validated_branch.is_none() {
-        let has_upstream = run_git_bounded(
-            sandbox,
-            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-            1024,
-        )?
-        .status
-        .success();
-        if !has_upstream {
-            let head_branch = run_git_bounded(sandbox, &["symbolic-ref", "--short", "HEAD"], 1024)?;
-            let current_branch = String::from_utf8_lossy(&head_branch.stdout)
-                .trim()
-                .to_owned();
-            if head_branch.status.success() && !current_branch.is_empty() {
-                let remotes_out = run_git_bounded(sandbox, &["remote"], 4096)?;
-                if remotes_out.status.success() {
-                    let remotes: Vec<String> = String::from_utf8_lossy(&remotes_out.stdout)
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .map(str::to_owned)
-                        .collect();
-                    let default_remote = remotes
-                        .iter()
-                        .find(|r| r.as_str() == "origin")
-                        .or_else(|| remotes.first())
-                        .cloned();
-                    if let Some(rem) = default_remote {
-                        validated_remote = Some(rem);
-                        validated_branch = Some(current_branch);
-                    }
-                }
-            }
-        }
+    if set_upstream {
+        let branch = match validated_branch {
+            Some(branch) => branch,
+            None => current_branch(sandbox)?,
+        };
+        let remote = match validated_remote {
+            Some(remote) => remote,
+            None => remote_to_publish_to(sandbox, &branch)?,
+        };
+        let commit = git_branch_commit(sandbox, &branch)?.ok_or(CodingError::NothingToPush)?;
+        git_publish_branch(sandbox, &remote, &branch, &commit)?;
+        return Ok(GitTransferResult {
+            operation: "push".to_owned(),
+            // It may be an address.
+            remote: Some(without_credentials(sandbox, remote.as_bytes())),
+            branch: Some(branch),
+            summary: "Pushed successfully".to_owned(),
+            status: git_status(sandbox)?,
+        });
     }
     let mut args: Vec<&str> = vec!["push"];
-    if set_upstream {
-        args.push("-u");
-    }
     if let Some(ref r) = validated_remote {
         args.push(r.as_str());
     }
@@ -1357,7 +1351,7 @@ pub fn git_push(
         DEFAULT_MAX_GIT_OUTPUT_BYTES,
         Duration::from_millis(DEFAULT_GIT_NETWORK_TIMEOUT_MS),
     )?;
-    check_git_success(&output, &label)?;
+    check_push(&output, &label)?;
     let summary = summarize_git_output(&output, "Pushed successfully");
     let status = git_status(sandbox)?;
     Ok(GitTransferResult {
@@ -1367,6 +1361,134 @@ pub fn git_push(
         summary,
         status,
     })
+}
+
+fn current_branch(sandbox: &WorkspaceSandbox) -> Result<String, CodingError> {
+    let head = run_git_bounded(sandbox, &["symbolic-ref", "-q", "HEAD"], 4096)?;
+    String::from_utf8_lossy(&head.stdout)
+        .trim()
+        .strip_prefix("refs/heads/")
+        .filter(|_| head.status.success())
+        .map(str::to_owned)
+        .ok_or(CodingError::NotOnBranch)
+}
+
+/// The remote that the settings of git send pushes of `branch` to.
+fn configured_push_remote(
+    sandbox: &WorkspaceSandbox,
+    branch: &str,
+) -> Result<Option<String>, CodingError> {
+    Ok(
+        match git_setting(sandbox, &format!("branch.{branch}.pushRemote"))? {
+            Some(remote) => Some(remote),
+            None => git_setting(sandbox, "remote.pushDefault")?,
+        },
+    )
+}
+
+/// The remote that `branch` follows a branch of. One that follows a local branch has none.
+fn followed_remote(
+    sandbox: &WorkspaceSandbox,
+    branch: &str,
+) -> Result<Option<String>, CodingError> {
+    let remote = git_setting(sandbox, &format!("branch.{branch}.remote"))?;
+    Ok(remote.filter(|remote| remote != "."))
+}
+
+fn remote_to_publish_to(sandbox: &WorkspaceSandbox, branch: &str) -> Result<String, CodingError> {
+    if let Some(remote) = configured_push_remote(sandbox, branch)? {
+        return Ok(remote);
+    }
+    if let Some(remote) = followed_remote(sandbox, branch)? {
+        return Ok(remote);
+    }
+    let remotes = git_remotes(sandbox)?;
+    match default_remote(&remotes) {
+        Some(remote) => Ok(remote.to_owned()),
+        None if remotes.is_empty() => Err(CodingError::NoRemote),
+        None => Err(CodingError::PushRemoteUnset),
+    }
+}
+
+/// Whether `branch` follows a branch of another remote and is set up to be pushed to `remote`.
+fn keeps_its_upstream(
+    sandbox: &WorkspaceSandbox,
+    branch: &str,
+    remote: &str,
+) -> Result<bool, CodingError> {
+    let to_this_one = configured_push_remote(sandbox, branch)?.is_some_and(|to| to == remote);
+    let from_another = followed_remote(sandbox, branch)?.is_some_and(|from| from != remote);
+    Ok(to_this_one
+        && from_another
+        && git_setting(sandbox, &format!("branch.{branch}.merge"))?.is_some())
+}
+
+/// The last value of `key`, which is the one that counts.
+fn git_setting(sandbox: &WorkspaceSandbox, key: &str) -> Result<Option<String>, CodingError> {
+    let output = run_git_bounded(sandbox, &["config", "--get", key], 4096)?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    check_git_success(&output, "git config")?;
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!value.is_empty()).then_some(value))
+}
+
+fn check_push(output: &BoundedProcessOutput, command: &str) -> Result<(), CodingError> {
+    let refused_as_behind = |line: &str| {
+        line.trim_start().starts_with("! [rejected]")
+            && (line.ends_with("(fetch first)") || line.ends_with("(non-fast-forward)"))
+    };
+    if !output.status.success()
+        && String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(refused_as_behind)
+    {
+        return Err(CodingError::RemoteAhead);
+    }
+    check_git_success(output, command)
+}
+
+/// Pushes `commit`, the tip of `branch` that the user confirmed, to the branch of that name on
+/// `remote`. No setting for where pushes go has a say in this. The branch then follows it, unless it
+/// follows another remote and is set up to be pushed to this one.
+pub fn git_publish_branch(
+    sandbox: &WorkspaceSandbox,
+    remote: &str,
+    branch: &str,
+    commit: &str,
+) -> Result<(), CodingError> {
+    let remote = validate_remote_name(remote)?;
+    let branch = validate_branch_name(branch)?;
+    if git_branch_commit(sandbox, &branch)?.as_deref() != Some(commit) {
+        return Err(CodingError::BranchMoved);
+    }
+    let remote_ref = format!("refs/heads/{branch}");
+    let output = run_git_bounded_with_timeout(
+        sandbox,
+        ["push", &remote, &format!("{commit}:{remote_ref}")],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+        Duration::from_millis(DEFAULT_GIT_NETWORK_TIMEOUT_MS),
+    )?;
+    check_push(&output, "git push")?;
+    if keeps_its_upstream(sandbox, &branch, &remote).unwrap_or(false) {
+        return Ok(());
+    }
+    // The commits are out, so a repository whose settings are locked is no failure.
+    for (key, value) in [("remote", &remote), ("merge", &remote_ref)] {
+        let key = format!("branch.{branch}.{key}");
+        let _ = run_git_bounded(sandbox, &["config", "--replace-all", &key, value], 1024);
+    }
+    Ok(())
+}
+
+/// The commit a local branch points to, or `None` without such a branch.
+pub fn git_branch_commit(
+    sandbox: &WorkspaceSandbox,
+    branch: &str,
+) -> Result<Option<String>, CodingError> {
+    let branch = validate_branch_name(branch)?;
+    resolve_commit(sandbox, &format!("refs/heads/{branch}"))
 }
 
 /// Saves local modifications into a new stash entry (`git stash push`).
@@ -2110,7 +2232,7 @@ pub(crate) fn run_git_with_stdin_timeout(
         status,
         stdout,
         stdout_truncated,
-        stderr,
+        stderr: without_credentials(sandbox, &stderr).into_bytes(),
     })
 }
 
@@ -2172,6 +2294,23 @@ where
 }
 
 fn run_git_bounded_with_timeout_and_env<I, S>(
+    sandbox: &WorkspaceSandbox,
+    args: I,
+    envs: &[(&str, &str)],
+    max_stdout_bytes: usize,
+    timeout: Duration,
+) -> Result<BoundedProcessOutput, CodingError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut output = run_git_unfiltered(sandbox, args, envs, max_stdout_bytes, timeout)?;
+    output.stderr = without_credentials(sandbox, &output.stderr).into_bytes();
+    Ok(output)
+}
+
+/// Leaves the credentials of remotes in what git printed.
+fn run_git_unfiltered<I, S>(
     sandbox: &WorkspaceSandbox,
     args: I,
     envs: &[(&str, &str)],
@@ -2264,6 +2403,24 @@ where
         stdout_truncated,
         stderr,
     })
+}
+
+/// What a program said about this repository, without the credentials of its remotes.
+pub(crate) fn without_credentials(sandbox: &WorkspaceSandbox, said: &[u8]) -> String {
+    let said = String::from_utf8_lossy(said);
+    if said.trim().is_empty() {
+        return String::new();
+    }
+    let configured = run_git_unfiltered(
+        sandbox,
+        ["config", "--list", "-z"],
+        &[],
+        DEFAULT_MAX_GIT_OUTPUT_BYTES,
+        Duration::from_millis(DEFAULT_GIT_TIMEOUT_MS),
+    )
+    .map(|output| output.stdout)
+    .unwrap_or_default();
+    conceal(&said, &String::from_utf8_lossy(&configured))
 }
 
 /// Runs a hook the way git does: with the settings and language of the user, not those that make

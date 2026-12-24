@@ -1,3 +1,4 @@
+mod credentials;
 pub mod diff;
 pub mod git;
 pub mod index;
@@ -23,17 +24,17 @@ pub use git::{
     DEFAULT_MAX_GIT_OUTPUT_BYTES, GitBranchDetail, GitBranchInfo, GitCommitResult, GitConflictSide,
     GitDetailedStatusSnapshot, GitDiffResult, GitLogEntry, GitRemoteBranchInfo, GitStashEntry,
     GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, UncommittedPaths,
-    WorktreeInfo, git_branch_delete, git_checkout_branch, git_commit, git_commit_paths,
-    git_commit_with_options, git_default_remote, git_diff, git_diff_bounded, git_diff_since,
-    git_diff_staged, git_diff_unstaged, git_discard_file, git_fetch, git_ignored_paths,
-    git_list_branch_details, git_list_branches, git_list_remote_branches, git_log, git_merge_abort,
-    git_pull, git_push, git_rebase_continue, git_resolve_conflict, git_revert_hunk,
-    git_show_commit, git_stage_all, git_stage_file, git_stage_hunk, git_stash_apply,
-    git_stash_drop, git_stash_list, git_stash_pop, git_stash_push, git_stash_show, git_status,
-    git_status_detailed, git_uncommitted_paths, git_unstage_all, git_unstage_file,
-    git_unstage_hunk, git_worktree_add, git_worktree_add_under, git_worktree_list,
-    git_worktree_remove, git_worktree_remove_under, parse_git_status_porcelain_v2_z,
-    parse_git_status_porcelain_z_detailed,
+    WorktreeInfo, git_branch_commit, git_branch_delete, git_checkout_branch, git_commit,
+    git_commit_paths, git_commit_with_options, git_default_remote, git_diff, git_diff_bounded,
+    git_diff_since, git_diff_staged, git_diff_unstaged, git_discard_file, git_fetch,
+    git_ignored_paths, git_list_branch_details, git_list_branches, git_list_remote_branches,
+    git_log, git_merge_abort, git_publish_branch, git_pull, git_push, git_rebase_continue,
+    git_resolve_conflict, git_revert_hunk, git_show_commit, git_stage_all, git_stage_file,
+    git_stage_hunk, git_stash_apply, git_stash_drop, git_stash_list, git_stash_pop, git_stash_push,
+    git_stash_show, git_status, git_status_detailed, git_uncommitted_paths, git_unstage_all,
+    git_unstage_file, git_unstage_hunk, git_worktree_add, git_worktree_add_under,
+    git_worktree_list, git_worktree_remove, git_worktree_remove_under,
+    parse_git_status_porcelain_v2_z, parse_git_status_porcelain_z_detailed,
 };
 pub use index::{
     CodeIndexResult, DEFAULT_MAX_INDEX_FILE_BYTES, DEFAULT_MAX_INDEX_RESULTS, IndexCacheStats,
@@ -42,7 +43,7 @@ pub use index::{
 };
 pub use integration::{
     GhCli, MergeKind, MergeOutcome, MergePreflight, MergeRejection, MergeRequest, PullRequest,
-    PullRequestDraft, PullRequestSupport, SessionWorktree, SessionWorktreeBase,
+    PullRequestDraft, PullRequestOutcome, PullRequestSupport, SessionWorktree, SessionWorktreeBase,
     WorktreeUnavailable, WorktreeUnfinished, create_session_worktree, merge_execute,
     merge_preflight, session_worktree_base, suggest_branch_name, unpublished_base_commits,
     worktree_unfinished,
@@ -94,6 +95,20 @@ pub enum CodingError {
     /// printed.
     #[error("仓库的 {hook} 钩子阻止了合入：{output}")]
     HookFailed { hook: String, output: String },
+    #[error("分支有新的提交，请重新确认")]
+    BranchMoved,
+    #[error("远端分支有本地没有的提交，请先拉取")]
+    RemoteAhead,
+    #[error("没有可以推送的远端")]
+    NoRemote,
+    #[error("有多个远端，还没有设定推送到哪一个")]
+    PushRemoteUnset,
+    #[error("当前不在任何分支上")]
+    NotOnBranch,
+    #[error("当前分支还没有提交")]
+    NothingToPush,
+    #[error("没有找到 GitHub CLI（gh）")]
+    GhMissing,
     /// `code` is `None` when `gh` was stopped by the timeout; the request may have reached GitHub.
     #[error("gh command `{command}` failed (exit {code:?}): {stderr}")]
     GhFailed {
@@ -110,6 +125,16 @@ pub enum CodingError {
 }
 
 impl CodingError {
+    /// The end of what git or `gh` said, if one of them failed and said something.
+    pub fn said(&self) -> Option<String> {
+        match self {
+            Self::GitFailed { stderr, .. } | Self::GhFailed { stderr, .. } => {
+                (!stderr.trim().is_empty()).then(|| integration::shortened(stderr))
+            }
+            _ => None,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::Workspace(err) => err.code(),
@@ -122,6 +147,13 @@ impl CodingError {
             Self::MergeRollbackIncomplete { .. } => "coding.merge_rollback_incomplete",
             Self::MergeOvertaken { .. } => "coding.merge_overtaken",
             Self::HookFailed { .. } => "coding.hook_failed",
+            Self::BranchMoved => "coding.branch_moved",
+            Self::RemoteAhead => "coding.remote_ahead",
+            Self::NoRemote => "coding.no_remote",
+            Self::PushRemoteUnset => "coding.push_remote_unset",
+            Self::NotOnBranch => "coding.not_on_branch",
+            Self::NothingToPush => "coding.nothing_to_push",
+            Self::GhMissing => "coding.gh_missing",
             Self::GhFailed { .. } => "coding.gh_failed",
             Self::Lsp(_) => "coding.lsp_error",
             Self::InvalidInput(_) => "agent.invalid_input",
