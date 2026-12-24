@@ -12,7 +12,7 @@ use lilia_plugin_workspace::{WorkspaceResolver, WorkspaceSandbox};
 use mutsuki_agent_bundle::{AgentLoop, ModelGateway, SessionStore, ToolRegistry};
 use mutsuki_agent_contracts::{
     AgentError, AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage,
-    AgentModelGenerateRequest, AgentPermissionMode, AgentRole, AgentRuntimeProfile,
+    AgentModelGenerateRequest, AgentPermissionMode, AgentRole, AgentRuntimeProfile, AgentSession,
     AgentSessionAppendRequest, AgentSessionCreateRequest, AgentSessionGetRequest,
     AgentToolApproval, AgentToolDescriptor, AgentToolExecuteRequest, AgentToolListRequest,
     AgentToolResultMetadata, AgentUsage, CONTEXT_SOURCE_PROVIDER, ContextInjectionPlacement,
@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use crate::HarnessError;
 use crate::context_cache::LiliaContextPrefixOrder;
+use crate::conversation_bridge::now_unix_ms;
 use crate::engine::{
     ConversationModelSettingsRegistry, PromptResolver, ReasoningEffort,
     resolve_conversation_id_for_session,
@@ -664,6 +665,66 @@ struct PendingParentStatus {
     child_run_id: String,
     status: SubAgentRunStatus,
     summary: String,
+    at_ms: i64,
+}
+
+/// `at_ms` is when it happened: the log of the parent gets it later.
+fn event_meta(event_id: String, at_ms: i64) -> AgentEventMeta {
+    AgentEventMeta {
+        timestamp_unix_ms: u64::try_from(at_ms).unwrap_or(0),
+        ..AgentEventMeta::new(event_id, SUBAGENT_PLUGIN_ID)
+    }
+}
+
+const SUBAGENT_MODEL_META: &str = "subagent_model";
+const DEFAULT_ROLE: &str = "worker";
+
+fn session_title(role: &str) -> String {
+    format!("Subagent ({role})")
+}
+
+/// Which model a subagent ran on, by its log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SubagentModel {
+    Recorded {
+        model: String,
+        provider: Option<String>,
+    },
+    /// The one of its conversation.
+    Inherited,
+    /// An older version ran it for a custom agent, which can name a model of its own.
+    #[default]
+    Unknown,
+}
+
+impl SubagentModel {
+    pub(crate) fn of(session: &AgentSession) -> Self {
+        let recorded = session.events.iter().rev().find_map(|envelope| {
+            let AgentEvent::UserMessage { metadata, .. } = &envelope.event else {
+                return None;
+            };
+            let recorded = metadata.as_ref()?.get(SUBAGENT_MODEL_META)?;
+            let text = |key| recorded.get(key)?.as_str().map(str::to_owned);
+            Some(Self::Recorded {
+                model: text("model")?,
+                provider: text("provider"),
+            })
+        });
+        recorded.unwrap_or_else(|| {
+            let has_own_model = |role: &str| {
+                role != DEFAULT_ROLE
+                    && lilia_contracts::harness_subagent_role_prompt(role).is_none()
+            };
+            let role = session
+                .title
+                .as_deref()
+                .and_then(|title| title.strip_prefix("Subagent (")?.strip_suffix(')'));
+            match role {
+                Some(role) if !has_own_model(role) => Self::Inherited,
+                _ => Self::Unknown,
+            }
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -839,7 +900,7 @@ struct SpawnPlan {
     task_specs: Vec<SubagentTaskSpec>,
 }
 
-fn child_session_id(subagent_id: &str) -> String {
+pub(crate) fn child_session_id(subagent_id: &str) -> String {
     format!("{CHILD_SESSION_PREFIX}{subagent_id}")
 }
 
@@ -2069,7 +2130,7 @@ impl SubagentManager {
             .as_deref()
             .map(str::trim)
             .filter(|r| !r.is_empty())
-            .unwrap_or("worker")
+            .unwrap_or(DEFAULT_ROLE)
             .to_owned();
         let custom_agent = self
             .discover_custom_agents(parent_session_id)
@@ -2139,7 +2200,7 @@ impl SubagentManager {
             .create(AgentSessionCreateRequest {
                 session_id: Some(child_session_id.clone()),
                 profile_id: child_profile.profile_id.clone(),
-                title: Some(format!("Subagent ({role})")),
+                title: Some(session_title(&role)),
             })
             .map_err(|err| HarnessError::Agent(err.to_string()))?;
 
@@ -2794,12 +2855,14 @@ impl SubagentManager {
         let mut persisted_events = vec![AgentEventEnvelope {
             session_id: child_session_id.to_owned(),
             sequence: child_seq,
-            meta: AgentEventMeta::new(format!("{turn_id}:{child_seq}"), SUBAGENT_PLUGIN_ID)
+            meta: event_meta(format!("{turn_id}:{child_seq}"), now_unix_ms())
                 .with_turn(turn_id.clone()),
             event: AgentEvent::UserMessage {
                 turn_id: turn_id.clone(),
                 content: child_prompt.to_owned(),
-                metadata: None,
+                metadata: Some(json!({
+                    SUBAGENT_MODEL_META: { "model": model_name, "provider": provider_hint },
+                })),
             },
         }];
         let mut persisted_messages: Vec<AgentMessage> = prior_messages.to_vec();
@@ -2944,7 +3007,7 @@ impl SubagentManager {
             persisted_events.push(AgentEventEnvelope {
                 session_id: child_session_id.to_owned(),
                 sequence: child_seq,
-                meta: AgentEventMeta::new(format!("{turn_id}:{child_seq}"), SUBAGENT_PLUGIN_ID)
+                meta: event_meta(format!("{turn_id}:{child_seq}"), now_unix_ms())
                     .with_turn(turn_id.clone()),
                 event: AgentEvent::Usage {
                     turn_id: turn_id.clone(),
@@ -3005,7 +3068,7 @@ impl SubagentManager {
                 persisted_events.push(AgentEventEnvelope {
                     session_id: child_session_id.to_owned(),
                     sequence: child_seq,
-                    meta: AgentEventMeta::new(format!("{turn_id}:{child_seq}"), SUBAGENT_PLUGIN_ID)
+                    meta: event_meta(format!("{turn_id}:{child_seq}"), now_unix_ms())
                         .with_turn(turn_id.clone()),
                     event: AgentEvent::FinalResponse {
                         turn_id: turn_id.clone(),
@@ -3043,7 +3106,7 @@ impl SubagentManager {
                 persisted_events.push(AgentEventEnvelope {
                     session_id: child_session_id.to_owned(),
                     sequence: child_seq,
-                    meta: AgentEventMeta::new(format!("{turn_id}:{child_seq}"), SUBAGENT_PLUGIN_ID)
+                    meta: event_meta(format!("{turn_id}:{child_seq}"), now_unix_ms())
                         .with_turn(turn_id.clone()),
                     event: AgentEvent::ToolCallStarted {
                         turn_id: turn_id.clone(),
@@ -3448,7 +3511,7 @@ impl SubagentManager {
                 persisted_events.push(AgentEventEnvelope {
                     session_id: child_session_id.to_owned(),
                     sequence: child_seq,
-                    meta: AgentEventMeta::new(format!("{turn_id}:{child_seq}"), SUBAGENT_PLUGIN_ID)
+                    meta: event_meta(format!("{turn_id}:{child_seq}"), now_unix_ms())
                         .with_turn(turn_id.clone()),
                     event: AgentEvent::ToolCallCompleted {
                         turn_id: turn_id.clone(),
@@ -3575,6 +3638,7 @@ impl SubagentManager {
             child_run_id: child_run_id.to_owned(),
             status,
             summary: summary.to_owned(),
+            at_ms: now_unix_ms(),
         };
         let Ok(mut statuses) = self.parent_statuses.lock() else {
             return;
@@ -3625,8 +3689,8 @@ impl SubagentManager {
         for item in statuses {
             next_seq = next_seq.saturating_add(1);
             let turn_id = item.parent_turn_id.unwrap_or_else(|| fallback_turn.clone());
-            let mut meta = AgentEventMeta::new(format!("subagent-{next_seq}"), SUBAGENT_PLUGIN_ID)
-                .with_turn(turn_id.clone());
+            let mut meta =
+                event_meta(format!("subagent-{next_seq}"), item.at_ms).with_turn(turn_id.clone());
             if let Some(parent_ev) = item.parent_event_id {
                 meta.parent_event_id = Some(parent_ev);
             }

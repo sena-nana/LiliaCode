@@ -108,6 +108,11 @@ pub const TASKS_SEARCH: &str = "lilia.tasks.search";
 pub const TASKS_PRIORITY_FILTER: &str = "lilia.tasks.filter.priority";
 pub const TASKS_TAG_FILTER: &str = "lilia.tasks.filter.tag";
 pub const TASKS_MILESTONE_FILTER: &str = "lilia.tasks.filter.milestone";
+pub const TAG_SEARCH: &str = "lilia.tasks.filter.tag.search";
+pub const OVERVIEW_TAB: &str = "lilia.tasks.tab.overview";
+pub const OVERVIEW_RETRY: &str = "lilia.overview.retry";
+pub const OVERVIEW_USAGE_RANGE: &str = "lilia.overview.usage.range";
+pub const OVERVIEW_USAGE_RETRY: &str = "lilia.overview.usage.retry";
 pub const TASKS_TAB: &str = "lilia.tasks.tab.tasks";
 pub const MILESTONES_TAB: &str = "lilia.tasks.tab.milestones";
 pub const TASKS_RETRY: &str = "lilia.tasks.retry";
@@ -1088,6 +1093,10 @@ pub fn turn_result_changes_target_id(turn_id: &str) -> String {
     format!("{TURN_RESULT_CHANGES_PREFIX}{turn_id}")
 }
 
+pub fn turn_result_task_target_id(turn_id: &str) -> String {
+    format!("lilia.turn-result.task.{turn_id}")
+}
+
 pub fn turn_result_undo_target_id(turn_id: &str) -> String {
     format!("{TURN_RESULT_UNDO_PREFIX}{turn_id}")
 }
@@ -1235,6 +1244,27 @@ pub fn task_milestone_choice_target_id(id: &str) -> String {
 
 pub fn tasks_milestone_filter_choice_target_id(id: &str) -> String {
     format!("lilia.tasks.filter.milestone.choice.{id}")
+}
+
+pub fn tasks_tag_filter_choice_target_id(tag: &str) -> String {
+    format!("lilia.tasks.filter.tag.choice.{tag}")
+}
+
+/// `kind` tells conversations, tasks and milestones apart.
+pub fn overview_attention_target_id(kind: &str, id: &str) -> String {
+    format!("lilia.overview.attention.{kind}.{id}")
+}
+
+pub fn overview_count_target_id(status: lilia_contracts::ProductTaskStatus) -> String {
+    format!("lilia.overview.count.{status:?}")
+}
+
+pub fn overview_milestone_target_id(id: &str) -> String {
+    format!("lilia.overview.milestone.{id}")
+}
+
+pub fn overview_usage_target_id(conversation_id: &str) -> String {
+    format!("lilia.overview.usage.{conversation_id}")
 }
 
 pub fn milestone_row_target_id(id: &str) -> String {

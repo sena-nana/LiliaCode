@@ -2257,6 +2257,12 @@ impl ApplicationState for LiliaDesktopApp {
         context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
         self.resolve_file_dialog(event, context);
+        if let WindowEvent::FocusChanged { id, focused } = event {
+            self.note_window_focus(*id, *focused);
+            if *focused {
+                context.dispatch(ProjectPageMsg::WindowFocused.into());
+            }
+        }
         if let WindowEvent::FocusChanged {
             id: win_id,
             focused,
@@ -2812,6 +2818,7 @@ impl LiliaDesktopApp {
         if may_touch_open_files {
             self.sync_unsaved_files();
         }
+        self.see_failure_on_screen(window_id, cx, context)?;
         self.sync_browser_poll_schedule(window_id);
         self.sync_window_toast(window_id, cx)?;
         self.sync_dock_targets(window_id, cx);
@@ -3128,13 +3135,7 @@ pub(crate) fn split_toast_copy(tone: ToastTone, message: &str) -> (String, Optio
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
             if is_dot_code && !detail.is_empty() {
-                let title = if code.starts_with("agent.adapter.") {
-                    "模型请求失败"
-                } else if code.starts_with("agent.credential.") {
-                    "凭据配置错误"
-                } else {
-                    "执行失败"
-                };
+                let title = crate::store::failure_kind_label(code).unwrap_or("执行失败");
                 return (String::from(title), Some(detail.to_owned()));
             }
         }

@@ -578,6 +578,10 @@ impl ProductRepository for SqliteProductStore {
         SqliteProductStore::touch_conversation(self, id, at_ms)
     }
 
+    fn set_failure_seen(&self, id: &ConversationId, seen: bool) -> ProductResult<bool> {
+        SqliteProductStore::set_failure_seen(self, id, seen)
+    }
+
     fn delete_conversation(&self, id: &ConversationId) -> ProductResult<()> {
         SqliteProductStore::delete_conversation(self, id)
     }

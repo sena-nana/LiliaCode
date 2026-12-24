@@ -1221,10 +1221,11 @@ impl<'a> LiliaConversationBridge<'a> {
         run: impl FnOnce() -> Result<AgentRunResult, HarnessError>,
     ) -> Result<AgentRunResult, HarnessError> {
         self.clear_interruption(conversation_id);
+        let _ = self.product_store.set_failure_seen(conversation_id, false);
         let _ = self
             .product_store
             .touch_conversation(conversation_id, now_unix_ms());
-        let active = self.engine.run_states().start(conversation_id);
+        let active = self.engine.run_states().start(conversation_id, resuming);
         let result = run();
         let logged = result
             .is_err()
@@ -1234,11 +1235,15 @@ impl<'a> LiliaConversationBridge<'a> {
         let _ = self
             .product_store
             .touch_conversation(conversation_id, now_unix_ms());
-        active.finish(match logged {
+        let state = match logged {
             Some(ConversationRunState::WaitingUser) => ConversationRunState::WaitingUser,
             Some(state) if resuming && state != ConversationRunState::Running => state,
             _ => ConversationRunState::after_run(&result),
-        });
+        };
+        if state == ConversationRunState::Failed {
+            let _ = self.product_store.set_failure_seen(conversation_id, false);
+        }
+        active.finish(state);
         result
     }
 
@@ -4027,7 +4032,7 @@ fn summarize_prompt_title(prompt: &str) -> Option<String> {
     }
 }
 
-fn now_unix_ms() -> i64 {
+pub(crate) fn now_unix_ms() -> i64 {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

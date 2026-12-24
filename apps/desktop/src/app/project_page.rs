@@ -1,6 +1,7 @@
 //! The tasks and milestones of the projects: loading, live updates and the user's changes.
 
 mod milestones;
+mod overview;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,10 +31,10 @@ use crate::messages::{
     TaskChangeResult, TasksLoaded,
 };
 use crate::store::{
-    ComposerStoreStoreFields, ConversationStoreStoreFields, MilestoneField, NewTaskDraft,
+    Answer, ComposerStoreStoreFields, ConversationStoreStoreFields, MilestoneField, NewTaskDraft,
     NewTaskDraftStoreFields, ProjectPageStoreStoreFields, ProjectPageView, ShellStoreStoreFields,
     TaskField, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, archive_message,
-    delete_message, edit_draft, task_untracked,
+    delete_message, edit_draft, show_project_view, task_untracked,
 };
 
 const GONE: &str = "任务已不存在";
@@ -60,6 +61,7 @@ pub(super) struct ProjectPage {
     /// Changes of each window whose results are not shown yet.
     running: HashMap<WindowId, usize>,
     closing: HashMap<WindowId, (Closing, Instant)>,
+    looks: overview::Looks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,7 +466,8 @@ impl LiliaDesktopApp {
             }
             ProjectPageMsg::Reload => self.load_tasks(window_id, cx, context)?,
             ProjectPageMsg::Loaded(loaded) => {
-                self.show_loaded_tasks(window_id, cx, store, *loaded)?
+                self.show_loaded_tasks(window_id, cx, store, *loaded)?;
+                self.refresh_overview(window_id, cx, context, store)?;
             }
             ProjectPageMsg::LoadFailed => {
                 let project = page.project_id().get_untracked();
@@ -531,8 +534,13 @@ impl LiliaDesktopApp {
             ProjectPageMsg::Opened(task_id) => {
                 self.see_ready(window_id, cx, context, store, &task_id)?
             }
-            ProjectPageMsg::OpenReady(task_id) => {
+            ProjectPageMsg::OpenTask(task_id) => {
                 let Some(task) = task_untracked(store, &task_id) else {
+                    // Before the tasks were read, it is only unknown.
+                    if page.loaded().get_untracked() {
+                        self.show_toast(store, "error", GONE);
+                        cx.flush_reactive()?;
+                    }
                     return Ok(());
                 };
                 let project = task.project_id.as_str().to_owned();
@@ -710,6 +718,30 @@ impl LiliaDesktopApp {
                     self.change_task(window_id, cx, context, task, change, None)?;
                 }
             }
+            ProjectPageMsg::OpenStatus(status) => {
+                clear_filters(store);
+                page.selected().set(String::new());
+                page.list_start().set(Some(status));
+                show_project_view(store, ProjectPageView::Tasks);
+            }
+            ProjectPageMsg::RefreshOverview => {
+                self.refresh_overview(window_id, cx, context, store)?
+            }
+            ProjectPageMsg::OverviewRead(answer) => page
+                .overview()
+                .update(|shown| Answer::replace(shown, *answer)),
+            ProjectPageMsg::SetUsageRange(range) => {
+                page.usage_range().set(range);
+                self.read_usage(window_id, cx, context, store)?;
+            }
+            ProjectPageMsg::UsageRead(answer) => {
+                page.usage().update(|shown| Answer::replace(shown, *answer))
+            }
+            ProjectPageMsg::WindowFocused => {}
+            ProjectPageMsg::FailureSeen => {
+                self.tell_other_windows(window_id, || ProjectPageMsg::RefreshOverview.into());
+                self.refresh_overview(window_id, cx, context, store)?;
+            }
             ProjectPageMsg::Refused(message) => self.show_toast(store, "error", message),
         }
         cx.flush_reactive()?;
@@ -726,18 +758,17 @@ impl LiliaDesktopApp {
         let page = store.project_page();
         let another = page.project_id().get_untracked() != project_id;
         if another {
-            page.search().set(String::new());
-            page.priority_filter().set(None);
-            page.tag_filter().set(None);
-            page.milestone_filter().set(None);
+            clear_filters(store);
             page.selected_milestone().set(String::new());
             page.new_task().tags().set(Vec::new());
         }
         if another || selected.is_some() {
-            page.view().set(ProjectPageView::Tasks);
-            page.selected().set(selected.unwrap_or_default());
+            page.selected().set(selected.clone().unwrap_or_default());
         }
         page.project_id().set(project_id);
+        if selected.is_some() {
+            show_project_view(store, ProjectPageView::Tasks);
+        }
         store.shell().active_tab().set(WorkbenchTab::Tasks);
         self.persist_workspace_layout_prefs(window_id);
     }
@@ -1029,6 +1060,7 @@ impl LiliaDesktopApp {
         let page = &mut self.project_page;
         page.running.remove(&window_id);
         page.closing.remove(&window_id);
+        page.looks.forget(window_id);
         page.saving.retain(|(window, ..), _| *window != window_id);
         page.saving_milestones
             .retain(|(window, ..), _| *window != window_id);
@@ -1286,6 +1318,14 @@ impl LiliaDesktopApp {
             }
         })
     }
+}
+
+fn clear_filters(store: Store<WorkbenchStore>) {
+    let page = store.project_page();
+    page.search().set(String::new());
+    page.priority_filter().set(None);
+    page.tag_filter().set(None);
+    page.milestone_filter().set(None);
 }
 
 fn waits_for_others(store: Store<WorkbenchStore>, id: &str) -> bool {

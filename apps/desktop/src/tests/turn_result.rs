@@ -16,14 +16,15 @@ use serde_json::json;
 
 use super::support::{Reply, ScriptedAdapter, text, tool_call, writer};
 use crate::app::LiliaDesktopApp;
-use crate::messages::{ConversationMsg, DesktopMessage};
+use crate::messages::{ConversationMsg, DesktopMessage, ProjectPageMsg};
 use crate::store::{
-    ComposerStoreStoreFields, ConversationStoreStoreFields, ResultState, ShellStoreStoreFields,
-    TurnResult, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    ComposerStoreStoreFields, ConversationStoreStoreFields, ProjectPageStoreStoreFields,
+    ResultState, ShellStoreStoreFields, TurnResult, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab,
 };
 use crate::target_ids::{
-    CHECKPOINT_RESTORE_CONFIRM, turn_result_changes_target_id, turn_result_target_id,
-    turn_result_undo_target_id,
+    CHECKPOINT_RESTORE_CONFIRM, TASK_DETAIL, turn_result_changes_target_id, turn_result_target_id,
+    turn_result_task_target_id, turn_result_undo_target_id,
 };
 
 struct Desk {
@@ -197,6 +198,40 @@ fn the_card_closes_turns_that_did_something_and_survives_later_edits_and_a_resta
 }
 
 #[test]
+fn the_card_leads_to_the_task_of_the_conversation() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let adapter = ScriptedAdapter::new(vec![text("完成")]);
+    let mut desk = Desk::open(home.path(), root, &adapter);
+    let conversation = desk.new_conversation(root);
+    desk.turn(&adapter, "写一个", vec![write_call("a.txt", "one\n")]);
+    let turn = desk.results().pop().expect("a result").turn_id;
+    let button = turn_result_task_target_id(&turn);
+    assert!(desk.mounted(&button).is_none());
+
+    desk.send(ProjectPageMsg::TaskFromConversation(conversation.clone()));
+    let task = desk
+        .store()
+        .project_page()
+        .conversation_tasks()
+        .get_untracked()[&conversation]
+        .clone();
+    desk.show(&conversation);
+    assert!(
+        desk.mounted(&turn_result_changes_target_id(&turn))
+            .is_some()
+    );
+    desk.press(&button);
+
+    let shell = desk.store().shell();
+    assert_eq!(shell.active_tab().get_untracked(), WorkbenchTab::Tasks);
+    let page = desk.store().project_page();
+    assert_eq!(page.selected().get_untracked(), task);
+    assert!(desk.mounted(TASK_DETAIL).is_some());
+}
+
+#[test]
 fn the_card_opens_the_changes_and_undoes_the_turn_after_confirmation() {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -292,13 +327,15 @@ fn the_card_fits_wide_and_narrow_windows_in_both_themes() {
     let root = workspace.path();
     let adapter = ScriptedAdapter::new(vec![text("完成")]);
     let mut desk = Desk::open(home.path(), root, &adapter);
-    desk.new_conversation(root);
+    let conversation = desk.new_conversation(root);
     desk.turn(
         &adapter,
         "把界面和代理对任务的修改收到同一个入口，过期的修改要拒绝。",
         vec![write_call("product.rs", "one\n")],
     );
     let turn_id = desk.results().pop().expect("a result").turn_id;
+    desk.send(ProjectPageMsg::TaskFromConversation(conversation.clone()));
+    desk.show(&conversation);
     let passed = TurnSummary {
         incomplete: false,
         turn_id: turn_id.clone(),

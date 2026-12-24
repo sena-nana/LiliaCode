@@ -17,7 +17,7 @@ use nana_ui::theme::RadiusTier;
 use nana_ui_core::FlexWrap;
 
 use super::date_field::date_label;
-use super::list::{ROW_INSET_PX, group_heading, load_failed, scrolled_groups};
+use super::list::{ROW_INSET_PX, group_heading, scrolled_groups, tasks_failed};
 use super::parts::row;
 use super::{flag_glyph, send};
 use crate::messages::MilestoneMsg;
@@ -66,6 +66,7 @@ pub(super) fn build_milestones(store: Store<WorkbenchStore>) -> impl IntoView {
     dynamic(state, move |state| match state {
         (false, ..) => scrolled_groups(
             "里程碑列表",
+            None,
             each(
                 statuses,
                 |status| milestone_status_label(*status),
@@ -81,7 +82,7 @@ pub(super) fn build_milestones(store: Store<WorkbenchStore>) -> impl IntoView {
             )),
         )
         .into_any(),
-        (_, true, _) => load_failed("里程碑没有读取成功").into_any(),
+        (_, true, _) => tasks_failed("里程碑没有读取成功").into_any(),
         (_, _, false) => ().into_any(),
         _ => widget(centered_empty_slot())
             .children(
@@ -289,7 +290,7 @@ fn muted() -> Text {
     Text::new("").nowrap(true).color(SemanticColorRole::Muted)
 }
 
-fn fixed(width: f32, justify: JustifySpec, text: String) -> impl IntoView {
+pub(super) fn fixed(width: f32, justify: JustifySpec, text: String) -> impl IntoView {
     widget(
         Stack::row(0.0)
             .justify(justify)
@@ -327,7 +328,7 @@ pub(super) fn marks(shown: &MilestoneOverview) -> Vec<Mark> {
     marks
 }
 
-fn overdue_mark(shown: &MilestoneOverview) -> Vec<Mark> {
+pub(super) fn overdue_mark(shown: &MilestoneOverview) -> Vec<Mark> {
     let days = shown
         .overdue_days
         .filter(|_| accepts_tasks(&shown.milestone));
@@ -392,7 +393,7 @@ pub(super) fn build_marks(
 }
 
 /// The row for a screen reader.
-fn spoken(shown: &MilestoneOverview, today: LocalDate) -> String {
+pub(super) fn spoken(shown: &MilestoneOverview, today: LocalDate) -> String {
     let mut parts = vec![shown.milestone.title.clone()];
     parts.extend(marks(shown).into_iter().map(|(label, _)| label));
     parts.extend(shown.can_complete.then(|| COMPLETABLE.to_owned()));

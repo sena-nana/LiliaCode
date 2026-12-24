@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use lilia_contracts::{MilestoneId, ProductMilestone, ProductRevision, ProductTask, TaskId};
+use lilia_contracts::{
+    MilestoneId, ProductMilestone, ProductRevision, ProductTask, ProductTaskStatus, TaskId,
+};
 use lilia_harness::{
     BrowserScope, ConversationChanges, DiscoveredProviderModel, ProviderConnectionTestResult,
+    UsageRange,
 };
 use lilia_product::{MilestoneChange, TaskChange};
 use nana_ui::runtime::{ActionId, StableNodeId};
@@ -11,7 +14,8 @@ use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
 
 use crate::store::{
-    ChangeView, MilestoneField, ReviewComment, SettingsSection, TaskField, WorkbenchTab,
+    ChangeView, MilestoneField, OverviewAnswer, ReviewComment, SettingsSection, TaskField,
+    UsageAnswer, WorkbenchTab,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1554,8 +1558,17 @@ pub enum ProjectPageMsg {
     Milestone(MilestoneMsg),
     /// The detail of the task came into view.
     Opened(String),
-    /// Shows a task that the user was told about.
-    OpenReady(String),
+    /// Shows the task in its project.
+    OpenTask(String),
+    /// Shows the tasks of the project from this status on.
+    OpenStatus(ProductTaskStatus),
+    RefreshOverview,
+    OverviewRead(Box<OverviewAnswer>),
+    SetUsageRange(UsageRange),
+    UsageRead(Box<UsageAnswer>),
+    /// The user turned to the window.
+    WindowFocused,
+    FailureSeen,
     /// The user left the field or pressed Enter in it.
     Save {
         task_id: String,

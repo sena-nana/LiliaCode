@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_storage::{
@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::HarnessError;
+use crate::session_digest::SessionDigest;
 
 const AGENT_DIR_NAME: &str = "agent";
 const SESSIONS_DB_FILE: &str = "sessions.sqlite3";
@@ -33,6 +34,7 @@ pub struct SqliteSessionPersistence {
     path: PathBuf,
     conn: Mutex<Connection>,
     observed_versions: Mutex<HashMap<String, ObservedSessionVersion>>,
+    digests: Mutex<HashMap<String, (i64, Arc<SessionDigest>)>>,
     /// Set when the database is writable. Declared last: the home is released after the file is
     /// closed.
     _writer: Option<HomeWriter>,
@@ -81,6 +83,7 @@ impl SqliteSessionPersistence {
             path,
             conn: Mutex::new(conn),
             observed_versions: Mutex::new(HashMap::new()),
+            digests: Mutex::default(),
             _writer: writer,
         }
     }
@@ -194,6 +197,34 @@ impl SqliteSessionPersistence {
         Ok(Some(session))
     }
 
+    /// What is counted from a session, `None` if it is not stored. Only a session that got events
+    /// since the last call is read again.
+    pub(crate) fn digest(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<Arc<SessionDigest>>, HarnessError> {
+        let known = lock(&self.digests).get(session_id).cloned();
+        // The payload is only touched when it is needed: it can be megabytes.
+        let row: Option<(i64, Option<String>)> = lock(&self.conn)
+            .query_row(
+                "SELECT next_event_sequence,
+                        CASE WHEN next_event_sequence IS ?2 THEN NULL ELSE payload_json END
+                 FROM agent_sessions WHERE session_id = ?1",
+                params![session_id, known.as_ref().map(|(sequence, _)| sequence)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+        let (sequence, payload) = match row {
+            None => return Ok(None),
+            Some((_, None)) => return Ok(known.map(|(_, digest)| digest)),
+            Some((sequence, Some(payload))) => (sequence, payload),
+        };
+        let digest = Arc::new(SessionDigest::of(&serde_json::from_str(&payload)?));
+        lock(&self.digests).insert(session_id.to_owned(), (sequence, Arc::clone(&digest)));
+        Ok(Some(digest))
+    }
+
     /// Returns `true` when SQLite has a newer version of `session` written by another process.
     pub fn is_session_stale(&self, session: &AgentSession) -> Result<bool, HarnessError> {
         let conn = self
@@ -223,6 +254,12 @@ impl SqliteSessionPersistence {
             .and_then(|guard| guard.get(&session.session_id).copied());
         Ok(observed.is_some_and(|obs| db_updated_at > obs.updated_at))
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Fails when the session database of the home `writer` owns was written by a newer LiliaCode,

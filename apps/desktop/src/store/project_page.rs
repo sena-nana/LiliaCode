@@ -3,14 +3,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use lilia_contracts::{
     ProductMilestone, ProductTask, ProductTaskPriority, ProductTaskStatus, TaskId,
 };
+use lilia_harness::UsageRange;
 use lilia_product::{TaskChange, TaskPatch, allowed_statuses, readiness, waiting_tasks};
 use nana_ui::runtime::view::{Store, StorePath, untrack};
 
-use super::{MilestoneDraft, NewMilestoneDraft, WorkbenchStore, WorkbenchStoreStoreFields};
+use super::{
+    MilestoneDraft, NewMilestoneDraft, OverviewAnswer, UsageAnswer, WorkbenchStore,
+    WorkbenchStoreStoreFields,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProjectPageView {
     #[default]
+    Overview,
     Tasks,
     Milestones,
 }
@@ -19,7 +24,11 @@ pub enum ProjectPageView {
 #[derive(Clone, Debug, Default, PartialEq, Store)]
 pub struct ProjectPageStore {
     pub project_id: String,
-    pub view: ProjectPageView,
+    /// The tab last used in each project.
+    pub views: BTreeMap<String, ProjectPageView>,
+    pub overview: Option<OverviewAnswer>,
+    pub usage_range: UsageRange,
+    pub usage: Option<UsageAnswer>,
     pub loaded: bool,
     pub tasks: Vec<ProductTask>,
     /// Those of a project in their order.
@@ -37,6 +46,8 @@ pub struct ProjectPageStore {
     pub tag_filter: Option<String>,
     pub milestone_filter: Option<String>,
     pub selected: String,
+    /// The status the task list opens at.
+    pub list_start: Option<ProductTaskStatus>,
     pub drafts: BTreeMap<String, TaskDraft>,
     pub selected_milestone: String,
     pub milestone_drafts: BTreeMap<String, MilestoneDraft>,
@@ -608,6 +619,58 @@ pub fn archive_message(task: &ProductTask, tasks: &[ProductTask]) -> Option<Stri
 fn find_task(store: Store<WorkbenchStore>, id: &str) -> Option<ProductTask> {
     let tasks = store.project_page().tasks();
     tasks.with(|tasks| tasks.iter().find(|task| task.id.as_str() == id).cloned())
+}
+
+pub fn project_view(store: Store<WorkbenchStore>) -> ProjectPageView {
+    let page = store.project_page();
+    let project = page.project_id().get();
+    page.views()
+        .with(|views| views.get(&project).copied().unwrap_or_default())
+}
+
+pub fn show_project_view(store: Store<WorkbenchStore>, view: ProjectPageView) {
+    let page = store.project_page();
+    let project = page.project_id().get_untracked();
+    page.views().update(|views| {
+        views.insert(project, view);
+    });
+}
+
+/// A tag to choose, or none.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TagChoice {
+    pub tag: Option<String>,
+    /// It is what holds now.
+    pub chosen: bool,
+}
+
+/// The tags that contain `search`. Without a search all tasks lead them.
+pub fn tag_choices(tags: Vec<String>, chosen: Option<&str>, search: &str) -> Vec<TagChoice> {
+    let search = search.trim().to_lowercase();
+    let all = search.is_empty().then_some(None);
+    let found = tags
+        .into_iter()
+        .filter(|tag| tag.to_lowercase().contains(&search))
+        .map(Some);
+    all.into_iter()
+        .chain(found)
+        .map(|tag| TagChoice {
+            chosen: tag.as_deref() == chosen,
+            tag,
+        })
+        .collect()
+}
+
+/// The task the conversation belongs to.
+pub fn task_of_conversation(
+    store: Store<WorkbenchStore>,
+    conversation_id: &str,
+) -> Option<ProductTask> {
+    let page = store.project_page();
+    let id = page
+        .conversation_tasks()
+        .with(|links| links.get(conversation_id).cloned())?;
+    find_task(store, &id)
 }
 
 pub fn task_untracked(store: Store<WorkbenchStore>, id: &str) -> Option<ProductTask> {

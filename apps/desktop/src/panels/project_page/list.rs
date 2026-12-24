@@ -5,13 +5,14 @@ use lilia_product::readiness;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    Computed, El, IntoView, Store, StorePath, button, callout, computed, dynamic, each,
-    empty_state, search_input, signal, status_badge, when, widget,
+    Computed, El, EntityRef, IntoView, NodeRef, Store, StorePath, button, callout, computed,
+    dynamic, each, empty_state, entity_ref, node_ref, on_mount, search_input, signal, status_badge,
+    when, widget,
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec,
-    ListItem, MenuItemMark, OverflowSpec, PopoverAlignment, PopoverPlacement, ScrollAxes,
-    ScrollView, SemanticColorRole, Stack, StatusTone, Text,
+    ListItem, MenuItemMark, OverflowSpec, PopoverAlignment, PopoverPlacement, ScrollAnchor,
+    ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone, Text,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, TypeRole};
 
@@ -20,9 +21,10 @@ use super::{attention_of, conversations_of, relative_time, send, status_glyph};
 use crate::messages::ProjectPageMsg;
 use crate::panels::{centered_empty_slot, truncating_text};
 use crate::store::{
-    ConversationAttention, MilestoneChoice, PRIORITIES, ProjectPageStoreStoreFields,
+    ConversationAttention, MilestoneChoice, PRIORITIES, ProjectPageStoreStoreFields, TagChoice,
     WorkbenchStore, WorkbenchStoreStoreFields, checked_criteria, deleted_with_edits, is_open,
-    milestone_choices, priority_label, shortened, status_label, tags_of, waits_for_user,
+    milestone_choices, priority_label, shortened, status_label, tag_choices, tags_of,
+    waits_for_user,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -149,7 +151,7 @@ pub(super) fn build_list(store: Store<WorkbenchStore>) -> impl IntoView {
     let content = dynamic(state, move |state| match state {
         ListState::Tasks => build_rows(store, groups).into_any(),
         ListState::Loading => ().into_any(),
-        ListState::Failed => load_failed("任务没有读取成功").into_any(),
+        ListState::Failed => tasks_failed("任务没有读取成功").into_any(),
         ListState::Empty => widget(centered_empty_slot())
             .children((
                 build_damaged_note(store),
@@ -167,15 +169,23 @@ pub(super) fn build_list(store: Store<WorkbenchStore>) -> impl IntoView {
     (build_filters(store), content)
 }
 
-pub(super) fn load_failed(title: &'static str) -> impl IntoView {
+pub(super) fn tasks_failed(title: &'static str) -> impl IntoView {
+    load_failed(title, target_ids::TASKS_RETRY, || ProjectPageMsg::Reload)
+}
+
+pub(super) fn load_failed(
+    title: &'static str,
+    retry: &'static str,
+    message: fn() -> ProjectPageMsg,
+) -> impl IntoView {
     widget(centered_empty_slot()).children(
         empty_state(title).action(bind_target(
             button("重试")
                 .kind(ButtonKind::Subtle)
-                .on_cx(|_, _: &Activate, cx| {
-                    send(cx, ProjectPageMsg::Reload);
+                .on_cx(move |_, _: &Activate, cx| {
+                    send(cx, message());
                 }),
-            target_ids::TASKS_RETRY,
+            retry,
         )),
     )
 }
@@ -189,7 +199,7 @@ enum ListState {
     Tasks,
 }
 
-fn build_damaged_note(store: Store<WorkbenchStore>) -> impl IntoView {
+pub(super) fn build_damaged_note(store: Store<WorkbenchStore>) -> impl IntoView {
     let page = store.project_page();
     let count = move || {
         let project = page.project_id().get();
@@ -210,32 +220,41 @@ fn build_damaged_note(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 fn build_rows(store: Store<WorkbenchStore>, groups: Computed<Vec<Group>>) -> impl IntoView {
+    let page = store.project_page();
+    let scroll = entity_ref::<ScrollView>();
+    let start = page.list_start().get_untracked().map(Group::Status);
+    let heading = node_ref();
+    on_mount(move |cx| {
+        if let (Some(scroll), Some(row)) = (scroll.get(), heading.get_untracked()) {
+            let viewport_y = 0.0;
+            let _ = cx.restore_scroll_anchor(scroll, ScrollAnchor { row, viewport_y });
+        }
+        if start.is_some() {
+            page.list_start().set(None);
+        }
+    });
     scrolled_groups(
         "任务列表",
+        Some(scroll),
         (
             build_damaged_note(store),
             each(
                 groups,
                 |group| *group,
-                move |group| build_group(store, group),
+                move |group| build_group(store, group, (start == Some(group)).then_some(heading)),
             ),
         ),
     )
 }
 
-pub(super) fn scrolled_groups(label: &'static str, groups: impl IntoView) -> impl IntoView {
-    widget(
-        ScrollView::new(ScrollAxes::Vertical)
-            .label(label)
-            .with_layout(|layout| {
-                layout.width = Some(LengthSpec::Fill);
-                layout.min_width = Some(LengthSpec::Px(0.0));
-                layout.min_height = Some(LengthSpec::Px(0.0));
-                layout.flex_grow = Some(1.0);
-                layout.flex_shrink = Some(1.0);
-            }),
-    )
-    .children(
+pub(super) fn scrolled_groups(
+    label: &'static str,
+    scroll: Option<EntityRef<ScrollView>>,
+    groups: impl IntoView,
+) -> impl IntoView {
+    scrolled(
+        label,
+        scroll,
         widget(
             Stack::column(10.0)
                 .width(LengthSpec::Fill)
@@ -248,6 +267,30 @@ pub(super) fn scrolled_groups(label: &'static str, groups: impl IntoView) -> imp
         )
         .children(groups),
     )
+}
+
+/// The part of the page below the tabs, which scrolls.
+pub(super) fn scrolled(
+    label: &'static str,
+    scroll: Option<EntityRef<ScrollView>>,
+    content: impl IntoView,
+) -> impl IntoView {
+    let view = widget(
+        ScrollView::new(ScrollAxes::Vertical)
+            .label(label)
+            .with_layout(|layout| {
+                layout.width = Some(LengthSpec::Fill);
+                layout.min_width = Some(LengthSpec::Px(0.0));
+                layout.min_height = Some(LengthSpec::Px(0.0));
+                layout.flex_grow = Some(1.0);
+                layout.flex_shrink = Some(1.0);
+            }),
+    );
+    match scroll {
+        Some(scroll) => view.entity_ref(scroll),
+        None => view,
+    }
+    .children(content)
 }
 
 fn filter_menu(name: &'static str, label: String) -> ActionMenu {
@@ -327,6 +370,43 @@ fn build_milestone_filter(store: Store<WorkbenchStore>) -> impl IntoView {
     })
 }
 
+fn build_tag_filter(store: Store<WorkbenchStore>) -> impl IntoView {
+    let page = store.project_page();
+    let has_any = move || page.tag_filter().get().is_some() || !project_tags(store).is_empty();
+    let label = move || match page.tag_filter().get() {
+        Some(tag) => format!("标签：{}", shortened(&tag)),
+        None => String::from("标签"),
+    };
+    when(has_any, move || {
+        let popover = picker_popover(PopoverAlignment::Start).trigger_picker(
+            None,
+            "标签",
+            ButtonKind::Subtle,
+        );
+        build_picker(
+            widget(popover).bind(move |popover| {
+                let label = label();
+                popover.accessible_name = format!("按标签筛选：{label}").into();
+                popover.trigger = label.into();
+            }),
+            target_ids::TASKS_TAG_FILTER,
+            ChoiceList {
+                label: "标签",
+                search_label: "搜索标签",
+                search_target: target_ids::TAG_SEARCH,
+                nothing: "没有标签",
+                no_match: "没有符合条件的标签",
+                choice_target: target_ids::tasks_tag_filter_choice_target_id,
+                choices: move |search: &str| {
+                    let chosen = page.tag_filter().get();
+                    tag_choices(project_tags(store), chosen.as_deref(), search)
+                },
+                choose: move |choice: &TagChoice| page.tag_filter().set(choice.tag.clone()),
+            },
+        )
+    })
+}
+
 fn build_filters(store: Store<WorkbenchStore>) -> impl IntoView {
     let page = store.project_page();
     let query = signal(page.search().get_untracked());
@@ -353,36 +433,6 @@ fn build_filters(store: Store<WorkbenchStore>) -> impl IntoView {
                 }),
                 target_ids::TASKS_PRIORITY_FILTER,
             )
-        },
-    );
-    let tags = dynamic(
-        move || (page.tag_filter().get(), project_tags(store)),
-        move |(chosen, tags)| {
-            if tags.is_empty() && chosen.is_none() {
-                return ().into_any();
-            }
-            let label = match chosen {
-                Some(tag) => format!("标签：{tag}"),
-                None => String::from("标签"),
-            };
-            let (chosen, tags) = (chosen.clone(), tags.clone());
-            bind_target(
-                widget(filter_menu("标签", label)).with(move |menu| {
-                    menu.add(filter_item("全部", chosen.is_none(), move || {
-                        page.tag_filter().set(None)
-                    }));
-                    for tag in &tags {
-                        let wanted = tag.clone();
-                        menu.add(filter_item(
-                            tag.as_str(),
-                            chosen.as_ref() == Some(tag),
-                            move || page.tag_filter().set(Some(wanted.clone())),
-                        ));
-                    }
-                }),
-                target_ids::TASKS_TAG_FILTER,
-            )
-            .into_any()
         },
     );
     widget(
@@ -419,7 +469,7 @@ fn build_filters(store: Store<WorkbenchStore>) -> impl IntoView {
                 .on_change(move |text| page.search().set(text)),
         ),
         priorities,
-        tags,
+        build_tag_filter(store),
         build_milestone_filter(store),
     ))
 }
@@ -446,7 +496,7 @@ pub(super) fn group_heading(text: impl Fn() -> String + Send + 'static) -> impl 
     )
 }
 
-fn build_group(store: Store<WorkbenchStore>, group: Group) -> impl IntoView {
+fn build_group(store: Store<WorkbenchStore>, group: Group, top: Option<NodeRef>) -> impl IntoView {
     let page = store.project_page();
     let rows = computed(move || {
         with_listed(store, |tasks| {
@@ -457,11 +507,15 @@ fn build_group(store: Store<WorkbenchStore>, group: Group) -> impl IntoView {
                 .with(|all| tasks.map(|task| TaskRow::of(task, all)).collect::<Vec<_>>())
         })
     });
-    widget(
+    let content = widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
-    )
+    );
+    match top {
+        Some(top) => content.node_ref(top),
+        None => content,
+    }
     .children((
         group_heading(move || format!("{} · {}", group.label(), rows.with(Vec::len))),
         each(rows, Clone::clone, move |row| build_row(store, row)),

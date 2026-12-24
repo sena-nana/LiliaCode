@@ -1,5 +1,7 @@
 //! Conversations in `product.db` and the Agent sessions they are bound to.
 
+use std::collections::HashSet;
+
 use lilia_contracts::{
     AgentSessionBinding, AgentSessionRef, BindingId, ConflictKind, ConversationId,
     ConversationWorkspace, ExpectedRevision, ProductConversation, ProductError, ProductResult,
@@ -235,6 +237,37 @@ impl SqliteProductStore {
         })
     }
 
+    /// Whether the user knows that the last run failed. A new run makes its failure news again. The
+    /// revision stays. Returns whether that changed anything.
+    pub fn set_failure_seen(&self, id: &ConversationId, seen: bool) -> ProductResult<bool> {
+        let _mutation = self.lock_mutation()?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE conversations SET failure_seen = ?2 WHERE id = ?1 AND failure_seen <> ?2",
+                params![id.as_str(), seen],
+            )
+            .map(|changed| changed > 0)
+            .map_err(db_err)
+        })
+    }
+
+    pub fn conversations_with_seen_failure(
+        &self,
+        project_id: &ProjectId,
+    ) -> ProductResult<HashSet<ConversationId>> {
+        self.with_conn(|conn| {
+            conn.prepare("SELECT id FROM conversations WHERE project_id = ?1 AND failure_seen <> 0")
+                .and_then(|mut statement| {
+                    statement
+                        .query_map(params![project_id.as_str()], |row| {
+                            ConversationId::new(row.get::<_, String>(0)?).map_err(invalid_id)
+                        })
+                        .and_then(Iterator::collect)
+                })
+                .map_err(db_err)
+        })
+    }
+
     /// Deletes a conversation and its session bindings.
     pub fn delete_conversation(&self, id: &ConversationId) -> ProductResult<()> {
         let _mutation = self.lock_mutation()?;
@@ -302,6 +335,7 @@ impl SqliteProductStore {
     }
 
     /// Makes `binding` the only one of its conversation.
+    /// The replaced sessions stay known through [`Self::sessions_in_project`].
     pub fn replace_binding_for_conversation(
         &self,
         binding: AgentSessionBinding,
@@ -309,6 +343,17 @@ impl SqliteProductStore {
         let _mutation = self.lock_mutation()?;
         self.with_conn(|conn| {
             let transaction = conn.unchecked_transaction().map_err(db_err)?;
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO replaced_agent_sessions(conversation_id, agent_session)
+                     SELECT conversation_id, agent_session FROM agent_session_bindings
+                     WHERE conversation_id = ?1 AND agent_session <> ?2",
+                    params![
+                        binding.conversation_id.as_str(),
+                        binding.agent_session.as_str()
+                    ],
+                )
+                .map_err(db_err)?;
             transaction
                 .execute(
                     "DELETE FROM agent_session_bindings WHERE conversation_id = ?1",
@@ -337,6 +382,30 @@ impl SqliteProductStore {
                 .and_then(Iterator::collect)
                 .map_err(db_err)?;
             Ok(bindings)
+        })
+    }
+
+    /// Every session the conversations of the project work or worked in, by conversation.
+    pub fn sessions_in_project(
+        &self,
+        project_id: &ProjectId,
+    ) -> ProductResult<Vec<(String, String)>> {
+        self.with_conn(|conn| {
+            conn.prepare(
+                "SELECT conversation_id, agent_session FROM agent_session_bindings
+                 WHERE conversation_id IN (SELECT id FROM conversations WHERE project_id = ?1)
+                 UNION
+                 SELECT conversation_id, agent_session FROM replaced_agent_sessions
+                 WHERE conversation_id IN (SELECT id FROM conversations WHERE project_id = ?1)",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![project_id.as_str()], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .and_then(Iterator::collect)
+            })
+            .map_err(db_err)
         })
     }
 

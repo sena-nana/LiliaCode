@@ -110,6 +110,22 @@ struct CommandRecord {
     failure_is_proof: bool,
 }
 
+/// `terminal.exec` and `terminal.start` share these fields and differ in others.
+fn requested_command(input: &Value) -> TerminalExecRequest {
+    let field = |name: &str| input.get(name).cloned().unwrap_or_default();
+    TerminalExecRequest {
+        args: serde_json::from_value(field("args")).unwrap_or_default(),
+        ..TerminalExecRequest::new(field("program").as_str().unwrap_or_default())
+    }
+}
+
+/// The command a tool call would run, as the user would type it.
+pub(crate) fn command_of_call(tool: &str, input: &Value) -> Option<String> {
+    let runs_program = matches!(tool, "terminal.exec" | "terminal.start");
+    let request = runs_program.then(|| requested_command(input))?;
+    (!request.program.is_empty()).then(|| commands::display(&request))
+}
+
 impl CommandRecord {
     fn finish(&mut self, exit_code: Option<i32>, output: Option<&str>) {
         self.running = false;
@@ -151,12 +167,8 @@ impl WorkspaceCheckpointStore {
         if !matches!(tool_name, "terminal.exec" | "terminal.start") {
             return;
         }
-        // The two tools share these fields and differ in others.
         let field = |name: &str| input.get(name).cloned().unwrap_or_default();
-        let request = TerminalExecRequest {
-            args: serde_json::from_value(field("args")).unwrap_or_default(),
-            ..TerminalExecRequest::new(field("program").as_str().unwrap_or_default())
-        };
+        let request = requested_command(input);
         let identity = Value::from(vec![field("program"), field("args"), field("cwd")]);
         let recognized = commands::recognize(&request);
         let command = CommandRecord {

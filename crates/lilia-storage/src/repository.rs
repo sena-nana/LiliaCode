@@ -78,6 +78,7 @@ pub trait ProductRepository: Send + Sync {
         expected: ExpectedRevision,
     ) -> ProductResult<ProductConversation>;
     fn touch_conversation(&self, id: &ConversationId, at_ms: i64) -> ProductResult<()>;
+    fn set_failure_seen(&self, id: &ConversationId, seen: bool) -> ProductResult<bool>;
     fn delete_conversation(&self, id: &ConversationId) -> ProductResult<()>;
     fn record_binding(&self, binding: AgentSessionBinding) -> ProductResult<AgentSessionBinding>;
     fn replace_binding_for_conversation(

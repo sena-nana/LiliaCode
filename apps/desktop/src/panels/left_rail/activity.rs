@@ -92,7 +92,7 @@ fn build_ready_task_row(row: ReadyTaskRow) -> impl IntoView {
             .content(content)
             .on_cx(move |_, _: &Activate, cx| {
                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                    ProjectPageMsg::OpenReady(task_id.clone()),
+                    ProjectPageMsg::OpenTask(task_id.clone()),
                 ));
             }),
         target,

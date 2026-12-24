@@ -8,7 +8,7 @@ use lilia_contracts::{
 };
 use lilia_harness::{ConversationId, ConversationRunState, LiliaHarnessRuntime};
 use lilia_product::{NewTask, ProductCommand, ProductService, TaskChange, TaskPatch};
-use nana_ui::runtime::view::StorePath;
+use nana_ui::runtime::view::{StorePath, untrack};
 use nana_ui::runtime::{Checkbox, Entity, ScrollView, ToggleChanged};
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui::{HeadlessInput, InputPayload};
@@ -22,12 +22,13 @@ use crate::messages::{ConversationMsg, DesktopMessage, ProjectPageMsg, ShellMsg}
 use crate::store::{
     ApprovalRow, ComposerStoreStoreFields, ConversationStoreStoreFields,
     InteractionsStoreStoreFields, LiveStreamStoreStoreFields, ProjectPageStoreStoreFields,
-    ShellStoreStoreFields, SidebarMenuKind, TaskDraft, TaskField, WorkbenchStoreStoreFields,
-    WorkbenchTab,
+    ProjectPageView, ShellStoreStoreFields, SidebarMenuKind, TaskDraft, TaskField,
+    WorkbenchStoreStoreFields, WorkbenchTab, project_view, show_project_view,
 };
 use crate::target_ids;
 
 mod milestones;
+mod overview;
 
 struct Page {
     desk: Desk,
@@ -53,13 +54,16 @@ fn run(
 
 impl Page {
     fn open() -> Self {
+        let mut page = Self::open_first(&ScriptedAdapter::new(vec![text("完成")]));
+        page.show_tab(ProjectPageView::Tasks);
+        page
+    }
+
+    /// The page of a project that was never looked at.
+    fn open_first(adapter: &Arc<ScriptedAdapter>) -> Self {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let desk = Desk::open(
-            home.path(),
-            workspace.path(),
-            &ScriptedAdapter::new(vec![text("完成")]),
-        );
+        let desk = Desk::open(home.path(), workspace.path(), adapter);
         let project = {
             let harness = desk.app.harness_arc();
             let harness = harness.read().unwrap();
@@ -76,6 +80,7 @@ impl Page {
             _workspace: workspace,
         };
         page.show();
+        page.handle_program_messages();
         page
     }
 
@@ -97,12 +102,23 @@ impl Page {
             _workspace,
         };
         page.show();
+        page.show_tab(ProjectPageView::Tasks);
         page
     }
 
     fn show(&mut self) {
         let project = self.project.as_str().to_owned();
         self.desk.send(ProjectPageMsg::Open(project));
+    }
+
+    fn show_tab(&mut self, view: ProjectPageView) {
+        show_project_view(self.desk.store(), view);
+        self.handle_program_messages();
+    }
+
+    fn tab(&self) -> ProjectPageView {
+        let store = self.desk.store();
+        untrack(|| project_view(store))
     }
 
     fn with_harness<T>(&self, read: impl FnOnce(&LiliaHarnessRuntime) -> T) -> T {

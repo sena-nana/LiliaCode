@@ -25,7 +25,7 @@ use crate::messages::ProjectPageMsg;
 use crate::panels::truncating_text;
 use crate::store::{
     ProjectPageStoreStoreFields, ProjectPageView, WorkbenchStore, WorkbenchStoreStoreFields,
-    dependency_choices, shown_task, status_label, waiting_for,
+    dependency_choices, show_project_view, shown_task, status_label, waiting_for,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -238,7 +238,7 @@ pub(super) fn related_task(store: Store<WorkbenchStore>, task: RelatedTask) -> i
             .on(move |_: &Activate| {
                 let page = store.project_page();
                 page.selected().set(id.clone());
-                page.view().set(ProjectPageView::Tasks);
+                show_project_view(store, ProjectPageView::Tasks);
             }),
         target,
     )

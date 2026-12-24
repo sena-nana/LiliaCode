@@ -28,7 +28,8 @@ Checked items are currently usable as user-facing features. Unchecked items stil
 
 ## LiliaCode-Specific Features
 
-- [x] Project management: open local projects, rename, pin, archive, and delete. GitHub cloning and the project overview have no UI yet.
+- [x] Project management: open local projects, rename, pin, archive, and delete. GitHub cloning has no UI yet.
+- [x] Project overview: see what needs you, how far tasks and milestones are, and the usage and cost of each conversation on the project page. Usage without a price or with incomplete records is marked.
 - [x] Conversations: each belongs to a project or the default workspace, with archive, pin, rename, fork, and move. A fork does not take over approvals, questions, or plan confirmations that still wait in the source.
 - [x] Tasks: create, edit, complete, archive, and delete tasks on the project page, with description, status, priority, completion criteria, and tags. Creating a task does not start an agent; a conversation linked to a task cannot move to another project.
 - [x] Links between tasks and conversations: start a conversation from a task, turn a conversation into a task, or link it to an existing one. A finished run never changes the status of a task.

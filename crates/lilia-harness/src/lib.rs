@@ -23,6 +23,7 @@ pub mod permission_mode;
 pub mod plan_mode;
 pub mod pricing;
 pub mod profile_store;
+mod project_overview;
 pub mod prompt_engine;
 pub mod provider_config;
 pub mod proxy_bridge;
@@ -30,6 +31,7 @@ pub mod remote_bridge;
 mod remote_interaction;
 mod run_state;
 pub mod runtime;
+mod session_digest;
 pub mod session_store;
 pub mod subagent;
 mod subagent_approval;
@@ -224,6 +226,9 @@ pub use profile_store::{
     NamedCustomProfile, custom_profile_path, delete_custom_profile, list_custom_profiles,
     load_all_profile_specs, load_custom_profile, load_profile_spec, profile_override_path,
     profiles_dir, save_custom_profile, save_profile_spec, validate_custom_profile_name,
+};
+pub use project_overview::{
+    ConversationUsage, ProjectUsage, ProjectUsageReader, UsageRange, attention_line,
 };
 pub use prompt_engine::{
     ModelPromptFamily, PromptAssemblyInspection, PromptLayerPreview, ResolvedPromptTarget,

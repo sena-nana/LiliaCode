@@ -2,12 +2,14 @@
 
 use lilia_contracts::{ProductMilestone, ProductMilestoneStatus};
 use lilia_product::{MilestoneChange, NewMilestone, milestone_progress, milestone_prompt};
+use nana_ui::runtime::view::untrack;
 
 use super::*;
 use crate::messages::{MilestoneChangeDone, MilestoneChangeResult, MilestoneMsg};
 use crate::store::{
     MilestoneDraft, NewMilestoneDraft, NewMilestoneDraftStoreFields, delete_milestone_message,
     differs_only_in_place, edit_milestone_draft, milestone_before, milestone_untracked,
+    shown_milestone,
 };
 
 const GONE: &str = "里程碑已不存在";
@@ -191,7 +193,12 @@ impl LiliaDesktopApp {
         let page = store.project_page();
         match message {
             MilestoneMsg::Select(id) => {
-                page.view().set(ProjectPageView::Milestones);
+                let is_gone = !id.is_empty() && untrack(|| shown_milestone(store, &id)).is_none();
+                if is_gone && page.loaded().get_untracked() {
+                    self.show_toast(store, "error", GONE);
+                    return Ok(());
+                }
+                show_project_view(store, ProjectPageView::Milestones);
                 page.selected_milestone().set(id);
             }
             MilestoneMsg::Change { id, change } => {
@@ -314,7 +321,7 @@ impl LiliaDesktopApp {
                     // The user went on to something else meanwhile.
                     self.show_toast(store, "success", format!("已创建里程碑“{title}”"));
                 } else {
-                    page.view().set(ProjectPageView::Milestones);
+                    show_project_view(store, ProjectPageView::Milestones);
                     page.selected_milestone().set(id);
                 }
                 self.load_tasks(window_id, cx, context)?;

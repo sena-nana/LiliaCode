@@ -111,7 +111,7 @@ use crate::proxy_bridge::{LocalProxyBridge, is_non_loopback_http_endpoint};
 use crate::session_store::SqliteSessionPersistence;
 use crate::subagent::{
     SessionWorkspaceOverrides, SubagentExecutionResult, SubagentHookDecision, SubagentManager,
-    SubagentNode, SubagentSpawnRequest, SubagentToolHook, SubagentTranscriptEntry,
+    SubagentModel, SubagentNode, SubagentSpawnRequest, SubagentToolHook, SubagentTranscriptEntry,
     SubagentWorktreeDiff, SubagentWorktreeMergeResult, project_subagent_tree,
     tool_descriptors as subagent_tool_descriptors, tools_plugin as subagent_tools_plugin,
 };
@@ -4842,32 +4842,31 @@ impl LiliaAgentEngine {
         session_overrides: &HashMap<String, (Option<String>, Option<String>)>,
     ) -> Result<crate::usage_stats::GlobalUsageStats, HarnessError> {
         let persisted = self.persistence.list_sessions_with_updated_at()?;
-        let protocols = self.provider_protocols.lock().ok();
-        let provider_models = self.provider_models.lock().ok();
+        let own_model = |session: &AgentSession| {
+            let (model_override, provider_override) = session_overrides
+                .get(&session.session_id)
+                .cloned()
+                .unwrap_or_default();
+            self.priced_model(&session.profile_id, model_override, provider_override)
+        };
+        // The oldest log that names a subagent is the one it was started in.
+        let mut parents: HashMap<String, &AgentSession> = HashMap::new();
+        for (session, _) in &persisted {
+            for node in project_subagent_tree(&session.events) {
+                if let Some(child) = node.child_session_id {
+                    parents.entry(child).or_insert(session);
+                }
+            }
+        }
         let inputs: Vec<crate::usage_stats::SessionUsageInput<'_>> = persisted
             .iter()
             .map(|(session, updated_at_ms)| {
-                let (model_override, provider_override) = session_overrides
-                    .get(&session.session_id)
-                    .map(|(m, p)| (m.clone(), p.clone()))
-                    .unwrap_or((None, None));
-                let provider_id = provider_override
-                    .filter(|p| !p.trim().is_empty())
-                    .or_else(|| self.effective_provider_for_profile(&session.profile_id));
-                let protocol_family = provider_id
-                    .as_ref()
-                    .and_then(|pid| protocols.as_ref().and_then(|guard| guard.get(pid).cloned()));
-                let model_id = model_override
-                    .map(|m| m.trim().to_owned())
-                    .filter(|m| !m.is_empty())
-                    .or_else(|| {
-                        provider_id.as_ref().and_then(|pid| {
-                            provider_models
-                                .as_ref()
-                                .and_then(|guard| guard.get(pid).cloned())
-                        })
-                    })
-                    .or_else(|| self.effective_model_for_profile(&session.profile_id));
+                let (model_id, protocol_family) = match parents.get(&session.session_id) {
+                    Some(parent) => {
+                        self.priced_subagent_model(&SubagentModel::of(session), own_model(parent))
+                    }
+                    None => own_model(session),
+                };
                 crate::usage_stats::SessionUsageInput {
                     session,
                     updated_at_ms: *updated_at_ms,
@@ -4887,6 +4886,50 @@ impl LiliaAgentEngine {
             tz_offset_secs,
             crate::usage_stats::DEFAULT_USAGE_HEATMAP_WEEKS,
         ))
+    }
+
+    /// The model whose price applies to a session and its protocol. Sessions do not record which
+    /// model answered, so this is the one that is chosen now.
+    pub(crate) fn priced_model(
+        &self,
+        profile_id: &str,
+        model_override: Option<String>,
+        provider_override: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        let provider_id = provider_override
+            .filter(|provider| !provider.trim().is_empty())
+            .or_else(|| self.effective_provider_for_profile(profile_id));
+        let configured_model = || {
+            let models = self.provider_models.lock().ok()?;
+            models.get(provider_id.as_ref()?).cloned()
+        };
+        let model_id = model_override
+            .map(|model| model.trim().to_owned())
+            .filter(|model| !model.is_empty())
+            .or_else(configured_model)
+            .or_else(|| self.effective_model_for_profile(profile_id));
+        let protocol_family = provider_id
+            .as_deref()
+            .and_then(|provider| self.protocol_for_provider(provider));
+        (model_id, protocol_family)
+    }
+
+    /// Like `priced_model`, for a subagent of a session that has the price of `parent`.
+    pub(crate) fn priced_subagent_model(
+        &self,
+        ran_on: &SubagentModel,
+        parent: (Option<String>, Option<String>),
+    ) -> (Option<String>, Option<String>) {
+        match ran_on {
+            SubagentModel::Recorded { model, provider } => {
+                let protocol = provider
+                    .as_deref()
+                    .and_then(|provider| self.protocol_for_provider(provider));
+                (Some(model.clone()), protocol)
+            }
+            SubagentModel::Inherited => parent,
+            SubagentModel::Unknown => (None, None),
+        }
     }
 
     pub fn pending_approvals(

@@ -29,7 +29,6 @@ Scope, batches, and completion criteria are in the [v1.0 product plan](../../des
 
 `v2.0` lets several agents work on one task by role and moves multi-step flows forward automatically.
 
-- Project overview: see progress, blockers, failures, and cost per project.
 - Sidebar artifacts: show Agent-produced files, reports, screenshots, build results, links, and follow-up actions.
 - Memory browsing and Layer 2: provide better Memory browsing, filtering, and session opportunity-window guidance.
 - Roles and assignment: assign agent roles such as implementation, review, and testing to tasks.

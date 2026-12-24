@@ -10,6 +10,19 @@ pub fn visible_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Like [`visible_line`], cut after `max_chars` characters. Of a long text only the start is read.
+pub fn visible_excerpt(text: &str, max_chars: usize) -> String {
+    let text = text.trim_start();
+    let read = text.char_indices().nth(max_chars.saturating_mul(4));
+    let (start, rest) = text.split_at(read.map_or(text.len(), |(end, _)| end));
+    let line = visible_line(start);
+    match line.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None if rest.trim_start().is_empty() => line,
+        None => line + "…",
+    }
+}
+
 /// Without hidden characters. Keeps line breaks and tabs.
 pub fn visible_block(text: &str) -> String {
     visible(text).trim().to_owned()
@@ -119,6 +132,20 @@ fn is_hidden(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_excerpt_says_that_it_was_cut() {
+        assert_eq!(visible_excerpt("一二三", 3), "一二三");
+        assert_eq!(visible_excerpt("一二三\n四", 3), "一二三…");
+        assert_eq!(
+            visible_excerpt(&format!("  一二{}", " ".repeat(99)), 3),
+            "一二"
+        );
+        assert_eq!(
+            visible_excerpt(&format!("一二{}三", " ".repeat(99)), 3),
+            "一二…"
+        );
+    }
 
     #[test]
     fn only_what_can_be_seen_is_kept() {

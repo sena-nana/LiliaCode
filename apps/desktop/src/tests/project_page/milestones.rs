@@ -30,7 +30,7 @@ fn describe(text: &str) -> MilestoneChange {
 }
 
 impl Page {
-    fn milestone_command(
+    pub(super) fn milestone_command(
         &mut self,
         actor: Actor,
         command: ProductCommand,
@@ -47,7 +47,7 @@ impl Page {
         outcome.milestone().cloned()
     }
 
-    fn add_milestone(
+    pub(super) fn add_milestone(
         &mut self,
         title: &str,
         edit: impl FnOnce(&mut NewMilestone),
@@ -61,7 +61,7 @@ impl Page {
     }
 
     /// A change of an agent, as the event log reports it to the window.
-    fn agent_changes(&mut self, id: &MilestoneId, change: MilestoneChange) {
+    pub(super) fn agent_changes(&mut self, id: &MilestoneId, change: MilestoneChange) {
         let session = AgentSessionRef::new("another").unwrap();
         let command = ProductCommand::ChangeMilestone {
             id: id.clone(),
@@ -72,35 +72,35 @@ impl Page {
         self.desk.send(ProjectPageMsg::Changed(changed));
     }
 
-    fn milestones(&self) -> Vec<ProductMilestone> {
+    pub(super) fn milestones(&self) -> Vec<ProductMilestone> {
         self.service().milestones_in_project(&self.project).unwrap()
     }
 
-    fn milestone(&self, id: &MilestoneId) -> ProductMilestone {
+    pub(super) fn milestone(&self, id: &MilestoneId) -> ProductMilestone {
         let mut all = self.milestones().into_iter();
         all.find(|one| &one.id == id).unwrap()
     }
 
-    fn titles(&self) -> Vec<String> {
+    pub(super) fn titles(&self) -> Vec<String> {
         self.milestones().into_iter().map(|one| one.title).collect()
     }
 
-    fn show_milestone(&mut self, milestone: &ProductMilestone) {
+    pub(super) fn show_milestone(&mut self, milestone: &ProductMilestone) {
         self.desk
             .send(MilestoneMsg::Select(milestone.id.as_str().to_owned()));
         self.handle_program_messages();
     }
 
-    fn click(&mut self, target: &str) {
+    pub(super) fn click(&mut self, target: &str) {
         self.desk.click(target);
         self.handle_program_messages();
     }
 
-    fn add_to(&mut self, title: &str, milestone: &ProductMilestone) -> ProductTask {
+    pub(super) fn add_to(&mut self, title: &str, milestone: &ProductMilestone) -> ProductTask {
         self.add(title, |task| task.milestone_id = Some(milestone.id.clone()))
     }
 
-    fn overdue(&self, milestone: &ProductMilestone) -> Option<u32> {
+    pub(super) fn overdue(&self, milestone: &ProductMilestone) -> Option<u32> {
         let store = self.desk.store();
         let shown = overview_of(store, milestone.id.as_str(), today(store)).unwrap();
         shown.overdue_days
@@ -351,12 +351,7 @@ fn tasks_join_and_leave_from_both_sides() {
     assert_eq!(of(&page, &task), None);
 
     page.select(&loose);
-    page.desk
-        .store()
-        .project_page()
-        .view()
-        .set(ProjectPageView::Tasks);
-    page.handle_program_messages();
+    page.show_tab(ProjectPageView::Tasks);
     page.click(target_ids::TASK_MILESTONE);
     page.click(&target_ids::task_milestone_choice_target_id(
         milestone.id.as_str(),
@@ -375,8 +370,7 @@ fn tasks_join_and_leave_from_both_sides() {
     // From the milestone a task opens on the page of tasks.
     page.show_milestone(&milestone);
     page.click(&target_ids::task_related_target_id(loose.id.as_str()));
-    let view = page.desk.store().project_page().view();
-    assert_eq!(view.get_untracked(), ProjectPageView::Tasks);
+    assert_eq!(page.tab(), ProjectPageView::Tasks);
 }
 
 #[test]
@@ -699,11 +693,7 @@ fn milestones_fit_in_both_themes() {
         page.desk.viewport = Size::new(1280, 800);
         page.desk
             .send(ProjectPageMsg::Select(waiting.id.as_str().to_owned()));
-        page.desk
-            .store()
-            .project_page()
-            .view()
-            .set(ProjectPageView::Tasks);
+        page.show_tab(ProjectPageView::Tasks);
         shot(&mut page, "task");
         page.desk.click(target_ids::TASK_MILESTONE);
         shot(&mut page, "task-menu");
@@ -763,8 +753,7 @@ fn many_milestones_fit_in_the_filter_and_the_rows() {
             shot(&mut page, &format!("rows-{width}"));
         }
         page.desk.viewport = Size::new(1280, 800);
-        let store = page.desk.store().project_page();
-        store.view().set(ProjectPageView::Tasks);
+        page.show_tab(ProjectPageView::Tasks);
         shot(&mut page, "tasks");
         page.click(target_ids::TASKS_MILESTONE_FILTER);
         shot(&mut page, "filter");
@@ -776,6 +765,7 @@ fn many_milestones_fit_in_the_filter_and_the_rows() {
         page.type_text("第 5");
         shot(&mut page, "filter-search");
         page.route("Escape", false);
+        let store = page.desk.store().project_page();
         store.milestone_filter().set(None);
     }
 }

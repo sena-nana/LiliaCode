@@ -1,4 +1,5 @@
-//! The tasks and milestones of a project: a list by status and, beside it, the one being looked at.
+//! The overview of a project and its tasks and milestones: a list by status and, beside it, the
+//! one being looked at.
 
 mod date_field;
 mod dependencies;
@@ -8,6 +9,7 @@ mod milestone_detail;
 mod milestone_dialogs;
 mod milestones;
 mod new_task;
+mod overview;
 mod parts;
 mod picker;
 
@@ -37,6 +39,7 @@ use crate::panels::left_rail::format_relative_time_compact;
 use crate::store::{
     ConversationAttention, ConversationRow, ProjectPageStoreStoreFields, ProjectPageView,
     ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, conversation_attention,
+    project_view, show_project_view,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -54,8 +57,9 @@ pub fn build_project_page(store: Store<WorkbenchStore>) -> impl IntoView {
     let page = store.project_page();
     let narrow = signal(false);
     let shown = move || {
-        let view = page.view().get();
+        let view = project_view(store);
         let id = match view {
+            ProjectPageView::Overview => String::new(),
             ProjectPageView::Tasks => page.selected().get(),
             ProjectPageView::Milestones => page.selected_milestone().get(),
         };
@@ -89,6 +93,7 @@ pub fn build_project_page(store: Store<WorkbenchStore>) -> impl IntoView {
         ),
         when(has_detail, move || {
             let detail = dynamic(shown, move |(view, id)| match view {
+                ProjectPageView::Overview => ().into_any(),
                 ProjectPageView::Tasks => detail::build_task(store, id).into_any(),
                 ProjectPageView::Milestones => {
                     milestone_detail::build_milestone(store, id).into_any()
@@ -101,7 +106,6 @@ pub fn build_project_page(store: Store<WorkbenchStore>) -> impl IntoView {
 
 /// The list, and above it what it lists.
 fn build_side(store: Store<WorkbenchStore>) -> impl IntoView {
-    let page = store.project_page();
     widget(Stack::column(0.0).with_layout(|layout| {
         layout.width = Some(LengthSpec::Px(0.0));
         layout.height = Some(LengthSpec::Fill);
@@ -113,8 +117,9 @@ fn build_side(store: Store<WorkbenchStore>) -> impl IntoView {
     .children((
         build_header(store),
         dynamic(
-            move || page.view().get(),
+            move || project_view(store),
             move |view| match view {
+                ProjectPageView::Overview => overview::build_overview(store).into_any(),
                 ProjectPageView::Tasks => list::build_list(store).into_any(),
                 ProjectPageView::Milestones => milestones::build_milestones(store).into_any(),
             },
@@ -132,8 +137,8 @@ fn build_header(store: Store<WorkbenchStore>) -> impl IntoView {
                     count => format!("{name} {count}"),
                 })
             })
-            .selected(move || page.view().get() == view)
-            .on(move |_: &SegmentedOptionChosen| page.view().set(view)),
+            .selected(move || project_view(store) == view)
+            .on(move |_: &SegmentedOptionChosen| show_project_view(store, view)),
             target,
         )
     };
@@ -156,22 +161,27 @@ fn build_header(store: Store<WorkbenchStore>) -> impl IntoView {
         })
     });
     let create = dynamic(
-        move || page.view().get(),
+        move || project_view(store),
         |&view| {
-            let (label, target) = match view {
-                ProjectPageView::Tasks => ("新建任务", target_ids::TASKS_NEW),
-                ProjectPageView::Milestones => ("新建里程碑", target_ids::MILESTONES_NEW),
+            let (label, target, message): (_, _, fn() -> ProjectPageMsg) = match view {
+                ProjectPageView::Overview => return ().into_any(),
+                ProjectPageView::Tasks => ("新建任务", target_ids::TASKS_NEW, || {
+                    ProjectPageMsg::OpenNewTask
+                }),
+                ProjectPageView::Milestones => {
+                    ("新建里程碑", target_ids::MILESTONES_NEW, || {
+                        ProjectPageMsg::Milestone(MilestoneMsg::OpenNew)
+                    })
+                }
             };
             bind_target(
                 button(label)
                     .kind(ButtonKind::Primary)
                     .icon(tabler::PLUS)
-                    .on_cx(move |_, _: &Activate, cx| match view {
-                        ProjectPageView::Tasks => send(cx, ProjectPageMsg::OpenNewTask),
-                        ProjectPageView::Milestones => send(cx, MilestoneMsg::OpenNew),
-                    }),
+                    .on_cx(move |_, _: &Activate, cx| send(cx, message())),
                 target,
             )
+            .into_any()
         },
     );
     widget(
@@ -191,9 +201,15 @@ fn build_header(store: Store<WorkbenchStore>) -> impl IntoView {
             SegmentedControl::new()
                 .chrome(SelectionChrome::Tabs)
                 .size(ControlSize::Medium)
-                .label("任务与里程碑"),
+                .label("项目页"),
         )
         .children((
+            tab(
+                ProjectPageView::Overview,
+                "总览",
+                computed(|| 0),
+                target_ids::OVERVIEW_TAB,
+            ),
             tab(ProjectPageView::Tasks, "任务", tasks, target_ids::TASKS_TAB),
             tab(
                 ProjectPageView::Milestones,

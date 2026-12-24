@@ -56,13 +56,17 @@ pub struct GlobalUsageOverview {
     pub days_7: UsageRangeOverview,
 }
 
+pub fn format_cost(cost_usd: f64) -> String {
+    if cost_usd > 0.0 && cost_usd < 0.01 {
+        format!("${cost_usd:.4}")
+    } else {
+        format!("${cost_usd:.2}")
+    }
+}
+
 fn format_cost_label(has_cost: bool, cost_usd: f64) -> String {
     if has_cost && cost_usd.is_finite() {
-        if cost_usd > 0.0 && cost_usd < 0.01 {
-            format!("${cost_usd:.4}")
-        } else {
-            format!("${cost_usd:.2}")
-        }
+        format_cost(cost_usd)
     } else {
         String::from("--")
     }

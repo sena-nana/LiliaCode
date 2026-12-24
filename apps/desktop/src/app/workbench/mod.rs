@@ -1592,6 +1592,10 @@ impl LiliaDesktopApp {
         subagents: &[lilia_harness::SubagentNode],
         checkpoints: &[ConversationCheckpointInfo],
     ) -> bool {
+        let shell = store.shell();
+        shell
+            .selection_shown()
+            .set(shell.selection_request().get_untracked());
         let workspace = ConversationId::new(active_conversation_id)
             .ok()
             .and_then(|conversation| {

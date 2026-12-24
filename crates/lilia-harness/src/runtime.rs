@@ -744,6 +744,8 @@ impl LiliaHarnessRuntime {
         conversation.interrupted_at = Some(at_ms);
         self.product_store
             .update_conversation(conversation, expected)?;
+        self.product_store
+            .set_failure_seen(conversation_id, false)?;
         Ok(())
     }
 

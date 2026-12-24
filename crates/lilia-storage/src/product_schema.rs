@@ -11,7 +11,7 @@ use lilia_contracts::{
 
 use crate::{DbError, HomeWriter, open_owned_for_reading};
 
-pub const PRODUCT_SCHEMA_VERSION: i64 = 9;
+pub const PRODUCT_SCHEMA_VERSION: i64 = 10;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -279,6 +279,19 @@ UPDATE tasks SET ready_notice = 1 WHERE id IN (
 );
 "#;
 
+/// Nobody recorded which earlier failures the user knows, so only the interruptions, which are
+/// announced until the conversation goes on, stay news.
+const MIGRATION_V10: &str = r#"
+ALTER TABLE conversations ADD COLUMN failure_seen INTEGER NOT NULL DEFAULT 0;
+UPDATE conversations SET failure_seen = 1 WHERE interrupted_at IS NULL;
+CREATE TABLE replaced_agent_sessions (
+  conversation_id TEXT NOT NULL,
+  agent_session TEXT NOT NULL,
+  PRIMARY KEY (conversation_id, agent_session),
+  FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+"#;
+
 /// Fails when the product database of the home `writer` owns was written by a newer LiliaCode,
 /// without changing what it contains. A missing file is supported.
 pub fn ensure_product_schema_supported(writer: &HomeWriter) -> Result<(), DbError> {
@@ -358,8 +371,12 @@ fn upgrade_in_transaction(
             separate_conversations_from_tasks(&transaction)?;
             record_version(&transaction, 8)?;
         }
-        transaction.execute_batch(MIGRATION_V9)?;
-        record_version(&transaction, 9)?;
+        for (version, sql) in [(9, MIGRATION_V9), (10, MIGRATION_V10)] {
+            if current < version {
+                transaction.execute_batch(sql)?;
+                record_version(&transaction, version)?;
+            }
+        }
         Ok(transaction)
     };
     let transaction = run().map_err(|error| DbError::storage("upgrade product database", error))?;
@@ -741,7 +758,9 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<
 mod tests {
     use super::*;
     use crate::{LiliaDataPaths, ProductRepository, SqliteProductStore, WriterRole};
-    use lilia_contracts::{ConversationId, ProductConversation, ProductEntity, ProductEntityKind};
+    use lilia_contracts::{
+        ConversationId, ProductConversation, ProductEntity, ProductEntityKind, ProjectId,
+    };
 
     const MIGRATIONS: [&str; 7] = [
         MIGRATION_V1,
@@ -1310,6 +1329,37 @@ mod tests {
             ]
         );
         assert!(backups(&paths)[0].to_string_lossy().contains(".v8-"));
+    }
+
+    #[test]
+    fn a_home_of_version_9_keeps_its_data_and_announces_only_interruptions() {
+        let (_home, paths) = home();
+        let conn = create(
+            &paths,
+            7,
+            "INSERT INTO projects(id, name) VALUES ('p1', 'Demo');",
+        );
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        separate_conversations_from_tasks(&conn).unwrap();
+        record_version(&conn, 8).unwrap();
+        conn.execute_batch(MIGRATION_V9).unwrap();
+        record_version(&conn, 9).unwrap();
+        conn.execute_batch(
+            "INSERT INTO tasks(id, project_id, title, ready_notice) VALUES ('t', 'p1', 'T', 1);
+             INSERT INTO conversations(id, project_id, title, workspace_json, interrupted_at)
+             VALUES ('old', 'p1', 'Old', '{\"kind\":\"projectDirectory\"}', NULL),
+                    ('cut', 'p1', 'Cut off', '{\"kind\":\"projectDirectory\"}', 7);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = open(&paths).unwrap();
+
+        assert!(store.list_tasks().unwrap()[0].ready_notice);
+        let project = ProjectId::new("p1").unwrap();
+        let seen = store.conversations_with_seen_failure(&project).unwrap();
+        assert_eq!(seen, [ConversationId::new("old").unwrap()].into());
+        assert!(backups(&paths)[0].to_string_lossy().contains(".v9-"));
     }
 
     #[test]

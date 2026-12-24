@@ -1,0 +1,686 @@
+mod support;
+
+use std::path::Path;
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lilia_contracts::LocalDate;
+use lilia_harness::{
+    ConversationId, ConversationUsage, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
+    LiliaProviderConfig, PermissionDecisionKind, ProductConversation, ProjectUsage,
+    SubagentSpawnRequest, UsageRange,
+};
+use lilia_product::{Attention, AttentionReason, AttentionSubject};
+use mutsuki_agent_contracts::{AgentUsage, ProtocolError, ProtocolErrorClass};
+use serde_json::json;
+use support::{Reply, ScriptedAdapter, reply, text, tool_call};
+
+const PRICED: &str = "claude-sonnet-4-6";
+const DAY_MS: i64 = 86_400_000;
+
+fn open(home: &Path, providers: Vec<LiliaProviderConfig>) -> LiliaHarnessRuntime {
+    let default_provider_id = (!providers.is_empty()).then(|| "scripted".into());
+    LiliaHarnessRuntime::open_with_options(
+        support::writer(home),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            workspace_root: Some(home.join("work")),
+            providers,
+            default_provider_id,
+            ..Default::default()
+        },
+    )
+    .expect("open harness")
+}
+
+fn home() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("work")).unwrap();
+    home
+}
+
+fn open_with(home: &Path, adapter: &Arc<ScriptedAdapter>) -> LiliaHarnessRuntime {
+    open(home, vec![adapter.config("scripted", PRICED)])
+}
+
+fn chat(runtime: &LiliaHarnessRuntime, title: &str) -> ProductConversation {
+    runtime.create_conversation(None, title).unwrap()
+}
+
+fn attention(runtime: &LiliaHarnessRuntime) -> Vec<Attention> {
+    let project = runtime.list_projects().unwrap()[0].id.clone();
+    let today = LocalDate::new(2026, 12, 24).unwrap();
+    runtime
+        .project_overview(&project, today, Vec::new())
+        .unwrap()
+        .attention
+}
+
+fn usage(runtime: &LiliaHarnessRuntime, range: UsageRange) -> ProjectUsage {
+    let project = runtime.list_projects().unwrap()[0].id.clone();
+    runtime
+        .project_usage_reader()
+        .read(&project, range)
+        .unwrap()
+}
+
+fn used(runtime: &LiliaHarnessRuntime, id: &ConversationId) -> Option<ConversationUsage> {
+    let mut usage = usage(runtime, UsageRange::All).conversations;
+    usage.retain(|used| &used.conversation_id == id);
+    usage.pop()
+}
+
+fn tokens(runtime: &LiliaHarnessRuntime, id: &ConversationId) -> u64 {
+    used(runtime, id).map_or(0, |used| used.tokens)
+}
+
+/// What the home card says: tokens of all time and of the last week.
+fn counted_globally(runtime: &LiliaHarnessRuntime) -> (u64, u64) {
+    let stats = runtime.global_usage_stats().unwrap();
+    (stats.total_tokens, stats.range_7d.total_tokens)
+}
+
+fn write_call(id: &str) -> Reply {
+    let file = json!({ "path": "note.txt", "content": "x" });
+    tool_call(id, "workspace.write_file", file)
+}
+
+fn approve(runtime: &LiliaHarnessRuntime, id: &ConversationId) -> Result<(), String> {
+    let waiting = runtime
+        .conversation_pending_approvals(id)
+        .unwrap()
+        .remove(0);
+    let decision = waiting.decision(PermissionDecisionKind::Approved);
+    runtime
+        .submit_conversation_approval(id, &waiting.request.turn_id, vec![decision])
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn spawn(runtime: &LiliaHarnessRuntime, id: &ConversationId, role: Option<&str>) {
+    let request = SubagentSpawnRequest {
+        prompt: Some("look".into()),
+        role: role.map(str::to_owned),
+        ..Default::default()
+    };
+    runtime.spawn_subagent(id, request).unwrap();
+}
+
+fn sessions_db(home: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(home.join("agent/sessions.sqlite3")).unwrap()
+}
+
+/// Changes the stored logs of the subagents. No runtime may be open.
+fn edit_subagent_logs(home: &Path, edit: impl Fn(&mut serde_json::Value)) {
+    let db = sessions_db(home);
+    let mut rows = db
+        .prepare("SELECT session_id, payload_json FROM agent_sessions WHERE session_id LIKE 'sess-subagent-%'")
+        .unwrap();
+    let rows: Vec<(String, String)> = rows
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!rows.is_empty());
+    for (id, payload) in rows {
+        let mut session: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        for envelope in session["events"].as_array_mut().unwrap() {
+            edit(envelope);
+        }
+        db.execute(
+            "UPDATE agent_sessions SET payload_json = ?2 WHERE session_id = ?1",
+            [id, session.to_string()],
+        )
+        .unwrap();
+    }
+}
+
+fn now_ms() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    now.as_millis() as i64
+}
+
+/// Records usage as a turn at `at_ms` would have done.
+fn record(runtime: &LiliaHarnessRuntime, id: &ConversationId, at_ms: i64, tokens: u64) {
+    let session = runtime.ensure_conversation_session(id).unwrap();
+    let turn = format!("turn-{at_ms}");
+    let events = [
+        json!({ "type": "step_state", "turn_id": turn, "step_index": 0, "status": "model_completed" }),
+        json!({ "type": "usage", "turn_id": turn, "usage": AgentUsage::new(tokens, 0) }),
+        json!({ "type": "turn_state", "turn_id": turn, "status": "completed" }),
+    ];
+    let events = events.into_iter().enumerate().map(|(index, event)| {
+        let sequence = session.next_event_sequence + 1 + index as u64;
+        let meta = json!({
+            "event_id": format!("{turn}:{index}"), "summary": "", "timestamp_unix_ms": at_ms
+        });
+        serde_json::from_value(json!({
+            "session_id": session.session_id, "sequence": sequence, "meta": meta, "event": event,
+        }))
+        .unwrap()
+    });
+    runtime
+        .engine()
+        .append_session_history(&session.session_id, Vec::new(), events.collect(), false)
+        .unwrap();
+}
+
+fn refused() -> Reply {
+    Err(ProtocolError {
+        code: "invalid_request".into(),
+        class: ProtocolErrorClass::NonRetryable,
+        message: "the service\nrefused".into(),
+        retry_after_ms: None,
+    })
+}
+
+fn sql(runtime: &LiliaHarnessRuntime, statement: &str) {
+    let db = runtime.product_store().db();
+    db.lock().execute_batch(statement).unwrap();
+}
+
+#[test]
+fn conversations_say_what_they_wait_for() {
+    let home = home();
+    let write = json!({ "path": "note.txt", "content": "x" });
+    let ask = json!({ "questions": [{ "id": "q", "question": "Which storage?" }] });
+    let adapter = ScriptedAdapter::new(vec![
+        tool_call("call-1", "workspace.write_file", write),
+        tool_call("call-2", "ask_user", ask),
+        text("done"),
+    ]);
+    let runtime = open_with(home.path(), &adapter);
+    let [approves, asks, done, archived] = ["approves", "asks", "done", "archived"].map(|title| {
+        let conversation = chat(&runtime, title);
+        if title != "archived" {
+            runtime
+                .run_conversation_prompt(&conversation.id, "go")
+                .unwrap();
+        }
+        conversation.id
+    });
+    adapter.set_script(|_| refused());
+    runtime
+        .run_conversation_prompt(&archived, "go")
+        .unwrap_err();
+    assert_eq!(attention(&runtime).len(), 3);
+    runtime
+        .product_store()
+        .set_conversation_archived(&archived, true)
+        .unwrap();
+
+    let found = attention(&runtime);
+
+    let subject = |id: &ConversationId| AttentionSubject::Conversation(id.clone());
+    let subjects: Vec<_> = found.iter().map(|item| item.subject.clone()).collect();
+    assert_eq!(subjects, [subject(&asks), subject(&approves)]);
+    assert!(!subjects.contains(&subject(&done)));
+    let AttentionReason::Question(question) = &found[0].reason else {
+        panic!("{found:?}");
+    };
+    assert!(question.contains("Which storage?"), "{question}");
+    let AttentionReason::Approval { tool, text, more } = &found[1].reason else {
+        panic!("{found:?}");
+    };
+    assert_eq!((tool.as_str(), *more), ("workspace.write_file", 0));
+    assert!(text.contains("note.txt") && !text.contains('\n'), "{text}");
+    assert!((now_ms() - found[1].since.unwrap()).abs() < 60_000);
+}
+
+#[test]
+fn a_failure_is_news_until_the_user_saw_it_or_the_conversation_ran_again() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| refused());
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "chat").id;
+    let revision = |runtime: &LiliaHarnessRuntime| {
+        let stored = runtime.product_store().get_conversation(&id).unwrap();
+        stored.revision
+    };
+    let before = revision(&runtime);
+    let fail = |runtime: &LiliaHarnessRuntime| {
+        runtime.run_conversation_prompt(&id, "go").unwrap_err();
+    };
+    fail(&runtime);
+    let found = attention(&runtime);
+    let AttentionReason::Failed(Some(reason)) = &found[0].reason else {
+        panic!("{found:?}");
+    };
+    assert!(
+        reason.message.contains("the service refused"),
+        "{reason:?}"
+    );
+
+    drop(runtime);
+    let runtime = open_with(home.path(), &adapter);
+    assert_eq!(attention(&runtime), found);
+
+    runtime.mark_failure_seen(&id).unwrap();
+    assert!(attention(&runtime).is_empty());
+    drop(runtime);
+    let runtime = open_with(home.path(), &adapter);
+    assert!(attention(&runtime).is_empty());
+
+    fail(&runtime);
+    assert_eq!(attention(&runtime).len(), 1);
+    adapter.set_script(|_| text("done"));
+    runtime.run_conversation_prompt(&id, "go").unwrap();
+    assert!(attention(&runtime).is_empty());
+    assert_eq!(revision(&runtime), before);
+}
+
+#[test]
+fn a_run_that_was_cut_off_is_news_even_if_the_failure_before_was_seen() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| refused());
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "chat").id;
+    runtime.run_conversation_prompt(&id, "go").unwrap_err();
+    runtime.mark_failure_seen(&id).unwrap();
+    let session = runtime.ensure_conversation_session(&id).unwrap();
+    let running = serde_json::from_value(json!({
+        "session_id": session.session_id,
+        "sequence": session.next_event_sequence + 1,
+        "event": { "type": "turn_state", "turn_id": "cut", "status": "running" },
+    }));
+    runtime
+        .engine()
+        .append_session_history(
+            &session.session_id,
+            Vec::new(),
+            vec![running.unwrap()],
+            false,
+        )
+        .unwrap();
+    drop(runtime);
+
+    let runtime = open_with(home.path(), &adapter);
+
+    assert_eq!(attention(&runtime)[0].reason, AttentionReason::Interrupted);
+}
+
+#[test]
+fn tokens_count_once_and_where_they_were_spent() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = open_with(home.path(), &adapter);
+    let source = chat(&runtime, "source").id;
+    for _ in 0..3 {
+        runtime.run_conversation_prompt(&source, "go").unwrap();
+    }
+    assert_eq!(tokens(&runtime, &source), 45);
+
+    let fork = runtime.fork_conversation(&source, None).unwrap().id;
+    assert_eq!(used(&runtime, &fork), None);
+    runtime.run_conversation_prompt(&fork, "go").unwrap();
+    assert_eq!(tokens(&runtime, &fork), 15);
+
+    // The reply that is replaced was paid for as well, also that of the first turn.
+    runtime.regenerate_last_reply(&source).unwrap();
+    assert_eq!(tokens(&runtime, &source), 60);
+    runtime.regenerate_from_user_turn(&source, 0).unwrap();
+    runtime.run_conversation_prompt(&source, "go").unwrap();
+    runtime.run_conversation_prompt(&source, "go").unwrap();
+    assert_eq!(tokens(&runtime, &source), 105);
+
+    let report = runtime.compact_conversation_session(&source).unwrap();
+    assert!(report.compacted);
+    assert_eq!(tokens(&runtime, &source), 105);
+    // Conversations that were compacted before replaced sessions were kept track of.
+    sql(&runtime, "DELETE FROM replaced_agent_sessions;");
+    assert_eq!(tokens(&runtime, &source), 45);
+
+    let total = usage(&runtime, UsageRange::All);
+    assert_eq!(total.tokens, 60);
+    assert_eq!((total.unpriced, total.incomplete), (0, 0));
+    assert!(total.cost_usd.unwrap() > 0.0);
+
+    // What the fork copied does not become its own.
+    runtime.delete_conversation(&source).unwrap();
+    assert_eq!(usage(&runtime, UsageRange::All).tokens, 15);
+}
+
+#[test]
+fn usage_belongs_to_the_day_it_happened() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "chat").id;
+    sql(&runtime, "UPDATE conversations SET created_at = 1;");
+    let now = now_ms();
+    for (days_ago, tokens) in [(0, 1), (6, 10), (7, 100), (29, 1_000), (30, 10_000)] {
+        record(&runtime, &id, now - days_ago * DAY_MS, tokens);
+    }
+    let in_range = |range| {
+        let usage = usage(&runtime, range);
+        (usage.tokens, usage.incomplete)
+    };
+    assert_eq!(in_range(UsageRange::Today), (1, 0));
+    assert_eq!(in_range(UsageRange::Last7Days), (11, 0));
+    assert_eq!(in_range(UsageRange::Last30Days), (1_111, 0));
+    assert_eq!(in_range(UsageRange::All), (11_111, 0));
+
+    // When it happened is not known, so it is only said that something is missing.
+    record(&runtime, &id, 0, 100_000);
+    assert_eq!(in_range(UsageRange::Today), (1, 1));
+    assert_eq!(in_range(UsageRange::All), (111_111, 0));
+}
+
+#[test]
+fn missing_prices_and_missing_usage_are_marked() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = open_with(home.path(), &adapter);
+    let [priced, unpriced, silent, broken] =
+        ["priced", "unpriced", "silent", "broken"].map(|title| chat(&runtime, title).id);
+    runtime
+        .set_conversation_model_override(&unpriced, Some("house-model"))
+        .unwrap();
+    for id in [&priced, &unpriced, &broken] {
+        runtime.run_conversation_prompt(id, "go").unwrap();
+    }
+    adapter.set_script(|_| reply("done", Vec::new(), AgentUsage::default()));
+    runtime.run_conversation_prompt(&silent, "go").unwrap();
+    let session = runtime.ensure_conversation_session(&broken).unwrap();
+    let sessions = home.path().join("agent/sessions.sqlite3");
+    rusqlite::Connection::open(sessions)
+        .unwrap()
+        .execute(
+            "UPDATE agent_sessions SET payload_json = '{' WHERE session_id = ?1",
+            [&session.session_id],
+        )
+        .unwrap();
+
+    let usage = usage(&runtime, UsageRange::Today);
+
+    let mut rows: Vec<_> = usage
+        .conversations
+        .iter()
+        .map(|row| {
+            let cost_known = row.cost_usd.is_some();
+            (row.title.as_str(), row.tokens, cost_known, row.incomplete)
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            ("broken", 0, false, true),
+            ("priced", 15, true, false),
+            ("silent", 0, false, true),
+            ("unpriced", 15, false, false),
+        ]
+    );
+    let totals = (usage.tokens, usage.unpriced, usage.incomplete);
+    assert_eq!(totals, (30, 1, 2));
+    let priced = usage.conversations.iter().find_map(|row| row.cost_usd);
+    assert_eq!(usage.cost_usd, priced);
+}
+
+#[test]
+fn without_a_model_the_overview_still_shows_what_is_there() {
+    let home = home();
+    let runtime = open(home.path(), Vec::new());
+    assert!(attention(&runtime).is_empty());
+    assert_eq!(usage(&runtime, UsageRange::All), ProjectUsage::default());
+
+    let id = chat(&runtime, "chat").id;
+    record(&runtime, &id, now_ms(), 5);
+
+    let usage = usage(&runtime, UsageRange::Today);
+    assert_eq!((usage.tokens, usage.cost_usd, usage.unpriced), (5, None, 1));
+}
+
+#[test]
+fn a_conversation_pays_for_its_subagents() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "chat").id;
+    runtime.run_conversation_prompt(&id, "go").unwrap();
+    // Every step of a subagent reports only what it used itself.
+    let mut replies = vec![
+        text("done"),
+        tool_call("call-1", "workspace.list_dir", json!({ "path": "." })),
+    ];
+    adapter.set_script(move |_| replies.pop().unwrap());
+    spawn(&runtime, &id, None);
+    let today = usage(&runtime, UsageRange::Today);
+    assert_eq!((today.tokens, today.incomplete), (48, 0));
+    assert_eq!(tokens(&runtime, &id), 48);
+    assert_eq!(counted_globally(&runtime), (48, 48));
+
+    // As older versions recorded it.
+    drop(runtime);
+    edit_subagent_logs(home.path(), |event| {
+        event["meta"]["timestamp_unix_ms"] = json!(0)
+    });
+    let runtime = open_with(home.path(), &adapter);
+    let today = usage(&runtime, UsageRange::Today);
+    assert_eq!((today.tokens, today.incomplete), (15, 1));
+    let all = usage(&runtime, UsageRange::All);
+    assert_eq!((all.tokens, all.incomplete), (48, 0));
+}
+
+#[test]
+fn a_turn_that_waited_for_the_user_counts_once() {
+    let home = home();
+    let adapter = ScriptedAdapter::new(vec![write_call("a"), write_call("b"), text("done")]);
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "chat").id;
+    runtime.run_conversation_prompt(&id, "go").unwrap();
+    assert_eq!(tokens(&runtime, &id), 18);
+    approve(&runtime, &id).unwrap();
+    assert_eq!(tokens(&runtime, &id), 36);
+    approve(&runtime, &id).unwrap();
+
+    let chat = used(&runtime, &id).unwrap();
+    assert_eq!((chat.tokens, chat.incomplete), (51, false));
+    assert_eq!(counted_globally(&runtime), (51, 51));
+
+    runtime.fork_conversation(&id, None).unwrap();
+    runtime.compact_conversation_session(&id).unwrap();
+    assert_eq!(usage(&runtime, UsageRange::All).tokens, 51);
+    let stats = runtime.global_usage_stats().unwrap();
+    assert_eq!((stats.total_tokens, stats.total_sessions), (51, 1));
+
+    runtime.delete_conversation(&id).unwrap();
+    assert_eq!(counted_globally(&runtime), (51, 51));
+}
+
+#[test]
+fn what_a_resumed_turn_used_belongs_to_the_day_it_resumed() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "chat").id;
+    sql(&runtime, "UPDATE conversations SET created_at = 1;");
+    let session = runtime.ensure_conversation_session(&id).unwrap();
+    let reports = [(now_ms() - 10 * DAY_MS, 100), (now_ms(), 130)];
+    let events = reports.iter().enumerate().map(|(index, (at_ms, tokens))| {
+        serde_json::from_value(json!({
+            "session_id": session.session_id,
+            "sequence": session.next_event_sequence + 1 + index as u64,
+            "meta": { "event_id": format!("report-{index}"), "timestamp_unix_ms": at_ms },
+            "event": { "type": "usage", "turn_id": "turn", "usage": AgentUsage::new(*tokens, 0) },
+        }))
+        .unwrap()
+    });
+    runtime
+        .engine()
+        .append_session_history(&session.session_id, Vec::new(), events.collect(), false)
+        .unwrap();
+
+    assert_eq!(usage(&runtime, UsageRange::Today).tokens, 30);
+    assert_eq!(usage(&runtime, UsageRange::All).tokens, 130);
+    assert_eq!(counted_globally(&runtime), (130, 30));
+}
+
+#[test]
+fn a_subagent_that_runs_during_a_fork_counts_only_where_it_was_started() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = open_with(home.path(), &adapter);
+    let source = chat(&runtime, "source").id;
+    runtime.run_conversation_prompt(&source, "go").unwrap();
+    let (started, runs) = mpsc::channel();
+    let (go_on, forked) = mpsc::channel();
+    adapter.set_script(move |_| {
+        started.send(()).unwrap();
+        forked.recv().unwrap();
+        text("done")
+    });
+
+    let fork = std::thread::scope(|scope| {
+        scope.spawn(|| spawn(&runtime, &source, None));
+        runs.recv().unwrap();
+        let fork = runtime.fork_conversation(&source, None).unwrap().id;
+        go_on.send(()).unwrap();
+        fork
+    });
+    assert_eq!(tokens(&runtime, &source), 30);
+    assert_eq!(used(&runtime, &fork), None);
+
+    adapter.set_script(|_| text("done"));
+    spawn(&runtime, &fork, None);
+    assert_eq!(tokens(&runtime, &source), 30);
+    assert_eq!(tokens(&runtime, &fork), 15);
+    assert_eq!(usage(&runtime, UsageRange::Today).tokens, 45);
+    assert_eq!(counted_globally(&runtime), (45, 45));
+}
+
+#[test]
+fn subagents_cost_what_the_model_they_ran_on_costs() {
+    let home = home();
+    let agents = home.path().join("agents");
+    std::fs::create_dir(&agents).unwrap();
+    for (name, model) in [
+        ("own", PRICED),
+        ("house", "house-model"),
+        ("same", "inherit"),
+    ] {
+        let agent = format!("---\nname: {name}\nmodel: {model}\n---\nLook.");
+        std::fs::write(agents.join(format!("{name}.md")), agent).unwrap();
+    }
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = open_with(home.path(), &adapter);
+    let chat_on = |model: Option<&str>| {
+        let id = chat(&runtime, "chat").id;
+        runtime.set_conversation_model_override(&id, model).unwrap();
+        runtime.run_conversation_prompt(&id, "go").unwrap();
+        id
+    };
+    let cost =
+        |runtime: &LiliaHarnessRuntime, id: &ConversationId| used(runtime, id).unwrap().cost_usd;
+    let is_about = |cost: Option<f64>, expected: f64| {
+        let cost = cost.unwrap();
+        assert!((cost - expected).abs() < 1e-9, "{cost} is not {expected}");
+    };
+    let priced = cost(&runtime, &chat_on(None)).unwrap();
+    let chat = chat_on(Some("deepseek-chat"));
+    let other = cost(&runtime, &chat).unwrap();
+    assert!((priced - other).abs() > 1e-9);
+
+    spawn(&runtime, &chat, None);
+    spawn(&runtime, &chat, Some("same"));
+    is_about(cost(&runtime, &chat), 3.0 * other);
+    spawn(&runtime, &chat, Some("own"));
+    is_about(cost(&runtime, &chat), 3.0 * other + priced);
+    let stats = runtime.global_usage_stats().unwrap();
+    is_about(Some(stats.estimated_cost_usd), 3.0 * other + 2.0 * priced);
+
+    let unknown = chat_on(None);
+    spawn(&runtime, &unknown, Some("house"));
+    assert_eq!(cost(&runtime, &unknown), None);
+
+    // Older versions did not record the model: that of a custom agent stays unknown.
+    let old = chat_on(Some("deepseek-chat"));
+    spawn(&runtime, &old, Some("explorer"));
+    drop(runtime);
+    edit_subagent_logs(home.path(), |event| {
+        event["event"].as_object_mut().unwrap().remove("metadata");
+    });
+    let runtime = open_with(home.path(), &adapter);
+    is_about(cost(&runtime, &old), 2.0 * other);
+    assert_eq!(cost(&runtime, &chat), None);
+}
+
+#[test]
+fn usage_that_was_lost_after_the_user_answered_is_marked() {
+    let home = home();
+    let adapter = ScriptedAdapter::new(vec![write_call("a"), refused()]);
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "chat").id;
+    runtime.run_conversation_prompt(&id, "go").unwrap();
+    assert!(!used(&runtime, &id).unwrap().incomplete);
+    approve(&runtime, &id).unwrap_err();
+
+    for range in [UsageRange::Today, UsageRange::All] {
+        let usage = usage(&runtime, range);
+        assert_eq!((usage.tokens, usage.incomplete), (18, 1));
+    }
+}
+
+#[test]
+fn a_failure_cannot_be_seen_before_it_happened() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = Arc::new(open_with(home.path(), &adapter));
+    let id = chat(&runtime, "chat").id;
+    runtime.run_conversation_prompt(&id, "go").unwrap();
+    let opened = Arc::new(OnceLock::new());
+    let (weak, viewed) = (Arc::downgrade(&runtime), Arc::clone(&opened));
+    let chat = id.clone();
+    adapter.set_script(move |_| {
+        let result = weak.upgrade().unwrap().mark_failure_seen(&chat);
+        viewed.set(result.is_ok()).unwrap();
+        refused()
+    });
+    runtime.run_conversation_prompt(&id, "go").unwrap_err();
+
+    assert_eq!(opened.get(), Some(&true));
+    assert_eq!(attention(&runtime).len(), 1);
+    runtime.mark_failure_seen(&id).unwrap();
+    assert!(attention(&runtime).is_empty());
+}
+
+#[test]
+fn a_failure_that_left_no_trace_does_not_show_an_older_error() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| refused());
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "chat").id;
+    runtime.run_conversation_prompt(&id, "go").unwrap_err();
+    let before = attention(&runtime).remove(0);
+    assert!(matches!(before.reason, AttentionReason::Failed(Some(_))));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+
+    let db = sessions_db(home.path());
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE UPDATE ON agent_sessions
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    runtime.run_conversation_prompt(&id, "go").unwrap_err();
+
+    let after = attention(&runtime).remove(0);
+    assert_eq!(after.reason, AttentionReason::Failed(None));
+    assert!(after.since > before.since);
+}
+
+#[test]
+fn a_conversation_whose_question_cannot_be_read_still_waits() {
+    let home = home();
+    let adapter = ScriptedAdapter::new(vec![write_call("a")]);
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "a\u{202e}b\nc").id;
+    runtime.run_conversation_prompt(&id, "go").unwrap();
+    sql(&runtime, "DELETE FROM agent_session_bindings;");
+
+    let found = attention(&runtime).remove(0);
+    let AttentionReason::Question(text) = found.reason else {
+        panic!("{found:?}");
+    };
+    assert!(!text.is_empty());
+    assert_eq!(found.title, "ab c");
+}

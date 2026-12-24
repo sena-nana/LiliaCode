@@ -10,6 +10,7 @@ use lilia_contracts::{ConversationId, ProductConversation};
 use mutsuki_agent_contracts::{AgentEvent, AgentRunResult, AgentRunStatus, AgentSession};
 
 use crate::HarnessError;
+use crate::conversation_bridge::now_unix_ms;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ConversationRunState {
@@ -80,6 +81,7 @@ pub struct ConversationRunStates {
 struct Entry {
     active_runs: usize,
     settled: Option<ConversationRunState>,
+    new_turn_started_at: i64,
 }
 
 impl Entry {
@@ -99,6 +101,14 @@ impl ConversationRunStates {
 
     pub fn state(&self, conversation_id: &ConversationId) -> ConversationRunState {
         self.known_state(conversation_id).unwrap_or_default()
+    }
+
+    /// When the last run that did not resume a turn started, 0 if none did since the program was
+    /// opened.
+    pub(crate) fn new_turn_started_at(&self, conversation_id: &ConversationId) -> i64 {
+        lock(&self.entries)
+            .get(conversation_id)
+            .map_or(0, |entry| entry.new_turn_started_at)
     }
 
     /// Whether no turn of the conversation is known. An imported one is unknown until it is opened.
@@ -154,8 +164,17 @@ impl ConversationRunStates {
 
     /// Marks the conversation as running until the returned value is finished or dropped. Runs can
     /// nest: a resumed turn may start another one.
-    pub(crate) fn start(self: &Arc<Self>, conversation_id: &ConversationId) -> ActiveRun {
-        self.change(conversation_id, |entry| entry.active_runs += 1);
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        conversation_id: &ConversationId,
+        resuming: bool,
+    ) -> ActiveRun {
+        self.change(conversation_id, |entry| {
+            entry.active_runs += 1;
+            if !resuming {
+                entry.new_turn_started_at = now_unix_ms();
+            }
+        });
         ActiveRun {
             states: Arc::clone(self),
             conversation_id: conversation_id.clone(),

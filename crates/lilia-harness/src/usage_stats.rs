@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use mutsuki_agent_contracts::{AgentEvent, AgentSession, AgentUsage};
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ use crate::pricing::{
     estimate_usage_cost_usd_for_protocol, input_tokens_exclude_cache_for_protocol,
     lookup_model_spec,
 };
+use crate::session_digest::UsageIncreases;
 
 pub const DEFAULT_USAGE_HEATMAP_WEEKS: usize = 26;
 
@@ -108,7 +109,7 @@ pub fn weekday_mon0(days_since_epoch: i64) -> u8 {
     (days_since_epoch + 3).rem_euclid(7) as u8
 }
 
-fn local_day_from_unix_ms(unix_ms: i64, tz_offset_secs: i64) -> i64 {
+pub(crate) fn local_day_from_unix_ms(unix_ms: i64, tz_offset_secs: i64) -> i64 {
     let local_secs = unix_ms.div_euclid(1_000).saturating_add(tz_offset_secs);
     local_secs.div_euclid(86_400)
 }
@@ -116,6 +117,94 @@ fn local_day_from_unix_ms(unix_ms: i64, tz_offset_secs: i64) -> i64 {
 fn local_hour_from_unix_ms(unix_ms: i64, tz_offset_secs: i64) -> u8 {
     let local_secs = unix_ms.div_euclid(1_000).saturating_add(tz_offset_secs);
     local_secs.div_euclid(3_600).rem_euclid(24) as u8
+}
+
+pub(crate) fn usage_tokens(usage: &AgentUsage) -> u64 {
+    if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage.input_tokens.saturating_add(usage.output_tokens)
+    }
+}
+
+pub(crate) fn add_usage(sum: &mut AgentUsage, usage: &AgentUsage) {
+    let add = |sum: &mut u64, more: u64| *sum = sum.saturating_add(more);
+    add(&mut sum.input_tokens, usage.input_tokens);
+    add(&mut sum.output_tokens, usage.output_tokens);
+    add(&mut sum.cache_read_tokens, usage.cache_read_tokens);
+    add(&mut sum.cache_creation_tokens, usage.cache_creation_tokens);
+    add(&mut sum.total_tokens, usage_tokens(usage));
+}
+
+/// `None` if the price of the model is not known.
+pub(crate) fn usage_cost_usd(
+    protocol_family: Option<&str>,
+    model_id: Option<&str>,
+    usage: &AgentUsage,
+) -> Option<f64> {
+    let model = model_id.map(str::trim).filter(|model| !model.is_empty())?;
+    lookup_model_spec(model)?;
+    Some(estimate_usage_cost_usd_for_protocol(
+        protocol_family,
+        Some(model),
+        usage,
+    ))
+}
+
+/// What a session adds to the statistics.
+struct SessionLog<'a> {
+    input: &'a SessionUsageInput<'a>,
+    /// Without those that an earlier session has as well: a fork starts with a copy of its source.
+    entries: Vec<LogEntry>,
+    has_message_events: bool,
+}
+
+struct LogEntry {
+    /// Unix epoch milliseconds, 0 if it is not known.
+    at_ms: i64,
+    /// `None` for a message.
+    usage: Option<AgentUsage>,
+}
+
+fn session_logs<'a>(records: &'a [SessionUsageInput<'a>]) -> Vec<SessionLog<'a>> {
+    let mut counted = HashSet::new();
+    records
+        .iter()
+        .map(|input| {
+            let mut increases = UsageIncreases::default();
+            let mut log = SessionLog {
+                input,
+                entries: Vec::new(),
+                has_message_events: false,
+            };
+            for envelope in &input.session.events {
+                let usage = increases.next(envelope);
+                let turn_id = match &envelope.event {
+                    AgentEvent::UserMessage { turn_id, .. }
+                    | AgentEvent::FinalResponse { turn_id, .. } => {
+                        log.has_message_events = true;
+                        turn_id
+                    }
+                    AgentEvent::Usage { turn_id, .. } => turn_id,
+                    _ => continue,
+                };
+                let meta = &envelope.meta;
+                let kind = std::mem::discriminant(&envelope.event);
+                if counted.insert((kind, turn_id, &meta.event_id, meta.timestamp_unix_ms)) {
+                    let recorded_at = i64::try_from(meta.timestamp_unix_ms).unwrap_or(0);
+                    log.entries.push(LogEntry {
+                        at_ms: if recorded_at > 0 {
+                            recorded_at
+                        } else {
+                            input.updated_at_ms.max(0)
+                        },
+                        usage,
+                    });
+                }
+            }
+            log
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -130,7 +219,7 @@ struct ModelAccum {
 }
 
 fn compute_range_stats(
-    records: &[SessionUsageInput<'_>],
+    logs: &[SessionLog<'_>],
     today_day: i64,
     start_day: i64,
     end_day: i64,
@@ -163,18 +252,15 @@ fn compute_range_stats(
     let mut named_model_tokens: BTreeMap<String, u64> = BTreeMap::new();
     let mut model_accums: BTreeMap<String, ModelAccum> = BTreeMap::new();
 
-    for record in records {
+    for log in logs {
+        let record = log.input;
         let mut session_usage = AgentUsage::default();
         let mut session_has_usage = false;
         let mut session_messages = 0u64;
         let fallback_ts = record.updated_at_ms.max(0);
 
-        for env in &record.session.events {
-            let raw_ts = if env.meta.timestamp_unix_ms > 0 {
-                i64::try_from(env.meta.timestamp_unix_ms).unwrap_or(fallback_ts)
-            } else {
-                fallback_ts
-            };
+        for entry in &log.entries {
+            let raw_ts = entry.at_ms;
             let event_in_range = if raw_ts > 0 {
                 day_in_range(local_day_from_unix_ms(raw_ts, tz_offset_secs))
             } else {
@@ -184,30 +270,11 @@ fn compute_range_stats(
                 continue;
             }
 
-            match &env.event {
-                AgentEvent::UserMessage { .. } | AgentEvent::FinalResponse { .. } => {
-                    session_messages = session_messages.saturating_add(1);
-                }
-                AgentEvent::Usage { usage, .. } => {
-                    let event_total = if usage.total_tokens > 0 {
-                        usage.total_tokens
-                    } else {
-                        usage.input_tokens.saturating_add(usage.output_tokens)
-                    };
-                    session_usage.input_tokens = session_usage
-                        .input_tokens
-                        .saturating_add(usage.input_tokens);
-                    session_usage.output_tokens = session_usage
-                        .output_tokens
-                        .saturating_add(usage.output_tokens);
-                    session_usage.cache_read_tokens = session_usage
-                        .cache_read_tokens
-                        .saturating_add(usage.cache_read_tokens);
-                    session_usage.cache_creation_tokens = session_usage
-                        .cache_creation_tokens
-                        .saturating_add(usage.cache_creation_tokens);
-                    session_usage.total_tokens =
-                        session_usage.total_tokens.saturating_add(event_total);
+            match &entry.usage {
+                None => session_messages = session_messages.saturating_add(1),
+                Some(usage) => {
+                    let event_total = usage_tokens(usage);
+                    add_usage(&mut session_usage, usage);
                     if event_total > 0 {
                         session_has_usage = true;
                     }
@@ -225,11 +292,10 @@ fn compute_range_stats(
                         hourly_tokens[hour] = hourly_tokens[hour].saturating_add(event_total);
                     }
                 }
-                _ => {}
             }
         }
 
-        if session_messages == 0 && !record.session.messages.is_empty() {
+        if !log.has_message_events && !record.session.messages.is_empty() {
             let fallback_in_range = if fallback_ts > 0 {
                 day_in_range(local_day_from_unix_ms(fallback_ts, tz_offset_secs))
             } else {
@@ -280,10 +346,9 @@ fn compute_range_stats(
         let mut session_has_cost = false;
         if let Some(model) = clean_model {
             *named_model_tokens.entry(model.to_owned()).or_insert(0) += session_usage.total_tokens;
-            if lookup_model_spec(model).is_some() {
+            if let Some(cost) = usage_cost_usd(protocol, Some(model), &session_usage) {
                 session_has_cost = true;
-                session_cost =
-                    estimate_usage_cost_usd_for_protocol(protocol, Some(model), &session_usage);
+                session_cost = cost;
                 has_cost_estimate = true;
                 estimated_cost_usd += session_cost;
             }
@@ -440,8 +505,9 @@ pub fn compute_global_usage_stats(
     let start_day = current_week_monday - ((weeks - 1) as i64) * 7;
     let end_day = current_week_monday + 6;
 
+    let logs = session_logs(records);
     let all = compute_range_stats(
-        records,
+        &logs,
         today_day,
         start_day,
         end_day,
@@ -450,7 +516,7 @@ pub fn compute_global_usage_stats(
         None,
     );
     let range_30d = compute_range_stats(
-        records,
+        &logs,
         today_day,
         start_day,
         end_day,
@@ -459,7 +525,7 @@ pub fn compute_global_usage_stats(
         Some(30),
     );
     let range_7d = compute_range_stats(
-        records,
+        &logs,
         today_day,
         start_day,
         end_day,

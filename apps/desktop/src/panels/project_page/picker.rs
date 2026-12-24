@@ -20,7 +20,7 @@ use super::parts::{column, hint, row};
 use super::status_glyph;
 use crate::messages::ProjectPageMsg;
 use crate::panels::truncating_text;
-use crate::store::{MilestoneChoice, TaskChoice};
+use crate::store::{MilestoneChoice, TagChoice, TaskChoice};
 use crate::target_ids::{self, bind_target};
 use crate::view::DesktopDispatcher;
 
@@ -78,22 +78,44 @@ impl Choice for MilestoneChoice {
     }
 
     fn leading(&self) -> AnyView {
-        let mark = self.chosen.then(|| {
-            widget(
-                IconGlyph::new(tabler::CHECK)
-                    .size(MARK_PX)
-                    .role(SemanticColorRole::Accent)
-                    .decorative(),
-            )
-        });
-        widget(Stack::row(0.0).width(LengthSpec::Px(MARK_PX)).shrink(0.0))
-            .children(mark)
-            .into_any()
+        choice_mark(self.chosen)
     }
 
     fn is_chosen(&self) -> bool {
         self.chosen
     }
+}
+
+impl Choice for TagChoice {
+    fn key(&self) -> &str {
+        self.tag.as_deref().unwrap_or_default()
+    }
+
+    fn title(&self) -> &str {
+        self.tag.as_deref().unwrap_or("全部")
+    }
+
+    fn leading(&self) -> AnyView {
+        choice_mark(self.chosen)
+    }
+
+    fn is_chosen(&self) -> bool {
+        self.chosen
+    }
+}
+
+fn choice_mark(chosen: bool) -> AnyView {
+    let mark = chosen.then(|| {
+        widget(
+            IconGlyph::new(tabler::CHECK)
+                .size(MARK_PX)
+                .role(SemanticColorRole::Accent)
+                .decorative(),
+        )
+    });
+    widget(Stack::row(0.0).width(LengthSpec::Px(MARK_PX)).shrink(0.0))
+        .children(mark)
+        .into_any()
 }
 
 pub(super) struct TaskPicker<F, C> {

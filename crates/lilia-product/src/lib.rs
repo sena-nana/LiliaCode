@@ -8,6 +8,7 @@ mod command;
 mod milestone;
 mod notify;
 mod outcome;
+mod overview;
 mod query;
 mod service;
 mod task;
@@ -22,7 +23,11 @@ pub use milestone::{
 };
 pub use notify::{News, Subscription};
 pub use outcome::{CommandError, CommandOutcome, CommandResult, CommandValue, TaskName};
+pub use overview::{
+    Attention, AttentionReason, AttentionSubject, ProjectOverview, RunFailure, StatusCounts,
+    project_overview,
+};
 pub use query::{Readiness, readiness, waiting_tasks};
 pub use service::ProductService;
 pub use task::allowed_statuses;
-pub use text::{show_hidden_characters, visible_block, visible_line};
+pub use text::{show_hidden_characters, visible_block, visible_excerpt, visible_line};

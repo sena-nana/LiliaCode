@@ -292,7 +292,7 @@ pub fn today(store: Store<WorkbenchStore>) -> LocalDate {
     local_date(store.shell().now_unix_ms().get())
 }
 
-fn local_date(at_ms: i64) -> LocalDate {
+pub fn local_date(at_ms: i64) -> LocalDate {
     const LAST_DAY: i64 = 2_932_896;
     let seconds = at_ms.div_euclid(1000);
     let local = seconds + i64::from(local_timezone_offset_secs(seconds));

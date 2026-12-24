@@ -307,6 +307,15 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
+        let is_gone = ConversationId::new(conversation_id).is_ok_and(|id| {
+            let found = self.harness_read().product_store().get_conversation(&id);
+            matches!(found, Err(ProductError::NotFound { .. }))
+        });
+        if is_gone {
+            self.show_toast(store, "error", "会话已不存在");
+            cx.flush_reactive()?;
+            return Ok(());
+        }
         if store.shell().active_tab().get_untracked().is_full_page() {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }

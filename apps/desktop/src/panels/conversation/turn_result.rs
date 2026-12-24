@@ -7,15 +7,16 @@ use nana_ui::runtime::{
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, ThemeToken, TypeRole};
 use nana_ui::{ButtonKind, Icon};
 
-use crate::messages::{CodingMsg, ConversationMsg, DesktopMessage};
+use crate::messages::{CodingMsg, ConversationMsg, DesktopMessage, ProjectPageMsg};
 use crate::panels::{line_count, truncating_text};
 use crate::store::{
-    ConversationStoreStoreFields, ResultState, TimelineStoreStoreFields, TurnResult,
-    TurnResultLine, WorkbenchStore, WorkbenchStoreStoreFields, active_conversation_capabilities,
-    turn_ending_at,
+    ConversationStoreStoreFields, ResultState, ShellStoreStoreFields, TimelineStoreStoreFields,
+    TurnResult, TurnResultLine, WorkbenchStore, WorkbenchStoreStoreFields,
+    active_conversation_capabilities, task_of_conversation, turn_ending_at,
 };
 use crate::target_ids::{
-    bind_target, turn_result_changes_target_id, turn_result_target_id, turn_result_undo_target_id,
+    bind_target, turn_result_changes_target_id, turn_result_target_id, turn_result_task_target_id,
+    turn_result_undo_target_id,
 };
 
 /// The result of the turn that ends with row `row_id`, if any.
@@ -86,8 +87,20 @@ fn result_card(wb: Store<WorkbenchStore>, result: &TurnResult) -> impl IntoView 
         .into_iter()
         .chain(result.lines.iter().map(|line| result_line(line).into_any()))
         .collect();
-    let actions =
-        (result.files_changed > 0 || result.incomplete).then(|| actions(wb, &result.turn_id));
+    let actions = {
+        let has_changes = result.files_changed > 0 || result.incomplete;
+        let turn_id = result.turn_id.clone();
+        dynamic(
+            move || {
+                let active = wb.shell().active_conversation_id().get();
+                task_of_conversation(wb, &active).map(|task| task.id.as_str().to_owned())
+            },
+            move |task| {
+                (has_changes || task.is_some())
+                    .then(|| actions(wb, &turn_id, has_changes, task.clone()))
+            },
+        )
+    };
 
     let card = widget(
         Stack::column(0.0)
@@ -166,25 +179,50 @@ fn result_line(line: &TurnResultLine) -> impl IntoView {
     line_row(icon, role, line.label.clone(), command)
 }
 
-fn actions(wb: Store<WorkbenchStore>, turn_id: &str) -> impl IntoView {
+fn actions(
+    wb: Store<WorkbenchStore>,
+    turn_id: &str,
+    has_changes: bool,
+    task: Option<String>,
+) -> impl IntoView + use<> {
     let (undoable, undone, viewed) = (turn_id.to_owned(), turn_id.to_owned(), turn_id.to_owned());
     let undo_target = turn_result_undo_target_id(turn_id);
-    let view = bind_target(
-        widget(
-            Button::new("查看变更")
-                .kind(ButtonKind::Primary)
-                .size(ControlSize::Small),
+    let view =
+        |label: &'static str, target: String, open: Box<dyn Fn() -> DesktopMessage + Send>| {
+            bind_target(
+                widget(
+                    Button::new(label)
+                        .kind(ButtonKind::Primary)
+                        .size(ControlSize::Small),
+                )
+                .on_cx(move |_, _: &Activate, cx| cx.dispatch_program_all(open())),
+                target,
+            )
+        };
+    let view_changes = has_changes.then(|| {
+        let turn_id = viewed;
+        let open = move || {
+            let turn_id = turn_id.clone();
+            CodingMsg::OpenTurnChanges { turn_id }.into()
+        };
+        view(
+            "查看变更",
+            turn_result_changes_target_id(&undone),
+            Box::new(open),
         )
-        .on_cx(move |_, _: &Activate, cx| {
-            cx.dispatch_program_all(DesktopMessage::from(CodingMsg::OpenTurnChanges {
-                turn_id: viewed.clone(),
-            }));
-        }),
-        turn_result_changes_target_id(turn_id),
-    );
+    });
+    let view_task = task.map(|task| {
+        let open = move || ProjectPageMsg::OpenTask(task.clone()).into();
+        view(
+            "查看任务",
+            turn_result_task_target_id(&undone),
+            Box::new(open),
+        )
+    });
     let undo = when(
         move || {
-            active_conversation_capabilities(wb).can_mutate_timeline
+            has_changes
+                && active_conversation_capabilities(wb).can_mutate_timeline
                 && !super::is_active_conversation_generating(wb)
                 && wb
                     .conversation()
@@ -222,5 +260,5 @@ fn actions(wb: Store<WorkbenchStore>, turn_id: &str) -> impl IntoView {
             .wrap(true)
             .align(AlignSpec::Center),
     )
-    .children((view, undo))
+    .children((view_changes, view_task, undo))
 }
