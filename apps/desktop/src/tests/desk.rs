@@ -27,6 +27,7 @@ pub(super) struct Desk {
     pub(super) document: RuntimeDocument,
     shaper: NanaTextShaper,
     clock: std::time::Duration,
+    pub(super) viewport: Size,
 }
 
 impl Desk {
@@ -57,6 +58,7 @@ impl Desk {
             document,
             shaper: NanaTextShaper::default(),
             clock: std::time::Duration::ZERO,
+            viewport: VIEWPORT,
         }
     }
 
@@ -84,7 +86,7 @@ impl Desk {
         self.document.context_mut().flush_reactive().unwrap();
         self.document
             .flush(
-                LayoutViewport::new(VIEWPORT.width as f32, VIEWPORT.height as f32),
+                LayoutViewport::new(self.viewport.width as f32, self.viewport.height as f32),
                 &mut self.shaper,
             )
             .unwrap();
@@ -201,7 +203,7 @@ pub(super) fn snapshot(
         desk.layout();
     }
     let image = snapshots
-        .paint_image(desk.document.scene(), VIEWPORT, [0.0; 4], None, None)
+        .paint_image(desk.document.scene(), desk.viewport, [0.0; 4], None, None)
         .unwrap();
     let pixels = image.pixels();
     assert!(
@@ -213,7 +215,11 @@ pub(super) fn snapshot(
     );
     if let Some(out) = std::env::var_os(variable).map(std::path::PathBuf::from) {
         std::fs::create_dir_all(&out).unwrap();
-        nana_ui_devtools::offscreen::write_png(&out.join(format!("{name}.png")), VIEWPORT, pixels)
-            .unwrap();
+        nana_ui_devtools::offscreen::write_png(
+            &out.join(format!("{name}.png")),
+            desk.viewport,
+            pixels,
+        )
+        .unwrap();
     }
 }

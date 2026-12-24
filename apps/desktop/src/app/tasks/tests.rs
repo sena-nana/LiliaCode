@@ -10,12 +10,23 @@ use super::*;
 use crate::app::coding::Lanes;
 use crate::messages::{CodingMsg, PendingConfirmAction, ShellMsg};
 use crate::store::{
-    FilesStoreStoreFields, GitStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    FilesStoreStoreFields, GitStoreStoreFields, NewTaskDraftStoreFields,
+    ProjectPageStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab,
 };
 
 const SECOND: WindowId = WindowId(2);
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+impl TaskExecutor {
+    pub(in crate::app) fn hold(&self, task: Task) {
+        self.submit(task);
+    }
+
+    pub(in crate::app) fn has_work(&self) -> bool {
+        lock(&self.0).entries().next().is_some()
+    }
+}
 
 struct Host {
     app: LiliaDesktopApp,
@@ -58,20 +69,24 @@ impl Host {
             host.git(args);
         }
         for &window in windows {
-            let id = DocumentId::new(7_000 + window.0).expect("document id");
-            let mut document = RuntimeDocument::new(id);
-            host.app
-                .mount_window(window, document.context_mut(), id)
-                .expect("mount");
-            host.documents.insert(window, document);
-            let shell = host.store(window).shell();
-            shell.active_project_id().set(host.project.clone());
-            let outbox = host.outbox.clone();
-            host.app.tasks.attach(window, move |message| {
-                let _ = outbox.send((window, message));
-            });
+            host.open_window(window);
         }
         host
+    }
+
+    fn open_window(&mut self, window: WindowId) {
+        let id = DocumentId::new(7_000 + window.0).expect("document id");
+        let mut document = RuntimeDocument::new(id);
+        self.app
+            .mount_window(window, document.context_mut(), id)
+            .expect("mount");
+        self.documents.insert(window, document);
+        let shell = self.store(window).shell();
+        shell.active_project_id().set(self.project.clone());
+        let outbox = self.outbox.clone();
+        self.app.tasks.attach(window, move |message| {
+            let _ = outbox.send((window, message));
+        });
     }
 
     fn git(&self, args: &[&str]) -> String {
@@ -702,6 +717,181 @@ fn unfinished_writes_ask_before_the_last_window_closes() {
     release.send(()).expect("release");
     host.settle();
     assert!(!asks(&mut host, WindowId::PRIMARY));
+}
+
+fn new_task_title(host: &Host, window: WindowId, title: &str) {
+    let page = host.store(window).project_page();
+    page.new_task().title().set(title.into());
+}
+
+fn asks(host: &Host, window: WindowId) -> bool {
+    host.store(window).shell().confirm_open().get_untracked()
+}
+
+fn answer(
+    host: &mut Host,
+    window: WindowId,
+    message: impl Into<DesktopMessage>,
+) -> Vec<WindowCommand> {
+    let cx = host.documents.get_mut(&window).unwrap().context_mut();
+    let answer = host
+        .app
+        .process_desktop_message(window, cx, None, message.into());
+    answer.expect("message")
+}
+
+#[test]
+fn one_confirmed_close_does_not_let_the_next_window_close_unasked() {
+    let mut host = Host::open(&[WindowId::PRIMARY, SECOND]);
+    for window in [SECOND, WindowId::PRIMARY] {
+        new_task_title(&host, window, "还没创建");
+        ask_to_close(&mut host, window);
+        let commands = answer(&mut host, window, ShellMsg::ConfirmPendingAction);
+        assert_eq!(commands, [WindowCommand::Close(window)]);
+        host.close(window);
+    }
+}
+
+fn quit(host: &mut Host) {
+    let main = host.documents.get_mut(&WindowId::PRIMARY).unwrap();
+    let quit = crate::app::tray::TrayEvent::Quit;
+    let commands = host
+        .app
+        .handle_tray_event(WindowId::PRIMARY, main.context_mut(), quit);
+    assert_eq!(commands.unwrap(), []);
+}
+
+/// Waits for the next window told to close, with what it answered.
+fn turn(host: &mut Host) -> (WindowId, Vec<WindowCommand>) {
+    loop {
+        let (window, message) = host.inbox.recv_timeout(TIMEOUT).expect("a window's turn");
+        let is_turn = matches!(message, DesktopMessage::Shell(ShellMsg::CloseToQuit));
+        let commands = answer(host, window, message);
+        if is_turn {
+            return (window, commands);
+        }
+    }
+}
+
+fn ask_to_close(host: &mut Host, window: WindowId) {
+    let cx = host.documents.get_mut(&window).unwrap().context_mut();
+    let update = host.app.handle_close_requested(window, Some(cx));
+    assert_eq!(update.window_commands, []);
+    assert!(asks(host, window));
+}
+
+fn has_project(host: &Host) -> bool {
+    let projects = host.app.harness_read().list_projects().expect("projects");
+    projects.iter().any(|p| p.id.as_str() == host.project)
+}
+
+#[test]
+fn a_confirmation_only_answers_what_its_own_window_asked() {
+    for project_first in [true, false] {
+        for delete_answered_first in [true, false] {
+            let mut host = Host::open(&[WindowId::PRIMARY, SECOND]);
+            new_task_title(&host, SECOND, "还没创建");
+            let delete = PendingConfirmAction::DeleteProject(host.project.clone());
+            if project_first {
+                host.send(WindowId::PRIMARY, ShellMsg::RequestConfirm(delete));
+                ask_to_close(&mut host, SECOND);
+            } else {
+                ask_to_close(&mut host, SECOND);
+                host.send(WindowId::PRIMARY, ShellMsg::RequestConfirm(delete));
+            }
+
+            if delete_answered_first {
+                let commands = answer(&mut host, WindowId::PRIMARY, ShellMsg::ConfirmPendingAction);
+                assert_eq!(commands, []);
+                assert!(!has_project(&host));
+                assert!(asks(&host, SECOND));
+            }
+            let commands = answer(&mut host, SECOND, ShellMsg::ConfirmPendingAction);
+            assert_eq!(commands, [WindowCommand::Close(SECOND)]);
+            if !delete_answered_first {
+                assert!(has_project(&host));
+                assert!(asks(&host, WindowId::PRIMARY));
+            }
+        }
+    }
+}
+
+#[test]
+fn canceling_another_question_does_not_stop_quitting() {
+    let mut host = Host::open(&[WindowId::PRIMARY, SECOND]);
+    new_task_title(&host, SECOND, "还没创建");
+    let delete = PendingConfirmAction::DeleteProject(host.project.clone());
+    host.send(WindowId::PRIMARY, ShellMsg::RequestConfirm(delete));
+    quit(&mut host);
+    assert_eq!(turn(&mut host).0, SECOND);
+    assert!(asks(&host, SECOND));
+    answer(&mut host, WindowId::PRIMARY, ShellMsg::CancelPendingAction);
+    assert!(has_project(&host));
+
+    let commands = answer(&mut host, SECOND, ShellMsg::ConfirmPendingAction);
+    assert_eq!(commands, [WindowCommand::Close(SECOND)]);
+    host.close(SECOND);
+    let main = WindowId::PRIMARY;
+    assert_eq!(turn(&mut host), (main, vec![WindowCommand::Close(main)]));
+}
+
+#[test]
+fn a_window_opened_while_quitting_closes_before_the_main_one() {
+    let main = WindowId::PRIMARY;
+    for main_asks in [false, true] {
+        let mut host = Host::open(&[main, SECOND]);
+        if main_asks {
+            host.close(SECOND);
+            new_task_title(&host, main, "还没创建");
+            let document = host.documents.get_mut(&main).unwrap();
+            let quit = crate::app::tray::TrayEvent::Quit;
+            let app = &mut host.app;
+            let commands = app.handle_tray_event(main, document.context_mut(), quit);
+            assert!(!commands.unwrap().contains(&WindowCommand::Close(main)));
+            assert!(asks(&host, main));
+            host.open_window(SECOND);
+            assert_eq!(answer(&mut host, main, ShellMsg::ConfirmPendingAction), []);
+        } else {
+            quit(&mut host);
+            assert_eq!(
+                turn(&mut host),
+                (SECOND, vec![WindowCommand::Close(SECOND)])
+            );
+            host.close(SECOND);
+            host.open_window(SECOND);
+            assert_eq!(turn(&mut host), (main, vec![]));
+        }
+        assert_eq!(
+            turn(&mut host),
+            (SECOND, vec![WindowCommand::Close(SECOND)])
+        );
+        host.close(SECOND);
+        new_task_title(&host, main, "");
+        assert_eq!(turn(&mut host), (main, vec![WindowCommand::Close(main)]));
+    }
+}
+
+#[test]
+fn quitting_asks_every_window_and_stops_when_the_user_cancels() {
+    let mut host = Host::open(&[WindowId::PRIMARY, SECOND]);
+    new_task_title(&host, SECOND, "还没创建");
+    new_task_title(&host, WindowId::PRIMARY, "也没创建");
+
+    quit(&mut host);
+    assert_eq!(turn(&mut host).0, SECOND);
+    assert!(asks(&host, SECOND) && !asks(&host, WindowId::PRIMARY));
+    answer(&mut host, SECOND, ShellMsg::CancelPendingAction);
+    assert!(!host.app.ui.quitting);
+
+    quit(&mut host);
+    assert_eq!(turn(&mut host).0, SECOND);
+    let commands = answer(&mut host, SECOND, ShellMsg::ConfirmPendingAction);
+    assert_eq!(commands, [WindowCommand::Close(SECOND)]);
+    host.close(SECOND);
+    assert_eq!(turn(&mut host).0, WindowId::PRIMARY);
+    assert!(asks(&host, WindowId::PRIMARY));
+    let commands = answer(&mut host, WindowId::PRIMARY, ShellMsg::ConfirmPendingAction);
+    assert_eq!(commands, [WindowCommand::Close(WindowId::PRIMARY)]);
 }
 
 #[test]

@@ -29,7 +29,7 @@ impl Desk {
         self.send(ShellMsg::NewConversationInProject(project));
     }
 
-    fn active(&self) -> String {
+    pub(super) fn active(&self) -> String {
         self.store()
             .shell()
             .active_conversation_id()
@@ -45,7 +45,7 @@ impl Desk {
         self.send(ConversationMsg::SubmitPrompt);
     }
 
-    fn click(&mut self, target: &str) {
+    pub(super) fn click(&mut self, target: &str) {
         let answer = crate::agent_debug::handle_sync_request(
             &mut self.app,
             WindowId::PRIMARY,

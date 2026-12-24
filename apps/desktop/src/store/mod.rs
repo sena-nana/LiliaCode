@@ -1,6 +1,7 @@
 pub mod attention;
 pub mod conversation;
 pub mod overlay;
+pub mod project_page;
 pub mod settings;
 pub mod shell;
 pub mod tools;
@@ -18,6 +19,7 @@ use crate::timeline::timeline_entries_from_harness;
 pub use attention::*;
 pub use conversation::*;
 pub use overlay::*;
+pub use project_page::*;
 pub use settings::*;
 pub use shell::*;
 pub use tools::*;
@@ -31,6 +33,8 @@ pub enum WorkbenchTab {
     Terminal,
     Subagents,
     Browser,
+    /// The tasks of a project. Opened from the sidebar, not by an action of its own.
+    Tasks,
     Settings,
 }
 
@@ -53,6 +57,7 @@ impl WorkbenchTab {
             Self::Terminal => "Terminal",
             Self::Subagents => "Subagents",
             Self::Browser => "Browser",
+            Self::Tasks => "Tasks",
             Self::Settings => "Settings",
         }
     }
@@ -65,12 +70,13 @@ impl WorkbenchTab {
             Self::Terminal => "terminal",
             Self::Subagents => "subagents",
             Self::Browser => "browser",
+            Self::Tasks => "tasks",
             Self::Settings => "settings",
         }
     }
 
     pub const fn is_full_page(self) -> bool {
-        matches!(self, Self::Settings)
+        matches!(self, Self::Tasks | Self::Settings)
     }
 
     pub const fn is_inspector_detail(self) -> bool {
@@ -125,6 +131,7 @@ pub struct WorkbenchStore {
     pub conversation: ConversationStore,
     pub tools: ToolsStore,
     pub settings: SettingsStore,
+    pub project_page: ProjectPageStore,
 }
 
 impl WorkbenchStore {
@@ -134,6 +141,7 @@ impl WorkbenchStore {
             conversation: ConversationStore::initial(mode),
             tools: ToolsStore::initial(String::from("未检查 Git 仓库")),
             settings: SettingsStore::initial(mode),
+            project_page: ProjectPageStore::default(),
         }
     }
 
@@ -197,6 +205,7 @@ impl WorkbenchStore {
             conversation,
             tools,
             settings,
+            project_page: ProjectPageStore::default(),
         }
     }
 }

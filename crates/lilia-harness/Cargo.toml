@@ -18,6 +18,7 @@ lilia-plugin-remote = { workspace = true }
 lilia-plugin-terminal = { workspace = true }
 lilia-plugin-web = { workspace = true }
 lilia-plugin-workspace = { workspace = true }
+lilia-product = { workspace = true }
 lilia-storage = { workspace = true }
 mutsuki-agent-adapter-api = { workspace = true }
 mutsuki-agent-adapter-anthropic = { workspace = true }

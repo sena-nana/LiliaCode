@@ -255,7 +255,9 @@ pub(super) fn build_conversation_row(
                         } else {
                             SidebarRowTone::Default
                         };
-                        row.state = if shell.active_conversation_id().get() == active_id {
+                        row.state = if shell.active_conversation_id().get() == active_id
+                            && shell.active_tab().get() != WorkbenchTab::Tasks
+                        {
                             SidebarRowState::Active
                         } else {
                             SidebarRowState::Idle

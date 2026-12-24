@@ -1,5 +1,7 @@
 use super::*;
 
+use lilia_contracts::ProductError;
+
 impl LiliaDesktopApp {
     pub fn start_rename_project(
         &mut self,
@@ -150,6 +152,7 @@ impl LiliaDesktopApp {
             Some(format!("已删除项目 `{project_id}`")),
         )?;
         self.sync_breadcrumb(window_id, cx)?;
+        self.tasks_moved(window_id, cx)?;
         self.show_toast(store, "info", "已删除项目");
         cx.flush_reactive()?;
         self.sync_window_toast(window_id, cx)?;
@@ -246,6 +249,9 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
+        if store.shell().active_tab().get_untracked() == WorkbenchTab::Tasks {
+            store.shell().active_tab().set(WorkbenchTab::Conversation);
+        }
         let current_conversation = store.shell().active_conversation_id().get_untracked();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             self.spawn_load_conversation_selection(
@@ -922,6 +928,36 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
+    /// Tells whether the conversation moved. One that belongs to a task stays, and the user is
+    /// told why.
+    fn try_move_conversation(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        store: Store<WorkbenchStore>,
+        conversation: &ConversationId,
+        project: &ProjectId,
+    ) -> Result<bool, DesktopError> {
+        let moved = self.harness_read().move_conversation(conversation, project);
+        let Err(error) = moved else {
+            return Ok(true);
+        };
+        let linked = {
+            let harness = self.harness_read();
+            let conversation = harness.product_store().get_conversation(conversation);
+            conversation.map_err(HarnessError::from)?.task_id.is_some()
+        };
+        match error {
+            HarnessError::Storage(ProductError::InvalidState { message }) if linked => {
+                self.show_toast(store, "warning", message);
+                self.sync_window_toast(window_id, cx)?;
+                cx.flush_reactive()?;
+                Ok(false)
+            }
+            error => Err(error.into()),
+        }
+    }
+
     pub fn move_conversation_to_project(
         &mut self,
         window_id: WindowId,
@@ -936,8 +972,9 @@ impl LiliaDesktopApp {
         let parsed_conversation =
             ConversationId::new(conversation_id).map_err(HarnessError::from)?;
         let parsed_pid = ProjectId::new(target_project_id.trim()).map_err(HarnessError::from)?;
-        self.harness_read()
-            .move_conversation(&parsed_conversation, &parsed_pid)?;
+        if !self.try_move_conversation(window_id, cx, store, &parsed_conversation, &parsed_pid)? {
+            return Ok(());
+        }
         let active_conversation = store.shell().active_conversation_id().get_untracked();
         let next_pref_proj = if active_conversation == conversation_id {
             Some(parsed_pid.as_str().to_owned())
@@ -1728,8 +1765,9 @@ impl LiliaDesktopApp {
             .product_store()
             .get_project(&parsed_pid)
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))?;
-        self.harness_read()
-            .move_conversation(&parsed_conversation, &parsed_pid)?;
+        if !self.try_move_conversation(window_id, cx, store, &parsed_conversation, &parsed_pid)? {
+            return Ok(());
+        }
         if store.shell().active_tab().get_untracked() != WorkbenchTab::Conversation {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }

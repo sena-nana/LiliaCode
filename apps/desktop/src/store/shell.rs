@@ -22,7 +22,7 @@ pub fn dock_id_for_tab(tab: WorkbenchTab) -> Option<&'static str> {
         WorkbenchTab::Terminal => Some("terminal"),
         WorkbenchTab::Subagents => Some("subagents"),
         WorkbenchTab::Browser => Some("browser"),
-        WorkbenchTab::Settings => None,
+        WorkbenchTab::Tasks | WorkbenchTab::Settings => None,
     }
 }
 

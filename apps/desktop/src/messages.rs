@@ -1,13 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use lilia_contracts::{ProductRevision, ProductTask};
 use lilia_harness::{
     BrowserScope, ConversationChanges, DiscoveredProviderModel, ProviderConnectionTestResult,
 };
+use lilia_product::TaskChange;
 use nana_ui::runtime::{ActionId, StableNodeId};
 use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
 
-use crate::store::{ChangeView, ReviewComment, SettingsSection, WorkbenchTab};
+use crate::store::{ChangeView, ReviewComment, SettingsSection, TaskField, WorkbenchTab};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingConfirmAction {
@@ -15,6 +18,14 @@ pub enum PendingConfirmAction {
     ArchiveAllProjectConversations(String),
     ArchiveRunningConversation(String),
     DeleteConversation(String),
+    DeleteTask {
+        task_id: String,
+        message: String,
+    },
+    ArchiveTask {
+        task_id: String,
+        message: String,
+    },
     GitDiscardFile(String),
     GitRevertHunk {
         path: String,
@@ -258,6 +269,8 @@ pub enum ShellMsg {
     RemoteStartPairing,
     RemoteCancelPairing,
     TrayActivated,
+    /// This window's turn to close, as part of quitting.
+    CloseToQuit,
     ProjectFolderOpened {
         result: Result<String, String>,
         pending_new_conversation_title: Option<String>,
@@ -1466,11 +1479,109 @@ pub enum SettingsMsg {
 }
 
 #[derive(Debug)]
+pub enum ProjectPageMsg {
+    Open(String),
+    Reload,
+    Loaded(Box<TasksLoaded>),
+    LoadFailed,
+    /// Tasks changed anywhere, each with whether an agent did it.
+    Changed(Vec<(String, bool)>),
+    Select(String),
+    Change {
+        task_id: String,
+        change: TaskChange,
+    },
+    RemoveTag {
+        task_id: String,
+        tag: String,
+    },
+    /// The user left the field or pressed Enter in it.
+    Save {
+        task_id: String,
+        field: TaskField,
+    },
+    ChangeDone(Box<TaskChangeDone>),
+    /// The detail of the task went away, with whatever was typed in it.
+    LeaveTask(String),
+    /// Tries again what could not be saved.
+    SaveEdits(String),
+    KeepEdits(String),
+    DropEdits(String),
+    Archive(String),
+    Delete(String),
+    OpenNewTask,
+    /// Keeps what was typed for the next time.
+    HideNewTask,
+    CancelNewTask,
+    CreateTask {
+        start_conversation: bool,
+    },
+    /// `None` if the creation failed, which was already said.
+    TaskCreated {
+        task: Option<Box<ProductTask>>,
+        from: NewTaskFrom,
+    },
+    StartConversation(String),
+    ConversationStarted {
+        project_id: String,
+        conversation_id: String,
+    },
+    TaskFromConversation(String),
+    LinkConversation {
+        conversation_id: String,
+        task_id: String,
+    },
+    Refused(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewTaskFrom {
+    Dialog { start_conversation: bool },
+    Conversation,
+}
+
+/// What of a window changed a task, as the first and the last revision with nobody else between.
+pub type OwnChanges = BTreeMap<String, (ProductRevision, ProductRevision)>;
+
+#[derive(Debug, Default)]
+pub struct TasksLoaded {
+    pub projects: BTreeSet<String>,
+    pub tasks: Vec<ProductTask>,
+    pub failed_projects: BTreeSet<String>,
+    pub unreadable: BTreeMap<String, usize>,
+    pub conversation_tasks: BTreeMap<String, String>,
+    pub own: OwnChanges,
+}
+
+#[derive(Debug)]
+pub struct TaskChangeDone {
+    pub task_id: String,
+    /// `None` if the task already said so.
+    pub change: Option<TaskChange>,
+    /// The text of the draft the change was made from.
+    pub typed: Option<(TaskField, String)>,
+    /// The task the change was made to.
+    pub before: Box<ProductTask>,
+    pub result: TaskChangeResult,
+    pub own: OwnChanges,
+}
+
+#[derive(Debug)]
+pub enum TaskChangeResult {
+    Saved(Box<ProductTask>),
+    Deleted,
+    /// Somebody else changed the task first. This is how it is now.
+    Late(Box<ProductTask>),
+    Refused(String),
+}
+
+#[derive(Debug)]
 pub enum DesktopMessage {
     Shell(ShellMsg),
     Conversation(ConversationMsg),
     Coding(CodingMsg),
     Workplace(WorkplaceMsg),
+    ProjectPage(ProjectPageMsg),
     TerminalBrowser(TerminalBrowserMsg),
     Settings(SettingsMsg),
     BackgroundTasksFinished,
@@ -1493,6 +1604,12 @@ impl From<ConversationMsg> for DesktopMessage {
 impl From<WorkplaceMsg> for DesktopMessage {
     fn from(msg: WorkplaceMsg) -> Self {
         Self::Workplace(msg)
+    }
+}
+
+impl From<ProjectPageMsg> for DesktopMessage {
+    fn from(msg: ProjectPageMsg) -> Self {
+        Self::ProjectPage(msg)
     }
 }
 

@@ -1,6 +1,7 @@
 mod coding;
 mod file_dialog;
 mod persistence;
+mod project_page;
 mod settings;
 mod tasks;
 mod terminal_browser;
@@ -19,6 +20,7 @@ use lilia_harness::{
     AgentMessage, ConversationId, HarnessError, LiliaHarnessRuntime, LiliaMode,
     LiliaTrajectoryView, RemoteBridgeServer, SubagentNode,
 };
+use lilia_product::TaskChange;
 use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
@@ -38,10 +40,11 @@ use nana_ui_platform::{
 };
 use thiserror::Error;
 
+use self::project_page::Closing;
 use crate::actions::{build_action_keymap, build_action_registry};
 use crate::messages::{
-    CodingMsg, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg, TerminalBrowserMsg,
-    WorkplaceMsg, WorktreeEnd,
+    CodingMsg, DesktopMessage, PendingConfirmAction, ProjectPageMsg, SettingsMsg, ShellMsg,
+    TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
 };
 use crate::store::{
     BrowserStoreStoreFields, ComposerAttachmentRow, ComposerStoreStoreFields,
@@ -107,6 +110,12 @@ pub(super) enum PendingProviderInitAction {
     },
 }
 
+/// What the open confirmation of a window asks about.
+struct PendingConfirm {
+    action: PendingConfirmAction,
+    git_target: Option<coding::GitTarget>,
+}
+
 pub struct WindowSession {
     pub document: DocumentId,
     pub store: Store<WorkbenchStore>,
@@ -120,6 +129,7 @@ pub struct WindowSession {
     pub active_toasts: Vec<Entity<Toast>>,
     pub toast_viewport_size: (f32, f32),
     pub confirm_dialog: Entity<ConfirmDialog>,
+    pending_confirm: Option<PendingConfirm>,
     pub command_palette: Entity<CommandPalette>,
     pub image_viewer: Entity<ImageViewer>,
     pub markdown_image_viewer: Entity<ImageViewer>,
@@ -290,7 +300,8 @@ struct PendingToast {
 }
 
 pub(in crate::app) struct WindowUiState {
-    pub(super) confirm_close_bypass: bool,
+    /// Windows close one after the other until none is left or the user stops it.
+    pub(super) quitting: bool,
     pub(super) close_to_tray_toast_shown: bool,
     pub(super) content_zoom: f32,
     pub(super) pending_window_commands: Vec<WindowCommand>,
@@ -304,8 +315,6 @@ pub(in crate::app) struct WindowUiState {
     pub(super) window_size: (f32, f32),
     pub(super) window_scale_factor: f64,
     pending_toasts: VecDeque<PendingToast>,
-    pub(super) pending_confirm_action: Option<PendingConfirmAction>,
-    pending_git_target: Option<coding::GitTarget>,
 }
 
 pub(in crate::app) struct ComposerRuntimeState {
@@ -380,6 +389,7 @@ pub struct LiliaDesktopApp {
     pub(super) sidebar_search_seq: Arc<AtomicU64>,
     pub(in crate::app) ui: WindowUiState,
     pub(in crate::app) composer: ComposerRuntimeState,
+    project_page: project_page::ProjectPage,
     pub(in crate::app) timers: StreamingAndTimersState,
     pub(in crate::app) workspace_tree: coding::WorkspaceTreeController,
     pub(in crate::app) media: MediaAndBrowserRuntimeState,
@@ -534,7 +544,7 @@ impl LiliaDesktopApp {
             pending_sidebar_search: None,
             sidebar_search_seq: Arc::new(AtomicU64::new(0)),
             ui: WindowUiState {
-                confirm_close_bypass: false,
+                quitting: false,
                 close_to_tray_toast_shown: false,
                 content_zoom: 1.0,
                 pending_window_commands: Vec::new(),
@@ -548,9 +558,8 @@ impl LiliaDesktopApp {
                 window_size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
                 window_scale_factor: 1.0,
                 pending_toasts: VecDeque::new(),
-                pending_confirm_action: None,
-                pending_git_target: None,
             },
+            project_page: project_page::ProjectPage::default(),
             composer: ComposerRuntimeState {
                 expanded_timeline_ids: HashSet::new(),
                 steer_queued_conversation_ids: HashSet::new(),
@@ -1004,6 +1013,7 @@ impl LiliaDesktopApp {
                 active_toasts: Vec::new(),
                 toast_viewport_size,
                 confirm_dialog: handles.confirm_dialog,
+                pending_confirm: None,
                 command_palette: handles.command_palette,
                 image_viewer: handles.image_viewer,
                 markdown_image_viewer: handles.markdown_image_viewer,
@@ -1274,7 +1284,7 @@ impl LiliaDesktopApp {
         if palette_open {
             let _ = self.close_command_palette(window_id, cx);
         }
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(session) = self.windows.get_mut(&window_id) else {
             return Ok(());
         };
         let shell = session.store.shell();
@@ -1284,10 +1294,9 @@ impl LiliaDesktopApp {
             PendingConfirmAction::EndWorktree {
                 end: WorktreeEnd::Archive,
                 ..
-            }
+            } | PendingConfirmAction::ArchiveTask { .. }
         );
-        self.ui.pending_confirm_action = Some(action);
-        self.ui.pending_git_target = git_target;
+        session.pending_confirm = Some(PendingConfirm { action, git_target });
         shell.confirm_title().set(title);
         shell.confirm_message().set(message);
         shell.confirm_action_label().set(action_label);
@@ -1302,11 +1311,14 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        self.ui.pending_confirm_action = None;
-        if let Some(session) = self.windows.get(&window_id)
-            && session.store.shell().confirm_open().get_untracked()
-        {
-            session.store.shell().confirm_open().set(false);
+        if let Some(session) = self.windows.get_mut(&window_id) {
+            let canceled = session.pending_confirm.take().map(|asked| asked.action);
+            if matches!(canceled, Some(PendingConfirmAction::ConfirmCloseWindow(_))) {
+                self.ui.quitting = false;
+            }
+            if session.store.shell().confirm_open().get_untracked() {
+                session.store.shell().confirm_open().set(false);
+            }
         }
         cx.flush_reactive()?;
         Ok(())
@@ -1317,7 +1329,11 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<Vec<WindowCommand>, DesktopError> {
-        let Some(action) = self.ui.pending_confirm_action.take() else {
+        let asked = self
+            .windows
+            .get_mut(&window_id)
+            .and_then(|session| session.pending_confirm.take());
+        let Some(PendingConfirm { action, git_target }) = asked else {
             self.cancel_pending_action(window_id, cx)?;
             return Ok(Vec::new());
         };
@@ -1339,10 +1355,16 @@ impl LiliaDesktopApp {
             PendingConfirmAction::DeleteConversation(id) => {
                 self.delete_conversation(window_id, cx, &id)?;
             }
+            PendingConfirmAction::DeleteTask { task_id, .. } => {
+                self.change_task_by_id(window_id, cx, &task_id, TaskChange::Delete)?;
+            }
+            PendingConfirmAction::ArchiveTask { task_id, .. } => {
+                self.change_task_by_id(window_id, cx, &task_id, TaskChange::SetArchived(true))?;
+            }
             PendingConfirmAction::GitDiscardFile(_)
             | PendingConfirmAction::GitRevertHunk { .. }
             | PendingConfirmAction::GitStashPop(_) => {
-                if let Some(target) = self.ui.pending_git_target.take() {
+                if let Some(target) = git_target {
                     self.run_git_target(window_id, cx, target)?;
                 }
             }
@@ -1389,9 +1411,8 @@ impl LiliaDesktopApp {
                 self.select_workspace_file_force(window_id, cx, &path)?;
             }
             PendingConfirmAction::ConfirmCloseWindow(target_id) => {
-                self.ui.confirm_close_bypass = true;
                 cx.flush_reactive()?;
-                return Ok(vec![WindowCommand::Close(target_id)]);
+                return Ok(self.close_in_turn(target_id));
             }
             PendingConfirmAction::GitRemoveWorktree(path) => {
                 let ctx = self.dispatch_context_for(window_id, None);
@@ -1447,12 +1468,13 @@ impl LiliaDesktopApp {
             return true;
         }
         self.live_store(id, cx).is_some_and(|store| {
-            !store
-                .conversation()
-                .live()
-                .generating_conversation_ids()
-                .get_untracked()
-                .is_empty()
+            crate::store::has_unsaved_text(store)
+                || !store
+                    .conversation()
+                    .live()
+                    .generating_conversation_ids()
+                    .get_untracked()
+                    .is_empty()
                 || store.tools().files().selected_file_dirty().get_untracked()
                 || store
                     .tools()
@@ -1469,12 +1491,8 @@ impl LiliaDesktopApp {
         id: WindowId,
         mut cx: Option<&mut AppContext>,
     ) -> RuntimeProgramUpdate {
-        if self.ui.confirm_close_bypass {
-            self.ui.confirm_close_bypass = false;
-            return RuntimeProgramUpdate {
-                window_commands: vec![WindowCommand::Close(id)],
-                ..RuntimeProgramUpdate::default()
-            };
+        if let Some(cx) = cx.as_deref_mut() {
+            self.save_all_typed(id, cx);
         }
         let close_to_tray = self.persistence.layout_prefs().close_to_tray;
         let tray_native = self.is_tray_native_active();
@@ -1515,6 +1533,16 @@ impl LiliaDesktopApp {
                 ..RuntimeProgramUpdate::default()
             };
         }
+        if self.waits_to_close(id, Closing::Window) {
+            if let Some(cx) = cx.as_deref_mut() {
+                self.show_saving(id, cx);
+            }
+            return RuntimeProgramUpdate::redraw(id);
+        }
+        self.close_or_ask(id, cx)
+    }
+
+    fn close_or_ask(&mut self, id: WindowId, cx: Option<&mut AppContext>) -> RuntimeProgramUpdate {
         let has_active_work = self.window_has_active_work(id, cx.as_deref());
         if has_active_work
             && let Some(cx) = cx
@@ -1525,7 +1553,7 @@ impl LiliaDesktopApp {
             return RuntimeProgramUpdate::redraw(id);
         }
         RuntimeProgramUpdate {
-            window_commands: vec![WindowCommand::Close(id)],
+            window_commands: self.close_in_turn(id),
             ..RuntimeProgramUpdate::default()
         }
     }
@@ -2047,6 +2075,7 @@ impl ApplicationState for LiliaDesktopApp {
     fn window_closed(&mut self, id: WindowId) {
         self.windows.remove(&id);
         self.tasks.close_window(id);
+        self.forget_project_page(id);
         self.pending_window_initial_selection.remove(&id);
         self.dedicated_conversation_windows
             .retain(|_, win_id| *win_id != id);
@@ -2081,6 +2110,11 @@ impl ApplicationState for LiliaDesktopApp {
             self.workspace_tree.clear_watcher();
             self.shutdown_tray_and_keep_awake();
             lilia_platform::cleanup_desktop_notifications();
+        }
+        if self.ui.quitting
+            && let Some(next) = self.next_to_quit()
+        {
+            self.tasks.dispatch(next, ShellMsg::CloseToQuit);
         }
     }
 
@@ -2181,6 +2215,11 @@ impl ApplicationState for LiliaDesktopApp {
             }
         }
         self.kick_initial_background_sync(window_id, context);
+        if window_id == WindowId::PRIMARY {
+            self.follow_tasks();
+        } else {
+            context.dispatch(ProjectPageMsg::Reload.into());
+        }
         #[cfg(debug_assertions)]
         if window_id == WindowId::PRIMARY && !self.debug_listener_started {
             self.debug_listener_started = crate::agent_debug::maybe_start_listener(context);
@@ -2707,6 +2746,9 @@ impl LiliaDesktopApp {
             DesktopMessage::Workplace(msg) => {
                 self.handle_workplace_message(window_id, cx, context, msg)?;
             }
+            DesktopMessage::ProjectPage(msg) => {
+                self.handle_project_page_message(window_id, cx, context, msg)?;
+            }
             DesktopMessage::TerminalBrowser(msg) => {
                 self.handle_terminal_browser_message(window_id, cx, context, msg)?;
             }
@@ -2737,6 +2779,16 @@ impl LiliaDesktopApp {
             }
             DesktopMessage::BackgroundTasksFinished => {
                 window_commands = self.finish_background_tasks(window_id, cx, context);
+                match self.ready_to_close(window_id) {
+                    Some(Closing::Window) => {
+                        let mut update = self.close_or_ask(window_id, Some(cx));
+                        window_commands.append(&mut update.window_commands);
+                    }
+                    Some(Closing::Quit) => {
+                        window_commands.append(&mut self.quit_or_ask(window_id, cx))
+                    }
+                    None => {}
+                }
             }
             #[cfg(debug_assertions)]
             DesktopMessage::AgentDebug(_) => unreachable!(),
@@ -2838,6 +2890,16 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("确定删除该会话及历史轨迹吗？此操作不可撤销。"),
             String::from("删除会话"),
         ),
+        PendingConfirmAction::DeleteTask { message, .. } => (
+            String::from("删除任务"),
+            message.clone(),
+            String::from("删除任务"),
+        ),
+        PendingConfirmAction::ArchiveTask { message, .. } => (
+            String::from("归档任务"),
+            message.clone(),
+            String::from("归档"),
+        ),
         PendingConfirmAction::EndWorktree { end, left, .. } => match left {
             Ok(unfinished) => end_worktree_copy(*end, unfinished.as_deref()),
             Err(error) => leave_worktree_copy(*end, error),
@@ -2930,7 +2992,7 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
         PendingConfirmAction::ConfirmCloseWindow(_) => (
             String::from("确认关闭窗口"),
             String::from(
-                "当前有正在进行的生成任务、未完成的 Git 操作或未保存的文件修改，确定要关闭窗口吗？",
+                "当前有正在进行的生成任务、未完成的 Git 操作，或未保存的文件或任务内容，确定要关闭窗口吗？",
             ),
             String::from("仍要关闭"),
         ),

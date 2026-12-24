@@ -2,7 +2,8 @@ use super::activity::build_activity_section;
 use super::conversation_row::build_conversation_row;
 use super::*;
 
-use crate::store::{ConversationAttention, conversation_attention};
+use crate::messages::{DesktopMessage, ProjectPageMsg};
+use crate::store::{ConversationAttention, ProjectPageStoreStoreFields, conversation_attention};
 
 /// Sessions a project lists before the rest folds behind "展开其余".
 const PROJECT_SESSION_LIMIT: usize = 6;
@@ -129,6 +130,7 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
     let active_check_id = project.id.clone();
     let new_conversation_id = project.id.clone();
     let conversations_project_id = project.id.clone();
+    let tasks_project_id = project.id.clone();
 
     let project_item = shell.projects().keyed(|p| p.id.clone()).at(&project.id);
     let project_id_for_rename_check = project.id.clone();
@@ -213,6 +215,7 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
                             let active_conversation = shell.active_conversation_id().get();
                             row.state = if active_project == active_check_id
                                 && active_conversation.is_empty()
+                                && shell.active_tab().get() != WorkbenchTab::Tasks
                             {
                                 SidebarRowState::Active
                             } else {
@@ -318,12 +321,18 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
         },
     );
 
+    let tasks_row = when(
+        move || shell.sidebar_search().get().trim().is_empty(),
+        move || build_tasks_row(store, &tasks_project_id),
+    );
+
     let children_col = widget(
         Stack::column(0.0)
             .gap_step(SpacingStep::Xxs)
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((
+        tasks_row,
         each(
             child_conversations,
             |conversation| conversation.id.clone(),
@@ -338,4 +347,50 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
             .min_width(LengthSpec::Px(0.0)),
     )
     .children((header, children_col))
+}
+
+fn build_tasks_row(store: Store<WorkbenchStore>, project_id: &str) -> impl IntoView + use<> {
+    let page = store.project_page();
+    let (counted, shown, opened) = (
+        project_id.to_owned(),
+        project_id.to_owned(),
+        project_id.to_owned(),
+    );
+    let count = move || {
+        page.tasks().with(|tasks| {
+            let tasks = tasks
+                .iter()
+                .filter(|task| task.project_id.as_str() == counted && !task.archived);
+            match tasks.count() {
+                0 => String::new(),
+                count => count.to_string(),
+            }
+        })
+    };
+    bind_target(
+        widget(SidebarRow::new("任务").depth(1))
+            .leading(widget(SidebarRowIcon::new(tabler::LIST)))
+            .trailing(
+                widget(
+                    Text::new("")
+                        .role(TypeRole::Meta)
+                        .color(SemanticColorRole::Muted)
+                        .nowrap(true),
+                )
+                .value(count),
+            )
+            .bind(move |row| {
+                let is_open = store.shell().active_tab().get() == WorkbenchTab::Tasks
+                    && page.project_id().get() == shown;
+                row.state = if is_open {
+                    SidebarRowState::Active
+                } else {
+                    SidebarRowState::Idle
+                };
+            })
+            .on_cx(move |_, _: &Activate, cx| {
+                cx.dispatch_program_all(DesktopMessage::from(ProjectPageMsg::Open(opened.clone())));
+            }),
+        target_ids::project_tasks_target_id(project_id),
+    )
 }

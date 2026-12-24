@@ -7,6 +7,7 @@ use nana_ui_platform::host::WindowCommand;
 use crate::messages::{DesktopMessage, PendingConfirmAction, ShellMsg};
 use crate::store::{ShellStoreStoreFields, WorkbenchStoreStoreFields};
 
+use super::project_page::Closing;
 use super::{DesktopError, LiliaDesktopApp};
 
 const TRAY_TOOLTIP: &str = "LiliaCode";
@@ -249,33 +250,86 @@ impl LiliaDesktopApp {
                 Ok(Vec::new())
             }
             TrayEvent::Quit => {
-                if self.window_has_active_work(window_id, Some(cx))
-                    && self
-                        .request_confirm(
-                            window_id,
-                            cx,
-                            PendingConfirmAction::ConfirmCloseWindow(window_id),
-                        )
-                        .is_ok()
-                {
-                    self.ui.window_hidden = false;
-                    return Ok(vec![
-                        WindowCommand::SetSkipTaskbar {
-                            id: window_id,
-                            skip_taskbar: false,
-                        },
-                        WindowCommand::SetMinimized {
-                            id: window_id,
-                            minimized: false,
-                        },
-                        WindowCommand::Focus(window_id),
-                    ]);
+                self.ui.quitting = true;
+                match self.next_to_quit().filter(|next| *next != window_id) {
+                    Some(next) => {
+                        self.tasks.dispatch(next, ShellMsg::CloseToQuit);
+                        Ok(Vec::new())
+                    }
+                    None => Ok(self.close_to_quit(window_id, cx)),
                 }
-                self.ui.confirm_close_bypass = true;
-                self.shutdown_tray_and_keep_awake();
-                Ok(vec![WindowCommand::Close(window_id)])
             }
         }
+    }
+
+    /// The main window goes last, because closing it ends what the others use.
+    pub(super) fn next_to_quit(&self) -> Option<WindowId> {
+        let windows = self.windows.keys().copied();
+        windows.max_by_key(|id| (*id != WindowId::PRIMARY, id.0))
+    }
+
+    pub(super) fn close_to_quit(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Vec<WindowCommand> {
+        if !self.ui.quitting {
+            return Vec::new();
+        }
+        self.save_all_typed(window_id, cx);
+        if self.waits_to_close(window_id, Closing::Quit) {
+            self.show_saving(window_id, cx);
+            return Vec::new();
+        }
+        self.quit_or_ask(window_id, cx)
+    }
+
+    pub(super) fn quit_or_ask(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Vec<WindowCommand> {
+        if !self.waits_for_others_to_quit(window_id)
+            && self.window_has_active_work(window_id, Some(cx))
+            && self
+                .request_confirm(
+                    window_id,
+                    cx,
+                    PendingConfirmAction::ConfirmCloseWindow(window_id),
+                )
+                .is_ok()
+        {
+            self.ui.window_hidden &= window_id != WindowId::PRIMARY;
+            return vec![
+                WindowCommand::SetSkipTaskbar {
+                    id: window_id,
+                    skip_taskbar: false,
+                },
+                WindowCommand::SetMinimized {
+                    id: window_id,
+                    minimized: false,
+                },
+                WindowCommand::Focus(window_id),
+            ];
+        }
+        self.close_in_turn(window_id)
+    }
+
+    /// A window opened while the main one was being asked still has to go first.
+    pub(super) fn close_in_turn(&mut self, window_id: WindowId) -> Vec<WindowCommand> {
+        if self.waits_for_others_to_quit(window_id)
+            && let Some(next) = self.next_to_quit()
+        {
+            self.tasks.dispatch(next, ShellMsg::CloseToQuit);
+            return Vec::new();
+        }
+        vec![WindowCommand::Close(window_id)]
+    }
+
+    fn waits_for_others_to_quit(&self, window_id: WindowId) -> bool {
+        self.ui.quitting
+            && window_id == WindowId::PRIMARY
+            && self.next_to_quit() != Some(WindowId::PRIMARY)
     }
 
     pub(super) fn set_keep_awake_active(&mut self, active: bool) {

@@ -62,6 +62,7 @@ pub fn action_id_for_tab(tab: WorkbenchTab) -> &'static str {
         WorkbenchTab::Subagents => ACTION_TAB_SUBAGENTS,
         WorkbenchTab::Browser => ACTION_TAB_BROWSER,
         WorkbenchTab::Settings => ACTION_TAB_SETTINGS,
+        WorkbenchTab::Tasks => "",
     }
 }
 
@@ -192,6 +193,7 @@ fn tab_label_zh(tab: WorkbenchTab) -> &'static str {
         WorkbenchTab::Terminal => "终端",
         WorkbenchTab::Subagents => "子代理与轨迹",
         WorkbenchTab::Browser => "浏览器",
+        WorkbenchTab::Tasks => "任务",
         WorkbenchTab::Settings => "设置",
     }
 }

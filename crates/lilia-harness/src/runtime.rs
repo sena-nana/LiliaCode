@@ -58,6 +58,7 @@ use lilia_plugin_web::{
     store_search_api_key,
 };
 use lilia_plugin_workspace::{WorkspaceError, WorkspaceResolver, WorkspaceSandbox};
+use lilia_product::ProductService;
 use lilia_storage::{
     DbError, HomeWriter, HomeWriterError, LegacyImportPreview, LegacyImportReport, LiliaDataPaths,
     MigrationRunRecord, SqliteProductStore, WriterRole, ensure_product_schema_supported,
@@ -273,6 +274,7 @@ pub struct LiliaHarnessRuntime {
     paths: LiliaDataPaths,
     default_workspace_dir: PathBuf,
     product_store: Arc<SqliteProductStore>,
+    product_service: Arc<ProductService>,
     scope_manager: PluginScopeManager,
     root_scope: ScopeId,
     active_mode: LiliaMode,
@@ -424,6 +426,7 @@ impl LiliaHarnessRuntime {
             .clone()
             .unwrap_or_else(|| paths.default_workspace_dir());
         let product_store = Arc::new(open_product_store(&writer, &default_workspace_dir)?);
+        let product_service = Arc::new(ProductService::new(Arc::clone(&product_store)));
         let plugins_dir = paths.home().join("plugins");
         let ptc_artifacts_dir = paths.product_artifacts_root().join("ptc");
         let browser_artifacts_dir = paths.product_artifacts_root().join("browser");
@@ -554,6 +557,7 @@ impl LiliaHarnessRuntime {
             paths,
             default_workspace_dir,
             product_store,
+            product_service,
             scope_manager,
             root_scope,
             active_mode: initial_mode,
@@ -823,6 +827,12 @@ impl LiliaHarnessRuntime {
 
     pub fn product_store(&self) -> &SqliteProductStore {
         &self.product_store
+    }
+
+    /// The only instance for this home: its subscribers hear about the commands given to it and no
+    /// others.
+    pub fn product_service(&self) -> &Arc<ProductService> {
+        &self.product_service
     }
 
     pub(crate) fn shared_product_store(&self) -> Arc<SqliteProductStore> {

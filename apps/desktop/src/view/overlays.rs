@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use nana_ui::ButtonKind;
-use nana_ui::runtime::view::{EntityRef, IntoView, Store, StorePath, button, widget};
+use nana_ui::runtime::view::{EntityRef, IntoView, Store, StorePath, button, when, widget};
 use nana_ui::runtime::{
     CommandPalette, CommandPaletteEvent, CommandPaletteItem, ConfirmDialog, ConfirmIntent,
     DialogToggled, Drawer, DrawerSide, ImageViewer, ImageViewerContent, ImageViewerEvent,
+    LengthSpec, ScrollAxes, ScrollView, Stack, Text, WhiteSpaceSpec,
 };
 
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg, TerminalBrowserMsg};
@@ -15,20 +16,54 @@ use crate::store::{
 };
 use crate::target_ids;
 
+const CONFIRM_DETAILS_MAX_HEIGHT_PX: f32 = 200.0;
+
 pub(super) fn build_confirm_dialog(
     store: Store<WorkbenchStore>,
     confirm_ref: EntityRef<ConfirmDialog>,
 ) -> impl IntoView {
     let shell_store = store.shell();
+    // The dialog draws its message as one paragraph, so what follows goes into its body. There
+    // the details scroll, and the last paragraph, which says what will happen, stays in view.
+    let split = move || {
+        let text = shell_store.confirm_message().get();
+        let (first, rest) = text.split_once("\n\n").unwrap_or((&text, ""));
+        let (details, last) = rest.rsplit_once("\n\n").unwrap_or(("", rest));
+        [first, details, last].map(str::to_owned)
+    };
+    let paragraph = move |index: usize| {
+        let mut text = Text::new("");
+        let layout = text.style.layout_mut();
+        layout.white_space = WhiteSpaceSpec::PreWrap;
+        layout.width = Some(LengthSpec::Fill);
+        widget(text).value(move || split()[index].clone())
+    };
+    let details = when(
+        move || !split()[1].is_empty(),
+        move || {
+            widget(
+                ScrollView::new(ScrollAxes::Vertical)
+                    .label("详细内容")
+                    .with_layout(|layout| {
+                        layout.width = Some(LengthSpec::Fill);
+                        layout.min_width = Some(LengthSpec::Px(0.0));
+                        layout.max_height = Some(LengthSpec::Px(CONFIRM_DETAILS_MAX_HEIGHT_PX));
+                    }),
+            )
+            .children(paragraph(1))
+        },
+    );
+    let last = when(move || !split()[2].is_empty(), move || paragraph(2));
     widget(ConfirmDialog::new("", "").danger(true).cancel_label("取消"))
         .entity_ref(confirm_ref)
         .open(move || shell_store.confirm_open().get())
         .bind(move |dialog| {
             dialog.title = Arc::from(shell_store.confirm_title().get());
-            dialog.message = Arc::from(shell_store.confirm_message().get());
+            dialog.message = Arc::from(split()[0].as_str());
             dialog.confirm_label = Some(Arc::from(shell_store.confirm_action_label().get()));
             dialog.danger = shell_store.confirm_danger().get();
         })
+        .body(widget(Stack::column(8.0).width(LengthSpec::Fill)).children((details, last)))
         .cancel(target_ids::bind_target(
             button("取消").kind(ButtonKind::Ghost),
             target_ids::CONFIRM_DIALOG_CANCEL,

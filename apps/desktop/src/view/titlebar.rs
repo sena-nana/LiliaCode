@@ -252,7 +252,7 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
 
     let archived_badge = when(
         move || {
-            shell_store.active_tab().get() != WorkbenchTab::Settings
+            !shell_store.active_tab().get().is_full_page()
                 && active_conversation_capabilities(store).show_archived_status
         },
         move || {
@@ -324,7 +324,7 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
     );
 
     let tool_triggers = when(
-        move || shell_store.active_tab().get() != WorkbenchTab::Settings,
+        move || !shell_store.active_tab().get().is_full_page(),
         move || {
             let diff_toggle = dynamic(
                 move || {

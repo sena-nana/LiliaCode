@@ -2506,6 +2506,7 @@ dependencies = [
  "lilia-contracts",
  "lilia-harness",
  "lilia-platform",
+ "lilia-product",
  "lilia-storage",
  "mutsuki-agent-adapter-api",
  "mutsuki-agent-contracts",
@@ -2518,6 +2519,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
+ "uuid",
  "winresource",
 ]
 
@@ -2538,6 +2540,7 @@ dependencies = [
  "lilia-plugin-terminal",
  "lilia-plugin-web",
  "lilia-plugin-workspace",
+ "lilia-product",
  "lilia-storage",
  "mutsuki-agent-adapter-anthropic",
  "mutsuki-agent-adapter-api",

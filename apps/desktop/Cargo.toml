@@ -31,6 +31,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 lilia-contracts = { workspace = true }
 lilia-harness = { workspace = true }
 lilia-platform = { workspace = true }
+lilia-product = { workspace = true }
 lilia-storage = { workspace = true }
 nana-ui = { workspace = true }
 nana-ui-platform = { workspace = true }
@@ -38,6 +39,7 @@ notify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 keyring-core = { workspace = true }

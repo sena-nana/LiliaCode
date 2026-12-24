@@ -560,7 +560,7 @@ impl LiliaDesktopApp {
                 self.sync_runtime_introspection(store)?;
                 self.sync_extensions_config(store)?;
             }
-            WorkbenchTab::Conversation | WorkbenchTab::Terminal => {}
+            WorkbenchTab::Conversation | WorkbenchTab::Terminal | WorkbenchTab::Tasks => {}
         }
         Ok(())
     }

@@ -101,6 +101,40 @@ pub const MERGE_COMMIT_FIRST: &str = "lilia.merge.commit-first";
 pub const MERGE_RESOLVE_CONFLICTS: &str = "lilia.merge.resolve-conflicts";
 pub const MERGE_CANCEL: &str = "lilia.merge.cancel";
 pub const MERGE_CONFIRM: &str = "lilia.merge.confirm";
+
+pub const TASKS_PAGE: &str = "lilia.tasks.page";
+pub const TASKS_NEW: &str = "lilia.tasks.new";
+pub const TASKS_SEARCH: &str = "lilia.tasks.search";
+pub const TASKS_PRIORITY_FILTER: &str = "lilia.tasks.filter.priority";
+pub const TASKS_TAG_FILTER: &str = "lilia.tasks.filter.tag";
+pub const TASKS_RETRY: &str = "lilia.tasks.retry";
+pub const TASK_DETAIL: &str = "lilia.tasks.detail";
+pub const TASK_CLOSE: &str = "lilia.tasks.detail.close";
+pub const TASK_MENU: &str = "lilia.tasks.detail.menu";
+pub const TASK_ARCHIVE: &str = "lilia.tasks.detail.archive";
+pub const TASK_DELETE: &str = "lilia.tasks.detail.delete";
+pub const TASK_TITLE: &str = "lilia.tasks.detail.title";
+pub const TASK_DESCRIPTION: &str = "lilia.tasks.detail.description";
+pub const TASK_STATUS: &str = "lilia.tasks.detail.status";
+pub const TASK_BLOCKED_REASON: &str = "lilia.tasks.detail.blocked-reason";
+pub const TASK_PRIORITY: &str = "lilia.tasks.detail.priority";
+pub const TASK_ADD_TAG: &str = "lilia.tasks.detail.tag.add";
+pub const TASK_NEW_TAG: &str = "lilia.tasks.detail.tag.new";
+pub const TASK_ADD_CRITERION: &str = "lilia.tasks.detail.criterion.add";
+pub const TASK_NEW_CRITERION: &str = "lilia.tasks.detail.criterion.new";
+pub const TASK_START_CONVERSATION: &str = "lilia.tasks.detail.start-conversation";
+pub const TASK_COMPLETE: &str = "lilia.tasks.detail.complete";
+pub const TASK_SAVE_EDITS: &str = "lilia.tasks.detail.save-edits";
+pub const TASK_KEEP_EDITS: &str = "lilia.tasks.detail.keep-edits";
+pub const TASK_DROP_EDITS: &str = "lilia.tasks.detail.drop-edits";
+pub const NEW_TASK_DIALOG: &str = "lilia.tasks.new-dialog";
+pub const NEW_TASK_TITLE: &str = "lilia.tasks.new-dialog.title";
+pub const NEW_TASK_DESCRIPTION: &str = "lilia.tasks.new-dialog.description";
+pub const NEW_TASK_PRIORITY: &str = "lilia.tasks.new-dialog.priority";
+pub const NEW_TASK_TAGS: &str = "lilia.tasks.new-dialog.tags";
+pub const NEW_TASK_CANCEL: &str = "lilia.tasks.new-dialog.cancel";
+pub const NEW_TASK_CREATE: &str = "lilia.tasks.new-dialog.create";
+pub const NEW_TASK_CREATE_AND_START: &str = "lilia.tasks.new-dialog.create-and-start";
 pub const STATUS_CONTEXT_RING: &str = "lilia.status-bar.context-ring";
 
 pub const COMPOSER_INPUT: &str = "lilia.task-session.composer.input";
@@ -697,6 +731,7 @@ pub const fn tab_target_id(tab: WorkbenchTab) -> &'static str {
         WorkbenchTab::Terminal => TAB_TERMINAL,
         WorkbenchTab::Subagents => TAB_SUBAGENTS,
         WorkbenchTab::Browser => TAB_BROWSER,
+        WorkbenchTab::Tasks => TASKS_PAGE,
         WorkbenchTab::Settings => TAB_SETTINGS,
     }
 }
@@ -1085,6 +1120,58 @@ pub fn sidebar_activity_target_id(conversation_id: &str) -> String {
 
 pub fn project_show_more_target_id(project_id: &str) -> String {
     format!("{PROJECT_SHOW_MORE_PREFIX}{project_id}")
+}
+
+pub fn project_tasks_target_id(id: &str) -> String {
+    format!("lilia.sidebar.project.tasks.{id}")
+}
+
+pub fn task_row_target_id(id: &str) -> String {
+    format!("lilia.tasks.row.{id}")
+}
+
+pub fn task_criterion_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.criterion.check.{id}")
+}
+
+pub fn task_criterion_text_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.criterion.text.{id}")
+}
+
+pub fn task_criterion_remove_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.criterion.remove.{id}")
+}
+
+pub fn task_conversation_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.conversation.{id}")
+}
+
+pub fn task_unlink_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.unlink.{id}")
+}
+
+pub fn conversation_to_task_target_id(id: &str) -> String {
+    format!("lilia.sidebar.conversation.to-task.{id}")
+}
+
+pub fn conversation_link_task_target_id(id: &str) -> String {
+    format!("lilia.sidebar.conversation.link-task.{id}")
+}
+
+pub fn conversation_unlink_task_target_id(id: &str) -> String {
+    format!("lilia.sidebar.conversation.unlink-task.{id}")
+}
+
+pub fn link_task_choice_target_id(id: &str) -> String {
+    format!("lilia.sidebar.conversation.task-choice.{id}")
+}
+
+pub fn task_status_choice_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.status.choice.{id}")
+}
+
+pub fn task_priority_choice_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.priority.choice.{id}")
 }
 
 pub fn welcome_env_import_target_id(env_var: &str) -> String {

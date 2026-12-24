@@ -328,6 +328,17 @@ impl TaskExecutor {
         }
     }
 
+    /// Reaches every window that is open when it is called.
+    pub(super) fn all_windows(&self) -> impl Fn(&dyn Fn() -> DesktopMessage) + Send + 'static {
+        let state = Arc::clone(&self.0);
+        move |message| {
+            let windows: Vec<Dispatch> = lock(&state).windows.values().cloned().collect();
+            for dispatch in windows {
+                dispatch(message());
+            }
+        }
+    }
+
     fn submit(&self, task: Task) {
         let spawn = {
             let mut state = lock(&self.0);

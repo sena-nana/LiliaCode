@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::messages::ProjectPageMsg;
+
 impl LiliaDesktopApp {
     pub fn attach_composer_files(
         &mut self,
@@ -980,8 +982,7 @@ impl LiliaDesktopApp {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(false);
         };
-        if session.store.shell().confirm_open().get_untracked()
-            || self.ui.pending_confirm_action.is_some()
+        if session.store.shell().confirm_open().get_untracked() || session.pending_confirm.is_some()
         {
             return Ok(false);
         }
@@ -1170,6 +1171,12 @@ impl LiliaDesktopApp {
             .and_then(|s| active_modal_untracked(s.store));
         let palette_active = self.is_command_palette_active(window_id, cx)?;
         let modal_open = open_modal.is_some() || palette_active;
+        let active_tab = self
+            .windows
+            .get(&window_id)
+            .map(|s| s.store.shell().active_tab().get_untracked());
+        // What a full page hides must not be answered from there.
+        let conversation_hidden = active_tab.is_some_and(WorkbenchTab::is_full_page);
 
         if primary && !key.modifiers.shift && lower == "v" && !modal_open {
             let can_paste_composer = self.windows.get(&window_id).is_some_and(|s| {
@@ -1247,6 +1254,17 @@ impl LiliaDesktopApp {
                 self.cancel_rename(window_id, cx)?;
                 return Ok(true);
             }
+            if active_tab == Some(WorkbenchTab::Tasks) {
+                if store.shell().toast_visible().get_untracked() {
+                    self.dismiss_toast(window_id, cx)?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            if active_tab == Some(WorkbenchTab::Settings) {
+                self.select_tab(window_id, cx, WorkbenchTab::Conversation)?;
+                return Ok(true);
+            }
             if store
                 .conversation()
                 .timeline()
@@ -1269,6 +1287,7 @@ impl LiliaDesktopApp {
             let active_conversation = store.shell().active_conversation_id().get_untracked();
             if has_blocking_interaction_untracked(store)
                 && !modal_open
+                && !conversation_hidden
                 && crate::store::conversation_read_only_reason_untracked(
                     store,
                     &active_conversation,
@@ -1332,10 +1351,6 @@ impl LiliaDesktopApp {
             let active_conversation_generating =
                 Self::is_conversation_generating(store, &active_conversation);
             if !active_conversation_generating {
-                if store.shell().active_tab().get_untracked() == WorkbenchTab::Settings {
-                    self.select_tab(window_id, cx, WorkbenchTab::Conversation)?;
-                    return Ok(true);
-                }
                 if store.shell().toast_visible().get_untracked() {
                     self.dismiss_toast(window_id, cx)?;
                     return Ok(true);
@@ -1354,6 +1369,7 @@ impl LiliaDesktopApp {
         });
 
         if !modal_open
+            && !conversation_hidden
             && let Some(store) = self.windows.get(&window_id).map(|s| s.store)
             && has_blocking_interaction_untracked(store)
             && crate::store::conversation_read_only_reason_untracked(
@@ -1627,6 +1643,14 @@ impl LiliaDesktopApp {
             }
             ModalSurface::MergeConversation => {
                 self.handle_workplace_message(window_id, cx, context, WorkplaceMsg::CloseMerge)?;
+            }
+            ModalSurface::NewTask => {
+                self.handle_project_page_message(
+                    window_id,
+                    cx,
+                    context,
+                    ProjectPageMsg::HideNewTask,
+                )?;
             }
             ModalSurface::Confirm => return Ok(false),
             ModalSurface::SettingsEditor => {

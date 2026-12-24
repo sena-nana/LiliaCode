@@ -1,0 +1,569 @@
+use std::sync::Arc;
+
+use lilia_contracts::{ProductTask, ProductTaskPriority, ProductTaskStatus};
+use nana_ui::ButtonKind;
+use nana_ui::icons_tabler as tabler;
+use nana_ui::runtime::view::{
+    Computed, IntoView, Store, StorePath, button, callout, computed, dynamic, each, empty_state,
+    search_input, signal, status_badge, when, widget,
+};
+use nana_ui::runtime::{
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, ControlSize, JustifySpec, LengthSpec,
+    ListItem, MenuItemMark, OverflowSpec, PopoverAlignment, PopoverPlacement, ScrollAxes,
+    ScrollView, SemanticColorRole, Stack, StatusTone, Text,
+};
+use nana_ui::theme::{RadiusTier, TextWeight, TypeRole};
+
+use super::{attention_of, conversations_of, relative_time, send, status_glyph};
+use crate::messages::ProjectPageMsg;
+use crate::panels::{centered_empty_slot, truncating_text};
+use crate::store::{
+    ConversationAttention, PRIORITIES, ProjectPageStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, checked_criteria, deleted_with_edits, priority_label, status_label,
+    tags_of, waits_for_user,
+};
+use crate::target_ids::{self, bind_target};
+
+const EDGE_LEFT_PX: f32 = 20.0;
+const LIST_INSET_PX: f32 = 8.0;
+const EDGE_RIGHT_PX: f32 = 16.0;
+const SEARCH_WIDTH_PX: f32 = 280.0;
+const ROW_HEIGHT_PX: f32 = 38.0;
+const ROW_INSET_PX: f32 = 12.0;
+const HEADING_HEIGHT_PX: f32 = 24.0;
+const MENU_WIDTH_PX: f32 = 168.0;
+const PRIORITY_COLUMN: f32 = 14.0;
+const CRITERIA_COLUMN: f32 = 15.0;
+const TIME_COLUMN: f32 = 15.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Group {
+    Status(ProductTaskStatus),
+    Archived,
+}
+
+const GROUPS: [Group; 6] = [
+    Group::Status(ProductTaskStatus::InProgress),
+    Group::Status(ProductTaskStatus::Blocked),
+    Group::Status(ProductTaskStatus::Todo),
+    Group::Status(ProductTaskStatus::Done),
+    Group::Status(ProductTaskStatus::Cancelled),
+    Group::Archived,
+];
+
+impl Group {
+    fn holds(self, task: &ProductTask) -> bool {
+        match self {
+            Self::Status(status) => !task.archived && task.status == status,
+            Self::Archived => task.archived,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Status(status) => status_label(status),
+            Self::Archived => "已归档",
+        }
+    }
+}
+
+fn is_wanted(store: Store<WorkbenchStore>, task: &ProductTask) -> bool {
+    let page = store.project_page();
+    let search = page.search().get().trim().to_lowercase();
+    let texts = || {
+        let description = task.description.iter();
+        std::iter::once(&task.title)
+            .chain(description)
+            .chain(&task.tags)
+    };
+    page.priority_filter()
+        .get()
+        .is_none_or(|p| p == task.priority)
+        && page
+            .tag_filter()
+            .get()
+            .is_none_or(|tag| task.tags.contains(&tag))
+        && (search.is_empty() || texts().any(|text| text.to_lowercase().contains(&search)))
+}
+
+/// Runs `read` on the tasks of the page, with deleted ones the user still has edits for.
+fn with_listed<T>(store: Store<WorkbenchStore>, read: impl FnOnce(&[&ProductTask]) -> T) -> T {
+    let deleted = deleted_with_edits(store);
+    let project = store.project_page().project_id().get();
+    store.project_page().tasks().with(|tasks| {
+        let listed: Vec<&ProductTask> = tasks
+            .iter()
+            .chain(&deleted)
+            .filter(|task| task.project_id.as_str() == project)
+            .collect();
+        read(&listed)
+    })
+}
+
+pub(super) fn project_tags(store: Store<WorkbenchStore>) -> Vec<String> {
+    let page = store.project_page();
+    let project = page.project_id().get();
+    page.tasks().with(|tasks| {
+        tags_of(
+            tasks
+                .iter()
+                .filter(|task| task.project_id.as_str() == project),
+        )
+    })
+}
+
+pub(super) fn build_list(store: Store<WorkbenchStore>) -> impl IntoView {
+    let page = store.project_page();
+    let project_tasks = computed(move || with_listed(store, |tasks| tasks.len()));
+    let groups = computed(move || {
+        with_listed(store, |tasks| {
+            let mut wanted = tasks.to_vec();
+            wanted.retain(|task| is_wanted(store, task));
+            let used = |group: &Group| wanted.iter().any(|task| group.holds(task));
+            GROUPS.into_iter().filter(used).collect::<Vec<_>>()
+        })
+    });
+    let failed = move || {
+        page.failed_projects()
+            .with(|failed| failed.contains(&page.project_id().get()))
+    };
+    let state = move || match (
+        failed(),
+        page.loaded().get(),
+        project_tasks.get(),
+        groups.get().is_empty(),
+    ) {
+        (true, _, 0, _) => ListState::Failed,
+        (_, false, ..) => ListState::Loading,
+        (_, _, 0, _) => ListState::Empty,
+        (_, _, _, true) => ListState::NothingFound,
+        _ => ListState::Tasks,
+    };
+
+    let content = dynamic(state, move |state| match state {
+        ListState::Tasks => build_rows(store, groups).into_any(),
+        ListState::Loading => ().into_any(),
+        ListState::Failed => widget(centered_empty_slot())
+            .children(
+                empty_state("任务没有读取成功").action(bind_target(
+                    button("重试")
+                        .kind(ButtonKind::Subtle)
+                        .on_cx(|_, _: &Activate, cx| {
+                            send(cx, ProjectPageMsg::Reload);
+                        }),
+                    target_ids::TASKS_RETRY,
+                )),
+            )
+            .into_any(),
+        ListState::Empty => widget(centered_empty_slot())
+            .children((
+                build_damaged_note(store),
+                empty_state("还没有任务").message(Some(Arc::from("新建任务，记下要做的事"))),
+            ))
+            .into_any(),
+        ListState::NothingFound => widget(centered_empty_slot())
+            .children(
+                empty_state("没有符合条件的任务")
+                    .message(Some(Arc::from("试试其他关键词，或清除筛选"))),
+            )
+            .into_any(),
+    });
+
+    widget(Stack::column(0.0).with_layout(|layout| {
+        layout.width = Some(LengthSpec::Px(0.0));
+        layout.height = Some(LengthSpec::Fill);
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        layout.min_height = Some(LengthSpec::Px(0.0));
+        layout.flex_grow = Some(1.0);
+        layout.flex_shrink = Some(1.0);
+    }))
+    .children((build_header(), build_filters(store), content))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListState {
+    Loading,
+    Failed,
+    Empty,
+    NothingFound,
+    Tasks,
+}
+
+fn build_damaged_note(store: Store<WorkbenchStore>) -> impl IntoView {
+    let page = store.project_page();
+    let count = move || {
+        let project = page.project_id().get();
+        page.unreadable()
+            .with(|counts| counts.get(&project).copied())
+    };
+    when(
+        move || count().is_some(),
+        move || {
+            callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, move || {
+                format!(
+                    "有 {} 个任务的内容已损坏，没有显示。",
+                    count().unwrap_or_default()
+                )
+            })
+        },
+    )
+}
+
+fn build_rows(store: Store<WorkbenchStore>, groups: Computed<Vec<Group>>) -> impl IntoView {
+    widget(
+        ScrollView::new(ScrollAxes::Vertical)
+            .label("任务列表")
+            .with_layout(|layout| {
+                layout.width = Some(LengthSpec::Fill);
+                layout.min_width = Some(LengthSpec::Px(0.0));
+                layout.min_height = Some(LengthSpec::Px(0.0));
+                layout.flex_grow = Some(1.0);
+                layout.flex_shrink = Some(1.0);
+            }),
+    )
+    .children(
+        widget(
+            Stack::column(10.0)
+                .width(LengthSpec::Fill)
+                .min_width(LengthSpec::Px(0.0))
+                .with_layout(|layout| {
+                    layout.padding_left = Some(LengthSpec::Px(LIST_INSET_PX));
+                    layout.padding_right = Some(LengthSpec::Px(LIST_INSET_PX));
+                    layout.padding_bottom = Some(LengthSpec::Px(EDGE_RIGHT_PX));
+                }),
+        )
+        .children((
+            build_damaged_note(store),
+            each(
+                groups,
+                |group| *group,
+                move |group| build_group(store, group),
+            ),
+        )),
+    )
+}
+
+fn build_header() -> impl IntoView {
+    widget(
+        Stack::row(8.0)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill)
+            .shrink(0.0)
+            .with_layout(|layout| {
+                layout.padding_top = Some(LengthSpec::Px(14.0));
+                layout.padding_right = Some(LengthSpec::Px(EDGE_RIGHT_PX));
+                layout.padding_bottom = Some(LengthSpec::Px(10.0));
+                layout.padding_left = Some(LengthSpec::Px(EDGE_LEFT_PX));
+            }),
+    )
+    .children((
+        widget(
+            Text::new("任务")
+                .role(TypeRole::Heading)
+                .weight(TextWeight::Semibold)
+                .nowrap(true),
+        ),
+        widget(Stack::spacer()),
+        bind_target(
+            button("新建任务")
+                .kind(ButtonKind::Primary)
+                .icon(tabler::PLUS)
+                .on_cx(|_, _: &Activate, cx| send(cx, ProjectPageMsg::OpenNewTask)),
+            target_ids::TASKS_NEW,
+        ),
+    ))
+}
+
+fn filter_menu(name: &'static str, label: String) -> ActionMenu {
+    ActionMenu::new()
+        .picker_trigger(None, label.clone())
+        .accessible_name(format!("按{name}筛选：{label}"))
+        .trigger_kind(ButtonKind::Subtle)
+        .placement(PopoverPlacement::Bottom)
+        .alignment(PopoverAlignment::Start)
+        .width(MENU_WIDTH_PX)
+}
+
+fn filter_item(
+    label: impl Into<Arc<str>>,
+    chosen: bool,
+    choose: impl Fn() + Send + 'static,
+) -> impl IntoView {
+    widget(ActionMenuItem::new(label))
+        .bind(move |item| item.mark = MenuItemMark::Radio(chosen))
+        .on(move |_: &Activate| choose())
+}
+
+fn build_filters(store: Store<WorkbenchStore>) -> impl IntoView {
+    let page = store.project_page();
+    let query = signal(page.search().get_untracked());
+    let priorities = dynamic(
+        move || page.priority_filter().get(),
+        move |chosen| {
+            let chosen = *chosen;
+            let label = match chosen {
+                Some(priority) => format!("优先级：{}", priority_label(priority)),
+                None => String::from("优先级"),
+            };
+            bind_target(
+                widget(filter_menu("优先级", label)).with(move |menu| {
+                    menu.add(filter_item("全部", chosen.is_none(), move || {
+                        page.priority_filter().set(None)
+                    }));
+                    for priority in PRIORITIES {
+                        menu.add(filter_item(
+                            priority_label(priority),
+                            chosen == Some(priority),
+                            move || page.priority_filter().set(Some(priority)),
+                        ));
+                    }
+                }),
+                target_ids::TASKS_PRIORITY_FILTER,
+            )
+        },
+    );
+    let tags = dynamic(
+        move || (page.tag_filter().get(), project_tags(store)),
+        move |(chosen, tags)| {
+            if tags.is_empty() && chosen.is_none() {
+                return ().into_any();
+            }
+            let label = match chosen {
+                Some(tag) => format!("标签：{tag}"),
+                None => String::from("标签"),
+            };
+            let (chosen, tags) = (chosen.clone(), tags.clone());
+            bind_target(
+                widget(filter_menu("标签", label)).with(move |menu| {
+                    menu.add(filter_item("全部", chosen.is_none(), move || {
+                        page.tag_filter().set(None)
+                    }));
+                    for tag in &tags {
+                        let wanted = tag.clone();
+                        menu.add(filter_item(
+                            tag.as_str(),
+                            chosen.as_ref() == Some(tag),
+                            move || page.tag_filter().set(Some(wanted.clone())),
+                        ));
+                    }
+                }),
+                target_ids::TASKS_TAG_FILTER,
+            )
+            .into_any()
+        },
+    );
+    widget(
+        Stack::row(6.0)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0))
+            .shrink(0.0)
+            .with_layout(|layout| {
+                layout.padding_right = Some(LengthSpec::Px(EDGE_RIGHT_PX));
+                layout.padding_bottom = Some(LengthSpec::Px(10.0));
+                layout.padding_left = Some(LengthSpec::Px(EDGE_LEFT_PX));
+            }),
+    )
+    .children((
+        bind_target(
+            widget(
+                Stack::row(0.0)
+                    .grow(1.0)
+                    .shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .with_layout(|layout| {
+                        layout.max_width = Some(LengthSpec::Px(SEARCH_WIDTH_PX));
+                    }),
+            ),
+            target_ids::TASKS_SEARCH,
+        )
+        .children(
+            search_input(query)
+                .placeholder("搜索任务")
+                .accessible_name("搜索任务")
+                .clear_label("清空搜索")
+                .size(ControlSize::Medium)
+                .on_change(move |text| page.search().set(text)),
+        ),
+        priorities,
+        tags,
+    ))
+}
+
+fn build_group(store: Store<WorkbenchStore>, group: Group) -> impl IntoView {
+    let rows = computed(move || {
+        with_listed(store, |tasks| {
+            let tasks = tasks
+                .iter()
+                .filter(|task| group.holds(task) && is_wanted(store, task));
+            tasks.map(|task| TaskRow::of(task)).collect::<Vec<_>>()
+        })
+    });
+    widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Stack::row(0.0)
+                .align(AlignSpec::Center)
+                .shrink(0.0)
+                .with_layout(|layout| {
+                    layout.height = Some(LengthSpec::Px(HEADING_HEIGHT_PX));
+                    layout.padding_left = Some(LengthSpec::Px(ROW_INSET_PX));
+                }),
+        )
+        .children(
+            widget(
+                Text::new("")
+                    .role(TypeRole::Hint)
+                    .weight(TextWeight::Medium)
+                    .color(SemanticColorRole::Muted)
+                    .nowrap(true),
+            )
+            .value(move || format!("{} · {}", group.label(), rows.with(Vec::len))),
+        ),
+        each(rows, Clone::clone, move |row| build_row(store, row)),
+    ))
+}
+
+/// What a row shows, so that a change elsewhere does not rebuild it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TaskRow {
+    id: String,
+    title: String,
+    status: ProductTaskStatus,
+    priority: ProductTaskPriority,
+    checked: usize,
+    criteria: usize,
+    updated_at: i64,
+}
+
+impl TaskRow {
+    fn of(task: &ProductTask) -> Self {
+        Self {
+            id: task.id.as_str().to_owned(),
+            title: task.title.clone(),
+            status: task.status,
+            priority: task.priority,
+            checked: checked_criteria(task),
+            criteria: task.completion_criteria.len(),
+            updated_at: task.updated_at,
+        }
+    }
+}
+
+fn cell(width: f32, text: String, bright: bool) -> impl IntoView {
+    widget(
+        Stack::row(0.0)
+            .align(AlignSpec::Center)
+            .min_width(LengthSpec::Px(0.0))
+            .shrink(0.0)
+            .with_layout(|layout| {
+                layout.width = Some(LengthSpec::Percent(width));
+                layout.overflow_x = OverflowSpec::Hidden;
+            }),
+    )
+    .children(widget(Text::new(text).nowrap(true).color(if bright {
+        SemanticColorRole::Text
+    } else {
+        SemanticColorRole::Muted
+    })))
+}
+
+fn build_row(store: Store<WorkbenchStore>, row: TaskRow) -> impl IntoView {
+    let page = store.project_page();
+    let target = target_ids::task_row_target_id(&row.id);
+    let (selected_id, badge_id, id) = (row.id.clone(), row.id.clone(), row.id.clone());
+    let urgent = matches!(
+        row.priority,
+        ProductTaskPriority::High | ProductTaskPriority::Urgent
+    );
+    let criteria = if row.criteria == 0 {
+        String::new()
+    } else {
+        format!("{} / {}", row.checked, row.criteria)
+    };
+    let badge = dynamic(
+        move || {
+            let rows = conversations_of(store, &badge_id);
+            let attention = rows.iter().map(|row| attention_of(store, row)).min();
+            (waits_for_user(store, &badge_id), attention)
+        },
+        |(unsaved, attention)| match attention {
+            _ if *unsaved => status_badge("未保存")
+                .tone(StatusTone::Warning)
+                .compact(true)
+                .into_any(),
+            Some(ConversationAttention::NeedsYou) => status_badge("等你处理")
+                .tone(StatusTone::Warning)
+                .compact(true)
+                .into_any(),
+            Some(ConversationAttention::Running) => status_badge("会话进行中")
+                .tone(StatusTone::Info)
+                .compact(true)
+                .into_any(),
+            _ => ().into_any(),
+        },
+    );
+    let updated_at = row.updated_at;
+    let content = widget(
+        Stack::row(0.0)
+            .align(AlignSpec::Center)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Stack::row(9.0)
+                .align(AlignSpec::Center)
+                .grow(1.0)
+                .shrink(1.0)
+                .width(LengthSpec::Px(0.0))
+                .min_width(LengthSpec::Px(0.0))
+                .with_layout(|layout| layout.padding_right = Some(LengthSpec::Px(8.0))),
+        )
+        .children((
+            status_glyph(row.status),
+            truncating_text(row.title.clone()),
+            badge,
+        )),
+        cell(
+            PRIORITY_COLUMN,
+            priority_label(row.priority).to_owned(),
+            urgent,
+        ),
+        cell(CRITERIA_COLUMN, criteria, false),
+        widget(
+            Stack::row(0.0)
+                .align(AlignSpec::Center)
+                .justify(JustifySpec::End)
+                .shrink(0.0)
+                .with_layout(|layout| layout.width = Some(LengthSpec::Percent(TIME_COLUMN))),
+        )
+        .children(widget(
+            Text::new(relative_time(updated_at))
+                .nowrap(true)
+                .color(SemanticColorRole::Muted),
+        )),
+    ));
+    let mut item = ListItem::new(row.title.clone());
+    item.auto_height = false;
+    item.style.control_padding_x = None;
+    item.style = item.style.clone().radius(RadiusTier::Md);
+    let layout = item.style.layout_mut();
+    layout.width = Some(LengthSpec::Fill);
+    layout.height = Some(LengthSpec::Px(ROW_HEIGHT_PX));
+    layout.min_height = Some(LengthSpec::Px(ROW_HEIGHT_PX));
+    layout.min_width = Some(LengthSpec::Px(0.0));
+    layout.padding_left = Some(LengthSpec::Px(ROW_INSET_PX));
+    layout.padding_right = Some(LengthSpec::Px(ROW_INSET_PX));
+    bind_target(
+        widget(item)
+            .content(content)
+            .bind(move |item| item.selected = page.selected().get() == selected_id)
+            .on(move |_: &Activate| page.selected().set(id.clone())),
+        target,
+    )
+}

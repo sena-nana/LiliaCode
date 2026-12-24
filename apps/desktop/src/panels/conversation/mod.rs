@@ -27,7 +27,9 @@ use nana_ui::runtime::{
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole};
 
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
-use crate::panels::{CHAT_CONTENT_MAX_WIDTH, build_dock_tool_pane, build_settings_view};
+use crate::panels::{
+    CHAT_CONTENT_MAX_WIDTH, build_dock_tool_pane, build_project_page, build_settings_view,
+};
 use crate::store::{
     ConversationStoreStoreFields, InterruptedConversationRowStoreFields,
     LiveConversationStreamState, LiveStreamStoreStoreFields, LiveToolCallRow, SettingsSection,
@@ -159,13 +161,18 @@ pub(crate) fn dispatch_markdown_event(
 
 pub fn build_center_stage(store: Store<WorkbenchStore>) -> impl IntoView {
     dynamic(
-        move || store.shell().active_tab().get() == WorkbenchTab::Settings,
-        move |is_settings| {
-            if *is_settings {
-                build_settings_view(store).into_any()
+        move || {
+            let tab = store.shell().active_tab().get();
+            if tab.is_full_page() {
+                tab
             } else {
-                build_dock_workspace(store).into_any()
+                WorkbenchTab::Conversation
             }
+        },
+        move |page| match page {
+            WorkbenchTab::Settings => build_settings_view(store).into_any(),
+            WorkbenchTab::Tasks => build_project_page(store).into_any(),
+            _ => build_dock_workspace(store).into_any(),
         },
     )
     .grow()

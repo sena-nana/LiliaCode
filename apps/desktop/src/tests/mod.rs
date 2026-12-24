@@ -2,6 +2,7 @@ mod desk;
 mod git_entries;
 mod m8_m10;
 mod persisted_json;
+mod project_page;
 mod review;
 mod session;
 mod snapshots;

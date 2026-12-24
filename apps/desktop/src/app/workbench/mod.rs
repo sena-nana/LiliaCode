@@ -14,9 +14,9 @@ use std::sync::atomic::Ordering;
 
 use lilia_contracts::ProjectArchiveState;
 use lilia_harness::{
-    ConversationId, HarnessError, InteractionRequest, LiliaMode, LiliaProviderProfile,
-    LiliaTrajectoryView, ProductConversation, Project, ProjectId, ReasoningEffort,
-    WorkspaceSandbox,
+    ConversationId, HarnessError, InteractionRequest, LiliaHarnessRuntime, LiliaMode,
+    LiliaProviderProfile, LiliaTrajectoryView, ProductConversation, Project, ProjectId,
+    ReasoningEffort, WorkspaceSandbox,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::command::CONTEXT_SURFACE_INPUT;
@@ -92,6 +92,48 @@ use crate::store::WorkplaceStore;
 use crate::store::active_workspace_id;
 use lilia_contracts::ConversationWorkspace;
 use lilia_harness::WorkspaceRef;
+
+pub(in crate::app) fn apply_project_defaults(
+    guard: &LiliaHarnessRuntime,
+    project: &Project,
+    conversation_id: &ConversationId,
+) {
+    if let Some(mode_key) = project
+        .settings
+        .values
+        .get("default_permission_mode")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let _ = guard.set_conversation_lilia_permission_mode(
+            conversation_id,
+            crate::store::parse_lilia_permission_mode(mode_key),
+        );
+    }
+    if let Some(effort_key) = project
+        .settings
+        .values
+        .get("default_reasoning_effort")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let effort = match effort_key.trim().to_ascii_lowercase().as_str() {
+            "low" => ReasoningEffort::Low,
+            "medium" => ReasoningEffort::Medium,
+            "high" => ReasoningEffort::High,
+            _ => ReasoningEffort::Auto,
+        };
+        let _ = guard.set_conversation_reasoning_effort(conversation_id, effort);
+    }
+    if project
+        .settings
+        .values
+        .get("default_plan_mode")
+        .is_some_and(|v| v == "true")
+    {
+        let _ = guard.set_conversation_plan_mode(conversation_id, true);
+    }
+}
 
 impl LiliaDesktopApp {
     pub(crate) fn handle_shell_message(
@@ -293,6 +335,7 @@ impl LiliaDesktopApp {
             ShellMsg::TrayActivated => {
                 window_commands = self.handle_tray_activations(window_id, cx)?;
             }
+            ShellMsg::CloseToQuit => window_commands = self.close_to_quit(window_id, cx),
             ShellMsg::ProjectFolderOpened {
                 result,
                 pending_new_conversation_title,
@@ -917,42 +960,7 @@ impl LiliaDesktopApp {
         project: &Project,
         conversation_id: &ConversationId,
     ) {
-        let guard = self.harness_read();
-        if let Some(mode_key) = project
-            .settings
-            .values
-            .get("default_permission_mode")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            let _ = guard.set_conversation_lilia_permission_mode(
-                conversation_id,
-                crate::store::parse_lilia_permission_mode(mode_key),
-            );
-        }
-        if let Some(effort_key) = project
-            .settings
-            .values
-            .get("default_reasoning_effort")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            let effort = match effort_key.trim().to_ascii_lowercase().as_str() {
-                "low" => ReasoningEffort::Low,
-                "medium" => ReasoningEffort::Medium,
-                "high" => ReasoningEffort::High,
-                _ => ReasoningEffort::Auto,
-            };
-            let _ = guard.set_conversation_reasoning_effort(conversation_id, effort);
-        }
-        if project
-            .settings
-            .values
-            .get("default_plan_mode")
-            .is_some_and(|v| v == "true")
-        {
-            let _ = guard.set_conversation_plan_mode(conversation_id, true);
-        }
+        apply_project_defaults(&self.harness_read(), project, conversation_id);
     }
 
     pub(super) fn resolve_existing_project(
@@ -2464,7 +2472,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if store.shell().active_tab().get_untracked().is_full_page() {
+        // Also loaded in the background, which must not close the tasks.
+        if store.shell().active_tab().get_untracked() == WorkbenchTab::Settings {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
         let workspace_switched = self.apply_conversation_selection_to_store(
