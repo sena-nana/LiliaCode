@@ -3,7 +3,6 @@ package com.lilia.remote
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** The tests of the PC bridge read the same file, so both sides agree on requests and answers. */
@@ -23,7 +22,7 @@ class RemoteInteractionContractTest {
             assertEquals(name, case.getString("body"), interaction.body)
             assertEquals(
                 name,
-                case.optJSONArray("options")?.toList(),
+                case.optJSONArray("options")?.let(::plain),
                 interactionOptionQuestion(interaction)?.options?.map { it.id },
             )
         }
@@ -34,7 +33,7 @@ class RemoteInteractionContractTest {
         for (case in cases) {
             val interaction = pendingInteraction(case)
             for (action in case.getJSONArray("actions").objects()) {
-                val selected = action.getJSONArray("selected").map { it.toString() }.toSet()
+                val selected = action.getJSONArray("selected").strings().toSet()
                 val result = RemoteInteractionAdapter.resultForInteraction(
                     interaction,
                     action.getBoolean("approve"),
@@ -42,9 +41,10 @@ class RemoteInteractionContractTest {
                     selectedOptionsByQuestion(interactionOptionQuestion(interaction), selected),
                 )
 
-                assertTrue(
-                    "${case.getString("name")}: $result",
-                    action.getJSONObject("result").similar(result),
+                assertEquals(
+                    case.getString("name"),
+                    plain(action.getJSONObject("result")),
+                    plain(result),
                 )
             }
         }
@@ -62,4 +62,13 @@ class RemoteInteractionContractTest {
         ).pendingInteraction!!
 
     private fun JSONArray.objects(): List<JSONObject> = List(length()) { getJSONObject(it) }
+
+    private fun JSONArray.strings(): List<String> = List(length()) { getString(it) }
+
+    /** Android's JSON classes have no content equality. */
+    private fun plain(value: Any?): Any? = when (value) {
+        is JSONObject -> value.keys().asSequence().associateWith { plain(value.get(it)) }
+        is JSONArray -> List(value.length()) { plain(value.get(it)) }
+        else -> value
+    }
 }
