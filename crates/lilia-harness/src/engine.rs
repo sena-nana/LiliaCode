@@ -115,6 +115,7 @@ use crate::subagent::{
     SubagentWorktreeDiff, SubagentWorktreeMergeResult, project_subagent_tree,
     tool_descriptors as subagent_tool_descriptors, tools_plugin as subagent_tools_plugin,
 };
+use crate::taken_answers::TakenAnswers;
 use crate::terminal::LiliaPtyTerminalService;
 use crate::todo::{TodoStore, todo_plugin, todo_tool_descriptor};
 use crate::trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
@@ -1384,6 +1385,7 @@ pub struct LiliaAgentEngine {
     retired_bridges: Mutex<Vec<Arc<LocalProxyBridge>>>,
     pending_denials: PendingDenials,
     judged_calls: Arc<JudgedCalls>,
+    taken_answers: TakenAnswers,
     task_tools: Option<TaskTools>,
     active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
     unsaved_files: UnsavedFiles,
@@ -2580,6 +2582,7 @@ impl LiliaAgentEngine {
             retired_bridges: Mutex::new(Vec::new()),
             pending_denials,
             judged_calls,
+            taken_answers: TakenAnswers::default(),
             task_tools,
             active_session_skills,
             unsaved_files,
@@ -2662,6 +2665,10 @@ impl LiliaAgentEngine {
             .ok()
             .and_then(|guard| guard.get(session_id).cloned())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn taken_answers(&self) -> &TakenAnswers {
+        &self.taken_answers
     }
 
     pub(crate) fn judged_calls(&self) -> &JudgedCalls {

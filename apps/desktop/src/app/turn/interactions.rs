@@ -898,6 +898,7 @@ pub(crate) fn build_ask_user_answers(
 pub(crate) fn interaction_rows_from_requests(
     requests: &[InteractionRequest],
 ) -> (Vec<AskUserCardRow>, Vec<PlanReviewCardRow>) {
+    let shown = |text: String| lilia_harness::show_hidden_characters(&text);
     let mut ask_rows = Vec::new();
     let mut plan_rows = Vec::new();
     for req in requests {
@@ -907,18 +908,18 @@ pub(crate) fn interaction_rows_from_requests(
                 turn_id: req.turn_id.clone(),
                 version: req.version,
                 interaction_id: req.interaction_id.clone(),
-                title: plan.title,
-                summary: plan.summary.unwrap_or_default(),
-                plan_markdown: plan.plan,
+                title: shown(plan.title),
+                summary: shown(plan.summary.unwrap_or_default()),
+                plan_markdown: shown(plan.plan),
                 steps: plan
                     .steps
                     .into_iter()
                     .map(|step| PlanStepRow {
-                        title: step.title,
-                        detail: step.detail.unwrap_or_default(),
+                        title: shown(step.title),
+                        detail: shown(step.detail.unwrap_or_default()),
                     })
                     .collect(),
-                risks: plan.risks,
+                risks: plan.risks.into_iter().map(shown).collect(),
             });
         } else if let Some(form) = parse_ask_user_form(req) {
             ask_rows.push(AskUserCardRow {
@@ -926,21 +927,21 @@ pub(crate) fn interaction_rows_from_requests(
                 turn_id: req.turn_id.clone(),
                 version: req.version,
                 interaction_id: req.interaction_id.clone(),
-                prompt: form.prompt.unwrap_or_default(),
+                prompt: shown(form.prompt.unwrap_or_default()),
                 questions: form
                     .questions
                     .into_iter()
                     .map(|q| AskUserQuestionRow {
                         id: q.id,
-                        question: q.question,
+                        question: shown(q.question),
                         options: q
                             .options
                             .into_iter()
                             .map(|opt| {
                                 let value = opt.effective_value().to_owned();
                                 AskUserOptionRow {
-                                    label: opt.label,
-                                    description: opt.description.unwrap_or_default(),
+                                    label: shown(opt.label),
+                                    description: shown(opt.description.unwrap_or_default()),
                                     value,
                                 }
                             })

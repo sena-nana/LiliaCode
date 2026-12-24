@@ -172,6 +172,9 @@ pub enum HarnessError {
     Extensions(#[from] lilia_plugin_extensions::ExtensionsError),
     #[error(transparent)]
     Coding(#[from] lilia_plugin_coding::CodingError),
+    /// Someone else was faster, or the question is gone.
+    #[error("这个请求已经处理过了")]
+    AlreadyAnswered,
     #[error("会话已经开始，不能再更改工作位置")]
     WorkspaceFixed,
     #[error("无法识别该对话的工作目录，暂时不能继续对话，请升级 LiliaCode 后再试")]

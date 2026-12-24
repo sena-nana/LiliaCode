@@ -47,6 +47,8 @@ pub(crate) struct SharedHarnessMode {
     pub default_permission_mode: LiliaPermissionMode,
 }
 
+type FirstAnswers = BTreeMap<ConversationId, (String, Vec<AskUserAnswer>)>;
+
 /// Real PC-authoritative [`RemoteCommandHandler`] wired to `ProductRepository`,
 /// [`LiliaAgentEngine`], `SqliteSessionPersistence`, provider config, and mode profiles.
 pub struct HarnessRemoteCommandHandler {
@@ -57,7 +59,7 @@ pub struct HarnessRemoteCommandHandler {
     shared_mode: Arc<Mutex<SharedHarnessMode>>,
     remote_manager: Mutex<Option<Arc<RemoteControlManager>>>,
     /// The first answers to a request with several questions, with the id of that request.
-    first_answers: Mutex<BTreeMap<ConversationId, (String, Vec<AskUserAnswer>)>>,
+    first_answers: Mutex<FirstAnswers>,
 }
 
 impl HarnessRemoteCommandHandler {
@@ -623,22 +625,11 @@ impl HarnessRemoteCommandHandler {
         Ok(pending_interactions_from_events(&events)
             .iter()
             .map(|request| {
-                let answered = self.first_answers(conversation_id, request).len();
+                let first_answers = lock(&self.first_answers);
+                let answered = answered_so_far(&first_answers, conversation_id, request).len();
                 pending_interaction_json(conversation_id.as_str(), request, answered)
             })
             .collect())
-    }
-
-    fn first_answers(
-        &self,
-        conversation_id: &ConversationId,
-        request: &InteractionRequest,
-    ) -> Vec<AskUserAnswer> {
-        let first_answers = lock(&self.first_answers);
-        match first_answers.get(conversation_id) {
-            Some((id, answers)) if *id == interaction_request_id(request, 0) => answers.clone(),
-            _ => Vec::new(),
-        }
     }
 
     fn handle_interaction_pending(&self, request: &Value) -> Result<Value, RemoteError> {
@@ -788,11 +779,7 @@ impl HarnessRemoteCommandHandler {
                     .strip_prefix(&id)
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
             })
-            .ok_or_else(|| {
-                RemoteError::not_found(format!(
-                    "pending interaction `{request_id}` not found for task `{conversation_id}`"
-                ))
-            })?;
+            .ok_or_else(|| harness_to_remote_error(HarnessError::AlreadyAnswered))?;
         let ask_again = || {
             self.emit_run_outcome_events(
                 &conversation_id,
@@ -800,18 +787,31 @@ impl HarnessRemoteCommandHandler {
                 &AgentRunStatus::WaitingInteraction,
             );
         };
-        let answered = self.first_answers(&conversation_id, &interaction_req);
-        if request_id != interaction_request_id(&interaction_req, answered.len()) {
-            ask_again();
-            return Err(RemoteError::invalid_request(
-                "问题已变化，请刷新后重新回答。",
-            ));
-        }
-        let resolution = match read_answer(&interaction_req, answered, payload)? {
-            PhoneAnswer::Resolved(resolution) => resolution,
-            PhoneAnswer::Next(answers) => {
-                let id = interaction_request_id(&interaction_req, 0);
-                lock(&self.first_answers).insert(conversation_id.clone(), (id, answers));
+        let interaction_id = interaction_request_id(&interaction_req, 0);
+        let answer = {
+            // Held from reading to writing, so that two answers to one question do not both count.
+            let mut first_answers = lock(&self.first_answers);
+            let answered = answered_so_far(&first_answers, &conversation_id, &interaction_req);
+            if request_id == interaction_request_id(&interaction_req, answered.len()) {
+                let answer = read_answer(&interaction_req, answered, payload)?;
+                if let PhoneAnswer::Next(answers) = &answer {
+                    let so_far = (interaction_id.clone(), answers.clone());
+                    first_answers.insert(conversation_id.clone(), so_far);
+                }
+                Some(answer)
+            } else {
+                None
+            }
+        };
+        let resolution = match answer {
+            None => {
+                ask_again();
+                return Err(RemoteError::invalid_request(
+                    "问题已变化，请刷新后重新回答。",
+                ));
+            }
+            Some(PhoneAnswer::Resolved(resolution)) => resolution,
+            Some(PhoneAnswer::Next(_)) => {
                 ask_again();
                 return Ok(json!({
                     "type": "interaction.respond",
@@ -838,7 +838,8 @@ impl HarnessRemoteCommandHandler {
             let _ = join.join();
         }
         let result = result?;
-        lock(&self.first_answers).remove(&conversation_id);
+        // The resumed turn may have asked something new by now.
+        lock(&self.first_answers).retain(|_, (id, _)| *id != interaction_id);
 
         let status_label = run_status_str(&result.status);
         self.emit_event(
@@ -2049,8 +2050,20 @@ fn product_to_remote_error(err: ProductError) -> RemoteError {
     }
 }
 
+fn answered_so_far(
+    first_answers: &FirstAnswers,
+    conversation_id: &ConversationId,
+    request: &InteractionRequest,
+) -> Vec<AskUserAnswer> {
+    match first_answers.get(conversation_id) {
+        Some((id, answers)) if *id == interaction_request_id(request, 0) => answers.clone(),
+        _ => Vec::new(),
+    }
+}
+
 fn harness_to_remote_error(err: HarnessError) -> RemoteError {
     match err {
+        HarnessError::AlreadyAnswered => RemoteError::not_found(err.to_string()),
         HarnessError::Storage(product) => product_to_remote_error(product),
         HarnessError::Remote(remote) => remote,
         HarnessError::Agent(msg)

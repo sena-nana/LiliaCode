@@ -3304,6 +3304,23 @@ impl<'a> LiliaConversationBridge<'a> {
         mut resolutions: Vec<InteractionResolution>,
     ) -> Result<AgentRunResult, HarnessError> {
         let _ = self.require_mutable_conversation(conversation_id)?;
+        // Before anything changes: a late answer must not touch the turn that the first one resumed.
+        let _taken = self
+            .engine
+            .taken_answers()
+            .take(conversation_id, &resolutions)
+            .ok_or(HarnessError::AlreadyAnswered)?;
+        let pending = self.conversation_pending_interactions(conversation_id)?;
+        let is_pending = |resolution: &InteractionResolution| {
+            pending.iter().any(|request| {
+                request.turn_id == resolution.turn_id
+                    && request.version == resolution.version
+                    && request.interaction_id == resolution.interaction_id
+            })
+        };
+        if !resolutions.iter().all(is_pending) {
+            return Err(HarnessError::AlreadyAnswered);
+        }
         self.track_run(conversation_id, true, || {
             self.seed_conversation_cost(conversation_id);
             let bindings = self
@@ -3323,7 +3340,6 @@ impl<'a> LiliaConversationBridge<'a> {
             // If any resolution approves a submitted plan (`PlanConfirm` / `submit_plan`), exit
             // Plan Mode BEFORE resuming so the resumed turn immediately unlocks mutating tools
             // while keeping the exact same session and KV-cached prefix intact.
-            let pending = self.engine.pending_interactions(&old_session_id)?;
             let mut plan_approved = false;
             for res in &mut resolutions {
                 if resolution_approves_plan(&pending, res) {
@@ -3336,6 +3352,7 @@ impl<'a> LiliaConversationBridge<'a> {
                     }
                 }
             }
+            let leaves_plan_mode = plan_approved && self.is_conversation_plan_mode(conversation_id);
             if plan_approved {
                 self.engine.plan_modes().approve_and_exit(conversation_id)?;
             }
@@ -3354,7 +3371,7 @@ impl<'a> LiliaConversationBridge<'a> {
             let model_override = self.conversation_model_override(conversation_id);
             let reasoning_effort = self.conversation_reasoning_effort(conversation_id);
             let last_user_prompt = last_user_prompt_from_session(&session);
-            match self.engine.resolve_interaction_with_options(
+            let result = self.engine.resolve_interaction_with_options(
                 &session.session_id,
                 &session.profile_id,
                 turn_id,
@@ -3362,7 +3379,11 @@ impl<'a> LiliaConversationBridge<'a> {
                 permission_mode,
                 model_override.as_deref(),
                 reasoning_effort,
-            ) {
+            );
+            if leaves_plan_mode && !self.has_answer_since(&session.session_id, pre_resolve_seq) {
+                let _ = self.engine.plan_modes().restore_active(conversation_id);
+            }
+            match result {
                 Ok(result) => {
                     let result = self.settle_waiting_approvals(
                         conversation_id,
@@ -3383,15 +3404,6 @@ impl<'a> LiliaConversationBridge<'a> {
                     self.finish_resumed_turn(conversation_id, &session.session_id, turn_id, result)
                 }
                 Err(err @ HarnessError::Cancelled { .. }) => {
-                    if plan_approved
-                        && self
-                            .engine
-                            .get_session(&session.session_id)
-                            .ok()
-                            .is_some_and(|s| s.next_event_sequence == pre_resolve_seq)
-                    {
-                        let _ = self.engine.plan_modes().restore_active(conversation_id);
-                    }
                     let _ = self.fire_turn_end_hooks(
                         &session.session_id,
                         turn_id,
@@ -3400,15 +3412,6 @@ impl<'a> LiliaConversationBridge<'a> {
                     Err(err)
                 }
                 Err(err) => {
-                    if plan_approved
-                        && self
-                            .engine
-                            .get_session(&session.session_id)
-                            .ok()
-                            .is_some_and(|s| s.next_event_sequence == pre_resolve_seq)
-                    {
-                        let _ = self.engine.plan_modes().restore_active(conversation_id);
-                    }
                     if let Some(recovered) = self.recover_resume_overflow(
                         conversation_id,
                         &session,
@@ -3429,6 +3432,17 @@ impl<'a> LiliaConversationBridge<'a> {
                     Err(err)
                 }
             }
+        })
+    }
+
+    /// Whether the agent took an answer at `sequence` or later. Also true if that is unknown, so that
+    /// an approved plan is not taken back.
+    fn has_answer_since(&self, session_id: &str, sequence: u64) -> bool {
+        self.engine.get_session(session_id).map_or(true, |session| {
+            session.events.iter().any(|event| {
+                event.sequence >= sequence
+                    && matches!(event.event, AgentEvent::InteractionResolved { .. })
+            })
         })
     }
 

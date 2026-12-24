@@ -2,14 +2,16 @@
 
 mod support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Barrier, mpsc};
+use std::time::Duration;
 
 use lilia_contracts::ConversationId;
 use lilia_harness::{
     AgentRunStatus, HarnessRemoteCommandHandler, LiliaHarnessOptions, LiliaHarnessRuntime,
-    LiliaMode, RemoteCommandHandler, cancel_interaction_resolution,
+    LiliaMode, RemoteCommandHandler, cancel_interaction_resolution, show_hidden_characters,
 };
 use lilia_plugin_remote::RemoteError;
+use mutsuki_agent_contracts::AgentRole;
 use serde_json::{Value, json};
 use support::{Reply, ScriptedAdapter, text, tool_call};
 
@@ -147,15 +149,13 @@ fn first_answers_do_not_carry_over_to_another_request() {
     fixture.answer(&first, json!("option-1"), "").unwrap_err();
 }
 
+fn plan(plan: &str) -> Reply {
+    let input = json!({ "title": "Plan", "plan": plan });
+    tool_call("call_0", "submit_plan", input)
+}
+
 #[test]
 fn a_plan_is_revised_and_then_approved() {
-    let plan = |plan: &str| {
-        tool_call(
-            "call_0",
-            "submit_plan",
-            json!({ "title": "Plan", "plan": plan }),
-        )
-    };
     let fixture = Fixture::new(vec![
         plan("first draft"),
         plan("second draft"),
@@ -180,4 +180,120 @@ fn a_plan_is_revised_and_then_approved() {
     let done = fixture.answer(&shown, json!("yes"), "").unwrap();
     assert_eq!(done["status"], "completed");
     assert!(!runtime.is_conversation_plan_mode(conversation));
+}
+
+#[test]
+fn a_late_approval_does_not_touch_the_turn_that_revises_the_plan() {
+    let fixture = Fixture::new(vec![plan("first draft")]);
+    let (runtime, conversation) = (&fixture.runtime, &fixture.conversation);
+    runtime
+        .set_conversation_plan_mode(conversation, true)
+        .unwrap();
+    fixture.prompt();
+    let shown = fixture.shown();
+
+    let (started, has_started) = mpsc::channel();
+    let (go_on, may_go_on) = mpsc::channel::<()>();
+    fixture.adapter.set_script(move |_| {
+        started.send(()).unwrap();
+        let _ = may_go_on.recv_timeout(Duration::from_secs(30));
+        plan("second draft")
+    });
+    std::thread::scope(|scope| {
+        let revision =
+            scope.spawn(|| fixture.answer(&shown, json!("revision_request"), "add tests"));
+        has_started.recv_timeout(Duration::from_secs(30)).unwrap();
+        let late = fixture.answer(&shown, json!("yes"), "").unwrap_err();
+        assert_eq!(late.message, "这个请求已经处理过了");
+        assert!(runtime.is_conversation_plan_mode(conversation));
+        drop(go_on);
+        let revised = revision.join().unwrap().unwrap();
+        assert_eq!(revised["status"], "waiting_interaction");
+    });
+    assert!(runtime.is_conversation_plan_mode(conversation));
+}
+
+#[test]
+fn of_two_answers_to_a_plan_at_once_one_counts() {
+    for second in ["yes", "revision_request"] {
+        for _ in 0..8 {
+            let fixture = Fixture::new(vec![plan("first draft"), text("done")]);
+            let (runtime, conversation) = (&fixture.runtime, &fixture.conversation);
+            runtime
+                .set_conversation_plan_mode(conversation, true)
+                .unwrap();
+            fixture.prompt();
+            let shown = fixture.shown();
+            let together = Barrier::new(2);
+            let answer = |value: &str| {
+                together.wait();
+                fixture.answer(&shown, json!(value), "note").is_ok()
+            };
+            let [approved, other] = std::thread::scope(|scope| {
+                [
+                    scope.spawn(|| answer("yes")),
+                    scope.spawn(|| answer(second)),
+                ]
+                .map(|thread| thread.join().unwrap())
+            });
+            assert!(approved != other, "{approved} {other}");
+            let stays = other && second != "yes";
+            assert_eq!(runtime.is_conversation_plan_mode(conversation), stays);
+            assert_eq!(fixture.adapter.requests().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn of_two_answers_to_a_first_question_at_once_one_counts() {
+    for _ in 0..8 {
+        let fixture = Fixture::new(vec![two_questions(), text("done")]);
+        fixture.prompt();
+        let first = fixture.shown();
+        let together = Barrier::new(2);
+        let answer = &|value: &str| {
+            together.wait();
+            fixture.answer(&first, json!(value), "").is_ok()
+        };
+        let [sqlite, json] = std::thread::scope(|scope| {
+            ["option-1", "option-2"]
+                .map(|value| scope.spawn(move || answer(value)))
+                .map(|thread| thread.join().unwrap())
+        });
+        assert!(sqlite != json);
+        fixture
+            .answer(&fixture.shown(), json!("other"), "atlas")
+            .unwrap();
+        let requests = fixture.adapter.requests();
+        let messages = &requests.last().unwrap().request.messages;
+        let result = messages
+            .iter()
+            .rfind(|message| message.role == AgentRole::Tool)
+            .unwrap();
+        let given = serde_json::to_string(result).unwrap();
+        assert_eq!(given.contains("sqlite-value"), sqlite, "{given}");
+    }
+}
+
+#[test]
+fn hidden_characters_of_a_question_are_shown_and_its_answer_stays_as_it_is() {
+    let label = "keep\u{202e}all";
+    let questions = json!([{
+        "id": "q", "question": "Which\u{200b}?", "options": [{ "label": label }]
+    }]);
+    let ask = tool_call("call_0", "ask_user", json!({ "questions": questions }));
+    let fixture = Fixture::new(vec![ask, text("done")]);
+    fixture.prompt();
+    let shown = fixture.shown();
+    let question = &shown["payload"]["questions"][0];
+    assert_eq!(
+        question["question"],
+        show_hidden_characters("Which\u{200b}?")
+    );
+    assert_eq!(
+        question["options"][0]["label"],
+        show_hidden_characters(label)
+    );
+    fixture.answer(&shown, json!("option-1"), "").unwrap();
+    assert!(fixture.last_request().contains(label));
 }

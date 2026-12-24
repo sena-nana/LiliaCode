@@ -16,6 +16,7 @@ use crate::plan_mode::{
     reject_plan_with_feedback_resolution,
 };
 use crate::remote_bridge::remote_request_id;
+use crate::waiting_approval::show_hidden_characters;
 
 const PLAN_QUESTION_ID: &str = "plan";
 /// What the app calls the choice to type an answer.
@@ -48,7 +49,7 @@ pub(crate) fn pending_interaction_json(
     let (kind, title, question) = if let Some(plan) = parse_plan_submission(request) {
         let question = json!({
             "id": PLAN_QUESTION_ID,
-            "question": plan_text(&plan),
+            "question": show_hidden_characters(&plan_text(&plan)),
             "mode": "confirm",
         });
         ("plan_approval", plan.title, Some(question))
@@ -77,7 +78,7 @@ pub(crate) fn pending_interaction_json(
         "kind": kind,
         "backend": "mutsuki-harness",
         "payload": {
-            "title": title,
+            "title": show_hidden_characters(&title),
             "sourceTool": request.source_tool,
             "questions": Vec::from_iter(question),
         },
@@ -88,7 +89,7 @@ fn question_json(question: &AskUserQuestion) -> Value {
     if question.options.is_empty() {
         return json!({
             "id": question.id,
-            "question": question.question,
+            "question": show_hidden_characters(&question.question),
             "mode": "text",
             "options": [{ "id": UNANSWERED, "label": UNANSWERED }],
             "allowOther": true,
@@ -101,14 +102,16 @@ fn question_json(question: &AskUserQuestion) -> Value {
         .map(|(index, option)| {
             json!({
                 "id": option_id(index),
-                "label": option.label,
-                "description": option.description.as_deref().unwrap_or_default(),
+                "label": show_hidden_characters(&option.label),
+                "description": show_hidden_characters(
+                    option.description.as_deref().unwrap_or_default(),
+                ),
             })
         })
         .collect::<Vec<_>>();
     json!({
         "id": question.id,
-        "question": question.question,
+        "question": show_hidden_characters(&question.question),
         "mode": if question.multi_select { "multi" } else { "single" },
         "options": options,
         "allowOther": question.allow_free_text,
@@ -205,7 +208,7 @@ fn answer_to(question: &AskUserQuestion, answer: &Value) -> Result<AskUserAnswer
     if selected_options.is_empty() && free_text.is_none() {
         return Err(RemoteError::invalid_request(format!(
             "请先回答「{}」再提交。",
-            question.question
+            show_hidden_characters(&question.question)
         )));
     }
     Ok(AskUserAnswer {
