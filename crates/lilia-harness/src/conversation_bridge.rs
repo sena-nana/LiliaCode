@@ -24,7 +24,7 @@ const DEFAULT_CODING_MAX_STEPS: u32 = 24;
 const MAX_TRANSIENT_TURN_RETRIES: usize = 2;
 const PERMISSION_REQUEST_LABEL: &str = "PermissionRequest";
 /// Marks the event that stores that only the criteria of a call were approved.
-const CRITERIA_ONLY_SOURCE: &str = "lilia.approval.criteria_only";
+pub(crate) const CRITERIA_ONLY_SOURCE: &str = "lilia.approval.criteria_only";
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -1839,7 +1839,8 @@ impl<'a> LiliaConversationBridge<'a> {
             }
             let judge = |input: &_| self.automatic_decision(conversation_id, request, input);
             if let Some((kind, _)) = call.settle(judge) {
-                follows_another |= kind == PermissionDecisionKind::Approved;
+                follows_another |= kind == PermissionDecisionKind::Approved
+                    && !TaskApproval::is_outdated(tools, request, call.input());
                 continue;
             }
             if try_first
@@ -1852,7 +1853,7 @@ impl<'a> LiliaConversationBridge<'a> {
             }
             call.task = TaskApproval::describe(tools, request, call.input());
             call.counts_on_another = follows_another && call.task.is_none();
-            follows_another = true;
+            follows_another |= !TaskApproval::is_outdated(tools, request, call.input());
         }
     }
 
@@ -2044,6 +2045,10 @@ impl<'a> LiliaConversationBridge<'a> {
                 &std::mem::take(&mut answers),
                 |request, input| self.automatic_decision(conversation_id, request, input),
                 |request, approved| self.store_criteria_only_choice(request, approved),
+                |request, input| {
+                    let tools = self.engine.task_tools();
+                    tools.is_some_and(|tools| TaskApproval::is_outdated(tools, request, input))
+                },
             );
             if settled.iter().any(Option::is_none) {
                 if is_answered {

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use mutsuki_agent_contracts::{
@@ -8,10 +9,12 @@ use mutsuki_agent_contracts::{
 use serde::{Deserialize, Serialize};
 
 use crate::compact::ContextBudgetPlan;
+use crate::conversation_bridge::CRITERIA_ONLY_SOURCE;
 use crate::pricing::{
     ResolvedModelLimits, estimate_usage_cost_usd_for_protocol,
     input_tokens_exclude_cache_for_protocol, resolve_model_limits,
 };
+use crate::timeline_projection::started_input;
 use crate::waiting_approval::PendingApproval;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -51,6 +54,9 @@ pub struct LiliaTrajectoryView {
     pub interrupted_turn_ids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub recalled_memories_by_turn: BTreeMap<String, Vec<RecalledMemoryRef>>,
+    /// The events of approvals whose call did not run, waiting ones included.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub approvals_not_run: BTreeSet<u64>,
 }
 
 impl LiliaTrajectoryView {
@@ -72,6 +78,7 @@ impl LiliaTrajectoryView {
             settled_turn_ids: BTreeSet::new(),
             interrupted_turn_ids: BTreeSet::new(),
             recalled_memories_by_turn: BTreeMap::new(),
+            approvals_not_run: BTreeSet::new(),
         }
     }
 
@@ -96,7 +103,8 @@ impl LiliaTrajectoryView {
     }
 
     pub fn from_events(session_id: &str, events: &[AgentEventEnvelope]) -> Self {
-        let trajectory: SessionTrajectory = project_session_trajectory(session_id, events);
+        let trajectory: SessionTrajectory =
+            project_session_trajectory(session_id, &without_choices_never_applied(events));
         let last_sequence = events.iter().map(|env| env.sequence).max();
         let pending_approvals = pending_approvals_from_events(events)
             .into_iter()
@@ -104,6 +112,17 @@ impl LiliaTrajectoryView {
             .collect();
         let (settled_turn_ids, interrupted_turn_ids) = turn_settlement_from_events(events);
         let recalled_memories_by_turn = recalled_memories_from_events(events);
+        let approvals_not_run = (1..)
+            .zip(events)
+            .filter_map(|(next, envelope)| match &envelope.event {
+                AgentEvent::ApprovalRequest { request } => {
+                    started_input(&events[next..], &request.turn_id, &request.action_id)
+                        .is_none()
+                        .then_some(envelope.sequence)
+                }
+                _ => None,
+            })
+            .collect();
         Self {
             session_id: trajectory.session_id,
             total_events: events.len(),
@@ -121,6 +140,7 @@ impl LiliaTrajectoryView {
             settled_turn_ids,
             interrupted_turn_ids,
             recalled_memories_by_turn,
+            approvals_not_run,
         }
     }
 
@@ -353,6 +373,37 @@ pub fn pending_approvals_from_events(events: &[AgentEventEnvelope]) -> Vec<Permi
     }
     pending.reverse();
     pending
+}
+
+/// The events without the notes that only the criteria of a task call were approved, where the
+/// call neither ran nor still waits. A fork copies such notes.
+pub(crate) fn without_choices_never_applied(
+    events: &[AgentEventEnvelope],
+) -> Cow<'_, [AgentEventEnvelope]> {
+    let is_note = |envelope: &AgentEventEnvelope| {
+        matches!(&envelope.event, AgentEvent::ContextInjected { provenance, .. }
+            if provenance.provider_id == CRITERIA_ONLY_SOURCE)
+    };
+    if !events.iter().any(is_note) {
+        return Cow::Borrowed(events);
+    }
+    let pending = pending_approvals_from_events(events);
+    let counts = |(next, envelope): &(usize, &AgentEventEnvelope)| match &envelope.event {
+        AgentEvent::ContextInjected {
+            turn_id,
+            provenance,
+            ..
+        } if is_note(envelope) => {
+            let call_id = &provenance.source_id;
+            let is_waiting = pending
+                .iter()
+                .any(|request| request.turn_id == *turn_id && request.action_id == *call_id);
+            is_waiting || started_input(&events[*next..], turn_id, call_id).is_some()
+        }
+        _ => true,
+    };
+    let kept = (1..).zip(events).filter(counts);
+    Cow::Owned(kept.map(|(_, envelope)| envelope.clone()).collect())
 }
 
 fn turn_settlement_from_events(

@@ -646,3 +646,75 @@ fn a_task_does_not_depend_on_the_model_that_works_on_it() {
     assert!(dump(&other.requests()[0]).contains(fixture.task.id.as_str()));
     assert_eq!(fixture.stored().status, ProductTaskStatus::Done);
 }
+
+#[test]
+fn a_plain_input_is_asked_about_again_once_the_call_it_counted_on_is_outdated() {
+    let fixture = edit_then_finish();
+    let open = fixture.pending();
+    fixture.answer(&open[0], open[0].digest());
+    let change = TaskChange::Edit(TaskPatch {
+        title: Some("别的名字".into()),
+        ..TaskPatch::default()
+    });
+    let id = fixture.task.id.clone();
+    let command = ProductCommand::ChangeTask { id, change };
+    execute(&fixture.runtime, command, Some(&fixture.stored()));
+
+    let result = fixture.answer(&open[1], open[1].digest());
+    assert_eq!(result.status, AgentRunStatus::WaitingApproval);
+    assert_eq!(fixture.stored().status, ProductTaskStatus::Todo);
+    let open = fixture.pending();
+    assert_eq!(open.len(), 1);
+    assert!(open[0].task.as_ref().unwrap().finishes);
+    fixture.answer(&open[0], open[0].digest());
+    assert_eq!(fixture.stored().title, "别的名字");
+    assert_eq!(fixture.stored().status, ProductTaskStatus::Done);
+}
+
+#[test]
+fn a_fork_does_not_claim_what_was_only_approved_in_its_source() {
+    let fixture = Fixture::new(LiliaPermissionMode::Ask, |task| {
+        vec![finish_and_write(task), text("done")]
+    });
+    let shown = |conversation: &ConversationId| -> (bool, Vec<String>) {
+        let events = fixture
+            .runtime
+            .conversation_timeline_projection(conversation)
+            .unwrap();
+        let says_so = serde_json::to_string(&events)
+            .unwrap()
+            .contains("只批准了完成条件");
+        let phone = fixture
+            .runtime
+            .remote_handler()
+            .handle(
+                "phone",
+                json!({ "type": "timeline.snapshot", "taskId": conversation.as_str() }),
+            )
+            .unwrap();
+        assert_eq!(phone.to_string().contains("只批准了完成条件"), says_so);
+        // The note itself is one of these as well.
+        let asked = events.into_iter().filter(|event| event.kind == "ask_user");
+        (says_so, asked.map(|event| event.status).collect())
+    };
+    fixture.prompt();
+    let pending = fixture.pending();
+    let choice = pending[0].criteria_only_digest().unwrap();
+    fixture.answer(&pending[0], choice);
+    let fork = fixture
+        .runtime
+        .fork_conversation(&fixture.conversation, None)
+        .unwrap()
+        .id;
+    assert!(shown(&fixture.conversation).0);
+    assert_eq!(shown(&fork), (false, vec!["info".into(), "info".into()]));
+
+    fixture.submit(&pending[1], PermissionDecisionKind::Rejected, None);
+    assert_eq!(
+        shown(&fixture.conversation),
+        (
+            true,
+            vec!["success".into(), "info".into(), "success".into()]
+        )
+    );
+}

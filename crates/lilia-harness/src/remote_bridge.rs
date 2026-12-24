@@ -35,6 +35,7 @@ use crate::remote_interaction::{
     PhoneAnswer, interaction_request_id, pending_interaction_json, read_answer,
 };
 use crate::timeline_projection::{approval_line, approval_lines};
+use crate::trajectory::without_choices_never_applied;
 use crate::waiting_approval::{ApprovalAnswer, PendingApproval};
 
 const MAX_APPROVAL_DESCRIPTION_CHARS: usize = 4_000;
@@ -346,7 +347,8 @@ impl HarnessRemoteCommandHandler {
             return Ok(Vec::new());
         };
         let approvals = approval_lines(&self.engine, &session);
-        Ok(project_remote_timeline_events(&session.events, &approvals))
+        let events = without_choices_never_applied(&session.events);
+        Ok(project_remote_timeline_events(&events, &approvals))
     }
 
     fn bound_session(

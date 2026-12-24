@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lilia_contracts::{
     AgentSessionRef, ConversationId, ProjectionEventId, TimelineProjectionEvent,
@@ -173,6 +173,7 @@ pub fn project_trajectory_to_timeline_events(
                         source_id,
                         &items,
                         &pending_action_ids,
+                        &view.approvals_not_run,
                         &settled_turns,
                         &interrupted_turns,
                         &tool_citations_by_call,
@@ -627,6 +628,7 @@ fn project_process_group(
     source_id: Option<&str>,
     items: &[TrajItemView<'_>],
     pending_action_ids: &HashSet<&str>,
+    approvals_not_run: &BTreeSet<u64>,
     settled_turns: &HashSet<&str>,
     interrupted_turns: &HashSet<&str>,
     tool_citations_by_call: &HashMap<String, String>,
@@ -656,6 +658,7 @@ fn project_process_group(
             first,
             second,
             pending_action_ids,
+            approvals_not_run,
             settled_turns,
             interrupted_turns,
         );
@@ -725,7 +728,9 @@ pub(crate) fn approval_lines(
     let sent: Vec<_> = session.messages.iter().flat_map(calls_to_approve).collect();
     asked()
         .map(|(index, sequence, request)| {
-            let input = executed_input(&session.events[index + 1..], request)
+            let later = &session.events[index + 1..];
+            let input = started_input(later, &request.turn_id, &request.action_id)
+                .cloned()
                 .or_else(|| {
                     let (session_id, turn_id) = (&session.session_id, &request.turn_id);
                     let judged = engine.judged_calls();
@@ -747,17 +752,20 @@ pub(crate) fn approval_lines(
         .collect()
 }
 
-/// The input that `request` ran with, if it ran. A call id may come back within a turn.
-fn executed_input(later: &[AgentEventEnvelope], request: &PermissionRequest) -> Option<JsonValue> {
-    let is_same =
-        |turn_id: &str, call_id: &str| turn_id == request.turn_id && call_id == request.action_id;
+/// The input that a call ran with, if it ran. A call id may come back within a turn.
+pub(crate) fn started_input<'a>(
+    later: &'a [AgentEventEnvelope],
+    asked_turn: &str,
+    asked_call: &str,
+) -> Option<&'a JsonValue> {
+    let is_same = |turn_id: &str, call_id: &str| turn_id == asked_turn && call_id == asked_call;
     later.iter().find_map(|envelope| match &envelope.event {
         AgentEvent::ToolCallStarted {
             turn_id,
             call_id,
             input,
             ..
-        } if is_same(turn_id, call_id) => Some(Some(input.clone())),
+        } if is_same(turn_id, call_id) => Some(Some(input)),
         AgentEvent::ToolCallCompleted {
             turn_id, call_id, ..
         }
@@ -792,6 +800,12 @@ pub(crate) fn approval_line(
             .or_else(|| ["query", "url", "pattern"].iter().find_map(field))
     });
     let subject = subject.unwrap_or_else(|| request.tool.clone());
+    let subject: Vec<&str> = subject
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let subject = subject.join(" ⏎ ");
     let label = TimelineStepKind::from_tool(&request.tool).label();
     single_line_summary(
         &format!("{label} {}", show_hidden_characters(&subject)),
@@ -827,6 +841,7 @@ fn infer_step_status(
     first: &TrajItemView<'_>,
     second: Option<&TrajItemView<'_>>,
     pending_action_ids: &HashSet<&str>,
+    approvals_not_run: &BTreeSet<u64>,
     settled_turns: &HashSet<&str>,
     interrupted_turns: &HashSet<&str>,
 ) -> (&'static str, &'static str) {
@@ -845,7 +860,10 @@ fn infer_step_status(
     }
     if source_kind == "approval" {
         // Its text is that of the call and says nothing about the outcome.
-        return ("completed", "settled");
+        let did_not_run = first
+            .sequence
+            .is_some_and(|sequence| approvals_not_run.contains(&sequence));
+        return (if did_not_run { "info" } else { "completed" }, "settled");
     }
     let active_summary = second.map(|s| s.summary).unwrap_or(first.summary);
     let lower = active_summary.to_ascii_lowercase();

@@ -88,6 +88,15 @@ impl TaskApproval {
             finishes: finishes_a_task(request, input),
         })
     }
+
+    /// Whether the call would not write, because the task was changed since the agent read it.
+    pub(crate) fn is_outdated(
+        tools: &TaskTools,
+        request: &PermissionRequest,
+        input: &Value,
+    ) -> bool {
+        matches!(describe_approval(tools, request, input), Ok(Some(shown)) if shown.is_outdated)
+    }
 }
 
 fn finishes_a_task(request: &PermissionRequest, input: &Value) -> bool {
@@ -574,6 +583,7 @@ impl JudgedCalls {
         answers_given: &[ApprovalAnswer],
         judge: impl Fn(&PermissionRequest, &Value) -> AutomaticDecision,
         keep_choice: impl Fn(&PermissionRequest, &CriteriaOnly) -> bool,
+        is_outdated: impl Fn(&PermissionRequest, &Value) -> bool,
     ) -> Vec<Option<Settled>> {
         let Ok(mut calls) = self.0.lock() else {
             return vec![None; requests.len()];
@@ -601,8 +611,8 @@ impl JudgedCalls {
                     call.keep_only_criteria();
                 }
             }
-            let is_outdated = |task: &TaskApproval| task.shown.is_outdated;
-            if call.task.as_ref().is_some_and(is_outdated)
+            let was_shown_outdated = |task: &TaskApproval| task.shown.is_outdated;
+            if call.task.as_ref().is_some_and(was_shown_outdated)
                 && (answer.decision.decision == PermissionDecisionKind::Approved
                     || answer.reason.is_none() && answer.shown == Some(call.pending().digest()))
             {
@@ -629,8 +639,10 @@ impl JudgedCalls {
                     call.answer = None;
                 }
                 let settled = call.settle(|input| judge(request, input));
-                may_write_first |= WRITE_TOOLS.contains(&request.tool.as_str())
-                    && !matches!(settled, Some((PermissionDecisionKind::Rejected, _)));
+                may_write_first = may_write_first
+                    || WRITE_TOOLS.contains(&request.tool.as_str())
+                        && !matches!(settled, Some((PermissionDecisionKind::Rejected, _)))
+                        && !is_outdated(request, call.input());
                 settled
             })
             .collect()

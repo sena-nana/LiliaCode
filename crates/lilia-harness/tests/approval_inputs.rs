@@ -1326,7 +1326,7 @@ fn the_timeline_names_what_an_approval_was_about() {
     let fixture = Fixture::new(
         LiliaPermissionMode::Ask,
         vec![
-            exec("call_0", "touch", &["failed.txt"]),
+            exec("call_0", "sh", &["-c", "echo ok\n\ntouch a"]),
             tool_call(
                 "call_0",
                 "workspace.write_file",
@@ -1356,7 +1356,7 @@ fn the_timeline_names_what_an_approval_was_about() {
             .map(|event| event["summary"].as_str().unwrap().to_owned())
             .collect()
     };
-    let lines = ["运行 touch failed.txt", "修改 a.txt", "修改 b.txt"];
+    let lines = ["运行 sh -c echo ok ⏎ touch a", "修改 a.txt", "修改 b.txt"];
 
     fixture.prompt();
     assert_eq!(on_desktop(), [(lines[0].into(), "pending".into())]);
@@ -1371,7 +1371,7 @@ fn the_timeline_names_what_an_approval_was_about() {
         shown,
         [
             (lines[0], "success"),
-            (lines[1], "success"),
+            (lines[1], "info"),
             (lines[2], "pending")
         ]
     );
