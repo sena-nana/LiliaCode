@@ -8,7 +8,7 @@ LiliaCode does not wrap official agent CLIs into a chat window. It organizes pro
 - A **task** is something to get done, with a status the user controls. It can have no conversation or several.
 - A **milestone** groups tasks under one goal and date.
 
-Separating tasks from conversations, milestones, and the review flow are in progress. See [feature status](features.md) for what works today and the [v1.0 product plan](../../design/v1-product-plan.md) (Chinese) for scope and order.
+Tasks and conversations are separate records. Task dependencies, milestones, and parts of the review flow are in progress. See [feature status](features.md) for what works today and the [v1.0 product plan](../../design/v1-product-plan.md) (Chinese) for scope and order.
 
 ## The Lilia Family
 
@@ -23,7 +23,7 @@ LiliaCode focuses on software engineering. Other applications in the same family
 | **Lilia Protocol** | High-level instructions: `ChatWorkflow`, `ChatRuntimeCommand`, interactions, timeline (`crates/lilia-contracts`) |
 | **Model** | Catalog, manager, and router; role preset groups / tiers pick the turn model |
 | **Provider** | LLM vendor connection (credentials, endpoints, protocol adapters) — not official agent products |
-| LiliaCore / anticorruption | Task↔session binding, profile assembly, Agent Wire, event projection |
+| LiliaCore / anticorruption | Conversation↔session binding, profile assembly, Agent Wire, event projection |
 | Mutsuki AgentKit | Sole implementation of session / turn / approval / plugins / model gateway |
 
 See [Provider · Model · Lilia Protocol](../../design/lilia-agent-interface.md) and [Mutsuki dependency pin](../../design/mutsuki-dependency-pin.md).

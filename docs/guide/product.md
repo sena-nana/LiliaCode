@@ -8,7 +8,7 @@ LiliaCode 不是把外部 Agent 官方 CLI 包进聊天窗口。它在 **Mutsuki
 - **任务** 是要完成的一件事，由用户管理状态。任务可以没有会话，也可以有多个会话。
 - **里程碑** 把一组任务归到同一个目标和日期。
 
-任务与会话分离、里程碑和验收流程正在实施，当前可用能力见[功能状态](features.md)，范围与顺序见 [v1.0 产品计划](../design/v1-product-plan.md)。
+任务与会话已分开。任务依赖、里程碑和部分验收流程仍在实施，当前可用能力见[功能状态](features.md)，范围与顺序见 [v1.0 产品计划](../design/v1-product-plan.md)。
 
 ## Lilia 系列
 
@@ -23,7 +23,7 @@ LiliaCode 聚焦代码工程场景。同系列应用可以继续围绕其他高�
 | **Lilia Protocol** | 高层对话指令：`ChatWorkflow`、`ChatRuntimeCommand`、交互与 timeline（`crates/lilia-contracts`） |
 | **Model** | 模型目录、管理器与分流器；按角色预设组 / tier 路由本轮模型 |
 | **Provider** | LLM 提供方与连接实现（凭据、端点、协议 Adapter）；不是官方 Agent 产品 |
-| LiliaCore / 防腐层 | Task↔Session 绑定、profile 装配、Agent Wire、事件投影 |
+| LiliaCore / 防腐层 | 会话与 Agent session 的绑定、profile 装配、Agent Wire、事件投影 |
 | Mutsuki AgentKit | session / turn / approval / plugin / model gateway 的唯一实现 |
 
 详细边界见 [Provider · Model · Lilia Protocol 架构](../design/lilia-agent-interface.md) 与 [Mutsuki 依赖 pin](../design/mutsuki-dependency-pin.md)。

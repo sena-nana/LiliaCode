@@ -8,7 +8,7 @@
 
 <p align="center"><strong>A native Agent collaboration desktop client for software engineering.</strong></p>
 
-LiliaCode uses the Lilia product protocol implemented by Mutsuki AgentKit. Its NanaUI/WGPU desktop organizes projects, task-shaped sessions, permissions, pending interactions, and recoverable execution timelines without a web desktop runtime.
+LiliaCode uses the Lilia product protocol implemented by Mutsuki AgentKit. Its NanaUI/WGPU desktop organizes projects, conversations, tasks, permissions, pending interactions, and recoverable execution timelines without a web desktop runtime.
 
 ## Repository
 

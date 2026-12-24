@@ -8,7 +8,7 @@
 
 <p align="center"><strong>面向代码工程的 Native Agent 协同桌面客户端。</strong></p>
 
-LiliaCode 以 Lilia 产品协议与 Mutsuki AgentKit 为 Agent 核心。唯一桌面实现基于 NanaUI/WGPU，负责组织项目、任务化会话、权限、待处理交互和可恢复的执行时间线，不依赖 Web 桌面运行时。
+LiliaCode 以 Lilia 产品协议与 Mutsuki AgentKit 为 Agent 核心。唯一桌面实现基于 NanaUI/WGPU，负责组织项目、会话、任务、权限、待处理交互和可恢复的执行时间线，不依赖 Web 桌面运行时。
 
 ## 仓库结构
 

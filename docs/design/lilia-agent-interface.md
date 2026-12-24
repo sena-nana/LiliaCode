@@ -78,7 +78,7 @@ flowchart TB
 | --- | --- | --- |
 | 用户 Task 面 | Lilia 产品 | `apps/desktop` · `apps/service` · 产品 SQLite |
 | Lilia Protocol | `crates/lilia-contracts` | `ChatWorkflow` · `ChatRuntimeCommand` · Interaction · RuntimeOptions |
-| 防腐层 | `lilia-core` · `lilia-agent` | profile 装配、Wire 服务、Task↔Session 绑定、事件投影 |
+| 防腐层 | `lilia-core` · `lilia-agent` | profile 装配、Wire 服务、会话与 Agent session 的绑定、事件投影 |
 | Model 管理 / 分流 | 产品配置 + contracts 自动选择 + 运行时 profile | 目录、tier/预设、本轮 model 覆盖 |
 | Provider 连接 | 产品凭据 + Mutsuki adapter/gateway | Provider instance · CredentialRef · HTTP effect |
 | Agent 运行时 | **Mutsuki AgentKit** | session · turn · approval · budget · plugins · model gateway |
@@ -469,18 +469,18 @@ AgentKit 事件 → Lilia timeline / todos / pending。
 | task / review / fix / batch / goal | Protocol workflow | 用户可见工作流 | 构造 prompt 或写错误 |
 | compact / memory / diagnostics | Protocol workflow | 维护类意图 | diagnostic |
 | automation / slash | Protocol workflow | 自动化或命令 | 拒绝启动并保留状态 |
-| session fork / management | Protocol runtime command | **实现** session 控制；**产品** 更新 Task/binding | unsupported diagnostic |
+| session fork / management | Protocol runtime command | **实现** session 控制；**产品** 更新会话与绑定 | unsupported diagnostic |
 | runtime settings | Protocol + options | 本轮设置 | 无有效字段则拒绝 |
 | remote / process / sandbox | Protocol runtime command | Host 控制 | unsupported diagnostic |
 | permission / tool consent | Protocol interaction | 中性交互 | 按 `PermissionMode` 降级 |
 | MCP / memory / git / LSP | Mutsuki plugins + shared services | 工具与共享服务 | 单项 warning |
-| Task 持久化 / 树 / 归档 | 产品 Host | 用户工作模型 | 产品错误，不写入 Agent 伪 session |
+| 会话与任务的持久化、归档 | 产品 Host | 用户工作模型 | 产品错误，不写入 Agent 伪 session |
 
 ---
 
 ## 10. 不变量（总表）
 
-1. **用户主对象是 Task**，不是 session。  
+1. **用户看到的是会话和任务**，不是 Agent session；会话绑定一个 Agent session，任务不绑定。  
 2. **三层单向依赖**：Protocol → Model → Provider → Adapter/Gateway。  
 3. **唯一 Agent 执行后端**：`native-agentkit`（Mutsuki）。  
 4. **LLM Provider ≠ 官方 Agent 产品**；禁止恢复 Claude Code / Codex 官方执行路径。  
@@ -501,7 +501,7 @@ AgentKit 事件 → Lilia timeline / todos / pending。
 4. 新增 workflow：定义协议名、空 prompt 规则、默认预设/tier、失败 fallback。  
 5. `runtimeOptions.provider` 只允许 `native-agentkit`。  
 6. 升级 Mutsuki pin（见 `mutsuki-dependency-pin.md`）后核对 Wire、session、approval、projection、model gateway。  
-7. Task↔Session 绑定变更不得把 Agent transcript 复制进产品「第二事实源」。  
+7. 会话与 Agent session 的绑定变更不得把 Agent transcript 复制进产品「第二事实源」。  
 8. 文档与 UI 文案检查：是否把实现 session 推销成用户主概念。
 
 ---

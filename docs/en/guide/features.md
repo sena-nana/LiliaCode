@@ -29,8 +29,11 @@ Checked items are currently usable as user-facing features. Unchecked items stil
 ## LiliaCode-Specific Features
 
 - [x] Project management: open local projects, rename, pin, archive, and delete. GitHub cloning and the project overview have no UI yet.
-- [x] Task-based conversations: every conversation is a task in a project or the default workspace, with archive, pin, and order.
-- [ ] Task tree: parent-child links and dependencies are stored; the desktop app has no UI for them yet.
+- [x] Conversations: each belongs to a project or the default workspace, with archive, pin, rename, fork, and move. A fork does not take over approvals, questions, or plan confirmations that still wait in the source.
+- [x] Tasks: create, edit, complete, archive, and delete tasks on the project page, with description, status, priority, completion criteria, and tags. Creating a task does not start an agent; a conversation linked to a task cannot move to another project.
+- [x] Links between tasks and conversations: start a conversation from a task, turn a conversation into a task, or link it to an existing one. A finished run never changes the status of a task.
+- [x] Agent access to tasks: agents can read the tasks of the project and, once approved, create and change them, check completion criteria, or complete a task. An outdated write is refused.
+- [ ] Task dependencies: agents can set them once approved, and cycles are refused. The project page cannot show or set them yet, and unfinished dependencies do not keep a conversation from starting.
 - [ ] Built-in Lilia workflows: `lilia_task_workflow.kind` is defined in the contracts and not yet wired into the desktop app.
 - [ ] Automatic orchestration: framework exists; multi-agent scheduling targets `v2.0`.
 - [ ] Plugin system (partial): official Claude/Codex extension management removed; AgentKit-native MCP/Skill/Hook surface is still iterating.

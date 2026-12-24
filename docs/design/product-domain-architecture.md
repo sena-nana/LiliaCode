@@ -54,13 +54,18 @@ pub enum Actor {
 }
 
 pub enum ProductCommand {
-    CreateTask(..), EditTask(..), SetTaskStatus(..), SetTaskDependencies(..),
-    CreateMilestone(..), AssignTask(..), PublishAssetVersion(..), // …
+    CreateTask(NewTask),
+    ChangeTask { id: TaskId, change: TaskChange },
+    // 里程碑、指派、资产等在各自阶段加入
+}
+
+pub enum TaskChange {
+    Edit(..), SetStatus { .. }, SetProgress { .. }, SetDependencies(..), LinkConversation(..), // …
 }
 
 impl ProductService {
-    pub fn execute(&self, meta: CommandMeta, command: ProductCommand)
-        -> ProductResult<CommandOutcome>;
+    pub fn execute(&self, meta: &ProductCommandMeta, command: &ProductCommand)
+        -> Result<CommandOutcome, CommandError>;
     pub fn events_after(&self, cursor: ProductEventSequence, limit: u32)
         -> ProductResult<Page<ProductEvent>>;
 }
@@ -108,11 +113,28 @@ impl ProductService {
 
 完成条件由纯文本改为可单独勾选的条目。代理可以请求勾选条件或完成任务，与其他写操作走同一套审批：需要询问的模式下由用户批准，「跳过审批」模式视为用户已经同意。全部勾选后只提示用户，不自动改变任务状态。
 
+### 2.6 代理的任务工具
+
+| 工具 | 作用 | 审批 |
+| --- | --- | --- |
+| `task.list`、`task.get` | 查看本项目的任务，包括是否就绪和在等待哪些任务 | 不需要 |
+| `task.create` | 新建任务，可同时关联当前会话 | 需要 |
+| `task.update` | 修改字段、依赖或完成条件，或关联当前会话，一次一项 | 需要 |
+| `task.set_progress` | 一次完成勾选、取消勾选和改状态，全部生效或全部不生效 | 需要 |
+
+- 工具只能访问当前会话所在项目的任务。会话关联了任务时，每轮把该任务作为数据附给模型。
+- 修改必须带上模型读到的版本。版本过期时不写入，并返回当前任务。
+- 注定失败的调用直接拒绝，不请求批准。
+- 审批卡用文字说明改动，批准只对显示的内容有效。任务在等待期间变化时，卡片只能关闭，代理需要重新读取。
+- 请求完成任务时，用户可以改为「只勾选条件」，任务状态不变。
+- `task.set_progress` 不提供「本会话允许」和「始终允许」，「全部批准」和批准快捷键也不包含它。用户仍可自己写规则放行，或使用「跳过审批」模式。
+- 代理编写的程序只能读取任务。子代理没有任务工具，也不附带任务内容。Minimal 模式没有任务工具。
+
 ## 3. 六个共用机制
 
 ### 3.1 产品领域层：`lilia-product`
 
-新增 crate，只依赖 `lilia-contracts` 和 `lilia-storage`，内容是命令、规则、计算函数和事件读取。另新增插件 `lilia-plugin-project`，把它提供给代理：查询任务和里程碑、提交命令，以及当前任务的上下文。
+新增 crate，只依赖 `lilia-contracts` 和 `lilia-storage`，内容是命令、规则、计算函数和事件读取。另新增插件 `lilia-plugin-project`，把它提供给代理：查询任务、提交命令，以及当前任务的上下文。里程碑在 #30 加入。
 
 ```text
 apps/desktop ─┐

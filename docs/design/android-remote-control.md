@@ -1,7 +1,7 @@
 # Android Remote Control
 
 > 状态：当前实现边界文档，记录 `v1.0-beta` Android remote experimental 能力和后续稳定化边界。
-> 核对时间：2026-06-25。
+> 核对时间：2026-06-25；「会话、状态与审批」一节于 2026-12-24 核对。
 
 ## Product Boundary
 
@@ -115,7 +115,7 @@ LiliaRemote 与 LiliaVoice 共用同一个配对协议：PC 端只生成 `lilia-
 
 ## Remote Protocol
 
-远控协议采用 typed request / response。canonical JSON contract 位于 `crates/lilia-contracts/contracts/remote-control-command-contract.json`，Rust 类型与校验由 `lilia-contracts` 暴露。
+远控协议采用 typed request / response。命令与配对的 JSON contract 位于 `crates/lilia-contracts/contracts/remote-control-command-contract.json`。
 
 Android 不直接构造 provider 专属 payload，不直接绕过 runner，也不把移动端行为塞进 `ChatWorkflow`。现有 agent 边界仍然是：
 
@@ -130,7 +130,7 @@ Android 不直接构造 provider 专属 payload，不直接绕过 runner，也�
 
 Android 只是远端发起方。PC remote host 负责把 remote request 映射到 `DesktopApplication`、task service、chat service 或 runner invocation。
 
-远控 contract 当前至少覆盖：
+`remote-control-command-contract.json` 只定义电脑端命令、配对链接和局域网发现；请求、响应和事件的形状目前由 `lilia-harness` 的 `remote_bridge.rs` 与 Android `remote-core` 各自实现。协议按以下概念划分：
 
 - `RemotePeerSummary`：已绑定 PC / Android 设备摘要。
 - `RemotePairingTicket`：PC 生成的一次性配对票据。
@@ -176,6 +176,37 @@ Android 端只允许轻量只读缓存：
 
 缓存只用于快速恢复 UI。Android 重新连接后必须从 PC 拉取权威快照，并以 PC 数据覆盖本地缓存。v1 不允许缓存未发送操作队列，也不允许离线继续编辑任务状态。
 
+## 会话、状态与审批
+
+手机上的「任务」是桌面端的**会话**。协议沿用旧名称：`taskId` 是会话标识，`tasks.list`、`tasks.get`、`project.create_task` 和 `project.delete_task` 操作的都是会话。项目页中的任务目前不发送给手机，`dependsOn` 始终为空。
+
+会话状态沿用已发布客户端认识的值：
+
+| 桌面端运行状态 | 发送给手机 |
+| --- | --- |
+| 运行中 | `running` |
+| 等待用户处理 | `waiting` |
+| 失败 | `waiting` |
+| 空闲 | `done` |
+| 空白会话 | `draft` |
+
+失败不发送 `blocked`，因为已发布的客户端收到后会禁止继续发送消息。`done` 只表示会话空闲，不表示任务完成。
+
+审批：
+
+- 请求编号包含显示内容的摘要。内容变化后，旧的批准无效，手机需要刷新后重新确认；拒绝始终有效。
+- 说明过长、手机没有完整显示时，不能在手机上批准，只能拒绝或回到电脑处理。
+- 任务改动与桌面审批卡使用同一段文字说明。「只勾选条件」只在桌面端提供。
+- 时间线中的审批记录写明请求批准的内容，标题由手机端给出。
+
+提问和计划：
+
+- 已发布的客户端只显示一次请求中的第一个问题，其余问题会自动填入默认答案。因此电脑端一次只发送一个问题，标题标明「第几个/共几个」；全部答完后才把回答交给代理。
+- 先答的部分只保存在内存中。电脑端重启或问题在别处处理后，需要从第一个问题重新回答。
+- 未填写回答会被拒绝并说明原因。对已换掉的问题作答无效。
+- 计划确认显示完整的计划、步骤和风险。填写意见即要求修改；直接拒绝时，代理会继续调整计划。
+- 请求与回答的形状由 `apps/android/remote-core/src/test/resources/interactions.json` 固定，电脑端和 Android 的测试读取同一份文件。
+
 ## Mobile Interaction Model
 
 Android 不是桌面布局缩小版。竖屏端按远控任务流重构。
@@ -220,7 +251,7 @@ Android beta 位于 `apps/android`，通过 Compose 实现独立移动端界面�
 
 当前已经超过空壳阶段，实际链路包括：
 
-- `crates/lilia-contracts/contracts/remote-control-command-contract.json` 定义协议版本、能力与 PC 端命令。
+- `crates/lilia-contracts/contracts/remote-control-command-contract.json` 定义 PC 端命令、配对链接和局域网发现。
 - PC 端 `remote_control.rs` 提供 HTTP bridge、配对、trusted device、dispatch、任务 / timeline / interaction / provider 查询和关键远控操作。
 - Android 端实现 LiliaRemote Compose 壳、扫码配对、saved PC、active PC、任务收件箱、任务详情、timeline、composer、pending interaction 和关键远控操作；LiliaVoice 复用同一套 `remote-core` 配对和 saved PC 能力。
 - `cargo xtask android doctor|test|build|smoke` 分别负责环境检查、Kotlin 测试、APK 构建和真实设备协议 smoke。
