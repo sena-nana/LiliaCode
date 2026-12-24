@@ -9,7 +9,8 @@ pub type CommandResult = Result<CommandOutcome, CommandError>;
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandOutcome {
     pub value: CommandValue,
-    /// One for each entity whose revision rose or that is gone, the one the command names first.
+    /// One for each entity whose revision rose, that is gone or whose readiness was seen, the one
+    /// the command names first.
     /// Empty if everything already was as the command wants it.
     pub events: Vec<ProductEvent>,
     /// The command ran before under this key. `value` is what it left then, not the current state.

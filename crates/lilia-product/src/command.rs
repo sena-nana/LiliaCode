@@ -56,7 +56,7 @@ pub struct TaskPatch {
 }
 
 /// Every change needs the expected revision of the task, except for the two that change only the
-/// link of a conversation.
+/// link of a conversation and the two about the notice that it can start.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskChange {
@@ -94,6 +94,14 @@ pub enum TaskChange {
     },
     /// Replaces all dependencies.
     SetDependencies(Vec<TaskId>),
+    /// Whether to tell the user once everything the task depends on is done.
+    SetReadyReminder(bool),
+    /// The user knows that the task can start. Does nothing while it cannot, and leaves the
+    /// revision as it is.
+    SeeReady,
+    /// The user started the task although it waits, so the end of that wait is no news. A later wait
+    /// is announced again. Leaves the revision as it is.
+    ForgoReadyNotice,
     /// Moves the task behind `after`, which has the same status, or to the front.
     Reorder {
         after: Option<TaskId>,

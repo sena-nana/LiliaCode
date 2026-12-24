@@ -11,7 +11,7 @@ use lilia_contracts::{
 
 use crate::{DbError, HomeWriter, open_owned_for_reading};
 
-pub const PRODUCT_SCHEMA_VERSION: i64 = 8;
+pub const PRODUCT_SCHEMA_VERSION: i64 = 9;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -269,6 +269,16 @@ ALTER TABLE product_events ADD COLUMN caused_by_run TEXT;
 UPDATE product_events SET entity = 'conversation' WHERE entity = 'task';
 "#;
 
+const MIGRATION_V9: &str = r#"
+ALTER TABLE tasks ADD COLUMN remind_when_ready INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE tasks ADD COLUMN ready_notice INTEGER NOT NULL DEFAULT 0;
+UPDATE tasks SET ready_notice = 1 WHERE id IN (
+  SELECT task_id FROM task_dependencies
+  JOIN tasks AS dependency ON dependency.id = depends_on_id
+  WHERE dependency.status <> 'done'
+);
+"#;
+
 /// Fails when the product database of the home `writer` owns was written by a newer LiliaCode,
 /// without changing what it contains. A missing file is supported.
 pub fn ensure_product_schema_supported(writer: &HomeWriter) -> Result<(), DbError> {
@@ -344,8 +354,12 @@ fn upgrade_in_transaction(
                 record_version(&transaction, version)?;
             }
         }
-        separate_conversations_from_tasks(&transaction)?;
-        record_version(&transaction, 8)?;
+        if current < 8 {
+            separate_conversations_from_tasks(&transaction)?;
+            record_version(&transaction, 8)?;
+        }
+        transaction.execute_batch(MIGRATION_V9)?;
+        record_version(&transaction, 9)?;
         Ok(transaction)
     };
     let transaction = run().map_err(|error| DbError::storage("upgrade product database", error))?;
@@ -1059,7 +1073,7 @@ mod tests {
         assert_eq!(backups(&paths).len(), 1);
         // Version 7 programs compare this number.
         let conn = Connection::open(paths.product_db()).unwrap();
-        assert_eq!(read_schema_version(&conn).unwrap(), 8);
+        assert_eq!(read_schema_version(&conn).unwrap(), PRODUCT_SCHEMA_VERSION);
     }
 
     #[test]
@@ -1247,6 +1261,55 @@ mod tests {
                 .iter()
                 .any(|row| row.starts_with("tasks:") && row.contains("Late"))
         );
+    }
+
+    #[test]
+    fn a_home_of_version_8_keeps_its_tasks_and_announces_only_what_still_waits() {
+        let (_home, paths) = home();
+        let conn = create(
+            &paths,
+            7,
+            "INSERT INTO projects(id, name) VALUES ('p1', 'Demo');",
+        );
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        separate_conversations_from_tasks(&conn).unwrap();
+        record_version(&conn, 8).unwrap();
+        conn.execute_batch(
+            "INSERT INTO tasks(id, project_id, title, status, revision) VALUES
+               ('done', 'p1', 'Done', 'done', 2),
+               ('open', 'p1', 'Open', 'cancelled', 1),
+               ('ready', 'p1', 'Ready', 'todo', 3),
+               ('waits', 'p1', 'Waits', 'todo', 4);
+             INSERT INTO task_dependencies VALUES
+               ('ready', 'done'), ('waits', 'done'), ('waits', 'open');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let tasks = open(&paths).unwrap().list_tasks().unwrap();
+
+        let found: Vec<_> = tasks
+            .iter()
+            .map(|task| {
+                let settings = (task.remind_when_ready, task.ready_notice);
+                (
+                    task.id.as_str(),
+                    task.revision.get(),
+                    task.depends_on.len(),
+                    settings,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("done", 2, 0, (true, false)),
+                ("open", 1, 0, (true, false)),
+                ("ready", 3, 1, (true, false)),
+                ("waits", 4, 2, (true, true)),
+            ]
+        );
+        assert!(backups(&paths)[0].to_string_lossy().contains(".v8-"));
     }
 
     #[test]

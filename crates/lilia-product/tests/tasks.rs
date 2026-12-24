@@ -8,7 +8,7 @@ use lilia_contracts::{
 };
 use lilia_product::{
     CommandError, CommandOutcome, CommandResult, CommandValue, NewTask, ProductCommand,
-    ProductService, TaskChange, TaskPatch, readiness,
+    ProductService, TaskChange, TaskPatch, readiness, waiting_tasks,
 };
 use lilia_storage::{HomeWriter, LiliaDataPaths, SqliteProductStore, WriterRole};
 
@@ -405,6 +405,166 @@ fn a_task_can_start_once_everything_it_depends_on_is_done() {
 }
 
 #[test]
+fn a_task_that_became_ready_is_announced_until_the_user_knows() {
+    let bench = Bench::new();
+    let first = bench.create("first");
+    let done = bench.create("done");
+    bench.change(&done, status(ProductTaskStatus::Done));
+    let new = |depends_on: &[&ProductTask]| NewTask {
+        depends_on: depends_on.iter().map(|task| task.id.clone()).collect(),
+        ..NewTask::new(project_id("p-1"), "waiting")
+    };
+    let waiting = bench.create_with(new(&[&first, &done])).unwrap();
+    let never_waited = bench.create_with(new(&[&done])).unwrap();
+    let now = |task: &ProductTask| bench.service.task(&task.id).unwrap();
+    let remind = |task: &ProductTask| {
+        let tasks = bench.service.tasks_in_project(&project_id("p-1")).unwrap();
+        readiness(&now(task), &tasks).remind
+    };
+    let see = |task: &ProductTask| {
+        let command = change_of(task, TaskChange::SeeReady);
+        bench
+            .service
+            .execute(&meta(&unique(), None), &command)
+            .unwrap()
+    };
+    let set_first = |wanted| bench.change(&now(&first), status(wanted));
+    assert!(!remind(&never_waited));
+
+    // Seeing a task that waits does not use up its notice.
+    assert!(see(&waiting).events.is_empty());
+    assert!(!remind(&waiting));
+    set_first(ProductTaskStatus::Done);
+    assert!(remind(&waiting));
+    bench.change(&now(&waiting), title("renamed"));
+    let before = now(&waiting);
+    assert_eq!(see(&waiting).events.len(), 1);
+    assert!(!remind(&waiting));
+    assert_eq!(now(&waiting).revision, before.revision);
+    assert_eq!(now(&waiting).updated_at, before.updated_at);
+
+    // Once more after it had to wait again, unless the user does not want it.
+    set_first(ProductTaskStatus::InProgress);
+    set_first(ProductTaskStatus::Done);
+    assert!(remind(&waiting));
+    bench.change(&now(&waiting), TaskChange::SetReadyReminder(false));
+    assert!(!remind(&waiting));
+    bench.change(&now(&waiting), TaskChange::SetReadyReminder(true));
+    assert!(remind(&waiting));
+
+    // A started task was noticed, also when it goes back.
+    bench.change(&now(&waiting), status(ProductTaskStatus::InProgress));
+    bench.change(&now(&waiting), status(ProductTaskStatus::Todo));
+    assert!(!remind(&waiting));
+}
+
+#[test]
+fn a_task_started_early_is_announced_only_after_another_wait() {
+    let bench = Bench::new();
+    let [first, second, other] = ["first", "second", "other"].map(|t| bench.create(t));
+    let task = bench.create("waiting");
+    let on = |ids: &[&ProductTask]| {
+        TaskChange::SetDependencies(ids.iter().map(|task| task.id.clone()).collect())
+    };
+    bench.change(&task, on(&[&first, &second]));
+    let now = |task: &ProductTask| bench.service.task(&task.id).unwrap();
+    let remind = || {
+        let tasks = bench.service.tasks_in_project(&project_id("p-1")).unwrap();
+        readiness(&now(&task), &tasks).remind
+    };
+    let start_early = || {
+        let command = change_of(&task, TaskChange::ForgoReadyNotice);
+        let meta = meta(&unique(), None);
+        bench.service.execute(&meta, &command).unwrap();
+    };
+
+    start_early();
+    for wanted in [ProductTaskStatus::InProgress, ProductTaskStatus::Todo] {
+        bench.change(&now(&task), status(wanted));
+    }
+    bench.change(&second, status(ProductTaskStatus::Done));
+    bench.change(&first, status(ProductTaskStatus::Done));
+    assert!(!remind());
+
+    bench.change(&now(&first), status(ProductTaskStatus::Todo));
+    bench.change(&now(&first), status(ProductTaskStatus::Done));
+    assert!(remind());
+
+    bench.change(&now(&first), status(ProductTaskStatus::Todo));
+    start_early();
+    bench.change(&now(&task), on(&[&first, &second, &other]));
+    bench.change(&now(&first), status(ProductTaskStatus::Done));
+    bench.change(&now(&other), status(ProductTaskStatus::Done));
+    assert!(remind());
+}
+
+#[test]
+fn only_an_agent_that_deletes_the_last_open_dependency_makes_news_of_it() {
+    let bench = Bench::new();
+    let agent = Actor::Agent {
+        session: AgentSessionRef::new("s-1").unwrap(),
+    };
+    for (actor, news) in [(Actor::User, false), (agent, true)] {
+        let open = bench.create("open");
+        let task = bench.create("waiting");
+        bench.change(&task, TaskChange::SetDependencies(vec![open.id.clone()]));
+        let mut by = meta(&unique(), Some(open.revision.into()));
+        by.actor = Some(actor);
+        let command = change_of(&open, TaskChange::Delete);
+        bench.service.execute(&by, &command).unwrap();
+        let tasks = bench.service.tasks_in_project(&project_id("p-1")).unwrap();
+        let task = bench.service.task(&task.id).unwrap();
+        assert!(readiness(&task, &tasks).can_start);
+        assert_eq!(readiness(&task, &tasks).remind, news);
+    }
+}
+
+#[test]
+fn only_an_agent_that_removes_the_last_open_dependency_makes_news_of_it() {
+    let bench = Bench::new();
+    let open = bench.create("open");
+    let agent = Actor::Agent {
+        session: AgentSessionRef::new("s-1").unwrap(),
+    };
+    for (actor, news) in [(Actor::User, false), (agent, true)] {
+        let task = bench.create("waiting");
+        let task = bench.change(&task, TaskChange::SetDependencies(vec![open.id.clone()]));
+        let mut by = meta(&unique(), Some(task.revision.into()));
+        by.actor = Some(actor);
+        let command = change_of(&task, TaskChange::SetDependencies(Vec::new()));
+        let task = task_of(bench.service.execute(&by, &command).unwrap());
+        let tasks = bench.service.tasks_in_project(&project_id("p-1")).unwrap();
+        assert_eq!(readiness(&task, &tasks).remind, news);
+    }
+}
+
+#[test]
+fn what_cannot_be_depended_on_is_known_before_it_is_refused() {
+    let bench = Bench::new();
+    let [first, second, third, free] =
+        ["first", "second", "third", "free"].map(|t| bench.create(t));
+    bench.change(&second, TaskChange::SetDependencies(vec![first.id.clone()]));
+    bench.change(&third, TaskChange::SetDependencies(vec![second.id.clone()]));
+    let tasks = bench.service.tasks_in_project(&project_id("p-1")).unwrap();
+    let waiting = waiting_tasks(&first.id, &tasks);
+    let through = |task: &ProductTask| {
+        let next = waiting.get(&task.id)?;
+        Some(next.map(|task| task.title.as_str()))
+    };
+    assert_eq!(through(&second), Some(None));
+    assert_eq!(through(&third), Some(Some("second")));
+    assert_eq!(through(&free), None);
+    for dependency in [&second, &third, &free] {
+        let change = TaskChange::SetDependencies(vec![dependency.id.clone()]);
+        let refused = bench.service.check(
+            &meta(&unique(), Some(first.revision.into())),
+            &change_of(&first, change),
+        );
+        assert_eq!(refused.is_err(), through(dependency).is_some());
+    }
+}
+
+#[test]
 fn dependencies_and_a_blocked_reason_are_the_same_after_a_restart() {
     let home = tempfile::tempdir().unwrap();
     let paths = LiliaDataPaths::from_home(home.path());
@@ -454,8 +614,11 @@ fn dependencies_and_a_blocked_reason_are_the_same_after_a_restart() {
     assert_eq!(cycle(back).len(), 2);
 
     bench.change(&first, status(ProductTaskStatus::Done));
+    drop((bench, _writer));
+    let (bench, _writer) = open();
     let tasks = bench.service.tasks_in_project(&project_id("p-1")).unwrap();
     assert!(readiness(&waiting, &tasks).can_start);
+    assert!(readiness(&waiting, &tasks).remind);
 }
 
 #[test]

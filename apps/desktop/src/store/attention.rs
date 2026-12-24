@@ -1,10 +1,12 @@
+use lilia_contracts::ProductTask;
 use lilia_harness::ConversationRunState;
+use lilia_product::readiness;
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
 
 use super::{
     ConversationRow, ConversationStoreStoreFields, InteractionsStoreStoreFields,
-    LiveStreamStoreStoreFields, SessionStoreStoreFields, SettingsStoreStoreFields,
-    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    LiveStreamStoreStoreFields, ProjectPageStoreStoreFields, SessionStoreStoreFields,
+    SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 
 /// What a session currently asks of the user, most urgent first.
@@ -110,6 +112,37 @@ pub fn conversation_attention(
     run_state: ConversationRunState,
 ) -> ConversationAttention {
     attention_for(store, conversation_id, run_state).0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ReadyTaskRow {
+    pub task_id: String,
+    pub title: String,
+}
+
+/// Tasks the user is to be told about because they no longer wait for others, the latest first.
+pub fn ready_task_rows(store: Store<WorkbenchStore>) -> Vec<ReadyTaskRow> {
+    let archived_projects = store.shell().archived_project_ids().get();
+    store.project_page().tasks().with(|tasks| {
+        let mut ready: Vec<&ProductTask> = tasks
+            .iter()
+            .filter(|task| {
+                task.ready_notice
+                    && !archived_projects
+                        .iter()
+                        .any(|id| id == task.project_id.as_str())
+                    && readiness(task, tasks).remind
+            })
+            .collect();
+        ready.sort_by_key(|task| std::cmp::Reverse(task.updated_at));
+        ready
+            .into_iter()
+            .map(|task| ReadyTaskRow {
+                task_id: task.id.as_str().to_owned(),
+                title: task.title.clone(),
+            })
+            .collect()
+    })
 }
 
 /// Sessions other than the one on screen that wait for the user, the latest first.

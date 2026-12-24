@@ -47,6 +47,8 @@
       "agentProfileId",
       "blockedReason",
       "dependsOn",
+      "remindWhenReady",
+      "readyNotice",
       "sortOrder",
       "archived",
       "tags",

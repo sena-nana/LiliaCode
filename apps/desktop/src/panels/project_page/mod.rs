@@ -1,9 +1,11 @@
 //! The tasks of a project: a list by status and, beside it, the task being looked at.
 
+mod dependencies;
 mod detail;
 mod list;
 mod new_task;
 
+pub use dependencies::build_start_early_dialog;
 pub use new_task::build_new_task_dialog;
 
 use lilia_contracts::ProductTaskStatus;

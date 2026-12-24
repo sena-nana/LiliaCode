@@ -864,7 +864,8 @@ fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
 
 pub(crate) const TASK_COLUMNS: &str = "id, project_id, title, description, status, priority, \
      assignment_id, completion_criteria_json, milestone_id, workflow_id, agent_profile_id, \
-     blocked_reason, sort_order, archived, tags_json, created_at, updated_at, revision";
+     blocked_reason, sort_order, archived, tags_json, created_at, updated_at, revision, \
+     remind_when_ready, ready_notice";
 
 pub(crate) fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductTask> {
     let status: String = row.get(4)?;
@@ -897,6 +898,8 @@ pub(crate) fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductT
         agent_profile_id: row.get(10)?,
         blocked_reason: row.get(11)?,
         depends_on: Vec::new(),
+        remind_when_ready: row.get(18)?,
+        ready_notice: row.get(19)?,
         sort_order: row.get(12)?,
         archived: row.get::<_, i64>(13)? != 0,
         tags: decode_json(&tags_json)?,

@@ -56,6 +56,12 @@ pub struct ProductTask {
     pub agent_profile_id: Option<String>,
     pub blocked_reason: Option<String>,
     pub depends_on: Vec<TaskId>,
+    /// Whether the user wants to be told once the task can start.
+    #[serde(default = "yes")]
+    pub remind_when_ready: bool,
+    /// Set while the task waits for others and until the user knows that it can start.
+    #[serde(default)]
+    pub ready_notice: bool,
     /// Position among the tasks of the same status.
     pub sort_order: i64,
     pub archived: bool,
@@ -65,6 +71,10 @@ pub struct ProductTask {
     /// Unix epoch milliseconds.
     pub updated_at: i64,
     pub revision: ProductRevision,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl ProductTask {
@@ -90,6 +100,8 @@ impl ProductTask {
             agent_profile_id: None,
             blocked_reason: None,
             depends_on: Vec::new(),
+            remind_when_ready: true,
+            ready_notice: false,
             sort_order: 0,
             archived: false,
             tags: Vec::new(),

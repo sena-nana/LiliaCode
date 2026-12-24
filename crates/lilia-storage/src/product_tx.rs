@@ -226,7 +226,7 @@ impl ProductTx<'_> {
             &format!(
                 "INSERT INTO tasks({TASK_COLUMNS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                         ?17, ?18)"
+                         ?17, ?18, ?19, ?20)"
             ),
         )?;
         self.store_dependencies(task)
@@ -253,7 +253,8 @@ impl ProductTx<'_> {
                project_id = ?2, title = ?3, description = ?4, status = ?5, priority = ?6,
                assignment_id = ?7, completion_criteria_json = ?8, milestone_id = ?9,
                workflow_id = ?10, agent_profile_id = ?11, blocked_reason = ?12, sort_order = ?13,
-               archived = ?14, tags_json = ?15, created_at = ?16, updated_at = ?17, revision = ?18
+               archived = ?14, tags_json = ?15, created_at = ?16, updated_at = ?17, revision = ?18,
+               remind_when_ready = ?19, ready_notice = ?20
              WHERE id = ?1",
         )?;
         self.conn
@@ -273,6 +274,30 @@ impl ProductTx<'_> {
             .execute(
                 "UPDATE tasks SET sort_order = ?2 WHERE id = ?1",
                 params![id.as_str(), sort_order],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Changes [`ProductTask::ready_notice`] without raising the revision: it is not part of what
+    /// others read or edit of a task.
+    pub fn set_ready_notice(&self, id: &TaskId, due: bool) -> ProductResult<()> {
+        self.conn
+            .execute(
+                "UPDATE tasks SET ready_notice = ?2 WHERE id = ?1",
+                params![id.as_str(), due],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// As [`Self::set_ready_notice`], for all tasks that depend on `id` and now wait for it.
+    pub fn owe_ready_notice_to_dependents(&self, id: &TaskId) -> ProductResult<()> {
+        self.conn
+            .execute(
+                "UPDATE tasks SET ready_notice = 1
+                 WHERE id IN (SELECT task_id FROM task_dependencies WHERE depends_on_id = ?1)",
+                params![id.as_str()],
             )
             .map_err(db_err)?;
         Ok(())
@@ -451,6 +476,8 @@ impl ProductTx<'_> {
                     task.created_at,
                     task.updated_at,
                     task.revision.get() as i64,
+                    task.remind_when_ready,
+                    task.ready_notice,
                 ],
             )
             .map_err(db_err)?;
@@ -501,7 +528,7 @@ fn read_project_tasks(
                 let id = row.get_ref(0).map_err(db_err)?;
                 unreadable.push(UnreadableTask {
                     id: id.as_str().unwrap_or_default().into(),
-                    revision: map_revision(row, 18).map_err(db_err)?,
+                    revision: map_revision(row, 20).map_err(db_err)?,
                     error: error.to_string(),
                 });
             }

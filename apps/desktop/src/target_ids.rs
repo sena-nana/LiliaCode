@@ -127,6 +127,12 @@ pub const TASK_COMPLETE: &str = "lilia.tasks.detail.complete";
 pub const TASK_SAVE_EDITS: &str = "lilia.tasks.detail.save-edits";
 pub const TASK_KEEP_EDITS: &str = "lilia.tasks.detail.keep-edits";
 pub const TASK_DROP_EDITS: &str = "lilia.tasks.detail.drop-edits";
+pub const TASK_ADD_DEPENDENCY: &str = "lilia.tasks.detail.dependency.add";
+pub const TASK_DEPENDENCY_SEARCH: &str = "lilia.tasks.detail.dependency.search";
+pub const TASK_READY_REMINDER: &str = "lilia.tasks.detail.ready-reminder";
+pub const START_EARLY_DIALOG: &str = "lilia.tasks.start-early";
+pub const START_EARLY_CANCEL: &str = "lilia.tasks.start-early.cancel";
+pub const START_EARLY_CONFIRM: &str = "lilia.tasks.start-early.confirm";
 pub const NEW_TASK_DIALOG: &str = "lilia.tasks.new-dialog";
 pub const NEW_TASK_TITLE: &str = "lilia.tasks.new-dialog.title";
 pub const NEW_TASK_DESCRIPTION: &str = "lilia.tasks.new-dialog.description";
@@ -1152,6 +1158,22 @@ pub fn task_conversation_target_id(id: &str) -> String {
 
 pub fn task_unlink_target_id(id: &str) -> String {
     format!("lilia.tasks.detail.unlink.{id}")
+}
+
+pub fn task_related_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.related.{id}")
+}
+
+pub fn task_dependency_remove_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.dependency.remove.{id}")
+}
+
+pub fn task_dependency_choice_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.dependency.choice.{id}")
+}
+
+pub fn task_ready_reminder_choice_target_id(remind: bool) -> String {
+    format!("lilia.tasks.detail.ready-reminder.choice.{remind}")
 }
 
 pub fn conversation_to_task_target_id(id: &str) -> String {

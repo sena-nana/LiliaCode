@@ -6,11 +6,13 @@ use std::time::{Duration, Instant};
 
 use lilia_contracts::{
     Actor, ConversationId, IdempotencyKey, ProductCommandMeta, ProductEntityKind, ProductError,
-    ProductEventSequence, ProductResult, ProductRevision, ProductTask, ProjectId, TaskId,
+    ProductEventSequence, ProductResult, ProductRevision, ProductTask, ProductTaskStatus,
+    ProjectId, TaskId,
 };
 use lilia_harness::{HarnessError, LiliaHarnessRuntime};
 use lilia_product::{
     CommandError, CommandOutcome, NewTask, ProductCommand, ProductService, TaskChange, TaskPatch,
+    readiness,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -32,6 +34,7 @@ use crate::store::{
 };
 
 const GONE: &str = "任务已不存在";
+const CYCLE: &str = "它在等待当前任务，不能互相依赖";
 const SAVE_FAILED: &str = "没有保存成功，请重试";
 /// How often to look again if others keep changing a task while something is added to it.
 const ADDING_TRIES: usize = 4;
@@ -67,17 +70,23 @@ enum Edit {
     AddCriterion(String),
     AddTag(String),
     RemoveTag(String),
+    AddDependency(TaskId),
+    RemoveDependency(TaskId),
 }
 
 impl Edit {
     /// Whether it stands beside what others do to the task meanwhile.
     fn fits_any_version(&self) -> bool {
-        !matches!(self, Self::Change(_))
+        match self {
+            Self::Change(change) => matches!(change, TaskChange::SetReadyReminder(_)),
+            _ => true,
+        }
     }
 
     /// `None` if the task already says so.
     fn on(&self, task: &ProductTask) -> Option<TaskChange> {
         let mut tags = task.tags.clone();
+        let mut depends_on = task.depends_on.clone();
         match self {
             Self::Change(change) => return Some(change.clone()),
             Self::AddCriterion(text) => {
@@ -86,6 +95,14 @@ impl Edit {
             Self::AddTag(tag) if !tags.contains(tag) => tags.push(tag.clone()),
             Self::RemoveTag(tag) if tags.contains(tag) => tags.retain(|other| other != tag),
             Self::AddTag(_) | Self::RemoveTag(_) => return None,
+            Self::AddDependency(id) | Self::RemoveDependency(id) => {
+                depends_on.retain(|other| other != id);
+                if matches!(self, Self::AddDependency(_)) {
+                    depends_on.push(id.clone());
+                }
+                let same = depends_on.len() == task.depends_on.len();
+                return (!same).then_some(TaskChange::SetDependencies(depends_on));
+            }
         }
         Some(TaskChange::Edit(TaskPatch {
             tags: Some(tags),
@@ -180,6 +197,7 @@ impl OwnLog {
                             _,
                             TaskChange::LinkConversation(_) | TaskChange::UnlinkConversation(_),
                         ) => link_refusal(&error),
+                        (CommandError::DependencyCycle { .. }, _) => CYCLE.into(),
                         (CommandError::Product(error), _) => refusal(error, before.archived),
                         _ => SAVE_FAILED.into(),
                     }),
@@ -276,6 +294,12 @@ fn start_conversation(
         // The user is told what went wrong; an empty conversation left over does no harm.
         let _ = harness.delete_conversation(&conversation);
         return Err(message);
+    }
+    if let Ok(meta) = user_command() {
+        let (id, change) = (task.id.clone(), TaskChange::ForgoReadyNotice);
+        let command = ProductCommand::ChangeTask { id, change };
+        // If that fails they are told about a task they already started.
+        let _ = harness.product_service().execute(&meta, &command);
     }
     apply_project_defaults(harness, &project, &conversation);
     Ok(conversation)
@@ -405,6 +429,36 @@ impl LiliaDesktopApp {
                     self.change_task(window_id, cx, context, seen, Edit::RemoveTag(tag), None)?;
                 }
             }
+            ProjectPageMsg::AddDependency {
+                task_id,
+                dependency,
+            } => {
+                if let Some(seen) = task_untracked(store, &task_id) {
+                    let edit = Edit::AddDependency(dependency);
+                    self.change_task(window_id, cx, context, seen, edit, None)?;
+                }
+            }
+            ProjectPageMsg::RemoveDependency {
+                task_id,
+                dependency,
+            } => {
+                if let Some(seen) = task_untracked(store, &task_id) {
+                    let edit = Edit::RemoveDependency(dependency);
+                    self.change_task(window_id, cx, context, seen, edit, None)?;
+                }
+            }
+            ProjectPageMsg::Opened(task_id) => {
+                self.see_ready(window_id, cx, context, store, &task_id)?
+            }
+            ProjectPageMsg::OpenReady(task_id) => {
+                let Some(task) = task_untracked(store, &task_id) else {
+                    return Ok(());
+                };
+                let project = task.project_id.as_str().to_owned();
+                self.show_project_page(window_id, store, project, Some(task_id.clone()));
+                self.sync_breadcrumb(window_id, cx)?;
+                self.see_ready(window_id, cx, context, store, &task_id)?;
+            }
             ProjectPageMsg::LeaveTask(task_id) => {
                 self.save_typed(window_id, cx, context, store, &task_id)?
             }
@@ -526,6 +580,14 @@ impl LiliaDesktopApp {
                 self.load_tasks(window_id, cx, context)?;
             }
             ProjectPageMsg::StartConversation(task_id) => {
+                if waits_for_others(store, &task_id) {
+                    page.start_early().set(Some(task_id));
+                } else {
+                    self.start_task_conversation(window_id, cx, context, store, &task_id)?
+                }
+            }
+            ProjectPageMsg::StartConversationAnyway(task_id) => {
+                page.start_early().set(None);
                 self.start_task_conversation(window_id, cx, context, store, &task_id)?
             }
             ProjectPageMsg::ConversationStarted {
@@ -940,6 +1002,17 @@ impl LiliaDesktopApp {
                         });
                         self.show_toast(store, "success", "已取消关联");
                     }
+                    Some(TaskChange::SetStatus {
+                        status: ProductTaskStatus::InProgress | ProductTaskStatus::Done,
+                        ..
+                    }) if task.status != done.before.status => {
+                        let tasks = page.tasks().get_untracked();
+                        let open = readiness(&task, &tasks).waiting_for.len();
+                        if open > 0 {
+                            let warning = format!("“{}”还有 {open} 个依赖没有完成", task.title);
+                            self.show_toast(store, "warning", warning);
+                        }
+                    }
                     _ => {}
                 }
                 edit_draft(store, id, |draft| draft.follow(&done.before, &task));
@@ -1027,6 +1100,39 @@ impl LiliaDesktopApp {
         })
     }
 
+    /// Remembers that the user knows the task can start. If that fails they are told again.
+    fn see_ready(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        store: Store<WorkbenchStore>,
+        task_id: &str,
+    ) -> Result<(), DesktopError> {
+        let tasks = store.project_page().tasks().get_untracked();
+        let Some(task) = tasks.iter().find(|task| task.id.as_str() == task_id) else {
+            return Ok(());
+        };
+        if !task.ready_notice || !readiness(task, &tasks).can_start {
+            return Ok(());
+        }
+        let id = task.id.clone();
+        let harness = self.harness_arc();
+        let key = TaskKey::project(task.project_id.as_str(), "tasks.change");
+        let work = Task::new(window_id, key, Policy::Queue, move |_| {
+            let service = {
+                let harness = harness.read().unwrap_or_else(PoisonError::into_inner);
+                Arc::clone(harness.product_service())
+            };
+            let change = TaskChange::SeeReady;
+            if let Ok(meta) = user_command() {
+                let _ = service.execute(&meta, &ProductCommand::ChangeTask { id, change });
+            }
+            TaskOutcome::done(ProjectPageMsg::Reload)
+        });
+        self.run_task(cx, context, work)
+    }
+
     fn start_task_conversation(
         &mut self,
         window_id: WindowId,
@@ -1072,6 +1178,12 @@ impl LiliaDesktopApp {
             }
         })
     }
+}
+
+fn waits_for_others(store: Store<WorkbenchStore>, id: &str) -> bool {
+    let tasks = store.project_page().tasks().get_untracked();
+    let task = tasks.iter().find(|task| task.id.as_str() == id);
+    task.is_some_and(|task| !readiness(task, &tasks).waiting_for.is_empty())
 }
 
 fn put_task(store: Store<WorkbenchStore>, task: ProductTask) {

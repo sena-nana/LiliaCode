@@ -28,7 +28,7 @@ pub(crate) struct Context<'a> {
     pub now: i64,
 }
 
-/// What a command did. `events` has one entry for each entity whose revision rose or that is gone.
+/// What a command did. `events` has one entry for each entity that changed or is gone.
 pub(crate) struct Applied {
     pub value: CommandValue,
     pub events: Vec<AppliedEvent>,

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use lilia_contracts::{ProductTask, ProductTaskPriority, ProductTaskStatus};
+use lilia_product::readiness;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
@@ -19,8 +20,8 @@ use crate::messages::ProjectPageMsg;
 use crate::panels::{centered_empty_slot, truncating_text};
 use crate::store::{
     ConversationAttention, PRIORITIES, ProjectPageStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, checked_criteria, deleted_with_edits, priority_label, status_label,
-    tags_of, waits_for_user,
+    WorkbenchStoreStoreFields, checked_criteria, deleted_with_edits, is_open, priority_label,
+    status_label, tags_of, waits_for_user,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -391,12 +392,14 @@ fn build_filters(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 fn build_group(store: Store<WorkbenchStore>, group: Group) -> impl IntoView {
+    let page = store.project_page();
     let rows = computed(move || {
         with_listed(store, |tasks| {
             let tasks = tasks
                 .iter()
                 .filter(|task| group.holds(task) && is_wanted(store, task));
-            tasks.map(|task| TaskRow::of(task)).collect::<Vec<_>>()
+            page.tasks()
+                .with(|all| tasks.map(|task| TaskRow::of(task, all)).collect::<Vec<_>>())
         })
     });
     widget(
@@ -428,6 +431,11 @@ fn build_group(store: Store<WorkbenchStore>, group: Group) -> impl IntoView {
     ))
 }
 
+/// Puts tasks, given in the order of the store, in that of the list.
+pub(super) fn sort_as_listed(tasks: &mut [&ProductTask]) {
+    tasks.sort_by_key(|task| GROUPS.iter().position(|group| group.holds(task)));
+}
+
 /// What a row shows, so that a change elsewhere does not rebuild it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct TaskRow {
@@ -438,10 +446,15 @@ struct TaskRow {
     checked: usize,
     criteria: usize,
     updated_at: i64,
+    /// How many tasks an unfinished one waits for.
+    waiting: usize,
+    /// It had to wait and can start.
+    ready: bool,
 }
 
 impl TaskRow {
-    fn of(task: &ProductTask) -> Self {
+    fn of(task: &ProductTask, tasks: &[ProductTask]) -> Self {
+        let readiness = readiness(task, tasks);
         Self {
             id: task.id.as_str().to_owned(),
             title: task.title.clone(),
@@ -450,6 +463,12 @@ impl TaskRow {
             checked: checked_criteria(task),
             criteria: task.completion_criteria.len(),
             updated_at: task.updated_at,
+            waiting: if is_open(task) {
+                readiness.waiting_for.len()
+            } else {
+                0
+            },
+            ready: readiness.can_start && !task.depends_on.is_empty(),
         }
     }
 }
@@ -507,6 +526,12 @@ fn build_row(store: Store<WorkbenchStore>, row: TaskRow) -> impl IntoView {
             _ => ().into_any(),
         },
     );
+    let readiness = match (row.waiting, row.ready) {
+        (0, false) => None,
+        (0, true) => Some(status_badge("可以开始").tone(StatusTone::Info)),
+        (count, _) => Some(status_badge(format!("等待 {count} 项")).tone(StatusTone::Neutral)),
+    }
+    .map(|badge| badge.compact(true));
     let updated_at = row.updated_at;
     let content = widget(
         Stack::row(0.0)
@@ -528,6 +553,7 @@ fn build_row(store: Store<WorkbenchStore>, row: TaskRow) -> impl IntoView {
             status_glyph(row.status),
             truncating_text(row.title.clone()),
             badge,
+            readiness,
         )),
         cell(
             PRIORITY_COLUMN,

@@ -14,6 +14,6 @@ mod task;
 pub use command::{NewTask, ProductCommand, TaskChange, TaskPatch};
 pub use notify::{News, Subscription};
 pub use outcome::{CommandError, CommandOutcome, CommandResult, CommandValue, TaskName};
-pub use query::{Readiness, readiness};
+pub use query::{Readiness, readiness, waiting_tasks};
 pub use service::ProductService;
 pub use task::allowed_statuses;

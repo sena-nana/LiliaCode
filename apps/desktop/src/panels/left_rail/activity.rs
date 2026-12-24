@@ -1,15 +1,22 @@
 use super::*;
 
-use crate::panels::attention_mark;
-use crate::store::{AttentionRow, ConversationAttention, waiting_conversation_rows};
+use crate::messages::ProjectPageMsg;
+use crate::panels::{attention_mark, truncating_text};
+use crate::store::{
+    AttentionRow, ConversationAttention, ReadyTaskRow, ready_task_rows, waiting_conversation_rows,
+};
 
-/// Sessions across all projects that wait for the user; running and unread ones are only marked in
+const READY_ROW_HEIGHT_PX: f32 = 42.0;
+
+/// Sessions and tasks across all projects that wait for the user; running and unread ones are only marked in
 /// the tree below. Hidden while there are none, and while a search narrows the tree.
 pub(super) fn build_activity_section(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let rows = computed(move || waiting_conversation_rows(store));
+    let tasks = computed(move || ready_task_rows(store));
+    let count = move || rows.with(Vec::len) + tasks.with(Vec::len);
     when(
-        move || shell.sidebar_search().get().trim().is_empty() && !rows.get().is_empty(),
+        move || shell.sidebar_search().get().trim().is_empty() && count() > 0,
         move || {
             bind_target(
                 widget(
@@ -32,9 +39,10 @@ pub(super) fn build_activity_section(store: Store<WorkbenchStore>) -> impl IntoV
                                 .color(SemanticColorRole::Warning)
                                 .truncating(),
                         )
-                        .value(move || format!("{} 个会话等你处理", rows.get().len())),
+                        .value(move || format!("{} 项等你处理", count())),
                     ),
                     each(rows, |row| row.clone(), build_activity_row),
+                    each(tasks, |row| row.clone(), build_ready_task_row),
                 )),
                 target_ids::SIDEBAR_ACTIVITY,
             )
@@ -51,6 +59,40 @@ fn build_activity_row(row: AttentionRow) -> impl IntoView {
             .on_cx(move |_, _: &Activate, cx| {
                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                     ShellMsg::SelectConversation(conversation_id.clone()),
+                ));
+            }),
+        target,
+    )
+}
+
+fn build_ready_task_row(row: ReadyTaskRow) -> impl IntoView {
+    let task_id = row.task_id;
+    let target = target_ids::sidebar_activity_target_id(&task_id);
+    let content = widget(
+        Stack::column(0.0)
+            .grow(1.0)
+            .shrink(1.0)
+            .width(LengthSpec::Px(0.0))
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        truncating_text(row.title.clone()),
+        widget(
+            Text::new("可以开始了")
+                .role(TypeRole::Hint)
+                .color(SemanticColorRole::Muted)
+                .nowrap(true),
+        ),
+    ));
+    let mut item = SidebarRow::new(format!("{}，可以开始了", row.title));
+    item.style.layout_mut().height = Some(LengthSpec::Px(READY_ROW_HEIGHT_PX));
+    bind_target(
+        widget(item)
+            .leading(widget(SidebarRowIcon::new(tabler::LIST)))
+            .content(content)
+            .on_cx(move |_, _: &Activate, cx| {
+                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                    ProjectPageMsg::OpenReady(task_id.clone()),
                 ));
             }),
         target,

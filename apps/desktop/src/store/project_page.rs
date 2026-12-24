@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use lilia_contracts::{ProductTask, ProductTaskPriority, ProductTaskStatus};
-use lilia_product::{TaskChange, TaskPatch, allowed_statuses, readiness};
+use lilia_contracts::{ProductTask, ProductTaskPriority, ProductTaskStatus, TaskId};
+use lilia_product::{TaskChange, TaskPatch, allowed_statuses, readiness, waiting_tasks};
 use nana_ui::runtime::view::{Store, StorePath, untrack};
 
 use super::{WorkbenchStore, WorkbenchStoreStoreFields};
@@ -27,6 +27,8 @@ pub struct ProjectPageStore {
     pub drafts: BTreeMap<String, TaskDraft>,
     /// Tasks for which a conversation is being created.
     pub starting: BTreeSet<String>,
+    /// The task whose open dependencies the user is asked about before starting it.
+    pub start_early: Option<String>,
     /// Counts the changes that did not go through, after which controls show the task again.
     pub refusals: u64,
     pub new_task_open: bool,
@@ -182,6 +184,7 @@ impl TaskDraft {
         );
         follow(&mut base.priority, &before.priority, &after.priority);
         follow(&mut base.tags, &before.tags, &after.tags);
+        follow(&mut base.depends_on, &before.depends_on, &after.depends_on);
         follow(
             &mut base.completion_criteria,
             &before.completion_criteria,
@@ -341,6 +344,7 @@ impl TaskDraft {
         let changed: Vec<&str> = [
             ("标签", old.tags != new.tags),
             ("说明", old.description != new.description),
+            ("依赖", old.depends_on != new.depends_on),
             ("受阻原因", old.blocked_reason != new.blocked_reason),
             (
                 "完成条件",
@@ -443,13 +447,62 @@ pub fn tags_of<'a>(tasks: impl IntoIterator<Item = &'a ProductTask>) -> Vec<Stri
 }
 
 /// Tasks that wait for `task` while it is unfinished.
-fn waiting_for<'a>(
+pub fn waiting_for<'a>(
     task: &ProductTask,
     tasks: &'a [ProductTask],
 ) -> impl Iterator<Item = &'a ProductTask> {
     tasks
         .iter()
         .filter(move |other| other.depends_on.contains(&task.id) && is_open(other))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DependencyChoice {
+    pub id: TaskId,
+    pub title: String,
+    pub status: ProductTaskStatus,
+    /// Why the task cannot depend on it.
+    pub refusal: Option<String>,
+}
+
+/// The tasks whose title contains `search`, those that can be chosen first.
+pub fn dependency_choices(
+    task: &ProductTask,
+    tasks: &[ProductTask],
+    search: &str,
+) -> Vec<DependencyChoice> {
+    let search = search.trim().to_lowercase();
+    let waiting = waiting_tasks(&task.id, tasks);
+    let mut choices: Vec<DependencyChoice> = tasks
+        .iter()
+        .filter(|other| {
+            other.project_id == task.project_id
+                && !other.archived
+                && other.id != task.id
+                && !task.depends_on.contains(&other.id)
+                && other.title.to_lowercase().contains(&search)
+        })
+        .map(|other| DependencyChoice {
+            id: other.id.clone(),
+            title: other.title.clone(),
+            status: other.status,
+            refusal: waiting.get(&other.id).map(|through| match through {
+                None => String::from("它在等待当前任务，不能互相依赖"),
+                Some(next) => format!(
+                    "它要等“{}”，后者在等待当前任务，不能互相依赖",
+                    shortened(&next.title)
+                ),
+            }),
+        })
+        .collect();
+    choices.sort_by_key(|choice| {
+        let finished = matches!(
+            choice.status,
+            ProductTaskStatus::Done | ProductTaskStatus::Cancelled
+        );
+        (choice.refusal.is_some(), finished)
+    });
+    choices
 }
 
 const NAMED_TASKS: usize = 3;

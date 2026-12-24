@@ -4,13 +4,14 @@ mod dependencies;
 mod rules;
 
 use lilia_contracts::{
-    CompletionCriterion, ConversationId, ExpectedRevision, ProductEntity, ProductEntityKind,
-    ProductError, ProductResult, ProductRevision, ProductTask, ProjectArchiveState, TaskId,
+    Actor, CompletionCriterion, ConversationId, ExpectedRevision, ProductEntity, ProductEntityKind,
+    ProductError, ProductResult, ProductRevision, ProductTask, ProductTaskStatus,
+    ProjectArchiveState, TaskId,
 };
 use lilia_storage::{ProductTx, ensure_expected_revision};
 
 use crate::service::{Applied, AppliedEvent, Context};
-use crate::{CommandError, CommandValue, NewTask, TaskChange};
+use crate::{CommandError, CommandValue, NewTask, TaskChange, readiness};
 
 pub use rules::allowed_statuses;
 
@@ -51,6 +52,8 @@ pub(crate) fn create(
             &new.depends_on,
             &tx.task_dependencies()?,
         )?;
+        let tasks = tx.project_tasks(&task.project_id)?;
+        task.ready_notice = !readiness(&task, &tasks).waiting_for.is_empty();
     }
     task.sort_order = tx.next_sort_order(&task.project_id, task.status)?;
     task.created_at = context.now;
@@ -71,12 +74,15 @@ pub(crate) fn change(
     change: &TaskChange,
 ) -> Result<Applied, CommandError> {
     if matches!(change, TaskChange::Delete) && tx.task(id).is_err() {
-        return delete_unreadable(tx, id, expected);
+        return delete_unreadable(tx, context, id, expected);
     }
     let stored = tx.task(id)?.ok_or_else(|| not_found("task", id.as_str()))?;
-    let only_link = matches!(
+    let any_revision = matches!(
         change,
-        TaskChange::LinkConversation(_) | TaskChange::UnlinkConversation(_)
+        TaskChange::LinkConversation(_)
+            | TaskChange::UnlinkConversation(_)
+            | TaskChange::SeeReady
+            | TaskChange::ForgoReadyNotice
     );
     match expected {
         Some(expected) if !expected.matches(stored.revision) => {
@@ -84,13 +90,17 @@ pub(crate) fn change(
                 current: Box::new(ProductEntity::Task(stored)),
             });
         }
-        None if !only_link => return Err(no_revision()),
+        None if !any_revision => return Err(no_revision()),
         _ => {}
     }
     if stored.archived
         && !matches!(
             change,
-            TaskChange::SetArchived(_) | TaskChange::Delete | TaskChange::UnlinkConversation(_)
+            TaskChange::SetArchived(_)
+                | TaskChange::Delete
+                | TaskChange::UnlinkConversation(_)
+                | TaskChange::SeeReady
+                | TaskChange::ForgoReadyNotice
         )
     {
         return Err(refused("an archived task must be restored first"));
@@ -168,6 +178,12 @@ pub(crate) fn change(
                 dependencies::validate(id, &task.project_id, depends_on, &tx.task_dependencies()?)?;
             DEPENDENCIES_CHANGED
         }
+        TaskChange::SetReadyReminder(remind) => {
+            task.remind_when_ready = *remind;
+            "ready_reminder_changed"
+        }
+        TaskChange::SeeReady => return forget_notice(tx, stored, false),
+        TaskChange::ForgoReadyNotice => return forget_notice(tx, stored, true),
         TaskChange::Reorder { after } => {
             moved = reorder(tx, &mut task, after.as_ref())?;
             "reordered"
@@ -177,7 +193,8 @@ pub(crate) fn change(
             if *archived { "archived" } else { "restored" }
         }
         TaskChange::Delete => {
-            return delete(tx, id);
+            let open = stored.status != ProductTaskStatus::Done;
+            return delete(tx, context, id, open);
         }
         TaskChange::LinkConversation(conversation) => {
             let events = link(tx, &stored, conversation)?.into_iter().collect();
@@ -190,6 +207,14 @@ pub(crate) fn change(
     };
     if task.status != stored.status {
         task.sort_order = tx.next_sort_order(&task.project_id, task.status)?;
+        if stored.status == ProductTaskStatus::Done {
+            tx.owe_ready_notice_to_dependents(id)?;
+        }
+    }
+    if (task.status, task.archived) != (stored.status, stored.archived)
+        || task.depends_on != stored.depends_on
+    {
+        task.ready_notice = notice_after(tx, context, &stored, &task)?;
     }
     // A task can move and keep its number, if others shared it.
     if task == stored && !moved {
@@ -201,8 +226,62 @@ pub(crate) fn change(
     Ok(applied(task, events))
 }
 
-fn delete(tx: &ProductTx<'_>, id: &TaskId) -> Result<Applied, CommandError> {
+/// Whether the user is still to be told once `task`, which was `before`, can start.
+fn notice_after(
+    tx: &ProductTx<'_>,
+    context: &Context<'_>,
+    before: &ProductTask,
+    task: &ProductTask,
+) -> ProductResult<bool> {
+    let tasks = tx.project_tasks(&task.project_id)?;
+    let (before, after) = (readiness(before, &tasks), readiness(task, &tasks));
+    let waited_for = &before.waiting_for;
+    if after.waiting_for.iter().any(|id| !waited_for.contains(id)) {
+        return Ok(true);
+    }
+    if !after.waiting_for.is_empty() {
+        return Ok(task.ready_notice);
+    }
+    // It was started or put away, or the user made it ready.
+    let known = before.can_start != after.can_start
+        && (before.can_start || matches!(context.actor, Actor::User));
+    Ok(task.ready_notice && !known)
+}
+
+/// Nothing happens to a task that cannot start, unless `also_while_waiting`.
+fn forget_notice(
+    tx: &ProductTx<'_>,
+    mut task: ProductTask,
+    also_while_waiting: bool,
+) -> Result<Applied, CommandError> {
+    let tasks = tx.project_tasks(&task.project_id)?;
+    if !task.ready_notice || !(also_while_waiting || readiness(&task, &tasks).can_start) {
+        return Ok(applied(task, Vec::new()));
+    }
+    tx.set_ready_notice(&task.id, false)?;
+    task.ready_notice = false;
+    let events = vec![event(&task, "ready_seen")];
+    Ok(applied(task, events))
+}
+
+/// `open` says that others that depend on the task had to wait for it.
+fn delete(
+    tx: &ProductTx<'_>,
+    context: &Context<'_>,
+    id: &TaskId,
+    open: bool,
+) -> Result<Applied, CommandError> {
     let unreferenced = tx.delete_task(id)?;
+    if open && matches!(context.actor, Actor::User) {
+        // The user made these ready and knows it.
+        for (dependent, _) in &unreferenced.tasks {
+            let dependent = TaskId::new(dependent.as_str())?;
+            // One that cannot be read cannot be announced either.
+            if let Ok(Some(task)) = tx.task(&dependent) {
+                forget_notice(tx, task, false)?;
+            }
+        }
+    }
     let raised = |entity, action| {
         move |(entity_id, revision)| AppliedEvent {
             entity,
@@ -240,6 +319,7 @@ fn delete(tx: &ProductTx<'_>, id: &TaskId) -> Result<Applied, CommandError> {
 /// There is no current task to show, so a wrong revision is an ordinary conflict.
 fn delete_unreadable(
     tx: &ProductTx<'_>,
+    context: &Context<'_>,
     id: &TaskId,
     expected: Option<ExpectedRevision>,
 ) -> Result<Applied, CommandError> {
@@ -247,7 +327,7 @@ fn delete_unreadable(
         .task_revision(id)?
         .ok_or_else(|| not_found("task", id.as_str()))?;
     ensure_expected_revision(expected.ok_or_else(no_revision)?, stored)?;
-    delete(tx, id)
+    delete(tx, context, id, true)
 }
 
 /// Renumbers all tasks of the status. The others keep their order among themselves, so their

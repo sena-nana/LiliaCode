@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use lilia_contracts::{ProductRevision, ProductTask};
+use lilia_contracts::{ProductRevision, ProductTask, TaskId};
 use lilia_harness::{
     BrowserScope, ConversationChanges, DiscoveredProviderModel, ProviderConnectionTestResult,
 };
@@ -1523,6 +1523,18 @@ pub enum ProjectPageMsg {
         task_id: String,
         tag: String,
     },
+    AddDependency {
+        task_id: String,
+        dependency: TaskId,
+    },
+    RemoveDependency {
+        task_id: String,
+        dependency: TaskId,
+    },
+    /// The detail of the task came into view.
+    Opened(String),
+    /// Shows a task that the user was told about.
+    OpenReady(String),
     /// The user left the field or pressed Enter in it.
     Save {
         task_id: String,
@@ -1549,7 +1561,9 @@ pub enum ProjectPageMsg {
         task: Option<Box<ProductTask>>,
         from: NewTaskFrom,
     },
+    /// Asks first while the task waits for others.
     StartConversation(String),
+    StartConversationAnyway(String),
     ConversationStarted {
         project_id: String,
         conversation_id: String,

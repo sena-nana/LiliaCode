@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use lilia_contracts::{ConversationId, ProductTask, ProductTaskStatus};
-use lilia_product::{TaskChange, TaskPatch, allowed_statuses};
+use lilia_product::{TaskChange, TaskPatch, allowed_statuses, readiness};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
@@ -18,6 +18,7 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier, TextWeight, ThemeToken, TypeRole};
 
+use super::dependencies::build_dependencies;
 use super::{
     DETAIL_WIDTH_PX, attention_of, conversations_of, relative_time, send, status_glyph, status_icon,
 };
@@ -47,23 +48,23 @@ const CRITERION_HEIGHT_PX: f32 = 28.0;
 
 /// One mounted detail always shows the same task.
 #[derive(Clone)]
-struct Shown {
-    store: Store<WorkbenchStore>,
-    id: Arc<str>,
-    task: Computed<Option<ProductTask>>,
+pub(super) struct Shown {
+    pub store: Store<WorkbenchStore>,
+    pub id: Arc<str>,
+    pub task: Computed<Option<ProductTask>>,
     /// The task is in the store and may be edited.
-    editable: Computed<bool>,
+    pub editable: Computed<bool>,
 }
 
 impl Shown {
-    fn change(&self, change: TaskChange) -> ProjectPageMsg {
+    pub fn change(&self, change: TaskChange) -> ProjectPageMsg {
         ProjectPageMsg::Change {
             task_id: self.id.to_string(),
             change,
         }
     }
 
-    fn read<T, F>(&self, read: F) -> impl Fn() -> T + 'static + use<T, F>
+    pub fn read<T, F>(&self, read: F) -> impl Fn() -> T + 'static + use<T, F>
     where
         T: Default + 'static,
         F: Fn(&ProductTask) -> T + 'static,
@@ -127,7 +128,8 @@ fn build_task(store: Store<WorkbenchStore>, id: &str) -> impl IntoView + use<> {
     };
     // A field that goes away with the detail does not report that it lost the focus.
     if let Some(dispatcher) = use_context::<DesktopDispatcher>() {
-        let left = shown.id.to_string();
+        let (opened, left) = (shown.id.to_string(), shown.id.to_string());
+        dispatcher.dispatch(ProjectPageMsg::Opened(opened).into());
         on_cleanup(move || dispatcher.dispatch(ProjectPageMsg::LeaveTask(left).into()));
     }
     widget(Stack::column(0.0).with_layout(|layout| {
@@ -174,6 +176,7 @@ fn build_task(store: Store<WorkbenchStore>, id: &str) -> impl IntoView + use<> {
                 build_conversations(&shown),
                 build_fields(&shown),
                 build_description(&shown),
+                build_dependencies(&shown),
                 build_criteria(&shown),
             )),
         ),
@@ -262,7 +265,7 @@ fn build_top(shown: &Shown) -> impl IntoView + use<> {
     ))
 }
 
-fn hint() -> Text {
+pub(super) fn hint() -> Text {
     Text::new("")
         .role(TypeRole::Hint)
         .color(SemanticColorRole::Muted)
@@ -278,7 +281,7 @@ fn with_ago(time: String) -> String {
     }
 }
 
-fn section_heading(text: impl Fn() -> String + Send + 'static) -> impl IntoView {
+pub(super) fn section_heading(text: impl Fn() -> String + Send + 'static) -> impl IntoView {
     widget(hint().weight(TextWeight::Medium)).value(text)
 }
 
@@ -610,10 +613,20 @@ fn build_conversations(shown: &Shown) -> impl IntoView + use<> {
     let rows = computed(move || conversations_of(store, &id));
     let starting = store.project_page().starting();
     let start = {
-        let (id, editable) = (Arc::clone(&shown.id), shown.editable);
-        when(
-            move || editable.get(),
-            move || {
+        let (id, editable, task) = (Arc::clone(&shown.id), shown.editable, shown.task);
+        let became_ready = move || {
+            let tasks = store.project_page().tasks();
+            task.with(|task| {
+                let task = task.as_ref().filter(|task| !task.depends_on.is_empty());
+                task.is_some_and(|task| tasks.with(|tasks| readiness(task, tasks).can_start))
+            })
+        };
+        dynamic(
+            move || (editable.get(), became_ready()),
+            move |&(editable, became_ready)| {
+                if !editable {
+                    return ().into_any();
+                }
                 let id = id.to_string();
                 bind_target(
                     button("开始会话")
@@ -621,13 +634,18 @@ fn build_conversations(shown: &Shown) -> impl IntoView + use<> {
                             let id = id.clone();
                             move || starting.with(|tasks| tasks.contains(&id))
                         })
-                        .kind(ButtonKind::Subtle)
+                        .kind(if became_ready {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Subtle
+                        })
                         .icon(tabler::PLUS)
                         .on_cx(move |_, _: &Activate, cx| {
                             send(cx, ProjectPageMsg::StartConversation(id.clone()));
                         }),
                     target_ids::TASK_START_CONVERSATION,
                 )
+                .into_any()
             },
         )
     };
@@ -809,7 +827,7 @@ fn build_fields(shown: &Shown) -> impl IntoView + use<> {
     ))
 }
 
-fn select_chip(status: Option<ProductTaskStatus>, label: &'static str) -> impl IntoView {
+pub(super) fn select_chip(status: Option<ProductTaskStatus>, label: &'static str) -> impl IntoView {
     widget(
         Stack::row(6.0)
             .align(AlignSpec::Center)

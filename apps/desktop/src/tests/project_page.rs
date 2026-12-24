@@ -9,7 +9,7 @@ use lilia_contracts::{
 use lilia_harness::{ConversationId, ConversationRunState, LiliaHarnessRuntime};
 use lilia_product::{NewTask, ProductCommand, ProductService, TaskChange, TaskPatch};
 use nana_ui::runtime::view::StorePath;
-use nana_ui::runtime::{Checkbox, Entity, ToggleChanged};
+use nana_ui::runtime::{Checkbox, Entity, ScrollView, ToggleChanged};
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, gpu_probe};
 use nana_ui_platform::host::WindowCommand;
@@ -71,6 +71,27 @@ impl Page {
             project,
             _home: home,
             _workspace: workspace,
+        };
+        page.show();
+        page
+    }
+
+    /// Closes the window and opens the same home again.
+    fn restart(self) -> Self {
+        let Self {
+            desk,
+            project,
+            _home,
+            _workspace,
+        } = self;
+        drop(desk);
+        let adapter = ScriptedAdapter::new(vec![text("完成")]);
+        let desk = Desk::open(_home.path(), _workspace.path(), &adapter);
+        let mut page = Self {
+            desk,
+            project,
+            _home,
+            _workspace,
         };
         page.show();
         page
@@ -201,6 +222,28 @@ impl Page {
         cx.select_all_focused_text(document).unwrap();
         assert!(cx.replace_focused_text(document, text).unwrap());
         self.handle_program_messages();
+    }
+
+    /// Replaces what is in the field that has the focus.
+    fn type_text(&mut self, text: &str) {
+        let session = self.desk.app.window_session(WindowId::PRIMARY).unwrap();
+        let document = session.document;
+        let cx = self.desk.document.context_mut();
+        cx.select_all_focused_text(document).unwrap();
+        assert!(cx.replace_focused_text(document, text).unwrap());
+        self.handle_program_messages();
+    }
+
+    fn press(&mut self, name: &'static str) {
+        let session = self.desk.app.window_session(WindowId::PRIMARY).unwrap();
+        let document = session.document;
+        let cx = self.desk.document.context_mut();
+        assert!(cx.dispatch_focused_key(document, &key(name, false)));
+        self.handle_program_messages();
+    }
+
+    fn toast(&self) -> String {
+        self.desk.store().shell().toast_message().get_untracked()
     }
 
     fn leave_field(&mut self) {
@@ -935,6 +978,222 @@ fn a_conversation_from_a_task_begins_with_what_the_task_says() {
 }
 
 #[test]
+fn dependencies_are_found_by_name_and_never_form_a_cycle() {
+    let mut page = Page::open();
+    let first = page.add("统一写入入口", |_| {});
+    let second = page.add("旧调用方改用新入口", |_| {});
+    let third = page.add("移除旧的写入代码", |task| {
+        task.depends_on = vec![second.id.clone()];
+    });
+    page.select(&second);
+
+    page.desk.click(target_ids::TASK_ADD_DEPENDENCY);
+    page.handle_program_messages();
+    let choice =
+        |task: &ProductTask| target_ids::task_dependency_choice_target_id(task.id.as_str());
+    assert!(page.is_shown(&choice(&first)));
+    assert!(page.name(&choice(&third)).contains("不能互相依赖"));
+    page.type_text("旧的");
+    assert!(!page.is_shown(&choice(&first)));
+    page.press("Enter");
+    assert!(page.task(&second.id).depends_on.is_empty());
+    page.type_text("写入");
+    page.press("Enter");
+    assert_eq!(
+        page.task(&second.id).depends_on,
+        std::slice::from_ref(&first.id)
+    );
+    assert!(!page.is_shown(&choice(&third)));
+
+    // The rule itself refuses what the picker would not offer.
+    let fourth = page.add("固定字段名", |_| {});
+    let refused = ProjectPageMsg::AddDependency {
+        task_id: second.id.as_str().to_owned(),
+        dependency: third.id.clone(),
+    };
+    page.desk.send(refused);
+    assert_eq!(page.task(&second.id).depends_on.len(), 1);
+    assert!(page.toast().contains("不能互相依赖"));
+    page.agent(&second.id, high_priority());
+    page.desk.click(target_ids::TASK_ADD_DEPENDENCY);
+    page.handle_program_messages();
+    page.desk.click(&choice(&fourth));
+    page.handle_program_messages();
+    assert_eq!(page.task(&second.id).depends_on.len(), 2);
+
+    page.desk
+        .click(&target_ids::task_dependency_remove_target_id(
+            first.id.as_str(),
+        ));
+    page.handle_program_messages();
+    assert_eq!(
+        page.task(&second.id).depends_on,
+        std::slice::from_ref(&fourth.id)
+    );
+    page.desk
+        .click(&target_ids::task_related_target_id(third.id.as_str()));
+    let selected = page.desk.store().project_page().selected();
+    assert_eq!(selected.get_untracked(), third.id.as_str());
+}
+
+#[test]
+fn the_highlighted_choice_stays_in_view_and_the_focus_returns_to_the_button() {
+    let mut page = Page::open();
+    let task = page.add("旧调用方改用新入口", |_| {});
+    let others: Vec<ProductTask> = (0..40)
+        .map(|index| page.add(&format!("后续任务 {index}"), |_| {}))
+        .collect();
+    page.select(&task);
+    let visible = |page: &mut Page, task: &ProductTask| {
+        page.desk.layout();
+        let target = target_ids::task_dependency_choice_target_id(task.id.as_str());
+        let world = page.desk.document.context().world();
+        let session = page.desk.app.window_session(WindowId::PRIMARY).unwrap();
+        let node = session.targets.mounted_node_id(world, &target).unwrap();
+        let at = world.layout_box(node).unwrap();
+        let mut scroll = world.parent_id(node).unwrap();
+        let is_scroll = |node| {
+            let context = page.desk.document.context();
+            let view = Entity::<ScrollView>::from_stable_id(node);
+            context.read(view, |_| ()).is_ok()
+        };
+        while !is_scroll(scroll) {
+            scroll = world.parent_id(scroll).unwrap();
+        }
+        let port = world.layout_box(scroll).unwrap();
+        let offset = world.scroll_offset(scroll).unwrap();
+        let top = at.y - offset.y;
+        top >= port.y - 0.5 && top + at.height <= port.y + port.height + 0.5
+    };
+    let focused = |page: &Page, target: &str| {
+        let session = page.desk.app.window_session(WindowId::PRIMARY).unwrap();
+        let world = page.desk.document.context().world();
+        world.focused(session.document) == session.targets.mounted_node_id(world, target)
+    };
+    page.desk.click(target_ids::TASK_ADD_DEPENDENCY);
+    page.handle_program_messages();
+    assert!(visible(&mut page, &others[0]));
+    assert!(!visible(&mut page, &others[20]));
+    for _ in 0..20 {
+        page.press("ArrowDown");
+        page.desk.layout();
+    }
+    assert!(visible(&mut page, &others[20]));
+    page.type_text("后续");
+    assert!(visible(&mut page, &others[0]));
+    page.press("ArrowDown");
+    page.press("Enter");
+    assert_eq!(
+        page.task(&task.id).depends_on,
+        std::slice::from_ref(&others[1].id)
+    );
+    assert!(focused(&page, target_ids::TASK_ADD_DEPENDENCY));
+
+    page.desk.click(target_ids::TASK_ADD_DEPENDENCY);
+    page.handle_program_messages();
+    assert!(!focused(&page, target_ids::TASK_ADD_DEPENDENCY));
+    page.escape();
+    assert!(!page.is_shown(target_ids::TASK_DEPENDENCY_SEARCH));
+    assert!(focused(&page, target_ids::TASK_ADD_DEPENDENCY));
+}
+
+#[test]
+fn starting_before_the_dependencies_are_done_is_asked_about_and_stays_possible() {
+    let mut page = Page::open();
+    let first = page.add("统一写入入口", |_| {});
+    let second = page.add("旧调用方改用新入口", |task| {
+        task.depends_on = vec![first.id.clone()];
+    });
+    page.select(&second);
+    let conversations = |page: &Page| {
+        let service = page.service();
+        service.conversations_of_task(&second.id).unwrap().len()
+    };
+
+    // A cancelled dependency is not done.
+    page.change(&first.id, status(ProductTaskStatus::Cancelled));
+    page.desk.click(target_ids::TASK_START_CONVERSATION);
+    page.handle_program_messages();
+    page.desk.click(target_ids::START_EARLY_CANCEL);
+    assert_eq!(conversations(&page), 0);
+    page.desk.click(target_ids::TASK_START_CONVERSATION);
+    page.handle_program_messages();
+    page.desk.click(target_ids::START_EARLY_CONFIRM);
+    page.handle_program_messages();
+    assert_eq!(conversations(&page), 1);
+    assert_eq!(page.task(&second.id).depends_on.len(), 1);
+    // The user already works on it when the wait ends.
+    page.agent(&first.id, status(ProductTaskStatus::Todo));
+    page.show();
+    page.desk.click(target_ids::TASK_START_CONVERSATION);
+    page.handle_program_messages();
+    page.desk.click(target_ids::START_EARLY_CONFIRM);
+    page.handle_program_messages();
+    page.agent(&first.id, status(ProductTaskStatus::Done));
+    page.handle_program_messages();
+    let entry = target_ids::sidebar_activity_target_id(second.id.as_str());
+    assert!(!page.is_shown(&entry));
+    page.agent(&first.id, status(ProductTaskStatus::Todo));
+    page.agent(&first.id, status(ProductTaskStatus::Done));
+    page.handle_program_messages();
+    assert!(page.is_shown(&entry));
+    page.agent(&first.id, status(ProductTaskStatus::Todo));
+
+    page.show();
+    page.change(&second.id, status(ProductTaskStatus::InProgress));
+    assert!(page.toast().contains("1 个依赖没有完成"));
+    assert_eq!(page.task(&second.id).status, ProductTaskStatus::InProgress);
+}
+
+#[test]
+fn a_task_that_became_ready_is_announced_once_also_after_a_restart() {
+    let mut page = Page::open();
+    let first = page.add("统一写入入口", |_| {});
+    let second = page.add("旧调用方改用新入口", |task| {
+        task.depends_on = vec![first.id.clone()];
+    });
+    let quiet = page.add("移除旧的写入代码", |task| {
+        task.depends_on = vec![first.id.clone()];
+    });
+    page.select(&quiet);
+    page.desk.click(target_ids::TASK_READY_REMINDER);
+    page.desk
+        .click(&target_ids::task_ready_reminder_choice_target_id(false));
+    page.handle_program_messages();
+    let entry = |task: &ProductTask| target_ids::sidebar_activity_target_id(task.id.as_str());
+    let done = |page: &mut Page, wanted| {
+        page.agent(&first.id, status(wanted));
+        page.handle_program_messages();
+    };
+    done(&mut page, ProductTaskStatus::Done);
+    assert!(page.is_shown(&entry(&second)));
+    assert!(!page.is_shown(&entry(&quiet)));
+
+    let mut page = page.restart();
+    page.handle_program_messages();
+    assert!(page.is_shown(&entry(&second)));
+    done(&mut page, ProductTaskStatus::InProgress);
+    assert!(!page.is_shown(&entry(&second)));
+    done(&mut page, ProductTaskStatus::Done);
+    page.desk.click(&entry(&second));
+    page.handle_program_messages();
+    let selected = page.desk.store().project_page().selected();
+    assert_eq!(selected.get_untracked(), second.id.as_str());
+    assert!(!page.is_shown(&entry(&second)));
+
+    let mut page = page.restart();
+    page.handle_program_messages();
+    assert!(!page.is_shown(&entry(&second)));
+    // Opening it in the list counts as well.
+    done(&mut page, ProductTaskStatus::InProgress);
+    done(&mut page, ProductTaskStatus::Done);
+    assert!(page.is_shown(&entry(&second)));
+    page.select(&second);
+    page.handle_program_messages();
+    assert!(!page.is_shown(&entry(&second)));
+}
+
+#[test]
 fn escape_in_the_settings_leaves_the_running_conversation_alone() {
     let mut page = Page::open();
     let task = page.add("统一写入入口", |_| {});
@@ -1295,5 +1554,75 @@ fn the_page_fits_wide_and_narrow_in_both_themes() {
             anchor: Some((190.0, 312.0)),
         });
         page.desk.send(ShellMsg::CloseSidebarContextMenu);
+    }
+}
+
+#[test]
+fn dependencies_fit_in_both_themes() {
+    assert!(gpu_probe().available, "offscreen GPU adapter unavailable");
+    let mut page = Page::open();
+    let shared = page.add("后台任务统一入口", |_| {});
+    let main = page.add("统一写入入口", |_| {});
+    let blocked = page.add("桌面与服务互斥", |_| {});
+    let archived = page.add(
+        "清理早已不用的旧写入开关以及所有仍在读取它们的设置页面",
+        |_| {},
+    );
+    page.change(&archived.id, TaskChange::SetArchived(true));
+    let task = page.add("旧调用方改用新入口", |task| {
+        task.depends_on = [&main, &blocked, &shared, &archived]
+            .map(|t| t.id.clone())
+            .into();
+        task.completion_criteria = vec!["手机端也走新入口".into(), "旧入口不再有调用".into()];
+    });
+    page.add("移除旧的写入代码", |new| {
+        new.depends_on = vec![task.id.clone()]
+    });
+    let long = "让每一个仍在直接写入数据库的旧调用方都改用新的统一写入入口并补上测试";
+    page.add(long, |_| {});
+    page.change(&shared.id, status(ProductTaskStatus::Done));
+    page.change(&main.id, status(ProductTaskStatus::InProgress));
+    page.change(&blocked.id, status(ProductTaskStatus::Blocked));
+    let mut snapshots = OffscreenSnapshots::new().unwrap();
+    for (name, theme) in [
+        ("dark", ThemeAppearance::Dark),
+        ("light", ThemeAppearance::Light),
+    ] {
+        page.desk
+            .document
+            .context_mut()
+            .set_theme_tokens(builtin_theme_arc(theme))
+            .unwrap();
+        let mut shot = |page: &mut Page, step: &str| {
+            page.handle_program_messages();
+            page.desk.layout();
+            snapshot(
+                &mut page.desk,
+                &mut snapshots,
+                "LILIA_PROJECT_PAGE_SNAPSHOT_DIR",
+                &format!("{step}-{name}"),
+            );
+        };
+        page.desk.viewport = Size::new(1280, 800);
+        page.change(&main.id, status(ProductTaskStatus::InProgress));
+        page.select(&task);
+        shot(&mut page, "dependencies");
+        page.desk.click(target_ids::TASK_ADD_DEPENDENCY);
+        shot(&mut page, "add-dependency");
+        page.desk.click(target_ids::TASK_ADD_DEPENDENCY);
+        page.desk.click(target_ids::TASK_START_CONVERSATION);
+        shot(&mut page, "start-early");
+        page.desk.click(target_ids::START_EARLY_CANCEL);
+        page.change(&blocked.id, status(ProductTaskStatus::Cancelled));
+        shot(&mut page, "cancelled-dependency");
+        page.desk.viewport = Size::new(860, 700);
+        shot(&mut page, "narrow-dependencies");
+        page.desk.viewport = Size::new(1280, 800);
+        page.change(&blocked.id, status(ProductTaskStatus::Todo));
+        page.change(&blocked.id, status(ProductTaskStatus::Done));
+        page.change(&main.id, status(ProductTaskStatus::Done));
+        shot(&mut page, "ready");
+        page.change(&blocked.id, status(ProductTaskStatus::Todo));
+        page.change(&blocked.id, status(ProductTaskStatus::Blocked));
     }
 }
