@@ -377,6 +377,7 @@ impl LiliaDesktopApp {
                     action_id,
                     version,
                     approved,
+                    shown: None,
                 };
                 match context {
                     Some(ctx) => self
@@ -420,6 +421,7 @@ impl LiliaDesktopApp {
                     action_id,
                     version,
                     approved,
+                    shown: None,
                 };
                 let cleaned_reason = reason
                     .map(|r| r.trim().to_owned())
@@ -518,6 +520,27 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
+            ConversationMsg::AnswerTaskApproval {
+                session_id,
+                turn_id,
+                action_id,
+                version,
+                approved,
+                shown,
+            } => {
+                let resolution = ApprovalResolution {
+                    session_id,
+                    turn_id,
+                    action_id,
+                    version,
+                    approved,
+                    shown: Some(shown),
+                };
+                match context {
+                    Some(ctx) => self.start_async_approval(window_id, cx, ctx, resolution),
+                    None => self.resolve_approval(window_id, cx, resolution),
+                }
+            }
             ConversationMsg::AllowToolForSession {
                 session_id,
                 turn_id,
@@ -531,6 +554,7 @@ impl LiliaDesktopApp {
                     action_id,
                     version,
                     approved: true,
+                    shown: None,
                 };
                 self.allow_tool_for_session_and_approve(window_id, cx, context, resolution, &tool)
             }
@@ -548,6 +572,7 @@ impl LiliaDesktopApp {
                     action_id,
                     version,
                     approved: true,
+                    shown: None,
                 };
                 self.allow_tool_durably_and_approve(
                     window_id,

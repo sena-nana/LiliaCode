@@ -1,3 +1,4 @@
+mod approvals;
 mod desk;
 mod editor;
 mod git_entries;

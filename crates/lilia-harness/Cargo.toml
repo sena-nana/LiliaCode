@@ -13,6 +13,7 @@ lilia-plugin-coding = { workspace = true }
 lilia-plugin-creator = { workspace = true }
 lilia-plugin-extensions = { workspace = true }
 lilia-plugin-mcp = { workspace = true }
+lilia-plugin-project = { workspace = true }
 lilia-plugin-ptc = { workspace = true }
 lilia-plugin-remote = { workspace = true }
 lilia-plugin-terminal = { workspace = true }

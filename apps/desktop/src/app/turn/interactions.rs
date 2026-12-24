@@ -173,7 +173,8 @@ impl LiliaDesktopApp {
                 action: PermissionRuleAction::Allow,
                 enabled: true,
             };
-            self.harness_read().upsert_permission_rule(rule)?;
+            self.harness_read()
+                .add_permission_rule_from_approval(rule)?;
             let scope_desc = command_prefix
                 .or(path_glob)
                 .map(|s| format!("（范围：{s}）"))
@@ -274,12 +275,13 @@ impl LiliaDesktopApp {
             .interactions()
             .approvals()
             .get_untracked();
-        if approvals.is_empty() {
+        let first = approvals.iter().find(|row| row.counts_for_approve_all());
+        let Some(turn_id) = first.map(|row| row.turn_id.clone()) else {
             return Ok(());
-        }
-        let turn_id = approvals[0].turn_id.clone();
-        let (approved, remaining): (Vec<_>, Vec<_>) =
-            approvals.into_iter().partition(|a| a.turn_id == turn_id);
+        };
+        let (approved, remaining): (Vec<_>, Vec<_>) = approvals
+            .into_iter()
+            .partition(|row| row.turn_id == turn_id && row.counts_for_approve_all());
         let answers: Vec<ApprovalAnswer> = approved.iter().map(ApprovalRow::approve).collect();
         let remaining_len = remaining.len();
         store
@@ -293,12 +295,17 @@ impl LiliaDesktopApp {
             .pending_approval_count()
             .set(remaining_len);
         if let Some(ctx) = context {
+            let status = if remaining_len == 0 {
+                "已全部批准，正在继续执行..."
+            } else {
+                "正在继续执行..."
+            };
             self.spawn_turn_worker(
                 window_id,
                 cx,
                 ctx,
                 conversation_id,
-                "已全部批准，正在继续执行...",
+                status,
                 move |exec, tid| exec.answer_conversation_approvals(tid, &turn_id, answers),
             )
         } else {
@@ -818,21 +825,24 @@ fn answer_for(
     resolution: ApprovalResolution,
     reason: Option<String>,
 ) -> ApprovalAnswer {
-    let shown = store
-        .conversation()
-        .interactions()
-        .approvals()
-        .get_untracked()
-        .into_iter()
-        .find(|row| {
-            row.session_id == resolution.session_id
-                && row.turn_id == resolution.turn_id
-                && row.action_id == resolution.action_id
-                && row.version == resolution.version
-        })
-        .map(|row| row.shown_digest())
-        .unwrap_or_default();
-    let decision = if resolution.approved {
+    let shown = resolution.shown.unwrap_or_else(|| {
+        store
+            .conversation()
+            .interactions()
+            .approvals()
+            .get_untracked()
+            .into_iter()
+            .find(|row| {
+                row.session_id == resolution.session_id
+                    && row.turn_id == resolution.turn_id
+                    && row.action_id == resolution.action_id
+                    && row.version == resolution.version
+            })
+            .map(|row| row.shown_digest())
+            .unwrap_or_default()
+    });
+    let approved = resolution.approved;
+    let decision = if approved {
         PermissionDecisionKind::Approved
     } else {
         PermissionDecisionKind::Rejected
@@ -848,7 +858,7 @@ fn answer_for(
         shown: Some(shown),
         reason: reason
             .map(|reason| reason.trim().to_owned())
-            .filter(|reason| !resolution.approved && !reason.is_empty()),
+            .filter(|reason| !approved && !reason.is_empty()),
     }
 }
 

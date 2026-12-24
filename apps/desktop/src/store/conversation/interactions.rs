@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use lilia_harness::{
-    ApprovalAnswer, LiliaTrajectoryView, PendingApproval, PermissionDecision,
+    ApprovalAnswer, ApprovalDescription, LiliaTrajectoryView, PendingApproval, PermissionDecision,
     PermissionDecisionKind, extract_command_and_paths_from_args, shown_digest,
 };
 use nana_ui::runtime::view::Store;
@@ -62,6 +62,17 @@ pub struct ApprovalRow {
     /// The same in structured form, for whatever decides on parts of it.
     pub input: Option<serde_json::Value>,
     pub version: u64,
+    pub task: Option<TaskCard>,
+}
+
+/// A change of a task that an agent asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskCard {
+    pub hook_note: Option<String>,
+    pub shown: ApprovalDescription,
+    pub finishes: bool,
+    /// What an approval of only the criteria is bound to, when the card offers one.
+    pub criteria_only: Option<String>,
 }
 
 impl ApprovalRow {
@@ -75,6 +86,12 @@ impl ApprovalRow {
             summary: pending.description(),
             input: pending.input.clone(),
             version: request.version,
+            task: pending.task.as_ref().map(|task| TaskCard {
+                hook_note: pending.hook_note(),
+                shown: task.shown.clone(),
+                finishes: task.finishes,
+                criteria_only: pending.criteria_only_digest(),
+            }),
         }
     }
 
@@ -90,6 +107,19 @@ impl ApprovalRow {
             },
             shown: Some(self.shown_digest()),
             reason: None,
+        }
+    }
+
+    /// Whether "approve all" includes this row. A person finishes a task on its own card only.
+    pub fn counts_for_approve_all(&self) -> bool {
+        lilia_harness::grant_can_last(&self.tool)
+    }
+
+    /// Changes whenever the card has to be built anew.
+    pub fn card_key(&self) -> String {
+        match &self.task {
+            Some(_) => format!("{}:{}", self.action_id, self.shown_digest()),
+            None => self.action_id.clone(),
         }
     }
 

@@ -12,7 +12,7 @@ use crate::scope::{product_error, resolve, task_in_scope};
 use crate::text::line;
 use crate::tools::{TaskTools, WRITE_TOOLS};
 use crate::view::checked;
-use crate::write::{Call, criterion, would_apply};
+use crate::write::{Call, criterion, unknown_revision, would_apply};
 
 /// Longer than anything the tools accept, so only an old value is ever cut.
 const MAX_SHOWN: usize = 8_000;
@@ -24,6 +24,8 @@ pub struct ApprovalDescription {
     pub title: String,
     pub note: Option<String>,
     pub changes: Vec<ApprovalChange>,
+    /// The task was changed after the model read it, so the call would not write anything.
+    pub is_outdated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +46,15 @@ impl ApprovalDescription {
             title,
             note: None,
             changes: Vec::new(),
+            is_outdated: false,
+        }
+    }
+
+    fn outdated(self) -> Self {
+        Self {
+            note: Some(OUTDATED.into()),
+            is_outdated: true,
+            ..self
         }
     }
 
@@ -66,15 +77,22 @@ impl ApprovalDescription {
     pub fn to_text(&self) -> String {
         let mut lines = vec![self.title.clone()];
         lines.extend(self.note.clone());
-        lines.extend(self.changes.iter().map(|change| match change {
-            ApprovalChange::Check(text) => format!("勾选条件「{text}」"),
-            ApprovalChange::Uncheck(text) => format!("取消勾选条件「{text}」"),
-            ApprovalChange::Set {
+        lines.extend(self.changes.iter().map(ApprovalChange::to_text));
+        lines.join("\n")
+    }
+}
+
+impl ApprovalChange {
+    pub fn to_text(&self) -> String {
+        match self {
+            Self::Check(text) => format!("勾选条件「{text}」"),
+            Self::Uncheck(text) => format!("取消勾选条件「{text}」"),
+            Self::Set {
                 label,
                 before: None,
                 after: Some(after),
             } => format!("{label}：{}", indented(after)),
-            ApprovalChange::Set {
+            Self::Set {
                 label,
                 before,
                 after,
@@ -83,13 +101,40 @@ impl ApprovalDescription {
                 before.as_deref().map_or("无".into(), indented),
                 after.as_deref().map_or("无".into(), indented),
             ),
-        }));
-        lines.join("\n")
+        }
     }
 }
 
+/// Tries the call behind `request`, whose arguments are `input`, without writing. Fails with the
+/// error that the call would get now. Takes the write lock of the store for a moment.
+pub fn check_call(
+    tools: &TaskTools,
+    request: &PermissionRequest,
+    input: &Value,
+) -> AgentResult<()> {
+    let input = WriteInput::parse(&request.tool, input)?;
+    let scope = resolve(&tools.scopes, Some(&request.session_id))?;
+    would_apply(&tools.service, &scope, &Call::new(request)?, input)
+}
+
+/// What is left of a call that finishes a task for a person who only agrees that its criteria are
+/// met. `None` when the call does anything else.
+pub fn criteria_only(tool: &str, input: &Value) -> Option<Value> {
+    let WriteInput::Progress(progress) = WriteInput::parse(tool, input).ok()? else {
+        return None;
+    };
+    let finishes = progress.status == Some(ProductTaskStatus::Done);
+    if !finishes || progress.check.is_empty() || !progress.uncheck.is_empty() {
+        return None;
+    }
+    let mut input = input.clone();
+    input.as_object_mut()?.remove("status");
+    Some(input)
+}
+
 /// Describes the call behind `request`, whose arguments are `input`, against the task as it is now.
-/// `None` for a tool of another plugin. A call that would fail now is refused with the same error.
+/// `None` for a tool of another plugin. Only reads; whether the call can succeed is up to
+/// [`check_call`].
 pub fn describe_approval(
     tools: &TaskTools,
     request: &PermissionRequest,
@@ -100,12 +145,6 @@ pub fn describe_approval(
     }
     let input = WriteInput::parse(&request.tool, input)?;
     let scope = resolve(&tools.scopes, Some(&request.session_id))?;
-    let call = Call::new(request)?;
-    let would_apply = || would_apply(&tools.service, &scope, &call, input.clone());
-    // A call that already ran would succeed again, so its revision is compared as well.
-    let is_current = |task: &ProductTask, revision: ExpectedRevision| -> AgentResult<bool> {
-        Ok(would_apply()? && revision.matches(task.revision))
-    };
     let siblings = || {
         tools
             .service
@@ -115,7 +154,6 @@ pub fn describe_approval(
     let read_task = |id: &TaskId| task_in_scope(&tools.service, &scope, id);
     let description = match &input {
         WriteInput::Create(input) => {
-            would_apply()?;
             let project = tools.service.project(&scope.project_id);
             let project = line(&project.map_err(product_error)?.name);
             create(input, &project, &siblings()?)
@@ -123,25 +161,34 @@ pub fn describe_approval(
         WriteInput::Update(input) => {
             let task = read_task(&input.task_id)?;
             let mut description = ApprovalDescription::new(update_title(&task, &input.action));
-            if is_current(&task, input.revision)? {
+            if is_current(input.revision, &task)? {
                 update(&mut description, &task, &input.action, &siblings()?)?;
             } else {
-                description.note = Some(OUTDATED.into());
+                description = description.outdated();
             }
             description
         }
         WriteInput::Progress(input) => {
             let task = read_task(&input.task_id)?;
             let mut description = ApprovalDescription::new(progress_title(&task, input));
-            if is_current(&task, input.revision)? {
+            if is_current(input.revision, &task)? {
                 progress(&mut description, &task, input)?;
             } else {
-                description.note = Some(OUTDATED.into());
+                description = description.outdated();
             }
             description
         }
     };
     Ok(Some(description))
+}
+
+/// Whether the model has read `task` as it is. An older revision never comes back, but one that does
+/// not exist yet may be the current one when the call runs, so nothing can be said about it.
+fn is_current(given: ExpectedRevision, task: &ProductTask) -> AgentResult<bool> {
+    if given.get() > task.revision.get() {
+        return Err(unknown_revision(given, task));
+    }
+    Ok(given.matches(task.revision))
 }
 
 fn create(input: &CreateInput, project: &str, siblings: &[ProductTask]) -> ApprovalDescription {
@@ -263,11 +310,14 @@ fn progress(
         }
     }
     if let Some(status) = input.status {
-        description.set(
-            "状态",
-            Some(status_name(task.status).into()),
-            Some(status_name(status).into()),
-        );
+        // The title already says that the task gets finished.
+        if status != ProductTaskStatus::Done {
+            description.set(
+                "状态",
+                Some(status_name(task.status).into()),
+                Some(status_name(status).into()),
+            );
+        }
         description.set(
             "受阻原因",
             task.blocked_reason.clone(),

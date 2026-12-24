@@ -5796,10 +5796,31 @@ fn legacy_profile_context_providers_auto_append_trailing_counterparts() {
             "lilia.context.skills".to_owned(),
             "lilia.context.workspace_tree".to_owned(),
             lilia_harness::SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.to_owned(),
+            "lilia.context.project_task".to_owned(),
         ]
     );
 
-    // 2. Current v2 custom profile preserves explicit opt-out of `workspace_tree` / `skills_active`.
+    // A v2 profile only gets the task provider, which came after it. Providers removed since stay
+    // away, and so does the task provider from a profile without any.
+    let v2 = |name: &str, providers: serde_json::Value| {
+        let mut json = legacy_json.clone();
+        json["schema_version"] = 2.into();
+        json["enabled_context_providers"] = providers;
+        std::fs::write(profiles_dir.join(format!("{name}.json")), json.to_string()).unwrap();
+        lilia_harness::load_custom_profile(&paths, name).unwrap()
+    };
+    let some = v2("some", serde_json::json!(["lilia.context.workspace"]));
+    assert_eq!(
+        some.enabled_context_providers,
+        ["lilia.context.workspace", "lilia.context.project_task"]
+    );
+    assert!(
+        v2("none", serde_json::json!([]))
+            .enabled_context_providers
+            .is_empty()
+    );
+
+    // 2. Current custom profile preserves explicit opt-out of the providers it lacks.
     let mut v2_spec = LiliaProfileSpec::default_for_mode(LiliaMode::Code);
     v2_spec.enabled_context_providers = vec![
         "lilia.context.workspace".to_owned(),

@@ -20,6 +20,9 @@ use lilia_plugin_extensions::{
     SkillDiscoveryReport, SkillsContextConfig,
 };
 use lilia_plugin_mcp::{MCP_TOOL_PROTOCOL, McpConfigStore, McpManager};
+use lilia_plugin_project::{
+    CONTEXT_PROVIDER_ID as TASK_CONTEXT_PROVIDER_ID, TaskScope, TaskTools, WRITE_TOOLS,
+};
 use lilia_plugin_ptc::{PtcError, PtcHookDecision, PtcPluginConfig, PtcToolHook};
 use lilia_plugin_terminal::{
     AgentProcessManager, PtySessionManager, TerminalExecutionTracker, TerminalPluginConfig,
@@ -30,6 +33,7 @@ use lilia_plugin_workspace::{
     CONTEXT_PROVIDER_ID, TREE_CONTEXT_PROVIDER_ID, WorkspaceError, WorkspacePluginConfig,
     WorkspaceResolver, WorkspaceSandbox,
 };
+use lilia_product::ProductService;
 use lilia_storage::{HomeWriter, LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_adapter_anthropic::AnthropicMessagesAdapter;
 use mutsuki_agent_adapter_api::{CredentialBroker, ModelProtocolAdapter};
@@ -41,14 +45,14 @@ use mutsuki_agent_bundle::{
 };
 use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AGENT_MESSAGE_CONTEXT_INJECTIONS_META,
-    AGENT_RUN_PROTOCOL, AGENT_TOOL_EXECUTE_PROTOCOL, AgentContentPart, AgentError, AgentEvent,
-    AgentEventEnvelope, AgentEventMeta, AgentMessage, AgentMessageContextInjection,
-    AgentModelGenerateRequest, AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult,
-    AgentRunStatus, AgentRuntimeProfile, AgentSession, AgentSessionAppendRequest,
-    AgentSessionCreateRequest, AgentSessionForkRequest, AgentSessionGetRequest,
-    AgentToolDescriptor, AgentToolExecuteRequest, AgentToolExecuteResult, AgentToolListRequest,
-    AgentToolResultMetadata, AgentWireError, ApprovalDenialPolicy, CredentialRef,
-    InteractionRequest, InteractionResolution, ModelCapability, ModelStreamEvent,
+    AGENT_RUN_PROTOCOL, AGENT_SESSION_APPEND_PROTOCOL, AGENT_TOOL_EXECUTE_PROTOCOL,
+    AgentContentPart, AgentError, AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage,
+    AgentMessageContextInjection, AgentModelGenerateRequest, AgentPermissionMode, AgentRole,
+    AgentRunRequest, AgentRunResult, AgentRunStatus, AgentRuntimeProfile, AgentSession,
+    AgentSessionAppendRequest, AgentSessionCreateRequest, AgentSessionForkRequest,
+    AgentSessionGetRequest, AgentToolDescriptor, AgentToolExecuteRequest, AgentToolExecuteResult,
+    AgentToolListRequest, AgentToolResultMetadata, AgentWireError, ApprovalDenialPolicy,
+    CredentialRef, InteractionRequest, InteractionResolution, ModelCapability, ModelStreamEvent,
     PermissionDecision, PermissionDecisionKind, PermissionRequest, ProviderInstanceDescriptor,
     ToolSideEffect,
 };
@@ -647,6 +651,7 @@ pub struct LiliaAgentEngineConfig {
     pub plan_modes: Option<Arc<PlanModeRegistry>>,
     pub permission_modes: Option<Arc<PermissionModeRegistry>>,
     pub product_store: Option<Arc<SqliteProductStore>>,
+    pub product_service: Option<Arc<ProductService>>,
     pub memory_service: Option<Arc<MemoryService>>,
     pub enable_llm_memory_extraction: bool,
     pub terminal_stream_listener: Option<TerminalStreamListener>,
@@ -682,6 +687,7 @@ impl LiliaAgentEngineConfig {
             plan_modes: None,
             permission_modes: None,
             product_store: None,
+            product_service: None,
             memory_service: None,
             enable_llm_memory_extraction: true,
             terminal_stream_listener: None,
@@ -1378,6 +1384,7 @@ pub struct LiliaAgentEngine {
     retired_bridges: Mutex<Vec<Arc<LocalProxyBridge>>>,
     pending_denials: PendingDenials,
     judged_calls: Arc<JudgedCalls>,
+    task_tools: Option<TaskTools>,
     active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
     unsaved_files: UnsavedFiles,
     _skill_watcher: Option<SkillDirectoryWatcher>,
@@ -1551,6 +1558,22 @@ impl LiliaAgentEngine {
         )?);
         let has_workspace = config.workspace_root.is_some() || config.workspace_resolver.is_some();
         let has_memory_context = config.memory_service.is_some() && config.product_store.is_some();
+        let task_tools = config.product_service.clone().map(|service| {
+            let store = config.product_store.clone();
+            TaskTools {
+                service,
+                // Not through the parent: a subagent has no task of its own.
+                scopes: Arc::new(move |session_id: &str| {
+                    let Some(store) = &store else {
+                        return Ok(None);
+                    };
+                    let Some(id) = store.find_conversation_by_session(session_id)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(TaskScope::from(&store.get_conversation(&id)?)))
+                }),
+            }
+        });
 
         let tools = ToolRegistry::default();
         if has_workspace {
@@ -1610,6 +1633,13 @@ impl LiliaAgentEngine {
         }
         if has_memory_context {
             for descriptor in memory_tool_descriptors() {
+                tools
+                    .register(descriptor)
+                    .map_err(|err| HarnessError::Agent(err.message))?;
+            }
+        }
+        if task_tools.is_some() {
+            for descriptor in lilia_plugin_project::tool_descriptors() {
                 tools
                     .register(descriptor)
                     .map_err(|err| HarnessError::Agent(err.message))?;
@@ -1688,6 +1718,9 @@ impl LiliaAgentEngine {
         mounted_context_providers.insert(SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.to_owned());
         if has_memory_context {
             mounted_context_providers.insert(MEMORY_CONTEXT_PROVIDER_ID.to_owned());
+        }
+        if task_tools.is_some() {
+            mounted_context_providers.insert(TASK_CONTEXT_PROVIDER_ID.to_owned());
         }
 
         let mounted_context_providers = Arc::new(RwLock::new(mounted_context_providers));
@@ -1919,6 +1952,11 @@ impl LiliaAgentEngine {
                     config.product_store.clone(),
                     config.subagent_parent_sessions.clone(),
                 ))
+            } else if kind == AgentRuntimeRunner::Session {
+                Box::new(ExecutedInputLogRunner {
+                    inner: runner,
+                    judged_calls: Arc::clone(&judged_calls),
+                })
             } else {
                 runner
             };
@@ -2234,6 +2272,17 @@ impl LiliaAgentEngine {
             bootstrapper.register_loaded_plugin(memory_tools_loaded);
         }
 
+        if let Some(task_tools) = &task_tools {
+            for plugin in [
+                lilia_plugin_project::tools_plugin(task_tools.clone()),
+                lilia_plugin_project::context_plugin(task_tools.clone()),
+            ] {
+                let loaded = plugin.build();
+                enabled_plugins.push(loaded.manifest.plugin_id.clone());
+                bootstrapper.register_loaded_plugin(loaded);
+            }
+        }
+
         let subagent_loaded = subagent_tools_plugin(Arc::clone(&subagent_manager)).build();
         enabled_plugins.push(subagent_loaded.manifest.plugin_id.clone());
         bootstrapper.register_loaded_plugin(subagent_loaded);
@@ -2300,6 +2349,8 @@ impl LiliaAgentEngine {
                         !in_plan_mode
                             || !is_mutating_tool_blocked_in_plan_mode(&tool.name, Some(tool))
                     })
+                    // A program has no approval of its own for each call.
+                    .filter(|tool| !WRITE_TOOLS.contains(&tool.name.as_str()))
                     .map(|tool| tool.name)
                     .collect();
                 Some(allowed)
@@ -2529,6 +2580,7 @@ impl LiliaAgentEngine {
             retired_bridges: Mutex::new(Vec::new()),
             pending_denials,
             judged_calls,
+            task_tools,
             active_session_skills,
             unsaved_files,
             _skill_watcher: skills_watcher_res,
@@ -2614,6 +2666,10 @@ impl LiliaAgentEngine {
 
     pub(crate) fn judged_calls(&self) -> &JudgedCalls {
         &self.judged_calls
+    }
+
+    pub(crate) fn task_tools(&self) -> Option<&TaskTools> {
+        self.task_tools.as_ref()
     }
 
     pub fn subagent_transcript(
@@ -4614,7 +4670,6 @@ impl LiliaAgentEngine {
             None,
             None,
             permission_mode,
-            false,
             request,
         )
     }
@@ -7016,6 +7071,97 @@ struct PendingToolHookContext {
     checkpoint_owner: Option<(String, String)>,
     staged_checkpoints: Vec<StagedFileSnapshot>,
     exec_snapshot: Option<WorkspaceExecSnapshot>,
+}
+
+/// Writes the input that a started call really runs to the session. The agent loop only knows the one
+/// the model sent.
+struct ExecutedInputLogRunner {
+    inner: Box<dyn Runner>,
+    judged_calls: Arc<JudgedCalls>,
+}
+
+impl ExecutedInputLogRunner {
+    fn corrected(&self, task: &Task) -> Option<Task> {
+        if task.protocol_id != AGENT_SESSION_APPEND_PROTOCOL || self.judged_calls.is_empty() {
+            return None;
+        }
+        let mut request: AgentSessionAppendRequest =
+            serde_json::from_value(task.payload.clone().into()).ok()?;
+        let mut is_changed = false;
+        for envelope in &mut request.events {
+            if let AgentEvent::ToolCallStarted {
+                turn_id,
+                call_id,
+                input,
+                ..
+            } = &mut envelope.event
+                && let Some(executed) =
+                    self.judged_calls
+                        .input_of(&request.session_id, turn_id, call_id)
+                && executed != *input
+            {
+                *input = executed;
+                is_changed = true;
+            }
+        }
+        if !is_changed {
+            return None;
+        }
+        let mut task = task.clone();
+        task.payload = serde_json::to_value(&request).ok()?.into();
+        Some(task)
+    }
+}
+
+impl Runner for ExecutedInputLogRunner {
+    fn descriptor(&self) -> &RunnerDescriptor {
+        self.inner.descriptor()
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn run_batch(
+        &mut self,
+        ctx: RunnerContext,
+        mut batch: WorkBatch,
+    ) -> RuntimeResult<CompletionBatch> {
+        let mut tasks = Vec::with_capacity(batch.entries.len());
+        let mut is_changed = false;
+        for entry in &batch.entries {
+            let Ok(task) = batch.payload_task(entry.payload_index) else {
+                return self.inner.run_batch(ctx, batch);
+            };
+            let corrected = self.corrected(&task);
+            is_changed |= corrected.is_some();
+            tasks.push(corrected.unwrap_or_else(|| task.into_owned()));
+        }
+        if is_changed {
+            for (index, entry) in batch.entries.iter_mut().enumerate() {
+                entry.payload_index = index;
+            }
+            batch.payload = BatchPayload::from_local_tasks(tasks);
+        }
+        self.inner.run_batch(ctx, batch)
+    }
+
+    fn cancel(&mut self, invocation_id: &str) -> RuntimeResult<()> {
+        self.inner.cancel(invocation_id)
+    }
+
+    fn dispose(&mut self) -> RuntimeResult<()> {
+        self.inner.dispose()
+    }
+
+    fn isolation(&self) -> RunnerIsolation {
+        self.inner.isolation()
+    }
+
+    fn management_handle(&self) -> Option<Arc<dyn RunnerManagementHandle>> {
+        self.inner.management_handle()
+    }
+
+    fn recover_after_hard_termination(&mut self) -> RuntimeResult<()> {
+        self.inner.recover_after_hard_termination()
+    }
 }
 
 /// Wraps Mutsuki's `AgentRuntimeRunner::Tool` router so every normal tool call routed

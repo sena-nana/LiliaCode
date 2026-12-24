@@ -2430,6 +2430,7 @@ fn blocking_interaction_disables_composer_send_until_resolved() {
                 summary: String::from("cargo test"),
                 input: None,
                 version: 1,
+                task: None,
             }]);
     }
     document.flush(viewport, &mut shaper).expect("flush");

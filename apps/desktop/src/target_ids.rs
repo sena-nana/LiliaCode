@@ -591,6 +591,7 @@ pub const BROWSER_CLOSE_PREFIX: &str = "lilia.browser.close.";
 pub const APPROVAL_APPROVE_PREFIX: &str = "lilia.approval.approve.";
 pub const APPROVAL_ALLOW_SESSION_PREFIX: &str = "lilia.approval.allow-session.";
 pub const APPROVAL_ALLOW_DURABLE_PREFIX: &str = "lilia.approval.allow-durable.";
+pub const APPROVAL_CRITERIA_ONLY_PREFIX: &str = "lilia.approval.criteria-only.";
 pub const APPROVAL_DENY_PREFIX: &str = "lilia.approval.deny.";
 pub const APPROVAL_APPROVE_ALL: &str = "lilia.approval.approve-all";
 pub const MARKDOWN_IMAGE_VIEWER: &str = "lilia.markdown.image-viewer";
@@ -880,6 +881,10 @@ pub fn agent_process_stop_target_id(process_id: &str) -> String {
 
 pub fn composer_cost_limit_target_id(key: &str) -> String {
     format!("{COMPOSER_COST_LIMIT_PREFIX}{key}")
+}
+
+pub fn approval_criteria_only_target_id(action_id: &str) -> String {
+    format!("{APPROVAL_CRITERIA_ONLY_PREFIX}{action_id}")
 }
 
 pub fn approval_deny_target_id(action_id: &str) -> String {

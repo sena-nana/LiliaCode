@@ -7,6 +7,10 @@
 use std::sync::Mutex;
 
 use lilia_plugin_extensions::HookDecisionKind;
+use lilia_plugin_project::{
+    ApprovalChange, ApprovalDescription, SET_PROGRESS, TaskTools, WRITE_TOOLS, criteria_only,
+    describe_approval,
+};
 use mutsuki_agent_contracts::{
     AgentError, AgentSession, AgentToolCall, PermissionDecision, PermissionDecisionKind,
     PermissionRequest,
@@ -15,9 +19,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::permission_mode::AutomaticDecision;
+use crate::permission_mode::{AutomaticDecision, grant_can_last};
 
 pub(crate) const APPROVAL_DENIED_CODE: &str = "agent.approval.denied";
+const CRITERIA_ONLY_NOTICE: &str = "The user approved only the completion criteria. The status of \
+     the task was not changed, so it is not finished. Do not ask to finish it again unless \
+     something changed or the user asks for it.";
+const OUTDATED_REFUSAL: &str = "the task was changed since you read it, so nothing was written; \
+     read it with task.get and check whether the change still makes sense";
+const NOT_FINISHED_YET: &str = "the user does not want to finish the task yet";
 
 /// A tool call that waits for a person.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -32,6 +42,56 @@ pub struct PendingApproval {
     /// Whether a hook that should have judged the call failed.
     #[serde(default)]
     pub hook_failed: bool,
+    /// A change of a task in words.
+    #[serde(skip)]
+    pub task: Option<TaskApproval>,
+}
+
+/// What a person decides about when an agent wants to change a task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskApproval {
+    pub shown: ApprovalDescription,
+    /// The smaller approval that can be given instead: only the criteria, the task stays open.
+    pub criteria_only: Option<CriteriaOnly>,
+    /// The call finishes the task.
+    pub finishes: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CriteriaOnly {
+    pub shown: ApprovalDescription,
+    input: Value,
+}
+
+impl TaskApproval {
+    /// Only reads. `None` when the call is no change of a task or cannot be described; the card
+    /// then shows its plain input.
+    pub(crate) fn describe(
+        tools: &TaskTools,
+        request: &PermissionRequest,
+        input: &Value,
+    ) -> Option<Self> {
+        let describe = |input: &Value| describe_approval(tools, request, input).ok().flatten();
+        let shown = describe(input)?;
+        let checks_any = |change: &ApprovalChange| matches!(change, ApprovalChange::Check(_));
+        let smaller = criteria_only(&request.tool, input)
+            .filter(|_| shown.changes.iter().any(checks_any))
+            .and_then(|input| {
+                Some(CriteriaOnly {
+                    shown: describe(&input)?,
+                    input,
+                })
+            });
+        Some(Self {
+            shown,
+            criteria_only: smaller,
+            finishes: finishes_a_task(request, input),
+        })
+    }
+}
+
+fn finishes_a_task(request: &PermissionRequest, input: &Value) -> bool {
+    request.tool == SET_PROGRESS && input.get("status").and_then(Value::as_str) == Some("done")
 }
 
 impl From<PermissionRequest> for PendingApproval {
@@ -41,6 +101,7 @@ impl From<PermissionRequest> for PendingApproval {
             input: None,
             changed_by_hook: false,
             hook_failed: false,
+            task: None,
         }
     }
 }
@@ -49,8 +110,8 @@ impl From<PermissionRequest> for PendingApproval {
 #[derive(Clone, Debug)]
 pub struct ApprovalAnswer {
     pub decision: PermissionDecision,
-    /// `PendingApproval::digest` of the approval as it was shown. An approval of anything else does
-    /// not count.
+    /// `PendingApproval::digest` of the approval as it was shown, or its `criteria_only_digest` to
+    /// approve only that much. An approval of anything else does not count.
     pub shown: Option<String>,
     /// Why the call was refused.
     pub reason: Option<String>,
@@ -62,21 +123,44 @@ impl PendingApproval {
         let Some(input) = &self.input else {
             return self.request.summary.clone();
         };
-        let mut text = describe_tool_input(input);
+        let mut text = match &self.task {
+            Some(task) => task.shown.to_text(),
+            None => describe_tool_input(input),
+        };
         if text.is_empty() {
             text.push_str("没有附加参数");
         }
-        if self.changed_by_hook {
-            text.insert_str(0, "内容已由钩子修改：\n");
-        }
-        if self.hook_failed {
-            text.insert_str(0, "权限钩子运行失败，没有参与判断。\n");
+        if let Some(note) = self.hook_note() {
+            text.insert_str(0, &format!("{note}\n"));
         }
         text
     }
 
+    /// What hooks had to do with the call, for the person who decides.
+    pub fn hook_note(&self) -> Option<String> {
+        let notes = [
+            self.hook_failed
+                .then_some("权限钩子运行失败，没有参与判断。"),
+            self.changed_by_hook.then_some("内容已由钩子修改："),
+        ];
+        let notes: Vec<_> = notes.into_iter().flatten().collect();
+        (!notes.is_empty()).then(|| notes.join("\n"))
+    }
+
     pub fn digest(&self) -> String {
         shown_digest(self.input.as_ref(), &self.description())
+    }
+
+    /// What an answer that approves only the criteria is bound to. `None` when that is not offered.
+    pub fn criteria_only_digest(&self) -> Option<String> {
+        let smaller = self.task.as_ref()?.criteria_only.as_ref()?;
+        let runs = serde_json::json!([self.digest(), smaller.input]);
+        Some(shown_digest(Some(&runs), &smaller.shown.to_text()))
+    }
+
+    /// Whether the card may offer to approve later calls of the tool as well.
+    pub fn grant_can_last(&self) -> bool {
+        grant_can_last(&self.request.tool)
     }
 
     pub fn decision(&self, decision: PermissionDecisionKind) -> PermissionDecision {
@@ -267,6 +351,11 @@ pub(crate) struct JudgedCall {
     /// Whether the `PreToolUse` hooks, which see the input the other hooks left, want a person.
     pub(crate) tool_hook_asks: bool,
     pub(crate) tool_hook_input: Option<Value>,
+    /// The part of the input that is left once a person chose to approve only the criteria.
+    criteria_only: Option<Value>,
+    pub(crate) task: Option<TaskApproval>,
+    /// Whether the call could only be shown as plain input because an earlier one may write first.
+    pub(crate) counts_on_another: bool,
     /// Messages of the `PreToolUse` hooks, handed to the model together with the result.
     pub(crate) notices: Vec<String>,
     /// Why the call must not run, whatever anyone answers.
@@ -287,6 +376,9 @@ impl JudgedCall {
             hook_input: None,
             tool_hook_asks: false,
             tool_hook_input: None,
+            criteria_only: None,
+            task: None,
+            counts_on_another: false,
             notices: Vec::new(),
             refusal: None,
             answer: None,
@@ -302,6 +394,12 @@ impl JudgedCall {
 
     /// The input that is judged, shown and executed.
     pub(crate) fn input(&self) -> &Value {
+        self.criteria_only
+            .as_ref()
+            .unwrap_or_else(|| self.input_after_hooks())
+    }
+
+    fn input_after_hooks(&self) -> &Value {
         self.tool_hook_input
             .as_ref()
             .or(self.hook_input.as_ref())
@@ -309,7 +407,19 @@ impl JudgedCall {
     }
 
     pub(crate) fn is_changed(&self) -> bool {
-        *self.input() != self.original
+        *self.input_after_hooks() != self.original
+    }
+
+    /// From here on the call can only check criteria, whoever approves it.
+    pub(crate) fn keep_only_criteria(&mut self) {
+        match criteria_only(&self.request.tool, self.input_after_hooks()) {
+            Some(input) => {
+                self.criteria_only = Some(input);
+                self.notices.push(CRITERIA_ONLY_NOTICE.into());
+            }
+            None => self.refusal = Some(NOT_FINISHED_YET.into()),
+        }
+        self.task = None;
     }
 
     /// The call as a person gets to see it.
@@ -319,6 +429,7 @@ impl JudgedCall {
             input: self.refusal.is_none().then(|| self.input().clone()),
             changed_by_hook: self.is_changed(),
             hook_failed: self.hook_failed,
+            task: self.task.clone(),
         }
     }
 
@@ -328,9 +439,14 @@ impl JudgedCall {
         if let Some(answer) = &self.answer
             && answer.kind != PermissionDecisionKind::Approved
         {
+            let not_yet = || {
+                (answer.kind == PermissionDecisionKind::Rejected
+                    && finishes_a_task(&self.request, self.input()))
+                .then(|| NOT_FINISHED_YET.to_owned())
+            };
             return Some((
                 answer.kind.clone(),
-                answer.reason.clone().map(Denial::ByPerson),
+                answer.reason.clone().or_else(not_yet).map(Denial::ByPerson),
             ));
         }
         let refused = |reason| {
@@ -400,6 +516,33 @@ impl JudgedCalls {
         Some(calls.remove(index))
     }
 
+    /// The input of a call that is about to run, by its call id.
+    pub(crate) fn input_of(&self, session_id: &str, turn_id: &str, call_id: &str) -> Option<Value> {
+        let calls = self.0.lock().ok()?;
+        let call = calls.iter().find(|call| {
+            let request = &call.request;
+            request.session_id == session_id
+                && request.turn_id == turn_id
+                && request.action_id == call_id
+        })?;
+        call.refusal.is_none().then(|| call.input().clone())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().is_ok_and(|calls| calls.is_empty())
+    }
+
+    /// Replaces a call that nobody answered in the meantime.
+    pub(crate) fn update(&self, call: JudgedCall) {
+        if let Ok(mut calls) = self.0.lock()
+            && let Some(known) = calls
+                .iter_mut()
+                .find(|known| known.request == call.request && known.answer.is_none())
+        {
+            *known = call;
+        }
+    }
+
     /// Keeps the first judgement of a call: a person may already have seen it.
     pub(crate) fn add(&self, call: JudgedCall) {
         if let Ok(mut calls) = self.0.lock()
@@ -417,11 +560,15 @@ impl JudgedCalls {
 
     /// Records what people answered and settles `requests`, all in one step: of two people who
     /// answer different calls at once, only the later one completes the batch.
+    ///
+    /// `keep_choice` stores that only the criteria of a call were approved. The approval does not
+    /// count without it: after a restart nothing else would keep the task from being finished.
     pub(crate) fn settle(
         &self,
         requests: &[PermissionRequest],
         answers_given: &[ApprovalAnswer],
         judge: impl Fn(&PermissionRequest, &Value) -> AutomaticDecision,
+        keep_choice: impl Fn(&PermissionRequest, &CriteriaOnly) -> bool,
     ) -> Vec<Option<Settled>> {
         let Ok(mut calls) = self.0.lock() else {
             return vec![None; requests.len()];
@@ -430,26 +577,56 @@ impl JudgedCalls {
             let answer = answers_given
                 .iter()
                 .find(|answer| is_answer(&answer.decision, &call.request));
-            if let Some(answer) = answer
-                && (answer.decision.decision != PermissionDecisionKind::Approved
-                    || answer
-                        .shown
-                        .as_ref()
-                        .is_none_or(|shown| *shown == call.pending().digest()))
+            let Some(answer) = answer else {
+                continue;
+            };
+            if answer.decision.decision == PermissionDecisionKind::Approved
+                && let Some(shown) = &answer.shown
             {
-                call.answer = Some(Answer {
-                    kind: answer.decision.decision.clone(),
-                    reason: answer.reason.clone(),
-                });
+                let pending = call.pending();
+                if *shown != pending.digest() {
+                    let smaller = pending
+                        .task
+                        .as_ref()
+                        .and_then(|task| task.criteria_only.as_ref())
+                        .filter(|_| pending.criteria_only_digest().as_ref() == Some(shown));
+                    if !smaller.is_some_and(|smaller| keep_choice(&call.request, smaller)) {
+                        continue;
+                    }
+                    call.keep_only_criteria();
+                }
             }
+            let is_outdated = |task: &TaskApproval| task.shown.is_outdated;
+            if call.task.as_ref().is_some_and(is_outdated)
+                && (answer.decision.decision == PermissionDecisionKind::Approved
+                    || answer.reason.is_none() && answer.shown == Some(call.pending().digest()))
+            {
+                // The card said that nothing would be written, so there was nothing to decide.
+                call.refusal = Some(OUTDATED_REFUSAL.into());
+                continue;
+            }
+            call.answer = Some(Answer {
+                kind: answer.decision.decision.clone(),
+                reason: answer.reason.clone(),
+            });
         }
+        let mut may_write_first = false;
         requests
             .iter()
             .map(|request| {
-                calls
-                    .iter()
-                    .find(|call| call.request == *request)?
-                    .settle(|input| judge(request, input))
+                let call = calls.iter_mut().find(|call| call.request == *request)?;
+                let is_approved = |answer: &Answer| answer.kind == PermissionDecisionKind::Approved;
+                if call.counts_on_another
+                    && !may_write_first
+                    && call.answer.as_ref().is_some_and(is_approved)
+                {
+                    // Nothing comes before it any more, so it can be shown in words now.
+                    call.answer = None;
+                }
+                let settled = call.settle(|input| judge(request, input));
+                may_write_first |= WRITE_TOOLS.contains(&request.tool.as_str())
+                    && !matches!(settled, Some((PermissionDecisionKind::Rejected, _)));
+                settled
             })
             .collect()
     }

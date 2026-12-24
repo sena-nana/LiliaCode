@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use lilia_plugin_coding::{git_diff_bounded, git_status, git_worktree_add, git_worktree_remove};
 use lilia_plugin_extensions::HookDecisionKind;
+use lilia_plugin_project::CONTEXT_PROVIDER_ID as TASK_CONTEXT_PROVIDER_ID;
 use lilia_plugin_terminal::TerminalExecutionTracker;
 use lilia_plugin_workspace::{WorkspaceResolver, WorkspaceSandbox};
 use mutsuki_agent_bundle::{AgentLoop, ModelGateway, SessionStore, ToolRegistry};
@@ -879,7 +880,6 @@ struct ChildLoopParams<'a> {
     parent_session_id: &'a str,
     parent_turn_id: Option<&'a str>,
     parent_call_id: Option<&'a str>,
-    defer_parent_persist: bool,
     role: &'a str,
     child_profile: &'a AgentRuntimeProfile,
     child_system_instructions: &'a [String],
@@ -1346,7 +1346,6 @@ impl SubagentManager {
                         parent_call_id.as_deref(),
                         &plan,
                         &prior_messages,
-                        true,
                         is_parallel,
                         spec,
                     )
@@ -1824,7 +1823,6 @@ impl SubagentManager {
             target,
             SubAgentRunStatus::Cancelled,
             "Cancelled by request",
-            false,
         );
         Ok(true)
     }
@@ -1949,7 +1947,6 @@ impl SubagentManager {
         parent_turn_id: Option<&str>,
         parent_call_id: Option<&str>,
         parent_permission_mode: AgentPermissionMode,
-        defer_parent_persist: bool,
         request: SubagentSpawnRequest,
     ) -> Result<SubagentExecutionResult, HarnessError> {
         let plan = self.plan_spawn(parent_session_id, parent_permission_mode, &request)?;
@@ -1973,7 +1970,6 @@ impl SubagentManager {
                             parent_call_id,
                             plan,
                             &[],
-                            defer_parent_persist,
                             true,
                             spec,
                         )
@@ -2030,7 +2026,6 @@ impl SubagentManager {
                     parent_call_id,
                     &plan,
                     &[],
-                    defer_parent_persist,
                     is_parallel,
                     spec,
                 )?);
@@ -2051,7 +2046,6 @@ impl SubagentManager {
         parent_call_id: Option<&str>,
         plan: &SpawnPlan,
         prior_messages: &[AgentMessage],
-        defer_parent_persist: bool,
         is_parallel: bool,
         spec: &SubagentTaskSpec,
     ) -> Result<SubagentRunOutcome, HarnessError> {
@@ -2128,9 +2122,11 @@ impl SubagentManager {
             parent_scope,
             &requested_scope,
         );
-        // Never allow child subagents to recursively spawn subagents.
+        // A subagent spawns no subagents, and the lists and tasks belong to its parent.
         effective_scope.allowed_tools.retain(|tool| {
-            !tool.starts_with("subagent.") && tool != crate::todo::TODO_WRITE_TOOL_NAME
+            !tool.starts_with("subagent.")
+                && !tool.starts_with("task.")
+                && tool != crate::todo::TODO_WRITE_TOOL_NAME
         });
 
         let child_profile = derive_child_profile(parent_profile, &subagent_id, &effective_scope);
@@ -2185,7 +2181,6 @@ impl SubagentManager {
             &subagent_id,
             SubAgentRunStatus::Queued,
             &format!("Queued {role} subagent"),
-            defer_parent_persist,
         );
 
         let workspace_summary = self
@@ -2336,7 +2331,6 @@ impl SubagentManager {
                 &subagent_id,
                 SubAgentRunStatus::Running,
                 &format!("Running {role} subagent"),
-                defer_parent_persist,
             );
         }
 
@@ -2399,7 +2393,6 @@ impl SubagentManager {
                             parent_turn_id,
                             parent_call_id,
                             &reason,
-                            defer_parent_persist,
                         );
                         return Err(HarnessError::Agent(reason));
                     }
@@ -2429,7 +2422,6 @@ impl SubagentManager {
                         parent_turn_id,
                         parent_call_id,
                         &reason,
-                        defer_parent_persist,
                     );
                     return Err(HarnessError::Agent(reason));
                 }
@@ -2463,7 +2455,6 @@ impl SubagentManager {
                         parent_turn_id,
                         parent_call_id,
                         &reason,
-                        defer_parent_persist,
                     );
                     return Err(HarnessError::Agent(reason));
                 }
@@ -2496,7 +2487,6 @@ impl SubagentManager {
             parent_session_id,
             parent_turn_id,
             parent_call_id,
-            defer_parent_persist,
             role: &role,
             child_profile: &child_profile,
             child_system_instructions: &child_system_instructions,
@@ -2579,7 +2569,6 @@ impl SubagentManager {
                 &subagent_id,
                 final_status.clone(),
                 &summary,
-                defer_parent_persist,
             );
         }
 
@@ -2603,7 +2592,6 @@ impl SubagentManager {
                         parent_turn_id,
                         parent_call_id,
                         &reason,
-                        defer_parent_persist,
                     );
                     return Err(HarnessError::Agent(reason));
                 }
@@ -2645,7 +2633,6 @@ impl SubagentManager {
                     parent_turn_id,
                     parent_call_id,
                     &reason,
-                    defer_parent_persist,
                 );
                 return Err(HarnessError::Agent(reason));
             }
@@ -2680,7 +2667,6 @@ impl SubagentManager {
         parent_turn_id: Option<&str>,
         parent_call_id: Option<&str>,
         reason: &str,
-        defer_parent_persist: bool,
     ) {
         if let Ok(mut guard) = self.entries.lock()
             && let Some(entry) = guard.get_mut(subagent_id)
@@ -2696,7 +2682,6 @@ impl SubagentManager {
             subagent_id,
             SubAgentRunStatus::Failed,
             reason,
-            defer_parent_persist,
         );
     }
 
@@ -2773,7 +2758,6 @@ impl SubagentManager {
             parent_session_id,
             parent_turn_id,
             parent_call_id,
-            defer_parent_persist,
             role,
             child_profile,
             child_system_instructions,
@@ -2880,7 +2864,6 @@ impl SubagentManager {
                     subagent_id,
                     SubAgentRunStatus::Running,
                     &step_label,
-                    defer_parent_persist,
                 );
             }
 
@@ -3516,7 +3499,6 @@ impl SubagentManager {
                 subagent_id,
                 SubAgentRunStatus::Running,
                 &step_progress,
-                defer_parent_persist,
             );
         }
 
@@ -3585,7 +3567,6 @@ impl SubagentManager {
         child_run_id: &str,
         status: SubAgentRunStatus,
         summary: &str,
-        defer_parent_persist: bool,
     ) {
         self.emit_live_update(parent_session_id, child_run_id);
         let pending = PendingParentStatus {
@@ -3607,7 +3588,7 @@ impl SubagentManager {
             .entry(parent_session_id.to_owned())
             .or_default()
             .push(pending);
-        if !defer_parent_persist && !statuses.running_turns.contains(parent_session_id) {
+        if !statuses.running_turns.contains(parent_session_id) {
             self.write_pending_statuses(&mut statuses, parent_session_id);
         }
     }
@@ -3737,7 +3718,6 @@ impl SubagentToolRunner {
                         None,
                         request.call_id.as_deref(),
                         request.permission_mode,
-                        true,
                         spawn_req,
                     )
                     .map_err(|err| AgentError::new("subagent.spawn_failed", err.to_string()))?;
@@ -4354,6 +4334,10 @@ fn derive_child_profile(
         plugin.tools.retain(|tool| allowed.contains(tool.as_str()));
     }
     child.plugins.retain(|plugin| !plugin.tools.is_empty());
+    child
+        .context
+        .provider_ids
+        .retain(|id| id != TASK_CONTEXT_PROVIDER_ID);
     child
 }
 

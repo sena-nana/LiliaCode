@@ -9,6 +9,7 @@ use lilia_contracts::{
     ProjectId,
 };
 use lilia_plugin_extensions::HookDecisionKind;
+use lilia_plugin_project::{WRITE_TOOLS, check_call};
 use lilia_storage::ProductRepository;
 use mutsuki_agent_contracts::{
     AGENT_MESSAGE_CONTEXT_INJECTIONS_META, AGENT_MESSAGE_CONTEXT_PLACEMENT_META, AgentContentPart,
@@ -22,6 +23,8 @@ use mutsuki_agent_contracts::{
 const DEFAULT_CODING_MAX_STEPS: u32 = 24;
 const MAX_TRANSIENT_TURN_RETRIES: usize = 2;
 const PERMISSION_REQUEST_LABEL: &str = "PermissionRequest";
+/// Marks the event that stores that only the criteria of a call were approved.
+const CRITERIA_ONLY_SOURCE: &str = "lilia.approval.criteria_only";
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -53,7 +56,8 @@ use crate::subagent::{
 };
 use crate::trajectory::LiliaTrajectoryView;
 use crate::waiting_approval::{
-    ApprovalAnswer, JudgedCall, PendingApproval, decision_for, is_answer, waiting_calls,
+    ApprovalAnswer, CriteriaOnly, JudgedCall, PendingApproval, TaskApproval, decision_for,
+    is_answer, waiting_calls,
 };
 
 /// Result of phase 1 of a two-phase regenerate or edit-and-resend turn.
@@ -1776,15 +1780,16 @@ impl<'a> LiliaConversationBridge<'a> {
     fn judge_waiting_calls(
         &self,
         conversation_id: &ConversationId,
-        session_id: &str,
+        session: &AgentSession,
         waiting: &[(PermissionRequest, Option<serde_json::Value>)],
     ) -> Vec<PermissionRequest> {
+        let session_id = session.session_id.as_str();
         let mut changed = Vec::new();
         for (request, input) in waiting {
             if self.engine.judged_calls().find(request).is_some() {
                 continue;
             }
-            let call = match input {
+            let mut call = match input {
                 Some(input) => {
                     self.judge_waiting_call(conversation_id, session_id, request, input.clone())
                 }
@@ -1804,9 +1809,83 @@ impl<'a> LiliaConversationBridge<'a> {
                     vec![format!("`{}` {shown}", request.tool)],
                 );
             }
+            if call.refusal.is_none() && chose_criteria_only(session, request) {
+                call.keep_only_criteria();
+            }
             self.engine.judged_calls().add(call);
         }
         changed
+    }
+
+    /// Puts the changes of tasks among `calls`, which are those of one answer in its order, into
+    /// words. Leaves out what is settled without a person. With `try_first`, a call that cannot
+    /// succeed is refused instead of asked about; that takes the write lock of the store.
+    fn describe_task_calls(
+        &self,
+        conversation_id: &ConversationId,
+        calls: &mut [JudgedCall],
+        try_first: bool,
+    ) {
+        let Some(tools) = self.engine.task_tools() else {
+            return;
+        };
+        // What such a call needs may only exist once the one before it ran.
+        let mut follows_another = false;
+        for call in calls {
+            let request = &call.request;
+            if call.refusal.is_some() || !WRITE_TOOLS.contains(&request.tool.as_str()) {
+                continue;
+            }
+            let judge = |input: &_| self.automatic_decision(conversation_id, request, input);
+            if let Some((kind, _)) = call.settle(judge) {
+                follows_another |= kind == PermissionDecisionKind::Approved;
+                continue;
+            }
+            if try_first
+                && !follows_another
+                && let Err(error) = check_call(tools, request, call.input())
+                && error.code != "task.unavailable"
+            {
+                call.refusal = Some(format!("the call cannot succeed: {}", error.message));
+                continue;
+            }
+            call.task = TaskApproval::describe(tools, request, call.input());
+            call.counts_on_another = follows_another && call.task.is_none();
+            follows_another = true;
+        }
+    }
+
+    fn store_criteria_only_choice(
+        &self,
+        request: &PermissionRequest,
+        approved: &CriteriaOnly,
+    ) -> bool {
+        let Ok(session) = self.engine.get_session(&request.session_id) else {
+            return false;
+        };
+        let event = AgentEventEnvelope {
+            session_id: request.session_id.clone(),
+            sequence: session.next_event_sequence.saturating_add(1),
+            meta: AgentEventMeta::new(
+                format!("approval:criteria-only:{}", Uuid::new_v4()),
+                "lilia.approval",
+            )
+            .with_turn(request.turn_id.clone()),
+            event: AgentEvent::ContextInjected {
+                turn_id: request.turn_id.clone(),
+                text: format!("只批准了完成条件：{}", approved.shown.to_text()),
+                provenance: ContextProvenance::new(
+                    CRITERIA_ONLY_SOURCE,
+                    "approval",
+                    &request.action_id,
+                    request.version.to_string(),
+                ),
+                placement: ContextInjectionPlacement::Trailing,
+            },
+        };
+        self.engine
+            .append_session_history(&request.session_id, Vec::new(), vec![event], false)
+            .is_ok()
     }
 
     fn judge_waiting_call(
@@ -1934,11 +2013,12 @@ impl<'a> LiliaConversationBridge<'a> {
             return Ok(result);
         }
         while result.status == AgentRunStatus::WaitingApproval {
-            let waiting = waiting_calls(&self.engine.get_session(session_id)?);
+            let session = self.engine.get_session(session_id)?;
+            let waiting = waiting_calls(&session);
             if waiting.is_empty() {
                 break;
             }
-            let changed = self.judge_waiting_calls(conversation_id, session_id, &waiting);
+            let changed = self.judge_waiting_calls(conversation_id, &session, &waiting);
             // Nobody has seen these inputs yet.
             answers.retain(|answer| {
                 answer.decision.decision != PermissionDecisionKind::Approved
@@ -1948,12 +2028,27 @@ impl<'a> LiliaConversationBridge<'a> {
             });
             let requests: Vec<PermissionRequest> =
                 waiting.into_iter().map(|(request, _)| request).collect();
+            let judged = self.engine.judged_calls();
+            let mut calls: Vec<JudgedCall> = requests
+                .iter()
+                .filter_map(|request| judged.find(request))
+                .collect();
+            self.describe_task_calls(conversation_id, &mut calls, true);
+            for call in calls {
+                judged.update(call);
+            }
+            let is_answered = !answers.is_empty();
             let settled = self.engine.judged_calls().settle(
                 &requests,
                 &std::mem::take(&mut answers),
                 |request, input| self.automatic_decision(conversation_id, request, input),
+                |request, approved| self.store_criteria_only_choice(request, approved),
             );
             if settled.iter().any(Option::is_none) {
+                if is_answered {
+                    // Another call may have counted on the one that was refused just now.
+                    continue;
+                }
                 result.pending_approvals = requests
                     .into_iter()
                     .zip(settled)
@@ -1996,25 +2091,44 @@ impl<'a> LiliaConversationBridge<'a> {
         if view.pending_approvals.is_empty() {
             return Ok(());
         }
-        let waiting = waiting_calls(&self.engine.get_session(&view.session_id)?);
+        let session = self.engine.get_session(&view.session_id)?;
+        let waiting = waiting_calls(&session);
         let mut open = Vec::new();
-        for pending in &mut view.pending_approvals {
+        let mut calls = Vec::new();
+        for pending in &view.pending_approvals {
             let request = &pending.request;
-            let Some(call) = self.engine.judged_calls().find(request) else {
-                pending.input = waiting
-                    .iter()
-                    .find(|(known, _)| known == request)
-                    .and_then(|(_, input)| input.clone());
-                open.push(
-                    self.engine.run_states().state(conversation_id)
-                        != ConversationRunState::Running,
-                );
+            if let Some(call) = self.engine.judged_calls().find(request) {
+                let settled =
+                    call.settle(|input| self.automatic_decision(conversation_id, request, input));
+                open.push(settled.is_none());
+                calls.push(call);
+                continue;
+            }
+            open.push(
+                self.engine.run_states().state(conversation_id) != ConversationRunState::Running,
+            );
+            let input = waiting
+                .iter()
+                .find(|(known, _)| known == request)
+                .and_then(|(_, input)| input.clone());
+            let Some(input) = input else {
                 continue;
             };
-            let settled =
-                call.settle(|input| self.automatic_decision(conversation_id, request, input));
-            open.push(settled.is_none());
-            *pending = call.pending();
+            let mut call = JudgedCall::new(request.clone(), input);
+            if chose_criteria_only(&session, request) {
+                call.keep_only_criteria();
+            }
+            calls.push(call);
+        }
+        self.describe_task_calls(conversation_id, &mut calls, false);
+        for call in calls {
+            if let Some(pending) = view
+                .pending_approvals
+                .iter_mut()
+                .find(|pending| pending.request == call.request)
+            {
+                *pending = call.pending();
+            }
         }
         let is_running =
             self.engine.run_states().state(conversation_id) == ConversationRunState::Running;
@@ -3774,6 +3888,18 @@ fn transient_retry_backoff(attempt: usize) -> Duration {
         0 => Duration::from_millis(500),
         _ => Duration::from_millis(1_500),
     }
+}
+
+/// Whether a person approved only the criteria of the call before. It was asked again because the
+/// program was restarted since then.
+fn chose_criteria_only(session: &AgentSession, request: &PermissionRequest) -> bool {
+    session.events.iter().any(|envelope| {
+        matches!(&envelope.event, AgentEvent::ContextInjected { turn_id, provenance, .. }
+            if provenance.provider_id == CRITERIA_ONLY_SOURCE
+                && *turn_id == request.turn_id
+                && provenance.source_id == request.action_id
+                && provenance.source_version == request.version.to_string())
+    })
 }
 
 fn last_user_prompt_from_session(session: &AgentSession) -> String {

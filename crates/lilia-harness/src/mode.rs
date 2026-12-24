@@ -29,6 +29,9 @@ use lilia_plugin_mcp::{
     PLUGIN_ID as MCP_PLUGIN_ID, TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES,
     TOOL_READ_RESOURCE,
 };
+use lilia_plugin_project::{
+    CONTEXT_PROVIDER_ID as TASK_CONTEXT_PROVIDER_ID, PLUGIN_ID as TASK_PLUGIN_ID,
+};
 use lilia_plugin_web::{PLUGIN_ID as WEB_PLUGIN_ID, WEB_FETCH_TOOL_NAME, WEB_SEARCH_TOOL_NAME};
 
 /// DeepSeek-Harness-aligned operational presets for LiliaCode.
@@ -137,9 +140,9 @@ pub struct LiliaModeCapabilities {
     pub default_permission_mode: AgentPermissionMode,
 }
 
-/// Schema version for [`LiliaProfileSpec`]; versions `< CURRENT_PROFILE_SCHEMA_VERSION`
-/// trigger one-time in-memory migration of split static/trailing context providers.
-pub const CURRENT_PROFILE_SCHEMA_VERSION: u32 = 2;
+/// Schema version for [`LiliaProfileSpec`]. Older ones get the context providers that came later,
+/// see [`migrate_context_providers`]: 2 split static from trailing ones, 3 added the project task.
+pub const CURRENT_PROFILE_SCHEMA_VERSION: u32 = 3;
 
 /// Serializable product profile specification compiled into a Mutsuki `AgentRuntimeProfile`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +185,7 @@ impl LiliaProfileSpec {
                 "lilia.context.workspace_tree".to_owned(),
                 SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.to_owned(),
                 "lilia.context.browser".to_owned(),
+                TASK_CONTEXT_PROVIDER_ID.to_owned(),
             ],
             LiliaMode::Code => vec![
                 "lilia.context.workspace".to_owned(),
@@ -191,6 +195,7 @@ impl LiliaProfileSpec {
                 SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.to_owned(),
                 "lilia.context.coding".to_owned(),
                 "lilia.context.browser".to_owned(),
+                TASK_CONTEXT_PROVIDER_ID.to_owned(),
             ],
             LiliaMode::Creator => vec![
                 "lilia.context.workspace".to_owned(),
@@ -201,6 +206,7 @@ impl LiliaProfileSpec {
                 SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.to_owned(),
                 "lilia.context.coding".to_owned(),
                 "lilia.context.browser".to_owned(),
+                TASK_CONTEXT_PROVIDER_ID.to_owned(),
             ],
         };
         Self {
@@ -280,11 +286,11 @@ impl LiliaProfileSpec {
         let cache_key_prefix = Some(format!("lilia:{}", self.mode.as_str()));
         let prefix_order =
             self.build_context_prefix_order_with_dynamic_tools(mcp_tools, user_plugin_tools);
-        let normalized_providers = if self.schema_version < CURRENT_PROFILE_SCHEMA_VERSION {
-            normalize_context_providers(&self.enabled_context_providers)
-        } else {
-            dedup_context_providers(&self.enabled_context_providers)
-        };
+        let normalized_providers = migrate_context_providers(
+            self.mode,
+            self.schema_version,
+            &self.enabled_context_providers,
+        );
 
         let mut builder = AgentRuntimeProfileBuilder::new(&profile_id)
             .mode(self.runtime_mode)
@@ -522,6 +528,17 @@ impl LiliaProfileSpec {
                 services: Vec::new(),
             });
             plugins.push(AgentProfilePlugin {
+                plugin_id: TASK_PLUGIN_ID.to_owned(),
+                generation: 1,
+                tools: sort_tool_ids(
+                    lilia_plugin_project::tool_descriptors()
+                        .into_iter()
+                        .map(|tool| tool.name)
+                        .collect(),
+                ),
+                services: Vec::new(),
+            });
+            plugins.push(AgentProfilePlugin {
                 plugin_id: "lilia.plugin.interaction".to_owned(),
                 generation: 1,
                 tools: sort_tool_ids(vec![
@@ -579,20 +596,32 @@ pub fn dedup_context_providers(providers: &[String]) -> Vec<String> {
     out
 }
 
-/// Normalizes legacy (`schema_version < CURRENT_PROFILE_SCHEMA_VERSION`) `enabled_context_providers`:
-/// deduplicates while preserving order and automatically pairs split static providers with their
-/// volatile `Trailing` counterparts (`lilia.context.workspace_tree`, `lilia.context.skills_active`).
-pub fn normalize_context_providers(providers: &[String]) -> Vec<String> {
+/// The context providers of a profile saved with `schema_version`, plus those that came later. What
+/// a user left out of a list that already had the choice stays out.
+pub fn migrate_context_providers(
+    mode: LiliaMode,
+    schema_version: u32,
+    providers: &[String],
+) -> Vec<String> {
     let mut out = dedup_context_providers(providers);
-    if out.iter().any(|p| p == "lilia.context.workspace")
-        && !out.iter().any(|p| p == "lilia.context.workspace_tree")
-    {
-        out.push("lilia.context.workspace_tree".to_owned());
+    let mut add = |with: Option<&str>, provider: &str| {
+        let has = |id: &str| out.iter().any(|known| known == id);
+        if with.is_none_or(has) && !has(provider) {
+            out.push(provider.to_owned());
+        }
+    };
+    if schema_version < 2 {
+        add(
+            Some("lilia.context.workspace"),
+            "lilia.context.workspace_tree",
+        );
+        add(
+            Some(SKILLS_CONTEXT_PROVIDER_ID),
+            SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
+        );
     }
-    if out.iter().any(|p| p == SKILLS_CONTEXT_PROVIDER_ID)
-        && !out.iter().any(|p| p == SKILLS_ACTIVE_CONTEXT_PROVIDER_ID)
-    {
-        out.push(SKILLS_ACTIVE_CONTEXT_PROVIDER_ID.to_owned());
+    if schema_version < 3 && mode != LiliaMode::Minimal && !providers.is_empty() {
+        add(None, TASK_CONTEXT_PROVIDER_ID);
     }
     out
 }

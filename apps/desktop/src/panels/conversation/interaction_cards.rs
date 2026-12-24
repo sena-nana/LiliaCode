@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
+use lilia_harness::{ApprovalChange, ApprovalDescription};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, dynamic, status_badge, text_input, when, widget,
+    AnyView, IntoView, Store, StoreList, StorePath, dynamic, status_badge, text_input, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, Checkbox, Chip, ControlSize, FormField, IconGlyph,
@@ -10,15 +11,15 @@ use nana_ui::runtime::{
     ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone, Text, TextChanged, TextInput,
     TextSubmitted, ToggleChanged, WhiteSpaceSpec,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole, space};
+use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
 use nana_ui::{ButtonKind, CardKind};
 
 use crate::messages::{ConversationMsg, DesktopMessage};
 use crate::panels::{horizontal_scroll_strip, truncating_text};
 use crate::store::{
-    ApprovalRowStoreFields, AskUserCardRowStoreFields, AskUserOptionRowStoreFields,
+    ApprovalRow, ApprovalRowStoreFields, AskUserCardRowStoreFields, AskUserOptionRowStoreFields,
     AskUserQuestionRowStoreFields, ConversationStoreStoreFields, InteractionsStoreStoreFields,
-    PlanReviewCardRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    PlanReviewCardRowStoreFields, TaskCard, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -29,41 +30,54 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
     when(
         move || !conv.interactions().approvals().is_empty(),
         move || {
-            let header = widget(
-                Stack::bar(0.0)
-                    .gap_step(SpacingStep::Xs)
-                    .align(AlignSpec::Center)
-                    .min_width(LengthSpec::Px(0.0)),
-            )
-            .children((
-                widget(
-                    Text::new("待确认操作")
-                        .role(TypeRole::Hint)
-                        .weight(TextWeight::Semibold)
-                        .color(SemanticColorRole::Warning)
-                        .nowrap(true),
-                )
-                .flex_shrink(0.0),
-                widget(Stack::spacer()),
-                when(
-                    move || conv.interactions().approvals().len() > 1,
-                    move || {
-                        bind_target(
-                            widget(
-                                Button::new("全部批准")
-                                    .kind(ButtonKind::Primary)
-                                    .size(ControlSize::Small),
-                            )
-                            .on_cx(|_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    ConversationMsg::ApproveAllPending,
-                                ));
-                            }),
-                            target_ids::APPROVAL_APPROVE_ALL,
+            let is_one_task = move || matches!(&conv.interactions().approvals().get()[..], [row] if row.task.is_some());
+            let header = when(
+                move || !is_one_task(),
+                move || {
+                    widget(
+                        Stack::bar(0.0)
+                            .gap_step(SpacingStep::Xs)
+                            .align(AlignSpec::Center)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children((
+                        widget(
+                            Text::new("待确认操作")
+                                .role(TypeRole::Hint)
+                                .weight(TextWeight::Semibold)
+                                .color(SemanticColorRole::Warning)
+                                .nowrap(true),
                         )
-                    },
-                ),
-            ));
+                        .flex_shrink(0.0),
+                        widget(Stack::spacer()),
+                        when(
+                            move || {
+                                let rows = conv.interactions().approvals().get();
+                                let counted =
+                                    rows.iter().filter(|row| row.counts_for_approve_all());
+                                counted.count() > 1
+                            },
+                            move || {
+                                bind_target(
+                                    widget(
+                                        Button::new("全部批准")
+                                            .kind(ButtonKind::Primary)
+                                            .size(ControlSize::Small),
+                                    )
+                                    .on_cx(
+                                        |_, _: &Activate, cx| {
+                                            cx.dispatch_program_all(DesktopMessage::from(
+                                                ConversationMsg::ApproveAllPending,
+                                            ));
+                                        },
+                                    ),
+                                    target_ids::APPROVAL_APPROVE_ALL,
+                                )
+                            },
+                        ),
+                    ))
+                },
+            );
 
             widget(
                 Stack::column(0.0)
@@ -74,10 +88,14 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                 header,
                 conv.interactions()
                     .approvals()
-                    .keyed(|item| item.action_id.clone())
+                    .keyed(|item| item.card_key())
                     .each(move |item| {
+                        if let Some(task) = item.task().get_untracked() {
+                            return task_card(&item.get_untracked(), task).into_any();
+                        }
                         let action_id = item.action_id().get_untracked();
                         let initial_tool = item.tool().get_untracked();
+                        let can_last = lilia_harness::grant_can_last(&initial_tool);
 
                         let prompt_view = widget(
                             Stack::bar(0.0)
@@ -279,8 +297,8 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                         )
                         .children((
                             deny_btn,
-                            allow_session_btn,
-                            allow_durable_btn,
+                            can_last.then_some(allow_session_btn),
+                            can_last.then_some(allow_durable_btn),
                             approve_btn,
                         ));
 
@@ -300,6 +318,7 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
                             card.actions.push(id);
                             card
                         })
+                        .into_any()
                     })
                     .container(widget(
                         Stack::column(0.0)
@@ -309,6 +328,159 @@ pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoV
             ))
         },
     )
+}
+
+fn action_button(
+    label: &'static str,
+    kind: ButtonKind,
+    target: String,
+    message: impl Fn() -> ConversationMsg + Send + 'static,
+) -> AnyView {
+    bind_target(
+        widget(Button::new(label).kind(kind).size(ControlSize::Small)).on_cx(
+            move |_, _: &Activate, cx| cx.dispatch_program_all(DesktopMessage::from(message())),
+        ),
+        target,
+    )
+    .into_any()
+}
+
+/// An agent wants to change a task. The row is built anew when any of it changes.
+fn task_card(row: &ApprovalRow, task: TaskCard) -> impl IntoView {
+    let line = |text: &str| {
+        let mut line = Text::new(text).role(TypeRole::Body);
+        let layout = line.style.layout_mut();
+        layout.width = Some(LengthSpec::Fill);
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        layout.white_space = WhiteSpaceSpec::PreWrap;
+        line
+    };
+    let muted = |text: &str| line(text).color(SemanticColorRole::Muted);
+    let ApprovalDescription {
+        title,
+        note,
+        changes,
+        is_outdated,
+    } = task.shown;
+    let changes: Vec<_> = changes
+        .iter()
+        .map(|change| match change {
+            ApprovalChange::Check(text) => widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Sm)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
+                widget(
+                    IconGlyph::new(tabler::CHECK)
+                        .size_role(TypeRole::Body)
+                        .role(SemanticColorRole::Success)
+                        .decorative(),
+                )
+                .flex_shrink(0.0),
+                widget(line(text)).flex_shrink(1.0),
+            ))
+            .into_any(),
+            change => widget(line(&change.to_text())).into_any(),
+        })
+        .collect();
+    let has_changes = !changes.is_empty();
+
+    let answer = |approved: bool, shown: String| {
+        let row = row.clone();
+        move || ConversationMsg::AnswerTaskApproval {
+            session_id: row.session_id.clone(),
+            turn_id: row.turn_id.clone(),
+            action_id: row.action_id.clone(),
+            version: row.version,
+            approved,
+            shown: shown.clone(),
+        }
+    };
+    let (decline, approve) = if is_outdated {
+        ("知道了", None)
+    } else if task.finishes {
+        ("暂不完成", Some("完成任务"))
+    } else {
+        ("拒绝", Some("批准"))
+    };
+    let mut actions = vec![action_button(
+        decline,
+        ButtonKind::Ghost,
+        target_ids::approval_deny_target_id(&row.action_id),
+        answer(false, row.shown_digest()),
+    )];
+    if let Some(shown) = task.criteria_only.filter(|_| !is_outdated) {
+        actions.push(action_button(
+            "只勾选条件",
+            ButtonKind::Subtle,
+            target_ids::approval_criteria_only_target_id(&row.action_id),
+            answer(true, shown),
+        ));
+    }
+    if let Some(approve) = approve {
+        actions.push(action_button(
+            approve,
+            ButtonKind::Primary,
+            target_ids::approval_approve_target_id(&row.action_id),
+            answer(true, row.shown_digest()),
+        ));
+    }
+
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Md)
+            .padding(space::LG)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0))
+            .surface(SemanticColorRole::Surface)
+            .border(SemanticColorRole::Border, HAIRLINE)
+            .radius(RadiusTier::Lg),
+    )
+    .children((
+        widget(
+            Stack::column(0.0)
+                .gap_step(SpacingStep::Xs)
+                .width(LengthSpec::Fill)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children((
+            task.hook_note
+                .map(|note| widget(line(&note).color(SemanticColorRole::Warning))),
+            widget(line(&title).weight(TextWeight::Semibold)),
+            note.map(|note| widget(muted(&note))),
+        )),
+        has_changes.then(|| {
+            widget(
+                ScrollView::new(ScrollAxes::Vertical)
+                    .label("修改内容")
+                    .with_layout(|layout| {
+                        layout.width = Some(LengthSpec::Fill);
+                        layout.min_width = Some(LengthSpec::Px(0.0));
+                        layout.min_height = Some(LengthSpec::Px(0.0));
+                        layout.max_height = Some(LengthSpec::Px(space::XXXL * 14.0));
+                        layout.allow_shrink = true;
+                    }),
+            )
+            .children(
+                widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .width(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children(changes),
+            )
+        }),
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingStep::Xs)
+                .align(AlignSpec::Center)
+                .justify(JustifySpec::End)
+                .min_width(LengthSpec::Px(0.0)),
+        )
+        .children(actions),
+    ))
 }
 
 pub(super) fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl IntoView {
