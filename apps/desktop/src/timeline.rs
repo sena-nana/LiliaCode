@@ -279,6 +279,19 @@ pub fn timeline_entries_from_projection_events(
     fold_consecutive_steps(raw_entries, expanded_ids)
 }
 
+/// The last row before the user's next message. Rows of steps do not all name their turn.
+pub fn end_of_turn<'a>(
+    entries: &'a [TimelineEntryRow],
+    turn_id: &str,
+) -> Option<&'a TimelineEntryRow> {
+    let last = entries
+        .iter()
+        .rposition(|entry| entry.turn_id.as_deref() == Some(turn_id))?;
+    let mut rest = entries[last + 1..].iter();
+    let next = rest.position(|entry| entry.role == TimelineRole::User);
+    entries.get(next.map_or(entries.len(), |next| last + 1 + next) - 1)
+}
+
 pub fn attach_checkpoints_to_timeline(
     entries: &mut [TimelineEntryRow],
     checkpoints: &[(String, usize)],

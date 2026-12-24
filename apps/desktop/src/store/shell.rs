@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use lilia_harness::{
-    ConversationId, ConversationRunState, ConversationRunStates, PairedDeviceSummary,
-    ProductConversation, Project, RemoteControlStatus, WorkspaceRef,
+    ConversationId, ConversationRunState, ConversationRunStates, FoundMessages,
+    PairedDeviceSummary, ProductConversation, Project, RemoteControlStatus, WorkspaceRef,
 };
+use lilia_product::{same_label, sort_labels};
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
 use nana_ui::runtime::{DockAxis, DockNode};
 use nana_ui::settings::AppearanceSettings;
@@ -363,6 +365,8 @@ pub struct ConversationRow {
     pub title: String,
     pub run_state: ConversationRunState,
     pub updated_at_ms: i64,
+    pub labels: Vec<String>,
+    pub forked_from: Option<String>,
 }
 
 impl ConversationRow {
@@ -376,8 +380,47 @@ impl ConversationRow {
             title: conversation.title.clone(),
             run_state: run_states.state(&conversation.id),
             updated_at_ms: conversation.updated_at.max(conversation.created_at),
+            labels: conversation.labels.clone(),
+            forked_from: conversation
+                .forked_from
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
         }
     }
+}
+
+/// What a window is to show once it is loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionLoad {
+    pub project_id: Option<String>,
+    pub conversation_id: Option<String>,
+    /// Stays if it is in the project.
+    pub current_conversation_id: Option<String>,
+}
+
+/// The messages that contain what the sidebar searches for, by conversation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageHits {
+    pub query: String,
+    pub found: BTreeMap<String, FoundMessages>,
+}
+
+/// The labels of these conversations, each once and in alphabetical order.
+pub fn labels_of<'a>(rows: impl IntoIterator<Item = &'a ConversationRow>) -> Vec<String> {
+    let in_use: BTreeSet<&String> = rows.into_iter().flat_map(|row| &row.labels).collect();
+    let mut labels: Vec<String> = in_use.into_iter().cloned().collect();
+    sort_labels(&mut labels);
+    labels.dedup_by(|one, other| same_label(one, other));
+    labels
+}
+
+/// Whether the sidebar lists only what the search or the chosen labels leave.
+pub fn sidebar_is_filtered(store: Store<WorkbenchStore>) -> bool {
+    let shell = store.shell();
+    shell
+        .sidebar_search()
+        .with(|query| !query.trim().is_empty())
+        || shell.sidebar_tags().with(|tags| !tags.is_empty())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -443,6 +486,8 @@ pub struct ShellStore {
     pub selection_request: u64,
     /// The selection whose conversation the window shows. An older one than requested while it loads.
     pub selection_shown: u64,
+    /// The selection that loads now.
+    pub loading_selection: Option<SelectionLoad>,
     /// The active conversation when it works in its own worktree, otherwise empty.
     pub worktree_conversation_id: String,
     /// Every conversation that has a worktree of its own.
@@ -473,7 +518,9 @@ pub struct ShellStore {
     pub theme_preference: String,
     pub pinned_project_ids: Vec<String>,
     pub archived_project_ids: Vec<String>,
-    pub sidebar_message_matches: BTreeMap<String, String>,
+    pub sidebar_message_matches: Arc<MessageHits>,
+    /// Only conversations that have all of them are listed.
+    pub sidebar_tags: Vec<String>,
     pub interrupted_conversations: Vec<InterruptedConversationRow>,
     pub global_pending_interactions: Vec<GlobalPendingInteractionRow>,
     pub sidebar_menu_kind: SidebarMenuKind,
@@ -515,6 +562,7 @@ impl ShellStore {
             active_conversation_id: String::new(),
             selection_request: 0,
             selection_shown: 0,
+            loading_selection: None,
             worktree_conversation_id: String::new(),
             worktree_conversation_ids: BTreeSet::new(),
             projects: Vec::new(),
@@ -542,7 +590,8 @@ impl ShellStore {
             theme_preference: String::from("dark"),
             pinned_project_ids: Vec::new(),
             archived_project_ids: Vec::new(),
-            sidebar_message_matches: BTreeMap::new(),
+            sidebar_message_matches: Arc::default(),
+            sidebar_tags: Vec::new(),
             interrupted_conversations: Vec::new(),
             global_pending_interactions: Vec::new(),
             sidebar_menu_kind: SidebarMenuKind::None,

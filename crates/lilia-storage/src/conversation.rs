@@ -479,7 +479,26 @@ fn exists_on(conn: &Connection, id: &ConversationId) -> ProductResult<bool> {
     .map_err(db_err)
 }
 
-fn load_on(conn: &Connection, id: &ConversationId) -> ProductResult<ProductConversation> {
+/// Every label a conversation has, each spelling once and in no particular order.
+pub(crate) fn labels_in_use_on(conn: &Connection) -> ProductResult<Vec<String>> {
+    conn.prepare(
+        "SELECT DISTINCT label.value
+         FROM conversations,
+              json_each(CASE WHEN json_valid(labels_json) THEN labels_json ELSE '[]' END) AS label
+         WHERE label.type = 'text'",
+    )
+    .and_then(|mut statement| {
+        statement
+            .query_map([], |row| row.get(0))
+            .and_then(Iterator::collect)
+    })
+    .map_err(db_err)
+}
+
+pub(crate) fn load_on(
+    conn: &Connection,
+    id: &ConversationId,
+) -> ProductResult<ProductConversation> {
     conn.query_row(
         &format!("SELECT {COLUMNS} FROM conversations WHERE id = ?1"),
         params![id.as_str()],

@@ -3,7 +3,8 @@ use super::*;
 use crate::messages::ProjectPageMsg;
 use crate::panels::{attention_mark, truncating_text};
 use crate::store::{
-    AttentionRow, ConversationAttention, ReadyTaskRow, ready_task_rows, waiting_conversation_rows,
+    AttentionRow, ConversationAttention, ReadyTaskRow, ready_task_rows, sidebar_is_filtered,
+    waiting_conversation_rows,
 };
 
 const READY_ROW_HEIGHT_PX: f32 = 42.0;
@@ -11,12 +12,11 @@ const READY_ROW_HEIGHT_PX: f32 = 42.0;
 /// Sessions and tasks across all projects that wait for the user; running and unread ones are only marked in
 /// the tree below. Hidden while there are none, and while a search narrows the tree.
 pub(super) fn build_activity_section(store: Store<WorkbenchStore>) -> impl IntoView {
-    let shell = store.shell();
     let rows = computed(move || waiting_conversation_rows(store));
     let tasks = computed(move || ready_task_rows(store));
     let count = move || rows.with(Vec::len) + tasks.with(Vec::len);
     when(
-        move || shell.sidebar_search().get().trim().is_empty() && count() > 0,
+        move || !sidebar_is_filtered(store) && count() > 0,
         move || {
             bind_target(
                 widget(

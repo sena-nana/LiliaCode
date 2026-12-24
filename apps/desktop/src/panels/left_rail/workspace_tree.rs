@@ -2,57 +2,99 @@ use super::activity::build_activity_section;
 use super::conversation_row::build_conversation_row;
 use super::*;
 
+use std::collections::{HashMap, HashSet};
+
+use lilia_product::same_label;
+use nana_ui::runtime::view::{Computed, untrack};
+
 use crate::messages::{DesktopMessage, ProjectPageMsg};
-use crate::store::{ConversationAttention, ProjectPageStoreStoreFields, conversation_attention};
+use crate::store::{
+    ConversationAttention, ProjectPageStoreStoreFields, conversation_attention, sidebar_is_filtered,
+};
 
 /// Sessions a project lists before the rest folds behind "展开其余".
 const PROJECT_SESSION_LIMIT: usize = 6;
+/// The same for a search or chosen labels, and how many come then.
+const FOUND_SESSION_LIMIT: usize = 20;
+const MORE_FOUND_SESSIONS: usize = 50;
+
+/// What the sidebar lists of the projects and their conversations, sorted.
+#[derive(Clone, Default, PartialEq)]
+struct Listed {
+    projects: Vec<ProjectRow>,
+    conversations: HashMap<String, Arc<Vec<ConversationRow>>>,
+}
+
+fn listed(store: Store<WorkbenchStore>) -> Listed {
+    let shell = store.shell();
+    let query = shell.sidebar_search().get();
+    let tags = shell.sidebar_tags().get();
+    let hits = shell.sidebar_message_matches().get();
+    let is_filtered = !query.trim().is_empty() || !tags.is_empty();
+    let archived: HashSet<String> = shell
+        .archived_conversation_ids()
+        .get()
+        .into_iter()
+        .collect();
+    let archived_projects = shell.archived_project_ids().get();
+    let mut projects = shell.projects().get();
+    projects.retain(|project| !archived_projects.contains(&project.id));
+    let named: HashSet<&str> = projects
+        .iter()
+        .filter(|project| matches_search(&project.name, &query))
+        .map(|project| project.id.as_str())
+        .collect();
+    let mut conversations: HashMap<String, Vec<ConversationRow>> = HashMap::new();
+    shell.conversations().with(|rows| {
+        for row in rows {
+            let has_tags = || {
+                let has = |tag: &String| row.labels.iter().any(|label| same_label(label, tag));
+                tags.iter().all(has)
+            };
+            let is_found = || {
+                named.contains(row.project_id.as_str())
+                    || matches_search(&row.title, &query)
+                    || hits.found.contains_key(&row.id)
+            };
+            if !archived.contains(&row.id) && has_tags() && is_found() {
+                let listed = conversations.entry(row.project_id.clone()).or_default();
+                listed.push(row.clone());
+            }
+        }
+    });
+    let pinned = shell.pinned_conversation_ids().get();
+    let sort_mode = shell.conversation_sort_mode().get();
+    for rows in conversations.values_mut() {
+        sort_sidebar_conversations(rows, &pinned, &sort_mode);
+    }
+    // Its name is not enough where tags are asked for.
+    let named: HashSet<String> = named.into_iter().map(str::to_owned).collect();
+    projects.retain(|project| {
+        !is_filtered
+            || conversations.contains_key(&project.id)
+            || (tags.is_empty() && named.contains(&project.id))
+    });
+    let pinned_projects = shell.pinned_project_ids().get();
+    projects.sort_by_key(|project| !pinned_projects.contains(&project.id));
+    let conversations = conversations
+        .into_iter()
+        .map(|(project, rows)| (project, Arc::new(rows)))
+        .collect();
+    Listed {
+        projects,
+        conversations,
+    }
+}
 
 pub(super) fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoView {
-    let shell = store.shell();
-    let filtered_projects = computed(move || {
-        let query = shell.sidebar_search().get();
-        let conversations = shell.conversations().get();
-        let archived_conversation_ids = shell.archived_conversation_ids().get();
-        let pinned_project_ids = shell.pinned_project_ids().get();
-        let archived_project_ids = shell.archived_project_ids().get();
-        let msg_matches = shell.sidebar_message_matches().get();
-        let mut rows: Vec<ProjectRow> = shell
-            .projects()
-            .get()
-            .into_iter()
-            .filter(|project| !archived_project_ids.iter().any(|id| id == &project.id))
-            .filter(|project| {
-                matches_search(&project.name, &query)
-                    || conversations.iter().any(|conversation| {
-                        conversation.project_id == project.id
-                            && !archived_conversation_ids
-                                .iter()
-                                .any(|id| id == &conversation.id)
-                            && (matches_search(&conversation.title, &query)
-                                || (!query.trim().is_empty()
-                                    && msg_matches.contains_key(&conversation.id)))
-                    })
-            })
-            .collect();
-        rows.sort_by_key(|project| {
-            if pinned_project_ids.iter().any(|id| id == &project.id) {
-                0usize
-            } else {
-                1usize
-            }
-        });
-        rows
-    });
+    let listed = computed(move || listed(store));
+    let projects = computed(move || listed.with(|listed| listed.projects.clone()));
 
     let projects_section = when(
-        move || {
-            let query = shell.sidebar_search().get();
-            query.trim().is_empty() || !filtered_projects.get().is_empty()
-        },
+        move || !sidebar_is_filtered(store) || projects.with(|projects| !projects.is_empty()),
         move || {
             let empty_hint = when(
-                move || filtered_projects.get().is_empty(),
+                move || projects.with(Vec::is_empty),
                 move || {
                     widget(
                         Stack::row(0.0)
@@ -69,13 +111,7 @@ pub(super) fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoVie
                         )
                         .flex_shrink(1.0)
                         .min_width(LengthSpec::Px(0.0))
-                        .value(move || {
-                            if shell.sidebar_search().get().trim().is_empty() {
-                                String::from("打开项目或新建对话以开始")
-                            } else {
-                                String::from("未找到匹配的项目")
-                            }
-                        }),
+                        .value(String::from("打开项目或新建对话以开始")),
                     )
                 },
             );
@@ -88,9 +124,9 @@ pub(super) fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoVie
             )
             .children((
                 each(
-                    filtered_projects,
+                    projects,
                     |project| project.id.clone(),
-                    move |project| build_project_branch(store, project),
+                    move |project| build_project_branch(store, listed, project),
                 ),
                 empty_hint,
             ))
@@ -98,17 +134,26 @@ pub(super) fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoVie
     );
 
     let search_empty = when(
+        move || sidebar_is_filtered(store) && projects.with(Vec::is_empty),
         move || {
-            let query = shell.sidebar_search().get();
-            if query.trim().is_empty() {
-                return false;
-            }
-            filtered_projects.get().is_empty()
-        },
-        || {
-            empty_state("未找到匹配会话")
-                .message(Some(Arc::from("试试其他关键词或清空搜索")))
-                .compact(true)
+            dynamic(
+                move || {
+                    let shell = store.shell();
+                    let query = shell.sidebar_search().get();
+                    shell
+                        .sidebar_message_matches()
+                        .with(|hits| hits.query == query.trim())
+                },
+                |is_answered| {
+                    if *is_answered {
+                        empty_state("未找到匹配会话")
+                            .message(Some(Arc::from("试试其他关键词或标签")))
+                            .compact(true)
+                    } else {
+                        empty_state("正在搜索…").compact(true)
+                    }
+                },
+            )
         },
     );
 
@@ -124,7 +169,11 @@ pub(super) fn build_workspace_body(store: Store<WorkbenchStore>) -> impl IntoVie
     ))
 }
 
-fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> impl IntoView {
+fn build_project_branch(
+    store: Store<WorkbenchStore>,
+    listed: Computed<Listed>,
+    project: ProjectRow,
+) -> impl IntoView {
     let shell = store.shell();
     let select_id = project.id.clone();
     let active_check_id = project.id.clone();
@@ -247,82 +296,75 @@ fn build_project_branch(store: Store<WorkbenchStore>, project: ProjectRow) -> im
     );
 
     let show_all = signal(false);
+    let found_limit = signal(FOUND_SESSION_LIMIT);
+    let _start_over = watch_effect(move || {
+        shell.sidebar_search().with(|_| ());
+        shell.sidebar_tags().with(|_| ());
+        found_limit.set_if_changed(FOUND_SESSION_LIMIT);
+    });
     let show_more_target = target_ids::project_show_more_target_id(&conversations_project_id);
     let matching_conversations = computed(move || {
-        let query = shell.sidebar_search().get();
-        let pinned_ids = shell.pinned_conversation_ids().get();
-        let archived_ids = shell.archived_conversation_ids().get();
-        let sort_mode = shell.conversation_sort_mode().get();
-        let msg_matches = shell.sidebar_message_matches().get();
-        let project_matches = matches_search(&project_item.name().get(), &query);
-        let mut rows: Vec<ConversationRow> = shell
-            .conversations()
-            .get()
-            .into_iter()
-            .filter(|conversation| {
-                conversation.project_id == conversations_project_id
-                    && !archived_ids.iter().any(|id| id == &conversation.id)
-                    && (project_matches
-                        || matches_search(&conversation.title, &query)
-                        || (!query.trim().is_empty() && msg_matches.contains_key(&conversation.id)))
-            })
-            .collect();
-        sort_sidebar_conversations(&mut rows, &pinned_ids, &sort_mode);
-        rows
+        listed.with(|listed| {
+            let rows = listed.conversations.get(&conversations_project_id);
+            rows.cloned().unwrap_or_default()
+        })
     });
-    // Folding never hides the open session, a pinned one, or one that needs attention, and a
-    // search always shows every match.
+    // Folding never hides the open session, a pinned one, or one that needs attention.
     let child_conversations = computed(move || {
-        let mut rows = matching_conversations.get();
-        if !shell.sidebar_search().get().trim().is_empty() {
-            return rows;
+        let rows = matching_conversations.get();
+        if sidebar_is_filtered(store) {
+            return rows.iter().take(found_limit.get()).cloned().collect();
         }
         if show_all.get() || rows.len() <= PROJECT_SESSION_LIMIT {
-            return rows;
+            return rows.to_vec();
         }
         let active = shell.active_conversation_id().get();
         let pinned = shell.pinned_conversation_ids().get();
-        let mut index = 0;
-        rows.retain(|conversation| {
-            index += 1;
-            index <= PROJECT_SESSION_LIMIT
-                || conversation.id == active
-                || pinned.contains(&conversation.id)
-                || conversation_attention(store, &conversation.id, conversation.run_state)
+        let is_shown = |(at, row): &(usize, &ConversationRow)| {
+            *at < PROJECT_SESSION_LIMIT
+                || row.id == active
+                || pinned.contains(&row.id)
+                || conversation_attention(store, &row.id, row.run_state)
                     <= ConversationAttention::Unread
-        });
-        rows
+        };
+        let rows = rows.iter().enumerate().filter(is_shown);
+        rows.map(|(_, row)| row.clone()).collect::<Vec<_>>()
+    });
+    let hidden = computed(move || {
+        let all = matching_conversations.with(|rows| rows.len());
+        all - child_conversations.with(Vec::len).min(all)
     });
     let show_more = when(
         move || {
-            shell.sidebar_search().get().trim().is_empty()
-                && matching_conversations.get().len() > PROJECT_SESSION_LIMIT
-                && (show_all.get()
-                    || child_conversations.get().len() < matching_conversations.get().len())
+            hidden.get() > 0
+                || (show_all.get()
+                    && !sidebar_is_filtered(store)
+                    && matching_conversations.with(|rows| rows.len()) > PROJECT_SESSION_LIMIT)
         },
         move || {
             bind_target(
                 widget(SidebarRow::new("").depth(1))
                     .bind(move |row| {
-                        row.label = if show_all.get() {
-                            Arc::from("收起")
-                        } else {
-                            let hidden = matching_conversations
-                                .get()
-                                .len()
-                                .saturating_sub(child_conversations.get().len());
-                            Arc::from(format!("展开其余 {hidden} 个会话"))
+                        row.label = match hidden.get() {
+                            0 => Arc::from("收起"),
+                            hidden => Arc::from(format!("展开其余 {hidden} 个会话")),
                         };
                         row.style.foreground = Some(SemanticColorRole::Muted);
                     })
-                    .on(move |_: &Activate| show_all.set(!show_all.get_untracked())),
+                    .on(move |_: &Activate| {
+                        if untrack(|| sidebar_is_filtered(store)) {
+                            found_limit.update(|limit| *limit += MORE_FOUND_SESSIONS);
+                        } else {
+                            show_all.set(!show_all.get_untracked());
+                        }
+                    }),
                 show_more_target.clone(),
             )
         },
     );
 
     let tasks_row = when(
-        move || shell.sidebar_search().get().trim().is_empty(),
+        move || !sidebar_is_filtered(store),
         move || build_tasks_row(store, &tasks_project_id),
     );
 

@@ -22,6 +22,32 @@ pub(super) const VIEWPORT: Size = Size {
     height: 800,
 };
 
+/// The application without a window yet, with one project.
+pub(super) fn open_app(
+    home: &Path,
+    workspace: &Path,
+    adapter: &Arc<ScriptedAdapter>,
+    edit: impl FnOnce(&mut LiliaHarnessOptions),
+) -> LiliaDesktopApp {
+    let mut options = LiliaHarnessOptions {
+        workspace_root: Some(workspace.to_path_buf()),
+        providers: vec![adapter.config("scripted", "scripted-model")],
+        default_provider_id: Some("scripted".into()),
+        ..Default::default()
+    };
+    edit(&mut options);
+    let runtime = LiliaHarnessRuntime::open_with_options(writer(home), LiliaMode::Code, options)
+        .expect("open runtime");
+    if runtime.list_projects().unwrap().is_empty() {
+        runtime
+            .create_project("demo", Some(&workspace.display().to_string()))
+            .unwrap();
+    }
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    app.open_address = |_| Ok(());
+    app
+}
+
 pub(super) struct Desk {
     pub(super) app: LiliaDesktopApp,
     pub(super) document: RuntimeDocument,
@@ -41,23 +67,7 @@ impl Desk {
         adapter: &Arc<ScriptedAdapter>,
         edit: impl FnOnce(&mut LiliaHarnessOptions),
     ) -> Self {
-        let mut options = LiliaHarnessOptions {
-            workspace_root: Some(workspace.to_path_buf()),
-            providers: vec![adapter.config("scripted", "scripted-model")],
-            default_provider_id: Some("scripted".into()),
-            ..Default::default()
-        };
-        edit(&mut options);
-        let runtime =
-            LiliaHarnessRuntime::open_with_options(writer(home), LiliaMode::Code, options)
-                .expect("open runtime");
-        if runtime.list_projects().unwrap().is_empty() {
-            runtime
-                .create_project("demo", Some(&workspace.display().to_string()))
-                .unwrap();
-        }
-        let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
-        app.open_address = |_| Ok(());
+        let mut app = open_app(home, workspace, adapter, edit);
         let id = DocumentId::new(9_100).unwrap();
         let mut document = RuntimeDocument::new(id);
         app.mount_window(WindowId::PRIMARY, document.context_mut(), id)

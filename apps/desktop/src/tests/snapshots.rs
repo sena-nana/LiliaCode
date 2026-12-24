@@ -838,6 +838,8 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             title: String::from("全应用布局与信息架构重构"),
             run_state: lilia_harness::ConversationRunState::Running,
             updated_at_ms: 0,
+            labels: Vec::new(),
+            forked_from: None,
         },
         ConversationRow {
             id: String::from("task-diff"),
@@ -845,6 +847,8 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             title: String::from("接入原生 DiffView 分栏对比"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
+            labels: Vec::new(),
+            forked_from: None,
         },
         ConversationRow {
             id: String::from("task-tree"),
@@ -852,6 +856,8 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             title: String::from("优化 TreeView 折叠节点间距"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
+            labels: Vec::new(),
+            forked_from: None,
         },
     ];
     overview_base.settings.providers = vec![
@@ -1182,6 +1188,8 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
         title: title.to_owned(),
         run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: now - minutes * 60_000,
+        labels: Vec::new(),
+        forked_from: None,
     };
     home_base.shell.conversations = vec![
         row(
@@ -2133,9 +2141,31 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     }
 }
 
-struct IsolatedDesktopApp {
-    _home: tempfile::TempDir,
-    inner: crate::app::LiliaDesktopApp,
+pub(super) type Host =
+    nana_ui_devtools::headless::HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>;
+
+thread_local! {
+    /// The application that the next host shows instead of an empty one.
+    static PREPARED: std::cell::RefCell<Option<crate::app::LiliaDesktopApp>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn host_of(app: crate::app::LiliaDesktopApp) -> Host {
+    use nana_ui_devtools::headless::{HeadlessOptions, headless_geometry};
+    PREPARED.set(Some(app));
+    let snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
+    let host = Host::new(
+        snapshots.gpu,
+        nana_ui::WindowDescriptor::new("LiliaCode"),
+        headless_geometry((1280.0, 800.0), 1.0),
+        HeadlessOptions::default(),
+    );
+    host.expect("create headless host")
+}
+
+pub(super) struct IsolatedDesktopApp {
+    _home: Option<tempfile::TempDir>,
+    pub(super) inner: crate::app::LiliaDesktopApp,
 }
 
 impl nana_ui::ApplicationState for IsolatedDesktopApp {
@@ -2145,10 +2175,16 @@ impl nana_ui::ApplicationState for IsolatedDesktopApp {
     fn initialize(
         _context: &nana_ui::RuntimeProgramContext<Self::Message>,
     ) -> Result<Self, Self::Error> {
+        if let Some(inner) = PREPARED.take() {
+            return Ok(Self { _home: None, inner });
+        }
         let home = tempfile::tempdir().expect("isolated temp home");
         let runtime = super::open_runtime(home.path(), LiliaMode::Standard)?;
         let inner = crate::app::LiliaDesktopApp::from_harness(runtime)?;
-        Ok(Self { _home: home, inner })
+        Ok(Self {
+            _home: Some(home),
+            inner,
+        })
     }
 
     fn window_closed(&mut self, id: nana_ui_platform::WindowId) {
@@ -2244,17 +2280,13 @@ fn file_dialog_outcomes_resolve_pending_requests() {
 
     use nana_ui::FileDialogError;
     use nana_ui::runtime::view::StorePath;
-    use nana_ui_devtools::headless::{
-        HeadlessFileDialog, HeadlessHost, HeadlessOptions, headless_geometry,
-    };
+    use nana_ui_devtools::headless::{HeadlessFileDialog, HeadlessOptions, headless_geometry};
     use nana_ui_platform::WindowId;
 
     use crate::messages::{SettingsMsg, ShellMsg};
     use crate::store::{
         SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStoreStoreFields,
     };
-
-    type Host = HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>;
 
     let probe = gpu_probe();
     assert!(
@@ -4069,6 +4101,8 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
         title: String::from("Stage 2 Alignment"),
         run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: 0,
+        labels: Vec::new(),
+        forked_from: None,
     }];
     conv_stage2.shell.active_project_id = String::from("proj-demo");
     conv_stage2.shell.active_conversation_id = String::from("task-demo");
@@ -5004,6 +5038,8 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
         title: title.to_owned(),
         run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: 0,
+        labels: Vec::new(),
+        forked_from: None,
     };
     base_store.shell.conversations = vec![
         session("c1", "p1", "修复登录回调"),

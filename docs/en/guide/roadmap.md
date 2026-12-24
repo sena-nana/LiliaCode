@@ -6,6 +6,7 @@ LiliaCode's roadmap is organized around one goal: letting one developer run seve
 
 - Project management: open local projects, rename, pin, archive, and delete.
 - Conversations and tasks: separate records that can be linked; tasks are managed on the project page, and agents can read them and, once approved, change them.
+- Organizing conversations: tags to filter by, search across conversations that jumps to a message, and forks that show their source.
 - Task dependencies: persisted, with cycles refused; shown and set on the project page, with a reminder once all are done.
 - Milestones: managed on the project page, with task progress, overdue dates, and a hint once all tasks are done.
 - Plugin and toolchain integration: MCP, Skill, Plugin, and Hook management plus runtime injection are available.
@@ -35,7 +36,6 @@ Scope, batches, and completion criteria are in the [v1.0 product plan](../../des
 - Multi-Agent writing and scheduling: support multiple Agents contributing to one goal through writing, review, verification, and integration flows.
 - Automation in the main conversation path: connect the automation framework to scheduling, failure handling, recovery, and degradation strategy.
 - AgentKit extensions and helper agents: complete Mutsuki-native MCP / Skill / Hook management, Subagents display and scheduling, and low-cost helper Agents.
-- Conversation-level completion: add conversation tags and let cross-conversation search jump to a specific message.
 - Android remote-control hardening: turn the `v1.0-beta` experimental path into a stable remote-control entry point, including event stream coverage, capability negotiation, foreground/background recovery, error recovery, and end-to-end regression coverage.
 
 ## v3.0 Project-Level Knowledge Assets

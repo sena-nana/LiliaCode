@@ -37,6 +37,12 @@ pub const THEME_TOGGLE: &str = "lilia.workbench.theme.toggle";
 pub const NEW_CONVERSATION: &str = "lilia.workbench.new-task";
 pub const SIDEBAR_SEARCH_TOGGLE: &str = "lilia.workbench.sidebar.search-toggle";
 pub const SIDEBAR_SEARCH: &str = "lilia.workbench.sidebar.search";
+pub const SIDEBAR_MORE_TAGS: &str = "lilia.workbench.sidebar.more-tags";
+pub const SIDEBAR_TAG_SEARCH: &str = "lilia.workbench.sidebar.tag-search";
+pub const CONVERSATION_LABEL_FIELD: &str = "lilia.sidebar.conversation.label-field";
+pub const CONVERSATION_LABEL_ADD: &str = "lilia.sidebar.conversation.label-add";
+pub const CONVERSATION_FORK_DIVIDER: &str = "lilia.conversation.fork-divider";
+pub const CONVERSATION_SOURCE: &str = "lilia.conversation.source";
 pub const SIDEBAR_SORT_TOGGLE: &str = "lilia.workbench.sidebar.sort-toggle";
 pub const SIDEBAR_CONTEXT_MENU: &str = "lilia.workbench.sidebar.context-menu";
 pub const SIDEBAR_CONTEXT_MENU_BACK: &str = "lilia.workbench.sidebar.context-menu.back";
@@ -1228,6 +1234,30 @@ pub fn conversation_link_task_target_id(id: &str) -> String {
 
 pub fn conversation_unlink_task_target_id(id: &str) -> String {
     format!("lilia.sidebar.conversation.unlink-task.{id}")
+}
+
+pub fn conversation_labels_target_id(conversation_id: &str) -> String {
+    format!("lilia.sidebar.conversation.labels.{conversation_id}")
+}
+
+pub fn conversation_label_choice_target_id(label: &str) -> String {
+    format!("lilia.sidebar.conversation.label-choice.{label}")
+}
+
+pub fn conversation_more_hits_target_id(conversation_id: &str) -> String {
+    format!("lilia.sidebar.conversation.more-hits.{conversation_id}")
+}
+
+pub fn message_hit_target_id(conversation_id: &str, message_id: &str) -> String {
+    format!("lilia.sidebar.conversation.hit.{conversation_id}.{message_id}")
+}
+
+pub fn sidebar_tag_target_id(tag: &str) -> String {
+    format!("lilia.workbench.sidebar.tag.{tag}")
+}
+
+pub fn sidebar_tag_choice_target_id(tag: &str) -> String {
+    format!("lilia.workbench.sidebar.tag-choice.{tag}")
 }
 
 pub fn link_task_choice_target_id(id: &str) -> String {

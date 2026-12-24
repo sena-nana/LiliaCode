@@ -15,10 +15,12 @@ mod editor_context;
 pub mod engine;
 pub mod eval;
 mod extension_sources;
+mod fork_source;
 mod gemini;
 mod home_editor;
 mod home_reader;
 pub mod memory_service;
+mod message_search;
 pub mod mode;
 mod model_middleware;
 pub mod permission_mode;
@@ -193,6 +195,7 @@ pub use memory_service::{
     MemorySource, SaveMemoryInput, extract_memories_from_turn, memory_tool_descriptors,
     memory_tools_plugin,
 };
+pub use message_search::{Excerpt, FoundMessage, FoundMessages, MessageSearch, TextQuery};
 pub use mode::{
     CURRENT_PROFILE_SCHEMA_VERSION, LiliaMode, LiliaModeCapabilities, LiliaProfileSpec,
     dedup_context_providers, migrate_context_providers,

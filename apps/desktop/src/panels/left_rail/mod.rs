@@ -1,6 +1,8 @@
 mod activity;
 mod context_menu;
 mod conversation_row;
+mod label_menu;
+mod search;
 mod workspace_tree;
 
 pub use context_menu::build_sidebar_context_menu;
@@ -259,7 +261,9 @@ fn build_workspace_top(store: Store<WorkbenchStore>) -> impl IntoView {
                     if shell.sidebar_search().get_untracked() != next
                         && let Some(dispatcher) = dispatcher_clone.as_ref()
                     {
-                        dispatcher.dispatch(ShellMsg::SetSidebarSearch(next).into());
+                        // Now, not with the message: it would put back what was typed since.
+                        shell.sidebar_search().set(next);
+                        dispatcher.dispatch(ShellMsg::SidebarSearchTyped.into());
                     }
                 });
 
@@ -303,14 +307,15 @@ fn build_workspace_top(store: Store<WorkbenchStore>) -> impl IntoView {
                 target_ids::SIDEBAR_SORT_TOGGLE,
             );
 
-            widget(
+            let field = widget(
                 Stack::row(0.0)
                     .gap_step(SpacingStep::Xxs)
                     .align(AlignSpec::Center)
                     .width(LengthSpec::Fill)
                     .min_width(LengthSpec::Px(0.0)),
             )
-            .children((search_wrap, sort_toggle))
+            .children((search_wrap, sort_toggle));
+            (field, search::build_tag_filter(store))
         },
     );
 

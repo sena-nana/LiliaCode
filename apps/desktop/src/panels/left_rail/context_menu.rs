@@ -12,6 +12,7 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::SpacingStep;
 
+use super::label_menu::build_label_items;
 use crate::messages::{DesktopMessage, PendingConfirmAction, ProjectPageMsg, ShellMsg};
 use crate::store::{
     ProjectPageStoreStoreFields, ProjectRow, ShellStoreStoreFields, SidebarMenuKind,
@@ -20,6 +21,7 @@ use crate::store::{
 use crate::target_ids::{self, bind_target};
 
 const LINK_TASK_SUBVIEW: &str = "link-task";
+const LABELS_SUBVIEW: &str = "labels";
 const TASK_CHOICES_MAX_HEIGHT_PX: f32 = 280.0;
 
 /// Whether a conversation belongs to a task, and to which it could be linked.
@@ -49,7 +51,7 @@ impl TaskLink {
     }
 }
 
-fn back_item() -> impl IntoView {
+pub(super) fn back_item() -> impl IntoView {
     bind_target(
         widget(
             ActionMenuItem::new("返回")
@@ -208,7 +210,7 @@ pub fn build_sidebar_context_menu(
     )
 }
 
-fn menu_items_column() -> Stack {
+pub(super) fn menu_items_column() -> Stack {
     Stack::column(0.0)
         .gap_step(SpacingStep::Xxs)
         .width(LengthSpec::Fill)
@@ -409,6 +411,13 @@ fn build_conversation_context_items(
         });
     }
 
+    if subview == LABELS_SUBVIEW {
+        let items = build_label_items(store, conversation_id);
+        return widget(menu_items_column()).with(move |col| {
+            col.add(items);
+        });
+    }
+
     if subview == "continue-workspace" {
         let tid = conversation_id.to_owned();
         return widget(menu_items_column()).with(move |col| {
@@ -481,6 +490,20 @@ fn build_conversation_context_items(
         target_ids::conversation_rename_target_id(conversation_id),
     );
 
+    let labels_item = bind_target(
+        widget(
+            ActionMenuItem::new("标签")
+                .leading(tabler::TAG)
+                .keep_open(true),
+        )
+        .on_cx(|_, _: &Activate, cx| {
+            cx.dispatch_program_all(DesktopMessage::from(
+                ShellMsg::SetSidebarContextMenuSubview(LABELS_SUBVIEW.to_owned()),
+            ));
+        }),
+        target_ids::conversation_labels_target_id(conversation_id),
+    );
+
     let fork_item = bind_target(
         widget(ActionMenuItem::new("分叉").leading(tabler::GIT_BRANCH)).on_cx(
             move |_, _: &Activate, cx| {
@@ -550,6 +573,7 @@ fn build_conversation_context_items(
         }
         col.add(pin_item);
         col.add(rename_item);
+        col.add(labels_item);
         col.add(fork_item);
         if has_other_projects {
             col.add(bind_target(

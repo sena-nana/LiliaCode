@@ -37,7 +37,7 @@ struct Page {
     _workspace: tempfile::TempDir,
 }
 
-fn run(
+pub(super) fn run(
     service: &ProductService,
     actor: Actor,
     seen: Option<&ProductTask>,

@@ -24,9 +24,10 @@ use crate::messages::{
 };
 use crate::store::{
     ChangeView, ComposerStoreStoreFields, ConversationStoreStoreFields, GitStoreStoreFields,
-    MergeStore, MergeStoreStoreFields, MergeTarget, ParallelWork, SettingsStoreStoreFields,
-    ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    WorkbenchTab, WorkplaceStore, WorkplaceStoreStoreFields, WorktreeRow,
+    MergeStore, MergeStoreStoreFields, MergeTarget, ParallelWork, SelectionLoad,
+    SettingsStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab, WorkplaceStore, WorkplaceStoreStoreFields,
+    WorktreeRow,
 };
 
 /// Creates the planned worktree of a conversation, if any, and names the directory it works in.
@@ -409,12 +410,12 @@ impl LiliaDesktopApp {
         };
         match self.dispatch_context_for(window_id, context) {
             Some(context) => {
-                self.spawn_load_conversation_selection(
-                    context,
-                    project,
-                    Some(shown.to_owned()),
-                    None,
-                );
+                let shown = SelectionLoad {
+                    project_id: project,
+                    conversation_id: Some(shown.to_owned()),
+                    current_conversation_id: None,
+                };
+                self.spawn_reload_selection(context, store, shown);
                 Ok(())
             }
             None => self.sync_store_from_harness(store, project.as_deref(), Some(shown), None),

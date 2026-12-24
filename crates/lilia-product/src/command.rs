@@ -20,6 +20,10 @@ pub enum ProductCommand {
         id: MilestoneId,
         change: MilestoneChange,
     },
+    ChangeConversation {
+        id: ConversationId,
+        change: ConversationChange,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -180,4 +184,12 @@ pub enum MilestoneChange {
         after: Option<MilestoneId>,
     },
     Delete,
+}
+
+/// Every change needs the expected revision of the conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationChange {
+    /// Replaces all labels. One that differs only in case from a label in use is that label.
+    SetLabels(Vec<String>),
 }

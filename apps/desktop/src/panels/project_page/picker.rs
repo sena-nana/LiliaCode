@@ -30,7 +30,7 @@ const CHOICE_HEIGHT_PX: f32 = 34.0;
 const MARK_PX: f32 = 15.0;
 
 /// What a picker offers.
-pub(super) trait Choice: Clone + Eq + Hash + Send + 'static {
+pub(in crate::panels) trait Choice: Clone + Eq + Hash + Send + 'static {
     fn key(&self) -> &str;
     fn title(&self) -> &str;
     fn leading(&self) -> AnyView;
@@ -128,7 +128,7 @@ pub(super) struct TaskPicker<F, C> {
 
 /// The list that opens below a button, with its search.
 #[derive(Clone)]
-pub(super) struct ChoiceList<F, C> {
+pub(in crate::panels) struct ChoiceList<F, C> {
     pub label: &'static str,
     pub search_label: &'static str,
     pub search_target: &'static str,
@@ -142,7 +142,7 @@ pub(super) struct ChoiceList<F, C> {
 }
 
 /// How a popover with a list of choices looks, apart from its button.
-pub(super) fn picker_popover(alignment: PopoverAlignment) -> Popover {
+pub(in crate::panels) fn picker_popover(alignment: PopoverAlignment) -> Popover {
     Popover::new()
         .compact_trigger(true)
         .placement(PopoverPlacement::Bottom)
@@ -223,7 +223,7 @@ where
     )
 }
 
-pub(super) fn build_picker<I, F, C>(
+pub(in crate::panels) fn build_picker<I, F, C>(
     popover: El<Popover>,
     target: &'static str,
     list: ChoiceList<F, C>,

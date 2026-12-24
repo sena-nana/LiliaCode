@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
+use lilia_harness::TextQuery;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, RevealState, Store, StorePath, StyledComponent, dynamic, reveal_within,
-    status_badge, use_context, when, widget,
+    AnyView, Computed, IntoView, RevealState, Store, StorePath, StyledComponent, dynamic,
+    reveal_within, status_badge, use_context, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, Chip, ControlSize, DiffHunk, DiffLayout, DiffReviewActions,
@@ -28,6 +29,7 @@ use crate::timeline::{
 use crate::view::DesktopDispatcher;
 
 use super::active_live_stream;
+use super::header::build_fork_divider;
 use super::timeline_primitives::{
     StepHeaderProps, build_rail_row, build_step_header, render_markdown_content, row_action,
     timeline_body_column, title_weight_for_role,
@@ -37,7 +39,8 @@ use super::turn_result::build_turn_result;
 /// Widest a user bubble grows before it wraps.
 pub(crate) const BUBBLE_MAX_WIDTH: f32 = 620.0;
 
-pub fn build_timeline_row<P>(row: P) -> impl IntoView
+/// `fork_end` is the last row that a fork took over from its source.
+pub fn build_timeline_row<P>(row: P, fork_end: Computed<Option<String>>) -> impl IntoView
 where
     P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
 {
@@ -86,11 +89,10 @@ where
                     let query = wb
                         .map(|w| w.conversation().timeline().search_query().get())
                         .unwrap_or_default();
-                    let markdown = excerpt_source.get();
-                    extract_search_excerpt(&markdown, &query)
+                    excerpt_source.with(|text| TextQuery::new(&query)?.excerpt(text, 24, 32))
                 },
                 |excerpt| match excerpt {
-                    Some((before, matched, after)) => widget(
+                    Some(excerpt) => widget(
                         Stack::row(0.0)
                             .gap(0.0)
                             .align(AlignSpec::Center)
@@ -99,11 +101,13 @@ where
                     )
                     .children((
                         widget(
-                            Text::new(before.clone())
+                            Text::new(excerpt.before.clone())
                                 .role(TypeRole::Meta)
                                 .color(SemanticColorRole::Muted)
                                 .truncating(),
-                        ),
+                        )
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0)),
                         widget(
                             Stack::row(0.0)
                                 .padding_step(SpacingStep::Xxs, SpacingStep::Xxs)
@@ -112,23 +116,25 @@ where
                                 .border(SemanticColorRole::Accent, HAIRLINE),
                         )
                         .children(widget(
-                            Text::new(matched.clone())
+                            Text::new(excerpt.found.clone())
                                 .role(TypeRole::Meta)
                                 .color(SemanticColorRole::Accent),
                         )),
                         widget(
-                            Text::new(after.clone())
+                            Text::new(excerpt.after.clone())
                                 .role(TypeRole::Meta)
                                 .color(SemanticColorRole::Muted)
                                 .truncating(),
-                        ),
+                        )
+                        .flex_shrink(1.0)
+                        .min_width(LengthSpec::Px(0.0)),
                     ))
                     .into_any(),
                     None => widget(Stack::row(0.0)).into_any(),
                 },
             );
             widget(
-                Stack::row(0.0)
+                Stack::bar(0.0)
                     .gap_step(SpacingStep::Xs)
                     .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
                     .align(AlignSpec::Center)
@@ -141,6 +147,13 @@ where
 
     let ring_row_id = row.id().get_untracked();
     let result_row_id = ring_row_id.clone();
+    let fork_row_id = ring_row_id.clone();
+    let fork_divider = wb.map(|wb| {
+        when(
+            move || fork_end.with(|end| end.as_ref() == Some(&fork_row_id)),
+            move || build_fork_divider(wb),
+        )
+    });
     let entry = widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
@@ -168,69 +181,7 @@ where
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((entry, build_turn_result(wb, result_row_id)))
-}
-
-fn extract_search_excerpt(markdown: &str, query: &str) -> Option<(String, String, String)> {
-    let trimmed_query = query.trim();
-    if trimmed_query.is_empty() {
-        return None;
-    }
-    let query_lower: Vec<char> = trimmed_query.chars().flat_map(char::to_lowercase).collect();
-    if query_lower.is_empty() {
-        return None;
-    }
-    for raw_line in markdown.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let char_indices: Vec<(usize, char)> = line.char_indices().collect();
-        let mut match_span: Option<(usize, usize)> = None;
-        'outer: for start_ci in 0..char_indices.len() {
-            let mut q_idx = 0usize;
-            let mut cur_ci = start_ci;
-            while q_idx < query_lower.len() {
-                if cur_ci >= char_indices.len() {
-                    continue 'outer;
-                }
-                let (_, ch) = char_indices[cur_ci];
-                for lc in ch.to_lowercase() {
-                    if q_idx >= query_lower.len() || lc != query_lower[q_idx] {
-                        continue 'outer;
-                    }
-                    q_idx += 1;
-                }
-                cur_ci += 1;
-            }
-            let start_byte = char_indices[start_ci].0;
-            let end_byte = char_indices
-                .get(cur_ci)
-                .map(|(b, _)| *b)
-                .unwrap_or(line.len());
-            match_span = Some((start_byte, end_byte));
-            break;
-        }
-        if let Some((start_byte, end_byte)) = match_span {
-            let prefix_chars: Vec<(usize, char)> = line[..start_byte].char_indices().collect();
-            let before = if prefix_chars.len() > 24 {
-                let cut = prefix_chars[prefix_chars.len() - 24].0;
-                format!("…{}", &line[cut..start_byte])
-            } else {
-                line[..start_byte].to_owned()
-            };
-            let matched = line[start_byte..end_byte].to_owned();
-            let suffix_chars: Vec<(usize, char)> = line[end_byte..].char_indices().collect();
-            let after = if suffix_chars.len() > 32 {
-                let cut = suffix_chars[32].0;
-                format!("{}…", &line[end_byte..end_byte + cut])
-            } else {
-                line[end_byte..].to_owned()
-            };
-            return Some((before, matched, after));
-        }
-    }
-    None
+    .children((entry, build_turn_result(wb, result_row_id), fork_divider))
 }
 
 fn timeline_markdown_style(role: TimelineRole) -> NodeStyle {

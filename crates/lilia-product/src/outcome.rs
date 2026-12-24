@@ -1,6 +1,6 @@
 use lilia_contracts::{
-    ProductEntity, ProductEntityKind, ProductError, ProductEvent, ProductMilestone, ProductTask,
-    TaskId,
+    ProductConversation, ProductEntity, ProductEntityKind, ProductError, ProductEvent,
+    ProductMilestone, ProductTask, TaskId,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -62,6 +62,17 @@ impl CommandOutcome {
     pub fn milestone(&self) -> Option<&ProductMilestone> {
         match &self.value {
             CommandValue::Entity(entity) => as_milestone(entity),
+            CommandValue::Deleted { .. } => None,
+        }
+    }
+
+    /// The conversation as the command left it, if it was about one.
+    pub fn conversation(&self) -> Option<&ProductConversation> {
+        match &self.value {
+            CommandValue::Entity(entity) => match &**entity {
+                ProductEntity::Conversation(conversation) => Some(conversation),
+                _ => None,
+            },
             CommandValue::Deleted { .. } => None,
         }
     }

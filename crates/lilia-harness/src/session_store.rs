@@ -26,6 +26,15 @@ struct ObservedSessionVersion {
     updated_at: i64,
 }
 
+pub(crate) enum SessionSince {
+    Missing,
+    Same,
+    Changed {
+        sequence: i64,
+        session: Box<AgentSession>,
+    },
+}
+
 /// Durable SQLite persistence for Mutsuki [`AgentSession`]s under `LILIA_HOME/agent/sessions.sqlite3`.
 ///
 /// Tracks per-session `(next_event_sequence, updated_at)` versions observed by this store so that a
@@ -204,25 +213,42 @@ impl SqliteSessionPersistence {
         session_id: &str,
     ) -> Result<Option<Arc<SessionDigest>>, HarnessError> {
         let known = lock(&self.digests).get(session_id).cloned();
+        let sequence = known.as_ref().map(|(sequence, _)| *sequence);
+        let (sequence, session) = match self.session_after(session_id, sequence)? {
+            SessionSince::Missing => return Ok(None),
+            SessionSince::Same => return Ok(known.map(|(_, digest)| digest)),
+            SessionSince::Changed { sequence, session } => (sequence, session),
+        };
+        let digest = Arc::new(SessionDigest::of(&session));
+        lock(&self.digests).insert(session_id.to_owned(), (sequence, Arc::clone(&digest)));
+        Ok(Some(digest))
+    }
+
+    /// Reads a session only if it got events since `known`.
+    pub(crate) fn session_after(
+        &self,
+        session_id: &str,
+        known: Option<i64>,
+    ) -> Result<SessionSince, HarnessError> {
         // The payload is only touched when it is needed: it can be megabytes.
         let row: Option<(i64, Option<String>)> = lock(&self.conn)
             .query_row(
                 "SELECT next_event_sequence,
                         CASE WHEN next_event_sequence IS ?2 THEN NULL ELSE payload_json END
                  FROM agent_sessions WHERE session_id = ?1",
-                params![session_id, known.as_ref().map(|(sequence, _)| sequence)],
+                params![session_id, known],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        let (sequence, payload) = match row {
-            None => return Ok(None),
-            Some((_, None)) => return Ok(known.map(|(_, digest)| digest)),
-            Some((sequence, Some(payload))) => (sequence, payload),
-        };
-        let digest = Arc::new(SessionDigest::of(&serde_json::from_str(&payload)?));
-        lock(&self.digests).insert(session_id.to_owned(), (sequence, Arc::clone(&digest)));
-        Ok(Some(digest))
+        Ok(match row {
+            None => SessionSince::Missing,
+            Some((_, None)) => SessionSince::Same,
+            Some((sequence, Some(payload))) => SessionSince::Changed {
+                sequence,
+                session: Box::new(serde_json::from_str(&payload)?),
+            },
+        })
     }
 
     /// Returns `true` when SQLite has a newer version of `session` written by another process.

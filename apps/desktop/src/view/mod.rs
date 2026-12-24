@@ -62,7 +62,7 @@ impl DesktopDispatcher {
 
     pub fn set_context(&self, context: nana_ui::RuntimeProgramContext<DesktopMessage>) {
         if let Ok(mut guard) = self.context.lock() {
-            *guard = Some(context.clone());
+            *guard = Some(context);
         }
         let queued: Vec<DesktopMessage> = if let Ok(mut pending) = self.pending.lock() {
             std::mem::take(&mut *pending)
@@ -70,7 +70,7 @@ impl DesktopDispatcher {
             Vec::new()
         };
         for message in queued {
-            context.dispatch(message);
+            self.dispatch(message);
         }
     }
 
@@ -78,7 +78,10 @@ impl DesktopDispatcher {
         if let Ok(guard) = self.context.lock()
             && let Some(context) = guard.as_ref()
         {
-            context.dispatch(message);
+            context.dispatch(DesktopMessage::ForWindow(
+                context.window_id(),
+                Box::new(message),
+            ));
             return;
         }
         if let Ok(mut pending) = self.pending.lock() {

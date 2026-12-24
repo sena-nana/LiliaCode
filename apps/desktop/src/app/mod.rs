@@ -12,7 +12,7 @@ mod workplace;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,7 @@ struct ResolvedSelection {
     conversation_id: String,
     messages: Vec<AgentMessage>,
     trajectory_view: Option<LiliaTrajectoryView>,
+    last_copied_turn: Option<String>,
     subagents: Vec<SubagentNode>,
 }
 
@@ -148,6 +149,7 @@ pub struct WindowSession {
     pub program_context: Option<RuntimeProgramContext<DesktopMessage>>,
     pub live_terminal_call_id: String,
     pub layout_resize_dirty: bool,
+    pub(super) sidebar_search: workbench::SidebarSearch,
 }
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
@@ -396,8 +398,6 @@ pub struct LiliaDesktopApp {
     attachment_cleanup_handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     notify_ipc_server: Option<lilia_platform::notification::NotificationFocusIpcServer>,
     pending_provider_init_actions: Vec<PendingProviderInitAction>,
-    pending_sidebar_search: Option<(WindowId, String, Instant)>,
-    pub(super) sidebar_search_seq: Arc<AtomicU64>,
     pub(in crate::app) ui: WindowUiState,
     pub(in crate::app) composer: ComposerRuntimeState,
     project_page: project_page::ProjectPage,
@@ -554,8 +554,6 @@ impl LiliaDesktopApp {
             attachment_cleanup_handle: std::sync::Mutex::new(attachment_cleanup_handle),
             notify_ipc_server: None,
             pending_provider_init_actions: Vec::new(),
-            pending_sidebar_search: None,
-            sidebar_search_seq: Arc::new(AtomicU64::new(0)),
             ui: WindowUiState {
                 quitting: false,
                 close_to_tray_toast_shown: false,
@@ -1029,6 +1027,7 @@ impl LiliaDesktopApp {
                 program_context: None,
                 live_terminal_call_id: String::new(),
                 layout_resize_dirty: false,
+                sidebar_search: Default::default(),
             },
         );
         self.sync_dock_targets(window_id, cx);
@@ -1683,21 +1682,6 @@ impl LiliaDesktopApp {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn schedule_sidebar_search(&mut self, window_id: WindowId, query: String) -> u64 {
-        let seq = self.sidebar_search_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        self.pending_sidebar_search = Some((
-            window_id,
-            query,
-            Instant::now() + Duration::from_millis(180),
-        ));
-        seq
-    }
-
-    pub(super) fn cancel_pending_sidebar_search(&mut self) -> u64 {
-        self.pending_sidebar_search = None;
-        self.sidebar_search_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub(super) fn sync_browser_poll_schedule(&mut self, window_id: WindowId) {
@@ -2542,7 +2526,7 @@ impl ApplicationState for LiliaDesktopApp {
             self.timers.draft_persist_at,
             self.timers.lsp_sync_at.map(|(_, at)| at),
             self.workspace_tree.next_wakeup(),
-            self.pending_sidebar_search.as_ref().map(|(_, _, at)| *at),
+            self.next_sidebar_search(),
             self.timers.browser_poll_at,
         ]
         .into_iter()
@@ -2630,34 +2614,7 @@ impl ApplicationState for LiliaDesktopApp {
                 }
             }
         }
-        if let Some((_, _, deadline)) = &self.pending_sidebar_search
-            && now >= *deadline
-            && let Some((win_id, trimmed, _)) = self.pending_sidebar_search.take()
-        {
-            let expected_seq = self.sidebar_search_seq.load(Ordering::Acquire);
-            let seq_ref = Arc::clone(&self.sidebar_search_seq);
-            let harness = self.harness_arc();
-            let dispatch_ctx = context.clone();
-            std::thread::spawn(move || {
-                if seq_ref.load(Ordering::Acquire) != expected_seq {
-                    return;
-                }
-                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                let hits = workbench::search_messages_across_conversations(&guard, &trimmed);
-                drop(guard);
-                if seq_ref.load(Ordering::Acquire) == expected_seq {
-                    dispatch_ctx.dispatch(
-                        ShellMsg::SidebarMessageSearchCompleted {
-                            seq: expected_seq,
-                            query: trimmed,
-                            hits,
-                        }
-                        .into(),
-                    );
-                }
-            });
-            let _ = win_id;
-        }
+        self.start_due_sidebar_searches(now);
         if self
             .timers
             .browser_poll_at
@@ -2716,7 +2673,17 @@ impl ApplicationState for LiliaDesktopApp {
         windows: &mut HashMap<WindowId, ApplicationWindow>,
         context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
-        let window_id = context.window_id();
+        let (window_id, message) = match message {
+            DesktopMessage::ForWindow(id, message) if windows.contains_key(&id) => (id, *message),
+            DesktopMessage::ForWindow(..) => return RuntimeProgramUpdate::default(),
+            message => (context.window_id(), message),
+        };
+        let context = if window_id == context.window_id() {
+            context.clone()
+        } else {
+            self.dispatch_context_for(window_id, None)
+                .unwrap_or_else(|| context.clone())
+        };
         let Some(window) = windows.get_mut(&window_id) else {
             return RuntimeProgramUpdate::default();
         };
@@ -2731,7 +2698,7 @@ impl ApplicationState for LiliaDesktopApp {
             return update;
         }
         let mut update = RuntimeProgramUpdate::redraw(window_id);
-        match self.process_desktop_message(window_id, cx, Some(context), message) {
+        match self.process_desktop_message(window_id, cx, Some(&context), message) {
             Ok(window_commands) => update.window_commands = window_commands,
             Err(err) => self.record_error_status(window_id, cx, &err),
         }
@@ -2814,6 +2781,9 @@ impl LiliaDesktopApp {
                     }
                     None => {}
                 }
+            }
+            DesktopMessage::ForWindow(_, message) => {
+                return self.process_desktop_message(window_id, cx, context, *message);
             }
             #[cfg(debug_assertions)]
             DesktopMessage::AgentDebug(_) => unreachable!(),

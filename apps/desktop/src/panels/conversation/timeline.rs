@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, entity_ref, node_ref, on_cleanup, on_mount,
+    IntoView, Store, StoreList, StorePath, computed, entity_ref, node_ref, on_cleanup, on_mount,
     scroll_foot_fade, search_input, signal, use_context, virtual_list_ref, watch_effect, when,
     widget,
 };
@@ -21,6 +21,7 @@ use crate::store::{
     WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, TargetRegistry, bind_target};
+use crate::timeline::end_of_turn;
 use crate::view::DesktopDispatcher;
 
 use super::live_stream::build_live_streaming_row;
@@ -56,8 +57,13 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
         }
     });
 
+    let fork_end = computed(move || {
+        let turn = conv.timeline().last_copied_turn().get()?;
+        let entries = conv.timeline().timeline_entries();
+        entries.with(|rows| end_of_turn(rows, &turn).map(|row| row.id.clone()))
+    });
     let list = keyed_timeline
-        .each_virtual(64.0, build_timeline_row)
+        .each_virtual(64.0, move |row| build_timeline_row(row, fork_end))
         .measured()
         .gap(0.0)
         .list_ref(list_ref)

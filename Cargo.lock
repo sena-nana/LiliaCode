@@ -2557,6 +2557,7 @@ dependencies = [
  "mutsuki-runtime-core",
  "mutsuki-runtime-host",
  "mutsuki-runtime-sdk",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",

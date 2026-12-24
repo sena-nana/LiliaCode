@@ -1,4 +1,6 @@
 use super::*;
+use crate::store::WorkbenchStore;
+use nana_ui::runtime::view::Store;
 
 impl LiliaDesktopApp {
     pub(in crate::app) fn request_restore_code_checkpoint(
@@ -845,19 +847,39 @@ pub(crate) fn search_matches_for_entries(
     entries: &[crate::timeline::TimelineEntryRow],
     query: &str,
 ) -> Vec<String> {
-    let needle = query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
+    let Some(query) = lilia_harness::TextQuery::new(query) else {
         return Vec::new();
-    }
+    };
+    // Messages do not show their title.
+    let in_heading = |entry: &crate::timeline::TimelineEntryRow| {
+        entry.is_step() && (query.matches(&entry.title) || query.matches(&entry.detail))
+    };
     entries
         .iter()
-        .filter(|e| {
-            e.title.to_ascii_lowercase().contains(&needle)
-                || e.detail.to_ascii_lowercase().contains(&needle)
-                || e.markdown.to_ascii_lowercase().contains(&needle)
-        })
-        .map(|e| e.id.clone())
+        .filter(|entry| query.matches(&entry.markdown) || in_heading(entry))
+        .map(|entry| entry.id.clone())
         .collect()
+}
+
+/// Searches the entries that are about to be shown. The match the user is at stays, wherever it
+/// is now.
+pub(crate) fn refresh_search_matches(
+    store: Store<WorkbenchStore>,
+    entries: &[crate::timeline::TimelineEntryRow],
+) {
+    let timeline = store.conversation().timeline();
+    if !timeline.search_open().get_untracked() {
+        return;
+    }
+    let matches = search_matches_for_entries(entries, &timeline.search_query().get_untracked());
+    let before = timeline.search_match_ids().get_untracked();
+    if matches == before {
+        return;
+    }
+    let current = before.get(timeline.search_active_index().get_untracked());
+    let at = matches.iter().position(|id| Some(id) == current);
+    timeline.search_match_ids().set(matches);
+    timeline.search_active_index().set(at.unwrap_or(0));
 }
 
 pub(crate) fn decode_image_rgba8_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {

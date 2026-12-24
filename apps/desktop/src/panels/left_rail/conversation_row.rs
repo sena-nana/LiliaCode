@@ -187,52 +187,7 @@ pub(super) fn build_conversation_row(
                 )
                 .children((stop_btn, quick_archive_btn, menu));
 
-                let snippet_conversation_id = select_id.clone();
-                let snippet_view = when(
-                    move || {
-                        !shell.sidebar_search().get().trim().is_empty()
-                            && shell
-                                .sidebar_message_matches()
-                                .get()
-                                .contains_key(&snippet_conversation_id)
-                    },
-                    {
-                        let snippet_conversation_id = select_id.clone();
-                        move || {
-                            let tid = snippet_conversation_id.clone();
-                            widget(
-                                Stack::row(0.0)
-                                    .padding_step(SpacingStep::Md, SpacingStep::Xxs)
-                                    .with_layout(move |layout| {
-                                        if outer_indent > 0.0 {
-                                            layout.padding_left =
-                                                Some(LengthSpec::Px(space::MD + outer_indent));
-                                        }
-                                    })
-                                    .width(LengthSpec::Fill)
-                                    .min_width(LengthSpec::Px(0.0)),
-                            )
-                            .children(
-                                widget(
-                                    Text::new("")
-                                        .role(TypeRole::Meta)
-                                        .color(SemanticColorRole::Muted)
-                                        .truncating(),
-                                )
-                                .flex_shrink(1.0)
-                                .min_width(LengthSpec::Px(0.0))
-                                .value(move || {
-                                    shell
-                                        .sidebar_message_matches()
-                                        .get()
-                                        .get(&tid)
-                                        .cloned()
-                                        .unwrap_or_default()
-                                }),
-                            )
-                        }
-                    },
-                );
+                let hits = super::search::build_message_hits(store, &conversation_id, outer_indent);
 
                 let row_view = bind_target(
                     widget(
@@ -288,7 +243,7 @@ pub(super) fn build_conversation_row(
                         .width(LengthSpec::Fill)
                         .min_width(LengthSpec::Px(0.0)),
                 )
-                .children((row_view, snippet_view))
+                .children((row_view, hits))
                 .into_any()
             }
         },

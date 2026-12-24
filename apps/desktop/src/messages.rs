@@ -12,10 +12,11 @@ use lilia_product::{MilestoneChange, TaskChange};
 use nana_ui::runtime::{ActionId, StableNodeId};
 use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
+use nana_ui_platform::WindowId;
 
 use crate::store::{
-    ChangeView, MilestoneField, OverviewAnswer, ReviewComment, SettingsSection, TaskField,
-    UsageAnswer, WorkbenchTab,
+    AwaitedMessage, ChangeView, MessageHits, MilestoneField, OverviewAnswer, ReviewComment,
+    SettingsSection, TaskField, UsageAnswer, WorkbenchTab,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +65,7 @@ pub enum PendingConfirmAction {
     UninstallPlugin(String),
     RemoteRevokeDevice(String),
     DiscardUnsavedFileAndSelect(String),
-    ConfirmCloseWindow(nana_ui_platform::WindowId),
+    ConfirmCloseWindow(WindowId),
     GitStashPop(Option<usize>),
     MergeSubagentWorktree(String),
     CleanupSubagentWorktree(String),
@@ -211,6 +212,7 @@ pub struct ConversationSelectionPayload {
     pub conversation_reasoning_effort: String,
     pub messages: Vec<lilia_harness::AgentMessage>,
     pub trajectory: Option<lilia_harness::LiliaTrajectoryView>,
+    pub last_copied_turn: Option<String>,
     pub subagents: Vec<lilia_harness::SubagentNode>,
     pub interactions: Vec<lilia_harness::InteractionRequest>,
     pub checkpoints: Vec<ConversationCheckpointInfo>,
@@ -277,7 +279,8 @@ pub enum ShellMsg {
     ToggleConversationSortMode,
     SetCloseToTray(bool),
     ToggleCloseToTray,
-    SetSidebarSearch(String),
+    /// The user typed in the search field, which has set the text already.
+    SidebarSearchTyped,
     ToggleDiffLayout,
     DismissToast,
     DismissToastNode(StableNodeId),
@@ -305,6 +308,9 @@ pub enum ShellMsg {
         pending_prompt: Option<String>,
     },
     ConversationSelectionLoaded(Box<ConversationSelectionPayload>),
+    ConversationSelectionFailed {
+        request_seq: u64,
+    },
     ViewportResized {
         width: f32,
         height: f32,
@@ -319,10 +325,19 @@ pub enum ShellMsg {
         conversation_id: String,
         project_id: String,
     },
+    ToggleSidebarTag(String),
+    ToggleConversationLabel {
+        conversation_id: String,
+        label: String,
+    },
+    AddConversationLabel {
+        conversation_id: String,
+        label: String,
+    },
+    OpenMessage(AwaitedMessage),
     SidebarMessageSearchCompleted {
         seq: u64,
-        query: String,
-        hits: std::collections::BTreeMap<String, String>,
+        hits: MessageHits,
     },
     NotificationActivated {
         tag: Option<String>,
@@ -1727,6 +1742,9 @@ pub enum DesktopMessage {
     TerminalBrowser(TerminalBrowserMsg),
     Settings(SettingsMsg),
     BackgroundTasksFinished,
+    /// What another thread sends arrives in the main window unless it names its own. Dropped if that
+    /// is closed.
+    ForWindow(WindowId, Box<DesktopMessage>),
     #[cfg(debug_assertions)]
     AgentDebug(crate::agent_debug::DebugRequestEnvelope),
 }

@@ -2,13 +2,14 @@
 //! they write. This module stores what it is given; the rules are in `lilia-product`.
 
 use lilia_contracts::{
-    Actor, ConversationId, IdempotencyKey, MilestoneId, Page, PageRequest, ProductEntity,
-    ProductEntityKind, ProductError, ProductEvent, ProductEventSequence, ProductMilestone,
-    ProductResult, ProductRevision, ProductTask, ProductTaskPriority, ProductTaskStatus, Project,
-    ProjectId, TaskId, WorkflowRunId,
+    Actor, ConversationId, IdempotencyKey, MilestoneId, Page, PageRequest, ProductConversation,
+    ProductEntity, ProductEntityKind, ProductError, ProductEvent, ProductEventSequence,
+    ProductMilestone, ProductResult, ProductRevision, ProductTask, ProductTaskPriority,
+    ProductTaskStatus, Project, ProjectId, TaskId, WorkflowRunId,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use crate::conversation::{labels_in_use_on, load_on};
 use crate::product::{
     TASK_COLUMNS, db_err, encode_json, entity_on, insert_entity_on, invalid_id, load_deps,
     load_project_on, map_task_row, milestones_on, update_entity_on,
@@ -451,6 +452,31 @@ impl ProductTx<'_> {
                 "UPDATE conversations SET task_id = ?2, revision = revision + 1 WHERE id = ?1
                  RETURNING revision",
                 params![id.as_str(), task_id.map(TaskId::as_str)],
+                |row| map_revision(row, 0),
+            )
+            .map_err(db_err)
+    }
+
+    pub fn conversation(&self, id: &ConversationId) -> ProductResult<ProductConversation> {
+        load_on(self.conn, id)
+    }
+
+    /// Every label a conversation has, each spelling once.
+    pub fn labels_in_use(&self) -> ProductResult<Vec<String>> {
+        labels_in_use_on(self.conn)
+    }
+
+    /// Returns the raised revision.
+    pub fn set_conversation_labels(
+        &self,
+        id: &ConversationId,
+        labels: &[String],
+    ) -> ProductResult<ProductRevision> {
+        self.conn
+            .query_row(
+                "UPDATE conversations SET labels_json = ?2, revision = revision + 1 WHERE id = ?1
+                 RETURNING revision",
+                params![id.as_str(), encode_json(&labels)?],
                 |row| map_revision(row, 0),
             )
             .map_err(db_err)

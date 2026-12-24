@@ -5,6 +5,14 @@ use nana_ui::runtime::view::Store;
 use crate::messages::ConversationCheckpointInfo;
 use crate::timeline::TimelineEntryRow;
 
+/// A message found by a search, to be opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AwaitedMessage {
+    pub conversation_id: String,
+    pub message_id: String,
+    pub query: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct TimelineStore {
     pub timeline_entries: Vec<TimelineEntryRow>,
@@ -15,6 +23,10 @@ pub struct TimelineStore {
     pub search_query: String,
     pub search_match_ids: Vec<String>,
     pub search_active_index: usize,
+    /// Shown as soon as its conversation is.
+    pub awaited_message: Option<AwaitedMessage>,
+    /// Of a fork, if known.
+    pub last_copied_turn: Option<String>,
     pub telemetry_context_used_tokens: u64,
     pub telemetry_context_window: u64,
     pub telemetry_auto_compact_threshold: u64,
@@ -33,6 +45,8 @@ impl TimelineStore {
             search_query: String::new(),
             search_match_ids: Vec::new(),
             search_active_index: 0,
+            awaited_message: None,
+            last_copied_turn: None,
             telemetry_context_used_tokens: 0,
             telemetry_context_window: 0,
             telemetry_auto_compact_threshold: 0,

@@ -1,4 +1,5 @@
 mod composer;
+mod header;
 mod home;
 mod interaction_cards;
 mod live_stream;
@@ -488,7 +489,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                 .min_width(LengthSpec::Px(0.0))
                 .hittable(),
         )
-        .children(body),
+        .children((header::build_conversation_header(store), body)),
         target_ids::CHAT_DROP_ZONE,
     )
 }

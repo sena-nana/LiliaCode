@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
-    Actor, ConflictKind, LocalDate, Page, PageRequest, ProductCommandMeta, ProductConversation,
-    ProductEntityKind, ProductError, ProductEvent, ProductEventSequence, ProductMilestone,
-    ProductResult, ProductRevision, ProductTask, Project, ProjectId, TaskId,
+    Actor, ConflictKind, ConversationId, LocalDate, Page, PageRequest, ProductCommandMeta,
+    ProductConversation, ProductEntityKind, ProductError, ProductEvent, ProductEventSequence,
+    ProductMilestone, ProductResult, ProductRevision, ProductTask, Project, ProjectId, TaskId,
 };
 use lilia_storage::{NewProductEvent, ProductTx, SqliteProductStore, UnreadableTask};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::notify::Subscribers;
 use crate::{
     CommandError, CommandOutcome, CommandResult, CommandValue, MilestoneOverview, ProductCommand,
-    Subscription, milestone, milestone_overview, task,
+    Subscription, conversation, milestone, milestone_overview, task,
 };
 
 /// Subscribers hear only of the commands of their own service, so a store must have one service.
@@ -170,6 +170,10 @@ impl ProductService {
             .collect())
     }
 
+    pub fn conversation(&self, id: &ConversationId) -> ProductResult<ProductConversation> {
+        self.store.get_conversation(id)
+    }
+
     /// Archived ones included.
     pub fn conversations_of_task(&self, id: &TaskId) -> ProductResult<Vec<ProductConversation>> {
         let mut conversations = self.store.list_conversations()?;
@@ -228,6 +232,9 @@ fn run(tx: &ProductTx<'_>, meta: &ProductCommandMeta, command: &ProductCommand) 
         }
         ProductCommand::ChangeMilestone { id, change } => {
             milestone::change(tx, id, meta.expected_revision, change)?
+        }
+        ProductCommand::ChangeConversation { id, change } => {
+            conversation::change(tx, id, meta.expected_revision, change)?
         }
     };
 

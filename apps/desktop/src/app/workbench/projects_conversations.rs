@@ -268,9 +268,11 @@ impl LiliaDesktopApp {
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             self.spawn_load_conversation_selection(
                 dispatch_ctx,
-                Some(project_id.to_owned()),
-                None,
-                Some(current_conversation),
+                SelectionLoad {
+                    project_id: Some(project_id.to_owned()),
+                    conversation_id: None,
+                    current_conversation_id: Some(current_conversation),
+                },
             );
             return Ok(());
         }
@@ -312,6 +314,8 @@ impl LiliaDesktopApp {
             matches!(found, Err(ProductError::NotFound { .. }))
         });
         if is_gone {
+            let awaited = store.conversation().timeline().awaited_message();
+            awaited.set(None);
             self.show_toast(store, "error", "会话已不存在");
             cx.flush_reactive()?;
             return Ok(());
@@ -322,9 +326,11 @@ impl LiliaDesktopApp {
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             self.spawn_load_conversation_selection(
                 dispatch_ctx,
-                None,
-                Some(conversation_id.to_owned()),
-                None,
+                SelectionLoad {
+                    project_id: None,
+                    conversation_id: Some(conversation_id.to_owned()),
+                    current_conversation_id: None,
+                },
             );
             return Ok(());
         }

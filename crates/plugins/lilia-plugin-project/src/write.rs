@@ -62,8 +62,10 @@ pub(crate) fn run(
             task_in_scope(service, scope, id)?;
             "updated"
         }
-        ProductCommand::CreateMilestone(_) | ProductCommand::ChangeMilestone { .. } => {
-            unreachable!("no tool changes milestones")
+        ProductCommand::CreateMilestone(_)
+        | ProductCommand::ChangeMilestone { .. }
+        | ProductCommand::ChangeConversation { .. } => {
+            unreachable!("no tool changes milestones or conversations")
         }
     };
     match service.execute(&call.meta(revision)?, &command) {

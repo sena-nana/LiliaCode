@@ -4002,6 +4002,8 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         title: String::from("Initial Task"),
         run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: 0,
+        labels: Vec::new(),
+        forked_from: None,
     }];
     initial.shell.active_project_id = String::from("proj-1");
     initial.shell.active_conversation_id = String::from("task-1");
@@ -4185,6 +4187,8 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
             title: String::from("Renamed Task"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
+            labels: Vec::new(),
+            forked_from: None,
         }]);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
@@ -4390,6 +4394,8 @@ fn stage2_sidebar_parent_project_stays_idle_when_conversation_selected() {
         title: String::from("Active Task"),
         run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: 0,
+        labels: Vec::new(),
+        forked_from: None,
     }];
     initial.shell.active_project_id = String::from("proj-1");
     initial.shell.active_conversation_id = String::from("task-1");
@@ -7077,6 +7083,7 @@ fn markdown_link_lightbox_and_stale_conversation_selection_guard() {
                 conversation_reasoning_effort: String::from("auto"),
                 messages: Vec::new(),
                 trajectory: None,
+                last_copied_turn: None,
                 subagents: Vec::new(),
                 interactions: Vec::new(),
                 checkpoints: Vec::new(),
@@ -7138,6 +7145,7 @@ fn a_selection_that_loads_is_only_replaced_by_a_later_one_of_its_own_window() {
             conversation_reasoning_effort: String::from("auto"),
             messages: Vec::new(),
             trajectory: None,
+            last_copied_turn: None,
             subagents: Vec::new(),
             interactions: Vec::new(),
             checkpoints: Vec::new(),
@@ -7762,6 +7770,8 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
             title: String::from("Beta"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 1_000,
+            labels: Vec::new(),
+            forked_from: None,
         },
         ConversationRow {
             id: String::from("t-a"),
@@ -7769,6 +7779,8 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
             title: String::from("Alpha"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 5_000,
+            labels: Vec::new(),
+            forked_from: None,
         },
         ConversationRow {
             id: String::from("t-c"),
@@ -7776,6 +7788,8 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
             title: String::from("Gamma"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 2_000,
+            labels: Vec::new(),
+            forked_from: None,
         },
     ];
     sort_sidebar_conversations(&mut rows, &[String::from("t-b")], "recent");
@@ -9696,15 +9710,6 @@ fn wave2_cross_conversation_message_search_markdown_export_system_theme_and_prom
     app.submit_prompt(WindowId::PRIMARY, document.context_mut())
         .expect("submit initial turn");
 
-    let hits = crate::app::workbench::search_messages_across_conversations(
-        &app.harness(),
-        "photon_flux_42",
-    );
-    assert!(
-        hits.contains_key(&conversation_id),
-        "cross-task search must match message body"
-    );
-
     // TimelineRetry must regenerate without appending a duplicate user message.
     let retry_row_id = {
         let entries = app
@@ -11360,13 +11365,11 @@ fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
         .expect("run unicode prompt");
     let _ = server_handle.join();
 
-    let hits =
-        crate::app::workbench::search_messages_across_conversations(&runtime, "中文target_token");
-    let snippet = hits.get(conversation.id.as_str()).expect("must match task");
-    assert!(
-        snippet.contains("中文target_token"),
-        "got snippet: {snippet}"
-    );
+    let query = lilia_harness::TextQuery::new("中文TARGET_token").unwrap();
+    let hits = runtime.message_search().search(&query, || true).unwrap();
+    let hits = hits.expect("a wanted search has an answer");
+    let found = hits.get(conversation.id.as_str()).expect("must match task");
+    assert_eq!(found.first(1, 80, 80)[0].excerpt.found, "中文target_token");
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(9108).expect("doc id");
@@ -13089,6 +13092,8 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
             title: String::from(long_conversation),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
+            labels: Vec::new(),
+            forked_from: None,
         },
         crate::store::ConversationRow {
             id: String::from("task-short"),
@@ -13096,6 +13101,8 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
             title: String::from(short_conversation),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
+            labels: Vec::new(),
+            forked_from: None,
         },
         crate::store::ConversationRow {
             id: String::from("task-temp"),
@@ -13103,6 +13110,8 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
             title: String::from(temp_conversation),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 0,
+            labels: Vec::new(),
+            forked_from: None,
         },
     ];
     initial.shell.active_project_id = String::from("proj-long");
@@ -14262,6 +14271,8 @@ fn sidebar_hides_archived_header_folder_buttons_and_conversation_leading_icons()
             title: String::from("Visible Project Task"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 2_000,
+            labels: Vec::new(),
+            forked_from: None,
         },
         crate::store::ConversationRow {
             id: String::from("task-proj-archived"),
@@ -14269,6 +14280,8 @@ fn sidebar_hides_archived_header_folder_buttons_and_conversation_leading_icons()
             title: String::from("Archived Project Task"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 1_900,
+            labels: Vec::new(),
+            forked_from: None,
         },
         crate::store::ConversationRow {
             id: String::from("task-temp-active"),
@@ -14276,6 +14289,8 @@ fn sidebar_hides_archived_header_folder_buttons_and_conversation_leading_icons()
             title: String::from("Visible Default Workspace Task"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 1_800,
+            labels: Vec::new(),
+            forked_from: None,
         },
         crate::store::ConversationRow {
             id: String::from("task-temp-archived"),
@@ -14283,6 +14298,8 @@ fn sidebar_hides_archived_header_folder_buttons_and_conversation_leading_icons()
             title: String::from("Archived Temp Task"),
             run_state: lilia_harness::ConversationRunState::Idle,
             updated_at_ms: 1_700,
+            labels: Vec::new(),
+            forked_from: None,
         },
     ];
     initial.shell.archived_project_ids = vec![String::from("proj-archived")];
@@ -15395,6 +15412,8 @@ fn live_stream_renders_user_before_interleaved_thinking_tool_thinking_and_reply_
         title: String::from("Chrono Task"),
         run_state: lilia_harness::ConversationRunState::Running,
         updated_at_ms: 0,
+        labels: Vec::new(),
+        forked_from: None,
     }];
     initial.shell.active_project_id = String::from("proj-1");
     initial.shell.active_conversation_id = String::from("task-1");
@@ -16409,6 +16428,8 @@ fn session_row(id: &str, project: &str, title: &str, age: i64) -> crate::store::
         title: title.to_owned(),
         run_state: lilia_harness::ConversationRunState::Idle,
         updated_at_ms: 1_000_000 - age,
+        labels: Vec::new(),
+        forked_from: None,
     }
 }
 

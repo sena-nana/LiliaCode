@@ -50,7 +50,8 @@ pub(crate) use checkpoints_and_media::{
     build_markdown_export_from_entries, write_artifact_preview_file,
 };
 pub(crate) use checkpoints_and_media::{
-    decode_image_rgba8_bytes, parse_unified_diff_to_hunks, search_matches_for_entries,
+    decode_image_rgba8_bytes, parse_unified_diff_to_hunks, refresh_search_matches,
+    search_matches_for_entries,
 };
 #[cfg(test)]
 pub(crate) use interactions::build_ask_user_answers;

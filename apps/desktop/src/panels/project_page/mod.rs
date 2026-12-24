@@ -11,7 +11,7 @@ mod milestones;
 mod new_task;
 mod overview;
 mod parts;
-mod picker;
+pub(super) mod picker;
 
 pub use dependencies::build_start_early_dialog;
 pub use milestone_dialogs::{build_complete_early_dialog, build_new_milestone_dialog};

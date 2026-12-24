@@ -256,7 +256,7 @@ fn covers(own: (ProductRevision, ProductRevision), revision: ProductRevision) ->
     own.0.get() <= revision.get() && revision.get() <= own.1.get()
 }
 
-fn user_command() -> ProductResult<ProductCommandMeta> {
+pub(super) fn user_command() -> ProductResult<ProductCommandMeta> {
     let key = uuid::Uuid::new_v4().to_string();
     let mut meta = ProductCommandMeta::create(key.clone(), IdempotencyKey::new(key)?)?;
     meta.actor = Some(Actor::User);

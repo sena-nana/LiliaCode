@@ -5,6 +5,7 @@
 //! Whoever follows the changes reads the events through a [`Subscription`] and the data itself.
 
 mod command;
+mod conversation;
 mod milestone;
 mod notify;
 mod outcome;
@@ -15,8 +16,10 @@ mod task;
 mod text;
 
 pub use command::{
-    MilestoneChange, MilestonePatch, NewMilestone, NewTask, ProductCommand, TaskChange, TaskPatch,
+    ConversationChange, MilestoneChange, MilestonePatch, NewMilestone, NewTask, ProductCommand,
+    TaskChange, TaskPatch,
 };
+pub use conversation::{LABEL_MAX_CHARS, clean_label, same_label, sort_labels};
 pub use milestone::{
     MilestoneOverview, MilestoneProgress, TaskCounts, accepts_tasks, allowed_milestone_statuses,
     milestone_overview, milestone_progress, milestone_prompt, tasks_to_add,

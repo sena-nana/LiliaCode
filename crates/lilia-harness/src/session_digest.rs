@@ -21,6 +21,9 @@ pub(crate) struct SessionDigest {
     pub(crate) unreported: Vec<(String, i64)>,
     /// The turn the log ends in, if it did not end.
     pub(crate) open_turn: Option<String>,
+    /// The turns whose message is in the log, each with the time it was sent, 0 if that was not
+    /// recorded.
+    pub(crate) sent: Vec<(String, i64)>,
     /// Each with the time it was started.
     pub(crate) subagent_sessions: Vec<(String, i64)>,
     /// The sessions whose earlier turns were summarized in this one.
@@ -131,6 +134,9 @@ impl SessionDigest {
             let at_ms = i64::try_from(envelope.meta.timestamp_unix_ms).unwrap_or(0);
             digest.last_event_at = digest.last_event_at.max(at_ms);
             match &envelope.event {
+                AgentEvent::UserMessage { turn_id, .. } => {
+                    digest.sent.push((turn_id.clone(), at_ms));
+                }
                 AgentEvent::Usage { turn_id, .. } => {
                     let usage = increases.next(envelope).unwrap_or_default();
                     let turn = turns.entry(turn_id).or_default();

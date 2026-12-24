@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::workplace::prepare_directory;
+use crate::store::SelectionLoad;
 
 impl LiliaDesktopApp {
     pub(super) fn spawn_turn_worker<F>(
@@ -1235,12 +1236,12 @@ impl LiliaDesktopApp {
                 streams.remove(conversation_id);
             }
             store.conversation().live().live_streams().set(streams);
-            self.spawn_load_conversation_selection(
-                dispatch_ctx.clone(),
-                (!active_project.is_empty()).then_some(active_project.clone()),
-                Some(sync_conversation.to_owned()),
-                None,
-            );
+            let shown = SelectionLoad {
+                project_id: (!active_project.is_empty()).then_some(active_project),
+                conversation_id: Some(sync_conversation.to_owned()),
+                current_conversation_id: None,
+            };
+            self.spawn_reload_selection(dispatch_ctx.clone(), store, shown);
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());

@@ -30,7 +30,9 @@ Checked items are currently usable as user-facing features. Unchecked items stil
 
 - [x] Project management: open local projects, rename, pin, archive, and delete. GitHub cloning has no UI yet.
 - [x] Project overview: see what needs you, how far tasks and milestones are, and the usage and cost of each conversation on the project page. Usage without a price or with incomplete records is marked.
-- [x] Conversations: each belongs to a project or the default workspace, with archive, pin, rename, fork, and move. A fork does not take over approvals, questions, or plan confirmations that still wait in the source.
+- [x] Conversations: each belongs to a project or the default workspace, with archive, pin, rename, fork, and move. A fork does not take over approvals, questions, or plan confirmations that still wait in the source. It shows its source and where its own part begins.
+- [x] Conversation tags: tags are shared by all projects; the sidebar search can filter conversations by one or more of them.
+- [x] Search across conversations: search titles and messages in the sidebar, and open a result right at its message.
 - [x] Tasks: create, edit, complete, archive, and delete tasks on the project page, with description, status, priority, completion criteria, and tags. Creating a task does not start an agent; a conversation linked to a task cannot move to another project.
 - [x] Links between tasks and conversations: start a conversation from a task, turn a conversation into a task, or link it to an existing one. A finished run never changes the status of a task.
 - [x] Agent access to tasks: agents can read the tasks of the project and, once approved, create and change them, check completion criteria, or complete a task. An outdated write is refused.
