@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use nana_ui::runtime::view::Store;
+use nana_ui::runtime::view::{Store, StorePath};
+
+use super::ToolsStoreStoreFields;
+use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields};
 
 pub const WORKSPACE_SEARCH_PAGE_SIZE: usize = 50;
 pub const WORKSPACE_SEARCH_MAX_FILE_BYTES: usize = 256 * 1024;
@@ -57,6 +60,26 @@ pub struct WorkspaceFileEntryRow {
     pub parent_path: String,
     pub is_dir: bool,
     pub depth: usize,
+}
+
+/// The files with unsaved edits by workspace and path, those of projects not shown now included.
+pub fn unsaved_files(store: Store<WorkbenchStore>) -> BTreeSet<(String, String)> {
+    let files = store.tools().files();
+    let shown = files.open_files_project_id().get_untracked();
+    let dirty = |workspace: &str, tabs: Vec<OpenFileTab>| -> Vec<(String, String)> {
+        tabs.into_iter()
+            .filter(|tab| tab.dirty)
+            .map(|tab| (workspace.to_owned(), tab.path))
+            .collect()
+    };
+    let mut unsaved = BTreeSet::from_iter(dirty(&shown, files.open_files().get_untracked()));
+    for stash in files.stashed_open_files().get_untracked() {
+        unsaved.extend(dirty(&stash.project_id, stash.tabs));
+    }
+    if files.selected_file_dirty().get_untracked() {
+        unsaved.insert((shown, files.selected_file_path().get_untracked()));
+    }
+    unsaved
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

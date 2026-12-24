@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 use lilia_contracts::ConversationWorkspace;
 use lilia_harness::{
-    ConversationId, GitConflictSide, GitDiffResult, HarnessError, LiliaHarnessRuntime, Project,
-    ShownHunk, SubagentNode, WorkspaceRef, WorkspaceSandbox, WorkspaceSearchOptions,
+    ConversationId, ConversationRunState, GitConflictSide, GitDiffResult, HarnessError,
+    LiliaHarnessRuntime, Project, ShownHunk, SubagentNode, WorkspaceRef, WorkspaceSandbox,
+    WorkspaceSearchOptions,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -998,9 +999,6 @@ impl LiliaDesktopApp {
             CodingMsg::GitWorktreeAdd { path, branch } => {
                 self.git_worktree_add_with_ctx(window_id, cx, context, path, branch)
             }
-            CodingMsg::GitWorktreeRemove(path) => {
-                self.git_worktree_remove_with_ctx(window_id, cx, context, &path)
-            }
             CodingMsg::GitStashesLoaded { project_id, result } => {
                 let Some(session) = self.windows.get(&window_id) else {
                     return Ok(());
@@ -1797,7 +1795,9 @@ impl LiliaDesktopApp {
                 toast_msg,
                 git,
                 worktrees,
+                removed,
             } => {
+                let lost = removed.and_then(|removed| self.drop_removed_files(&removed));
                 let Some(session) = self.windows.get(&window_id) else {
                     return Ok(());
                 };
@@ -1811,7 +1811,7 @@ impl LiliaDesktopApp {
                         store.tools().git().git_worktrees().set(rows);
                     }
                 }
-                self.show_toast(store, toast_tone, toast_msg);
+                self.show_done(store, toast_tone, &toast_msg, lost);
                 cx.flush_reactive()?;
                 self.sync_window_toast(window_id, cx)?;
                 Ok(())
@@ -1835,6 +1835,14 @@ impl LiliaDesktopApp {
                 Ok(())
             }
             CodingMsg::RequestGitInlineConfirm { kind, target } => {
+                let unsaved = if kind == "remove_worktree" {
+                    if self.removal_goes_elsewhere(window_id, cx, context, &target)? {
+                        return Ok(());
+                    }
+                    self.unsaved_files_under(&target)?
+                } else {
+                    Default::default()
+                };
                 if let Some(session) = self.windows.get(&window_id) {
                     session
                         .store
@@ -1847,6 +1855,12 @@ impl LiliaDesktopApp {
                             }
                             _ => String::new(),
                         });
+                    session
+                        .store
+                        .tools()
+                        .git()
+                        .pending_git_confirm_unsaved()
+                        .set(unsaved.into_iter().collect());
                     session
                         .store
                         .tools()

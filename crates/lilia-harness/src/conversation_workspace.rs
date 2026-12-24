@@ -104,6 +104,8 @@ pub enum WorktreeRemoval {
     /// Git cannot look into, for example because it or the repository was moved. A later message
     /// goes on from that branch in a new worktree.
     LeaveBehind,
+    /// Only gives up the worktree, which other conversations keep using. Refuses once none does.
+    KeepForOthers,
 }
 
 impl WorktreeRemoval {
@@ -126,7 +128,9 @@ impl WorktreeRemoval {
                 Err(HarnessError::WorktreeUnfinished)
             }
             Self::Discard(seen) if seen == left => Ok(()),
-            Self::Discard(_) | Self::LeaveBehind => Err(HarnessError::WorktreeChanged),
+            Self::Discard(_) | Self::LeaveBehind | Self::KeepForOthers => {
+                Err(HarnessError::WorktreeChanged)
+            }
         }
     }
 }
@@ -158,6 +162,30 @@ macro_rules! hold_directory {
     };
 }
 
+struct Occupant {
+    conversation: ConversationId,
+    title: String,
+    worktree: OccupiedWorktree,
+}
+
+/// How the worktree of an occupant lies to the directory it occupies.
+#[derive(PartialEq, Eq)]
+enum OccupiedWorktree {
+    None,
+    Same,
+    Inside,
+}
+
+fn titles_sharing(occupants: &[Occupant], conversation: &ConversationId) -> Vec<String> {
+    occupants
+        .iter()
+        .filter(|occupant| {
+            occupant.worktree == OccupiedWorktree::Same && occupant.conversation != *conversation
+        })
+        .map(|occupant| occupant.title.clone())
+        .collect()
+}
+
 /// What a conversation changed and work on its worktree, which may take long. It does not need the
 /// runtime, so a host can run it without keeping the runtime locked.
 #[derive(Clone)]
@@ -180,39 +208,132 @@ impl ConversationWorkspaces {
         Ok(Some(unfinished(&worktree)?))
     }
 
+    /// The other conversations that have the worktree of `conversation` as their own, by title.
+    pub fn sharing_worktree(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<Vec<String>, HarnessError> {
+        let ConversationWorkspace::Worktree(worktree) = load_workspace(&self.store, conversation)?
+        else {
+            return Ok(Vec::new());
+        };
+        let occupants = self.occupants(&worktree.path)?;
+        Ok(titles_sharing(&occupants, conversation))
+    }
+
+    /// Every conversation that works in `path` or below it, in its own worktree or its project's
+    /// directory.
+    fn occupants(&self, path: &str) -> Result<Vec<Occupant>, HarnessError> {
+        let Ok(root) = Path::new(path).canonicalize() else {
+            return Ok(Vec::new());
+        };
+        let mut projects = HashMap::new();
+        let mut occupants = Vec::new();
+        for conversation in self.store.list_conversations()? {
+            let (directory, own_worktree) = match &conversation.workspace {
+                ConversationWorkspace::Worktree(worktree) => {
+                    (Path::new(&worktree.path).canonicalize().ok(), true)
+                }
+                _ => {
+                    let directory = projects
+                        .entry(conversation.project_id.clone())
+                        .or_insert_with(|| {
+                            project_workspace_sandbox_for_store(
+                                &self.store,
+                                &conversation.project_id,
+                            )
+                            .ok()
+                            .map(|sandbox| sandbox.root().to_path_buf())
+                        });
+                    (directory.clone(), false)
+                }
+            };
+            let Some(directory) = directory.filter(|directory| directory.starts_with(&root)) else {
+                continue;
+            };
+            occupants.push(Occupant {
+                conversation: conversation.id,
+                title: conversation.title,
+                worktree: match (own_worktree, directory == root) {
+                    (false, _) => OccupiedWorktree::None,
+                    (true, true) => OccupiedWorktree::Same,
+                    (true, false) => OccupiedWorktree::Inside,
+                },
+            });
+        }
+        Ok(occupants)
+    }
+
+    /// Fails while a conversation works in the directory of `worktree`, or has its worktree in it.
+    fn check_unoccupied(&self, worktree: &ConversationWorktree) -> Result<(), HarnessError> {
+        for occupant in self.occupants(&worktree.path)? {
+            self.check_idle(&occupant.conversation)?;
+            if occupant.worktree == OccupiedWorktree::Inside {
+                return Err(HarnessError::WorktreeInUse);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_idle(&self, conversation: &ConversationId) -> Result<(), HarnessError> {
+        match self.engine.run_states().state(conversation) {
+            ConversationRunState::Running | ConversationRunState::WaitingUser => {
+                Err(HarnessError::ConversationRunning)
+            }
+            ConversationRunState::Idle | ConversationRunState::Failed => Ok(()),
+        }
+    }
+
     /// Removes the worktree of `conversation`. A later message gets a new one from the branch the
-    /// project then has checked out.
+    /// project then has checked out. A worktree that other conversations have as their own stays
+    /// with its branch, whatever `removal` says; their titles are returned.
     pub fn remove(
         &self,
         conversation: &ConversationId,
         removal: WorktreeRemoval,
-    ) -> Result<(), HarnessError> {
-        hold_directory!(conversation);
-        if matches!(
-            self.engine.run_states().state(conversation),
-            ConversationRunState::Running | ConversationRunState::WaitingUser
-        ) {
-            return Err(HarnessError::ConversationRunning);
-        }
+    ) -> Result<Vec<String>, HarnessError> {
+        // One order for all, so that two removals never wait for each other.
+        let occupants = self.occupants(&self.worktree_of(conversation)?.path)?;
+        let mut held: Vec<_> = occupants
+            .into_iter()
+            .map(|occupant| occupant.conversation)
+            .chain([conversation.clone()])
+            .collect();
+        held.sort();
+        held.dedup();
+        let locks: Vec<_> = held.iter().map(directory_lock).collect();
+        let _held: Vec<_> = locks
+            .iter()
+            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+            .collect();
+
+        self.check_idle(conversation)?;
         let worktree = self.worktree_of(conversation)?;
+        let sharing = titles_sharing(&self.occupants(&worktree.path)?, conversation);
         let mut from = None;
-        if removal == WorktreeRemoval::LeaveBehind {
+        if !sharing.is_empty() {
+            self.engine
+                .agent_processes()
+                .stop_session(conversation.as_str());
+        } else if removal == WorktreeRemoval::LeaveBehind {
             if unfinished(&worktree).is_ok() {
                 return Err(HarnessError::WorktreeChanged);
             }
             self.end_processes(conversation, &worktree);
             from = Some(worktree.branch.clone());
         } else {
+            self.check_unoccupied(&worktree)?;
             removal.check(&unfinished(&worktree)?)?;
             self.end_processes(conversation, &worktree);
-            delete_worktree(&worktree, &removal)?;
+            delete_worktree(&worktree, &removal, || self.check_unoccupied(&worktree))?;
         }
         replace_workspace(
             &self.store,
             conversation,
             &ConversationWorkspace::Worktree(worktree),
             ConversationWorkspace::PlannedWorktree { branch: None, from },
-        )
+        )?;
+        Ok(sharing)
     }
 
     /// Windows does not remove a directory that a process works in.
@@ -761,6 +882,7 @@ pub(crate) fn open_worktree(
 fn delete_worktree(
     worktree: &ConversationWorktree,
     removal: &WorktreeRemoval,
+    check_unoccupied: impl FnOnce() -> Result<(), HarnessError>,
 ) -> Result<(), HarnessError> {
     // A process that just ended may have written something.
     let left = unfinished(worktree)?;
@@ -768,6 +890,7 @@ fn delete_worktree(
     let sandbox = open_project_directory(worktree)?;
     let discard = matches!(removal, WorktreeRemoval::Discard(_));
     let path = Path::new(&worktree.path);
+    check_unoccupied()?;
     let remove =
         |force| git_worktree_remove_under(&sandbox, path.parent().unwrap_or(path), path, force);
     if let Err(error) = remove(discard) {

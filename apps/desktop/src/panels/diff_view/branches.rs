@@ -182,6 +182,7 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
                 let remove_target_id =
                     format!("{}{}", target_ids::DIFF_WORKTREE_REMOVE_PREFIX, wt_path);
                 let is_bare = wt.is_bare().get_untracked();
+                let is_main = wt.is_main().get_untracked();
                 widget(surface_item_card(SpacingStep::Sm)).children((
                     widget(
                         Stack::bar(0.0)
@@ -233,7 +234,7 @@ pub(super) fn build_git_worktrees_view(store: Store<WorkbenchStore>) -> impl Int
                                 open_target_id,
                             )
                         }),
-                        (!is_bare).then(|| {
+                        (!is_bare && !is_main).then(|| {
                             bind_target_dynamic(
                                 widget(
                                     Button::new("移除")

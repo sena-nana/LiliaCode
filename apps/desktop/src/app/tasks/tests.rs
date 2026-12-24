@@ -817,6 +817,92 @@ fn a_confirmation_only_answers_what_its_own_window_asked() {
 }
 
 #[test]
+fn closing_names_unsaved_files_of_projects_that_are_not_shown() {
+    let main = WindowId::PRIMARY;
+    let mut host = Host::open(&[main]);
+    let elsewhere = tempfile::tempdir().expect("other project");
+    let path = elsewhere.path().display().to_string();
+    let other = host
+        .app
+        .harness_read()
+        .create_project("另一个", Some(&path));
+    let other = other.expect("project").id.as_str().to_owned();
+
+    host.send(main, ShellMsg::SelectProject(host.project.clone()));
+    host.send(main, CodingMsg::SelectWorkspaceFile("a.txt".into()));
+    host.settle();
+    let edited = String::from("edited\n");
+    host.send(main, CodingMsg::ReplaceSelectedFileContent(edited.clone()));
+    host.send(main, CodingMsg::MarkWorkspaceFileDirty);
+    host.send(main, ShellMsg::SelectProject(other));
+    host.settle();
+    let files = host.store(main).tools().files();
+    assert!(files.open_files().get_untracked().is_empty());
+
+    ask_to_close(&mut host, main);
+    let message = host.store(main).shell().confirm_message().get_untracked();
+    assert!(message.contains("a.txt（tasks）"), "{message}");
+    host.send(main, ShellMsg::CancelPendingAction);
+
+    host.send(main, ShellMsg::SelectProject(host.project.clone()));
+    host.settle();
+    assert_eq!(files.selected_file_content().get_untracked(), edited);
+    host.send(main, ShellMsg::SelectTab(WorkbenchTab::Files));
+    host.send(main, CodingMsg::SaveWorkspaceFile);
+    host.settle();
+    let cx = host.documents.get_mut(&main).unwrap().context_mut();
+    let update = host.app.handle_close_requested(main, Some(cx));
+    assert_eq!(update.window_commands, [WindowCommand::Close(main)]);
+}
+
+fn edit(host: &mut Host, window: WindowId, content: &str) {
+    host.send(window, CodingMsg::SelectWorkspaceFile("a.txt".into()));
+    host.settle();
+    host.send(
+        window,
+        CodingMsg::ReplaceSelectedFileContent(content.into()),
+    );
+    host.send(window, CodingMsg::MarkWorkspaceFileDirty);
+}
+
+#[test]
+fn deleting_a_project_names_unsaved_files_of_every_window_and_forgets_them() {
+    let main = WindowId::PRIMARY;
+    let mut host = Host::open(&[main, SECOND]);
+    let project = host.project.clone();
+    for window in [main, SECOND] {
+        host.send(window, ShellMsg::SelectProject(project.clone()));
+    }
+    host.settle();
+    let delete = || ShellMsg::RequestConfirm(PendingConfirmAction::DeleteProject(project.clone()));
+    let message = |host: &Host| host.store(main).shell().confirm_message().get_untracked();
+    host.send(main, delete());
+    assert!(!message(&host).contains("a.txt"));
+
+    // Edited while the question is open: it is asked again instead of losing the edit.
+    edit(&mut host, SECOND, "second\n");
+    host.send(main, ShellMsg::ConfirmPendingAction);
+    assert!(has_project(&host) && asks(&host, main));
+    assert!(message(&host).contains("a.txt"));
+    host.send(main, ShellMsg::CancelPendingAction);
+    assert!(!host.app.unsaved_files_in(&project).is_empty());
+
+    // The edit of the second window is stashed, so that only the stash knows it.
+    let default = lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID;
+    host.send(SECOND, ShellMsg::SelectProject(default.into()));
+    host.settle();
+    host.send(main, delete());
+    assert!(message(&host).contains("a.txt"));
+    host.send(main, ShellMsg::ConfirmPendingAction);
+    host.settle();
+    assert!(!has_project(&host));
+    assert!(host.app.unsaved_files_in(&project).is_empty());
+    let cx = host.documents.get_mut(&SECOND).unwrap().context_mut();
+    let update = host.app.handle_close_requested(SECOND, Some(cx));
+    assert_eq!(update.window_commands, [WindowCommand::Close(SECOND)]);
+}
+
+#[test]
 fn canceling_another_question_does_not_stop_quitting() {
     let mut host = Host::open(&[WindowId::PRIMARY, SECOND]);
     new_task_title(&host, SECOND, "还没创建");

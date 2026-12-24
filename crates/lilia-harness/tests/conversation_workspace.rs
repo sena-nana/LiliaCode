@@ -408,6 +408,92 @@ fn a_worktree_in_use_or_changed_since_it_was_looked_at_is_not_removed() {
 }
 
 #[test]
+fn a_worktree_that_another_conversation_has_too_stays_with_its_branch() {
+    let fixture = Fixture::new();
+    let workspaces = fixture.runtime.workspaces();
+    let root = fixture.repository.path();
+    let on_branch = |title| {
+        let conversation = fixture.conversation(title, true);
+        fixture
+            .runtime
+            .name_planned_branch(&conversation.id, "work")
+            .unwrap();
+        fixture.write(&conversation, "a.txt", "changed\n");
+        conversation
+    };
+    let first = on_branch("first");
+    let directory = fixture.directory(&first);
+    let worktree = directory.parent().unwrap().display().to_string();
+    git(root, &["worktree", "remove", "--force", &worktree]);
+    git(root, &["branch", "-D", "work"]);
+    let second = on_branch("second");
+    assert_eq!(fixture.directory(&second), directory);
+    workspaces
+        .commit_conversation_files(&second.id, &["a.txt".into()], "work")
+        .unwrap();
+    fixture.write(&second, "b.txt", "not committed\n");
+
+    let seen = workspaces.unfinished(&first.id).unwrap().unwrap();
+    assert_eq!(workspaces.sharing_worktree(&first.id).unwrap(), ["second"]);
+    let kept = workspaces.remove(&first.id, WorktreeRemoval::Discard(seen));
+    assert_eq!(kept.unwrap(), ["second"]);
+    fixture.runtime.delete_conversation(&first.id).unwrap();
+    assert_eq!(read(&directory, "b.txt"), "not committed\n");
+    assert_eq!(git(root, &["log", "-1", "--format=%s", "work"]), "work\n");
+
+    // Whoever was told that it stays does not remove the last one's.
+    assert!(matches!(
+        workspaces.remove(&second.id, WorktreeRemoval::KeepForOthers),
+        Err(HarnessError::WorktreeChanged)
+    ));
+    let seen = workspaces.unfinished(&second.id).unwrap().unwrap();
+    let kept = workspaces.remove(&second.id, WorktreeRemoval::Discard(seen));
+    assert!(kept.unwrap().is_empty());
+    assert!(!directory.exists());
+}
+
+#[test]
+fn a_worktree_that_others_work_in_is_not_removed() {
+    let fixture = Fixture::new();
+    let workspaces = fixture.runtime.workspaces();
+    let owner = fixture.conversation("owner", true);
+    fixture.write(&owner, "a.txt", "changed\n");
+    let directory = fixture.directory(&owner);
+    let seen = workspaces.unfinished(&owner.id).unwrap().unwrap();
+    let project = fixture
+        .runtime
+        .create_project("inside", Some(&directory.display().to_string()))
+        .unwrap();
+    let neighbour = fixture
+        .runtime
+        .create_conversation(Some(&project.id), "neighbour")
+        .unwrap();
+
+    let (sender, answers) = std::sync::mpsc::channel();
+    let (during_turn, id, discard) = (
+        workspaces.clone(),
+        owner.id.clone(),
+        WorktreeRemoval::Discard(seen),
+    );
+    let removal = discard.clone();
+    fixture.adapter.set_script(move |_| {
+        let _ = sender.send(during_turn.remove(&id, removal.clone()));
+        text("done")
+    });
+    fixture
+        .runtime
+        .run_conversation_prompt(&neighbour.id, "go")
+        .unwrap();
+    assert!(matches!(
+        answers.recv().unwrap(),
+        Err(HarnessError::ConversationRunning)
+    ));
+    assert_eq!(read(&directory, "a.txt"), "changed\n");
+    workspaces.remove(&owner.id, discard).unwrap();
+    assert!(!directory.exists());
+}
+
+#[test]
 fn ignored_files_go_only_when_they_were_named() {
     let fixture = Fixture::new();
     std::fs::write(

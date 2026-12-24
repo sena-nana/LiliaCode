@@ -1,6 +1,7 @@
 use super::files::compute_workspace_file_mtime_and_hash;
 use super::*;
 use crate::app::tasks::{CancelToken, Policy, Task, TaskKey, TaskOutcome};
+use crate::messages::{RemovedWorktree, WorkplaceMsg, WorktreeEnd};
 use crate::store::{WorkbenchTab, is_dock_pane_front_untracked};
 
 const GIT_REFRESH: &str = "git.refresh";
@@ -1171,12 +1172,80 @@ impl LiliaDesktopApp {
         })
     }
 
+    /// The worktree of a conversation goes the way of that conversation, which also resets it, and
+    /// one at work stays. Returns `false` for any other worktree, which the user is asked about here.
+    pub(super) fn removal_goes_elsewhere(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        path: &str,
+    ) -> Result<bool, DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(true);
+        };
+        let store = session.store;
+        let real = |path: &str| Path::new(path.trim()).canonicalize().ok();
+        let removed = real(path);
+        let mut owners = Vec::new();
+        let mut others = Vec::new();
+        for conversation in self.harness_read().list_conversations()? {
+            if let ConversationWorkspace::Worktree(worktree) = &conversation.workspace {
+                if worktree.path == path.trim()
+                    || removed.is_some() && real(&worktree.path) == removed
+                {
+                    owners.push(conversation);
+                } else {
+                    others.extend(real(&worktree.path));
+                }
+            }
+        }
+        let rows = store.tools().git().git_worktrees().get_untracked();
+        others.extend(rows.iter().filter_map(|row| real(&row.path)));
+        let contains_others = removed.as_ref().is_some_and(|removed| {
+            others
+                .iter()
+                .any(|other| other != removed && other.starts_with(removed))
+        });
+        let is_main = rows
+            .iter()
+            .any(|row| row.is_main && removed.is_some() && real(&row.path) == removed);
+        let refusal = if is_main {
+            String::from("这是仓库的主工作树，不能移除")
+        } else if contains_others {
+            String::from("目录中还有其他工作树，不能移除")
+        } else if owners.len() > 1 {
+            let count = owners.len();
+            let titles: Vec<String> = owners.into_iter().map(|owner| owner.title).collect();
+            let titles = crate::app::workplace::quoted_titles(&titles);
+            format!(
+                "有 {count} 个会话在使用这个工作树：{titles}。请先在这些会话自己的菜单中删除会话，或删除工作树并选择“不再使用”"
+            )
+        } else if self.directory_in_use(store, path)? {
+            String::from("会话正在运行，请先停止")
+        } else if let Some(owner) = owners.first() {
+            let end = WorkplaceMsg::EndWorktree {
+                conversation_id: owner.id.as_str().to_owned(),
+                end: WorktreeEnd::Remove,
+            };
+            self.handle_workplace_message(window_id, cx, context, end)?;
+            return Ok(true);
+        } else {
+            return Ok(false);
+        };
+        self.show_toast(store, "warning", refusal);
+        cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
+        Ok(true)
+    }
+
     pub(super) fn git_worktree_remove_with_ctx(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         path: &str,
+        told_unsaved: Vec<String>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -1198,11 +1267,26 @@ impl LiliaDesktopApp {
         };
         let write = GitWrite::new("info")
             .changes(GitChange::Worktrees)
+            .removes(RemovedWorktree {
+                workspaces: self.workspaces_under(&trimmed)?,
+                told_unsaved,
+                kept_for: Vec::new(),
+            })
             .immediate(force);
         self.run_git_write(window_id, cx, context, write, move |h, pid| {
             let approved_root = h.paths().home().join("worktrees");
-            h.workspace_git_worktree_remove_under(pid, &approved_root, Path::new(&trimmed), force)
+            let path = Path::new(&trimmed);
+            h.workspace_git_worktree_remove_under(pid, &approved_root, path, force)
                 .map(|()| msg)
+                .map_err(|error| {
+                    if path.is_dir() && !path.join(".git").exists() {
+                        git_error(
+                            "该文件夹已不是工作树，无法移除。如不再需要它的记录，请在仓库中运行 git worktree prune 清理",
+                        )
+                    } else {
+                        error
+                    }
+                })
         })
     }
 
@@ -1575,7 +1659,20 @@ impl LiliaDesktopApp {
                 let commit = git.pending_git_confirm_commit().get_untracked();
                 self.drop_stash(window_id, cx, context, idx, Some(commit))
             }
-            "remove_worktree" => self.git_worktree_remove_with_ctx(window_id, cx, context, &target),
+            "remove_worktree" => {
+                if self.removal_goes_elsewhere(window_id, cx, context, &target)? {
+                    return Ok(());
+                }
+                let git = store.tools().git();
+                let told = git.pending_git_confirm_unsaved().get_untracked();
+                let unsaved = self.unsaved_files_under(&target)?;
+                // Another window may have edited files that the question did not name.
+                if unsaved.iter().any(|path| !told.contains(path)) {
+                    let ask = CodingMsg::RequestGitInlineConfirm { kind, target };
+                    return self.handle_coding_message(window_id, cx, context, ask);
+                }
+                self.git_worktree_remove_with_ctx(window_id, cx, context, &target, told)
+            }
             "merge_abort" => self.git_merge_abort_with_ctx(window_id, cx, context),
             _ => Ok(()),
         }
@@ -1627,6 +1724,7 @@ struct GitWrite {
     slow: bool,
     immediate: bool,
     commit_message: String,
+    removed: Option<RemovedWorktree>,
 }
 
 impl GitWrite {
@@ -1638,7 +1736,13 @@ impl GitWrite {
             slow: false,
             immediate: false,
             commit_message: String::new(),
+            removed: None,
         }
+    }
+
+    fn removes(mut self, worktree: RemovedWorktree) -> Self {
+        self.removed = Some(worktree);
+        self
     }
 
     fn changes(mut self, change: GitChange) -> Self {
@@ -1886,6 +1990,7 @@ fn write_outcome(
             toast_msg,
             git,
             worktrees: load_git_worktree_rows(harness, project_id).map_err(|err| err.to_string()),
+            removed: write.removed,
         }),
     }
 }
@@ -1936,7 +2041,10 @@ fn load_git_worktree_rows(
         .map(|items| {
             items
                 .into_iter()
-                .map(|wt| GitWorktreeRow {
+                .enumerate()
+                .map(|(index, wt)| GitWorktreeRow {
+                    // Git lists the main worktree first.
+                    is_main: index == 0,
                     path: wt.path,
                     branch: wt.branch.unwrap_or_default(),
                     head: wt.head.unwrap_or_default(),

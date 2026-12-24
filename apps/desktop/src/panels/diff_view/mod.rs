@@ -743,10 +743,12 @@ pub fn build_diff_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 "drop_stash" => format!("确认丢弃暂存条目 #{target}？"),
                 "remove_worktree" => {
                     let force = tools.git().git_worktree_force_remove().get();
+                    let unsaved = tools.git().pending_git_confirm_unsaved().get();
+                    let unsaved = crate::app::unsaved_files_note(&unsaved).unwrap_or_default();
                     if force {
-                        format!("确认强制移除工作树 {target}？")
+                        format!("确认强制移除工作树 {target}？{unsaved}")
                     } else {
-                        format!("确认移除工作树 {target}？")
+                        format!("确认移除工作树 {target}？{unsaved}")
                     }
                 }
                 "merge_abort" => String::from("确认中止当前合并并恢复合并前状态？"),

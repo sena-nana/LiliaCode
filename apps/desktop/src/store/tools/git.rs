@@ -24,6 +24,8 @@ pub struct GitWorktreeRow {
     pub path: String,
     pub branch: String,
     pub head: String,
+    /// Holds the repository itself, so it cannot be removed.
+    pub is_main: bool,
     pub is_bare: bool,
     pub is_detached: bool,
     pub is_locked: bool,
@@ -394,6 +396,8 @@ pub struct GitStore {
     pub pending_git_confirm_kind: String,
     pub pending_git_confirm_target: String,
     pub pending_git_confirm_commit: String,
+    /// The unsaved files the pending removal of a worktree takes away.
+    pub pending_git_confirm_unsaved: Vec<String>,
     pub diff_commit_expanded: bool,
 }
 
@@ -442,6 +446,7 @@ impl GitStore {
             pending_git_confirm_kind: String::new(),
             pending_git_confirm_target: String::new(),
             pending_git_confirm_commit: String::new(),
+            pending_git_confirm_unsaved: Vec::new(),
             diff_commit_expanded: false,
         }
     }

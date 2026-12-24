@@ -26,12 +26,14 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        let fallback_files = self
-            .composer
-            .active_conversation_checkpoints
-            .iter()
+        let fallback_files = store
+            .conversation()
+            .timeline()
+            .checkpoints()
+            .get_untracked()
+            .into_iter()
             .find(|cp| cp.turn_id == turn_id)
-            .map(|cp| cp.files.clone())
+            .map(|cp| cp.files)
             .unwrap_or_default();
         let conv = store.conversation();
         conv.overlays()

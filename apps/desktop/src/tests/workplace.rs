@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lilia_harness::{ConversationId, LiliaPermissionMode};
+use lilia_contracts::ConversationWorkspace;
+use lilia_harness::{ConversationId, LiliaPermissionMode, ProjectId, WorktreeRemoval};
+use nana_ui::runtime::DocumentId;
+use nana_ui::runtime::host::RuntimeDocument;
 use nana_ui::runtime::view::StorePath;
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, gpu_probe};
@@ -11,15 +14,15 @@ use serde_json::json;
 use super::desk::{Desk, git, repository, snapshot};
 use super::support::{ScriptedAdapter, text, tool_call};
 use crate::messages::{
-    CodingMsg, ConversationMsg, ParallelChoice, PendingConfirmAction, SettingsMsg, ShellMsg,
-    TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
+    CodingMsg, ConversationMsg, DesktopMessage, MergeDone, ParallelChoice, PendingConfirmAction,
+    RemovedWorktree, SettingsMsg, ShellMsg, TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
 };
 use crate::store::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, GitStoreStoreFields,
     LiveStreamStoreStoreFields, MergeStoreStoreFields, MergeTarget, SettingsSection,
     SettingsStoreStoreFields, ShellStoreStoreFields, TerminalStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab, Workplace,
-    WorkplaceStoreStoreFields,
+    WorkplaceStoreStoreFields, active_workspace_id, unsaved_files,
 };
 use crate::target_ids;
 
@@ -290,6 +293,425 @@ fn content_that_no_commit_has_keeps_the_worktree_unless_the_user_lets_it_go() {
     assert!(desk.confirm_text().contains("local/"));
     desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
     assert!(!worktree.exists());
+}
+
+#[test]
+fn a_worktree_does_not_go_with_unsaved_files_of_another_window_unless_told() {
+    let other = WindowId(2);
+    for merged in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let repository = repository();
+        let (mut desk, adapter) = open(home.path(), repository.path());
+        let (conversation, worktree) =
+            desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+        git(&worktree, &["commit", "-qam", "work"]);
+
+        let id = DocumentId::new(9_101).unwrap();
+        let mut document = RuntimeDocument::new(id);
+        desk.app
+            .mount_window(other, document.context_mut(), id)
+            .unwrap();
+        let mut edit = |desk: &mut Desk, path: &str| {
+            let cx = document.context_mut();
+            desk.app
+                .select_conversation(other, cx, &conversation)
+                .unwrap();
+            for message in [
+                CodingMsg::SelectWorkspaceFile(path.into()),
+                CodingMsg::ReplaceSelectedFileContent("unsaved\n".into()),
+                CodingMsg::MarkWorkspaceFileDirty,
+            ] {
+                desk.app
+                    .process_desktop_message(other, cx, None, message.into())
+                    .unwrap();
+            }
+        };
+        let unsaved =
+            |desk: &Desk| unsaved_files(desk.app.window_session(other).unwrap().store).len();
+        edit(&mut desk, "src/a.rs");
+
+        if merged {
+            desk.send(WorkplaceMsg::OpenMerge);
+            let merge = desk.store().conversation().workplace().merge();
+            assert!(!merge.remove_worktree().get_untracked());
+            desk.click(target_ids::MERGE_REMOVE_WORKTREE);
+            assert_eq!(merge.unsaved_files().get_untracked(), ["src/a.rs"]);
+
+            edit(&mut desk, "src/b.rs");
+            desk.click(target_ids::MERGE_CONFIRM);
+            assert!(merge.open().get_untracked() && worktree.exists());
+            assert_eq!(unsaved(&desk), 2);
+            desk.click(target_ids::MERGE_CONFIRM);
+        } else {
+            desk.send(WorkplaceMsg::EndWorktree {
+                conversation_id: conversation.clone(),
+                end: WorktreeEnd::Remove,
+            });
+            assert!(desk.confirm_text().contains("src/a.rs"));
+            desk.click(target_ids::CONFIRM_DIALOG_CONFIRM);
+        }
+        assert!(!worktree.exists());
+        assert_eq!(unsaved(&desk), 0);
+    }
+}
+
+#[test]
+fn files_edited_while_the_worktree_is_removed_are_named_afterwards() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let (mut desk, adapter) = open(home.path(), repository.path());
+    let (conversation, worktree) =
+        desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    git(&worktree, &["commit", "-qam", "work"]);
+    git(repository.path(), &["merge", "-q", "work"]);
+    let edit = |desk: &mut Desk| {
+        for path in ["src/a.rs", "src/b.rs"] {
+            desk.send(CodingMsg::SelectWorkspaceFile(path.into()));
+            desk.send(CodingMsg::ReplaceSelectedFileContent("unsaved\n".into()));
+            desk.send(CodingMsg::MarkWorkspaceFileDirty);
+        }
+    };
+    let gone = || RemovedWorktree {
+        workspaces: vec![active_workspace_id(desk.store())],
+        told_unsaved: vec![String::from("src/a.rs")],
+        kept_for: Vec::new(),
+    };
+    let removed = |end| WorkplaceMsg::WorktreeRemoved {
+        conversation_id: conversation.clone(),
+        end,
+        left_behind: false,
+        removed: gone(),
+    };
+    let merged = WorkplaceMsg::MergeDone {
+        conversation_id: conversation.clone(),
+        result: Ok(MergeDone {
+            message: String::from("已合入"),
+            pull_request: None,
+            removal: Some(Ok(gone())),
+        }),
+    };
+    for done in [
+        merged,
+        removed(WorktreeEnd::Remove),
+        removed(WorktreeEnd::Delete),
+    ] {
+        edit(&mut desk);
+        if matches!(&done, WorkplaceMsg::WorktreeRemoved { end, .. } if *end == WorktreeEnd::Delete)
+        {
+            let harness = desk.app.harness_arc();
+            let workspaces = harness.read().unwrap().workspaces();
+            let removal = WorktreeRemoval::Finished {
+                ignored: Vec::new(),
+            };
+            let conversation = ConversationId::new(&conversation).unwrap();
+            workspaces.remove(&conversation, removal).unwrap();
+        }
+        desk.send(done);
+        let toast = desk.store().shell().toast_message().get_untracked();
+        assert!(toast.contains("src/b.rs"), "{toast}");
+        assert!(!toast.contains("src/a.rs"), "{toast}");
+        assert!(unsaved_files(desk.store()).is_empty());
+    }
+}
+
+/// A second window with its document.
+struct Beside(RuntimeDocument);
+
+impl Beside {
+    const WINDOW: WindowId = WindowId(2);
+
+    fn open(desk: &mut Desk, show: ShellMsg) -> Self {
+        let id = DocumentId::new(9_101).unwrap();
+        let mut document = RuntimeDocument::new(id);
+        desk.app
+            .mount_window(Self::WINDOW, document.context_mut(), id)
+            .unwrap();
+        let mut window = Self(document);
+        window.send(desk, show);
+        window
+    }
+
+    fn send(&mut self, desk: &mut Desk, message: impl Into<DesktopMessage>) {
+        let cx = self.0.context_mut();
+        desk.app
+            .process_desktop_message(Self::WINDOW, cx, None, message.into())
+            .unwrap();
+    }
+
+    fn edit(&mut self, desk: &mut Desk, path: &str) {
+        self.send(desk, CodingMsg::SelectWorkspaceFile(path.into()));
+        let content = String::from("unsaved\n");
+        self.send(desk, CodingMsg::ReplaceSelectedFileContent(content));
+        self.send(desk, CodingMsg::MarkWorkspaceFileDirty);
+    }
+
+    fn unsaved(&self, desk: &Desk) -> Vec<String> {
+        let files = unsaved_files(desk.app.window_session(Self::WINDOW).unwrap().store);
+        files.into_iter().map(|(_, path)| path).collect()
+    }
+}
+
+fn open_project(desk: &Desk, directory: &Path) -> String {
+    let harness = desk.app.harness_arc();
+    let directory = directory.display().to_string();
+    let project = harness
+        .read()
+        .unwrap()
+        .create_project("beside", Some(&directory));
+    project.unwrap().id.as_str().to_owned()
+}
+
+fn remove_by_path(worktree: &Path) -> CodingMsg {
+    CodingMsg::RequestGitInlineConfirm {
+        kind: String::from("remove_worktree"),
+        target: worktree.display().to_string(),
+    }
+}
+
+#[test]
+fn removing_a_plain_worktree_names_unsaved_files_of_other_windows() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    let (mut desk, _) = open(home.path(), root);
+    let worktree = home.path().join("worktrees/plain");
+    let path = worktree.display().to_string();
+    git(root, &["worktree", "add", "-q", "-b", "plain", &path]);
+    let project = open_project(&desk, &worktree);
+    let mut other = Beside::open(&mut desk, ShellMsg::SelectProject(project));
+    other.edit(&mut desk, "src/a.rs");
+
+    desk.send(remove_by_path(&worktree));
+    let asked = desk.store().tools().git().pending_git_confirm_unsaved();
+    assert_eq!(asked.get_untracked(), ["src/a.rs"]);
+
+    other.edit(&mut desk, "src/b.rs");
+    desk.send(CodingMsg::ConfirmGitInlineAction);
+    assert!(worktree.exists());
+    assert_eq!(asked.get_untracked(), ["src/a.rs", "src/b.rs"]);
+    assert_eq!(other.unsaved(&desk), ["src/a.rs", "src/b.rs"]);
+
+    desk.send(CodingMsg::ConfirmGitInlineAction);
+    assert!(!worktree.exists());
+    assert!(other.unsaved(&desk).is_empty());
+}
+
+#[test]
+fn a_directory_that_holds_worktrees_of_others_cannot_be_removed() {
+    let repository = repository();
+    let root = repository.path();
+    std::fs::write(root.join(".git/info/exclude"), "home/\n").unwrap();
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let (mut desk, adapter) = open(&home, root);
+    let (_, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    git(&worktree, &["commit", "-qam", "work"]);
+    let outer = home.join("worktrees/outer");
+    let inner = outer.join("inner");
+    for (branch, path) in [("outer", &outer), ("inner", &inner)] {
+        let path = path.display().to_string();
+        git(root, &["worktree", "add", "-q", "-b", branch, &path]);
+    }
+    let shell = desk.store().shell();
+    let inline = desk.store().tools().git().pending_git_confirm_kind();
+    let refused = |desk: &mut Desk, path: &Path| {
+        desk.send(remove_by_path(path));
+        assert!(!shell.confirm_open().get_untracked());
+        assert!(inline.get_untracked().is_empty());
+        shell.toast_message().get_untracked()
+    };
+    assert!(refused(&mut desk, root).contains("其他工作树"));
+
+    desk.send(CodingMsg::GitRefreshWorktrees);
+    let rows = desk.store().tools().git().git_worktrees().get_untracked();
+    let main: Vec<_> = rows.iter().filter(|row| row.is_main).collect();
+    assert_eq!(main.len(), 1);
+    assert_eq!(Path::new(&main[0].path), root.canonicalize().unwrap());
+    assert!(refused(&mut desk, root).contains("主工作树"));
+    assert!(refused(&mut desk, &outer).contains("其他工作树"));
+    assert!(worktree.join("src/a.rs").exists());
+
+    desk.send(remove_by_path(&inner));
+    desk.send(CodingMsg::ConfirmGitInlineAction);
+    assert!(!inner.exists());
+}
+
+#[test]
+fn a_worktree_that_two_conversations_have_stays_until_the_last_one_ends_it() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    let (mut desk, adapter) = open(home.path(), root);
+    let (first, worktree) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    let path = worktree.display().to_string();
+    git(root, &["worktree", "remove", "--force", &path]);
+    git(root, &["branch", "-D", "work"]);
+    let (second, same) = desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    assert_eq!(same, worktree);
+    let title = |desk: &Desk, id: &str| {
+        let rows = desk.store().shell().conversations().get_untracked();
+        rows.into_iter().find(|row| row.id == id).unwrap().title
+    };
+    let mut other = Beside::open(&mut desk, ShellMsg::SelectConversation(second.clone()));
+    other.edit(&mut desk, "src/b.rs");
+
+    desk.send(remove_by_path(&worktree));
+    let toast = desk.store().shell().toast_message().get_untracked();
+    for conversation in [&first, &second] {
+        assert!(toast.contains(&title(&desk, conversation)), "{toast}");
+    }
+
+    desk.send(ShellMsg::SelectConversation(first.clone()));
+    desk.send(WorkplaceMsg::MergeDone {
+        conversation_id: first.clone(),
+        result: Ok(MergeDone {
+            message: String::from("已合入 main"),
+            pull_request: None,
+            removal: Some(Ok(RemovedWorktree {
+                workspaces: Vec::new(),
+                told_unsaved: Vec::new(),
+                kept_for: vec![title(&desk, &second)],
+            })),
+        }),
+    });
+    let toast = desk.store().shell().toast_message().get_untracked();
+    assert!(toast.contains("已合入 main"), "{toast}");
+    assert!(toast.contains(&title(&desk, &second)), "{toast}");
+
+    desk.set_running(&[&second]);
+    desk.send(ShellMsg::RequestConfirm(
+        PendingConfirmAction::DeleteConversation(first.clone()),
+    ));
+    let asked = desk.confirm_text();
+    assert!(asked.contains("会保留"), "{asked}");
+    assert!(asked.contains(&title(&desk, &second)), "{asked}");
+    assert!(!asked.contains("src/"), "{asked}");
+    desk.send(ShellMsg::ConfirmPendingAction);
+    desk.set_running(&[]);
+    let shown = desk.store().shell().conversations().get_untracked();
+    assert!(shown.iter().all(|row| row.id != first));
+    assert!(worktree.join("src/a.rs").exists());
+    assert_eq!(other.unsaved(&desk), ["src/b.rs"]);
+
+    desk.send(remove_by_path(&worktree));
+    assert!(desk.confirm_text().contains("src/b.rs"));
+    desk.send(ShellMsg::ConfirmPendingAction);
+    assert!(!worktree.exists());
+}
+
+#[test]
+fn a_folder_that_is_no_worktree_any_more_stays_with_its_record() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    let (mut desk, _) = open(home.path(), root);
+    let former = home.path().join("worktrees/former");
+    let path = former.display().to_string();
+    git(root, &["worktree", "add", "-q", "-b", "former", &path]);
+    std::fs::remove_file(former.join(".git")).unwrap();
+
+    desk.send(remove_by_path(&former));
+    let refused = desk
+        .try_send(CodingMsg::ConfirmGitInlineAction)
+        .unwrap_err();
+    assert!(refused.to_string().contains("已不是工作树"), "{refused}");
+    desk.send(CodingMsg::GitRefreshWorktrees);
+    assert!(former.join("src/a.rs").exists());
+    let rows = desk.store().tools().git().git_worktrees().get_untracked();
+    assert!(rows.iter().any(|row| Path::new(&row.path) == former));
+}
+
+#[test]
+fn removing_the_worktree_of_a_conversation_by_its_path_ends_it_as_the_conversation_would() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let root = repository.path();
+    let (mut desk, adapter) = open(home.path(), root);
+    let (conversation, worktree) =
+        desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    git(&worktree, &["commit", "-qam", "work"]);
+    git(root, &["merge", "-q", "work"]);
+    desk.send(ShellMsg::ToggleArchiveConversation(conversation.clone()));
+    let project = open_project(&desk, &worktree);
+    let neighbour = {
+        let harness = desk.app.harness_arc();
+        let harness = harness.read().unwrap();
+        let project = ProjectId::new(&project).unwrap();
+        let created = harness.create_conversation(Some(&project), "旁边");
+        created.unwrap().id.as_str().to_owned()
+    };
+    let mut other = Beside::open(&mut desk, ShellMsg::SelectProject(project));
+    other.edit(&mut desk, "src/a.rs");
+    desk.start_new();
+    let shell = desk.store().shell();
+    let inline = desk.store().tools().git().pending_git_confirm_kind();
+
+    for running in [&conversation, &neighbour] {
+        desk.set_running(&[running]);
+        desk.send(remove_by_path(&worktree));
+        assert!(shell.toast_message().get_untracked().contains("正在运行"));
+        assert!(!shell.confirm_open().get_untracked());
+        assert!(inline.get_untracked().is_empty());
+
+        // Started while the question was open.
+        desk.set_running(&[]);
+        desk.send(remove_by_path(&worktree));
+        assert!(desk.confirm_text().contains("src/a.rs"));
+        desk.set_running(&[running]);
+        desk.send(ShellMsg::ConfirmPendingAction);
+        assert!(worktree.exists());
+        assert_eq!(other.unsaved(&desk), ["src/a.rs"]);
+        desk.set_running(&[]);
+    }
+
+    desk.send(remove_by_path(&worktree));
+    assert!(inline.get_untracked().is_empty());
+    desk.send(ShellMsg::ConfirmPendingAction);
+    assert!(!worktree.exists());
+    assert!(other.unsaved(&desk).is_empty());
+    let harness = desk.app.harness_arc();
+    let conversation = ConversationId::new(&conversation).unwrap();
+    let workspace = harness
+        .read()
+        .unwrap()
+        .conversation_workspace(&conversation);
+    assert!(matches!(
+        workspace.unwrap(),
+        ConversationWorkspace::PlannedWorktree { .. }
+    ));
+}
+
+#[test]
+fn a_choice_to_keep_the_worktree_survives_a_change_of_unsaved_files() {
+    let home = tempfile::tempdir().unwrap();
+    let repository = repository();
+    let (mut desk, adapter) = open(home.path(), repository.path());
+    let (conversation, worktree) =
+        desk.worktree_conversation(&adapter, "work", "src/a.rs", "changed\n");
+    git(&worktree, &["commit", "-qam", "work"]);
+    desk.send(WorkplaceMsg::OpenMerge);
+    let merge = desk.store().conversation().workplace().merge();
+    let overview = merge.overview().get_untracked().unwrap();
+    let reload = |desk: &mut Desk| {
+        desk.send(WorkplaceMsg::MergeLoaded {
+            conversation_id: conversation.clone(),
+            result: Ok(Box::new((*overview).clone())),
+        });
+    };
+    assert!(merge.remove_worktree().get_untracked());
+
+    desk.send(ShellMsg::SelectTab(WorkbenchTab::Files));
+    desk.send(CodingMsg::SelectWorkspaceFile("src/b.rs".into()));
+    desk.send(CodingMsg::ReplaceSelectedFileContent("edited\n".into()));
+    desk.send(CodingMsg::MarkWorkspaceFileDirty);
+    reload(&mut desk);
+    assert_eq!(merge.unsaved_files().get_untracked(), ["src/b.rs"]);
+    assert!(!merge.remove_worktree().get_untracked());
+
+    desk.send(CodingMsg::SaveWorkspaceFile);
+    reload(&mut desk);
+    assert!(merge.unsaved_files().get_untracked().is_empty());
+    assert!(!merge.remove_worktree().get_untracked());
 }
 
 #[test]

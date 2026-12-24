@@ -7083,6 +7083,70 @@ fn markdown_link_lightbox_and_stale_conversation_selection_guard() {
 }
 
 #[test]
+fn a_selection_that_loads_is_only_replaced_by_a_later_one_of_its_own_window() {
+    use crate::messages::{ConversationSelectionPayload, DesktopMessage, ShellMsg};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
+    let [first, second, third] = ["一", "二", "三"].map(|title| {
+        let conversation = runtime.create_conversation(None, title);
+        conversation.expect("conversation").id.as_str().to_owned()
+    });
+    let projects = runtime.list_projects().expect("projects");
+    let conversations = runtime.list_conversations().expect("conversations");
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let windows = [WindowId::PRIMARY, WindowId(2)];
+    let mut documents = windows.map(|window| {
+        let id = DocumentId::new(9_500 + window.0).expect("doc id");
+        let mut document = RuntimeDocument::new(id);
+        app.mount_window(window, document.context_mut(), id)
+            .expect("mount");
+        document
+    });
+    let store = app.window_session(windows[0]).expect("session").store;
+    let active = move || store.shell().active_conversation_id().get_untracked();
+    let loaded = |request_seq, conversation: &str| {
+        let row = conversations
+            .iter()
+            .find(|row| row.id.as_str() == conversation);
+        ShellMsg::ConversationSelectionLoaded(Box::new(ConversationSelectionPayload {
+            request_seq,
+            projects: projects.clone(),
+            conversations: conversations.clone(),
+            project_id: row.expect("row").project_id.as_str().to_owned(),
+            conversation_id: conversation.to_owned(),
+            plan_mode: false,
+            permission_mode: String::from("ask"),
+            conversation_provider_override: None,
+            conversation_model_override: None,
+            conversation_reasoning_effort: String::from("auto"),
+            messages: Vec::new(),
+            trajectory: None,
+            subagents: Vec::new(),
+            interactions: Vec::new(),
+            checkpoints: Vec::new(),
+        }))
+    };
+
+    let request = app.begin_conversation_selection(store);
+    app.select_conversation(windows[1], documents[1].context_mut(), &second)
+        .expect("select in the other window");
+    let cx = documents[0].context_mut();
+    let message = DesktopMessage::from(loaded(request, &first));
+    app.process_desktop_message(windows[0], cx, None, message)
+        .expect("loaded");
+    assert_eq!(active(), first);
+
+    let request = app.begin_conversation_selection(store);
+    app.select_conversation(windows[0], cx, &third)
+        .expect("select again");
+    let message = DesktopMessage::from(loaded(request, &first));
+    app.process_desktop_message(windows[0], cx, None, message)
+        .expect("stale");
+    assert_eq!(active(), third);
+}
+
+#[test]
 fn p2_follow_up_message_queue_enqueue_edit_cancel_and_auto_dispatch() {
     use crate::messages::{ConversationMsg, DesktopMessage};
     use crate::store::ComposerAttachmentRow;
@@ -16409,6 +16473,25 @@ fn sidebar_folds_long_projects_and_lists_sessions_that_wait_for_the_user() {
         .expect("unfold the project");
     let targets = mounted(&mut document);
     assert_eq!(shown(&targets).len(), 10);
+
+    let open_waits = |targets: &std::collections::HashSet<String>| {
+        targets.contains(&crate::target_ids::sidebar_activity_target_id("t9"))
+    };
+    store.shell().global_pending_interactions().update(|rows| {
+        rows.push(crate::store::GlobalPendingInteractionRow {
+            conversation_id: String::from("t9"),
+            conversation_title: String::from("会话 9"),
+            kind_label: String::from("待审批 1"),
+            count: 1,
+        });
+    });
+    assert!(!open_waits(&mounted(&mut document)));
+    let project_page = crate::store::WorkbenchTab::Tasks;
+    store.shell().active_tab().set(project_page);
+    assert!(open_waits(&mounted(&mut document)), "the page hides it");
+    let conversation = crate::store::WorkbenchTab::Conversation;
+    store.shell().active_tab().set(conversation);
+    assert!(!open_waits(&mounted(&mut document)));
 
     store.shell().global_pending_interactions().set(Vec::new());
     store

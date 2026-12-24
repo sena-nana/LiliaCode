@@ -33,9 +33,11 @@ impl LiliaDesktopApp {
                 Some(&trajectory),
                 &self.composer.expanded_timeline_ids,
             );
-            let checkpoint_pairs: Vec<(String, usize)> = self
-                .composer
-                .active_conversation_checkpoints
+            let checkpoint_pairs: Vec<(String, usize)> = store
+                .conversation()
+                .timeline()
+                .checkpoints()
+                .get_untracked()
                 .iter()
                 .map(|cp| (cp.turn_id.clone(), cp.files.len()))
                 .collect();

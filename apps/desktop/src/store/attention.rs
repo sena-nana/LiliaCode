@@ -112,15 +112,16 @@ pub fn conversation_attention(
     attention_for(store, conversation_id, run_state).0
 }
 
-/// Sessions other than the open one that wait for the user, the latest first.
+/// Sessions other than the one on screen that wait for the user, the latest first.
 pub fn waiting_conversation_rows(store: Store<WorkbenchStore>) -> Vec<AttentionRow> {
     let shell = store.shell();
-    let active = shell.active_conversation_id().get();
+    let covered = shell.active_tab().get().is_full_page();
+    let on_screen = (!covered).then(|| shell.active_conversation_id().get());
     let archived_conversations = shell.archived_conversation_ids().get();
     let archived_projects = shell.archived_project_ids().get();
     let mut conversations: Vec<ConversationRow> = shell.conversations().get();
     conversations.retain(|conversation| {
-        conversation.id != active
+        on_screen.as_ref() != Some(&conversation.id)
             && !archived_conversations.contains(&conversation.id)
             && !archived_projects.contains(&conversation.project_id)
     });

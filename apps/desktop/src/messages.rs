@@ -56,7 +56,6 @@ pub enum PendingConfirmAction {
     DiscardUnsavedFileAndSelect(String),
     ConfirmCloseWindow(nana_ui_platform::WindowId),
     GitStashPop(Option<usize>),
-    GitRemoveWorktree(String),
     MergeSubagentWorktree(String),
     CleanupSubagentWorktree(String),
     DeleteUserPlugin(String),
@@ -64,6 +63,8 @@ pub enum PendingConfirmAction {
         conversation_id: String,
         end: WorktreeEnd,
         left: WorktreeLeft,
+        /// The other conversations that keep the worktree in use, by title.
+        shared_with: Vec<String>,
     },
 }
 
@@ -89,11 +90,21 @@ pub enum ParallelChoice {
 }
 
 #[derive(Debug)]
+pub struct RemovedWorktree {
+    /// Every project and conversation that worked in it, by workspace key.
+    pub workspaces: Vec<String>,
+    /// The unsaved files the user was told about.
+    pub told_unsaved: Vec<String>,
+    /// The other conversations it was kept for in the end, by title.
+    pub kept_for: Vec<String>,
+}
+
+#[derive(Debug)]
 pub struct MergeDone {
     pub message: String,
     pub pull_request: Option<String>,
-    /// The work left the worktree, but the worktree could not be removed.
-    pub removal_error: Option<String>,
+    /// How removing the worktree went, if that was asked for.
+    pub removal: Option<Result<RemovedWorktree, String>>,
 }
 
 #[derive(Debug)]
@@ -133,12 +144,14 @@ pub enum WorkplaceMsg {
         conversation_id: String,
         end: WorktreeEnd,
         left: WorktreeLeft,
+        shared_with: Vec<String>,
     },
     WorktreeRemoved {
         conversation_id: String,
         end: WorktreeEnd,
         /// The files and the branch were kept.
         left_behind: bool,
+        removed: RemovedWorktree,
     },
     LoadWorktrees,
     WorktreesLoaded(Vec<crate::store::WorktreeRow>),
@@ -871,7 +884,6 @@ pub enum CodingMsg {
         path: String,
         branch: Option<String>,
     },
-    GitWorktreeRemove(String),
     GitStashesLoaded {
         project_id: String,
         result: Result<Vec<crate::store::GitStashEntryRow>, String>,
@@ -1022,6 +1034,7 @@ pub enum CodingMsg {
         toast_msg: String,
         git: Result<Box<GitRefreshPayload>, String>,
         worktrees: Result<Vec<crate::store::GitWorktreeRow>, String>,
+        removed: Option<RemovedWorktree>,
     },
     ToggleGitWorktreeForceRemove,
     RequestGitInlineConfirm {

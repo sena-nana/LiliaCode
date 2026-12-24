@@ -80,6 +80,8 @@ pub struct MergeStore {
     pub overview: Option<Arc<MergeOverview>>,
     pub target: MergeTarget,
     pub remove_worktree: bool,
+    /// Edits in open files, in any window, that would go with the worktree.
+    pub unsaved_files: Vec<String>,
     pub pull_request_title: String,
     pub busy: bool,
     pub error: String,
@@ -89,6 +91,7 @@ impl MergeStore {
     /// Only once merged, and never when something would go that no commit contains.
     pub fn removes_by_default(&self) -> bool {
         self.target == MergeTarget::BaseBranch
+            && self.unsaved_files.is_empty()
             && self
                 .overview
                 .as_ref()

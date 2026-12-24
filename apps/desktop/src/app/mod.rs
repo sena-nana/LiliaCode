@@ -48,10 +48,10 @@ use crate::messages::{
 };
 use crate::store::{
     BrowserStoreStoreFields, ComposerAttachmentRow, ComposerStoreStoreFields,
-    ConversationStoreStoreFields, FilesStoreStoreFields, LiveStreamStoreStoreFields,
-    QueuedPromptItem, ShellStoreStoreFields, TerminalStoreStoreFields, ToolsStoreStoreFields,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceLayoutPrefs,
-    active_workspace_id, current_unix_ms, is_dock_pane_open_untracked,
+    ConversationStoreStoreFields, LiveStreamStoreStoreFields, QueuedPromptItem,
+    ShellStoreStoreFields, TerminalStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceLayoutPrefs, active_workspace_id,
+    current_unix_ms, is_dock_pane_open_untracked,
 };
 use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_tone_from_str};
 
@@ -63,7 +63,7 @@ pub(crate) use terminal_browser::{
 #[cfg(test)]
 pub(crate) use turn::build_ask_user_answers;
 pub(crate) use turn::interaction_rows_from_requests;
-pub(crate) use workplace::ignored_files_note;
+pub(crate) use workplace::{ignored_files_note, unsaved_files_note};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalResolution {
@@ -114,6 +114,8 @@ pub(super) enum PendingProviderInitAction {
 struct PendingConfirm {
     action: PendingConfirmAction,
     git_target: Option<coding::GitTarget>,
+    /// The unsaved files named in it that the action takes away.
+    unsaved: std::collections::BTreeSet<String>,
 }
 
 pub struct WindowSession {
@@ -328,7 +330,6 @@ pub(in crate::app) struct ComposerRuntimeState {
     pub(super) prompt_history: Vec<String>,
     pub(super) prompt_history_cursor: Option<usize>,
     pub(super) prompt_history_stash: String,
-    pub(super) active_conversation_checkpoints: Vec<crate::messages::ConversationCheckpointInfo>,
     pub(super) pre_edit_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
     /// Queued messages on their way to the agent, with the latest turn before them.
     pub(super) sent_from_queue: BTreeMap<String, (crate::store::QueuedPromptItem, Option<String>)>,
@@ -372,7 +373,6 @@ pub struct LiliaDesktopApp {
     next_window_seq: AtomicU64,
     next_browser_tab_seq: AtomicU64,
     next_selection_req_seq: AtomicU64,
-    latest_selection_req_seq: AtomicU64,
     next_markdown_texture_seq: AtomicU64,
     pending_window_initial_selection: HashMap<WindowId, (String, String)>,
     dedicated_conversation_windows: HashMap<String, WindowId>,
@@ -528,7 +528,6 @@ impl LiliaDesktopApp {
             next_window_seq: AtomicU64::new(1),
             next_browser_tab_seq: AtomicU64::new(1),
             next_selection_req_seq: AtomicU64::new(1),
-            latest_selection_req_seq: AtomicU64::new(0),
             next_markdown_texture_seq: AtomicU64::new(1),
             pending_window_initial_selection: HashMap::new(),
             dedicated_conversation_windows: HashMap::new(),
@@ -572,7 +571,6 @@ impl LiliaDesktopApp {
                 prompt_history: Vec::new(),
                 prompt_history_cursor: None,
                 prompt_history_stash: String::new(),
-                active_conversation_checkpoints: Vec::new(),
                 pre_edit_drafts: HashMap::new(),
                 sent_from_queue: BTreeMap::new(),
                 submitted_drafts: BTreeMap::new(),
@@ -976,18 +974,6 @@ impl LiliaDesktopApp {
             self.persistence
                 .sync_initial_layout_prefs(&initial_state, browser_allow_localhost);
         }
-        if !initial_state.shell.active_conversation_id.is_empty()
-            && let Ok(parsed_conversation) =
-                lilia_harness::ConversationId::new(&initial_state.shell.active_conversation_id)
-        {
-            let checkpoints = {
-                let guard = self.harness_read();
-                workbench::load_conversation_checkpoints(&guard, &parsed_conversation)
-            };
-            self.composer.active_conversation_checkpoints = checkpoints;
-        } else {
-            self.composer.active_conversation_checkpoints.clear();
-        }
         let initial_toast = initial_state.shell.toast_visible.then(|| {
             (
                 initial_state.shell.toast_tone.clone(),
@@ -1287,11 +1273,18 @@ impl LiliaDesktopApp {
         if palette_open {
             let _ = self.close_command_palette(window_id, cx);
         }
+        let unsaved = self.unsaved_files_lost_by(&action);
         let Some(session) = self.windows.get_mut(&window_id) else {
             return Ok(());
         };
         let shell = session.store.shell();
-        let (title, message, action_label) = confirm_copy_for_action(&action);
+        let (title, mut message, action_label) = confirm_copy_for_action(&action);
+        if matches!(action, PendingConfirmAction::ConfirmCloseWindow(_)) {
+            message = close_message(session.store);
+        } else if !unsaved.is_empty() {
+            let names = unsaved.iter().map(String::as_str);
+            message = with_unsaved_files(&message, names, "这些修改还没有保存，继续后会丢失。");
+        }
         let danger = !matches!(
             action,
             PendingConfirmAction::EndWorktree {
@@ -1299,7 +1292,11 @@ impl LiliaDesktopApp {
                 ..
             } | PendingConfirmAction::ArchiveTask { .. }
         );
-        session.pending_confirm = Some(PendingConfirm { action, git_target });
+        session.pending_confirm = Some(PendingConfirm {
+            action,
+            git_target,
+            unsaved,
+        });
         shell.confirm_title().set(title);
         shell.confirm_message().set(message);
         shell.confirm_action_label().set(action_label);
@@ -1336,7 +1333,12 @@ impl LiliaDesktopApp {
             .windows
             .get_mut(&window_id)
             .and_then(|session| session.pending_confirm.take());
-        let Some(PendingConfirm { action, git_target }) = asked else {
+        let Some(PendingConfirm {
+            action,
+            git_target,
+            unsaved,
+        }) = asked
+        else {
             self.cancel_pending_action(window_id, cx)?;
             return Ok(Vec::new());
         };
@@ -1344,6 +1346,12 @@ impl LiliaDesktopApp {
             && session.store.shell().confirm_open().get_untracked()
         {
             session.store.shell().confirm_open().set(false);
+        }
+        // Another window may have edited files that the question did not name.
+        if !self.unsaved_files_lost_by(&action).is_subset(&unsaved) {
+            cx.flush_reactive()?;
+            self.request_confirm(window_id, cx, action)?;
+            return Ok(Vec::new());
         }
         match action {
             PendingConfirmAction::DeleteProject(id) => {
@@ -1417,15 +1425,6 @@ impl LiliaDesktopApp {
                 cx.flush_reactive()?;
                 return Ok(self.close_in_turn(target_id));
             }
-            PendingConfirmAction::GitRemoveWorktree(path) => {
-                let ctx = self.dispatch_context_for(window_id, None);
-                self.handle_coding_message(
-                    window_id,
-                    cx,
-                    ctx.as_ref(),
-                    CodingMsg::GitWorktreeRemove(path),
-                )?;
-            }
             PendingConfirmAction::MergeSubagentWorktree(id) => {
                 let ctx = self.dispatch_context_for(window_id, None);
                 self.handle_coding_message(
@@ -1448,7 +1447,12 @@ impl LiliaDesktopApp {
                 conversation_id,
                 end,
                 left,
-            } => self.end_worktree(window_id, cx, &conversation_id, end, left)?,
+                shared_with,
+            } => {
+                let told = unsaved.into_iter().collect();
+                let removal = workplace::removal_as_told(left, &shared_with);
+                self.end_worktree(window_id, cx, &conversation_id, end, removal, told)?;
+            }
             PendingConfirmAction::DeleteUserPlugin(id) => {
                 let ctx = self.dispatch_context_for(window_id, None);
                 self.handle_settings_message(
@@ -1478,14 +1482,7 @@ impl LiliaDesktopApp {
                     .generating_conversation_ids()
                     .get_untracked()
                     .is_empty()
-                || store.tools().files().selected_file_dirty().get_untracked()
-                || store
-                    .tools()
-                    .files()
-                    .open_files()
-                    .get_untracked()
-                    .iter()
-                    .any(|tab| tab.dirty)
+                || !crate::store::unsaved_files(store).is_empty()
         })
     }
 
@@ -2809,6 +2806,25 @@ impl LiliaDesktopApp {
     }
 }
 
+/// For a worktree that other conversations go on using.
+fn keep_worktree_copy(end: WorktreeEnd, shared_with: &[String]) -> (String, String, String) {
+    let kept = workplace::kept_worktree_note(shared_with);
+    let (title, effect, action) = if end == WorktreeEnd::Delete {
+        (
+            "删除会话",
+            "确定删除该会话和历史轨迹吗？此操作不可撤销。",
+            "删除会话",
+        )
+    } else {
+        ("不再使用工作树", "会话记录会保留。", "不再使用")
+    };
+    (
+        String::from(title),
+        format!("{effect}{kept}。"),
+        String::from(action),
+    )
+}
+
 /// For a worktree that cannot be looked into, so that nothing in it may be deleted.
 fn leave_worktree_copy(end: WorktreeEnd, error: &str) -> (String, String, String) {
     let (title, effect, action) = match end {
@@ -2875,6 +2891,50 @@ fn end_worktree_copy(
     (String::from(title), message, String::from(action))
 }
 
+fn close_message(store: Store<WorkbenchStore>) -> String {
+    let reason = "当前有正在进行的生成任务、未完成的 Git 操作，或未保存的文件或任务内容";
+    let shell = store.shell();
+    let projects = shell.projects().get_untracked();
+    let conversations = shell.conversations().get_untracked();
+    let files: Vec<String> = crate::store::unsaved_files(store)
+        .into_iter()
+        .map(|(workspace, path)| {
+            let place = match lilia_harness::WorkspaceRef::parse(&workspace) {
+                Ok(lilia_harness::WorkspaceRef::Project(id)) => projects
+                    .iter()
+                    .find(|row| row.id == id.as_str())
+                    .map(|row| &row.name),
+                Ok(lilia_harness::WorkspaceRef::Conversation(id)) => conversations
+                    .iter()
+                    .find(|row| row.id == id.as_str())
+                    .map(|row| &row.title),
+                Err(_) => None,
+            };
+            match place {
+                Some(place) => format!("{path}（{place}）"),
+                None => path,
+            }
+        })
+        .collect();
+    if files.is_empty() {
+        return format!("{reason}，确定要关闭窗口吗？");
+    }
+    with_unsaved_files(
+        &format!("{reason}。"),
+        files.iter().map(String::as_str),
+        "确定要关闭窗口吗？",
+    )
+}
+
+fn with_unsaved_files<'a>(
+    message: &str,
+    files: impl Iterator<Item = &'a str>,
+    last: &str,
+) -> String {
+    let files = files.collect::<Vec<_>>().join("\n");
+    format!("{message}\n\n未保存的文件：\n{files}\n\n{last}")
+}
+
 fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, String) {
     match action {
         PendingConfirmAction::DeleteProject(_) => (
@@ -2909,6 +2969,11 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             message.clone(),
             String::from("归档"),
         ),
+        PendingConfirmAction::EndWorktree {
+            end: end @ (WorktreeEnd::Delete | WorktreeEnd::Remove),
+            shared_with,
+            ..
+        } if !shared_with.is_empty() => keep_worktree_copy(*end, shared_with),
         PendingConfirmAction::EndWorktree { end, left, .. } => match left {
             Ok(unfinished) => end_worktree_copy(*end, unfinished.as_deref()),
             Err(error) => leave_worktree_copy(*end, error),
@@ -3000,9 +3065,7 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
         ),
         PendingConfirmAction::ConfirmCloseWindow(_) => (
             String::from("确认关闭窗口"),
-            String::from(
-                "当前有正在进行的生成任务、未完成的 Git 操作，或未保存的文件或任务内容，确定要关闭窗口吗？",
-            ),
+            String::new(),
             String::from("仍要关闭"),
         ),
         PendingConfirmAction::GitStashPop(index) => (
@@ -3012,11 +3075,6 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
                 None => String::from("确定弹出并应用最近一条暂存记录吗？"),
             },
             String::from("弹出暂存"),
-        ),
-        PendingConfirmAction::GitRemoveWorktree(path) => (
-            String::from("移除 Git 工作树"),
-            format!("确定移除工作树 `{path}` 吗？"),
-            String::from("移除工作树"),
         ),
         PendingConfirmAction::MergeSubagentWorktree(id) => (
             String::from("合并子代理工作树"),

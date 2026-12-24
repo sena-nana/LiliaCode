@@ -18,8 +18,8 @@ use super::coding::{Lanes, repository_dir};
 use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use super::{DesktopError, LiliaDesktopApp};
 use crate::messages::{
-    CodingMsg, DesktopMessage, MergeDone, ParallelChoice, PendingConfirmAction, ShellMsg,
-    WorkplaceMsg, WorktreeEnd, WorktreeLeft,
+    CodingMsg, DesktopMessage, MergeDone, ParallelChoice, PendingConfirmAction, RemovedWorktree,
+    ShellMsg, WorkplaceMsg, WorktreeEnd, WorktreeLeft,
 };
 use crate::store::{
     ChangeView, ComposerStoreStoreFields, ConversationStoreStoreFields, GitStoreStoreFields,
@@ -63,22 +63,62 @@ pub(super) fn unfinished_summary(unfinished: &WorktreeUnfinished) -> Option<Stri
     Some(parts.join("、"))
 }
 
-const NAMED_IGNORED_FILES: usize = 3;
+const NAMED_FILES: usize = 3;
 
 /// Names the files that only the worktree has although Git does not count them as changes.
 pub(crate) fn ignored_files_note(files: &[String]) -> Option<String> {
+    named_files(files).map(|files| format!("这些内容没有纳入 Git，会一起删除：{files}。"))
+}
+
+pub(crate) fn kept_worktree_note(shared_with: &[String]) -> String {
+    let titles = quoted_titles(shared_with);
+    format!("工作树和分支会保留，因为会话{titles}也在使用")
+}
+
+/// Names each title once, however many conversations have it.
+pub(super) fn quoted_titles(titles: &[String]) -> String {
+    titles
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|title| format!("“{title}”"))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+/// What to do with a worktree after the user agreed to lose what is `left`, or to leave it to the
+/// conversations it is `shared_with`.
+pub(super) fn removal_as_told(left: WorktreeLeft, shared_with: &[String]) -> WorktreeRemoval {
+    if !shared_with.is_empty() {
+        return WorktreeRemoval::KeepForOthers;
+    }
+    match left {
+        Ok(Some(left)) if left.is_finished() => WorktreeRemoval::Finished {
+            ignored: left.ignored_files,
+        },
+        Ok(Some(left)) => WorktreeRemoval::Discard(*left),
+        Ok(None) => WorktreeRemoval::Finished {
+            ignored: Vec::new(),
+        },
+        Err(_) => WorktreeRemoval::LeaveBehind,
+    }
+}
+
+pub(crate) fn unsaved_files_note(files: &[String]) -> Option<String> {
+    named_files(files).map(|files| format!("这些文件的修改还没有保存，会一起丢失：{files}。"))
+}
+
+fn named_files(files: &[String]) -> Option<String> {
     let named = files
         .iter()
-        .take(NAMED_IGNORED_FILES)
+        .take(NAMED_FILES)
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join("、");
     match files.len() {
         0 => None,
-        count if count > NAMED_IGNORED_FILES => Some(format!(
-            "这些内容没有纳入 Git，会一起删除：{named} 等 {count} 处。"
-        )),
-        _ => Some(format!("这些内容没有纳入 Git，会一起删除：{named}。")),
+        count if count > NAMED_FILES => Some(format!("{named} 等 {count} 处")),
+        _ => Some(named),
     }
 }
 
@@ -149,7 +189,8 @@ impl LiliaDesktopApp {
                 result,
             } => {
                 if merge.conversation_id().get_untracked() == conversation_id {
-                    show_overview(store, result);
+                    let unsaved = self.unsaved_files_beside(&conversation_id);
+                    show_overview(store, result, unsaved.into_iter().collect());
                 }
             }
             WorkplaceMsg::SetMergeTarget(target) => {
@@ -212,30 +253,53 @@ impl LiliaDesktopApp {
                 conversation_id,
                 end,
                 left,
+                shared_with,
             } => {
                 // The user has turned to another question since.
                 if !store.shell().confirm_open().get_untracked() {
-                    self.end_checked_worktree(window_id, cx, &conversation_id, end, left)?;
+                    self.end_checked_worktree(
+                        window_id,
+                        cx,
+                        &conversation_id,
+                        end,
+                        left,
+                        shared_with,
+                    )?;
                 }
             }
             WorkplaceMsg::WorktreeRemoved {
                 conversation_id,
                 end,
                 left_behind,
+                removed,
             } => {
+                let lost = self.drop_removed_files(&removed);
                 if end == WorktreeEnd::Delete {
-                    self.delete_conversation(window_id, cx, &conversation_id)?;
+                    self.delete_conversation_noting(window_id, cx, &conversation_id, lost)?;
                 } else {
-                    let done = if left_behind {
-                        "已不再使用该工作树"
+                    let done = if !removed.kept_for.is_empty() {
+                        let titles = quoted_titles(&removed.kept_for);
+                        format!("已不再使用该工作树，会话{titles}仍在使用")
+                    } else if left_behind {
+                        String::from("已不再使用该工作树")
                     } else {
-                        "已删除工作树"
+                        String::from("已删除工作树")
                     };
-                    self.show_toast(store, "success", done);
+                    self.show_done(store, "success", &done, lost);
                     self.reload_after_place_change(window_id, context, &conversation_id)?;
                 }
                 if store.settings().worktrees().get_untracked().is_some() {
                     self.load_worktree_rows(window_id, cx, context)?;
+                }
+                if !store
+                    .tools()
+                    .git()
+                    .git_worktrees()
+                    .get_untracked()
+                    .is_empty()
+                {
+                    let refresh = CodingMsg::GitRefreshWorktrees;
+                    self.handle_coding_message(window_id, cx, context, refresh)?;
                 }
             }
             WorkplaceMsg::LoadWorktrees => self.load_worktree_rows(window_id, cx, context)?,
@@ -785,11 +849,31 @@ impl LiliaDesktopApp {
         let Some(overview) = request.overview.clone().filter(|_| request.can_confirm()) else {
             return Ok(());
         };
-        if self.is_conversation_running(session.store, &request.conversation_id) {
+        let running = if request.remove_worktree {
+            self.worktree_in_use(session.store, &request.conversation_id)?
+        } else {
+            self.is_conversation_running(session.store, &request.conversation_id)
+        };
+        if running {
             merge
                 .error()
                 .set(String::from("会话正在运行，结束后再合入"));
             return Ok(());
+        }
+        if request.remove_worktree {
+            let unsaved = self.unsaved_files_beside(&request.conversation_id);
+            if unsaved
+                .iter()
+                .any(|path| !request.unsaved_files.contains(path))
+            {
+                merge
+                    .unsaved_files()
+                    .set(unsaved.into_iter().collect::<Vec<_>>());
+                merge
+                    .error()
+                    .set(String::from("工作树中又有文件没有保存，请确认后再合入"));
+                return Ok(());
+            }
         }
         merge.busy().set(true);
         merge.error().set(String::new());
@@ -797,13 +881,18 @@ impl LiliaDesktopApp {
             ConversationId::new(&request.conversation_id).map_err(HarnessError::from)?;
         let key = self.repository_key(&conversation)?;
         let workspaces = self.harness_read().workspaces();
+        let removed = RemovedWorktree {
+            workspaces: self.workspaces_beside(&request.conversation_id),
+            told_unsaved: request.unsaved_files.clone(),
+            kept_for: Vec::new(),
+        };
         self.run_task(
             cx,
             context,
             Task::new(window_id, key, Policy::Queue, move |_| {
                 TaskOutcome::done(WorkplaceMsg::MergeDone {
                     conversation_id: request.conversation_id.clone(),
-                    result: carry_out(&workspaces, &conversation, &request, &overview),
+                    result: carry_out(&workspaces, &conversation, &request, &overview, removed),
                 })
             })
             .slow(true),
@@ -839,19 +928,62 @@ impl LiliaDesktopApp {
                 if shown {
                     merge.set(MergeStore::default());
                 }
-                self.show_toast(store, "success", done.message);
+                // One toast, since a second would cover that the merge went through.
+                let mut told = done.message;
+                let mut tone = "success";
+                let lost = match done.removal {
+                    Some(Ok(removed)) => {
+                        if !removed.kept_for.is_empty() {
+                            told = format!("{told}，{}", kept_worktree_note(&removed.kept_for));
+                        }
+                        self.drop_removed_files(&removed)
+                    }
+                    Some(Err(error)) => {
+                        told = format!("{told}，但工作树没有删除：{error}");
+                        tone = "warning";
+                        None
+                    }
+                    None => None,
+                };
+                self.show_done(store, tone, &told, lost);
                 if let Some(address) = done.pull_request
                     && let Err(error) = lilia_platform::launcher::open_external(&address)
                 {
                     self.show_toast(store, "warning", format!("无法打开 {address}：{error}"));
                 }
-                if let Some(error) = done.removal_error {
-                    self.show_toast(store, "warning", format!("工作树没有删除：{error}"));
-                }
             }
         }
         self.reload_after_place_change(window_id, context, conversation_id)?;
         self.refresh_diff_with_ctx(window_id, cx, context)
+    }
+
+    /// Forgets the open files of a worktree that is gone, and names those edited since the user was
+    /// told.
+    pub(super) fn drop_removed_files(&mut self, removed: &RemovedWorktree) -> Option<String> {
+        let mut late = BTreeSet::new();
+        for workspace in &removed.workspaces {
+            late.extend(self.unsaved_files_in(workspace));
+            self.drop_open_files_of(workspace);
+        }
+        late.retain(|path| !removed.told_unsaved.contains(path));
+        named_files(&late.into_iter().collect::<Vec<_>>())
+    }
+
+    pub(super) fn show_done(
+        &mut self,
+        store: Store<WorkbenchStore>,
+        tone: &str,
+        done: &str,
+        lost: Option<String>,
+    ) {
+        match lost {
+            Some(files) => self.show_toast(
+                store,
+                "warning",
+                format!("{done}，但期间编辑的文件没有保存：{files}"),
+            ),
+            None => self.show_toast(store, tone, done),
+        }
     }
 
     /// Whether ending `conversation_id` first needs a look at its worktree. That look then goes on with
@@ -863,6 +995,19 @@ impl LiliaDesktopApp {
                 Ok(ConversationWorkspace::Worktree(_))
             )
         })
+    }
+
+    fn worktree_in_use(
+        &self,
+        store: Store<WorkbenchStore>,
+        conversation_id: &str,
+    ) -> Result<bool, DesktopError> {
+        Ok(self.is_conversation_running(store, conversation_id)
+            || self.sharing_worktree(conversation_id).is_empty()
+                && match self.worktree_path(conversation_id) {
+                    Some(path) => self.directory_in_use(store, &path)?,
+                    None => false,
+                })
     }
 
     fn check_worktree(
@@ -877,7 +1022,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if end != WorktreeEnd::Archive && self.is_conversation_running(store, conversation_id) {
+        if end != WorktreeEnd::Archive && self.worktree_in_use(store, conversation_id)? {
             self.show_toast(store, "warning", "会话正在运行，请先停止");
             return Ok(());
         }
@@ -894,6 +1039,9 @@ impl LiliaDesktopApp {
                         .unfinished(&conversation)
                         .map(|left| left.map(Box::new))
                         .map_err(|error| error.to_string()),
+                    shared_with: workspaces
+                        .sharing_worktree(&conversation)
+                        .unwrap_or_default(),
                     conversation_id,
                     end,
                 })
@@ -908,6 +1056,7 @@ impl LiliaDesktopApp {
         conversation_id: &str,
         end: WorktreeEnd,
         left: WorktreeLeft,
+        shared_with: Vec<String>,
     ) -> Result<(), DesktopError> {
         let finished =
             matches!(&left, Ok(left) if left.as_ref().is_none_or(|left| left.is_finished()));
@@ -921,33 +1070,36 @@ impl LiliaDesktopApp {
                 conversation_id: conversation_id.to_owned(),
                 end,
                 left,
+                shared_with,
             },
         )
     }
 
-    /// Also removes what is `left`, as the user was told.
     pub(super) fn end_worktree(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
         conversation_id: &str,
         end: WorktreeEnd,
-        left: WorktreeLeft,
+        removal: WorktreeRemoval,
+        told_unsaved: Vec<String>,
     ) -> Result<(), DesktopError> {
         if end == WorktreeEnd::Archive {
             return self.archive_conversation_immediately(window_id, cx, conversation_id);
         }
-        let conversation = ConversationId::new(conversation_id).map_err(HarnessError::from)?;
-        let removal = match left {
-            Ok(Some(left)) if left.is_finished() => WorktreeRemoval::Finished {
-                ignored: left.ignored_files,
-            },
-            Ok(Some(left)) => WorktreeRemoval::Discard(*left),
-            Ok(None) => WorktreeRemoval::Finished {
-                ignored: Vec::new(),
-            },
-            Err(_) => WorktreeRemoval::LeaveBehind,
+        let store = self.windows.get(&window_id).map(|session| session.store);
+        if let Some(store) = store
+            && self.worktree_in_use(store, conversation_id)?
+        {
+            self.show_toast(store, "warning", "会话正在运行，请先停止");
+            return Ok(());
+        }
+        let removed = RemovedWorktree {
+            workspaces: self.workspaces_beside(conversation_id),
+            told_unsaved,
+            kept_for: Vec::new(),
         };
+        let conversation = ConversationId::new(conversation_id).map_err(HarnessError::from)?;
         let left_behind = removal == WorktreeRemoval::LeaveBehind;
         let key = self.repository_key(&conversation)?;
         let conversation_id = conversation_id.to_owned();
@@ -957,7 +1109,8 @@ impl LiliaDesktopApp {
             None,
             Task::new(window_id, key, Policy::Queue, move |_| {
                 match workspaces.remove(&conversation, removal) {
-                    Ok(()) => TaskOutcome::done(WorkplaceMsg::WorktreeRemoved {
+                    Ok(kept_for) => TaskOutcome::done(WorkplaceMsg::WorktreeRemoved {
+                        removed: removed.or_kept_for(kept_for, &conversation),
                         conversation_id,
                         end,
                         left_behind,
@@ -1013,8 +1166,27 @@ impl LiliaDesktopApp {
     }
 }
 
-fn show_overview(store: Store<WorkbenchStore>, result: Result<Box<MergeOverview>, String>) {
+impl RemovedWorktree {
+    /// When `conversation` only gave up a worktree that others keep, their files stay open.
+    fn or_kept_for(mut self, kept_for: Vec<String>, conversation: &ConversationId) -> Self {
+        if !kept_for.is_empty() {
+            self.workspaces =
+                vec![lilia_harness::WorkspaceRef::Conversation(conversation.clone()).key()];
+        }
+        self.kept_for = kept_for;
+        self
+    }
+}
+
+fn show_overview(
+    store: Store<WorkbenchStore>,
+    result: Result<Box<MergeOverview>, String>,
+    unsaved: Vec<String>,
+) {
     let merge = store.conversation().workplace().merge();
+    let told = merge.unsaved_files().get_untracked();
+    let more_unsaved = unsaved.iter().any(|path| !told.contains(path));
+    merge.unsaved_files().set(unsaved);
     match result {
         Ok(overview) => {
             let target = merge.target().get_untracked();
@@ -1033,6 +1205,8 @@ fn show_overview(store: Store<WorkbenchStore>, result: Result<Box<MergeOverview>
                 merge
                     .remove_worktree()
                     .set(merge.get_untracked().removes_by_default());
+            } else if more_unsaved {
+                merge.remove_worktree().set(false);
             }
         }
         Err(error) => merge.error().set(error),
@@ -1044,6 +1218,7 @@ fn carry_out(
     conversation: &ConversationId,
     request: &MergeStore,
     overview: &MergeOverview,
+    removed: RemovedWorktree,
 ) -> Result<MergeDone, String> {
     let text = |error: HarnessError| error.to_string();
     let missing = || text(HarnessError::NoWorktree);
@@ -1088,14 +1263,15 @@ fn carry_out(
             )
         }
     };
-    let removal_error = request
+    let removal = request
         .remove_worktree
-        .then(|| workspaces.remove(conversation, removal).err())
-        .flatten()
-        .map(text);
+        .then(|| match workspaces.remove(conversation, removal) {
+            Ok(kept_for) => Ok(removed.or_kept_for(kept_for, conversation)),
+            Err(error) => Err(text(error)),
+        });
     Ok(MergeDone {
         message,
         pull_request,
-        removal_error,
+        removal,
     })
 }

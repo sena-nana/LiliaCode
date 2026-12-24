@@ -137,6 +137,7 @@ impl LiliaDesktopApp {
         self.tasks.cancel(&crate::app::tasks::TaskScope::Project(
             project_id.to_owned(),
         ));
+        self.drop_open_files_of(project_id);
 
         let active_project = store.shell().active_project_id().get_untracked();
         let active_conversation = store.shell().active_conversation_id().get_untracked();
@@ -164,6 +165,17 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         conversation_id: &str,
+    ) -> Result<(), DesktopError> {
+        self.delete_conversation_noting(window_id, cx, conversation_id, None)
+    }
+
+    /// `lost` is said along with the deletion.
+    pub(in crate::app) fn delete_conversation_noting(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        conversation_id: &str,
+        lost: Option<String>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -233,7 +245,7 @@ impl LiliaDesktopApp {
             Some(format!("已删除会话 `{conversation_id}`")),
         )?;
         self.sync_breadcrumb(window_id, cx)?;
-        self.show_toast(store, "info", "已删除会话");
+        self.show_done(store, "info", "已删除会话", lost);
         cx.flush_reactive()?;
         self.sync_window_toast(window_id, cx)?;
         self.directory_may_be_free(window_id, cx)

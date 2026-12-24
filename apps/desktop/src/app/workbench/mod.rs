@@ -1195,6 +1195,7 @@ impl LiliaDesktopApp {
                     &mut initial.conversation.timeline.timeline_entries,
                     &pairs,
                 );
+                initial.conversation.timeline.checkpoints = checkpoints;
             }
         } else {
             initial.conversation.composer.permission_mode =
@@ -1516,9 +1517,7 @@ impl LiliaDesktopApp {
         self.persistence
             .update_layout_prefs(|prefs| prefs.active_mode = mode_str, false, false);
 
-        let sync_seq = self.next_selection_req_seq.fetch_add(1, Ordering::AcqRel);
-        self.latest_selection_req_seq
-            .store(sync_seq, Ordering::Release);
+        self.begin_conversation_selection(store);
 
         let workspace_switched = self.apply_conversation_selection_to_store(
             store,
@@ -2094,7 +2093,11 @@ impl LiliaDesktopApp {
             }
         }
 
-        self.composer.active_conversation_checkpoints = checkpoints.to_vec();
+        store
+            .conversation()
+            .timeline()
+            .checkpoints()
+            .set(checkpoints.to_vec());
         let mut timeline_entries = timeline_entries_from_harness(
             messages,
             trajectory_view,
@@ -2250,9 +2253,7 @@ impl LiliaDesktopApp {
         if workspace_changed {
             self.reconcile_workspace_servers(window_id);
         }
-        let sync_seq = self.next_selection_req_seq.fetch_add(1, Ordering::AcqRel);
-        self.latest_selection_req_seq
-            .store(sync_seq, Ordering::Release);
+        self.begin_conversation_selection(store);
         let workspace_switched = self.apply_conversation_selection_to_store(
             store,
             &projects,
@@ -2334,6 +2335,13 @@ impl LiliaDesktopApp {
         });
     }
 
+    /// Numbers a selection of the window of `store`; results of its earlier ones are dropped.
+    pub(crate) fn begin_conversation_selection(&self, store: Store<WorkbenchStore>) -> u64 {
+        let request_seq = self.next_selection_req_seq.fetch_add(1, Ordering::AcqRel);
+        store.shell().selection_request().set(request_seq);
+        request_seq
+    }
+
     pub(in crate::app) fn spawn_load_conversation_selection(
         &self,
         dispatch_ctx: RuntimeProgramContext<DesktopMessage>,
@@ -2341,9 +2349,10 @@ impl LiliaDesktopApp {
         preferred_conversation_id: Option<String>,
         current_conversation: Option<String>,
     ) {
-        let request_seq = self.next_selection_req_seq.fetch_add(1, Ordering::AcqRel);
-        self.latest_selection_req_seq
-            .store(request_seq, Ordering::Release);
+        let Some(session) = self.windows.get(&dispatch_ctx.window_id()) else {
+            return;
+        };
+        let request_seq = self.begin_conversation_selection(session.store);
         let harness = self.harness_arc();
         std::thread::spawn(move || {
             let guard = harness.read().unwrap_or_else(|e| e.into_inner());
@@ -2465,13 +2474,13 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         payload: ConversationSelectionPayload,
     ) -> Result<(), DesktopError> {
-        if payload.request_seq < self.latest_selection_req_seq.load(Ordering::Acquire) {
-            return Ok(());
-        }
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
+        if payload.request_seq < store.shell().selection_request().get_untracked() {
+            return Ok(());
+        }
         // Also loaded in the background, which must not close the tasks.
         if store.shell().active_tab().get_untracked() == WorkbenchTab::Settings {
             store.shell().active_tab().set(WorkbenchTab::Conversation);

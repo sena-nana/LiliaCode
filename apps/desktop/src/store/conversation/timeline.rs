@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 
 use nana_ui::runtime::view::Store;
 
+use crate::messages::ConversationCheckpointInfo;
 use crate::timeline::TimelineEntryRow;
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct TimelineStore {
     pub timeline_entries: Vec<TimelineEntryRow>,
+    pub checkpoints: Vec<ConversationCheckpointInfo>,
     pub timeline_event_count: usize,
     pub inline_markdown_images: BTreeMap<String, (String, u32, u32)>,
     pub search_open: bool,
@@ -24,6 +26,7 @@ impl TimelineStore {
     pub fn initial() -> Self {
         Self {
             timeline_entries: Vec::new(),
+            checkpoints: Vec::new(),
             timeline_event_count: 0,
             inline_markdown_images: BTreeMap::new(),
             search_open: false,

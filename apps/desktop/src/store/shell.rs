@@ -439,6 +439,8 @@ pub struct ShellStore {
     pub activity_focus_id: String,
     pub active_project_id: String,
     pub active_conversation_id: String,
+    /// The number of the latest request for what the window shows.
+    pub selection_request: u64,
     /// The active conversation when it works in its own worktree, otherwise empty.
     pub worktree_conversation_id: String,
     /// Every conversation that has a worktree of its own.
@@ -509,6 +511,7 @@ impl ShellStore {
             activity_focus_id: String::new(),
             active_project_id: String::new(),
             active_conversation_id: String::new(),
+            selection_request: 0,
             worktree_conversation_id: String::new(),
             worktree_conversation_ids: BTreeSet::new(),
             projects: Vec::new(),

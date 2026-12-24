@@ -14,7 +14,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TypeRole, type_scale};
 use nana_ui::{ButtonKind, DialogSize};
 
-use crate::app::ignored_files_note;
+use crate::app::{ignored_files_note, unsaved_files_note};
 use crate::messages::{DesktopMessage, WorkplaceMsg};
 use crate::panels::{line_count, nowrap_text, truncating_text};
 use crate::store::{
@@ -383,36 +383,43 @@ pub(super) fn build_merge_dialog(
                 ),
             ))
             .into_any(),
-            Some(overview) => widget(body_column())
-                .children((
-                    head(overview),
-                    (!overview.files.is_empty()).then(|| files(overview)),
-                    blockers(overview),
-                    options(store, overview),
-                    bind_target(
-                        widget(Checkbox::new("完成后删除工作树，保留会话记录", false))
-                            .checked(move || merge.remove_worktree().get())
-                            .on_cx(|_, event: &ToggleChanged, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    WorkplaceMsg::SetMergeRemovesWorktree(event.checked),
-                                ));
-                            }),
-                        target_ids::MERGE_REMOVE_WORKTREE,
-                    ),
-                    ignored_files_note(&overview.ignored_files).map(|note| {
+            Some(overview) => {
+                let ignored = ignored_files_note(&overview.ignored_files).unwrap_or_default();
+                let lost = move || {
+                    let unsaved = unsaved_files_note(&merge.unsaved_files().get());
+                    format!("{ignored}{}", unsaved.unwrap_or_default())
+                };
+                let shown = lost.clone();
+                widget(body_column())
+                    .children((
+                        head(overview),
+                        (!overview.files.is_empty()).then(|| files(overview)),
+                        blockers(overview),
+                        options(store, overview),
+                        bind_target(
+                            widget(Checkbox::new("完成后删除工作树，保留会话记录", false))
+                                .checked(move || merge.remove_worktree().get())
+                                .on_cx(|_, event: &ToggleChanged, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        WorkplaceMsg::SetMergeRemovesWorktree(event.checked),
+                                    ));
+                                }),
+                            target_ids::MERGE_REMOVE_WORKTREE,
+                        ),
                         when(
-                            move || merge.remove_worktree().get(),
+                            move || merge.remove_worktree().get() && !shown().is_empty(),
                             move || {
                                 widget(
-                                    Text::new(note.clone())
+                                    Text::new("")
                                         .role(TypeRole::Hint)
                                         .color(SemanticColorRole::Muted),
                                 )
+                                .value(lost.clone())
                             },
-                        )
-                    }),
-                ))
-                .into_any(),
+                        ),
+                    ))
+                    .into_any()
+            }
         },
     );
     bind_target(

@@ -1,7 +1,15 @@
 use super::*;
+use crate::messages::WorktreeEnd;
 use crate::store::WorkspaceTreeSnapshot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+/// Names the worktree of a conversation as [`lilia_harness::WorkspaceRef::key`] does.
+pub(in crate::app) fn worktree_key(conversation_id: &str) -> String {
+    ConversationId::new(conversation_id)
+        .map(|conversation| WorkspaceRef::Conversation(conversation).key())
+        .unwrap_or_default()
+}
 
 impl LiliaDesktopApp {
     pub fn refresh_workspace_files(
@@ -1458,25 +1466,144 @@ impl LiliaDesktopApp {
         self.select_workspace_file_with_ctx(window_id, cx, context, &normalized)
     }
 
+    /// The unsaved files of `workspace` in all windows.
+    pub(in crate::app) fn unsaved_files_in(&self, workspace: &str) -> BTreeSet<String> {
+        self.windows
+            .values()
+            .flat_map(|session| crate::store::unsaved_files(session.store))
+            .filter_map(|(owner, path)| (owner == workspace).then_some(path))
+            .collect()
+    }
+
+    pub(in crate::app) fn unsaved_files_lost_by(
+        &self,
+        action: &PendingConfirmAction,
+    ) -> BTreeSet<String> {
+        match action {
+            PendingConfirmAction::DeleteProject(project) => self.unsaved_files_in(project),
+            PendingConfirmAction::EndWorktree {
+                conversation_id,
+                end: WorktreeEnd::Delete | WorktreeEnd::Remove,
+                ..
+            } => self.unsaved_files_beside(conversation_id),
+            _ => BTreeSet::new(),
+        }
+    }
+
+    /// The other conversations that have the worktree of `conversation_id` as their own, by title.
+    /// It then stays when this conversation gives it up.
+    pub(in crate::app) fn sharing_worktree(&self, conversation_id: &str) -> Vec<String> {
+        ConversationId::new(conversation_id)
+            .ok()
+            .and_then(|conversation| {
+                let workspaces = self.harness_read().workspaces();
+                workspaces.sharing_worktree(&conversation).ok()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Every workspace that goes with the worktree of `conversation_id`, by key.
+    pub(in crate::app) fn workspaces_beside(&self, conversation_id: &str) -> Vec<String> {
+        if !self.sharing_worktree(conversation_id).is_empty() {
+            return vec![worktree_key(conversation_id)];
+        }
+        self.worktree_path(conversation_id)
+            .and_then(|path| self.workspaces_under(&path).ok())
+            .unwrap_or_else(|| vec![worktree_key(conversation_id)])
+    }
+
+    pub(in crate::app) fn unsaved_files_beside(&self, conversation_id: &str) -> BTreeSet<String> {
+        self.workspaces_beside(conversation_id)
+            .iter()
+            .flat_map(|workspace| self.unsaved_files_in(workspace))
+            .collect()
+    }
+
+    pub(in crate::app) fn worktree_path(&self, conversation_id: &str) -> Option<String> {
+        let conversation = ConversationId::new(conversation_id).ok()?;
+        let workspace = self.harness_read().conversation_workspace(&conversation);
+        match workspace.ok()? {
+            ConversationWorkspace::Worktree(worktree) => Some(worktree.path),
+            _ => None,
+        }
+    }
+
+    /// Whether any conversation is at work in `path`, its own worktree or that of a project.
+    pub(in crate::app) fn directory_in_use(
+        &self,
+        store: Store<WorkbenchStore>,
+        path: &str,
+    ) -> Result<bool, DesktopError> {
+        let workspaces = self.workspaces_under(path)?;
+        let conversations = self.harness_read().list_conversations()?;
+        Ok(conversations.iter().any(|conversation| {
+            let id = conversation.id.as_str();
+            let key = match conversation.workspace {
+                ConversationWorkspace::Worktree(_) => worktree_key(id),
+                _ => conversation.project_id.as_str().to_owned(),
+            };
+            workspaces.contains(&key)
+                && (self.is_conversation_running(store, id)
+                    || matches!(
+                        self.harness_read().run_states().state(&conversation.id),
+                        ConversationRunState::Running | ConversationRunState::WaitingUser
+                    ))
+        }))
+    }
+
+    /// The projects and conversations whose directory is `path` or inside it, by workspace key.
+    pub(super) fn workspaces_under(&self, path: &str) -> Result<Vec<String>, DesktopError> {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let removed = real(Path::new(path.trim()));
+        let harness = self.harness_read();
+        let projects = harness.list_projects()?.into_iter().filter_map(|project| {
+            let root = project_workspace_root(&project)?;
+            Some((project.id.as_str().to_owned(), root))
+        });
+        let worktrees = harness.conversation_worktrees()?;
+        let worktrees = worktrees.into_iter().map(|(conversation, worktree)| {
+            let key = WorkspaceRef::Conversation(conversation).key();
+            (key, PathBuf::from(worktree.directory))
+        });
+        Ok(projects
+            .chain(worktrees)
+            .filter(|(_, root)| real(root).starts_with(&removed))
+            .map(|(key, _)| key)
+            .collect())
+    }
+
+    pub(super) fn unsaved_files_under(&self, path: &str) -> Result<BTreeSet<String>, DesktopError> {
+        let workspaces = self.workspaces_under(path)?;
+        Ok(workspaces
+            .iter()
+            .flat_map(|workspace| self.unsaved_files_in(workspace))
+            .collect())
+    }
+
+    /// Forgets the open files of a workspace that is gone, in all windows.
+    pub(in crate::app) fn drop_open_files_of(&mut self, workspace: &str) {
+        for (&window_id, session) in &self.windows {
+            let files = session.store.tools().files();
+            files
+                .stashed_open_files()
+                .update(|stashed| stashed.retain(|stash| stash.project_id != workspace));
+            if files.open_files_project_id().get_untracked() == workspace {
+                files.open_files().set(Vec::new());
+                files.pending_close_dirty_tab().set(String::new());
+                files.pending_close_panel_confirm().set(false);
+                Self::clear_selected_file_fields(session.store);
+                // Any message makes the window draw what changed.
+                self.tasks.dispatch(window_id, ShellMsg::RunStatesChanged);
+            }
+        }
+        self.sync_unsaved_files();
+    }
+
     /// Tells the agent which files have unsaved edits in any window, so that it does not write them.
     pub(in crate::app) fn sync_unsaved_files(&mut self) {
         let mut tabs = BTreeSet::new();
         for session in self.windows.values() {
-            let files = session.store.tools().files();
-            let mut add = |workspace: &str, open: &[OpenFileTab]| {
-                tabs.extend(
-                    open.iter()
-                        .filter(|tab| tab.dirty)
-                        .map(|tab| (workspace.to_owned(), tab.path.clone())),
-                );
-            };
-            add(
-                &files.open_files_project_id().get_untracked(),
-                &files.open_files().get_untracked(),
-            );
-            for stash in files.stashed_open_files().get_untracked() {
-                add(&stash.project_id, &stash.tabs);
-            }
+            tabs.extend(crate::store::unsaved_files(session.store));
         }
         if tabs == self.unsaved_tabs {
             return;
