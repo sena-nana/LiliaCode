@@ -203,6 +203,11 @@ mod tests {
             scope_of("terminal.exec", exec),
             (Some("cargo test".into()), None)
         );
+        let spaced = json!({ "program": "/my tools/run", "args": ["x"] });
+        assert_eq!(
+            scope_of("terminal.exec", spaced),
+            (Some("'/my tools/run'".into()), None)
+        );
         let write = json!({ "content": "see /etc/hosts", "path": "src/a.txt" });
         let (command, path) = scope_of("workspace.write_file", write);
         assert_eq!(command, None);

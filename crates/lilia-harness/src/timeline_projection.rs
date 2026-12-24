@@ -811,6 +811,7 @@ pub(crate) fn approval_line(
         let (command, paths) = extract_command_and_paths_from_args(input);
         let field = |key: &&str| Some(input.get(key)?.as_str()?.to_owned());
         command
+            .filter(|command| !command.is_empty())
             .or_else(|| paths.into_iter().next())
             .or_else(|| ["query", "url", "pattern"].iter().find_map(field))
     });

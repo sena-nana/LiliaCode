@@ -922,6 +922,19 @@ fn an_allow_rule_covers_a_destructive_command_only_if_it_names_one() {
 }
 
 #[test]
+fn an_apostrophe_in_a_name_does_not_hide_the_other_arguments() {
+    let delete = command("rm", &["it's.txt", "-rf", "keep.txt"]);
+    for tool in ["terminal.exec", "terminal.start"] {
+        let call = tool_call("call_0", tool, delete.clone());
+        let replies = vec![call, text("done")];
+        let fixture = Fixture::with_mode(LiliaMode::Code, LiliaPermissionMode::Bypass, replies);
+        allow_every_command(&fixture);
+        assert_eq!(fixture.prompt().status, AgentRunStatus::WaitingApproval);
+        assert!(fixture.has("keep.txt"), "{tool}");
+    }
+}
+
+#[test]
 fn an_allow_rule_does_not_cover_what_a_hook_made_destructive() {
     let fixture = Fixture::new(
         LiliaPermissionMode::Ask,
@@ -1474,7 +1487,7 @@ fn the_timeline_names_what_an_approval_was_about() {
             .map(|event| event["summary"].as_str().unwrap().to_owned())
             .collect()
     };
-    let lines = ["运行 sh -c echo ok ⏎ touch a", "修改 a.txt", "修改 b.txt"];
+    let lines = ["运行 sh -c 'echo ok ⏎ touch a'", "修改 a.txt", "修改 b.txt"];
 
     fixture.prompt();
     assert_eq!(on_desktop(), [(lines[0].into(), "pending".into())]);

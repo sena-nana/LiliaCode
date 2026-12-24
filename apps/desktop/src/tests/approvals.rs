@@ -343,6 +343,24 @@ fn a_card_offers_only_what_its_call_allows() {
     assert_eq!(offered(&force), [false, true, false]);
 }
 
+#[test]
+fn a_press_on_a_card_that_is_gone_makes_no_rule() {
+    let mut card = Card::open("terminal.exec", |_| json!({ "program": "ls", "args": [] }));
+    let row = card.row().unwrap();
+    card.press(target_ids::approval_deny_target_id);
+    let late = ConversationMsg::AllowToolDurablyAndApprove {
+        session_id: row.session_id,
+        turn_id: row.turn_id,
+        action_id: row.action_id,
+        version: row.version,
+        tool: row.tool,
+        pattern: None,
+    };
+    card.desk.try_send(late).expect_err("the card is gone");
+    let harness = card.desk.app.harness_arc();
+    assert!(harness.read().unwrap().list_permission_rules().is_empty());
+}
+
 /// Set `LILIA_APPROVAL_SNAPSHOT_DIR` to keep the images.
 #[test]
 fn the_card_fits_wide_and_narrow_windows_in_both_themes() {

@@ -145,10 +145,13 @@ impl LiliaDesktopApp {
                 .get_untracked()
                 .into_iter()
                 .find(|item| item.action_id == resolution.action_id);
-            if row.as_ref().is_some_and(|row| !row.can_always_allow()) {
+            let Some(row) = row else {
+                return Err(HarnessError::Agent("这个审批已经处理过了".into()).into());
+            };
+            if !row.can_always_allow() {
                 return Err(HarnessError::Agent("这个操作每次都需要单独批准".into()).into());
             }
-            let rule_subject = row.map(|row| row.rule_subject()).unwrap_or_default();
+            let rule_subject = row.rule_subject();
             let (command_prefix, path_glob) =
                 extract_approval_rule_scope(&trimmed_tool, &rule_subject, pattern);
             let scope_tag = command_prefix
@@ -1010,41 +1013,33 @@ pub(crate) fn extract_approval_rule_scope(
                 break;
             }
         }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        let cmd_prefix = if let Some(first) = tokens.first() {
-            let clean_first = first.trim_matches(|c| c == '"' || c == '\'' || c == '`');
-            if clean_first.is_empty() || clean_first.starts_with('{') {
-                None
-            } else if tokens.len() >= 2
-                && matches!(
-                    clean_first.to_ascii_lowercase().as_str(),
-                    "cargo"
-                        | "git"
-                        | "npm"
-                        | "pnpm"
-                        | "yarn"
-                        | "python"
-                        | "python3"
-                        | "pytest"
-                        | "go"
-                        | "docker"
-                        | "kubectl"
-                        | "uv"
-                        | "pip"
-                        | "rustup"
-                )
+        let words = lilia_harness::command_words(line);
+        let cmd_prefix = match words.as_slice() {
+            _ if line.starts_with('{') => None,
+            [] => None,
+            [first, second, ..]
+                if !second.starts_with('-')
+                    && matches!(
+                        first.to_ascii_lowercase().as_str(),
+                        "cargo"
+                            | "git"
+                            | "npm"
+                            | "pnpm"
+                            | "yarn"
+                            | "python"
+                            | "python3"
+                            | "pytest"
+                            | "go"
+                            | "docker"
+                            | "kubectl"
+                            | "uv"
+                            | "pip"
+                            | "rustup"
+                    ) =>
             {
-                let second = tokens[1].trim_matches(|c| c == '"' || c == '\'' || c == '`');
-                if !second.is_empty() && !second.starts_with('-') {
-                    Some(format!("{clean_first} {second}"))
-                } else {
-                    Some(clean_first.to_owned())
-                }
-            } else {
-                Some(clean_first.to_owned())
+                Some(format!("{first} {second}"))
             }
-        } else {
-            None
+            [first, ..] => Some(first.clone()),
         };
         return (cmd_prefix.or(fallback), None);
     }

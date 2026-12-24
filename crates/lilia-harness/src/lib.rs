@@ -4,6 +4,7 @@ pub mod attachments;
 pub mod automation_service;
 pub mod checkpoint;
 mod command_isolation;
+mod command_line;
 pub mod compact;
 pub mod context_cache;
 pub mod conversation_bridge;
@@ -209,6 +210,7 @@ pub use mutsuki_agent_contracts::{
 pub use mutsuki_runtime_contracts::{
     ResourceAccess, ResourceId, ResourceLifetime, ResourceSealState, ResourceSemantic,
 };
+pub use command_line::command_words;
 pub use permission_mode::{
     LiliaPermissionMode, PermissionModeRegistry, PermissionRule, PermissionRuleAction,
     approval_can_become_rule, extract_command_and_paths_from_args, grant_can_last,
