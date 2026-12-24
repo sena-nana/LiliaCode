@@ -1478,6 +1478,12 @@ impl LiliaDesktopApp {
         }
     }
 
+    /// Keeps the interval since the last flush open however long a test takes to go on.
+    #[cfg(test)]
+    pub(crate) fn hold_stream_flush(&mut self) {
+        self.timers.last_stream_flush = Some(Instant::now() + Duration::from_secs(3600));
+    }
+
     pub(crate) fn flush_pending_stream_deltas(
         &mut self,
         window_id: WindowId,

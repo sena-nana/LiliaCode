@@ -9388,6 +9388,7 @@ fn wave2_streaming_delta_coalescing_batches_tokens_within_frame_budget() {
         "Hello",
     )
     .expect("delta 1");
+    app.hold_stream_flush();
     app.handle_stream_text_delta(
         WindowId::PRIMARY,
         document.context_mut(),
