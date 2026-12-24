@@ -2,6 +2,7 @@ pub mod ask_user;
 pub mod attachments;
 pub mod automation_service;
 pub mod checkpoint;
+mod command_isolation;
 pub mod compact;
 pub mod context_cache;
 pub mod conversation_bridge;
@@ -9,13 +10,12 @@ mod conversation_changes;
 mod conversation_workspace;
 pub mod domain_views;
 pub mod engine;
+pub mod eval;
+mod extension_sources;
 mod gemini;
 mod home_editor;
 mod home_reader;
 pub mod memory_service;
-mod command_isolation;
-pub mod eval;
-mod extension_sources;
 pub mod mode;
 mod model_middleware;
 pub mod permission_mode;
@@ -36,6 +36,7 @@ pub mod timeline_projection;
 pub mod todo;
 pub mod trajectory;
 mod turn_summary;
+mod unsaved_files;
 pub mod usage_stats;
 mod waiting_approval;
 
@@ -61,6 +62,7 @@ pub use checkpoint::{
     CheckpointRestoreResult, PreTurnFileState, WorkspaceCheckpointStore,
     WorkspaceCheckpointSummary,
 };
+pub use command_isolation::CommandIsolationPrefs;
 pub use compact::{
     COMPACTION_MESSAGE_NAME, COMPACTION_PROVIDER_ID, ContextBudgetPlan, ContextCompactionOptions,
     ContextCompactionReport, DEFAULT_MODEL_COMPACTION_INPUT_CHARS, MicroCompactionOutcome,
@@ -77,7 +79,8 @@ pub use conversation_changes::{
     ChangeKind, ChangeScope, ConversationChange, ConversationChanges, LineAnchor,
 };
 pub use conversation_workspace::{
-    ConversationWorkspaces, MergeFile, MergeOverview, PreparedWorkspace, WorkspaceRef, WorktreeRemoval, directory_size,
+    ConversationWorkspaces, MergeFile, MergeOverview, PreparedWorkspace, WorkspaceRef,
+    WorktreeRemoval, directory_size,
 };
 pub use domain_views::{
     DomainItemSummary, DomainSummary, read_domain_summary, read_domain_summary_with_memories,
@@ -89,6 +92,8 @@ pub use engine::{
     LiliaAgentEngineConfig, LiliaProviderConfig, LiveTerminalChunk, ReasoningEffort,
     SessionStreamHandle, StepContextAnchor, TerminalStreamSubscription,
 };
+pub use home_editor::LiliaHomeEditor;
+pub use home_reader::{LiliaHomeReader, LiliaHomeStatus, ReportedConversation};
 pub use lilia_contracts::{
     BrowserControl, BrowserHostDecision, BrowserHostRequest, BrowserHostRequestKind,
     BrowserOperation, BrowserPage, BrowserRequest, BrowserScope, BrowserState,
@@ -110,8 +115,8 @@ pub use lilia_plugin_coding::{
     GitDetailedStatusSnapshot, GitDiffResult, GitLogEntry, GitRemoteBranchInfo, GitStashEntry,
     GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, LspCompletionItem,
     LspDiagnostic, LspFileDiagnostics, LspHoverResult, LspLocation, LspManager, LspPosition,
-    LspRange, LspServerConfig, SymbolEntry, SymbolKind, ShownHunk, WorktreeInfo,
-    MergePreflight, PullRequest, WorktreeUnfinished, extract_file_outline, git_show_commit,
+    LspRange, LspServerConfig, MergePreflight, PullRequest, ShownHunk, SymbolEntry, SymbolKind,
+    WorktreeInfo, WorktreeUnfinished, extract_file_outline, git_show_commit,
 };
 pub use lilia_plugin_creator::{
     CreatorPluginRuntime, LoadedPluginSnapshot, PluginDeleteReceipt, PluginReloadReceipt,
@@ -147,6 +152,10 @@ pub use lilia_plugin_remote::{
     PairedDeviceRecord, PairedDeviceSummary, PairingTicket, RemoteBridgeHandle, RemoteCapabilities,
     RemoteCommandHandler, RemoteControlManager, RemoteControlStatus, RemoteDispatchEnvelope,
     RemoteError, RemoteErrorEnvelope,
+};
+pub use lilia_plugin_terminal::{
+    AgentProcessManager, IsolationSupport, IsolationUnavailableReason, ProcessInfo,
+    isolation_support,
 };
 pub use lilia_plugin_terminal::{
     DEFAULT_PTY_SCROLLBACK_BYTES, PtyOutputChunk, PtyOutputSubscription, PtySessionInfo,
@@ -220,15 +229,13 @@ pub use provider_config::{
     LiliaModelLimits, LiliaProviderPreset, LiliaProviderProfile, PROVIDERS_FILE_NAME,
     ProviderConnectionTestResult, builtin_provider_presets, default_credential_key_for_provider,
     delete_provider_profile, delete_provider_secret, detect_env_providers, env_provider_config,
-    has_provider_credential,
-    is_local_keyless_endpoint, list_provider_models, list_provider_models_with_metadata,
-    load_provider_profiles, parse_discovered_models_response_json, parse_models_response_json,
-    profile_to_provider_config, providers_file_path, rename_provider_profile,
-    resolve_provider_credential, save_provider_profile, set_default_provider_profile,
-    store_provider_secret, store_provider_secret_with_rotation, test_provider_connection,
+    has_provider_credential, is_local_keyless_endpoint, list_provider_models,
+    list_provider_models_with_metadata, load_provider_profiles,
+    parse_discovered_models_response_json, parse_models_response_json, profile_to_provider_config,
+    providers_file_path, rename_provider_profile, resolve_provider_credential,
+    save_provider_profile, set_default_provider_profile, store_provider_secret,
+    store_provider_secret_with_rotation, test_provider_connection,
 };
-pub use home_editor::LiliaHomeEditor;
-pub use home_reader::{LiliaHomeReader, LiliaHomeStatus, ReportedConversation};
 pub use remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer};
 pub use run_state::{ConversationRunState, ConversationRunStates};
 pub use runtime::{
@@ -245,11 +252,6 @@ pub use subagent::{
     SubagentRunOutcome, SubagentSpawnRequest, SubagentTaskSpec, SubagentTranscriptEntry,
     SubagentWorktreeDiff, SubagentWorktreeMergeResult, discover_custom_agents,
     intersect_delegation_policy, project_subagent_tree,
-};
-pub use command_isolation::CommandIsolationPrefs;
-pub use lilia_plugin_terminal::{
-    AgentProcessManager, IsolationSupport, IsolationUnavailableReason, ProcessInfo,
-    isolation_support,
 };
 pub use subagent_approval::{PendingSubagentApproval, SubagentApprovalQueue};
 pub use terminal::{

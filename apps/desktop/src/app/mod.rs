@@ -345,7 +345,7 @@ pub(in crate::app) struct StreamingAndTimersState {
     pub(super) last_stream_flush: Option<Instant>,
     pub(super) stream_flush_at: Option<Instant>,
     pub(super) draft_persist_at: Option<Instant>,
-    pub(super) lsp_sync_at: Option<Instant>,
+    pub(super) lsp_sync_at: Option<(WindowId, Instant)>,
     pub(super) browser_poll_at: Option<Instant>,
     pub(super) browser_dirty_capture_in_flight: Arc<AtomicBool>,
 }
@@ -367,6 +367,8 @@ pub(in crate::app) struct MediaAndBrowserRuntimeState {
 pub struct LiliaDesktopApp {
     harness: Arc<RwLock<LiliaHarnessRuntime>>,
     windows: HashMap<WindowId, WindowSession>,
+    /// The edited files last told to the agent, by workspace and path.
+    unsaved_tabs: std::collections::BTreeSet<(String, String)>,
     next_window_seq: AtomicU64,
     next_browser_tab_seq: AtomicU64,
     next_selection_req_seq: AtomicU64,
@@ -530,6 +532,7 @@ impl LiliaDesktopApp {
             next_markdown_texture_seq: AtomicU64::new(1),
             pending_window_initial_selection: HashMap::new(),
             dedicated_conversation_windows: HashMap::new(),
+            unsaved_tabs: Default::default(),
             remote_bridge: Arc::new(std::sync::Mutex::new(remote_bridge)),
             subagent_approvals,
             watched_process_conversations: Arc::default(),
@@ -2074,6 +2077,7 @@ impl ApplicationState for LiliaDesktopApp {
 
     fn window_closed(&mut self, id: WindowId) {
         self.windows.remove(&id);
+        self.sync_unsaved_files();
         self.tasks.close_window(id);
         self.forget_project_page(id);
         self.pending_window_initial_selection.remove(&id);
@@ -2517,7 +2521,7 @@ impl ApplicationState for LiliaDesktopApp {
             self.timers.timestamp_refresh_at,
             self.timers.stream_flush_at,
             self.timers.draft_persist_at,
-            self.timers.lsp_sync_at,
+            self.timers.lsp_sync_at.map(|(_, at)| at),
             self.workspace_tree.next_wakeup(),
             self.pending_sidebar_search.as_ref().map(|(_, _, at)| *at),
             self.timers.browser_poll_at,
@@ -2559,19 +2563,17 @@ impl ApplicationState for LiliaDesktopApp {
             self.timers.draft_persist_at = None;
             self.persist_drafts_sync();
         }
-        if self
+        if let Some((window_id, _)) = self
             .timers
             .lsp_sync_at
-            .is_some_and(|deadline| now >= deadline)
+            .take_if(|(_, deadline)| now >= *deadline)
+            && let Some(window) = windows.get_mut(&window_id)
         {
-            self.timers.lsp_sync_at = None;
-            if let Some(window) = windows.get_mut(&WindowId::PRIMARY) {
-                let _ = self.sync_active_buffer_to_lsp(
-                    WindowId::PRIMARY,
-                    window.document.context_mut(),
-                    Some(context),
-                );
-            }
+            let _ = self.sync_active_buffer_to_lsp(
+                window_id,
+                window.document.context_mut(),
+                Some(context),
+            );
         }
         if let Some(window) = windows.get_mut(&WindowId::PRIMARY)
             && self.poll_workspace_tree_timers(
@@ -2733,6 +2735,10 @@ impl LiliaDesktopApp {
         message: DesktopMessage,
     ) -> Result<Vec<WindowCommand>, DesktopError> {
         let mut window_commands = Vec::new();
+        let may_touch_open_files = matches!(
+            message,
+            DesktopMessage::Shell(_) | DesktopMessage::Coding(_) | DesktopMessage::Workplace(_)
+        );
         match message {
             DesktopMessage::Shell(msg) => {
                 window_commands = self.handle_shell_message(window_id, cx, context, msg)?;
@@ -2792,6 +2798,9 @@ impl LiliaDesktopApp {
             }
             #[cfg(debug_assertions)]
             DesktopMessage::AgentDebug(_) => unreachable!(),
+        }
+        if may_touch_open_files {
+            self.sync_unsaved_files();
         }
         self.sync_browser_poll_schedule(window_id);
         self.sync_window_toast(window_id, cx)?;

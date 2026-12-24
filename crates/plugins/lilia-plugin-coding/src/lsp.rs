@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1316,17 +1317,32 @@ impl LspManager {
         Ok(combined)
     }
 
+    /// A client whose copy of `path` is `content_override`, the text in the editor, or else the file.
+    fn synced_client(
+        &self,
+        sandbox: &WorkspaceSandbox,
+        path: &str,
+        content_override: Option<&str>,
+    ) -> Result<(Arc<LspClient>, PathBuf), CodingError> {
+        let resolved = sandbox.resolve_existing(path)?;
+        let content = match content_override {
+            Some(in_memory) => Cow::Borrowed(in_memory),
+            None => Cow::Owned(read_lsp_document(sandbox, path)?),
+        };
+        let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
+        client.ensure_document_synced(&resolved, &lang_id, &content)?;
+        Ok((client, resolved))
+    }
+
     pub fn definition(
         &self,
         sandbox: &WorkspaceSandbox,
         path: &str,
+        content_override: Option<&str>,
         line: u32,
         character: u32,
     ) -> Result<Vec<LspLocation>, CodingError> {
-        let resolved = sandbox.resolve_existing(path)?;
-        let content = read_lsp_document(sandbox, path)?;
-        let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
-        client.ensure_document_synced(&resolved, &lang_id, &content)?;
+        let (client, resolved) = self.synced_client(sandbox, path, content_override)?;
         let mut locs = client.definition(&resolved, line, character)?;
         normalize_location_paths(sandbox, &mut locs);
         Ok(locs)
@@ -1336,14 +1352,12 @@ impl LspManager {
         &self,
         sandbox: &WorkspaceSandbox,
         path: &str,
+        content_override: Option<&str>,
         line: u32,
         character: u32,
         include_declaration: bool,
     ) -> Result<Vec<LspLocation>, CodingError> {
-        let resolved = sandbox.resolve_existing(path)?;
-        let content = read_lsp_document(sandbox, path)?;
-        let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
-        client.ensure_document_synced(&resolved, &lang_id, &content)?;
+        let (client, resolved) = self.synced_client(sandbox, path, content_override)?;
         let mut locs = client.references(&resolved, line, character, include_declaration)?;
         normalize_location_paths(sandbox, &mut locs);
         Ok(locs)
@@ -1353,31 +1367,11 @@ impl LspManager {
         &self,
         sandbox: &WorkspaceSandbox,
         path: &str,
-        line: u32,
-        character: u32,
-    ) -> Result<Option<LspHoverResult>, CodingError> {
-        self.hover_with_content(sandbox, path, None, line, character)
-    }
-
-    pub fn hover_with_content(
-        &self,
-        sandbox: &WorkspaceSandbox,
-        path: &str,
         content_override: Option<&str>,
         line: u32,
         character: u32,
     ) -> Result<Option<LspHoverResult>, CodingError> {
-        let resolved = sandbox.resolve_existing(path)?;
-        let owned_content;
-        let content = match content_override {
-            Some(in_memory) => in_memory,
-            None => {
-                owned_content = read_lsp_document(sandbox, path)?;
-                &owned_content
-            }
-        };
-        let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
-        client.ensure_document_synced(&resolved, &lang_id, content)?;
+        let (client, resolved) = self.synced_client(sandbox, path, content_override)?;
         client.hover(&resolved, line, character)
     }
 
@@ -1390,17 +1384,7 @@ impl LspManager {
         line: u32,
         character: u32,
     ) -> Result<Vec<LspCompletionItem>, CodingError> {
-        let resolved = sandbox.resolve_existing(path)?;
-        let owned_content;
-        let content = match content_override {
-            Some(in_memory) => in_memory,
-            None => {
-                owned_content = read_lsp_document(sandbox, path)?;
-                &owned_content
-            }
-        };
-        let (client, lang_id) = self.client_for_file(sandbox.root(), &resolved)?;
-        client.ensure_document_synced(&resolved, &lang_id, content)?;
+        let (client, resolved) = self.synced_client(sandbox, path, content_override)?;
         client.completion(&resolved, line, character)
     }
 

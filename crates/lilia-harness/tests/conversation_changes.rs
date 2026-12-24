@@ -342,3 +342,51 @@ fn commented_lines_are_followed_or_reported_as_gone_but_never_guessed() {
     write(fixture.workspace.path(), "a.txt", "one\ntwo\nsame\nsame\n");
     assert_eq!(locate(), [None, Some(4), None, None]);
 }
+
+#[test]
+fn the_agent_does_not_write_a_file_the_user_has_not_saved() {
+    let fixture = Fixture::new();
+    let root = fixture.workspace.path();
+    let file = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    write(root, "src/main.rs", "fn main() {}\n");
+    let conversation = fixture.conversation("unsaved");
+    fixture
+        .runtime
+        .set_conversation_mode_override(&conversation.id, Some(LiliaMode::Code))
+        .unwrap();
+    let real_root = root.canonicalize().unwrap();
+    fixture
+        .runtime
+        .set_unsaved_files([real_root.join("a.txt"), real_root.join("src/main.rs")].into());
+
+    fixture.turn(
+        &conversation,
+        vec![
+            write_call("a.txt", "agent\n"),
+            tool_call(
+                "edit",
+                "workspace.edit_file",
+                json!({ "path": "./src/../a.txt", "old_text": "one", "new_text": "agent" }),
+            ),
+            tool_call(
+                "rename",
+                "workspace.rename_path",
+                json!({ "from": "src", "to": "lib" }),
+            ),
+            tool_call(
+                "program",
+                "run_tool_program",
+                json!({ "script": "return tools.workspace.write_file({ path: 'a.txt', content: 'agent' });" }),
+            ),
+            write_call("b.txt", "agent\n"),
+        ],
+    );
+    assert_eq!(file("a.txt"), "one\ntwo\nthree\n");
+    assert_eq!(file("src/main.rs"), "fn main() {}\n");
+    assert_eq!(file("b.txt"), "agent\n");
+
+    fixture.runtime.set_unsaved_files(Default::default());
+    fixture.turn(&conversation, vec![write_call("a.txt", "agent\n")]);
+    assert_eq!(file("a.txt"), "agent\n");
+}

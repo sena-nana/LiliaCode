@@ -375,7 +375,7 @@ pub fn execute_tool_request(
             let character = required_u32(input, "character")?;
             let locations = config
                 .lsp_manager()
-                .definition(sandbox, &path, line, character)
+                .definition(sandbox, &path, None, line, character)
                 .map_err(coding_to_agent_error)?;
             serialize_tool_output(json!({ "locations": locations }))
         }
@@ -386,7 +386,7 @@ pub fn execute_tool_request(
             let include_declaration = optional_bool(input, "include_declaration")?.unwrap_or(true);
             let locations = config
                 .lsp_manager()
-                .references(sandbox, &path, line, character, include_declaration)
+                .references(sandbox, &path, None, line, character, include_declaration)
                 .map_err(coding_to_agent_error)?;
             serialize_tool_output(json!({ "locations": locations }))
         }
@@ -396,7 +396,7 @@ pub fn execute_tool_request(
             let character = required_u32(input, "character")?;
             let hover = config
                 .lsp_manager()
-                .hover(sandbox, &path, line, character)
+                .hover(sandbox, &path, None, line, character)
                 .map_err(coding_to_agent_error)?;
             serialize_tool_output(json!({ "hover": hover }))
         }

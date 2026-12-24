@@ -22,8 +22,8 @@ use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
 use crate::panels::{build_composer_footer_bar, composer_card_with_focus, horizontal_scroll_strip};
 use crate::store::{
     ComposerAttachmentRowStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
-    EffectiveMode, FilesStoreStoreFields, QueuedPromptItemStoreFields, SessionStoreStoreFields,
-    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields,
+    FilesStoreStoreFields, QueuedPromptItemStoreFields, SessionStoreStoreFields, SettingsSection,
+    SettingsStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
     active_conversation_read_only_reason, effective_mode, has_blocking_interaction, mode_label_zh,
     permission_mode_label_zh,
@@ -283,7 +283,6 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     )
     .children((
         build_mode_picker_menu(store),
-        build_permission_mode_menu(store),
         build_model_picker_control(store),
     ));
 
@@ -580,24 +579,48 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
             bind_target(
                 widget(
                     ActionMenu::new()
-                        .picker_trigger(Some(tabler::MESSAGE_CIRCLE), "模式")
+                        .picker_trigger(Some(tabler::SHIELD_CHECK), "模式与权限")
                         .trigger_kind(ButtonKind::Ghost)
                         .placement(PopoverPlacement::Top)
                         .alignment(PopoverAlignment::End)
-                        .width(176.0)
+                        .width(184.0)
                         .trigger_style(trigger_style),
                 )
+                .bind(move |menu| {
+                    let role = if effective_permission(store) == "bypass" {
+                        SemanticColorRole::Danger
+                    } else {
+                        SemanticColorRole::Muted
+                    };
+                    if let Some(style) = menu.popover.trigger_style.as_mut() {
+                        style.foreground = Some(role);
+                    }
+                })
                 .leading_icon(move || {
-                    Some(match effective_mode(store) {
-                        EffectiveMode::Profile(_) => tabler::ADJUSTMENTS,
-                        EffectiveMode::Builtin(key) => LiliaMode::ALL
-                            .into_iter()
-                            .find(|mode| mode.as_str() == key)
-                            .map_or(tabler::MESSAGE_CIRCLE, mode_icon),
+                    Some(match effective_permission(store).as_str() {
+                        PLAN => tabler::LIST_NUMBERS,
+                        "full" => tabler::SHIELD_BOLT,
+                        "bypass" => tabler::BOLT,
+                        "read_only" => tabler::EYE,
+                        _ => tabler::SHIELD_CHECK,
                     })
                 })
-                .label(move || Arc::<str>::from(effective_mode(store).label()))
+                .label(move || {
+                    Arc::<str>::from(format!(
+                        "{} · {}",
+                        effective_mode(store).label(),
+                        effective_permission_label(store)
+                    ))
+                })
+                .accessible_name(move || {
+                    Arc::<str>::from(format!(
+                        "模式：{}，权限：{}",
+                        effective_mode(store).label(),
+                        effective_permission_label(store)
+                    ))
+                })
                 .with(move |menu| {
+                    menu.add(menu_section_label("模式"));
                     for mode in LiliaMode::ALL {
                         let action_id = ActionId::new(action_id_for_mode(mode));
                         let label = mode_label_zh(mode.as_str());
@@ -661,6 +684,12 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                             }),
                         target_ids::COMPOSER_MODE_MANAGE,
                     ));
+
+                    menu.add(divider());
+                    menu.add(menu_section_label("权限"));
+                    for (key, label, icon) in PERMISSION_OPTIONS {
+                        menu.add(permission_item(store, key, label, icon));
+                    }
                 }),
                 target_ids::COMPOSER_MODE_MENU,
             )
@@ -668,136 +697,67 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
     )
 }
 
-fn build_permission_mode_menu(store: Store<WorkbenchStore>) -> impl IntoView {
-    let conv = store.conversation();
-    let mut trigger_style = NodeStyle {
-        foreground: Some(SemanticColorRole::Muted),
-        ..Default::default()
-    };
-    {
-        let layout = trigger_style.layout_mut();
-        layout.min_width = Some(LengthSpec::Px(0.0));
-        layout.flex_shrink = Some(0.0);
+const PLAN: &str = "plan";
+
+/// Every way to work, from asking to never asking. The plan mode is stored apart from the others and
+/// goes before them while it is on.
+const PERMISSION_OPTIONS: [(&str, &str, Icon); 5] = [
+    ("ask", "默认询问", tabler::SHIELD_CHECK),
+    ("full", "自动编辑", tabler::SHIELD_BOLT),
+    (PLAN, "计划模式", tabler::LIST_NUMBERS),
+    ("read_only", "只读", tabler::EYE),
+    ("bypass", "跳过权限确认", tabler::BOLT),
+];
+
+fn effective_permission(store: Store<WorkbenchStore>) -> String {
+    let composer = store.conversation().composer();
+    if composer.plan_mode_enabled().get() {
+        String::from(PLAN)
+    } else {
+        composer.permission_mode().get()
     }
+}
 
-    const SAFE_PERMISSION_OPTIONS: [(&str, &str, Icon); 3] = [
-        ("ask", "默认询问", tabler::SHIELD_CHECK),
-        ("full", "自动编辑", tabler::SHIELD_BOLT),
-        ("read_only", "只读", tabler::EYE),
-    ];
+fn effective_permission_label(store: Store<WorkbenchStore>) -> &'static str {
+    match effective_permission(store).as_str() {
+        PLAN => "计划模式",
+        key => permission_mode_label_zh(key),
+    }
+}
 
+fn permission_item(
+    store: Store<WorkbenchStore>,
+    key: &'static str,
+    label: &'static str,
+    icon: Icon,
+) -> impl IntoView {
+    let target = if key == PLAN {
+        String::from(target_ids::COMPOSER_PLAN_TOGGLE)
+    } else {
+        target_ids::composer_permission_target_id(key)
+    };
     bind_target(
         widget(
-            ActionMenu::new()
-                .picker_trigger(Some(tabler::SHIELD_CHECK), "默认询问")
-                .trigger_kind(ButtonKind::Ghost)
-                .placement(PopoverPlacement::Top)
-                .alignment(PopoverAlignment::End)
-                .width(184.0)
-                .trigger_style(trigger_style),
+            ActionMenuItem::new(label)
+                .leading(icon)
+                .danger(key == "bypass"),
         )
-        .bind(move |menu| {
-            let is_bypass = !conv.composer().plan_mode_enabled().get()
-                && conv.composer().permission_mode().get() == "bypass";
-            let role = if is_bypass {
-                SemanticColorRole::Danger
-            } else {
-                SemanticColorRole::Muted
-            };
-            if let Some(style) = menu.popover.trigger_style.as_mut() {
-                style.foreground = Some(role);
-            }
+        .bind(move |item| {
+            item.mark = MenuItemMark::Radio(effective_permission(store) == key);
         })
-        .leading_icon(move || {
-            Some(if conv.composer().plan_mode_enabled().get() {
-                tabler::LIST_NUMBERS
-            } else {
-                match conv.composer().permission_mode().get().as_str() {
-                    "full" => tabler::SHIELD_BOLT,
-                    "bypass" => tabler::BOLT,
-                    "read_only" => tabler::EYE,
-                    _ => tabler::SHIELD_CHECK,
-                }
-            })
-        })
-        .label(move || {
-            if conv.composer().plan_mode_enabled().get() {
-                Arc::<str>::from("计划模式")
-            } else {
-                Arc::<str>::from(permission_mode_label_zh(
-                    &conv.composer().permission_mode().get(),
-                ))
-            }
-        })
-        .accessible_name(move || {
-            if conv.composer().plan_mode_enabled().get() {
-                Arc::<str>::from("执行模式：计划模式")
-            } else {
-                Arc::<str>::from(format!(
-                    "执行模式：{}",
-                    permission_mode_label_zh(&conv.composer().permission_mode().get())
-                ))
-            }
-        })
-        .with(move |menu| {
-            for (key, label, icon) in SAFE_PERMISSION_OPTIONS {
-                if key == "read_only" {
-                    menu.add(bind_target(
-                        widget(ActionMenuItem::new("计划模式").leading(tabler::LIST_NUMBERS))
-                            .bind(move |item| {
-                                item.mark =
-                                    MenuItemMark::Radio(conv.composer().plan_mode_enabled().get());
-                            })
-                            .on_cx(move |_, _: &Activate, cx| {
-                                if !conv.composer().plan_mode_enabled().get_untracked() {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        ConversationMsg::TogglePlanMode,
-                                    ));
-                                }
-                            }),
-                        target_ids::COMPOSER_PLAN_TOGGLE,
-                    ));
-                }
-                let target = target_ids::composer_permission_target_id(key);
-                menu.add(bind_target(
-                    widget(ActionMenuItem::new(label).leading(icon))
-                        .bind(move |item| {
-                            item.mark = MenuItemMark::Radio(
-                                !conv.composer().plan_mode_enabled().get()
-                                    && conv.composer().permission_mode().get() == key,
-                            );
-                        })
-                        .on_cx(move |_, _: &Activate, cx| {
-                            cx.dispatch_program_all(DesktopMessage::from(
-                                ConversationMsg::SetConversationPermissionMode(key.to_owned()),
-                            ));
-                        }),
-                    target,
+        .on_cx(move |_, _: &Activate, cx| {
+            if key != PLAN {
+                cx.dispatch_program_all(DesktopMessage::from(
+                    ConversationMsg::SetConversationPermissionMode(key.to_owned()),
                 ));
+                return;
             }
-            menu.add(divider());
-            let bypass_target = target_ids::composer_permission_target_id("bypass");
-            menu.add(bind_target(
-                widget(
-                    ActionMenuItem::new("跳过权限确认")
-                        .leading(tabler::BOLT)
-                        .danger(true),
-                )
-                .bind(move |item| {
-                    item.mark = MenuItemMark::Radio(
-                        !conv.composer().plan_mode_enabled().get()
-                            && conv.composer().permission_mode().get() == "bypass",
-                    );
-                })
-                .on_cx(move |_, _: &Activate, cx| {
-                    cx.dispatch_program_all(DesktopMessage::from(
-                        ConversationMsg::SetConversationPermissionMode(String::from("bypass")),
-                    ));
-                }),
-                bypass_target,
-            ));
+            let composer = store.conversation().composer();
+            if !composer.plan_mode_enabled().get_untracked() {
+                cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::TogglePlanMode));
+            }
         }),
-        target_ids::COMPOSER_PERMISSION_MENU,
+        target,
     )
 }
 

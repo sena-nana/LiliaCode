@@ -22,16 +22,17 @@ pub use git::{
     DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, DEFAULT_MAX_DIFF_BYTES,
     DEFAULT_MAX_GIT_OUTPUT_BYTES, GitBranchDetail, GitBranchInfo, GitCommitResult, GitConflictSide,
     GitDetailedStatusSnapshot, GitDiffResult, GitLogEntry, GitRemoteBranchInfo, GitStashEntry,
-    GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, UncommittedPaths, WorktreeInfo,
-    git_branch_delete, git_checkout_branch, git_commit, git_commit_paths, git_commit_with_options,
-    git_diff, git_diff_bounded, git_diff_since, git_diff_staged, git_diff_unstaged, git_discard_file, git_fetch,
-    git_ignored_paths, git_list_branch_details, git_list_branches, git_list_remote_branches,
-    git_log, git_merge_abort, git_pull, git_push, git_rebase_continue, git_resolve_conflict,
-    git_revert_hunk, git_show_commit, git_stage_all, git_stage_file, git_stage_hunk,
-    git_stash_apply, git_stash_drop, git_stash_list, git_stash_pop, git_stash_push, git_stash_show,
-    git_status, git_status_detailed, git_default_remote, git_uncommitted_paths, git_unstage_all, git_unstage_file, git_unstage_hunk,
-    git_worktree_add, git_worktree_add_under, git_worktree_list, git_worktree_remove,
-    git_worktree_remove_under, parse_git_status_porcelain_v2_z,
+    GitStatusEntry, GitStatusSnapshot, GitTransferResult, GitWorktreeCreated, UncommittedPaths,
+    WorktreeInfo, git_branch_delete, git_checkout_branch, git_commit, git_commit_paths,
+    git_commit_with_options, git_default_remote, git_diff, git_diff_bounded, git_diff_since,
+    git_diff_staged, git_diff_unstaged, git_discard_file, git_fetch, git_ignored_paths,
+    git_list_branch_details, git_list_branches, git_list_remote_branches, git_log, git_merge_abort,
+    git_pull, git_push, git_rebase_continue, git_resolve_conflict, git_revert_hunk,
+    git_show_commit, git_stage_all, git_stage_file, git_stage_hunk, git_stash_apply,
+    git_stash_drop, git_stash_list, git_stash_pop, git_stash_push, git_stash_show, git_status,
+    git_status_detailed, git_uncommitted_paths, git_unstage_all, git_unstage_file,
+    git_unstage_hunk, git_worktree_add, git_worktree_add_under, git_worktree_list,
+    git_worktree_remove, git_worktree_remove_under, parse_git_status_porcelain_v2_z,
     parse_git_status_porcelain_z_detailed,
 };
 pub use index::{
@@ -40,10 +41,11 @@ pub use index::{
     index_symbols, index_symbols_bounded, index_symbols_with_cache,
 };
 pub use integration::{
-    GhCli, MergeKind, MergeOutcome, MergePreflight, MergeRejection, MergeRequest, PullRequest, PullRequestDraft,
-    PullRequestSupport, SessionWorktree, SessionWorktreeBase, WorktreeUnavailable,
-    WorktreeUnfinished, create_session_worktree, merge_execute, merge_preflight,
-    session_worktree_base, suggest_branch_name, unpublished_base_commits, worktree_unfinished,
+    GhCli, MergeKind, MergeOutcome, MergePreflight, MergeRejection, MergeRequest, PullRequest,
+    PullRequestDraft, PullRequestSupport, SessionWorktree, SessionWorktreeBase,
+    WorktreeUnavailable, WorktreeUnfinished, create_session_worktree, merge_execute,
+    merge_preflight, session_worktree_base, suggest_branch_name, unpublished_base_commits,
+    worktree_unfinished,
 };
 pub use lsp::{
     DEFAULT_LSP_TIMEOUT_MS, DiagnosticsCallback, LSP_CONFIG_FILE_NAME, LspClient,
@@ -1495,7 +1497,7 @@ pub async fn start_engine() {}
             .expect("completion");
         assert!(completions.iter().any(|c| c.label == "helper_fn"));
         let hover = lsp_manager
-            .hover_with_content(&sandbox, "src/slow.rs", Some(unsaved), 0, 27)
+            .hover(&sandbox, "src/slow.rs", Some(unsaved), 0, 27)
             .expect("hover_with_content")
             .expect("hover result");
         assert!(hover.contents.contains("fn helper() -> i32"));
@@ -1659,135 +1661,18 @@ pub async fn start_engine() {}
     }
 
     fn compile_stdio_lsp_fixture(dir: &Path) -> PathBuf {
-        let src_path = dir.join("lsp_stdio_fixture.rs");
         let bin_name = if cfg!(windows) {
             "lsp_stdio_fixture.exe"
         } else {
             "lsp_stdio_fixture"
         };
         let bin_path = dir.join(bin_name);
-        let source = r#"
-use std::io::{self, BufRead, BufReader, Read, Write};
-
-fn write_frame(stdout: &mut impl Write, body: &str) {
-    let header = format!("Content-Length: {}\r\n\r\n", body.len());
-    let _ = stdout.write_all(header.as_bytes());
-    let _ = stdout.write_all(body.as_bytes());
-    let _ = stdout.flush();
-}
-
-fn read_frame(reader: &mut impl BufRead) -> Option<String> {
-    let mut len: Option<usize> = None;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed.is_empty() {
-            if len.is_some() { break; }
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                len = v.trim().parse().ok();
-            }
-        }
-    }
-    let mut buf = vec![0u8; len?];
-    reader.read_exact(&mut buf).ok()?;
-    String::from_utf8(buf).ok()
-}
-
-fn extract_id(msg: &str) -> Option<String> {
-    let key = "\"id\":";
-    let start = msg.find(key)? + key.len();
-    let rest = msg[start..].trim_start();
-    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-    if end == 0 { None } else { Some(rest[..end].to_owned()) }
-}
-
-fn extract_str(msg: &str, field: &str) -> Option<String> {
-    let key = format!("\"{field}\":\"");
-    let start = msg.find(&key)? + key.len();
-    let rest = &msg[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
-}
-
-fn main() {
-    let stdin = io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut stdout = io::stdout();
-    let mut last_uri = String::new();
-
-    while let Some(msg) = read_frame(&mut reader) {
-        if msg.contains("\"method\":\"initialize\"") {
-            if let Some(id) = extract_id(&msg) {
-                write_frame(&mut stdout, &format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"definitionProvider\":true,\"referencesProvider\":true,\"hoverProvider\":true}}}}}}"
-                ));
-            }
-        } else if msg.contains("\"method\":\"textDocument/didOpen\"") || msg.contains("\"method\":\"textDocument/didChange\"") {
-            if let Some(uri) = extract_str(&msg, "uri") {
-                last_uri = uri.clone();
-                if uri.ends_with("slow.rs") {
-                    write_frame(&mut stdout, "{\"jsonrpc\":\"2.0\",\"id\":9001,\"method\":\"window/workDoneProgress/create\",\"params\":{\"token\":\"idx-1\"}}");
-                    write_frame(&mut stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":\"idx-1\",\"value\":{\"kind\":\"begin\",\"title\":\"Indexing\"}}}");
-                    std::thread::sleep(std::time::Duration::from_millis(1450));
-                    write_frame(&mut stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":\"idx-1\",\"value\":{\"kind\":\"end\"}}}");
-                    write_frame(&mut stdout, &format!(
-                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri}\",\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":3}}}},\"severity\":2,\"source\":\"fixture-lsp\",\"code\":\"cold\",\"message\":\"cold-start indexing diagnostic\"}}]}}}}"
-                    ));
-                } else {
-                    write_frame(&mut stdout, &format!(
-                        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri}\",\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":1,\"character\":16}},\"end\":{{\"line\":1,\"character\":17}}}},\"severity\":2,\"source\":\"fixture-lsp\",\"code\":\"unused\",\"message\":\"unused binding detected by fixture LSP\"}}]}}}}"
-                    ));
-                }
-            }
-        } else if msg.contains("\"method\":\"textDocument/didClose\"") {
-            // Acknowledge cleanly without crashing.
-        } else if msg.contains("\"method\":\"textDocument/definition\"") {
-            if let Some(id) = extract_id(&msg) {
-                let uri = extract_str(&msg, "uri").unwrap_or_else(|| last_uri.clone());
-                write_frame(&mut stdout, &format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"uri\":\"{uri}\",\"range\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0,\"character\":9}}}}}}]}}"
-                ));
-            }
-        } else if msg.contains("\"method\":\"textDocument/references\"") {
-            if let Some(id) = extract_id(&msg) {
-                let uri = extract_str(&msg, "uri").unwrap_or_else(|| last_uri.clone());
-                write_frame(&mut stdout, &format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"uri\":\"{uri}\",\"range\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0,\"character\":9}}}}}},{{\"uri\":\"{uri}\",\"range\":{{\"start\":{{\"line\":1,\"character\":20}},\"end\":{{\"line\":1,\"character\":26}}}}}}]}}"
-                ));
-            }
-        } else if msg.contains("\"method\":\"textDocument/hover\"") {
-            if let Some(id) = extract_id(&msg) {
-                write_frame(&mut stdout, &format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"```rust\\nfn helper() -> i32\\n```\"}}}}}}"
-                ));
-            }
-        } else if msg.contains("\"method\":\"textDocument/completion\"") {
-            if let Some(id) = extract_id(&msg) {
-                write_frame(&mut stdout, &format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"label\":\"helper_fn\",\"kind\":3,\"detail\":\"fn() -> i32\"}}]}}"
-                ));
-            }
-        } else if msg.contains("\"method\":\"shutdown\"") {
-            if let Some(id) = extract_id(&msg) {
-                write_frame(&mut stdout, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"));
-            }
-        } else if msg.contains("\"method\":\"exit\"") {
-            break;
-        }
-    }
-}
-"#;
-        fs::write(&src_path, source).expect("write lsp fixture rs");
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
         let output = Command::new(&rustc)
-            .arg(&src_path)
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/lsp_server.rs"
+            ))
             .arg("-o")
             .arg(&bin_path)
             .output()

@@ -2792,14 +2792,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
     }
 
     // c. Native ToastStack show -> manual dismiss -> simulated clock auto-dismiss
-    host.click_target(
-        WindowId::PRIMARY,
-        &Target {
-            label: Some(String::from("执行模式：默认询问")),
-            ..Default::default()
-        },
-    )
-    .expect("open execution mode menu");
+    click_registered_target(&mut host, target_ids::COMPOSER_MODE_MENU);
     settle_host(&mut host, 8);
     host.click_target(
         WindowId::PRIMARY,
@@ -2808,7 +2801,7 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
             ..Default::default()
         },
     )
-    .expect("select 计划模式 from execution mode menu");
+    .expect("select 计划模式 from the menu");
     settle_host(&mut host, 12);
     {
         let program = host.program();
@@ -2859,15 +2852,8 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         "dismissing toast must change frame pixels"
     );
 
-    // Trigger toast again (`执行模式：计划模式` -> `默认询问`) and test native simulated clock auto-dismiss
-    host.click_target(
-        WindowId::PRIMARY,
-        &Target {
-            label: Some(String::from("执行模式：计划模式")),
-            ..Default::default()
-        },
-    )
-    .expect("open execution mode menu to toggle off");
+    // Trigger toast again (`计划模式` -> `默认询问`) and test native simulated clock auto-dismiss
+    click_registered_target(&mut host, target_ids::COMPOSER_MODE_MENU);
     settle_host(&mut host, 8);
     host.click_target(
         WindowId::PRIMARY,
@@ -4917,6 +4903,28 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
         },
     ];
     base_store.shell.active_project_id = String::from("p1");
+    let session = |id: &str, project: &str, title: &str| crate::store::ConversationRow {
+        id: id.to_owned(),
+        project_id: project.to_owned(),
+        title: title.to_owned(),
+        run_state: lilia_harness::ConversationRunState::Idle,
+        updated_at_ms: 0,
+    };
+    base_store.shell.conversations = vec![
+        session("c1", "p1", "修复登录回调"),
+        session("c2", "p1", "整理设置页文案"),
+        session("c3", "p2", "菜单滚动性能"),
+    ];
+    base_store.shell.active_conversation_id = String::from("c1");
+    base_store.conversation.workplace.started = true;
+    base_store.conversation.live.generating_conversation_ids = vec![String::from("c2")];
+    base_store.shell.global_pending_interactions =
+        vec![crate::store::GlobalPendingInteractionRow {
+            conversation_id: String::from("c3"),
+            conversation_title: String::from("菜单滚动性能"),
+            kind_label: String::from("待审批 1"),
+            count: 1,
+        }];
     base_store.tools.git.git_is_repo = true;
     base_store.tools.git.git_branch = String::from("main");
     base_store.settings.providers = vec![
@@ -5024,8 +5032,8 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
         {
             for (extra_idx, (target_id, filename)) in [
                 (
-                    crate::target_ids::COMPOSER_PERMISSION_MENU,
-                    "footer_permission_popover_dark.png",
+                    crate::target_ids::COMPOSER_MODE_MENU,
+                    "footer_mode_popover_dark.png",
                 ),
                 (
                     crate::target_ids::STATUS_CONTEXT_RING,

@@ -49,6 +49,8 @@ pub enum WorktreeUnavailable {
     BranchExists { branch: String },
     #[error("分支名 `{branch}` 在 Windows 上无法使用")]
     BranchNameReserved { branch: String },
+    #[error("分支 `{start}` 已不存在，再次发送将从 {base} 新建工作树")]
+    StartMissing { start: String, base: String },
 }
 
 impl WorktreeUnavailable {
@@ -60,6 +62,7 @@ impl WorktreeUnavailable {
             Self::ProjectNotCommitted => "coding.worktree_project_not_committed",
             Self::BranchExists { .. } => "coding.worktree_branch_exists",
             Self::BranchNameReserved { .. } => "coding.worktree_branch_name_reserved",
+            Self::StartMissing { .. } => "coding.worktree_start_missing",
         }
     }
 }
@@ -296,16 +299,21 @@ pub fn create_session_worktree(
     let mut start_commit = base.commit.clone();
     if let Some(start) = start {
         let start = checked_branch_name(sandbox, start)?;
-        if let Some(commit) = resolve_commit(sandbox, &format!("refs/heads/{start}"))? {
-            let shared = run_git_bounded(
-                sandbox,
-                &["merge-base", &base.commit, &commit],
-                DEFAULT_MAX_GIT_OUTPUT_BYTES,
-            )?;
-            check_git_success(&shared, "git merge-base")?;
-            base.commit = stdout_line(&shared);
-            start_commit = commit;
-        }
+        let Some(commit) = resolve_commit(sandbox, &format!("refs/heads/{start}"))? else {
+            return Err(WorktreeUnavailable::StartMissing {
+                start,
+                base: base.branch,
+            }
+            .into());
+        };
+        let shared = run_git_bounded(
+            sandbox,
+            &["merge-base", &base.commit, &commit],
+            DEFAULT_MAX_GIT_OUTPUT_BYTES,
+        )?;
+        check_git_success(&shared, "git merge-base")?;
+        base.commit = stdout_line(&shared);
+        start_commit = commit;
     }
     let branch = checked_branch_name(sandbox, branch)?;
     if branch.split('/').any(is_device_name) {
@@ -327,7 +335,7 @@ pub fn create_session_worktree(
         .unwrap_or(Path::new(""))
         .to_path_buf();
     std::fs::create_dir_all(worktrees_dir)?;
-    let path = free_worktree_path(worktrees_dir, &branch);
+    let path = free_worktree_path(sandbox, worktrees_dir, &branch)?;
 
     // Creating the branch on its own fails if someone else just did, so cleanup below can only ever
     // delete a branch made here. It also pins the base even if HEAD moves meanwhile.
@@ -379,7 +387,25 @@ pub fn create_session_worktree(
     }
 }
 
-fn free_worktree_path(worktrees_dir: &Path, branch: &str) -> PathBuf {
+/// Git keeps a worktree registered after its directory is gone and then refuses the path, so the names
+/// of all registered ones count as taken.
+fn free_worktree_path(
+    sandbox: &WorkspaceSandbox,
+    worktrees_dir: &Path,
+    branch: &str,
+) -> Result<PathBuf, CodingError> {
+    let output = run_git_bounded(
+        sandbox,
+        &["worktree", "list", "--porcelain"],
+        MAX_PATH_LIST_BYTES,
+    )?;
+    let raw = complete_stdout(output, "git worktree list", MAX_PATH_LIST_BYTES)?;
+    let registered: BTreeSet<String> = String::from_utf8_lossy(&raw)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .filter_map(|path| path.rsplit('/').next())
+        .map(str::to_lowercase)
+        .collect();
     let name: String = branch
         .chars()
         .map(|ch| {
@@ -391,13 +417,18 @@ fn free_worktree_path(worktrees_dir: &Path, branch: &str) -> PathBuf {
         })
         .take(MAX_BRANCH_SLUG_CHARS + 8)
         .collect();
-    let mut path = worktrees_dir.join(&name);
+    let mut candidate = name.clone();
     let mut serial = 2usize;
-    while std::fs::symlink_metadata(&path).is_ok() {
-        path = worktrees_dir.join(format!("{name}-{serial}"));
+    loop {
+        let path = worktrees_dir.join(&candidate);
+        if !registered.contains(&candidate.to_lowercase())
+            && std::fs::symlink_metadata(&path).is_err()
+        {
+            return Ok(path);
+        }
+        candidate = format!("{name}-{serial}");
         serial += 1;
     }
-    path
 }
 
 /// Reports what is unfinished in a session worktree.
@@ -2041,7 +2072,24 @@ mod tests {
         assert_eq!(git(&second.path, &["rev-parse", "HEAD"]).trim(), tip);
         assert_eq!(second.base_commit, first.base_commit);
         assert_eq!(second.base_branch, "main");
-        assert_eq!(start("third", "gone").base_commit, moved);
+        assert!(matches!(
+            create_session_worktree(
+                &project.sandbox(),
+                &project.home.path().join("wt"),
+                "third",
+                Some("gone")
+            ),
+            Err(CodingError::WorktreeUnavailable(WorktreeUnavailable::StartMissing { start, base }))
+                if start == "gone" && base == "main"
+        ));
+        let third = start("third", "main");
+        assert_eq!(third.base_commit, moved);
+
+        // The directory of a lost worktree stays taken although its branch has another name now.
+        git(&third.path, &["branch", "-m", "renamed"]);
+        std::fs::remove_dir_all(&third.path).unwrap();
+        let again = start("third", "renamed");
+        assert_ne!(again.path, third.path);
     }
 
     #[test]

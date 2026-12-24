@@ -16,15 +16,14 @@ use lilia_plugin_creator::{
 };
 use lilia_plugin_extensions::{
     HookDecisionKind, HookEngine, HookPromptEvaluator, SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
-    SKILLS_CONTEXT_PROVIDER_ID, ScopedHookMessageBuffer, SkillDirectoryWatcher, SkillDiscoveryReport,
-    SkillsContextConfig,
+    SKILLS_CONTEXT_PROVIDER_ID, ScopedHookMessageBuffer, SkillDirectoryWatcher,
+    SkillDiscoveryReport, SkillsContextConfig,
 };
 use lilia_plugin_mcp::{MCP_TOOL_PROTOCOL, McpConfigStore, McpManager};
 use lilia_plugin_ptc::{PtcError, PtcHookDecision, PtcPluginConfig, PtcToolHook};
 use lilia_plugin_terminal::{
-    AgentProcessManager,
-    PtySessionManager, TerminalExecutionTracker, TerminalPluginConfig, TerminalStreamKind,
-    TerminalStreamListener,
+    AgentProcessManager, PtySessionManager, TerminalExecutionTracker, TerminalPluginConfig,
+    TerminalStreamKind, TerminalStreamListener,
 };
 use lilia_plugin_web::{WebPluginConfig, WebSearchConfig, load_web_search_config};
 use lilia_plugin_workspace::{
@@ -33,9 +32,7 @@ use lilia_plugin_workspace::{
 };
 use lilia_storage::{HomeWriter, LiliaDataPaths, SqliteProductStore};
 use mutsuki_agent_adapter_anthropic::AnthropicMessagesAdapter;
-use mutsuki_agent_adapter_api::{
-    CredentialBroker, ModelProtocolAdapter,
-};
+use mutsuki_agent_adapter_api::{CredentialBroker, ModelProtocolAdapter};
 use mutsuki_agent_adapter_openai::{OpenAiCompatibleAdapter, OpenAiResponsesAdapter};
 use mutsuki_agent_bundle::{
     AdapterBackedModelProvider, AgentLoop, AgentPluginBundle, AgentRuntimeRunner,
@@ -47,12 +44,13 @@ use mutsuki_agent_contracts::{
     AGENT_RUN_PROTOCOL, AGENT_TOOL_EXECUTE_PROTOCOL, AgentContentPart, AgentError, AgentEvent,
     AgentEventEnvelope, AgentEventMeta, AgentMessage, AgentMessageContextInjection,
     AgentModelGenerateRequest, AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult,
-    AgentRunStatus, AgentRuntimeProfile, AgentSession, AgentSessionAppendRequest, AgentSessionCreateRequest,
-    AgentSessionForkRequest, AgentSessionGetRequest, AgentToolDescriptor, AgentToolExecuteRequest,
-    AgentToolExecuteResult, AgentToolListRequest, AgentToolResultMetadata, AgentWireError,
-    ApprovalDenialPolicy, CredentialRef, InteractionRequest, InteractionResolution,
-    ModelCapability, ModelStreamEvent, PermissionDecision, PermissionDecisionKind,
-    PermissionRequest, ProviderInstanceDescriptor, ToolSideEffect,
+    AgentRunStatus, AgentRuntimeProfile, AgentSession, AgentSessionAppendRequest,
+    AgentSessionCreateRequest, AgentSessionForkRequest, AgentSessionGetRequest,
+    AgentToolDescriptor, AgentToolExecuteRequest, AgentToolExecuteResult, AgentToolListRequest,
+    AgentToolResultMetadata, AgentWireError, ApprovalDenialPolicy, CredentialRef,
+    InteractionRequest, InteractionResolution, ModelCapability, ModelStreamEvent,
+    PermissionDecision, PermissionDecisionKind, PermissionRequest, ProviderInstanceDescriptor,
+    ToolSideEffect,
 };
 use mutsuki_agent_ext_api::UNINJECTED_CONTEXT_COLLECT_PLUGIN_ID;
 use mutsuki_agent_sdk::result_event;
@@ -77,37 +75,32 @@ use crate::checkpoint::{
     CheckpointRestorePreview, CheckpointRestoreResult, StagedFileSnapshot,
     WorkspaceCheckpointStore, WorkspaceCheckpointSummary, WorkspaceExecSnapshot,
 };
-use crate::compact::{
-    ContextBudgetPlan, estimate_messages_tokens,
-};
+use crate::command_isolation::{CommandIsolationPrefs, CommandIsolationStore};
+use crate::compact::{ContextBudgetPlan, estimate_messages_tokens};
 use crate::context_cache::LiliaContextPrefixOrder;
+use crate::extension_sources::{ExtensionSources, model_prompt_evaluator};
+use crate::gemini::{GEMINI_PROTOCOL, GeminiAdapter};
 use crate::memory_service::{
     MEMORY_CONTEXT_PROVIDER_ID, MemoryService, memory_context_plugin_with_queries,
     memory_tool_descriptors, memory_tools_plugin,
 };
 use crate::mode::{LiliaMode, LiliaProfileSpec};
+use crate::model_middleware::{
+    AdapterMiddlewareContext, PendingDenials, ToolMediaSources, apply_denials,
+};
 use crate::permission_mode::{
     AutomaticDecision, LiliaPermissionMode, PermissionModeRegistry, PermissionRuleAction,
-    extract_command_and_paths_from_args, is_safe_bypass_command,
-    runs_shell_command,
+    extract_command_and_paths_from_args, is_safe_bypass_command, runs_shell_command,
 };
 use crate::plan_mode::{
     PLAN_PROFILE_SUFFIX, PlanModeRegistry, is_mutating_tool_blocked_in_plan_mode,
     submit_plan_tool_descriptor,
 };
-use crate::pricing::{
-    ResolvedModelLimits, resolve_model_limits,
-};
+use crate::pricing::{ResolvedModelLimits, resolve_model_limits};
 use crate::prompt_engine::{
     PromptAssemblyInspection, PromptAssemblyInspectionInput, ResolvedPromptTarget,
     assemble_static_system_segments, build_prompt_assembly_inspection,
     filter_user_custom_instructions,
-};
-use crate::command_isolation::{CommandIsolationPrefs, CommandIsolationStore};
-use crate::extension_sources::{ExtensionSources, model_prompt_evaluator};
-use crate::gemini::{GEMINI_PROTOCOL, GeminiAdapter};
-use crate::model_middleware::{
-    AdapterMiddlewareContext, PendingDenials, ToolMediaSources, apply_denials,
 };
 use crate::provider_config::LiliaModelLimits;
 use crate::proxy_bridge::{LocalProxyBridge, is_non_loopback_http_endpoint};
@@ -121,6 +114,7 @@ use crate::subagent::{
 use crate::terminal::LiliaPtyTerminalService;
 use crate::todo::{TodoStore, todo_plugin, todo_tool_descriptor};
 use crate::trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
+use crate::unsaved_files::UnsavedFiles;
 use crate::waiting_approval::{Denial, JudgedCalls};
 
 pub const DEFAULT_MAX_WORKSPACE_READ_BYTES: usize = 512 * 1024;
@@ -1385,6 +1379,7 @@ pub struct LiliaAgentEngine {
     pending_denials: PendingDenials,
     judged_calls: Arc<JudgedCalls>,
     active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    unsaved_files: UnsavedFiles,
     _skill_watcher: Option<SkillDirectoryWatcher>,
     conversation_overrides: Arc<ConversationModelSettingsRegistry>,
     turn_timeout: Duration,
@@ -1830,6 +1825,7 @@ impl LiliaAgentEngine {
         let active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let judged_calls = Arc::<JudgedCalls>::default();
+        let unsaved_files = UnsavedFiles::default();
         let deferred = Arc::new(DeferredHostClient::new("lilia.harness.agent"));
         let client: RuntimeClientRef = deferred.clone();
         let extensions = ExtensionSources {
@@ -1852,6 +1848,7 @@ impl LiliaAgentEngine {
             permission_modes: Arc::clone(&permission_modes),
             tool_registry: bundle.tools.clone(),
             active_session_skills: Arc::clone(&active_session_skills),
+            unsaved_files: unsaved_files.clone(),
             product_store: config.product_store.clone(),
             subagent_parent_sessions: config.subagent_parent_sessions.clone(),
         });
@@ -1917,6 +1914,7 @@ impl LiliaAgentEngine {
                     bundle.tools.clone(),
                     Arc::clone(&active_session_skills),
                     Arc::clone(&judged_calls),
+                    unsaved_files.clone(),
                     config.product_store.clone(),
                     config.subagent_parent_sessions.clone(),
                 ))
@@ -2516,6 +2514,7 @@ impl LiliaAgentEngine {
             pending_denials,
             judged_calls,
             active_session_skills,
+            unsaved_files,
             _skill_watcher: skills_watcher_res,
             conversation_overrides,
             turn_timeout: config.turn_timeout,
@@ -2681,6 +2680,12 @@ impl LiliaAgentEngine {
 
     pub fn mcp_manager(&self) -> Arc<McpManager> {
         Arc::clone(&self.mcp_manager)
+    }
+
+    /// Files with edits the user has not saved. The agent cannot write them until they are gone
+    /// from here.
+    pub fn set_unsaved_files(&self, files: BTreeSet<PathBuf>) {
+        self.unsaved_files.replace(files);
     }
 
     pub fn lsp_manager(&self) -> Arc<LspManager> {
@@ -3245,8 +3250,7 @@ impl LiliaAgentEngine {
         let protocol_hint = provider_protocol_hint(&cfg);
         let (_, _, proxy_opt, _, cw_opt, limits) = unwrap_provider_options(&cfg);
         let tools = public_ordered_tools(&self.bundle.tools);
-        let (provider, bridge_opt) =
-            build_model_provider(&cfg, &tools, &self.adapter_middleware)?;
+        let (provider, bridge_opt) = build_model_provider(&cfg, &tools, &self.adapter_middleware)?;
         self.bundle.model.register(provider);
         if let Ok(mut guard) = self.provider_protocols.lock() {
             guard.insert(provider_id.clone(), protocol_hint);
@@ -3478,7 +3482,8 @@ impl LiliaAgentEngine {
         conversation_id: &lilia_contracts::ConversationId,
         note: impl Into<String>,
     ) {
-        self.conversation_stream_hub.push_status_note(conversation_id.as_str(), note);
+        self.conversation_stream_hub
+            .push_status_note(conversation_id.as_str(), note);
     }
 
     pub fn subscribe_conversation_stream(
@@ -4640,8 +4645,8 @@ impl LiliaAgentEngine {
                     anchor.input_tokens
                 }
             });
-        let transcript_est = (!session.messages.is_empty())
-            .then(|| estimate_messages_tokens(&session.messages));
+        let transcript_est =
+            (!session.messages.is_empty()).then(|| estimate_messages_tokens(&session.messages));
 
         let (sub_usage, sub_cost) =
             self.aggregate_subagent_telemetry(&session, model_id.as_deref());
@@ -5872,8 +5877,8 @@ fn apply_context_window_override(
             .get(model)
             .and_then(|l| l.context_window)
             .filter(|&w| w > 0);
-        cap.context_window = resolve_model_limits(Some(model), per_model, cw_override, None)
-            .context_window;
+        cap.context_window =
+            resolve_model_limits(Some(model), per_model, cw_override, None).context_window;
     }
 }
 
@@ -6258,6 +6263,7 @@ struct HarnessPtcHookBridge {
     permission_modes: Arc<PermissionModeRegistry>,
     tool_registry: ToolRegistry,
     active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    unsaved_files: UnsavedFiles,
     product_store: Option<Arc<SqliteProductStore>>,
     subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
 }
@@ -6419,6 +6425,31 @@ fn extract_checkpoint_target_paths<'a>(tool_name: &str, input: &'a Value) -> Vec
         }
         _ => Vec::new(),
     }
+}
+
+/// Why `tool_name` may not write its targets now, as told to the agent and shown to the user.
+fn unsaved_changes_refusal(
+    unsaved_files: &UnsavedFiles,
+    sandbox: impl FnOnce() -> Option<WorkspaceSandbox>,
+    tool_name: &str,
+    input: &Value,
+) -> Option<String> {
+    if tool_name == "workspace.create_dir" {
+        return None;
+    }
+    let targets = extract_checkpoint_target_paths(tool_name, input);
+    if targets.is_empty() {
+        return None;
+    }
+    let sandbox = sandbox()?;
+    let path = targets.into_iter().find(|path| {
+        sandbox
+            .resolve_for_write(path)
+            .is_ok_and(|resolved| unsaved_files.holds(&resolved))
+    })?;
+    Some(format!(
+        "没有写入 `{path}`：用户在编辑器中还有未保存的修改。请让用户先保存或放弃修改，再重试。"
+    ))
 }
 
 fn checkpoint_batch_key(tool_name: &str, input: &Value) -> Option<String> {
@@ -6665,6 +6696,14 @@ impl HarnessPtcHookBridge {
                 {
                     return Ok(changed_input_refusal());
                 }
+                if let Some(reason) = unsaved_changes_refusal(
+                    &self.unsaved_files,
+                    || self.resolve_workspace_sandbox(session_id),
+                    tool_name,
+                    effective,
+                ) {
+                    return Ok(PtcHookDecision::Deny { reason });
+                }
                 if let Some(batch_key) = checkpoint_batch_key(tool_name, effective)
                     && let Some((sid, tid)) = self.checkpoint_owner(session_id)
                 {
@@ -6896,6 +6935,7 @@ struct HookInterceptingToolRunner {
     tool_registry: ToolRegistry,
     active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
     judged_calls: Arc<JudgedCalls>,
+    unsaved_files: UnsavedFiles,
     product_store: Option<Arc<SqliteProductStore>>,
     subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
     in_flight: HashMap<RuntimeTaskId, PendingToolHookContext>,
@@ -6918,6 +6958,7 @@ impl HookInterceptingToolRunner {
         tool_registry: ToolRegistry,
         active_session_skills: Arc<Mutex<HashMap<String, Vec<String>>>>,
         judged_calls: Arc<JudgedCalls>,
+        unsaved_files: UnsavedFiles,
         product_store: Option<Arc<SqliteProductStore>>,
         subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
     ) -> Self {
@@ -6935,6 +6976,7 @@ impl HookInterceptingToolRunner {
             tool_registry,
             active_session_skills,
             judged_calls,
+            unsaved_files,
             product_store,
             subagent_parent_sessions,
             in_flight: HashMap::new(),
@@ -7270,6 +7312,19 @@ impl Runner for HookInterceptingToolRunner {
                     && let Ok(encoded) = serde_json::to_value(&req)
                 {
                     task.payload = encoded.into();
+                }
+
+                if let Some(reason) = unsaved_changes_refusal(
+                    &self.unsaved_files,
+                    || self.resolve_workspace_sandbox(req.session_id.as_deref()),
+                    &req.name,
+                    &req.input,
+                ) {
+                    short_circuited.insert(
+                        idx,
+                        blocked_tool_completion(entry, &req, "workspace.unsaved_changes", reason),
+                    );
+                    continue;
                 }
 
                 let checkpoint_owner = self.checkpoint_owner(req.session_id.as_deref());
@@ -7739,6 +7794,7 @@ mod wave1_tests {
             permission_modes: Arc::clone(&engine.permission_modes),
             tool_registry: engine.bundle.tools.clone(),
             active_session_skills: Arc::clone(&engine.active_session_skills),
+            unsaved_files: engine.unsaved_files.clone(),
             product_store: Some(Arc::clone(&store)),
             subagent_parent_sessions: None,
         };

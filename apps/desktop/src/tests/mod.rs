@@ -1,4 +1,5 @@
 mod desk;
+mod editor;
 mod git_entries;
 mod m8_m10;
 mod persisted_json;

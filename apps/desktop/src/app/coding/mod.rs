@@ -588,15 +588,18 @@ impl LiliaDesktopApp {
                         self.read_workspace_file_mtime_and_hash(store, &rel_path);
                     let mut tabs = store.tools().files().open_files().get_untracked();
                     if let Some(existing) = tabs.iter_mut().find(|t| t.path == rel_path) {
-                        if !existing.dirty {
-                            existing.content = content.clone();
-                            existing.truncated = truncated;
-                            existing.readonly = readonly;
-                            existing.language = language.clone();
-                            existing.disk_mtime_nanos = mtime_nanos;
-                            existing.disk_hash = content_hash;
-                            existing.conflict_detected = false;
+                        if existing.dirty {
+                            return self.activate_workspace_tab_with_ctx(
+                                window_id, cx, context, &rel_path,
+                            );
                         }
+                        existing.content = content.clone();
+                        existing.truncated = truncated;
+                        existing.readonly = readonly;
+                        existing.language = language.clone();
+                        existing.disk_mtime_nanos = mtime_nanos;
+                        existing.disk_hash = content_hash;
+                        existing.conflict_detected = false;
                     } else {
                         tabs.push(OpenFileTab {
                             path: rel_path.clone(),
@@ -687,7 +690,6 @@ impl LiliaDesktopApp {
             CodingMsg::WorkspaceFileSaved {
                 project_id,
                 rel_path,
-                diagnostics,
                 result,
             } => {
                 let Some(session) = self.windows.get(&window_id) else {
@@ -695,44 +697,8 @@ impl LiliaDesktopApp {
                 };
                 let store = session.store;
                 match result {
-                    Ok(()) => {
-                        if active_workspace_id(store) == project_id {
-                            let (mtime_nanos, content_hash) =
-                                self.read_workspace_file_mtime_and_hash(store, &rel_path);
-                            let mut tabs = store.tools().files().open_files().get_untracked();
-                            if let Some(tab) = tabs.iter_mut().find(|t| t.path == rel_path) {
-                                if store.tools().files().selected_file_path().get_untracked()
-                                    == rel_path
-                                {
-                                    tab.content = store
-                                        .tools()
-                                        .files()
-                                        .selected_file_content()
-                                        .get_untracked();
-                                }
-                                tab.dirty = false;
-                                tab.conflict_detected = false;
-                                tab.conflict_disk_content.clear();
-                                tab.disk_mtime_nanos = mtime_nanos;
-                                tab.disk_hash = content_hash;
-                                store.tools().files().open_files().set(tabs);
-                            }
-                            if store.tools().files().selected_file_path().get_untracked()
-                                == rel_path
-                            {
-                                store.tools().files().selected_file_dirty().set(false);
-                                store
-                                    .tools()
-                                    .files()
-                                    .selected_file_disk_conflict()
-                                    .set(false);
-                            }
-                            if let Some(rows) = diagnostics
-                                && store.tools().files().lsp_diagnostics().get_untracked() != rows
-                            {
-                                store.tools().files().lsp_diagnostics().set(rows);
-                            }
-                        }
+                    Ok(content) => {
+                        self.mark_file_saved(window_id, &project_id, &rel_path, &content);
                         self.show_toast(store, "success", format!("已保存文件：{rel_path}"));
                         self.refresh_diff_with_ctx(window_id, cx, context)?;
                     }

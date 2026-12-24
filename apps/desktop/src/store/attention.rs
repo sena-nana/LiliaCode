@@ -24,7 +24,6 @@ pub enum ConversationAttention {
 pub struct AttentionRow {
     pub conversation_id: String,
     pub title: String,
-    pub attention: ConversationAttention,
     pub detail: String,
 }
 
@@ -113,9 +112,8 @@ pub fn conversation_attention(
     attention_for(store, conversation_id, run_state).0
 }
 
-/// Sessions other than the open one that wait for the user, are running, or have an unseen
-/// reply, most urgent first.
-pub fn background_attention_rows(store: Store<WorkbenchStore>) -> Vec<AttentionRow> {
+/// Sessions other than the open one that wait for the user, the latest first.
+pub fn waiting_conversation_rows(store: Store<WorkbenchStore>) -> Vec<AttentionRow> {
     let shell = store.shell();
     let active = shell.active_conversation_id().get();
     let archived_conversations = shell.archived_conversation_ids().get();
@@ -127,19 +125,16 @@ pub fn background_attention_rows(store: Store<WorkbenchStore>) -> Vec<AttentionR
             && !archived_projects.contains(&conversation.project_id)
     });
     conversations.sort_by_key(|conversation| std::cmp::Reverse(conversation.updated_at_ms));
-    let mut rows: Vec<AttentionRow> = conversations
+    conversations
         .into_iter()
         .filter_map(|conversation| {
             let (attention, detail) =
                 attention_for(store, &conversation.id, conversation.run_state);
-            (attention <= ConversationAttention::Unread).then_some(AttentionRow {
+            (attention == ConversationAttention::NeedsYou).then_some(AttentionRow {
                 conversation_id: conversation.id,
                 title: conversation.title,
-                attention,
                 detail,
             })
         })
-        .collect();
-    rows.sort_by_key(|row| row.attention);
-    rows
+        .collect()
 }

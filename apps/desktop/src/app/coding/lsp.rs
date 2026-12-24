@@ -101,6 +101,7 @@ impl LiliaDesktopApp {
         let Some(root) = self.active_workspace_root(store)? else {
             return Ok(());
         };
+        let editor_text = editor_text(store, &trimmed);
         let lsp_manager = self.harness_read().lsp_manager();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
@@ -108,7 +109,7 @@ impl LiliaDesktopApp {
                     .map_err(|e| e.to_string())
                     .and_then(|sandbox| {
                         lsp_manager
-                            .definition(&sandbox, &trimmed, line, character)
+                            .definition(&sandbox, &trimmed, editor_text.as_deref(), line, character)
                             .map_err(|e| e.to_string())
                     })
                     .map(|locs| {
@@ -135,7 +136,7 @@ impl LiliaDesktopApp {
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
             .and_then(|sandbox| {
                 lsp_manager
-                    .definition(&sandbox, &trimmed, line, character)
+                    .definition(&sandbox, &trimmed, editor_text.as_deref(), line, character)
                     .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
             })?
             .into_iter()
@@ -215,14 +216,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let location_label = format!("{trimmed}:{}:{}", line + 1, character + 1);
-        let in_memory_content =
-            (store.tools().files().selected_file_path().get_untracked() == trimmed).then(|| {
-                store
-                    .tools()
-                    .files()
-                    .selected_file_content()
-                    .get_untracked()
-            });
+        let editor_text = editor_text(store, &trimmed);
         let lsp_manager = self.harness_read().lsp_manager();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
@@ -230,13 +224,7 @@ impl LiliaDesktopApp {
                     .map_err(|e| e.to_string())
                     .and_then(|sandbox| {
                         lsp_manager
-                            .hover_with_content(
-                                &sandbox,
-                                &trimmed,
-                                in_memory_content.as_deref(),
-                                line,
-                                character,
-                            )
+                            .hover(&sandbox, &trimmed, editor_text.as_deref(), line, character)
                             .map_err(|e| e.to_string())
                     });
                 let (contents, error) = match res {
@@ -260,13 +248,7 @@ impl LiliaDesktopApp {
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
             .and_then(|sandbox| {
                 lsp_manager
-                    .hover_with_content(
-                        &sandbox,
-                        &trimmed,
-                        in_memory_content.as_deref(),
-                        line,
-                        character,
-                    )
+                    .hover(&sandbox, &trimmed, editor_text.as_deref(), line, character)
                     .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
             })?;
         let contents = hover.map(|h| h.contents).unwrap_or_default();
@@ -340,6 +322,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let query_label = format!("{trimmed}:{}:{}", line + 1, character + 1);
+        let editor_text = editor_text(store, &trimmed);
         let lsp_manager = self.harness_read().lsp_manager();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
@@ -347,7 +330,14 @@ impl LiliaDesktopApp {
                     .map_err(|e| e.to_string())
                     .and_then(|sandbox| {
                         lsp_manager
-                            .references(&sandbox, &trimmed, line, character, true)
+                            .references(
+                                &sandbox,
+                                &trimmed,
+                                editor_text.as_deref(),
+                                line,
+                                character,
+                                true,
+                            )
                             .map_err(|e| e.to_string())
                     })
                     .map(|locs| {
@@ -375,7 +365,14 @@ impl LiliaDesktopApp {
             .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
             .and_then(|sandbox| {
                 lsp_manager
-                    .references(&sandbox, &trimmed, line, character, true)
+                    .references(
+                        &sandbox,
+                        &trimmed,
+                        editor_text.as_deref(),
+                        line,
+                        character,
+                        true,
+                    )
                     .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
             })?
             .into_iter()
@@ -571,14 +568,7 @@ impl LiliaDesktopApp {
         let Some(root) = self.active_workspace_root(store)? else {
             return Ok(());
         };
-        let in_memory_content =
-            (store.tools().files().selected_file_path().get_untracked() == trimmed).then(|| {
-                store
-                    .tools()
-                    .files()
-                    .selected_file_content()
-                    .get_untracked()
-            });
+        let editor_text = editor_text(store, &trimmed);
         let lsp_manager = self.harness_read().lsp_manager();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
@@ -586,13 +576,7 @@ impl LiliaDesktopApp {
                     .ok()
                     .and_then(|sandbox| {
                         lsp_manager
-                            .completion(
-                                &sandbox,
-                                &trimmed,
-                                in_memory_content.as_deref(),
-                                line,
-                                character,
-                            )
+                            .completion(&sandbox, &trimmed, editor_text.as_deref(), line, character)
                             .ok()
                     })
                     .unwrap_or_default()
@@ -620,13 +604,7 @@ impl LiliaDesktopApp {
             .ok()
             .and_then(|sandbox| {
                 lsp_manager
-                    .completion(
-                        &sandbox,
-                        &trimmed,
-                        in_memory_content.as_deref(),
-                        line,
-                        character,
-                    )
+                    .completion(&sandbox, &trimmed, editor_text.as_deref(), line, character)
                     .ok()
             })
             .unwrap_or_default()
@@ -684,6 +662,13 @@ pub(super) fn lsp_location_to_row(root: &Path, loc: lilia_harness::LspLocation) 
         character,
         preview,
     }
+}
+
+/// The text of `path` as the editor shows it, when that is the file being edited.
+fn editor_text(store: Store<WorkbenchStore>, path: &str) -> Option<String> {
+    let files = store.tools().files();
+    (files.selected_file_path().get_untracked() == path)
+        .then(|| files.selected_file_content().get_untracked())
 }
 
 pub(in crate::app) fn collect_lsp_diagnostic_rows(

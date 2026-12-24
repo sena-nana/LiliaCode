@@ -464,6 +464,51 @@ fn commits_outlive_a_worktree_directory_that_someone_deleted() {
 }
 
 #[test]
+fn a_message_is_held_back_once_when_the_branch_to_continue_from_is_gone() {
+    let fixture = Fixture::new();
+    let conversation = fixture.conversation("gone", true);
+    fixture.write(&conversation, "a.txt", "changed\n");
+    let lost = fixture
+        .directory(&conversation)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    std::fs::remove_dir_all(&lost).unwrap();
+    fixture
+        .runtime
+        .workspaces()
+        .remove(&conversation.id, WorktreeRemoval::LeaveBehind)
+        .unwrap();
+    git(fixture.repository.path(), &["worktree", "prune"]);
+    let branches = git(
+        fixture.repository.path(),
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    );
+    let branch = branches.lines().find(|name| *name != "main").unwrap();
+    git(fixture.repository.path(), &["branch", "-D", branch]);
+
+    let sent = fixture
+        .runtime
+        .run_conversation_prompt(&conversation.id, "go on");
+    assert!(sent.unwrap_err().to_string().contains(branch));
+    assert_eq!(
+        fixture
+            .runtime
+            .conversation_workspace(&conversation.id)
+            .unwrap(),
+        ConversationWorkspace::PlannedWorktree {
+            branch: None,
+            from: None
+        }
+    );
+    fixture.write(&conversation, "b.txt", "later\n");
+    assert_eq!(
+        read(&fixture.directory(&conversation), "a.txt"),
+        "one\ntwo\n"
+    );
+}
+
+#[test]
 fn a_directory_that_is_no_worktree_any_more_is_not_taken_for_the_repository_around_it() {
     let fixture = Fixture::new();
     git(fixture.home.path(), &["init", "-q", "-b", "outer"]);

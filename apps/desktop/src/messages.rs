@@ -106,7 +106,7 @@ pub enum WorkplaceMsg {
     /// Another window changed where this conversation works.
     PlaceChanged(String),
     SetBranch(String),
-    WorktreeCreated(String),
+    PlaceSettled(String),
     Parallel(ParallelChoice),
     ParallelReady(String),
     OpenMerge,
@@ -817,8 +817,8 @@ pub enum CodingMsg {
     WorkspaceFileSaved {
         project_id: String,
         rel_path: String,
-        diagnostics: Option<Vec<crate::store::LspDiagnosticRow>>,
-        result: Result<(), String>,
+        /// The text now on disk.
+        result: Result<String, String>,
     },
     WorkspaceFileCreated {
         project_id: String,

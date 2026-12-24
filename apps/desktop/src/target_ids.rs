@@ -156,7 +156,6 @@ pub const COMPOSER_CONVERSATION_MODEL_CLEAR: &str = "lilia.task-session.composer
 pub const COMPOSER_REASONING_MENU: &str = "lilia.task-session.composer.reasoning-menu";
 pub const COMPOSER_REASONING_PREFIX: &str = "lilia.task-session.composer.reasoning.";
 pub const COMPOSER_PLAN_TOGGLE: &str = "lilia.task-session.composer.plan-toggle";
-pub const COMPOSER_PERMISSION_MENU: &str = "lilia.task-session.composer.permission-menu";
 pub const COMPOSER_PERMISSION_PREFIX: &str = "lilia.task-session.composer.permission.";
 pub const COMPOSER_EDIT_CANCEL: &str = "lilia.task-session.composer.edit-cancel";
 pub const COMPOSER_ATTACHMENT_REMOVE_PREFIX: &str =
