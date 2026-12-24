@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lilia_contracts::{
     AgentSessionRef, ConversationId, ProjectionEventId, TimelineProjectionEvent,
@@ -8,10 +8,16 @@ use lilia_contracts::{
 pub use lilia_contracts::{
     TimelineDisplayPayload, TimelineRecalledMemory, TimelineRole, TimelineStepKind, TimelineTone,
 };
-use mutsuki_agent_contracts::{AgentMessage, AgentRole};
+use lilia_plugin_project::{TaskTools, describe_approval};
+use mutsuki_agent_contracts::{
+    AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentSession, PermissionRequest,
+};
 use serde_json::{Value as JsonValue, json};
 
+use crate::engine::LiliaAgentEngine;
+use crate::permission_mode::extract_command_and_paths_from_args;
 use crate::trajectory::LiliaTrajectoryView;
+use crate::waiting_approval::{calls_to_approve, show_hidden_characters};
 
 struct TrajItemView<'a> {
     sequence: Option<u64>,
@@ -701,6 +707,98 @@ fn project_process_group(
     out
 }
 
+/// What each approval that `session` asked for was about, by the sequence of its event.
+pub(crate) fn approval_lines(
+    engine: &LiliaAgentEngine,
+    session: &AgentSession,
+) -> BTreeMap<u64, String> {
+    let asked = || {
+        let events = session.events.iter().enumerate();
+        events.filter_map(|(index, envelope)| match &envelope.event {
+            AgentEvent::ApprovalRequest { request } => Some((index, envelope.sequence, request)),
+            _ => None,
+        })
+    };
+    if asked().next().is_none() {
+        return BTreeMap::new();
+    }
+    let sent: Vec<_> = session.messages.iter().flat_map(calls_to_approve).collect();
+    asked()
+        .map(|(index, sequence, request)| {
+            let input = executed_input(&session.events[index + 1..], request)
+                .or_else(|| {
+                    let (session_id, turn_id) = (&session.session_id, &request.turn_id);
+                    let judged = engine.judged_calls();
+                    judged.input_of(session_id, turn_id, &request.action_id)
+                })
+                .or_else(|| {
+                    let is_same = |known: &PermissionRequest| {
+                        known.turn_id == request.turn_id
+                            && known.action_id == request.action_id
+                            && known.version == request.version
+                    };
+                    sent.iter()
+                        .find(|(known, _)| is_same(known))
+                        .and_then(|(_, input)| input.clone())
+                });
+            let line = approval_line(engine.task_tools(), request, input.as_ref());
+            (sequence, line)
+        })
+        .collect()
+}
+
+/// The input that `request` ran with, if it ran. A call id may come back within a turn.
+fn executed_input(later: &[AgentEventEnvelope], request: &PermissionRequest) -> Option<JsonValue> {
+    let is_same =
+        |turn_id: &str, call_id: &str| turn_id == request.turn_id && call_id == request.action_id;
+    later.iter().find_map(|envelope| match &envelope.event {
+        AgentEvent::ToolCallStarted {
+            turn_id,
+            call_id,
+            input,
+            ..
+        } if is_same(turn_id, call_id) => Some(Some(input.clone())),
+        AgentEvent::ToolCallCompleted {
+            turn_id, call_id, ..
+        }
+        | AgentEvent::ToolResult {
+            turn_id, call_id, ..
+        } if is_same(turn_id, call_id) => Some(None),
+        AgentEvent::ApprovalRequest { request }
+            if is_same(&request.turn_id, &request.action_id) =>
+        {
+            Some(None)
+        }
+        _ => None,
+    })?
+}
+
+/// The question for a change of a task, otherwise the words of a tool step.
+pub(crate) fn approval_line(
+    tools: Option<&TaskTools>,
+    request: &PermissionRequest,
+    input: Option<&JsonValue>,
+) -> String {
+    if let (Some(tools), Some(input)) = (tools, input)
+        && let Ok(Some(described)) = describe_approval(tools, request, input)
+    {
+        return described.title;
+    }
+    let subject = input.and_then(|input| {
+        let (command, paths) = extract_command_and_paths_from_args(input);
+        let field = |key: &&str| Some(input.get(key)?.as_str()?.to_owned());
+        command
+            .or_else(|| paths.into_iter().next())
+            .or_else(|| ["query", "url", "pattern"].iter().find_map(field))
+    });
+    let subject = subject.unwrap_or_else(|| request.tool.clone());
+    let label = TimelineStepKind::from_tool(&request.tool).label();
+    single_line_summary(
+        &format!("{label} {}", show_hidden_characters(&subject)),
+        timeline_contract().display_text_limits.summary,
+    )
+}
+
 fn extract_tool_hint(source_kind: &str, summary: &str, call_id: Option<&str>) -> Option<String> {
     if !matches!(
         source_kind,
@@ -744,6 +842,10 @@ fn infer_step_status(
             .is_some_and(|id| pending_action_ids.contains(id))
     {
         return ("pending", "waiting");
+    }
+    if source_kind == "approval" {
+        // Its text is that of the call and says nothing about the outcome.
+        return ("completed", "settled");
     }
     let active_summary = second.map(|s| s.summary).unwrap_or(first.summary);
     let lower = active_summary.to_ascii_lowercase();

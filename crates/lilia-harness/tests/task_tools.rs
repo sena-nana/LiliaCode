@@ -221,6 +221,17 @@ fn a_person_reads_what_would_change_before_a_task_is_finished() {
     assert_eq!(result.status, AgentRunStatus::Completed);
     assert_eq!(fixture.stored().status, ProductTaskStatus::Done);
     assert_eq!(fixture.checked(), 2);
+
+    // The timeline keeps the question.
+    let events = fixture
+        .runtime
+        .conversation_timeline_projection(&fixture.conversation)
+        .unwrap();
+    let asked = events.iter().find(|event| event.kind == "ask_user");
+    assert_eq!(
+        asked.unwrap().summary.as_deref(),
+        Some("完成任务“统一写入入口”？")
+    );
 }
 
 #[test]

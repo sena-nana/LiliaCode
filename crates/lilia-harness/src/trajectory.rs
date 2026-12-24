@@ -75,6 +75,26 @@ impl LiliaTrajectoryView {
         }
     }
 
+    pub(crate) fn has_approvals(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.source_kind == "approval")
+    }
+
+    /// Shows what each approval was about; `lines` has it by the sequence of the event.
+    pub(crate) fn name_approvals(&mut self, lines: &BTreeMap<u64, String>) {
+        for group in &mut self.groups {
+            if group.source_kind != "approval" {
+                continue;
+            }
+            for item in &mut group.items {
+                if let Some(line) = item.sequence.and_then(|sequence| lines.get(&sequence)) {
+                    item.summary.clone_from(line);
+                }
+            }
+        }
+    }
+
     pub fn from_events(session_id: &str, events: &[AgentEventEnvelope]) -> Self {
         let trajectory: SessionTrajectory = project_session_trajectory(session_id, events);
         let last_sequence = events.iter().map(|env| env.sequence).max();

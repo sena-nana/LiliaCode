@@ -156,7 +156,12 @@ pub fn describe_approval(
         WriteInput::Create(input) => {
             let project = tools.service.project(&scope.project_id);
             let project = line(&project.map_err(product_error)?.name);
-            create(input, &project, &siblings()?)
+            let siblings = if input.depends_on.is_empty() {
+                Vec::new()
+            } else {
+                siblings()?
+            };
+            create(input, &project, &siblings)
         }
         WriteInput::Update(input) => {
             let task = read_task(&input.task_id)?;

@@ -12,8 +12,8 @@ use lilia_plugin_project::{
     describe_approval,
 };
 use mutsuki_agent_contracts::{
-    AgentError, AgentSession, AgentToolCall, PermissionDecision, PermissionDecisionKind,
-    PermissionRequest,
+    AgentError, AgentMessage, AgentSession, AgentToolCall, PermissionDecision,
+    PermissionDecisionKind, PermissionRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -283,11 +283,16 @@ pub fn describe_tool_input(input: &Value) -> String {
 /// The calls `session` waits on, each with its input. Providers may repeat call ids within one
 /// answer; which call is meant is then unknown and the input is `None`.
 pub(crate) fn waiting_calls(session: &AgentSession) -> Vec<(PermissionRequest, Option<Value>)> {
-    let Some(metadata) = session
+    session
         .messages
         .last()
-        .and_then(|message| message.metadata.as_ref())
-    else {
+        .map(calls_to_approve)
+        .unwrap_or_default()
+}
+
+/// The calls of `message` that needed an approval, answered or not.
+pub(crate) fn calls_to_approve(message: &AgentMessage) -> Vec<(PermissionRequest, Option<Value>)> {
+    let Some(metadata) = message.metadata.as_ref() else {
         return Vec::new();
     };
     let requests = metadata

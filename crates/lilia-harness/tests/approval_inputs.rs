@@ -13,10 +13,12 @@ use lilia_harness::{
     AgentRunResult, AgentRunStatus, ApprovalAnswer, HookEvent, HookRule, HookScope,
     LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, PendingApproval,
     PermissionDecision, PermissionDecisionKind, PermissionRule, PermissionRuleAction,
-    RemoteCommandHandler, SaveAutomationInput,
+    RemoteCommandHandler, SaveAutomationInput, approve_plan_resolution,
 };
 use lilia_plugin_remote::RemoteError;
-use mutsuki_agent_contracts::{AgentEvent, AgentRole, AgentToolCall, AgentUsage};
+use mutsuki_agent_contracts::{
+    AgentEvent, AgentRole, AgentToolCall, AgentUsage, InteractionResolution,
+};
 use serde_json::{Value, json};
 use support::{Reply, ScriptedAdapter, reply, text, tool_call};
 
@@ -1200,4 +1202,177 @@ fn a_refused_batch_in_a_program_leaves_no_trace_of_its_commands() {
         .turn_summaries(&fixture.conversation)
         .unwrap();
     assert!(summaries.is_empty());
+}
+
+#[test]
+fn a_fork_leaves_the_waiting_approval_to_its_source() {
+    for new_mode in [None, Some(LiliaMode::Code)] {
+        let fixture = Fixture::new(
+            LiliaPermissionMode::Ask,
+            vec![exec("call_0", "touch", &["made.txt"]), text("done")],
+        );
+        fixture.prompt();
+        let runtime = &fixture.runtime;
+        if new_mode.is_some() {
+            runtime
+                .set_conversation_mode_override(&fixture.conversation, new_mode)
+                .unwrap();
+        }
+        let fork = runtime.fork_conversation(&fixture.conversation, None);
+        let fork = fork.unwrap().id;
+        let pending = fixture.pending().remove(0);
+
+        assert!(
+            runtime
+                .conversation_pending_approvals(&fork)
+                .unwrap()
+                .is_empty()
+        );
+        let mut copied = pending.decision(PermissionDecisionKind::Approved);
+        let messages = runtime.conversation_messages(&fork).unwrap();
+        let bindings = runtime
+            .product_store()
+            .list_bindings_for_conversation(&fork);
+        copied.session_id = bindings.unwrap()[0].agent_session.as_str().to_owned();
+        let _ = runtime.submit_conversation_approval(&fork, &copied.turn_id.clone(), vec![copied]);
+        assert!(!fixture.has("made.txt"));
+        assert_eq!(messages.last().unwrap().role, AgentRole::Tool);
+
+        assert_eq!(
+            fixture.answer(PermissionDecisionKind::Approved).status,
+            AgentRunStatus::Completed
+        );
+        assert!(fixture.has("made.txt"));
+
+        // The fork can go on by itself.
+        let result = runtime.run_conversation_prompt(&fork, "go on").unwrap();
+        assert_eq!(result.status, AgentRunStatus::Completed);
+    }
+}
+
+#[test]
+fn a_fork_leaves_the_waiting_question_to_its_source() {
+    let question = tool_call(
+        "call_0",
+        "ask_user",
+        json!({ "questions": [{ "id": "q", "question": "One?", "mode": "text" }] }),
+    );
+    let plan = tool_call(
+        "call_0",
+        "submit_plan",
+        json!({ "title": "Plan", "summary": "s", "plan": "1. Do it" }),
+    );
+    for (asked, planning) in [(question, false), (plan, true)] {
+        for new_mode in [None, Some(LiliaMode::Code)] {
+            let fixture = Fixture::new(
+                LiliaPermissionMode::Ask,
+                vec![asked.clone(), text("done"), text("done")],
+            );
+            let runtime = &fixture.runtime;
+            let source = &fixture.conversation;
+            runtime
+                .set_conversation_plan_mode(source, planning)
+                .unwrap();
+            assert_eq!(fixture.prompt().status, AgentRunStatus::WaitingInteraction);
+            if new_mode.is_some() {
+                runtime
+                    .set_conversation_mode_override(source, new_mode)
+                    .unwrap();
+            }
+            let fork = runtime.fork_conversation(source, None).unwrap().id;
+            let waiting = |id| runtime.conversation_pending_interactions(id).unwrap();
+            let answer = |id: &ConversationId, session_id: &str| {
+                let request = waiting(source).remove(0);
+                let mut resolution = if planning {
+                    approve_plan_resolution(&request, None)
+                } else {
+                    let answers = json!({ "q": { "questionId": "q", "value": "yes" } });
+                    InteractionResolution {
+                        session_id: request.session_id.clone(),
+                        turn_id: request.turn_id.clone(),
+                        version: request.version,
+                        interaction_id: request.interaction_id.clone(),
+                        accepted: true,
+                        response: json!({ "answers": answers }),
+                    }
+                };
+                resolution.session_id = session_id.to_owned();
+                runtime.submit_conversation_interaction(id, &request.turn_id, vec![resolution])
+            };
+
+            assert!(waiting(&fork).is_empty());
+            let before = runtime.conversation_messages(&fork).unwrap();
+            assert_eq!(before.last().unwrap().role, AgentRole::Tool);
+            let bindings = runtime
+                .product_store()
+                .list_bindings_for_conversation(&fork);
+            let session = bindings.unwrap().remove(0).agent_session;
+            let _ = answer(&fork, session.as_str());
+            assert_eq!(runtime.conversation_messages(&fork).unwrap(), before);
+            assert_eq!(runtime.is_conversation_plan_mode(&fork), planning);
+
+            let session_id = waiting(source).remove(0).session_id;
+            let result = answer(source, &session_id).unwrap();
+            assert_eq!(result.status, AgentRunStatus::Completed);
+
+            let result = runtime.run_conversation_prompt(&fork, "go on").unwrap();
+            assert_eq!(result.status, AgentRunStatus::Completed);
+        }
+    }
+}
+
+#[test]
+fn the_timeline_names_what_an_approval_was_about() {
+    let fixture = Fixture::new(
+        LiliaPermissionMode::Ask,
+        vec![
+            exec("call_0", "touch", &["failed.txt"]),
+            tool_call(
+                "call_0",
+                "workspace.write_file",
+                json!({ "path": "a.txt", "content": "x" }),
+            ),
+            tool_call("call_0", "workspace.write_file", json!({ "path": "b.txt" })),
+            text("done"),
+        ],
+    );
+    let on_desktop = || -> Vec<(String, String)> {
+        let events = fixture
+            .runtime
+            .conversation_timeline_projection(&fixture.conversation)
+            .unwrap();
+        let asked = events.into_iter().filter(|event| event.kind == "ask_user");
+        asked
+            .map(|event| (event.summary.unwrap(), event.status.to_string()))
+            .collect()
+    };
+    let on_phone = || -> Vec<String> {
+        let page = fixture
+            .phone(json!({ "type": "timeline.snapshot" }))
+            .unwrap();
+        let events = page["events"].as_array().unwrap().clone();
+        let asked = events.into_iter().filter(|e| e["kind"] == "tool_consent");
+        asked
+            .map(|event| event["summary"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let lines = ["运行 touch failed.txt", "修改 a.txt", "修改 b.txt"];
+
+    fixture.prompt();
+    assert_eq!(on_desktop(), [(lines[0].into(), "pending".into())]);
+    assert_eq!(on_phone(), lines[..1]);
+
+    fixture.answer(PermissionDecisionKind::Approved);
+    fixture.answer(PermissionDecisionKind::Rejected);
+    assert_eq!(on_phone(), lines);
+    let shown = on_desktop();
+    let shown: Vec<_> = shown.iter().map(|(a, b)| (&a[..], &b[..])).collect();
+    assert_eq!(
+        shown,
+        [
+            (lines[0], "success"),
+            (lines[1], "success"),
+            (lines[2], "pending")
+        ]
+    );
 }

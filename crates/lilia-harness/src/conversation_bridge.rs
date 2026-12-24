@@ -54,6 +54,7 @@ use crate::subagent::{
     SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
     SubagentWorktreeMergeResult,
 };
+use crate::timeline_projection::approval_lines;
 use crate::trajectory::LiliaTrajectoryView;
 use crate::waiting_approval::{
     ApprovalAnswer, CriteriaOnly, JudgedCall, PendingApproval, TaskApproval, decision_for,
@@ -2810,7 +2811,17 @@ impl<'a> LiliaConversationBridge<'a> {
         }
         if let Some(mut session) = forked_session {
             // The turn goes on in the source only.
-            let open_turns = crate::session_store::detect_interrupted_turns(&session);
+            let mut open_turns = crate::session_store::detect_interrupted_turns(&session);
+            let approvals = waiting_calls(&session).into_iter();
+            let questions = crate::ask_user::pending_interactions_from_events(&session.events);
+            let waiting = approvals
+                .map(|(request, _)| request.turn_id)
+                .chain(questions.into_iter().map(|request| request.turn_id));
+            for turn_id in waiting {
+                if !open_turns.contains(&turn_id) {
+                    open_turns.push(turn_id);
+                }
+            }
             if !open_turns.is_empty() {
                 self.engine.close_turns(
                     &session.session_id,
@@ -3469,6 +3480,10 @@ impl<'a> LiliaConversationBridge<'a> {
             model_override.as_deref(),
         )?;
         self.show_waiting_calls(conversation_id, &mut view)?;
+        if view.has_approvals() {
+            let session = self.engine.get_session(&view.session_id)?;
+            view.name_approvals(&approval_lines(self.engine, &session));
+        }
         Ok(view)
     }
 
@@ -3487,6 +3502,7 @@ impl<'a> LiliaConversationBridge<'a> {
         let mut trajectory =
             LiliaTrajectoryView::from_events(binding.agent_session.as_str(), &session.events);
         self.show_waiting_calls(conversation_id, &mut trajectory)?;
+        trajectory.name_approvals(&approval_lines(self.engine, &session));
         Ok(
             crate::timeline_projection::project_trajectory_to_timeline_events(
                 conversation_id,
