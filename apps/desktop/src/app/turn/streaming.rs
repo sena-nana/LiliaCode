@@ -64,6 +64,24 @@ impl LiliaDesktopApp {
         )
     }
 
+    /// Shows what went along with the message that was just sent.
+    pub(super) fn show_attached_files(
+        &self,
+        window_id: WindowId,
+        conversation_id: &str,
+        attached_files: Vec<TimelineAttachedFile>,
+    ) {
+        let Some(session) = self.windows.get(&window_id) else {
+            return;
+        };
+        let live = session.store.conversation().live().live_streams();
+        let mut streams = live.get_untracked();
+        if let Some(stream) = streams.get_mut(conversation_id) {
+            stream.pending_attached_files = attached_files;
+            live.set(streams);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn spawn_turn_worker_with_prepare<T, P, R>(
         &mut self,
@@ -656,6 +674,10 @@ impl LiliaDesktopApp {
             return Ok(());
         }
 
+        let editor = clear_draft
+            .then(|| self.capture_editor_context(window_id, cx))
+            .flatten();
+        let attached_files = attached_files(editor.as_ref());
         let current_project = store.shell().active_project_id().get_untracked();
         let current_conversation = store.shell().active_conversation_id().get_untracked();
         let (project_id, conversation_id) = if current_conversation.is_empty() {
@@ -735,6 +757,7 @@ impl LiliaDesktopApp {
             }
         };
         let notify = context.clone();
+        let sent_conversation = conversation_id.clone();
         let spawn_result = if let Some(user_turn_index) = editing_turn {
             let mut entries = store
                 .conversation()
@@ -772,12 +795,13 @@ impl LiliaDesktopApp {
                     );
                     let effective_prompt =
                         format_prompt_with_attachments(&expanded_raw, &attachments);
-                    let prepared = exec.prepare_edit_session_with_parts(
+                    let mut prepared = exec.prepare_edit_session_with_parts(
                         tid,
                         user_turn_index,
                         &effective_prompt,
                         parts,
                     )?;
+                    prepared.editor = editor;
                     Ok((prepared.session_id.clone(), prepared))
                 },
                 |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
@@ -803,7 +827,7 @@ impl LiliaDesktopApp {
                     );
                     let effective_prompt =
                         format_prompt_with_attachments(&expanded_raw, &attachments);
-                    exec.run_conversation_prompt_with_parts(tid, &effective_prompt, parts)
+                    exec.run_conversation_prompt_with_editor(tid, &effective_prompt, parts, editor)
                 },
             )
         };
@@ -814,6 +838,10 @@ impl LiliaDesktopApp {
                 let _ = cx.flush_reactive();
             }
         } else {
+            self.show_attached_files(window_id, &sent_conversation, attached_files);
+            if clear_draft {
+                forget_skipped_editor_files(store, &active_conversation);
+            }
             if let Some((conversation_id, prompt, attachments)) = saved_for_recovery {
                 self.composer
                     .submitted_drafts
@@ -1547,4 +1575,10 @@ pub(crate) fn is_tool_summary_explicit_failure(summary: &str) -> bool {
         || lower.contains("\"is_error\": true")
         || trimmed.starts_with("操作已被权限策略阻止")
         || trimmed.starts_with("工具执行失败")
+}
+
+pub(super) fn attached_files(editor: Option<&EditorContext>) -> Vec<TimelineAttachedFile> {
+    editor
+        .map(|editor| editor.files.clone())
+        .unwrap_or_default()
 }

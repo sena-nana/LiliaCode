@@ -497,6 +497,7 @@ fn offscreen_snapshots_render_signature_timeline_in_light_and_dark_themes() {
             turn_id: None,
             checkpoint_turn_id: None,
             checkpoint_file_count: 0,
+            attached_files: Vec::new(),
             recalled_memories: Vec::new(),
         },
         TimelineEntryRow::step(

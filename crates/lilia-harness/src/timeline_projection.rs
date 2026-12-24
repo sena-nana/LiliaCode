@@ -6,11 +6,13 @@ use lilia_contracts::{
     timeline_contract, truncate_timeline_text,
 };
 pub use lilia_contracts::{
-    TimelineDisplayPayload, TimelineRecalledMemory, TimelineRole, TimelineStepKind, TimelineTone,
+    TimelineAttachedFile, TimelineDisplayPayload, TimelineRecalledMemory, TimelineRole,
+    TimelineStepKind, TimelineTone,
 };
 use mutsuki_agent_contracts::{AgentMessage, AgentRole};
 use serde_json::{Value as JsonValue, json};
 
+use crate::editor_context::EditorContext;
 use crate::trajectory::LiliaTrajectoryView;
 
 struct TrajItemView<'a> {
@@ -138,6 +140,10 @@ pub fn project_trajectory_to_timeline_events(
                             seq,
                             item.turn_id.map(str::to_owned),
                             effective_content,
+                            item.turn_id
+                                .and_then(|turn| view.attached_files_by_turn.get(turn))
+                                .cloned()
+                                .unwrap_or_default(),
                             true,
                         ));
                     }
@@ -203,6 +209,9 @@ pub fn project_trajectory_to_timeline_events(
                         seq,
                         None,
                         &content,
+                        EditorContext::from_metadata(message.metadata.as_ref())
+                            .map(|editor| editor.files)
+                            .unwrap_or_default(),
                         false,
                     ));
                 }
@@ -368,6 +377,7 @@ fn stable_item_id(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_user_projection(
     id: String,
     conversation_id: &ConversationId,
@@ -375,6 +385,7 @@ fn build_user_projection(
     sequence: u64,
     turn_id: Option<String>,
     content: &str,
+    attached_files: Vec<TimelineAttachedFile>,
     projected: bool,
 ) -> TimelineProjectionEvent {
     let limits = &timeline_contract().display_text_limits;
@@ -393,6 +404,7 @@ fn build_user_projection(
         key_node: true,
         user_turn_index: None,
         recalled_memories: Vec::new(),
+        attached_files,
     };
 
     TimelineProjectionEvent {
@@ -454,6 +466,7 @@ fn build_reply_projection(args: ReplyProjectionArgs<'_>) -> TimelineProjectionEv
                 title: mem.title.clone(),
             })
             .collect(),
+        attached_files: Vec::new(),
     };
 
     TimelineProjectionEvent {
@@ -506,6 +519,7 @@ fn build_step_projection(args: StepProjectionArgs<'_>) -> TimelineProjectionEven
         key_node: false,
         user_turn_index: None,
         recalled_memories: Vec::new(),
+        attached_files: Vec::new(),
     };
     let mut payload = display.to_json_object();
     if let Some(tool) = args.tool_name {

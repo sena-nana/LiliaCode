@@ -36,6 +36,7 @@ use crate::compact::{
     estimate_prompt_overhead_tokens, partition_session_for_compaction_with_budget,
 };
 use crate::conversation_workspace::forked_workspace;
+use crate::editor_context::{EDITOR_CONTEXT_META, EditorContext};
 use crate::engine::{
     ConversationStreamHandle, LiliaAgentEngine, ReasoningEffort, append_hook_notices_to_reason,
 };
@@ -69,6 +70,8 @@ pub struct PreparedConversationTurn {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<AgentContentPart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorContext>,
     pub user_turn_index: usize,
 }
 
@@ -1075,12 +1078,13 @@ impl<'a> LiliaConversationBridge<'a> {
                 session,
                 stop_feedback_prompt(&feedback),
                 Vec::new(),
+                None,
                 1,
             );
         }
         if let Some(prompt) = self.background_results_prompt(conversation_id, session_id) {
             let session = self.ensure_conversation_session(conversation_id)?;
-            return self.run_turn_loop(conversation_id, session, prompt, Vec::new(), 0);
+            return self.run_turn_loop(conversation_id, session, prompt, Vec::new(), None, 0);
         }
         for notice in notices {
             result.messages.push(AgentMessage::system(notice));
@@ -1120,6 +1124,16 @@ impl<'a> LiliaConversationBridge<'a> {
         conversation_id: &ConversationId,
         prompt: &str,
         parts: Vec<AgentContentPart>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.run_conversation_prompt_with_editor(conversation_id, prompt, parts, None)
+    }
+
+    pub fn run_conversation_prompt_with_editor(
+        &self,
+        conversation_id: &ConversationId,
+        prompt: &str,
+        parts: Vec<AgentContentPart>,
+        editor: Option<EditorContext>,
     ) -> Result<AgentRunResult, HarnessError> {
         self.require_mutable_conversation(conversation_id)?;
         if prompt.trim().is_empty() && parts.is_empty() {
@@ -1188,7 +1202,7 @@ impl<'a> LiliaConversationBridge<'a> {
             let _ = self.auto_title_conversation_if_default(conversation_id, &effective_prompt);
         }
         self.track_run(conversation_id, false, || {
-            self.run_turn_loop(conversation_id, session, effective_prompt, parts, 0)
+            self.run_turn_loop(conversation_id, session, effective_prompt, parts, editor, 0)
         })
     }
 
@@ -1251,11 +1265,19 @@ impl<'a> LiliaConversationBridge<'a> {
         mut session: AgentSession,
         mut effective_prompt: String,
         parts: Vec<AgentContentPart>,
+        editor: Option<EditorContext>,
         mut stop_continuations: usize,
     ) -> Result<AgentRunResult, HarnessError> {
         self.seed_conversation_cost(conversation_id);
-        let incoming_message = AgentMessage::user(&effective_prompt).with_parts(parts.clone());
+        let incoming_text = match &editor {
+            Some(editor) => format!("{}\n{effective_prompt}", editor.text),
+            None => effective_prompt.clone(),
+        };
+        let incoming_message = AgentMessage::user(incoming_text).with_parts(parts.clone());
         let mut effective_parts = parts;
+        let mut shown_editor = editor
+            .as_ref()
+            .and_then(|editor| serde_json::to_value(editor).ok());
         let permission_mode =
             self.effective_mutsuki_permission_mode_for_conversation(conversation_id);
         let reasoning_effort = self.conversation_reasoning_effort(conversation_id);
@@ -1303,7 +1325,11 @@ impl<'a> LiliaConversationBridge<'a> {
                     placement: ContextInjectionPlacement::Trailing,
                 });
             }
+            prefix_injections.extend(editor.as_ref().map(EditorContext::injection));
             let mut meta_map = serde_json::Map::new();
+            if let Some(editor) = &shown_editor {
+                meta_map.insert(EDITOR_CONTEXT_META.into(), editor.clone());
+            }
             if !prefix_injections.is_empty()
                 && let Ok(encoded) = serde_json::to_value(prefix_injections)
             {
@@ -1388,6 +1414,7 @@ impl<'a> LiliaConversationBridge<'a> {
                                 stop_continuations += 1;
                                 effective_prompt = stop_feedback_prompt(&feedback);
                                 effective_parts.clear();
+                                shown_editor = None;
                                 session = self.ensure_conversation_session(conversation_id)?;
                                 let followup_msg = AgentMessage::user(&effective_prompt);
                                 let _ = self.maybe_auto_compact_before_turn(
@@ -1404,6 +1431,7 @@ impl<'a> LiliaConversationBridge<'a> {
                         {
                             effective_prompt = prompt;
                             effective_parts.clear();
+                            shown_editor = None;
                             session = self.ensure_conversation_session(conversation_id)?;
                             let followup_msg = AgentMessage::user(&effective_prompt);
                             let _ = self.maybe_auto_compact_before_turn(
@@ -1477,6 +1505,7 @@ impl<'a> LiliaConversationBridge<'a> {
                                         "without repeating already-finished file edits or commands.",
                                     );
                                     effective_parts.clear();
+                                    shown_editor = None;
                                 }
                                 self.engine.push_conversation_status_note(
                                     conversation_id,
@@ -2204,10 +2233,11 @@ impl<'a> LiliaConversationBridge<'a> {
         &self,
         prepared: &PreparedConversationTurn,
     ) -> Result<AgentRunResult, HarnessError> {
-        self.run_conversation_prompt_with_parts(
+        self.run_conversation_prompt_with_editor(
             &prepared.conversation_id,
             &prepared.prompt,
             prepared.parts.clone(),
+            prepared.editor.clone(),
         )
     }
 
@@ -2365,14 +2395,15 @@ impl<'a> LiliaConversationBridge<'a> {
             ))
         })?;
         let session = self.engine.get_session(binding.agent_session.as_str())?;
-        let user_messages: Vec<(usize, String)> = session
+        let user_messages: Vec<(&String, Option<EditorContext>)> = session
             .events
             .iter()
             .filter_map(|env| match &env.event {
-                AgentEvent::UserMessage { content, .. } => Some(content.clone()),
+                AgentEvent::UserMessage {
+                    content, metadata, ..
+                } => Some((content, EditorContext::from_metadata(metadata.as_ref()))),
                 _ => None,
             })
-            .enumerate()
             .collect();
         if user_messages.is_empty() {
             return Err(HarnessError::Agent(
@@ -2389,7 +2420,7 @@ impl<'a> LiliaConversationBridge<'a> {
             }
             None => user_messages.len() - 1,
         };
-        let prompt = user_messages[target_idx].1.clone();
+        let (prompt, editor) = user_messages[target_idx].clone();
         let original_parts = session
             .messages
             .iter()
@@ -2397,7 +2428,13 @@ impl<'a> LiliaConversationBridge<'a> {
             .nth(target_idx)
             .map(|msg| msg.parts.clone())
             .unwrap_or_default();
-        self.prepare_edit_session_with_parts(conversation_id, target_idx, &prompt, original_parts)
+        let prepared = self.prepare_edit_session_with_parts(
+            conversation_id,
+            target_idx,
+            prompt,
+            original_parts,
+        )?;
+        Ok(PreparedConversationTurn { editor, ..prepared })
     }
 
     /// Phase 1 of streaming edit-and-resend: forks/creates the target session truncated before
@@ -2516,6 +2553,7 @@ impl<'a> LiliaConversationBridge<'a> {
             session_id: replacement_session.session_id,
             prompt: trimmed.to_owned(),
             parts,
+            editor: None,
             user_turn_index,
         })
     }

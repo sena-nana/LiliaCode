@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lilia_contracts::{ChatAttachment, ChatAttachmentKind};
-use lilia_harness::{LiliaMode, PreparedChatAttachment};
+use lilia_harness::{EditorContext, LiliaMode, PreparedChatAttachment};
 use nana_ui::runtime::view::Store;
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +68,8 @@ pub struct QueuedPromptItem {
     pub id: String,
     pub prompt: String,
     pub attachments: Vec<ComposerAttachmentRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorContext>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -87,6 +89,8 @@ pub struct ComposerStore {
     pub composer_attachments: Vec<ComposerAttachmentRow>,
     pub composer_attachment_slots: BTreeMap<String, (String, u32, u32)>,
     pub queued_prompts: Vec<QueuedPromptItem>,
+    /// Files of the editor the user took off the next message, by conversation.
+    pub skipped_editor_files: BTreeMap<String, BTreeSet<String>>,
     pub file_drag_hovering: bool,
     pub discovered_skills: Vec<ComposerSkillRow>,
     pub plan_mode_enabled: bool,
@@ -111,6 +115,7 @@ impl ComposerStore {
             composer_attachments: Vec::new(),
             composer_attachment_slots: BTreeMap::new(),
             queued_prompts: Vec::new(),
+            skipped_editor_files: BTreeMap::new(),
             file_drag_hovering: false,
             discovered_skills: Vec::new(),
             plan_mode_enabled: false,

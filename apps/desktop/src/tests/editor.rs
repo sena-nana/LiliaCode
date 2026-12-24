@@ -2,16 +2,21 @@ use std::path::Path;
 
 use lilia_harness::LspServerConfig;
 use nana_ui::runtime::view::StorePath;
+use nana_ui::runtime::{Activate, Entity, IconButton, TextArea, TextSelection};
+use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
+use nana_ui_devtools::offscreen::OffscreenSnapshots;
 use nana_ui_platform::WindowId;
 use serde_json::json;
 
-use super::desk::{Desk, repository};
+use super::desk::{Desk, repository, snapshot};
 use super::support::{ScriptedAdapter, text};
-use crate::messages::CodingMsg;
+use crate::messages::{CodingMsg, ConversationMsg, DesktopMessage};
 use crate::store::{
-    FilesStoreStoreFields, ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab,
-    active_workspace_id,
+    ComposerEditorFile, ComposerStoreStoreFields, ConversationStoreStoreFields,
+    FilesStoreStoreFields, TimelineStoreStoreFields, ToolsStoreStoreFields,
+    WorkbenchStoreStoreFields, WorkbenchTab, active_workspace_id, composer_editor_files_untracked,
 };
+use crate::target_ids;
 
 /// Shows `path` in the editor of the conversation on screen.
 fn open_file(desk: &mut Desk, path: &str) {
@@ -134,4 +139,211 @@ fn a_definition_is_looked_up_in_the_text_of_the_editor() {
         .get_untracked();
     let (path, line, column, _) = jump.expect("a place to go to");
     assert_eq!((path.as_str(), line, column), ("src/a.rs", 3, 4));
+}
+
+/// Selects the text between two byte offsets of the editor.
+fn select(desk: &mut Desk, anchor: usize, focus: usize) {
+    desk.layout();
+    let node = desk
+        .app
+        .window_session(WindowId::PRIMARY)
+        .unwrap()
+        .targets
+        .mounted_node_id(desk.document.context().world(), target_ids::FILES_EDITOR)
+        .expect("editor");
+    desk.document
+        .context_mut()
+        .update_component(Entity::<TextArea>::from_stable_id(node), |editor, _| {
+            editor.state.selection = TextSelection {
+                anchor,
+                focus,
+                ..TextSelection::caret(focus)
+            };
+        })
+        .expect("select");
+}
+
+fn turn_to_composer(desk: &mut Desk) {
+    let session = desk.app.window_session(WindowId::PRIMARY).unwrap();
+    let document = session.document;
+    let node = session
+        .targets
+        .mounted_node_id(desk.document.context().world(), target_ids::COMPOSER_INPUT)
+        .expect("composer");
+    let cx = desk.document.context_mut();
+    cx.focus_node(document, node).expect("focus");
+    for message in cx.take_program_messages() {
+        desk.send(*message.downcast::<DesktopMessage>().expect("message"));
+    }
+}
+
+fn send_prompt(desk: &mut Desk, prompt: &str) {
+    desk.send(ConversationMsg::DraftPromptChanged(prompt.to_owned()));
+    desk.send(ConversationMsg::SubmitPrompt);
+}
+
+/// Everything the model was shown in its latest request.
+fn shown_to_the_model(adapter: &ScriptedAdapter) -> String {
+    let request = adapter.requests().pop().expect("request");
+    request
+        .request
+        .messages
+        .iter()
+        .map(|message| message.content.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn chip(path: &str, lines: Option<(u32, u32)>, unsaved: bool) -> ComposerEditorFile {
+    ComposerEditorFile {
+        path: path.to_owned(),
+        lines,
+        unsaved,
+    }
+}
+
+#[test]
+fn what_the_user_edits_goes_along_with_a_message() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = repository();
+    let adapter = ScriptedAdapter::new(vec![text("完成")]);
+    let mut desk = Desk::open(home.path(), workspace.path(), &adapter);
+    desk.conversation(&adapter, "one", &[]);
+    open_file(&mut desk, "src/b.rs");
+    type_text(&mut desk, "b edited\n");
+    open_file(&mut desk, "src/a.rs");
+    type_text(&mut desk, "one\nTWO\nthree\nfour\n");
+    // From the middle of line 2 to the start of line 4.
+    select(&mut desk, 5, 14);
+    turn_to_composer(&mut desk);
+    let store = desk.store();
+    let a = chip("src/a.rs", Some((2, 3)), true);
+    let b = chip("src/b.rs", None, true);
+    assert_eq!(
+        composer_editor_files_untracked(store),
+        [a.clone(), b.clone()]
+    );
+
+    desk.emit::<IconButton, _>(
+        &target_ids::composer_editor_file_skip_target_id("src/b.rs"),
+        Activate,
+    );
+    assert_eq!(
+        composer_editor_files_untracked(store),
+        std::slice::from_ref(&a)
+    );
+    send_prompt(&mut desk, "看看这里");
+    let shown = shown_to_the_model(&adapter);
+    assert!(shown.contains("```\nTWO\nthree\n```"), "{shown}");
+    assert!(shown.contains("-two\n+TWO"), "{shown}");
+    assert!(!shown.contains("b edited"), "{shown}");
+
+    let sent = store
+        .conversation()
+        .timeline()
+        .timeline_entries()
+        .get_untracked()
+        .into_iter()
+        .rfind(|row| row.can_edit())
+        .expect("message");
+    assert_eq!(sent.markdown, "看看这里");
+    assert_eq!(sent.attached_files.len(), 1);
+    assert_eq!(sent.attached_files[0].lines, Some((2, 3)));
+    assert!(sent.attached_files[0].unsaved);
+
+    // Taking a file off counts for one message.
+    assert_eq!(composer_editor_files_untracked(store), [a, b]);
+}
+
+#[test]
+fn a_queued_message_keeps_the_editor_as_it_was_when_sent() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = repository();
+    let adapter = ScriptedAdapter::new(vec![text("完成")]);
+    let mut desk = Desk::open(home.path(), workspace.path(), &adapter);
+    let conversation = desk.conversation(&adapter, "one", &[]);
+    open_file(&mut desk, "src/a.rs");
+    type_text(&mut desk, "when sent\n");
+    desk.send(ConversationMsg::DraftPromptChanged(String::from("稍后")));
+    let cx = desk.document.context_mut();
+    desk.app
+        .enqueue_active_composer_prompt(WindowId::PRIMARY, cx)
+        .unwrap();
+    type_text(&mut desk, "typed later\n");
+    let item = desk
+        .store()
+        .conversation()
+        .composer()
+        .queued_prompts()
+        .get_untracked()
+        .remove(0);
+    let cx = desk.document.context_mut();
+    desk.app
+        .dispatch_queued_prompt_sync(WindowId::PRIMARY, cx, &conversation, item)
+        .unwrap();
+    let shown = shown_to_the_model(&adapter);
+    assert!(shown.contains("+when sent"), "{shown}");
+    assert!(!shown.contains("typed later"), "{shown}");
+}
+
+#[test]
+fn only_what_the_user_has_in_front_or_unsaved_is_offered() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = repository();
+    std::fs::write(workspace.path().join(".env"), "TOKEN=1\n").unwrap();
+    let adapter = ScriptedAdapter::new(vec![text("完成")]);
+    let mut desk = Desk::open(home.path(), workspace.path(), &adapter);
+    desk.conversation(&adapter, "one", &[]);
+    let store = desk.store();
+    open_file(&mut desk, "src/a.rs");
+    assert_eq!(
+        composer_editor_files_untracked(store),
+        [chip("src/a.rs", None, false)]
+    );
+    let cx = desk.document.context_mut();
+    desk.app
+        .toggle_right_panel(WindowId::PRIMARY, cx, WorkbenchTab::Files)
+        .unwrap();
+    assert_eq!(composer_editor_files_untracked(store), []);
+    open_file(&mut desk, ".env");
+    type_text(&mut desk, "TOKEN=2\n");
+    assert_eq!(composer_editor_files_untracked(store), []);
+}
+
+/// Set `LILIA_EDITOR_SNAPSHOT_DIR` to keep the images.
+#[test]
+fn attached_files_fit_in_both_themes() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = repository();
+    let adapter = ScriptedAdapter::new(vec![text("完成")]);
+    let mut desk = Desk::open(home.path(), workspace.path(), &adapter);
+    desk.conversation(&adapter, "one", &[]);
+    let long = format!("src/{}.rs", "a_rather_long_module_name".repeat(4));
+    std::fs::write(workspace.path().join(&long), "x\n").unwrap();
+    for path in ["src/b.rs", long.as_str(), "src/a.rs"] {
+        open_file(&mut desk, path);
+        type_text(&mut desk, "one\nTWO\nthree\nfour\n");
+    }
+    select(&mut desk, 5, 14);
+    send_prompt(&mut desk, "过期的修改要返回当前版本号。");
+    desk.send(ConversationMsg::DraftPromptChanged(String::from(
+        "这个判断要不要放进事务里？",
+    )));
+    let mut snapshots = OffscreenSnapshots::new().expect("offscreen");
+    for (name, theme) in [
+        ("dark", ThemeAppearance::Dark),
+        ("light", ThemeAppearance::Light),
+    ] {
+        desk.document
+            .context_mut()
+            .set_theme_tokens(builtin_theme_arc(theme))
+            .unwrap();
+        desk.layout();
+        snapshot(
+            &mut desk,
+            &mut snapshots,
+            "LILIA_EDITOR_SNAPSHOT_DIR",
+            &format!("editor-context-{name}"),
+        );
+    }
 }

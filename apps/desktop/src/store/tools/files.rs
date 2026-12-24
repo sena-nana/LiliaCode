@@ -171,6 +171,8 @@ pub struct FilesStore {
     pub files_expanded_dirs: Vec<String>,
     pub files_tree_filter: String,
     pub files_show_all_diagnostics: bool,
+    /// Path, first and last line of the selection in the editor, counted from 1.
+    pub editor_selected_lines: Option<(String, u32, u32)>,
 }
 
 impl FilesStore {
@@ -226,6 +228,7 @@ impl FilesStore {
             files_expanded_dirs: Vec::new(),
             files_tree_filter: String::new(),
             files_show_all_diagnostics: false,
+            editor_selected_lines: None,
         }
     }
 }

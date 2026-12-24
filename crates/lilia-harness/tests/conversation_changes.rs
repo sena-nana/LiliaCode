@@ -5,8 +5,8 @@ use std::process::Command;
 use std::sync::Arc;
 
 use lilia_harness::{
-    ChangeKind, ChangeScope, ConversationChange, LiliaHarnessOptions, LiliaHarnessRuntime,
-    LiliaMode, LiliaPermissionMode, LineAnchor, ProductConversation,
+    ChangeKind, ChangeScope, ConversationChange, EditorContext, EditorFile, LiliaHarnessOptions,
+    LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, LineAnchor, ProductConversation,
 };
 use serde_json::json;
 use support::{Reply, ScriptedAdapter, text, tool_call};
@@ -389,4 +389,68 @@ fn the_agent_does_not_write_a_file_the_user_has_not_saved() {
     fixture.runtime.set_unsaved_files(Default::default());
     fixture.turn(&conversation, vec![write_call("a.txt", "agent\n")]);
     assert_eq!(file("a.txt"), "agent\n");
+}
+
+#[test]
+fn the_editor_is_shown_for_one_whole_turn_and_never_moves_what_came_before() {
+    let fixture = Fixture::new();
+    let conversation = fixture.conversation("editor");
+    fixture.turn(&conversation, vec![]);
+    let editor = EditorContext::capture(
+        fixture.workspace.path(),
+        &[EditorFile {
+            path: "a.txt".into(),
+            unsaved_text: Some("one\nTYPED\nthree\n".into()),
+            selection: None,
+        }],
+    );
+    let mut replies = vec![write_call("b.txt", "agent\n")].into_iter();
+    fixture
+        .adapter
+        .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
+    fixture
+        .runtime
+        .run_conversation_prompt_with_editor(&conversation.id, "look", Vec::new(), editor)
+        .unwrap();
+
+    let contents = || -> Vec<Vec<String>> {
+        fixture
+            .adapter
+            .requests()
+            .into_iter()
+            .map(|request| {
+                request
+                    .request
+                    .messages
+                    .into_iter()
+                    .map(|message| message.content)
+                    .collect()
+            })
+            .collect()
+    };
+    let typed = |messages: &[String]| -> Option<usize> {
+        messages.iter().position(|text| text.contains("+TYPED"))
+    };
+    let seen = contents();
+    let [.., before, first, second] = seen.as_slice() else {
+        panic!("three requests");
+    };
+    assert_eq!(typed(before), None);
+    let at = typed(first).expect("attached");
+    let later = typed(second).expect("attached for the whole turn");
+    assert_eq!(second[later], first[at]);
+    assert_eq!(second[..at], first[..at]);
+    // Ahead of it stand the earlier turn and the instructions, as they were.
+    assert_eq!(first[at - 2..at], ["go", "done"]);
+    assert_eq!(first[..at - 2], before[..at - 2]);
+
+    // Asking for another answer shows the same editor; the next message does not.
+    fixture.adapter.set_script(|_| text("again"));
+    fixture
+        .runtime
+        .regenerate_last_reply(&conversation.id)
+        .unwrap();
+    assert!(typed(contents().last().unwrap()).is_some());
+    fixture.turn(&conversation, vec![]);
+    assert_eq!(typed(contents().last().unwrap()), None);
 }

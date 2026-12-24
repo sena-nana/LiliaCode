@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use lilia_harness::TimelineAttachedFile;
 use nana_ui::runtime::view::Store;
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -39,6 +40,7 @@ pub struct LiveConversationStreamState {
     pub conversation_id: String,
     pub status_label: String,
     pub pending_user_prompt: String,
+    pub pending_attached_files: Vec<TimelineAttachedFile>,
     pub reasoning_text: String,
     pub reply_text: String,
     pub handing_off: bool,
@@ -52,6 +54,7 @@ impl LiveConversationStreamState {
             conversation_id: conversation_id.into(),
             status_label: String::new(),
             pending_user_prompt: String::new(),
+            pending_attached_files: Vec::new(),
             reasoning_text: String::new(),
             reply_text: String::new(),
             handing_off: false,

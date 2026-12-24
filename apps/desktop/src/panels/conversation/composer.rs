@@ -21,14 +21,15 @@ use crate::composer::{build_composer_completions, format_attachment_size};
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
 use crate::panels::{build_composer_footer_bar, composer_card_with_focus, horizontal_scroll_strip};
 use crate::store::{
-    ComposerAttachmentRowStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
-    FilesStoreStoreFields, QueuedPromptItemStoreFields, SessionStoreStoreFields, SettingsSection,
-    SettingsStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    active_conversation_read_only_reason, effective_mode, has_blocking_interaction, mode_label_zh,
-    permission_mode_label_zh,
+    ComposerAttachmentRowStoreFields, ComposerEditorFile, ComposerStoreStoreFields,
+    ConversationStoreStoreFields, FilesStoreStoreFields, QueuedPromptItemStoreFields,
+    SessionStoreStoreFields, SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields,
+    TimelineStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    active_conversation_read_only_reason, composer_editor_files, effective_mode,
+    has_blocking_interaction, mode_label_zh, permission_mode_label_zh,
 };
 use crate::target_ids::{self, bind_target};
+use crate::timeline::line_range_label;
 
 use super::{is_active_conversation_generating, is_active_stream_visible};
 
@@ -223,6 +224,7 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     );
 
     let attachments_row = build_composer_attachments_row(store);
+    let editor_files_row = build_editor_files_row(store);
 
     let initial_prompt = conv.composer().draft_prompt().get_untracked();
     let mut prompt_ta = TextArea::new(initial_prompt)
@@ -357,8 +359,11 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     ));
 
     let card = widget(composer_card_with_focus(false))
-        .on(move |ev: &FocusWithinChanged| {
+        .on_cx(move |_, ev: &FocusWithinChanged, cx| {
             composer_focused.set_if_changed(ev.focused);
+            if ev.focused {
+                cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::ComposerFocused));
+            }
         })
         .bind(move |card| {
             let active = composer_focused.get() || conv.composer().file_drag_hovering().get();
@@ -373,6 +378,7 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             edit_banner,
             blocking_banner,
             attachments_row,
+            editor_files_row,
             input_row,
         ));
 
@@ -1320,6 +1326,94 @@ fn build_composer_attachments_row(store: Store<WorkbenchStore>) -> impl IntoView
             )
         },
     )
+}
+
+/// The files of the editor that go along with the next message.
+fn build_editor_files_row(store: Store<WorkbenchStore>) -> impl IntoView {
+    dynamic(
+        move || composer_editor_files(store),
+        |files| {
+            if files.is_empty() {
+                return ().into_any();
+            }
+            let row = widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Xs)
+                    .align(AlignSpec::Center)
+                    .wrap(true)
+                    .min_width(LengthSpec::Px(0.0)),
+            );
+            row.with(|row| {
+                for file in files {
+                    row.add(build_editor_file_chip(file));
+                }
+            })
+            .into_any()
+        },
+    )
+}
+
+fn build_editor_file_chip(file: &ComposerEditorFile) -> impl IntoView {
+    let name = file
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&file.path)
+        .to_owned();
+    let (icon, icon_color) = attachment_icon(&name, "", false);
+    let hint = |text: String, color| {
+        widget(
+            Text::new(text)
+                .role(TypeRole::Hint)
+                .color(color)
+                .nowrap(true),
+        )
+        .flex_shrink(0.0)
+    };
+    let path = file.path.clone();
+    let mut label = Text::new(name.clone())
+        .role(TypeRole::Hint)
+        .color(SemanticColorRole::Text)
+        .truncating();
+    label.style.layout_mut().max_width = Some(LengthSpec::Px(space::XXXL * 8.0));
+    let chip = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Xs)
+            .align(AlignSpec::Center)
+            .shrink(0.0)
+            .padding_step(SpacingStep::Sm, SpacingStep::Xxs)
+            .surface(SemanticColorRole::Subtle)
+            .border(SemanticColorRole::BorderSoft, HAIRLINE)
+            .radius(RadiusTier::Sm),
+    );
+    chip.with(|chip| {
+        chip.add(widget(
+            IconGlyph::new(icon)
+                .size_role(TypeRole::Hint)
+                .role(icon_color)
+                .decorative(),
+        ));
+        chip.add(widget(label));
+        if let Some((first, last)) = file.lines {
+            chip.add(hint(
+                line_range_label(first, last),
+                SemanticColorRole::Muted,
+            ));
+        }
+        if file.unsaved {
+            chip.add(hint(String::from("未保存"), SemanticColorRole::Warning));
+        }
+        chip.add(bind_target(
+            widget(IconButton::tool(tabler::X, format!("不附带 {name}"))).on_cx(
+                move |_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::SkipEditorFile(
+                        path.clone(),
+                    )));
+                },
+            ),
+            target_ids::composer_editor_file_skip_target_id(&file.path),
+        ));
+    })
 }
 
 fn build_queued_prompts_strip(store: Store<WorkbenchStore>) -> impl IntoView {

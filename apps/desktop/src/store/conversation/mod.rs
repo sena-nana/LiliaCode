@@ -1,4 +1,5 @@
 pub mod composer;
+pub mod editor_files;
 pub mod interactions;
 pub mod live;
 pub mod overlays;
@@ -12,6 +13,7 @@ use lilia_harness::LiliaMode;
 use nana_ui::runtime::view::Store;
 
 pub use composer::*;
+pub use editor_files::*;
 pub use interactions::*;
 pub use live::*;
 pub use overlays::*;

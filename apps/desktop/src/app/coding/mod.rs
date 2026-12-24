@@ -1,8 +1,11 @@
+mod editor_context;
 mod files;
 mod git;
 mod lsp;
 mod review;
 mod tree_controller;
+
+pub(in crate::app) use editor_context::forget_skipped_editor_files;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
