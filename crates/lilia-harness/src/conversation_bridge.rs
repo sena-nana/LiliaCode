@@ -45,12 +45,14 @@ use crate::engine::{
     ConversationStreamHandle, LiliaAgentEngine, ReasoningEffort, append_hook_notices_to_reason,
 };
 use crate::mode::{LiliaMode, builtin_profile_id};
+use crate::model_middleware::is_cost_refusal;
 use crate::prompt_engine::ResolvedPromptTarget;
 use crate::permission_mode::{AutomaticDecision, LiliaPermissionMode};
 use crate::plan_mode::{
     plan_mode_active_reminder, plan_mode_approved_reminder, plan_mode_exited_reminder,
     resolution_approves_plan,
 };
+use crate::project_overview::spent_usd;
 use crate::run_state::ConversationRunState;
 use crate::subagent::{
     SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
@@ -219,10 +221,9 @@ impl<'a> LiliaConversationBridge<'a> {
     fn seed_conversation_cost(&self, conversation_id: &ConversationId) {
         self.engine
             .seed_conversation_cost(conversation_id.as_str(), || {
-                self.conversation_trajectory(conversation_id)
-                    .ok()
-                    .and_then(|view| view.total_cost_usd())
-                    .unwrap_or(0.0)
+                // What was spent has no price yet, and nothing can run either.
+                let has_provider = self.engine.has_registered_provider();
+                has_provider.then(|| spent_usd(self.engine, conversation_id).ok())?
             });
     }
 
@@ -1527,6 +1528,7 @@ impl<'a> LiliaConversationBridge<'a> {
                             Err(cancel_err @ HarnessError::Cancelled { .. }) => {
                                 return Err(cancel_err);
                             }
+                            Err(refusal) if is_cost_refusal(&refusal) => return Err(refusal),
                             _ => {}
                         }
                     }
@@ -3034,6 +3036,8 @@ impl<'a> LiliaConversationBridge<'a> {
         let model_override = self.conversation_model_override(conversation_id);
         let plan = budget_plan
             .unwrap_or_else(|| self.budget_plan_for_conversation(conversation_id, &target_profile_id));
+        self.seed_conversation_cost(conversation_id);
+        let summary_request = format!("compaction-{}", Uuid::new_v4());
         let summary = if options.use_model_summary && self.engine.has_registered_provider() {
             let prompt = build_model_compaction_prompt_bounded(
                 &split.earlier_messages,
@@ -3047,9 +3051,12 @@ impl<'a> LiliaConversationBridge<'a> {
                 provider_override.as_deref(),
                 model_override.as_deref(),
                 Some(plan.summary_max_output_tokens()),
+                Some(&summary_request),
             ) {
                 Ok(text) if !text.trim().is_empty() => text,
                 Err(err @ HarnessError::Cancelled { .. }) => return Err(err),
+                // A poorer summary would stay when the limit is raised.
+                Err(err) if is_cost_refusal(&err) => return Err(err),
                 _ => {
                     build_deterministic_summary(&split.earlier_messages, options.max_summary_chars)
                 }
@@ -3069,12 +3076,18 @@ impl<'a> LiliaConversationBridge<'a> {
         compacted_messages.push(summary_msg);
         compacted_messages.extend(split.recent_messages);
 
+        // In the new log, because a turn that goes on in the old one numbers its events itself.
+        let summary_usage = self.engine.take_usage_of(&summary_request);
+        let kept_events: Vec<_> = summary_usage
+            .into_iter()
+            .chain(split.recent_events)
+            .collect();
         let compacted_events = build_compacted_events(
             "pending",
             &source.session_id,
             split.summarized_turns,
             &summary,
-            &split.recent_events,
+            &kept_events,
         );
         let compacted_estimated_tokens = estimate_messages_tokens(&compacted_messages);
         let compacted_message_count = compacted_messages.len();
@@ -3645,6 +3658,7 @@ impl<'a> LiliaConversationBridge<'a> {
         require_readable_workspace(&self.product_store.get_conversation(conversation_id)?)?;
         let session = self.ensure_conversation_session(conversation_id)?;
         let permission_mode = self.effective_permission_mode_for_conversation(conversation_id);
+        self.seed_conversation_cost(conversation_id);
         self.engine
             .spawn_subagent(&session.session_id, permission_mode, request)
     }

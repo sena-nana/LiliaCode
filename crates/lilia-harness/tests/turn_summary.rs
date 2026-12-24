@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use lilia_harness::{
     CheckKind, CheckOutcome, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
-    LiliaPermissionMode, ProductConversation, TestCount, TurnSummary,
+    LiliaPermissionMode, ProductConversation, TestCount, TurnSummary, estimate_usage_cost_usd,
 };
 use mutsuki_agent_contracts::{
-    PermissionDecision, PermissionDecisionKind, ProtocolError, ProtocolErrorClass,
+    AgentUsage, PermissionDecision, PermissionDecisionKind, ProtocolError, ProtocolErrorClass,
 };
 use serde_json::json;
 use support::{Reply, ScriptedAdapter, text, tool_call};
@@ -187,6 +187,64 @@ fn changes_todos_and_cost_of_the_turn_are_recorded() {
     let unpriced = Fixture::with_model("private-model");
     let summary = unpriced.single_turn(vec![write_call("a.txt", "x\n")]);
     assert_eq!(summary.cost_usd, None);
+}
+
+#[test]
+fn the_cost_of_a_turn_has_every_step_of_its_subagents_on_the_model_they_used() {
+    let fixture = Fixture::new();
+    let model = "claude-sonnet-4-6";
+    let conversation = fixture.conversation(LiliaPermissionMode::Bypass);
+    fixture
+        .runtime
+        .set_conversation_model_override(&conversation.id, Some(model))
+        .unwrap();
+    fixture.turn(
+        &conversation,
+        vec![
+            tool_call("spawn", "subagent.spawn", json!({ "prompt": "look" })),
+            tool_call("look", "workspace.list_dir", json!({ "path": "." })),
+            text("seen"),
+            write_call("a.txt", "x\n"),
+        ],
+    );
+    assert_eq!(fixture.adapter.requests().len(), 5);
+
+    let cost = fixture.only_summary(&conversation).cost_usd.unwrap();
+    let used = AgentUsage::new(3 * 12 + 2 * 10, 3 * 6 + 2 * 5);
+    let expected = estimate_usage_cost_usd(Some(model), &used);
+    assert!((cost - expected).abs() < 1e-9, "{cost} is not {expected}");
+}
+
+#[test]
+fn a_turn_that_went_on_with_another_model_costs_what_both_did() {
+    let fixture = Fixture::new();
+    let (first, second) = ("claude-sonnet-4-6", "claude-opus-4-6");
+    let conversation = fixture.conversation(LiliaPermissionMode::Ask);
+    let id = &conversation.id;
+    let use_model = |model| {
+        fixture
+            .runtime
+            .set_conversation_model_override(id, Some(model))
+            .unwrap();
+    };
+    use_model(first);
+    fixture.turn(&conversation, vec![write_call("a.txt", "x\n")]);
+    use_model(second);
+    let waiting = fixture
+        .runtime
+        .conversation_pending_approvals(id)
+        .unwrap()
+        .remove(0);
+    let decision = waiting.decision(PermissionDecisionKind::Approved);
+    fixture
+        .runtime
+        .submit_conversation_approval(id, &waiting.request.turn_id, vec![decision])
+        .unwrap();
+
+    let cost = fixture.only_summary(&conversation).cost_usd.unwrap();
+    let expected = estimate_usage_cost_usd(Some(first), &AgentUsage::new(12, 6))
+        + estimate_usage_cost_usd(Some(second), &AgentUsage::new(10, 5));
+    assert!((cost - expected).abs() < 1e-9, "{cost} is not {expected}");
 }
 
 #[test]

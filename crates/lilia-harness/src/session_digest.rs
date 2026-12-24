@@ -1,18 +1,20 @@
 //! The little that a project overview needs of a session, whose log can be megabytes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use lilia_product::RunFailure;
 use mutsuki_agent_contracts::{AgentEvent, AgentEventEnvelope, AgentSession, AgentUsage};
 
-use crate::compact::COMPACTION_PROVIDER_ID;
+use crate::answered_by::{AnsweredBy, USAGE_INCREASE, by_answering_model};
+use crate::compact::compacted_from;
 use crate::subagent::{SUBAGENT_PLUGIN_ID, SubagentModel, child_session_id};
 use crate::usage_stats::usage_tokens;
 
 #[derive(Debug, Default)]
 pub(crate) struct SessionDigest {
     pub(crate) profile_id: String,
-    /// What the subagent of this session ran on.
+    /// What the subagent of this session was started with.
     pub(crate) subagent_model: SubagentModel,
     pub(crate) usage: Vec<RecordedUsage>,
     /// Turns that used more than they reported, each with the last time they did.
@@ -37,11 +39,13 @@ pub(crate) struct RecordedUsage {
     pub(crate) event_id: String,
     /// Unix epoch milliseconds, 0 if it was not recorded.
     pub(crate) at_ms: i64,
-    pub(crate) usage: AgentUsage,
+    /// By the model that answered, if it was recorded.
+    pub(crate) usage: Vec<(Option<AnsweredBy>, AgentUsage)>,
 }
 
 /// Reads what each usage event of a log adds. A turn that is resumed reports what it used before
-/// again, while a subagent reports every step on its own.
+/// again, while a subagent reports every step on its own and a turn that did not complete only what
+/// it had not reported.
 #[derive(Default)]
 pub(crate) struct UsageIncreases<'a> {
     reported: HashMap<&'a str, &'a AgentUsage>,
@@ -53,7 +57,7 @@ impl<'a> UsageIncreases<'a> {
         let AgentEvent::Usage { turn_id, usage } = &envelope.event else {
             return None;
         };
-        if envelope.meta.summary == SUBAGENT_PLUGIN_ID {
+        if [SUBAGENT_PLUGIN_ID, USAGE_INCREASE].contains(&envelope.meta.summary.as_str()) {
             return Some(usage.clone());
         }
         let before = self.reported.insert(turn_id, usage);
@@ -72,6 +76,28 @@ impl<'a> UsageIncreases<'a> {
         });
         Some(increase.unwrap_or_else(|| usage.clone()))
     }
+}
+
+/// The same log with usage events that say what they add.
+pub(crate) fn with_usage_increases(
+    mut events: Cow<'_, [AgentEventEnvelope]>,
+) -> Cow<'_, [AgentEventEnvelope]> {
+    let mut increases = UsageIncreases::default();
+    let mut changed = Vec::new();
+    for (index, envelope) in events.iter().enumerate() {
+        if let AgentEvent::Usage { usage, .. } = &envelope.event
+            && let Some(increase) = increases.next(envelope)
+            && *usage != increase
+        {
+            changed.push((index, increase));
+        }
+    }
+    for (index, increase) in changed {
+        if let AgentEvent::Usage { usage, .. } = &mut events.to_mut()[index].event {
+            *usage = increase;
+        }
+    }
+    events
 }
 
 /// What a turn did since it last reported its usage.
@@ -95,6 +121,7 @@ impl SessionDigest {
         let mut digest = Self {
             profile_id: session.profile_id.clone(),
             subagent_model: SubagentModel::of(session),
+            compacted_from: compacted_from(&session.events).map(str::to_owned).collect(),
             ..Self::default()
         };
         let mut increases = UsageIncreases::default();
@@ -115,7 +142,7 @@ impl SessionDigest {
                             turn_id: turn_id.clone(),
                             event_id: envelope.meta.event_id.clone(),
                             at_ms,
-                            usage,
+                            usage: by_answering_model(envelope, usage),
                         });
                     }
                 }
@@ -136,11 +163,6 @@ impl SessionDigest {
                         };
                         subagents.push((session, started_at));
                     }
-                }
-                AgentEvent::ContextInjected { provenance, .. }
-                    if provenance.provider_id == COMPACTION_PROVIDER_ID =>
-                {
-                    digest.compacted_from.push(provenance.source_id.clone());
                 }
                 AgentEvent::Failed {
                     turn_id,

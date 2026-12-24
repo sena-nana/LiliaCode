@@ -74,6 +74,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::HarnessError;
+use crate::answered_by::{AnsweredBy, AnsweringModels, PricedModel, by_answering_model};
 use crate::ask_user::{ask_user_tool_descriptor, pending_interactions_from_events};
 use crate::checkpoint::{
     CheckpointRestorePreview, CheckpointRestoreResult, StagedFileSnapshot,
@@ -108,6 +109,7 @@ use crate::prompt_engine::{
 };
 use crate::provider_config::LiliaModelLimits;
 use crate::proxy_bridge::{LocalProxyBridge, is_non_loopback_http_endpoint};
+use crate::session_digest::UsageIncreases;
 use crate::session_store::SqliteSessionPersistence;
 use crate::subagent::{
     SessionWorkspaceOverrides, SubagentExecutionResult, SubagentHookDecision, SubagentManager,
@@ -120,6 +122,7 @@ use crate::terminal::LiliaPtyTerminalService;
 use crate::todo::{TodoStore, todo_plugin, todo_tool_descriptor};
 use crate::trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
 use crate::unsaved_files::UnsavedFiles;
+use crate::usage_stats::{add_usage, usage_cost_usd};
 use crate::waiting_approval::{Denial, JudgedCalls};
 
 pub const DEFAULT_MAX_WORKSPACE_READ_BYTES: usize = 512 * 1024;
@@ -1906,6 +1909,7 @@ impl LiliaAgentEngine {
         )
         .with_permission_modes(Arc::clone(&permission_modes))
         .with_prompt_resolver(Arc::clone(&prompt_resolver))
+        .with_answering_models(Arc::clone(&adapter_middleware.answering_models))
         .with_workspace_isolation(
             config.workspace_root.clone(),
             effective_workspace_resolver.clone(),
@@ -1955,9 +1959,10 @@ impl LiliaAgentEngine {
                     config.subagent_parent_sessions.clone(),
                 ))
             } else if kind == AgentRuntimeRunner::Session {
-                Box::new(ExecutedInputLogRunner {
+                Box::new(SessionLogRunner {
                     inner: runner,
                     judged_calls: Arc::clone(&judged_calls),
+                    answering_models: Arc::clone(&adapter_middleware.answering_models),
                 })
             } else {
                 runner
@@ -2797,6 +2802,10 @@ impl LiliaAgentEngine {
         )
     }
 
+    pub(crate) fn product_store(&self) -> Option<&SqliteProductStore> {
+        self.product_store.as_deref()
+    }
+
     /// Long-running processes the agent started, owned by conversation id.
     pub fn agent_processes(&self) -> &AgentProcessManager {
         &self.agent_processes
@@ -3425,7 +3434,7 @@ impl LiliaAgentEngine {
     pub(crate) fn seed_conversation_cost(
         &self,
         conversation_id: &str,
-        total_usd: impl FnOnce() -> f64,
+        total_usd: impl FnOnce() -> Option<f64>,
     ) {
         self.adapter_middleware
             .cost_ledger
@@ -4295,7 +4304,7 @@ impl LiliaAgentEngine {
                     });
                 }
                 seq = seq.saturating_add(1);
-                appended_events.push(AgentEventEnvelope {
+                let mut state = AgentEventEnvelope {
                     session_id: sid.to_owned(),
                     sequence: seq,
                     meta: AgentEventMeta::new(format!("interrupt-{seq}"), "lilia.harness")
@@ -4304,7 +4313,13 @@ impl LiliaAgentEngine {
                         turn_id: turn_id.to_owned(),
                         status: terminal_status.to_owned(),
                     },
-                });
+                };
+                let answering_models = &self.adapter_middleware.answering_models;
+                if let Some(report) = answering_models.owed_before(&state) {
+                    appended_events.push(report);
+                    state.sequence = seq.saturating_add(1);
+                }
+                appended_events.push(state);
             }
 
             if !appended_messages.is_empty() || !appended_events.is_empty() {
@@ -4731,9 +4746,13 @@ impl LiliaAgentEngine {
         let transcript_est =
             (!session.messages.is_empty()).then(|| estimate_messages_tokens(&session.messages));
 
-        let (sub_usage, sub_cost) =
-            self.aggregate_subagent_telemetry(&session, model_id.as_deref());
-        Ok(LiliaTrajectoryView::from_events_with_context_telemetry(
+        let model = (model_id.clone(), protocol_family.clone());
+        let (_, own_cost) = self.priced_usage(&session.events, &model);
+        let (sub_usage, sub_cost) = self.aggregate_subagent_telemetry(&session, model);
+        // As in the project overview: a sum that leaves out a part would look like the whole.
+        let (own_cost, sub_cost) = own_cost.zip(sub_cost).unzip();
+        let sub_cost = sub_cost.filter(|_| sub_usage.is_some());
+        let mut view = LiliaTrajectoryView::from_events_with_context_telemetry(
             &session.session_id,
             &session.events,
             model_id.as_deref(),
@@ -4743,13 +4762,40 @@ impl LiliaAgentEngine {
             transcript_est,
             sub_usage,
             sub_cost,
-        ))
+        );
+        view.estimated_cost_usd = own_cost;
+        Ok(view)
     }
 
+    /// What the events report and its cost, `None` if a part has no price. `model` answered where
+    /// the log does not say it.
+    fn priced_usage(
+        &self,
+        events: &[AgentEventEnvelope],
+        model: &PricedModel,
+    ) -> (mutsuki_agent_contracts::AgentUsage, Option<f64>) {
+        let mut increases = UsageIncreases::default();
+        let mut used = mutsuki_agent_contracts::AgentUsage::default();
+        let mut cost = Some(0.0);
+        for envelope in events {
+            let Some(increase) = increases.next(envelope) else {
+                continue;
+            };
+            add_usage(&mut used, &increase);
+            for (answered_by, usage) in by_answering_model(envelope, increase) {
+                let (model, protocol) = self.answering_model(answered_by.as_ref(), model);
+                let share = usage_cost_usd(protocol.as_deref(), model.as_deref(), &usage);
+                cost = cost.zip(share).map(|(cost, share)| cost + share);
+            }
+        }
+        (used, cost)
+    }
+
+    /// What the subagents used, if they did, and its cost, `None` if a part has no price.
     fn aggregate_subagent_telemetry(
         &self,
         parent_session: &AgentSession,
-        parent_model_id: Option<&str>,
+        parent_model: PricedModel,
     ) -> (Option<mutsuki_agent_contracts::AgentUsage>, Option<f64>) {
         let nodes = project_subagent_tree(&parent_session.events);
         let mut child_ids: BTreeSet<String> = nodes
@@ -4762,75 +4808,26 @@ impl LiliaAgentEngine {
             }
         }
         if child_ids.is_empty() {
-            return (None, None);
+            return (None, Some(0.0));
         }
 
         let mut total_usage = mutsuki_agent_contracts::AgentUsage::default();
-        let mut total_cost = 0.0f64;
+        let mut total_cost = Some(0.0);
         let mut saw_any_usage = false;
-        let mut saw_any_cost = false;
 
         for child_sid in child_ids {
             let Ok(child) = self.get_session(&child_sid) else {
                 continue;
             };
-            let child_model = self
-                .effective_model_for_profile(&child.profile_id)
-                .or_else(|| parent_model_id.map(ToOwned::to_owned));
-            let mut child_usage = mutsuki_agent_contracts::AgentUsage::default();
-            let mut child_has_usage = false;
-            for env in &child.events {
-                if let AgentEvent::Usage { usage, .. } = &env.event {
-                    child_has_usage = true;
-                    child_usage.input_tokens =
-                        child_usage.input_tokens.saturating_add(usage.input_tokens);
-                    child_usage.output_tokens = child_usage
-                        .output_tokens
-                        .saturating_add(usage.output_tokens);
-                    child_usage.cache_read_tokens = child_usage
-                        .cache_read_tokens
-                        .saturating_add(usage.cache_read_tokens);
-                    child_usage.cache_creation_tokens = child_usage
-                        .cache_creation_tokens
-                        .saturating_add(usage.cache_creation_tokens);
-                    child_usage.total_tokens =
-                        child_usage.total_tokens.saturating_add(usage.total_tokens);
-                }
-            }
-            if child_has_usage {
-                saw_any_usage = true;
-                total_usage.input_tokens = total_usage
-                    .input_tokens
-                    .saturating_add(child_usage.input_tokens);
-                total_usage.output_tokens = total_usage
-                    .output_tokens
-                    .saturating_add(child_usage.output_tokens);
-                total_usage.cache_read_tokens = total_usage
-                    .cache_read_tokens
-                    .saturating_add(child_usage.cache_read_tokens);
-                total_usage.cache_creation_tokens = total_usage
-                    .cache_creation_tokens
-                    .saturating_add(child_usage.cache_creation_tokens);
-                total_usage.total_tokens = total_usage
-                    .total_tokens
-                    .saturating_add(child_usage.total_tokens);
-                if let Some(model) = child_model.as_deref() {
-                    let child_protocol = self.effective_protocol_for_profile(&child.profile_id);
-                    let cost = crate::pricing::estimate_usage_cost_usd_for_protocol(
-                        child_protocol.as_deref(),
-                        Some(model),
-                        &child_usage,
-                    );
-                    saw_any_cost = true;
-                    total_cost += cost;
-                }
-            }
+            let model =
+                self.priced_subagent_model(&SubagentModel::of(&child), parent_model.clone());
+            let (child_usage, child_cost) = self.priced_usage(&child.events, &model);
+            saw_any_usage |= child_usage != mutsuki_agent_contracts::AgentUsage::default();
+            add_usage(&mut total_usage, &child_usage);
+            total_cost = total_cost.zip(child_cost).map(|(sum, cost)| sum + cost);
         }
 
-        (
-            saw_any_usage.then_some(total_usage),
-            saw_any_cost.then_some(total_cost),
-        )
+        (saw_any_usage.then_some(total_usage), total_cost)
     }
 
     pub fn global_usage_stats(&self) -> Result<crate::usage_stats::GlobalUsageStats, HarnessError> {
@@ -4842,6 +4839,29 @@ impl LiliaAgentEngine {
         session_overrides: &HashMap<String, (Option<String>, Option<String>)>,
     ) -> Result<crate::usage_stats::GlobalUsageStats, HarnessError> {
         let persisted = self.persistence.list_sessions_with_updated_at()?;
+        let mut session_overrides = session_overrides.clone();
+        let compacted_from: HashMap<&str, Vec<&str>> = persisted
+            .iter()
+            .map(|(session, _)| {
+                let sources = crate::compact::compacted_from(&session.events);
+                (session.session_id.as_str(), sources.collect())
+            })
+            .collect();
+        // The oldest log that names a compacted session belongs to its conversation, not a fork.
+        for (session, _) in &persisted {
+            let Some(own) = session_overrides.get(&session.session_id).cloned() else {
+                continue;
+            };
+            let mut open = vec![session.session_id.as_str()];
+            while let Some(current) = open.pop() {
+                for source in compacted_from.get(current).into_iter().flatten() {
+                    if !session_overrides.contains_key(*source) {
+                        session_overrides.insert((*source).to_owned(), own.clone());
+                        open.push(source);
+                    }
+                }
+            }
+        }
         let own_model = |session: &AgentSession| {
             let (model_override, provider_override) = session_overrides
                 .get(&session.session_id)
@@ -4858,6 +4878,7 @@ impl LiliaAgentEngine {
                 }
             }
         }
+        let protocol_of = |provider: &str| self.protocol_for_provider(provider);
         let inputs: Vec<crate::usage_stats::SessionUsageInput<'_>> = persisted
             .iter()
             .map(|(session, updated_at_ms)| {
@@ -4872,6 +4893,7 @@ impl LiliaAgentEngine {
                     updated_at_ms: *updated_at_ms,
                     model_id,
                     protocol_family,
+                    protocol_of: &protocol_of,
                 }
             })
             .collect();
@@ -4888,14 +4910,24 @@ impl LiliaAgentEngine {
         ))
     }
 
-    /// The model whose price applies to a session and its protocol. Sessions do not record which
-    /// model answered, so this is the one that is chosen now.
+    pub(crate) fn answering_model(
+        &self,
+        answered_by: Option<&AnsweredBy>,
+        otherwise: &PricedModel,
+    ) -> PricedModel {
+        crate::answered_by::priced_model(answered_by, otherwise, |provider| {
+            self.protocol_for_provider(provider)
+        })
+    }
+
+    /// The model that is chosen now for a session, and its protocol. Applies where the log does not
+    /// say which model answered.
     pub(crate) fn priced_model(
         &self,
         profile_id: &str,
         model_override: Option<String>,
         provider_override: Option<String>,
-    ) -> (Option<String>, Option<String>) {
+    ) -> PricedModel {
         let provider_id = provider_override
             .filter(|provider| !provider.trim().is_empty())
             .or_else(|| self.effective_provider_for_profile(profile_id));
@@ -4918,14 +4950,11 @@ impl LiliaAgentEngine {
     pub(crate) fn priced_subagent_model(
         &self,
         ran_on: &SubagentModel,
-        parent: (Option<String>, Option<String>),
-    ) -> (Option<String>, Option<String>) {
+        parent: PricedModel,
+    ) -> PricedModel {
         match ran_on {
-            SubagentModel::Recorded { model, provider } => {
-                let protocol = provider
-                    .as_deref()
-                    .and_then(|provider| self.protocol_for_provider(provider));
-                (Some(model.clone()), protocol)
+            SubagentModel::Recorded(answered_by) => {
+                self.answering_model(Some(answered_by), &parent)
             }
             SubagentModel::Inherited => parent,
             SubagentModel::Unknown => (None, None),
@@ -5096,10 +5125,13 @@ impl LiliaAgentEngine {
             None,
             model_override,
             None,
+            None,
         )
     }
 
-    pub fn summarize_messages_with_target_for_session(
+    /// `counted_as` names the request if its session pays for it; `take_usage_of` then reports it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn summarize_messages_with_target_for_session(
         &self,
         session_id: Option<&str>,
         profile_id: &str,
@@ -5107,6 +5139,7 @@ impl LiliaAgentEngine {
         provider_override: Option<&str>,
         model_override: Option<&str>,
         max_output_tokens: Option<u64>,
+        counted_as: Option<&str>,
     ) -> Result<String, HarnessError> {
         let cancel_target = session_id
             .map(str::trim)
@@ -5131,6 +5164,11 @@ impl LiliaAgentEngine {
         gen_req.max_output_tokens = max_output_tokens.filter(|&n| n > 0);
         gen_req.tools = Vec::new();
         gen_req.tools_explicit = true;
+        if let Some(counted_as) = counted_as {
+            gen_req.session_id = session_id.map(str::to_owned);
+            gen_req.turn_id = Some(counted_as.to_owned());
+            gen_req.metadata = Some(json!({ "context_compaction": true }));
+        }
 
         let model_gateway = self.bundle.model.clone();
         let timeout = self.turn_timeout;
@@ -5207,6 +5245,12 @@ impl LiliaAgentEngine {
             ));
         }
         Ok(summary.to_owned())
+    }
+
+    /// The usage event for what was requested as `counted_as`, to be placed in a log.
+    pub(crate) fn take_usage_of(&self, counted_as: &str) -> Option<AgentEventEnvelope> {
+        let answering_models = &self.adapter_middleware.answering_models;
+        answering_models.owed(counted_as, counted_as)
     }
 
     pub fn clone_checkpoints_to_session(
@@ -6485,7 +6529,18 @@ pub(crate) fn resolve_conversation_id_for_session(
     subagent_parent_sessions: Option<&Arc<RwLock<HashMap<String, String>>>>,
     session_id: &str,
 ) -> Option<lilia_contracts::ConversationId> {
-    let store = product_store?;
+    let session = main_session_of(subagent_parent_sessions, session_id);
+    product_store?
+        .find_conversation_by_session(&session)
+        .ok()
+        .flatten()
+}
+
+/// The session a subagent was started in, or the session itself.
+pub(crate) fn main_session_of(
+    subagent_parent_sessions: Option<&Arc<RwLock<HashMap<String, String>>>>,
+    session_id: &str,
+) -> String {
     let mut current = session_id.to_owned();
     if let Some(parents) = subagent_parent_sessions
         && let Ok(guard) = parents.read()
@@ -6498,7 +6553,7 @@ pub(crate) fn resolve_conversation_id_for_session(
             }
         }
     }
-    store.find_conversation_by_session(&current).ok().flatten()
+    current
 }
 
 fn extract_checkpoint_target_paths<'a>(tool_name: &str, input: &'a Value) -> Vec<&'a str> {
@@ -7118,22 +7173,35 @@ struct PendingToolHookContext {
     exec_snapshot: Option<WorkspaceExecSnapshot>,
 }
 
-/// Writes the input that a started call really runs to the session. The agent loop only knows the one
-/// the model sent.
-struct ExecutedInputLogRunner {
+/// Writes to the session what the agent loop does not know: the input that a started call really
+/// runs, and which models answered.
+struct SessionLogRunner {
     inner: Box<dyn Runner>,
     judged_calls: Arc<JudgedCalls>,
+    answering_models: Arc<AnsweringModels>,
 }
 
-impl ExecutedInputLogRunner {
+impl SessionLogRunner {
     fn corrected(&self, task: &Task) -> Option<Task> {
-        if task.protocol_id != AGENT_SESSION_APPEND_PROTOCOL || self.judged_calls.is_empty() {
+        if task.protocol_id != AGENT_SESSION_APPEND_PROTOCOL
+            || self.judged_calls.is_empty() && self.answering_models.is_empty()
+        {
             return None;
         }
         let mut request: AgentSessionAppendRequest =
             serde_json::from_value(task.payload.clone().into()).ok()?;
         let mut is_changed = false;
-        for envelope in &mut request.events {
+        let mut events = Vec::with_capacity(request.events.len() + 1);
+        let mut owed = 0;
+        for mut envelope in request.events {
+            envelope.sequence += owed;
+            if let Some(report) = self.answering_models.owed_before(&envelope) {
+                events.push(report);
+                envelope.sequence += 1;
+                owed += 1;
+                is_changed = true;
+            }
+            is_changed |= self.answering_models.record_in(&mut envelope);
             if let AgentEvent::ToolCallStarted {
                 turn_id,
                 call_id,
@@ -7148,17 +7216,19 @@ impl ExecutedInputLogRunner {
                 *input = executed;
                 is_changed = true;
             }
+            events.push(envelope);
         }
         if !is_changed {
             return None;
         }
+        request.events = events;
         let mut task = task.clone();
         task.payload = serde_json::to_value(&request).ok()?.into();
         Some(task)
     }
 }
 
-impl Runner for ExecutedInputLogRunner {
+impl Runner for SessionLogRunner {
     fn descriptor(&self) -> &RunnerDescriptor {
         self.inner.descriptor()
     }

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use mutsuki_agent_contracts::{AgentEvent, AgentSession, AgentUsage};
 use serde::{Deserialize, Serialize};
 
+use crate::answered_by::{AnsweredBy, PricedModel, by_answering_model, priced_model};
 use crate::pricing::{
     estimate_usage_cost_usd_for_protocol, input_tokens_exclude_cache_for_protocol,
     lookup_model_spec,
@@ -83,8 +84,11 @@ pub struct GlobalUsageStats {
 pub struct SessionUsageInput<'a> {
     pub session: &'a AgentSession,
     pub updated_at_ms: i64,
+    /// What answered where the log does not say it.
     pub model_id: Option<String>,
     pub protocol_family: Option<String>,
+    /// The protocol of a provider.
+    pub protocol_of: &'a dyn Fn(&str) -> Option<String>,
 }
 
 /// Converts days since Unix epoch (`1970-01-01 = 0`) to `(year, month, day)`.
@@ -162,8 +166,8 @@ struct SessionLog<'a> {
 struct LogEntry {
     /// Unix epoch milliseconds, 0 if it is not known.
     at_ms: i64,
-    /// `None` for a message.
-    usage: Option<AgentUsage>,
+    /// By the model that answered. `None` for a message.
+    usage: Option<Vec<(PricedModel, AgentUsage)>>,
 }
 
 fn session_logs<'a>(records: &'a [SessionUsageInput<'a>]) -> Vec<SessionLog<'a>> {
@@ -177,8 +181,15 @@ fn session_logs<'a>(records: &'a [SessionUsageInput<'a>]) -> Vec<SessionLog<'a>>
                 entries: Vec::new(),
                 has_message_events: false,
             };
+            let otherwise = (input.model_id.clone(), input.protocol_family.clone());
             for envelope in &input.session.events {
-                let usage = increases.next(envelope);
+                let usage = increases.next(envelope).map(|increase| {
+                    let shares = by_answering_model(envelope, increase).into_iter();
+                    let model = |by: Option<AnsweredBy>| {
+                        priced_model(by.as_ref(), &otherwise, input.protocol_of)
+                    };
+                    shares.map(|(by, usage)| (model(by), usage)).collect()
+                });
                 let turn_id = match &envelope.event {
                     AgentEvent::UserMessage { turn_id, .. }
                     | AgentEvent::FinalResponse { turn_id, .. } => {
@@ -254,7 +265,7 @@ fn compute_range_stats(
 
     for log in logs {
         let record = log.input;
-        let mut session_usage = AgentUsage::default();
+        let mut session_usage: BTreeMap<&PricedModel, AgentUsage> = BTreeMap::new();
         let mut session_has_usage = false;
         let mut session_messages = 0u64;
         let fallback_ts = record.updated_at_ms.max(0);
@@ -272,9 +283,12 @@ fn compute_range_stats(
 
             match &entry.usage {
                 None => session_messages = session_messages.saturating_add(1),
-                Some(usage) => {
-                    let event_total = usage_tokens(usage);
-                    add_usage(&mut session_usage, usage);
+                Some(shares) => {
+                    let mut event_total = 0u64;
+                    for (model, usage) in shares {
+                        event_total = event_total.saturating_add(usage_tokens(usage));
+                        add_usage(session_usage.entry(model).or_default(), usage);
+                    }
                     if event_total > 0 {
                         session_has_usage = true;
                     }
@@ -313,65 +327,54 @@ fn compute_range_stats(
         }
 
         total_sessions = total_sessions.saturating_add(1);
-        total_tokens = total_tokens.saturating_add(session_usage.total_tokens);
-        input_tokens = input_tokens.saturating_add(session_usage.input_tokens);
-        output_tokens = output_tokens.saturating_add(session_usage.output_tokens);
-        cache_read_tokens = cache_read_tokens.saturating_add(session_usage.cache_read_tokens);
-        cache_creation_tokens =
-            cache_creation_tokens.saturating_add(session_usage.cache_creation_tokens);
-
-        let clean_model = record
-            .model_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty());
-        let protocol = record.protocol_family.as_deref();
-
-        if input_tokens_exclude_cache_for_protocol(protocol, clean_model, &session_usage) {
-            cache_denom = cache_denom.saturating_add(
-                session_usage
-                    .input_tokens
-                    .saturating_add(session_usage.cache_read_tokens)
-                    .saturating_add(session_usage.cache_creation_tokens),
-            );
-        } else {
-            cache_denom = cache_denom.saturating_add(
-                session_usage
-                    .input_tokens
-                    .max(session_usage.cache_read_tokens),
-            );
-        }
-
-        let mut session_cost = 0.0f64;
-        let mut session_has_cost = false;
-        if let Some(model) = clean_model {
-            *named_model_tokens.entry(model.to_owned()).or_insert(0) += session_usage.total_tokens;
-            if let Some(cost) = usage_cost_usd(protocol, Some(model), &session_usage) {
-                session_has_cost = true;
-                session_cost = cost;
-                has_cost_estimate = true;
-                estimated_cost_usd += session_cost;
+        for ((model, protocol), usage) in &session_usage {
+            if usage_tokens(usage) == 0 {
+                continue;
             }
-        }
+            total_tokens = total_tokens.saturating_add(usage.total_tokens);
+            input_tokens = input_tokens.saturating_add(usage.input_tokens);
+            output_tokens = output_tokens.saturating_add(usage.output_tokens);
+            cache_read_tokens = cache_read_tokens.saturating_add(usage.cache_read_tokens);
+            cache_creation_tokens =
+                cache_creation_tokens.saturating_add(usage.cache_creation_tokens);
 
-        let model_key = clean_model.unwrap_or("默认模型").to_owned();
-        let entry = model_accums.entry(model_key).or_default();
-        entry.total_tokens = entry
-            .total_tokens
-            .saturating_add(session_usage.total_tokens);
-        entry.input_tokens = entry
-            .input_tokens
-            .saturating_add(session_usage.input_tokens);
-        entry.output_tokens = entry
-            .output_tokens
-            .saturating_add(session_usage.output_tokens);
-        entry.cache_read_tokens = entry
-            .cache_read_tokens
-            .saturating_add(session_usage.cache_read_tokens);
-        entry.sessions = entry.sessions.saturating_add(1);
-        if session_has_cost {
-            entry.has_cost_estimate = true;
-            entry.estimated_cost_usd += session_cost;
+            let clean_model = model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+            let protocol = protocol.as_deref();
+
+            if input_tokens_exclude_cache_for_protocol(protocol, clean_model, usage) {
+                cache_denom = cache_denom.saturating_add(
+                    usage
+                        .input_tokens
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.cache_creation_tokens),
+                );
+            } else {
+                cache_denom =
+                    cache_denom.saturating_add(usage.input_tokens.max(usage.cache_read_tokens));
+            }
+
+            if let Some(model) = clean_model {
+                *named_model_tokens.entry(model.to_owned()).or_insert(0) += usage.total_tokens;
+            }
+            let cost = usage_cost_usd(protocol, clean_model, usage);
+            if let Some(cost) = cost {
+                has_cost_estimate = true;
+                estimated_cost_usd += cost;
+            }
+
+            let model_key = clean_model.unwrap_or("默认模型").to_owned();
+            let entry = model_accums.entry(model_key).or_default();
+            entry.total_tokens = entry.total_tokens.saturating_add(usage.total_tokens);
+            entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+            entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
+            entry.cache_read_tokens = entry
+                .cache_read_tokens
+                .saturating_add(usage.cache_read_tokens);
+            entry.sessions = entry.sessions.saturating_add(1);
+            if let Some(cost) = cost {
+                entry.has_cost_estimate = true;
+                entry.estimated_cost_usd += cost;
+            }
         }
     }
 
@@ -675,18 +678,21 @@ mod tests {
                 updated_at_ms: 0,
                 model_id: Some("deepseek-chat".into()),
                 protocol_family: Some("openai.chat-completions".into()),
+                protocol_of: &|_| None,
             },
             SessionUsageInput {
                 session: &s2,
                 updated_at_ms: dec7_local_ms,
                 model_id: Some("claude-sonnet-4".into()),
                 protocol_family: Some("anthropic.messages".into()),
+                protocol_of: &|_| None,
             },
             SessionUsageInput {
                 session: &s3,
                 updated_at_ms: old_ms as i64,
                 model_id: Some("deepseek-chat".into()),
                 protocol_family: Some("openai.chat-completions".into()),
+                protocol_of: &|_| None,
             },
         ];
 
@@ -752,6 +758,7 @@ mod tests {
             updated_at_ms: now_ms,
             model_id: None,
             protocol_family: None,
+            protocol_of: &|_| None,
         }];
         let stats = compute_global_usage_stats(&inputs, now_ms, 0, 26);
         assert_eq!(stats.active_days, 2);

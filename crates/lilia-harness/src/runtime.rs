@@ -1917,25 +1917,15 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn global_usage_stats(&self) -> Result<crate::GlobalUsageStats, HarnessError> {
-        let mut overrides: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
-        if let Ok(conversations) = self.product_store.list_conversations() {
-            for conversation in conversations {
-                let model_ov = self.conversation_model_override(&conversation.id);
-                let provider_ov = self.conversation_provider_override(&conversation.id);
-                if model_ov.is_none() && provider_ov.is_none() {
-                    continue;
-                }
-                if let Ok(bindings) = self
-                    .product_store
-                    .list_bindings_for_conversation(&conversation.id)
-                {
-                    for binding in bindings {
-                        overrides.insert(
-                            binding.agent_session.as_str().to_owned(),
-                            (model_ov.clone(), provider_ov.clone()),
-                        );
-                    }
-                }
+        let conversations = self.product_store.list_conversations()?;
+        let projects: HashSet<_> = conversations.iter().map(|it| &it.project_id).collect();
+        let mut overrides = HashMap::new();
+        for project in projects {
+            for (conversation, session) in self.product_store.sessions_in_project(project)? {
+                let settings = self.engine.conversation_overrides();
+                let model = settings.model_override(&conversation);
+                let provider = settings.provider_override(&conversation);
+                overrides.insert(session, (model, provider));
             }
         }
         self.engine

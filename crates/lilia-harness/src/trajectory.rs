@@ -16,6 +16,7 @@ use crate::pricing::{
     ResolvedModelLimits, estimate_usage_cost_usd_for_protocol,
     input_tokens_exclude_cache_for_protocol, resolve_model_limits,
 };
+use crate::session_digest::with_usage_increases;
 use crate::timeline_projection::started_input;
 use crate::waiting_approval::PendingApproval;
 
@@ -108,8 +109,9 @@ impl LiliaTrajectoryView {
     }
 
     pub fn from_events(session_id: &str, events: &[AgentEventEnvelope]) -> Self {
-        let trajectory: SessionTrajectory =
-            project_session_trajectory(session_id, &without_choices_never_applied(events));
+        // The projection adds up what the events report.
+        let shown = with_usage_increases(without_choices_never_applied(events));
+        let trajectory: SessionTrajectory = project_session_trajectory(session_id, &shown);
         let last_sequence = events.iter().map(|env| env.sequence).max();
         let pending_approvals = pending_approvals_from_events(events)
             .into_iter()
@@ -227,7 +229,8 @@ impl LiliaTrajectoryView {
                 .iter()
                 .rev()
                 .find_map(|env| match &env.event {
-                    AgentEvent::Usage { turn_id, usage } => {
+                    // A summary for compaction belongs to no turn.
+                    AgentEvent::Usage { turn_id, usage } if !turn_id.is_empty() => {
                         let raw_input = if input_tokens_exclude_cache_for_protocol(
                             protocol_family,
                             clean_model.as_deref(),

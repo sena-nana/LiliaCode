@@ -425,6 +425,25 @@ impl SqliteProductStore {
         })
     }
 
+    /// The conversation that used `session_id` until another session took its place.
+    pub fn find_conversation_by_replaced_session(
+        &self,
+        session_id: &str,
+    ) -> ProductResult<Option<ConversationId>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT conversation_id FROM replaced_agent_sessions
+                 WHERE agent_session = ?1 LIMIT 1",
+                params![session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_err)?
+            .map(ConversationId::new)
+            .transpose()
+        })
+    }
+
     pub fn find_conversation_by_session(
         &self,
         session_id: &str,

@@ -8,7 +8,7 @@ use lilia_contracts::LocalDate;
 use lilia_harness::{
     ConversationId, ConversationUsage, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
     LiliaProviderConfig, PermissionDecisionKind, ProductConversation, ProjectUsage,
-    SubagentSpawnRequest, UsageRange,
+    SubagentSpawnRequest, UsageRange, estimate_usage_cost_usd,
 };
 use lilia_product::{Attention, AttentionReason, AttentionSubject};
 use mutsuki_agent_contracts::{AgentUsage, ProtocolError, ProtocolErrorClass};
@@ -174,6 +174,16 @@ fn refused() -> Reply {
     })
 }
 
+/// Another provider takes over.
+fn refused_for_now() -> Reply {
+    Err(ProtocolError {
+        code: "agent.adapter.http_status".into(),
+        class: ProtocolErrorClass::RateLimited,
+        message: "busy".into(),
+        retry_after_ms: None,
+    })
+}
+
 fn sql(runtime: &LiliaHarnessRuntime, statement: &str) {
     let db = runtime.product_store().db();
     db.lock().execute_batch(statement).unwrap();
@@ -325,13 +335,13 @@ fn tokens_count_once_and_where_they_were_spent() {
 
     let report = runtime.compact_conversation_session(&source).unwrap();
     assert!(report.compacted);
-    assert_eq!(tokens(&runtime, &source), 105);
+    assert_eq!(tokens(&runtime, &source), 120);
     // Conversations that were compacted before replaced sessions were kept track of.
     sql(&runtime, "DELETE FROM replaced_agent_sessions;");
-    assert_eq!(tokens(&runtime, &source), 45);
+    assert_eq!(tokens(&runtime, &source), 60);
 
     let total = usage(&runtime, UsageRange::All);
-    assert_eq!(total.tokens, 60);
+    assert_eq!(total.tokens, 75);
     assert_eq!((total.unpriced, total.incomplete), (0, 0));
     assert!(total.cost_usd.unwrap() > 0.0);
 
@@ -476,6 +486,10 @@ fn a_turn_that_waited_for_the_user_counts_once() {
 
     let chat = used(&runtime, &id).unwrap();
     assert_eq!((chat.tokens, chat.incomplete), (51, false));
+    let view = runtime.conversation_trajectory(&id).unwrap();
+    assert_eq!(view.total_tokens(), 51);
+    let shown = view.total_cost_usd().unwrap();
+    assert!((shown - chat.cost_usd.unwrap()).abs() < 1e-9, "{shown}");
     assert_eq!(counted_globally(&runtime), (51, 51));
 
     runtime.fork_conversation(&id, None).unwrap();
@@ -586,12 +600,19 @@ fn subagents_cost_what_the_model_they_ran_on_costs() {
     is_about(cost(&runtime, &chat), 3.0 * other);
     spawn(&runtime, &chat, Some("own"));
     is_about(cost(&runtime, &chat), 3.0 * other + priced);
+    let view = runtime.conversation_trajectory(&chat).unwrap();
+    is_about(view.total_cost_usd(), 3.0 * other + priced);
     let stats = runtime.global_usage_stats().unwrap();
     is_about(Some(stats.estimated_cost_usd), 3.0 * other + 2.0 * priced);
 
     let unknown = chat_on(None);
     spawn(&runtime, &unknown, Some("house"));
     assert_eq!(cost(&runtime, &unknown), None);
+    let view = runtime.conversation_trajectory(&unknown).unwrap();
+    assert_eq!(view.total_cost_usd(), None);
+    let house = chat_on(Some("house-model"));
+    let view = runtime.conversation_trajectory(&house).unwrap();
+    assert_eq!(view.total_cost_usd(), None);
 
     // Older versions did not record the model: that of a custom agent stays unknown.
     let old = chat_on(Some("deepseek-chat"));
@@ -600,9 +621,66 @@ fn subagents_cost_what_the_model_they_ran_on_costs() {
     edit_subagent_logs(home.path(), |event| {
         event["event"].as_object_mut().unwrap().remove("metadata");
     });
+    support::forget_answering_models(home.path());
     let runtime = open_with(home.path(), &adapter);
     is_about(cost(&runtime, &old), 2.0 * other);
     assert_eq!(cost(&runtime, &chat), None);
+}
+
+#[test]
+fn turns_that_did_not_complete_count_once() {
+    let home = home();
+    let look = |id| tool_call(id, "workspace.list_dir", json!({ "path": "." }));
+    let adapter = ScriptedAdapter::new(vec![look("a"), refused()]);
+    let runtime = Arc::new(open_with(home.path(), &adapter));
+    let price =
+        |answers: f64| answers * estimate_usage_cost_usd(Some(PRICED), &AgentUsage::new(12, 6));
+    let expect = |id: &ConversationId, answers: u8, total: u8| {
+        let chat = used(&runtime, id).unwrap();
+        assert_eq!(
+            (chat.tokens, chat.incomplete),
+            (18 * u64::from(answers), false)
+        );
+        let view = runtime.conversation_trajectory(id).unwrap();
+        assert_eq!(view.total_tokens(), chat.tokens);
+        for cost in [chat.cost_usd, view.total_cost_usd()] {
+            let cost = cost.unwrap();
+            assert!((cost - price(answers.into())).abs() < 1e-9, "{cost}");
+        }
+        let total = 18 * u64::from(total);
+        assert_eq!(usage(&runtime, UsageRange::Today).tokens, total);
+        assert_eq!(counted_globally(&runtime), (total, total));
+    };
+
+    let failed = chat(&runtime, "failed").id;
+    runtime.run_conversation_prompt(&failed, "go").unwrap_err();
+    expect(&failed, 1, 1);
+
+    let mut replies = vec![write_call("b"), look("c"), refused()].into_iter();
+    adapter.set_script(move |_| replies.next().unwrap());
+    let resumed = chat(&runtime, "resumed").id;
+    runtime.run_conversation_prompt(&resumed, "go").unwrap();
+    approve(&runtime, &resumed).unwrap_err();
+    expect(&resumed, 2, 3);
+
+    let cancelled = chat(&runtime, "cancelled").id;
+    let (weak, id) = (Arc::downgrade(&runtime), cancelled.clone());
+    let mut first = Some(look("d"));
+    adapter.set_script(move |_| {
+        first.take().unwrap_or_else(|| {
+            weak.upgrade().unwrap().interrupt_conversation(&id).unwrap();
+            refused()
+        })
+    });
+    runtime
+        .run_conversation_prompt(&cancelled, "go")
+        .unwrap_err();
+    expect(&cancelled, 1, 4);
+
+    // A fork copies what was spent before it.
+    let fork = runtime.fork_conversation(&failed, None).unwrap().id;
+    assert_eq!(used(&runtime, &fork), None);
+    assert_eq!(counted_globally(&runtime), (72, 72));
 }
 
 #[test]
@@ -683,4 +761,137 @@ fn a_conversation_whose_question_cannot_be_read_still_waits() {
     };
     assert!(!text.is_empty());
     assert_eq!(found.title, "ab c");
+}
+
+#[test]
+fn the_home_card_prices_replaced_sessions_like_their_conversation() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "chat").id;
+    let model = Some("deepseek-chat");
+    runtime.set_conversation_model_override(&id, model).unwrap();
+    let card = || {
+        let stats = runtime.global_usage_stats().unwrap();
+        let models: Vec<_> = stats.models.into_iter().map(|it| it.model_id).collect();
+        (stats.total_tokens, stats.estimated_cost_usd, models)
+    };
+    let expect = |replies: u32| {
+        let (tokens, cost, models) = card();
+        assert_eq!(tokens, u64::from(replies) * 15);
+        assert_eq!(models, ["deepseek-chat"]);
+        let project = usage(&runtime, UsageRange::All).cost_usd.unwrap();
+        assert!((cost - project).abs() < 1e-9, "{cost} is not {project}");
+    };
+    for _ in 0..4 {
+        runtime.run_conversation_prompt(&id, "go").unwrap();
+    }
+    expect(4);
+    runtime.regenerate_last_reply(&id).unwrap();
+    expect(5);
+    // The summary is an answer as well.
+    assert!(runtime.compact_conversation_session(&id).unwrap().compacted);
+    expect(6);
+    let before = card();
+
+    // A fork without the model names the compacted session as well.
+    let fork = runtime.fork_conversation(&id, None).unwrap().id;
+    runtime
+        .set_conversation_model_override(&fork, None)
+        .unwrap();
+    assert_eq!(card(), before);
+
+    // Conversations that were compacted before replaced sessions were kept track of.
+    sql(
+        &runtime,
+        "DELETE FROM replaced_agent_sessions WHERE agent_session NOT IN (
+             SELECT agent_session FROM replaced_agent_sessions ORDER BY rowid LIMIT 1);",
+    );
+    assert_eq!(card(), before);
+}
+
+#[test]
+fn a_fork_whose_log_has_no_times_is_marked() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let runtime = open_with(home.path(), &adapter);
+    let source = chat(&runtime, "source").id;
+    runtime.run_conversation_prompt(&source, "go").unwrap();
+    let fork = runtime.fork_conversation(&source, None).unwrap().id;
+    assert_eq!(used(&runtime, &fork), None);
+    record(&runtime, &fork, 0, 5);
+
+    let used = used(&runtime, &fork).unwrap();
+    assert_eq!((used.tokens, used.incomplete), (0, true));
+}
+
+#[test]
+fn every_answer_keeps_the_price_of_the_model_that_gave_it() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let backup = ScriptedAdapter::with_script(|_| text("done"));
+    let other = "deepseek-chat";
+    let reopen = || {
+        let providers = vec![
+            adapter.config("scripted", PRICED),
+            backup.config("backup", other),
+        ];
+        let runtime = open(home.path(), providers);
+        runtime
+            .engine()
+            .set_provider_fallback("scripted", Some("backup"));
+        runtime
+    };
+    let runtime = reopen();
+    let price = |model, input, output| {
+        estimate_usage_cost_usd(Some(model), &AgentUsage::new(input, output))
+    };
+    let expect = |runtime: &LiliaHarnessRuntime, expected: f64| {
+        let project = usage(runtime, UsageRange::All).cost_usd.unwrap();
+        let card = runtime.global_usage_stats().unwrap().estimated_cost_usd;
+        for cost in [project, card] {
+            assert!((cost - expected).abs() < 1e-9, "{cost} is not {expected}");
+        }
+    };
+    let (reply, other_reply) = (price(PRICED, 10, 5), price(other, 10, 5));
+    let id = chat(&runtime, "chat").id;
+    for _ in 0..2 {
+        runtime.run_conversation_prompt(&id, "go").unwrap();
+    }
+
+    // The provider fails in the middle of a turn, then for a subagent.
+    let mut answers = vec![write_call("a"), refused_for_now()].into_iter();
+    adapter.set_script(move |_| answers.next().unwrap_or_else(refused_for_now));
+    runtime.run_conversation_prompt(&id, "go").unwrap();
+    approve(&runtime, &id).unwrap();
+    spawn(&runtime, &id, None);
+    let total = 2.0 * reply + price(PRICED, 12, 6) + 2.0 * other_reply;
+    expect(&runtime, total);
+    let view = runtime.conversation_trajectory(&id).unwrap();
+    assert!((view.total_cost_usd().unwrap() - total).abs() < 1e-9);
+
+    adapter.set_script(|_| text("done"));
+    runtime
+        .set_conversation_model_override(&id, Some("claude-opus-4-6"))
+        .unwrap();
+    expect(&runtime, total);
+    runtime.regenerate_last_reply(&id).unwrap();
+    // The reply and the summary.
+    let total = total + 2.0 * price("claude-opus-4-6", 10, 5);
+    assert!(runtime.compact_conversation_session(&id).unwrap().compacted);
+    let fork = runtime.fork_conversation(&id, None).unwrap().id;
+    runtime
+        .set_conversation_model_override(&fork, Some(other))
+        .unwrap();
+    expect(&runtime, total);
+    drop(runtime);
+
+    let runtime = reopen();
+    expect(&runtime, total);
+    let kept = chat(&runtime, "kept").id;
+    runtime.run_conversation_prompt(&kept, "go").unwrap();
+    runtime.delete_conversation(&id).unwrap();
+    runtime.delete_conversation(&fork).unwrap();
+    let card = runtime.global_usage_stats().unwrap().estimated_cost_usd;
+    assert!((card - total - reply).abs() < 1e-9, "{card}");
 }

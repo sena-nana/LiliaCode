@@ -24,14 +24,14 @@ use mutsuki_runtime_contracts::{
 };
 use serde_json::{Value, json};
 
+use crate::answered_by::{AnsweredBy, AnsweringModels};
 use crate::compact::{
     ContextBudgetPlan, estimate_messages_tokens, estimate_prompt_overhead_tokens,
     micro_compact_request_messages,
 };
 use crate::engine::{
     ConversationLiveStreamHub, ConversationModelSettingsRegistry, StepContextAnchor,
-    opencode_session_header_value, resolve_conversation_id_for_session,
-    resolve_limits_and_protocol_from_maps,
+    main_session_of, opencode_session_header_value, resolve_limits_and_protocol_from_maps,
 };
 use crate::pricing::{
     estimate_usage_cost_usd_for_protocol, input_tokens_exclude_cache_for_protocol,
@@ -45,6 +45,15 @@ const MAX_REQUEST_MEDIA: usize = 4;
 const MAX_PDF_TEXT_CHARS: usize = 60_000;
 const PDF_TEXT_CACHE_ENTRIES: usize = 8;
 const COST_LIMIT_ERROR_CODE: &str = "agent.budget.cost_limit_reached";
+const COST_UNKNOWN_ERROR_CODE: &str = "agent.budget.cost_unknown";
+
+/// Whether a limit of the user kept a request from being sent.
+pub(crate) fn is_cost_refusal(error: &crate::HarnessError) -> bool {
+    let error = error.to_string();
+    [COST_LIMIT_ERROR_CODE, COST_UNKNOWN_ERROR_CODE]
+        .iter()
+        .any(|code| error.contains(code))
+}
 
 /// By session, the refused calls of the run in progress.
 pub(crate) type PendingDenials = Arc<Mutex<HashMap<String, HashMap<String, Denial>>>>;
@@ -64,7 +73,8 @@ struct ProviderRoutes {
     fallbacks: BTreeMap<String, String>,
 }
 
-/// Accumulated spend per conversation, including subagents and failed-over requests.
+/// Accumulated spend per conversation, including subagents and failed-over requests. A conversation
+/// has no entry until the persisted total is loaded.
 #[derive(Default)]
 pub(crate) struct CostLedger {
     spent_usd: Mutex<HashMap<String, f64>>,
@@ -74,7 +84,8 @@ pub(crate) struct CostLedger {
 #[derive(Clone, Copy)]
 struct RunLimit {
     limit_usd: f64,
-    ceiling_usd: f64,
+    /// `None` if it was not known what was spent before.
+    ceiling_usd: Option<f64>,
 }
 
 /// Lifts the run limit it stands for when dropped.
@@ -92,27 +103,22 @@ impl Drop for RunLimitGuard {
 }
 
 impl CostLedger {
-    /// Loads the persisted total the first time a conversation is seen in this process.
-    pub(crate) fn seed(&self, conversation_id: &str, total_usd: impl FnOnce() -> f64) {
-        if self
-            .spent_usd
-            .lock()
-            .is_ok_and(|guard| guard.contains_key(conversation_id))
-        {
+    /// Loads the persisted total unless it is known. It stays unknown if `total_usd` is `None`, so
+    /// that the next run tries again.
+    pub(crate) fn seed(&self, conversation_id: &str, total_usd: impl FnOnce() -> Option<f64>) {
+        if self.spent(conversation_id).is_some() {
             return;
         }
-        let total = total_usd();
+        let Some(total) = total_usd() else {
+            return;
+        };
         if let Ok(mut guard) = self.spent_usd.lock() {
             guard.entry(conversation_id.to_owned()).or_insert(total);
         }
     }
 
-    pub(crate) fn spent(&self, conversation_id: &str) -> f64 {
-        self.spent_usd
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(conversation_id).copied())
-            .unwrap_or(0.0)
+    pub(crate) fn spent(&self, conversation_id: &str) -> Option<f64> {
+        self.spent_usd.lock().ok()?.get(conversation_id).copied()
     }
 
     /// Caps what `conversation_id` may spend from now on, until the guard drops.
@@ -121,7 +127,7 @@ impl CostLedger {
         conversation_id: &str,
         limit_usd: f64,
     ) -> RunLimitGuard {
-        let ceiling_usd = self.spent(conversation_id) + limit_usd;
+        let ceiling_usd = self.spent(conversation_id).map(|spent| spent + limit_usd);
         if let Ok(mut guard) = self.run_limits.lock() {
             guard.insert(
                 conversation_id.to_owned(),
@@ -137,14 +143,15 @@ impl CostLedger {
         }
     }
 
-    fn reached_run_limit(&self, conversation_id: &str) -> Option<f64> {
-        let limit = *self.run_limits.lock().ok()?.get(conversation_id)?;
-        (self.spent(conversation_id) >= limit.ceiling_usd).then_some(limit.limit_usd)
+    fn run_limit(&self, conversation_id: &str) -> Option<RunLimit> {
+        self.run_limits.lock().ok()?.get(conversation_id).copied()
     }
 
     fn add(&self, conversation_id: &str, usd: f64) {
-        if let Ok(mut guard) = self.spent_usd.lock() {
-            *guard.entry(conversation_id.to_owned()).or_insert(0.0) += usd;
+        if let Ok(mut guard) = self.spent_usd.lock()
+            && let Some(spent) = guard.get_mut(conversation_id)
+        {
+            *spent += usd;
         }
     }
 }
@@ -368,6 +375,7 @@ pub(crate) struct AdapterMiddlewareContext {
     pub(crate) subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
     pub(crate) stream_hub: Arc<ConversationLiveStreamHub>,
     pub(crate) cost_ledger: Arc<CostLedger>,
+    pub(crate) answering_models: Arc<AnsweringModels>,
     pub(crate) tool_media: Arc<ToolMediaSources>,
     routes: Arc<RwLock<ProviderRoutes>>,
 }
@@ -397,6 +405,7 @@ impl AdapterMiddlewareContext {
             subagent_parent_sessions,
             stream_hub,
             cost_ledger: Arc::default(),
+            answering_models: Arc::default(),
             tool_media: Arc::new(tool_media),
             routes: Arc::default(),
         }
@@ -461,31 +470,49 @@ impl AdapterMiddlewareContext {
     }
 
     fn conversation_for_session(&self, session_id: Option<&str>) -> Option<String> {
-        resolve_conversation_id_for_session(
-            self.product_store.as_deref(),
-            self.subagent_parent_sessions.as_ref(),
-            session_id?,
-        )
-        .map(|id| id.as_str().to_owned())
+        let store = self.product_store.as_deref()?;
+        let session = main_session_of(self.subagent_parent_sessions.as_ref(), session_id?);
+        // A subagent goes on when the session it was started in is compacted or replaced.
+        store
+            .find_conversation_by_session(&session)
+            .ok()
+            .flatten()
+            .or_else(|| store.find_conversation_by_replaced_session(&session).ok()?)
+            .map(|id| id.as_str().to_owned())
     }
 
     fn check_cost_limit(&self, conversation_id: Option<&str>) -> Result<(), ProtocolError> {
         let Some(conversation_id) = conversation_id else {
             return Ok(());
         };
-        let message = if let Some(limit) = self.cost_ledger.reached_run_limit(conversation_id) {
-            format!("已达到本次运行的费用上限 ${limit:.2}")
-        } else if let Some(limit) = self
-            .conversation_overrides
-            .cost_limit_usd(conversation_id)
-            .filter(|limit| self.cost_ledger.spent(conversation_id) >= *limit)
+        let run = self.cost_ledger.run_limit(conversation_id);
+        let total = self.conversation_overrides.cost_limit_usd(conversation_id);
+        if run.is_none() && total.is_none() {
+            return Ok(());
+        }
+        let spent = self.cost_ledger.spent(conversation_id);
+        let is_unknown = spent.is_none() || run.is_some_and(|run| run.ceiling_usd.is_none());
+        let is_reached = |limit: &f64| spent.is_some_and(|spent| spent >= *limit);
+        let (code, message) = if is_unknown {
+            let message = "无法读取本会话已用的费用，为避免超出费用上限，没有继续运行。取消费用上限后可以继续。";
+            (COST_UNKNOWN_ERROR_CODE, message.to_owned())
+        } else if let Some(run) = run.filter(|run| run.ceiling_usd.as_ref().is_some_and(is_reached))
         {
-            format!("已达到本会话的费用上限 ${limit:.2}")
+            let limit = run.limit_usd;
+            (
+                COST_LIMIT_ERROR_CODE,
+                format!("已达到本次运行的费用上限 ${limit:.2}"),
+            )
+        } else if let Some(limit) = total.filter(is_reached) {
+            (
+                COST_LIMIT_ERROR_CODE,
+                format!("已达到本会话的费用上限 ${limit:.2}"),
+            )
         } else {
             return Ok(());
         };
         Err(ProtocolError {
-            code: COST_LIMIT_ERROR_CODE.into(),
+            code: code.into(),
             class: ProtocolErrorClass::NonRetryable,
             message,
             retry_after_ms: None,
@@ -555,6 +582,12 @@ impl AdapterMiddlewareContext {
         let tracked = tracked_session(&request);
         let message_count = request.request.messages.len();
         let model = request.request.model.clone();
+        // Only a session has a log that can tell it.
+        let logged_turn = request
+            .request
+            .turn_id
+            .clone()
+            .filter(|_| request.request.session_id.is_some());
         self.tool_media.attach(
             request.request.session_id.as_deref(),
             model_accepts_images(&model),
@@ -600,6 +633,14 @@ impl AdapterMiddlewareContext {
                     message_count,
                     &out.usage,
                 );
+            }
+            if let Some(turn_id) = logged_turn {
+                let by = AnsweredBy {
+                    model: model.clone(),
+                    provider: Some(provider_id),
+                    protocol: protocol.clone(),
+                };
+                self.answering_models.add(&turn_id, by, &out.usage);
             }
             if let Some(conversation_id) = conversation_id {
                 let cost = estimate_usage_cost_usd_for_protocol(

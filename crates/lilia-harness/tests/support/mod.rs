@@ -169,3 +169,28 @@ pub fn writer(home: impl AsRef<std::path::Path>) -> HomeWriter {
     )
     .expect("acquire home writer")
 }
+
+/// Makes the stored logs look like those of versions that did not record which model answered. No
+/// runtime may be open.
+pub fn forget_answering_models(home: &std::path::Path) {
+    let db = rusqlite::Connection::open(home.join("agent/sessions.sqlite3")).unwrap();
+    let sessions: Vec<(String, String)> = db
+        .prepare("SELECT session_id, payload_json FROM agent_sessions")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for (id, payload) in sessions {
+        let mut session: Value = serde_json::from_str(&payload).unwrap();
+        for envelope in session["events"].as_array_mut().unwrap() {
+            let meta = envelope["meta"].as_object_mut().unwrap();
+            meta.remove("runner_id");
+        }
+        db.execute(
+            "UPDATE agent_sessions SET payload_json = ?2 WHERE session_id = ?1",
+            [id, session.to_string()],
+        )
+        .unwrap();
+    }
+}

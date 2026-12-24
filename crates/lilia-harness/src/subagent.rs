@@ -38,6 +38,7 @@ use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
 use crate::HarnessError;
+use crate::answered_by::{AnsweredBy, AnsweringModels};
 use crate::context_cache::LiliaContextPrefixOrder;
 use crate::conversation_bridge::now_unix_ms;
 use crate::engine::{
@@ -683,13 +684,11 @@ fn session_title(role: &str) -> String {
     format!("Subagent ({role})")
 }
 
-/// Which model a subagent ran on, by its log.
+/// Which model a subagent was started with, by its log. Applies where the log does not say what
+/// answered.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SubagentModel {
-    Recorded {
-        model: String,
-        provider: Option<String>,
-    },
+    Recorded(AnsweredBy),
     /// The one of its conversation.
     Inherited,
     /// An older version ran it for a custom agent, which can name a model of its own.
@@ -705,10 +704,11 @@ impl SubagentModel {
             };
             let recorded = metadata.as_ref()?.get(SUBAGENT_MODEL_META)?;
             let text = |key| recorded.get(key)?.as_str().map(str::to_owned);
-            Some(Self::Recorded {
+            Some(Self::Recorded(AnsweredBy {
                 model: text("model")?,
                 provider: text("provider"),
-            })
+                protocol: None,
+            }))
         });
         recorded.unwrap_or_else(|| {
             let has_own_model = |role: &str| {
@@ -838,6 +838,7 @@ pub struct SubagentManager {
     next_seq: AtomicU64,
     entries: Mutex<BTreeMap<String, ActiveSubagentEntry>>,
     parent_statuses: Mutex<ParentStatuses>,
+    answering_models: Arc<AnsweringModels>,
     preserved_worktrees: Mutex<BTreeMap<String, PreservedSubagentWorktree>>,
     parent_sessions: Arc<RwLock<HashMap<String, String>>>,
     tool_hook: Option<Arc<dyn SubagentToolHook>>,
@@ -985,6 +986,7 @@ impl SubagentManager {
             next_seq: AtomicU64::new(0),
             entries: Mutex::new(BTreeMap::new()),
             parent_statuses: Mutex::default(),
+            answering_models: Arc::default(),
             preserved_worktrees: Mutex::new(BTreeMap::new()),
             parent_sessions: Arc::new(RwLock::new(HashMap::new())),
             tool_hook: None,
@@ -1073,6 +1075,11 @@ impl SubagentManager {
 
     pub fn with_permission_modes(mut self, permission_modes: Arc<PermissionModeRegistry>) -> Self {
         self.permission_modes = Some(permission_modes);
+        self
+    }
+
+    pub(crate) fn with_answering_models(mut self, models: Arc<AnsweringModels>) -> Self {
+        self.answering_models = models;
         self
     }
 
@@ -3004,7 +3011,7 @@ impl SubagentManager {
             total_cost = total_cost.saturating_add(generated.cost_microunits);
 
             child_seq += 1;
-            persisted_events.push(AgentEventEnvelope {
+            let mut used = AgentEventEnvelope {
                 session_id: child_session_id.to_owned(),
                 sequence: child_seq,
                 meta: event_meta(format!("{turn_id}:{child_seq}"), now_unix_ms())
@@ -3013,7 +3020,9 @@ impl SubagentManager {
                     turn_id: turn_id.clone(),
                     usage: generated.usage.clone(),
                 },
-            });
+            };
+            self.answering_models.record_in(&mut used);
+            persisted_events.push(used);
 
             messages.push(generated.message.clone());
             persisted_messages.push(generated.message.clone());

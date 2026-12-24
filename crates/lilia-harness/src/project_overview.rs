@@ -12,6 +12,7 @@ use lilia_product::{
 use lilia_storage::SqliteProductStore;
 use mutsuki_agent_contracts::AgentUsage;
 
+use crate::answered_by::PricedModel;
 use crate::conversation_bridge::now_unix_ms;
 use crate::engine::LiliaAgentEngine;
 use crate::runtime::LiliaHarnessRuntime;
@@ -130,100 +131,151 @@ impl ProjectUsageReader {
         may_be_in_range: bool,
         is_in_range: impl Fn(i64) -> bool,
     ) -> ConversationUsage {
-        // A fork copies the log of its source, which is older than the fork.
-        let is_copy = |at_ms: i64| match at_ms {
-            0 => conversation.forked_from.is_some(),
-            at_ms => at_ms < conversation.created_at,
-        };
-        let overrides = self.engine.conversation_overrides();
-        let own_model = overrides.model_override(conversation.id.as_str());
-        let own_provider = overrides.provider_override(conversation.id.as_str());
-        let is_running =
-            self.engine.run_states().state(&conversation.id) == ConversationRunState::Running;
-
-        let mut incomplete = false;
-        let mut by_model: HashMap<(Option<String>, Option<String>), AgentUsage> = HashMap::new();
-        let mut counted = HashSet::new();
-        let mut visited = HashSet::new();
-        // Each with the model of its parent and its protocol if it is a subagent.
-        type Model = (Option<String>, Option<String>);
-        let mut open: Vec<(String, Option<Model>)> = sessions
-            .into_iter()
-            .map(|session| (session, None))
-            .collect();
-        while let Some((session_id, parent)) = open.pop() {
-            if !visited.insert(session_id.clone()) {
-                continue;
-            }
-            let digest = match self.engine.persistence().digest(&session_id) {
-                Ok(Some(digest)) => digest,
-                // A session is stored with its first event.
-                Ok(None) => continue,
-                Err(_) => {
-                    incomplete |= may_be_in_range;
-                    continue;
-                }
-            };
-            let (model, protocol) = match &parent {
-                // The profiles name a model even if none is set up.
-                _ if !self.engine.has_registered_provider() => (None, None),
-                None => self.engine.priced_model(
-                    &digest.profile_id,
-                    own_model.clone(),
-                    own_provider.clone(),
-                ),
-                Some(parent) => self
-                    .engine
-                    .priced_subagent_model(&digest.subagent_model, parent.clone()),
-            };
-            let copies = digest.compacted_from.iter().cloned();
-            open.extend(copies.map(|session| (session, parent.clone())));
-            // One that was started before the fork belongs to the source, however long it runs.
-            let subagents = digest.subagent_sessions.iter();
-            open.extend(
-                subagents
-                    .filter(|(_, started_at)| !is_copy(*started_at))
-                    .map(|(session, _)| (session.clone(), Some((model.clone(), protocol.clone())))),
-            );
-
-            // What a subagent did is never a copy.
-            let is_own = |at_ms| parent.is_some() || !is_copy(at_ms);
-            for entry in digest.usage.iter().filter(|entry| is_own(entry.at_ms)) {
-                if !counted.insert((entry.turn_id.clone(), entry.event_id.clone(), entry.at_ms)) {
-                    continue;
-                }
-                if is_in_range(entry.at_ms) {
-                    let sum = by_model
-                        .entry((protocol.clone(), model.clone()))
-                        .or_default();
-                    add_usage(sum, &entry.usage);
-                } else {
-                    incomplete |= entry.at_ms == 0 && may_be_in_range;
-                }
-            }
-            incomplete |= digest.unreported.iter().any(|(turn_id, at_ms)| {
-                let is_going_on = is_running && digest.open_turn.as_ref() == Some(turn_id);
-                is_own(*at_ms)
-                    && !is_going_on
-                    && (is_in_range(*at_ms) || *at_ms == 0 && may_be_in_range)
-            });
-        }
+        let used = usage_by_model(
+            &self.engine,
+            conversation,
+            sessions,
+            may_be_in_range,
+            is_in_range,
+        );
+        let costs = used.by_model.iter().map(|((model, protocol), usage)| {
+            usage_cost_usd(protocol.as_deref(), model.as_deref(), usage)
+        });
         ConversationUsage {
             conversation_id: conversation.id.clone(),
             title: visible_line(&conversation.title),
-            tokens: by_model.values().map(usage_tokens).sum(),
-            cost_usd: (!by_model.is_empty())
-                .then(|| {
-                    by_model
-                        .iter()
-                        .map(|((protocol, model), usage)| {
-                            usage_cost_usd(protocol.as_deref(), model.as_deref(), usage)
-                        })
-                        .sum()
-                })
-                .flatten(),
-            incomplete,
+            tokens: used.by_model.values().map(usage_tokens).sum(),
+            cost_usd: (!used.by_model.is_empty()).then(|| costs.sum()).flatten(),
+            incomplete: used.incomplete,
         }
+    }
+}
+
+/// What is known of the cost of a conversation until now. What a fork copied cost nothing. Fails if
+/// a part cannot be read.
+pub(crate) fn spent_usd(
+    engine: &LiliaAgentEngine,
+    conversation_id: &ConversationId,
+) -> Result<f64, HarnessError> {
+    let Some(store) = engine.product_store() else {
+        return Ok(0.0);
+    };
+    let conversation = store.get_conversation(conversation_id)?;
+    let sessions = store
+        .sessions_in_project(&conversation.project_id)?
+        .into_iter()
+        .filter(|(owner, _)| owner == conversation_id.as_str())
+        .map(|(_, session)| session)
+        .collect();
+    let used = usage_by_model(engine, &conversation, sessions, true, |_| true);
+    if let Some(error) = used.unreadable {
+        return Err(error);
+    }
+    let costs = used
+        .by_model
+        .iter()
+        .filter_map(|((model, protocol), usage)| {
+            usage_cost_usd(protocol.as_deref(), model.as_deref(), usage)
+        });
+    Ok(costs.sum())
+}
+
+struct UsageByModel {
+    by_model: HashMap<PricedModel, AgentUsage>,
+    incomplete: bool,
+    /// Why a session is missing, if one is.
+    unreadable: Option<HarnessError>,
+}
+
+fn usage_by_model(
+    engine: &LiliaAgentEngine,
+    conversation: &ProductConversation,
+    sessions: Vec<String>,
+    may_be_in_range: bool,
+    is_in_range: impl Fn(i64) -> bool,
+) -> UsageByModel {
+    // A fork copies the log of its source, which is older than the fork.
+    let is_copy = |at_ms: i64| match at_ms {
+        0 => conversation.forked_from.is_some(),
+        at_ms => at_ms < conversation.created_at,
+    };
+    let overrides = engine.conversation_overrides();
+    let own_model = overrides.model_override(conversation.id.as_str());
+    let own_provider = overrides.provider_override(conversation.id.as_str());
+    let is_running = engine.run_states().state(&conversation.id) == ConversationRunState::Running;
+
+    let (mut incomplete, mut unreadable) = (false, None);
+    let mut by_model: HashMap<PricedModel, AgentUsage> = HashMap::new();
+    let mut counted = HashSet::new();
+    let mut visited = HashSet::new();
+    // Each with the model of its parent and its protocol if it is a subagent.
+    let mut open: Vec<(String, Option<PricedModel>)> = sessions
+        .into_iter()
+        .map(|session| (session, None))
+        .collect();
+    while let Some((session_id, parent)) = open.pop() {
+        if !visited.insert(session_id.clone()) {
+            continue;
+        }
+        let digest = match engine.persistence().digest(&session_id) {
+            Ok(Some(digest)) => digest,
+            // A session is stored with its first event.
+            Ok(None) => continue,
+            Err(error) => {
+                incomplete |= may_be_in_range;
+                unreadable = Some(error);
+                continue;
+            }
+        };
+        // The price of what the log does not say more about.
+        let model = match &parent {
+            // The profiles name a model even if none is set up.
+            _ if !engine.has_registered_provider() => (None, None),
+            None => {
+                engine.priced_model(&digest.profile_id, own_model.clone(), own_provider.clone())
+            }
+            Some(parent) => engine.priced_subagent_model(&digest.subagent_model, parent.clone()),
+        };
+        let copies = digest.compacted_from.iter().cloned();
+        open.extend(copies.map(|session| (session, parent.clone())));
+        // One that was started before the fork belongs to the source, however long it runs.
+        let subagents = digest.subagent_sessions.iter();
+        open.extend(
+            subagents
+                .filter(|(_, started_at)| !is_copy(*started_at))
+                .map(|(session, _)| (session.clone(), Some(model.clone()))),
+        );
+
+        // What a fork did itself cannot be told from what it copied if it has no time.
+        if parent.is_none() && conversation.forked_from.is_some() {
+            incomplete |= may_be_in_range && digest.usage.iter().any(|entry| entry.at_ms == 0);
+        }
+        // What a subagent did is never a copy.
+        let is_own = |at_ms| parent.is_some() || !is_copy(at_ms);
+        for entry in digest.usage.iter().filter(|entry| is_own(entry.at_ms)) {
+            if !counted.insert((entry.turn_id.clone(), entry.event_id.clone(), entry.at_ms)) {
+                continue;
+            }
+            if is_in_range(entry.at_ms) {
+                for (answered_by, usage) in &entry.usage {
+                    let model = engine.answering_model(answered_by.as_ref(), &model);
+                    add_usage(by_model.entry(model).or_default(), usage);
+                }
+            } else {
+                incomplete |= entry.at_ms == 0 && may_be_in_range;
+            }
+        }
+        incomplete |= digest.unreported.iter().any(|(turn_id, at_ms)| {
+            let is_going_on = is_running && digest.open_turn.as_ref() == Some(turn_id);
+            is_own(*at_ms)
+                && !is_going_on
+                && (is_in_range(*at_ms) || *at_ms == 0 && may_be_in_range)
+        });
+    }
+    UsageByModel {
+        by_model,
+        incomplete,
+        unreadable,
     }
 }
 

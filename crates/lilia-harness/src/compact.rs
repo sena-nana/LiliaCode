@@ -644,6 +644,18 @@ pub(crate) fn build_compaction_summary_message(
     }
 }
 
+/// The sessions whose earlier turns were summarized in a log.
+pub(crate) fn compacted_from(events: &[AgentEventEnvelope]) -> impl Iterator<Item = &str> {
+    events.iter().filter_map(|envelope| match &envelope.event {
+        AgentEvent::ContextInjected { provenance, .. }
+            if provenance.provider_id == COMPACTION_PROVIDER_ID =>
+        {
+            Some(provenance.source_id.as_str())
+        }
+        _ => None,
+    })
+}
+
 pub(crate) fn build_compacted_events(
     target_session_id: &str,
     source_session_id: &str,

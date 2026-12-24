@@ -2908,7 +2908,7 @@ pub(in crate::app) fn apply_conversation_telemetry_to_store(
     }
 }
 
-pub(in crate::app) fn telemetry_conversation_metrics(
+pub(crate) fn telemetry_conversation_metrics(
     view: Option<&LiliaTrajectoryView>,
 ) -> (u64, u64, Option<u16>, String) {
     let Some(view) = view else {
@@ -2934,7 +2934,7 @@ pub(in crate::app) fn telemetry_conversation_metrics(
     let cost_label = match view.total_cost_usd() {
         Some(cost) if cost.is_finite() && cost > 0.0 && cost < 0.01 => format!("${cost:.3}"),
         Some(cost) if cost.is_finite() => format!("${cost:.2}"),
-        _ => String::from("$0.00"),
+        _ => String::from("没有价格"),
     };
     (used_tokens, context_window, percent, cost_label)
 }

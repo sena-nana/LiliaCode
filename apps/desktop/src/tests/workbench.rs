@@ -1955,6 +1955,21 @@ fn performance_fixture_v2_seeds_and_loads_persisted_events() {
 }
 
 #[test]
+fn a_conversation_without_a_known_price_does_not_look_free() {
+    use crate::app::workbench::telemetry_conversation_metrics;
+
+    let mut view = LiliaTrajectoryView::empty("sess-1");
+    let shown = |view: &LiliaTrajectoryView| {
+        let settings = crate::store::settings::TelemetrySnapshot::from_view(Some(view));
+        let (.., status_bar) = telemetry_conversation_metrics(Some(view));
+        (status_bar, settings.estimated_cost_label)
+    };
+    assert_eq!(shown(&view), ("没有价格".to_owned(), "--".to_owned()));
+    view.estimated_cost_usd = Some(0.5);
+    assert_eq!(shown(&view), ("$0.50".to_owned(), "$0.50".to_owned()));
+}
+
+#[test]
 fn timeline_projection_classifies_folds_and_toggles_expansion() {
     use std::collections::HashSet;
 

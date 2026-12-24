@@ -18,14 +18,16 @@ use mutsuki_agent_contracts::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::answered_by::{AnsweredBy, PricedModel, by_answering_model};
 use crate::checkpoint::{
     WorkspaceCheckpointStore, render_unified_diff, sha256_hex, write_file_atomic,
 };
 use crate::conversation_changes::read_current;
 use crate::engine::LiliaAgentEngine;
-use crate::pricing::{estimate_usage_cost_usd_for_protocol, lookup_model_spec};
-use crate::subagent::project_subagent_tree;
+use crate::session_digest::UsageIncreases;
+use crate::subagent::{SubagentModel, project_subagent_tree};
 use crate::todo::TodoStatus;
+use crate::usage_stats::usage_cost_usd;
 use crate::{HarnessError, LiliaHarnessRuntime};
 
 const RECORD_FILE_NAME: &str = "summary.json";
@@ -492,11 +494,8 @@ impl LiliaAgentEngine {
         let protocol = provider
             .as_deref()
             .and_then(|provider| self.protocol_for_provider(provider));
-        let mut cost = priced(
-            protocol.as_deref(),
-            model.as_deref(),
-            usage_by_turn(&events).get(turn_id)?,
-        )?;
+        let model = (model, protocol);
+        let mut cost = self.cost_of(usage_by_turn(&events).get(turn_id)?, &model)?;
 
         let (own, other): (Vec<_>, Vec<_>) = events
             .into_iter()
@@ -528,35 +527,37 @@ impl LiliaAgentEngine {
             if usage.is_empty() || !complete {
                 return None;
             }
-            let child_model = self
-                .effective_model_for_profile(&child.profile_id)
-                .or_else(|| model.clone());
-            let child_protocol = self
-                .effective_protocol_for_profile(&child.profile_id)
-                .or_else(|| protocol.clone());
+            let child_model = self.priced_subagent_model(&SubagentModel::of(&child), model.clone());
             for usage in usage.values() {
-                cost += priced(child_protocol.as_deref(), child_model.as_deref(), usage)?;
+                cost += self.cost_of(usage, &child_model)?;
             }
         }
         Some(cost)
     }
+
+    fn cost_of(&self, usage: &[AnsweredUsage], otherwise: &PricedModel) -> Option<f64> {
+        let shares = usage.iter().map(|(answered_by, usage)| {
+            let (model, protocol) = self.answering_model(answered_by.as_ref(), otherwise);
+            usage_cost_usd(protocol.as_deref(), model.as_deref(), usage)
+        });
+        shares.sum::<Option<f64>>().filter(|cost| *cost > 0.0)
+    }
 }
 
-/// A resumed turn reports its usage again including the earlier part, so the last report counts.
-fn usage_by_turn(events: &[AgentEventEnvelope]) -> BTreeMap<&str, &AgentUsage> {
-    events
-        .iter()
-        .filter_map(|envelope| match &envelope.event {
-            AgentEvent::Usage { turn_id, usage } => Some((turn_id.as_str(), usage)),
-            _ => None,
-        })
-        .collect()
-}
+type AnsweredUsage = (Option<AnsweredBy>, AgentUsage);
 
-fn priced(protocol: Option<&str>, model: Option<&str>, usage: &AgentUsage) -> Option<f64> {
-    lookup_model_spec(model?)?;
-    let cost = estimate_usage_cost_usd_for_protocol(protocol, model, usage);
-    (cost > 0.0).then_some(cost)
+fn usage_by_turn(events: &[AgentEventEnvelope]) -> BTreeMap<&str, Vec<AnsweredUsage>> {
+    let mut increases = UsageIncreases::default();
+    let mut usage: BTreeMap<&str, Vec<AnsweredUsage>> = BTreeMap::new();
+    for envelope in events {
+        if let AgentEvent::Usage { turn_id, .. } = &envelope.event
+            && let Some(increase) = increases.next(envelope)
+        {
+            let shares = by_answering_model(envelope, increase);
+            usage.entry(turn_id).or_default().extend(shares);
+        }
+    }
+    usage
 }
 
 impl LiliaHarnessRuntime {
