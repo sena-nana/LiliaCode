@@ -14,7 +14,7 @@ use nana_ui_platform::WindowId;
 
 use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::composer::skill_rows_from_descriptors;
-use crate::messages::{SettingsMsg, reply};
+use crate::messages::SettingsMsg;
 use crate::store::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, HookRuleExtra, HookRuleRow,
     McpElicitationFieldRow, McpElicitationRow, McpServerExtra, McpServerRow, SettingsEditor,
@@ -104,7 +104,7 @@ impl LiliaDesktopApp {
                         error: Some(err.to_string()),
                     },
                 };
-                reply(&dispatch_ctx, msg.into());
+                dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
@@ -161,7 +161,7 @@ impl LiliaDesktopApp {
                         error: Some(err.to_string()),
                     },
                 };
-                reply(&dispatch_ctx, msg.into());
+                dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
@@ -216,7 +216,7 @@ impl LiliaDesktopApp {
                         error: Some(err.to_string()),
                     },
                 };
-                reply(&dispatch_ctx, msg.into());
+                dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
@@ -280,7 +280,7 @@ impl LiliaDesktopApp {
                         error: Some(err),
                     },
                 };
-                reply(&dispatch_ctx, msg.into());
+                dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
@@ -340,7 +340,7 @@ impl LiliaDesktopApp {
                         error: Some(err),
                     },
                 };
-                reply(&dispatch_ctx, msg.into());
+                dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
@@ -396,7 +396,7 @@ impl LiliaDesktopApp {
                         error: Some(err),
                     },
                 };
-                reply(&dispatch_ctx, msg.into());
+                dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
@@ -689,8 +689,7 @@ impl LiliaDesktopApp {
                     });
                 if let Err(err) = check_seen(&trimmed_name_owned, existing.as_ref(), seen.as_ref())
                 {
-                    reply(
-                        &dispatch_ctx,
+                    dispatch_ctx.dispatch(
                         SettingsMsg::McpRowsLoaded {
                             rows: collect_mcp_server_rows(&guard, &workspace),
                             toast: Some(("error", err.to_string())),
@@ -734,8 +733,7 @@ impl LiliaDesktopApp {
                 let (extras, elicitations) =
                     collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                reply(
-                    &dispatch_ctx,
+                dispatch_ctx.dispatch(
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
@@ -757,7 +755,7 @@ impl LiliaDesktopApp {
                         clear_draft: false,
                     },
                 };
-                reply(&dispatch_ctx, msg.into());
+                dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
@@ -976,8 +974,7 @@ impl LiliaDesktopApp {
                 let (extras, elicitations) =
                     collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                reply(
-                    &dispatch_ctx,
+                dispatch_ctx.dispatch(
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
@@ -1003,7 +1000,7 @@ impl LiliaDesktopApp {
                         clear_draft: false,
                     },
                 };
-                reply(&dispatch_ctx, msg.into());
+                dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
@@ -1058,8 +1055,7 @@ impl LiliaDesktopApp {
                 let (extras, elicitations) =
                     collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                reply(
-                    &dispatch_ctx,
+                dispatch_ctx.dispatch(
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
@@ -1078,7 +1074,7 @@ impl LiliaDesktopApp {
                         clear_draft: false,
                     },
                 };
-                reply(&dispatch_ctx, msg.into());
+                dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
@@ -1441,7 +1437,7 @@ impl LiliaDesktopApp {
                         error: Some(err.to_string()),
                     },
                 };
-                reply(&dispatch_ctx, msg.into());
+                dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
@@ -1936,8 +1932,7 @@ impl LiliaDesktopApp {
                 let (extras, elicitations) =
                     collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                reply(
-                    &dispatch_ctx,
+                dispatch_ctx.dispatch(
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
@@ -1952,8 +1947,7 @@ impl LiliaDesktopApp {
                     Ok(_) => Some(("success", format!("已完成 `{name_trimmed}` OAuth 授权登录"))),
                     Err(err) => Some(("error", format!("OAuth 授权失败：{err}"))),
                 };
-                reply(
-                    &dispatch_ctx,
+                dispatch_ctx.dispatch(
                     SettingsMsg::McpRowsLoaded {
                         rows,
                         toast,
@@ -2034,8 +2028,7 @@ impl LiliaDesktopApp {
                 let (extras, elicitations) =
                     collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                reply(
-                    &dispatch_ctx,
+                dispatch_ctx.dispatch(
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
@@ -2061,8 +2054,7 @@ impl LiliaDesktopApp {
                         format!("连接 MCP 服务 `{name_trimmed}` 失败：{err}"),
                     )),
                 };
-                reply(
-                    &dispatch_ctx,
+                dispatch_ctx.dispatch(
                     SettingsMsg::McpRowsLoaded {
                         rows,
                         toast,
@@ -2266,7 +2258,7 @@ impl LiliaDesktopApp {
                         error: Some(err.to_string()),
                     },
                 };
-                reply(&dispatch_ctx, msg.into());
+                dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
@@ -2441,8 +2433,7 @@ impl LiliaDesktopApp {
                 let (extras, elicitations) =
                     collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                reply(
-                    &dispatch_ctx,
+                dispatch_ctx.dispatch(
                     SettingsMsg::McpElicitationResponded {
                         key: key_owned,
                         server_name: server_owned,

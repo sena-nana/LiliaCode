@@ -106,7 +106,7 @@ impl LiliaDesktopApp {
         let active_project = store.shell().active_project_id().get_untracked();
         let active_conversation = store.shell().active_conversation_id().get_untracked();
         self.sync_store_from_harness(
-            store,
+            window_id,
             (!active_project.is_empty()).then_some(active_project.as_str()),
             (!active_conversation.is_empty()).then_some(active_conversation.as_str()),
             None,
@@ -147,7 +147,7 @@ impl LiliaDesktopApp {
             lilia_harness::DEFAULT_WORKSPACE_PROJECT_ID
         };
         self.sync_store_from_harness(
-            store,
+            window_id,
             Some(preferred_project),
             (!active_conversation.is_empty()).then_some(active_conversation.as_str()),
             Some(format!("已删除项目 `{project_id}`")),
@@ -239,7 +239,7 @@ impl LiliaDesktopApp {
             && !active_conversation.is_empty())
         .then_some(active_conversation.as_str());
         self.sync_store_from_harness(
-            store,
+            window_id,
             (!active_project.is_empty()).then_some(active_project.as_str()),
             preferred_conversation,
             Some(format!("已删除会话 `{conversation_id}`")),
@@ -261,7 +261,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if store.shell().active_tab().get_untracked() == WorkbenchTab::Tasks {
+        if store.shell().active_tab().get_untracked().is_full_page() {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
         let current_conversation = store.shell().active_conversation_id().get_untracked();
@@ -287,7 +287,7 @@ impl LiliaDesktopApp {
             Some(current_conversation.as_str()),
         );
         self.sync_store_from_harness(
-            store,
+            window_id,
             Some(project_id),
             next_conversation.as_deref(),
             Some(String::from("已切换项目")),
@@ -340,7 +340,7 @@ impl LiliaDesktopApp {
             .find(|conversation| conversation.id.as_str() == conversation_id)
             .map(|conversation| conversation.project_id.as_str().to_owned());
         self.sync_store_from_harness(
-            store,
+            window_id,
             project_id.as_deref(),
             Some(conversation_id),
             Some(String::from("已切换会话")),
@@ -445,7 +445,7 @@ impl LiliaDesktopApp {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
         self.sync_store_from_harness(
-            store,
+            window_id,
             Some(&project_id),
             next_conversation.as_deref(),
             Some(String::from("已打开项目")),
@@ -640,13 +640,12 @@ impl LiliaDesktopApp {
         let gen_before = gen_ids.len();
         gen_ids.retain(|id| !to_archive.iter().any(|archived_id| archived_id == id));
         if gen_ids.len() != gen_before {
-            let remaining = gen_ids.len();
             store
                 .conversation()
                 .live()
                 .generating_conversation_ids()
                 .set(gen_ids);
-            self.sync_tray_running_count(remaining);
+            self.sync_tray_running_count();
         }
         let mut streams = store.conversation().live().live_streams().get_untracked();
         let streams_before = streams.len();
@@ -1010,7 +1009,7 @@ impl LiliaDesktopApp {
             (!cur.is_empty()).then_some(cur)
         };
         self.sync_store_from_harness(
-            store,
+            window_id,
             next_pref_proj.as_deref(),
             (!active_conversation.is_empty()).then_some(active_conversation.as_str()),
             None,
@@ -1204,7 +1203,7 @@ impl LiliaDesktopApp {
             format!("子代理 `{subagent_id}` 当前未在运行")
         };
         self.sync_store_from_harness(
-            store,
+            window_id,
             (!current_project.is_empty()).then_some(current_project.as_str()),
             Some(&current_conversation),
             Some(msg.clone()),
@@ -1591,7 +1590,7 @@ impl LiliaDesktopApp {
         let active_project = store.shell().active_project_id().get_untracked();
         let active_conversation = store.shell().active_conversation_id().get_untracked();
         self.sync_store_from_harness(
-            store,
+            window_id,
             (!active_project.is_empty()).then_some(active_project.as_str()),
             (!active_conversation.is_empty()).then_some(active_conversation.as_str()),
             None,
@@ -1724,7 +1723,7 @@ impl LiliaDesktopApp {
                 None,
             );
             self.sync_store_from_harness(
-                store,
+                window_id,
                 Some(project_id),
                 next_conversation.as_deref(),
                 None,
@@ -1799,7 +1798,7 @@ impl LiliaDesktopApp {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
         self.sync_store_from_harness(
-            store,
+            window_id,
             Some(parsed_pid.as_str()),
             Some(parsed_conversation.as_str()),
             None,

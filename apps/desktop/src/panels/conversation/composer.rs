@@ -31,7 +31,7 @@ use crate::store::{
 use crate::target_ids::{self, bind_target};
 use crate::timeline::line_range_label;
 
-use super::{is_active_conversation_generating, is_active_stream_visible};
+use super::{is_active_conversation_running, is_active_stream_visible};
 
 pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     dynamic(
@@ -289,7 +289,7 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     ));
 
     let action_button = dynamic(
-        move || is_active_conversation_generating(store),
+        move || is_active_conversation_running(store),
         move |generating| {
             if *generating {
                 bind_target(

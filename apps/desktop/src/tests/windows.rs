@@ -1,0 +1,1020 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use lilia_contracts::{ConversationId, ProductConversation};
+use lilia_harness::{
+    ConversationRunState, LiliaPermissionMode, PermissionDecisionKind, SaveAutomationInput,
+    SubagentApprovalBroker,
+};
+use nana_ui::RuntimeProgramUpdate;
+use nana_ui::runtime::ActionId;
+use nana_ui::runtime::view::StorePath;
+use nana_ui::settings::AppearanceEvent;
+use nana_ui_platform::host::WindowCommand;
+use nana_ui_platform::{
+    InputModifiers, InputPayload, KeyInput, KeyState, LogicalKey, PhysicalKey, SystemAppearance,
+    WindowEvent, WindowId,
+};
+use serde_json::json;
+
+use super::desk::{open_app, repository};
+use super::found_messages::Running;
+use super::project_page::overview::refused;
+use super::support::{Reply, ScriptedAdapter, text, tool_call};
+use crate::actions::ACTION_TOGGLE_THEME;
+use crate::messages::{
+    CodingMsg, ConversationMsg, DesktopMessage, M10SettingsPayload, ParallelChoice, SettingsMsg,
+    ShellMsg, SubagentApprovalChoice, TerminalBrowserMsg, WorkplaceMsg,
+};
+use crate::store::{
+    BrowserStoreStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
+    FilesStoreStoreFields, GitStoreStoreFields, LiveStreamStoreStoreFields,
+    SessionStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
+    TerminalStoreStoreFields, TimelineStoreStoreFields, ToolsStoreStoreFields,
+    WorkbenchStoreStoreFields, WorkbenchTab, WorkplaceStoreStoreFields,
+};
+use crate::target_ids;
+
+const MAIN: WindowId = WindowId::PRIMARY;
+
+/// The model answers only once this is open.
+#[derive(Clone, Default)]
+struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    fn open(&self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+
+    fn holds_back(&self, adapter: &ScriptedAdapter, reply: fn() -> Reply) {
+        let gate = self.clone();
+        adapter.set_script(move |_| {
+            let limit = Duration::from_secs(60);
+            let open = gate.0.0.lock().unwrap();
+            drop(gate.0.1.wait_timeout_while(open, limit, |open| !*open));
+            reply()
+        });
+    }
+}
+
+/// Two windows that show conversations of different projects.
+struct TwoWindows {
+    running: Running,
+    adapter: Arc<ScriptedAdapter>,
+    other: WindowId,
+    main_conversation: String,
+    other_conversation: String,
+    main_root: std::path::PathBuf,
+    other_root: std::path::PathBuf,
+}
+
+impl TwoWindows {
+    fn open() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let roots = [repository(), repository()];
+        let adapter = ScriptedAdapter::with_script(|_| text("好的。"));
+        let app = open_app(home.path(), roots[0].path(), &adapter, |_| {});
+        let [main_conversation, other_conversation] = {
+            let harness = app.harness_arc();
+            let harness = harness.read().unwrap();
+            let first = harness.list_projects().unwrap()[0].id.clone();
+            let root = roots[1].path().display().to_string();
+            let second = harness.create_project("second", Some(&root)).unwrap().id;
+            [first, second].map(|project| {
+                let made = harness.create_conversation(Some(&project), "会话").unwrap();
+                made.id.as_str().to_owned()
+            })
+        };
+        let [main_root, other_root] = roots.each_ref().map(|root| root.path().to_path_buf());
+        let mut running = Running::with(app, [home].into_iter().chain(roots).collect());
+        running.select(&main_conversation);
+        let other = running.open_window(&other_conversation);
+        let mut windows = Self {
+            running,
+            adapter,
+            other,
+            main_conversation,
+            other_conversation,
+            main_root,
+            other_root,
+        };
+        windows
+            .running
+            .turn_until("the second window shows its conversation", |running| {
+                let shell = running.store(other).shell();
+                !shell.active_conversation_id().get_untracked().is_empty()
+            });
+        windows.running.turn_for(Duration::from_millis(300));
+        windows
+    }
+
+    fn dispatch(&self, window: WindowId, message: impl Into<DesktopMessage>) {
+        let host = &self.running.host;
+        host.context_for(window).dispatch(message.into());
+    }
+
+    fn active(&self, window: WindowId) -> String {
+        let shell = self.running.store(window).shell();
+        shell.active_conversation_id().get_untracked()
+    }
+
+    fn submit(&self, window: WindowId, prompt: &str) {
+        self.dispatch(window, ConversationMsg::DraftPromptChanged(prompt.into()));
+        self.dispatch(window, ConversationMsg::SubmitPrompt);
+    }
+
+    fn runs(&self, window: WindowId) -> Vec<String> {
+        let live = self.running.store(window).conversation().live();
+        live.generating_conversation_ids().get_untracked()
+    }
+
+    fn says(&self, window: WindowId, text: &str) -> bool {
+        let timeline = self.running.store(window).conversation().timeline();
+        let rows = timeline.timeline_entries().get_untracked();
+        rows.iter().any(|row| row.markdown.contains(text))
+    }
+
+    fn lists(&self, window: WindowId, path: &str) -> bool {
+        let tree = self.running.store(window).tools().files().workspace_tree();
+        tree.with(|tree| {
+            let mut entries = tree.dir_children.values().flat_map(|rows| rows.iter());
+            entries.any(|entry| entry.path == path)
+        })
+    }
+
+    fn close(&mut self, window: WindowId) {
+        let close = RuntimeProgramUpdate {
+            window_commands: vec![WindowCommand::Close(window)],
+            ..Default::default()
+        };
+        self.running.host.apply_update(close);
+        self.running.turn_until("the window closes", |running| {
+            running.host.windows().count() == 1
+        });
+    }
+
+    fn show(&mut self, window: WindowId, conversation: &str) {
+        let select = ShellMsg::SelectConversation(conversation.to_owned());
+        self.dispatch(window, select);
+        self.running.turn_until("the window shows it", |running| {
+            let shell = running.store(window).shell();
+            shell.active_conversation_id().get_untracked() == conversation
+        });
+    }
+
+    fn turn_until_idle(&mut self) {
+        let windows: Vec<_> = self.running.host.windows().map(|(id, _)| id).collect();
+        self.running.turn_until("the turns end", |running| {
+            windows.iter().all(|window| {
+                let live = running.store(*window).conversation().live();
+                live.generating_conversation_ids()
+                    .get_untracked()
+                    .is_empty()
+            })
+        });
+        self.running.turn_for(Duration::from_millis(500));
+    }
+}
+
+#[test]
+fn opening_a_conversation_in_one_window_leaves_the_other_alone() {
+    let mut windows = TwoWindows::open();
+    let (main, other) = (
+        windows.main_conversation.clone(),
+        windows.other_conversation.clone(),
+    );
+    assert_eq!(
+        (windows.active(MAIN), windows.active(windows.other)),
+        (main.clone(), other)
+    );
+    windows.dispatch(windows.other, ShellMsg::SelectConversation(main.clone()));
+    let id = windows.other;
+    windows
+        .running
+        .turn_until("the second window shows it", |running| {
+            let shell = running.store(id).shell();
+            shell.active_conversation_id().get_untracked() == main
+        });
+    let other = windows.other_conversation.clone();
+    windows.dispatch(windows.other, ShellMsg::SelectConversation(other.clone()));
+    windows.running.turn_until("and goes back", |running| {
+        let shell = running.store(id).shell();
+        shell.active_conversation_id().get_untracked() == other
+    });
+    assert_eq!(windows.active(MAIN), main);
+}
+
+#[test]
+fn each_window_lists_filters_and_compares_the_files_of_its_project() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let add = |root: &Path, name: &str| std::fs::write(root.join(name), "new\n").unwrap();
+    add(&windows.main_root, "main_only.txt");
+    add(&windows.other_root, "other_only.txt");
+    for _ in 0..2000 {
+        if windows.lists(MAIN, "main_only.txt") && windows.lists(other, "other_only.txt") {
+            break;
+        }
+        windows.running.turn();
+    }
+    assert!(windows.lists(MAIN, "main_only.txt"));
+    assert!(windows.lists(other, "other_only.txt"));
+    assert!(!windows.lists(MAIN, "other_only.txt"));
+    assert!(!windows.lists(other, "main_only.txt"));
+
+    windows.dispatch(MAIN, CodingMsg::SetFilesTreeFilter("main".into()));
+    windows.dispatch(other, CodingMsg::SetFilesTreeFilter("other".into()));
+    windows
+        .running
+        .turn_until("both filters answer", |running| {
+            [(MAIN, "main_only.txt"), (other, "other_only.txt")]
+                .into_iter()
+                .all(|(window, path)| {
+                    let tree = running.store(window).tools().files().workspace_tree();
+                    tree.with(|tree| {
+                        !tree.filter_loading
+                            && tree.filter_entries.iter().any(|row| row.path == path)
+                    })
+                })
+        });
+
+    std::fs::write(windows.other_root.join("src/a.rs"), "changed\n").unwrap();
+    windows.dispatch(other, CodingMsg::RefreshDiff);
+    let changed = |running: &Running, window| {
+        let files = running.store(window).tools().git().diff_files();
+        files.with(|files| files.iter().any(|file| file.path == "src/a.rs"))
+    };
+    windows
+        .running
+        .turn_until("the second window shows the change", |running| {
+            changed(running, other)
+        });
+    assert!(!changed(&windows.running, MAIN));
+}
+
+#[test]
+fn diagnostics_are_listed_where_their_project_is_shown() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    for root in [&windows.main_root, &windows.other_root] {
+        let path = root.display().to_string().replace('\\', "/");
+        let diagnostics = serde_json::from_value(json!({
+            "uri": format!("file:///{}/src/a.rs", path.trim_start_matches('/')),
+            "path": null,
+            "diagnostics": [{
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 3 },
+                },
+                "message": root.display().to_string(),
+            }],
+        }));
+        // The server of either project reports to the main window.
+        windows.dispatch(
+            MAIN,
+            CodingMsg::LspDiagnosticsPublished(diagnostics.unwrap()),
+        );
+    }
+    windows.running.turn();
+    for (window, root) in [(MAIN, &windows.main_root), (other, &windows.other_root)] {
+        let shown = windows.running.store(window).tools().files();
+        let shown = shown.lsp_diagnostics().get_untracked();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].path, "src/a.rs");
+        assert_eq!(shown[0].message, root.display().to_string());
+    }
+}
+
+#[test]
+fn settings_answer_in_the_window_that_asked() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let says = |running: &Running, window| {
+        let toast = running.store(window).shell().toast_message();
+        toast.get_untracked().contains("已刷新运行环境")
+    };
+    windows.dispatch(other, SettingsMsg::RefreshRuntime);
+    windows
+        .running
+        .turn_until("the settings are read", |running| says(running, other));
+    assert!(!says(&windows.running, MAIN));
+}
+
+#[test]
+fn turns_of_two_windows_run_side_by_side() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let gate = Gate::default();
+    gate.holds_back(&windows.adapter, || text("写好了。"));
+    windows.submit(other, "第二个窗口的问题");
+    windows.submit(MAIN, "主窗口的问题");
+    let ids = [
+        (MAIN, windows.main_conversation.clone()),
+        (other, windows.other_conversation.clone()),
+    ];
+    windows.running.turn_until("both turns run", |running| {
+        ids.iter().all(|(window, id)| {
+            let live = running.store(*window).conversation().live();
+            live.generating_conversation_ids().get_untracked() == [id.clone()]
+        })
+    });
+    for part in ["甲", "乙"] {
+        for (window, id) in &ids {
+            let delta = ConversationMsg::StreamTextDelta {
+                conversation_id: id.clone(),
+                delta: format!("{part}{}", window.0),
+            };
+            windows.dispatch(*window, delta);
+        }
+    }
+    windows
+        .running
+        .turn_until("both show what is written", |running| {
+            ids.iter().all(|(window, id)| {
+                let streams = running.store(*window).conversation().live().live_streams();
+                let written = format!("甲{0}乙{0}", window.0);
+                streams.with(|streams| {
+                    streams.len() == 1 && streams.get(id).is_some_and(|s| s.reply_text == written)
+                })
+            })
+        });
+    gate.open();
+    for _ in 0..2000 {
+        if [MAIN, other].iter().all(|id| windows.runs(*id).is_empty()) {
+            break;
+        }
+        windows.running.turn();
+    }
+    windows.running.turn_for(Duration::from_millis(500));
+    assert!(windows.says(MAIN, "主窗口的问题") && windows.says(MAIN, "写好了。"));
+    assert!(windows.says(other, "第二个窗口的问题") && windows.says(other, "写好了。"));
+    assert!(!windows.says(MAIN, "第二个窗口的问题"));
+    assert!(!windows.says(other, "主窗口的问题"));
+}
+
+#[test]
+fn a_turn_that_fails_after_its_window_closed_gives_the_prompt_back() {
+    let mut windows = TwoWindows::open();
+    let gate = Gate::default();
+    gate.holds_back(&windows.adapter, refused);
+    windows.submit(windows.other, "别丢了这句话");
+    let id = windows.other;
+    windows.running.turn_until("the turn runs", |running| {
+        let live = running.store(id).conversation().live();
+        !live
+            .generating_conversation_ids()
+            .get_untracked()
+            .is_empty()
+    });
+    windows.close(windows.other);
+    gate.open();
+    windows.running.turn_for(Duration::from_secs(2));
+    let conversation = windows.other_conversation.clone();
+    windows.running.select(&conversation);
+    windows.running.turn_until("the prompt is back", |running| {
+        let composer = running.store(MAIN).conversation().composer();
+        composer.draft_prompt().get_untracked() == "别丢了这句话"
+    });
+}
+
+#[test]
+fn news_of_the_runs_reaches_every_window_once() {
+    let mut windows = TwoWindows::open();
+    let conversation = windows.main_conversation.clone();
+    windows.dispatch(
+        windows.other,
+        ShellMsg::SelectConversation(conversation.clone()),
+    );
+    windows.running.turn_for(Duration::from_millis(500));
+    let gate = Gate::default();
+    gate.holds_back(&windows.adapter, || text("写好了。"));
+    windows.submit(MAIN, "主窗口的问题");
+    let state = |running: &Running, window| {
+        let rows = running
+            .store(window)
+            .shell()
+            .conversations()
+            .get_untracked();
+        let row = rows.into_iter().find(|row| row.id == conversation);
+        row.unwrap().run_state
+    };
+    let other = windows.other;
+    windows
+        .running
+        .turn_until("both windows see it run", |running| {
+            [MAIN, other]
+                .iter()
+                .all(|id| state(running, *id) == lilia_harness::ConversationRunState::Running)
+        });
+    gate.open();
+    windows
+        .running
+        .turn_until("both windows see it end", |running| {
+            [MAIN, other]
+                .iter()
+                .all(|id| state(running, *id) == lilia_harness::ConversationRunState::Idle)
+        });
+    for _ in 0..1000 {
+        if windows.says(other, "写好了。") {
+            break;
+        }
+        windows.running.turn();
+    }
+    assert!(windows.says(other, "写好了。"));
+
+    windows.running.turn_for(Duration::from_secs(1));
+    windows.running.host.take_report();
+    windows.dispatch(MAIN, ShellMsg::RunStatesChanged);
+    windows.running.turn_for(Duration::from_secs(1));
+    let updates = windows.running.host.take_report().redraw_requests;
+    assert!(updates < 20, "{updates} updates");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_terminal_goes_on_whichever_window_shows_it() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    windows.dispatch(
+        MAIN,
+        TerminalBrowserMsg::PtySpawnTabWithShell(Some("sh".into())),
+    );
+    windows.running.turn();
+    let session = |running: &Running, window| {
+        let terminal = running.store(window).tools().terminal();
+        terminal.active_pty_id().get_untracked()
+    };
+    let first = session(&windows.running, MAIN);
+    windows.dispatch(
+        other,
+        TerminalBrowserMsg::PtySpawnTabWithShell(Some("sh".into())),
+    );
+    windows.running.turn();
+    let second = session(&windows.running, other);
+    assert!(!first.is_empty() && !second.is_empty() && first != second);
+    let shows = |running: &Running, window, text: &str| {
+        let screen = running.store(window).tools().terminal().pty_screen();
+        let screen = screen.get_untracked();
+        let shown: String = screen.cells.iter().map(|cell| cell.text.as_str()).collect();
+        shown.contains(text)
+    };
+    let print = |session_id: &str, sum: &str| TerminalBrowserMsg::PtySendInput {
+        session_id: session_id.to_owned(),
+        bytes: format!("echo x$(({sum}))\n").into_bytes(),
+    };
+    windows.dispatch(MAIN, print(&first, "40000+2"));
+    windows.dispatch(other, print(&second, "50000+3"));
+    windows
+        .running
+        .turn_until("each window shows its terminal", |running| {
+            shows(running, MAIN, "x40002") && shows(running, other, "x50003")
+        });
+
+    windows.dispatch(other, TerminalBrowserMsg::PtySelectTab(first.clone()));
+    windows.running.turn();
+    windows.dispatch(other, print(&first, "60000+4"));
+    windows
+        .running
+        .turn_until("both windows show the same terminal", |running| {
+            shows(running, MAIN, "x60004") && shows(running, other, "x60004")
+        });
+}
+
+#[test]
+fn a_waiting_subagent_is_shown_in_every_window_and_in_one_that_opens() {
+    let mut windows = TwoWindows::open();
+    let conversation = ConversationId::new(&windows.main_conversation).unwrap();
+    windows.submit(MAIN, "先开始");
+    windows
+        .running
+        .turn_until("the answer is shown", |running| {
+            let timeline = running.store(MAIN).conversation().timeline();
+            timeline.timeline_entries().with(|rows| rows.len() > 1)
+        });
+    windows.turn_until_idle();
+    let app = &windows.running.host.program().state.inner;
+    let queue = app.subagent_approval_queue();
+    let harness = app.harness_arc();
+    let session = harness
+        .read()
+        .unwrap()
+        .conversation_trajectory(&conversation)
+        .unwrap()
+        .session_id;
+    let waiting = {
+        let queue = Arc::clone(&queue);
+        std::thread::spawn(move || {
+            let request = super::sample_permission_request();
+            let input = json!({ "path": "README.md" });
+            queue.request_approval(&session, "child", &request, &input, &|| false)
+        })
+    };
+    let asked = |running: &Running, window| {
+        let session = running.store(window).conversation().session();
+        session.subagent_approvals().get_untracked()
+    };
+    windows
+        .running
+        .turn_until("the subagent asks", |_| !queue.pending().is_empty());
+    windows.close(windows.other);
+    assert!(asked(&windows.running, MAIN).is_empty());
+    let shown = windows.main_conversation.clone();
+    let opened = windows.running.open_window(&shown);
+    let rows = asked(&windows.running, opened);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].conversation_id, shown);
+
+    // Reported by the window that started the turn, which has closed.
+    let started = windows.running.host.context_for(opened).clone();
+    windows.close(opened);
+    started.dispatch(ConversationMsg::SubagentApprovalsSynced(rows.clone()).into());
+    windows.running.turn();
+    assert_eq!(asked(&windows.running, MAIN), rows);
+    let decide = ConversationMsg::DecideSubagentApproval {
+        id: rows[0].id,
+        choice: SubagentApprovalChoice::AllowOnce,
+    };
+    windows.dispatch(MAIN, decide);
+    windows.running.turn();
+    assert_eq!(
+        waiting.join().unwrap(),
+        Some(PermissionDecisionKind::Approved)
+    );
+}
+
+#[test]
+fn a_turn_that_ends_leaves_the_settings_open() {
+    let mut windows = TwoWindows::open();
+    let shown = windows.main_conversation.clone();
+    windows.show(windows.other, &shown);
+    let gate = Gate::default();
+    gate.holds_back(&windows.adapter, || text("写好了。"));
+    windows.submit(MAIN, "主窗口的问题");
+    windows.running.turn_for(Duration::from_millis(300));
+    for window in [MAIN, windows.other] {
+        windows.dispatch(window, ShellMsg::SelectTab(WorkbenchTab::Settings));
+    }
+    windows.running.turn();
+    gate.open();
+    windows.turn_until_idle();
+    for window in [MAIN, windows.other] {
+        assert!(windows.says(window, "写好了。"));
+        let tab = windows.running.store(window).shell().active_tab();
+        assert_eq!(tab.get_untracked(), WorkbenchTab::Settings);
+    }
+    let other = windows.other_conversation.clone();
+    windows.show(MAIN, &other);
+    let tab = windows.running.store(MAIN).shell().active_tab();
+    assert_eq!(tab.get_untracked(), WorkbenchTab::Conversation);
+}
+
+/// One window waits for the directory that the other one works in.
+fn queue_behind_the_other(windows: &mut TwoWindows, waits: WindowId, works: WindowId) -> Gate {
+    let second = {
+        let harness = windows.running.host.program().state.inner.harness_arc();
+        let harness = harness.read().unwrap();
+        let conversations = harness.list_conversations().unwrap();
+        let shown = |row: &&ProductConversation| row.id.as_str() == windows.main_conversation;
+        let project = conversations.iter().find(shown).unwrap().project_id.clone();
+        let made = harness.create_conversation(Some(&project), "第二个");
+        made.unwrap().id.as_str().to_owned()
+    };
+    let busy = windows.main_conversation.clone();
+    windows.show(works, &busy);
+    windows.show(waits, &second);
+    let gate = Gate::default();
+    gate.holds_back(&windows.adapter, || text("写好了。"));
+    windows.submit(works, "先来的问题");
+    windows
+        .running
+        .turn_until("the waiting window sees it run", |running| {
+            runs_somewhere(running, waits, &busy)
+        });
+    windows.submit(waits, "排队的问题");
+    windows.running.turn_until("it asks", |running| {
+        let place = running.store(waits).conversation().workplace();
+        place.parallel().get_untracked().is_some()
+    });
+    windows.dispatch(waits, WorkplaceMsg::Parallel(ParallelChoice::Wait));
+    windows.running.turn_for(Duration::from_millis(300));
+    assert!(windows.runs(waits).is_empty() && !windows.says(waits, "排队的问题"));
+    gate
+}
+
+fn runs_somewhere(running: &Running, window: WindowId, conversation: &str) -> bool {
+    let rows = running.store(window).shell().conversations();
+    rows.with(|rows| {
+        rows.iter()
+            .any(|row| row.id == conversation && row.run_state == ConversationRunState::Running)
+    })
+}
+
+#[test]
+fn a_prompt_queued_in_the_second_window_is_sent_from_there() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let gate = queue_behind_the_other(&mut windows, other, MAIN);
+    gate.open();
+    for _ in 0..2000 {
+        if windows.says(other, "写好了。") {
+            break;
+        }
+        windows.running.turn();
+    }
+    assert!(windows.says(other, "排队的问题") && windows.says(other, "写好了。"));
+    assert!(!windows.says(MAIN, "排队的问题"));
+}
+
+#[test]
+fn a_prompt_queued_in_the_main_window_is_sent_after_it_closed() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let gate = queue_behind_the_other(&mut windows, MAIN, other);
+    let waiting = windows.active(MAIN);
+    windows.close(MAIN);
+    gate.open();
+    windows.running.turn_for(Duration::from_secs(1));
+    windows.show(other, &waiting);
+    windows
+        .running
+        .turn_until("the queued prompt is answered", |running| {
+            let timeline = running.store(other).conversation().timeline();
+            timeline.timeline_entries().with(|rows| {
+                rows.iter().any(|row| row.markdown.contains("排队的问题"))
+                    && rows.iter().any(|row| row.markdown.contains("写好了。"))
+            })
+        });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_started_in_a_window_that_closed_is_seen_to_end() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let shown = windows.main_conversation.clone();
+    windows.show(other, &shown);
+    {
+        let harness = windows.running.host.program().state.inner.harness_arc();
+        let id = ConversationId::new(&shown).unwrap();
+        let bypass = LiliaPermissionMode::Bypass;
+        let harness = harness.read().unwrap();
+        harness
+            .set_conversation_lilia_permission_mode(&id, bypass)
+            .unwrap();
+    }
+    let asked = AtomicBool::new(false);
+    windows.adapter.set_script(move |_| {
+        if asked.swap(true, Ordering::SeqCst) {
+            return text("已启动。");
+        }
+        let sleep = json!({ "program": "sleep", "args": ["5"], "wait_ms": 0 });
+        tool_call("start", "terminal.start", sleep)
+    });
+    windows.submit(other, "启动它");
+    let running_now = |running: &Running, window| {
+        let session = running.store(window).conversation().session();
+        let rows = session.processes().get_untracked();
+        rows.first().map(|row| row.running)
+    };
+    windows
+        .running
+        .turn_until("both windows list it", |running| {
+            [MAIN, other]
+                .iter()
+                .all(|id| running_now(running, *id) == Some(true))
+        });
+    windows.turn_until_idle();
+    windows.close(other);
+    assert_eq!(running_now(&windows.running, MAIN), Some(true));
+    windows.running.turn_until("it ends", |running| {
+        running_now(running, MAIN) == Some(false)
+    });
+}
+
+fn is_stopped_from_another_window(stop: impl FnOnce(&mut TwoWindows)) {
+    let mut windows = TwoWindows::open();
+    let shown = windows.main_conversation.clone();
+    windows.show(windows.other, &shown);
+    let gate = Gate::default();
+    gate.holds_back(&windows.adapter, || text("写好了。"));
+    windows.submit(windows.other, "别写了");
+    windows
+        .running
+        .turn_until("the main window sees it run", |running| {
+            runs_somewhere(running, MAIN, &shown)
+        });
+    windows.close(windows.other);
+    windows.running.turn();
+    let app = &windows.running.host.program().state.inner;
+    let targets = &app.window_session(MAIN).unwrap().targets;
+    let stop_button = windows.running.host.with_document(MAIN, |document| {
+        let world = document.context().world();
+        targets.mounted_node_id(world, target_ids::COMPOSER_STOP)
+    });
+    assert!(stop_button.unwrap().unwrap().is_some());
+    stop(&mut windows);
+    windows.running.turn();
+    gate.open();
+    windows
+        .running
+        .turn_until("it ends", |running| !runs_somewhere(running, MAIN, &shown));
+    windows.running.turn_for(Duration::from_millis(500));
+    assert!(!windows.says(MAIN, "写好了。"));
+}
+
+#[test]
+fn a_run_is_stopped_from_another_window() {
+    is_stopped_from_another_window(|windows| {
+        windows.dispatch(MAIN, ConversationMsg::StopGeneration);
+    });
+}
+
+#[test]
+fn escape_stops_a_run_of_another_window() {
+    is_stopped_from_another_window(|windows| {
+        let escape = KeyInput {
+            physical: PhysicalKey("Escape".into()),
+            logical: LogicalKey("Escape".into()),
+            modifiers: InputModifiers::default(),
+            state: KeyState::Pressed,
+            repeat: false,
+        };
+        let host = &mut windows.running.host;
+        host.input(MAIN, InputPayload::Key(escape), None).unwrap();
+    });
+}
+
+#[test]
+fn the_app_is_in_front_while_one_of_its_windows_is() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let host = &mut windows.running.host;
+    let in_front = |running: &Running| running.host.program().state.inner.is_in_front();
+    let focus = |id, focused| WindowEvent::FocusChanged { id, focused };
+    host.window_event(focus(MAIN, false));
+    host.window_event(focus(other, true));
+    assert!(in_front(&windows.running));
+    let hide = |hidden| WindowEvent::VisibilityChanged { id: other, hidden };
+    windows.running.host.window_event(hide(true));
+    assert!(!in_front(&windows.running));
+    windows.running.host.window_event(hide(false));
+    assert!(in_front(&windows.running));
+    windows.close(other);
+    assert!(!in_front(&windows.running));
+    windows.running.host.window_event(focus(MAIN, true));
+    assert!(in_front(&windows.running));
+}
+
+#[test]
+fn every_window_follows_the_appearance_of_the_system() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let theme = |running: &Running, window| {
+        let shell = running.store(window).shell();
+        shell.theme_name().get_untracked()
+    };
+    windows.dispatch(MAIN, ShellMsg::SetThemePreference("system".into()));
+    windows.running.turn();
+    let changed = |id, appearance| WindowEvent::AppearanceChanged { id, appearance };
+    for (appearance, name) in [
+        (SystemAppearance::Dark, "dark"),
+        (SystemAppearance::Light, "light"),
+    ] {
+        for id in [MAIN, other] {
+            windows.running.host.window_event(changed(id, appearance));
+        }
+        windows.running.turn();
+        assert_eq!(theme(&windows.running, MAIN), name);
+        assert_eq!(theme(&windows.running, other), name);
+    }
+    windows.close(MAIN);
+    let dark = changed(other, SystemAppearance::Dark);
+    windows.running.host.window_event(dark);
+    windows.running.turn();
+    assert_eq!(theme(&windows.running, other), "dark");
+}
+
+#[test]
+fn every_window_follows_the_appearance_chosen_in_one() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let shown = |running: &Running| {
+        [MAIN, other].map(|window| {
+            let shell = running.store(window).shell();
+            let corners = shell.appearance_settings().get_untracked();
+            (
+                shell.theme_name().get_untracked(),
+                shell.theme_preference().get_untracked(),
+                corners.workspace_corners_enabled(),
+            )
+        })
+    };
+    let looks = |theme: &str, corners| [(); 2].map(|()| (theme.into(), theme.into(), corners));
+    let corners = |on| ShellMsg::ApplyAppearanceEvent(AppearanceEvent::WorkspaceCorners(on));
+    windows.dispatch(other, ShellMsg::SetThemePreference("light".into()));
+    windows.dispatch(other, corners(true));
+    windows.running.turn();
+    windows.running.turn();
+    assert_eq!(shown(&windows.running), looks("light", true));
+    let toggle = || ShellMsg::DispatchAction(ActionId::new(ACTION_TOGGLE_THEME));
+    windows.dispatch(MAIN, toggle());
+    windows.dispatch(MAIN, corners(false));
+    windows.running.turn();
+    windows.running.turn();
+    assert_eq!(shown(&windows.running), looks("dark", false));
+}
+
+#[test]
+fn a_browser_goes_on_in_the_window_that_shows_it() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    windows.dispatch(other, ShellMsg::SelectTab(WorkbenchTab::Browser));
+    windows.running.turn();
+    let browser = windows.running.store(other).tools().browser();
+    browser.active_browser_tab_key().set("a:b:c".into());
+    windows.dispatch(other, ShellMsg::RunStatesChanged);
+    windows.running.turn();
+    windows.dispatch(MAIN, ShellMsg::RunStatesChanged);
+    windows.dispatch(MAIN, SettingsMsg::RefreshRuntime);
+    windows.running.turn_for(Duration::from_millis(500));
+    let app = &windows.running.host.program().state.inner;
+    assert!(app.browser_poll_deadline().is_some());
+
+    let frame = TerminalBrowserMsg::BrowserScreencastFrameDecoded {
+        tab_key: "a:b:c".into(),
+        seq: 1,
+        slot: "picture".into(),
+        width: 1,
+        height: 1,
+        rgba: vec![0; 4],
+    };
+    windows.dispatch(MAIN, frame);
+    windows.running.turn();
+    windows.running.turn();
+    assert_eq!(browser.browser_viewport_slot().get_untracked(), "picture");
+}
+
+#[test]
+fn a_project_opened_by_a_window_that_closed_still_gets_its_prompt() {
+    let mut windows = TwoWindows::open();
+    let project = {
+        let harness = windows.running.host.program().state.inner.harness_arc();
+        let harness = harness.read().unwrap();
+        harness.list_projects().unwrap()[0].id.as_str().to_owned()
+    };
+    let sender = windows.running.host.context_for(windows.other).clone();
+    windows.close(windows.other);
+    let opened = ShellMsg::ProjectFolderOpened {
+        result: Ok(project),
+        pending_new_conversation_title: None,
+        pending_prompt: Some("启动时的问题".into()),
+    };
+    sender.dispatch(opened.into());
+    for _ in 0..2000 {
+        if windows.says(MAIN, "启动时的问题") {
+            break;
+        }
+        windows.running.turn();
+    }
+    assert!(windows.says(MAIN, "启动时的问题"));
+}
+
+#[test]
+fn an_automation_saved_by_a_window_that_closed_is_scheduled() {
+    let mut windows = TwoWindows::open();
+    let app = |running: &Running| {
+        running
+            .host
+            .program()
+            .state
+            .inner
+            .automation_tick_deadline()
+    };
+    assert_eq!(app(&windows.running), None);
+    let draft = windows.running.store(MAIN).settings();
+    draft.draft_automation_name().set("另一个草稿".into());
+    let harness = windows.running.host.program().state.inner.harness_arc();
+    let saved = harness
+        .read()
+        .unwrap()
+        .save_automation(SaveAutomationInput {
+            id: None,
+            name: "每小时检查".into(),
+            prompt: "检查".into(),
+            interval_secs: 3600,
+            cron_expr: None,
+            permission_mode: None,
+            cost_limit_cents: None,
+            project_id: None,
+            conversation_id: None,
+            enabled: true,
+        });
+    saved.unwrap();
+    let sender = windows.running.host.context_for(windows.other).clone();
+    windows.close(windows.other);
+    let saved = SettingsMsg::M10OperationCompleted {
+        payload: Box::new(M10SettingsPayload {
+            memories: Vec::new(),
+            automations: Vec::new(),
+            automation_runs: Vec::new(),
+            migration_runs: Vec::new(),
+            custom_profiles: Vec::new(),
+        }),
+        toast: None,
+        clear_memory_draft: false,
+        clear_automation_draft: true,
+        refresh_scheduler: true,
+        error: None,
+    };
+    sender.dispatch(saved.into());
+    windows.running.turn();
+    assert!(app(&windows.running).is_some());
+    let draft = draft.draft_automation_name().get_untracked();
+    assert_eq!(draft, "另一个草稿");
+}
+
+#[test]
+fn a_conversation_compacted_by_a_window_that_closed_is_loaded_again() {
+    let mut windows = TwoWindows::open();
+    windows.submit(MAIN, "主窗口的问题");
+    windows.running.turn_for(Duration::from_millis(300));
+    windows.turn_until_idle();
+    assert!(windows.says(MAIN, "主窗口的问题"));
+    let timeline = windows.running.store(MAIN).conversation().timeline();
+    timeline.timeline_entries().set(Vec::new());
+    let sender = windows.running.host.context_for(windows.other).clone();
+    windows.close(windows.other);
+    let report = json!({
+        "task_id": windows.main_conversation,
+        "source_session_id": "", "compacted_session_id": "", "compacted": true,
+        "summarized_turns": 1, "preserved_turns": 1,
+        "original_message_count": 4, "compacted_message_count": 2,
+        "original_estimated_tokens": 2, "compacted_estimated_tokens": 1,
+        "summary": "",
+    });
+    let compacted = ConversationMsg::CompactSessionCompleted {
+        conversation_id: windows.main_conversation.clone(),
+        result: Ok(serde_json::from_value(report).unwrap()),
+    };
+    sender.dispatch(compacted.into());
+    windows.running.turn_for(Duration::from_millis(300));
+    assert!(windows.says(MAIN, "主窗口的问题"));
+}
+
+#[test]
+fn another_window_asks_about_the_commands_once_the_first_shows_another_project() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let shown = windows.main_conversation.clone();
+    windows.show(other, &shown);
+    let config = json!({ "mcpServers": { "tools": { "command": "sh", "args": ["-c", "true"] } } });
+    std::fs::write(windows.main_root.join(".mcp.json"), config.to_string()).unwrap();
+    windows.dispatch(MAIN, ShellMsg::RefreshProjectCommands);
+    windows.dispatch(other, ShellMsg::RefreshProjectCommands);
+    // The watchers have reported the new file as well by then.
+    windows.running.turn_for(Duration::from_secs(1));
+    let asks = |running: &Running, window| {
+        let prompt = running.store(window).shell().project_commands();
+        prompt.get_untracked().is_some()
+    };
+    let [first, second] = if asks(&windows.running, MAIN) {
+        [MAIN, other]
+    } else {
+        [other, MAIN]
+    };
+    assert!(asks(&windows.running, first) && !asks(&windows.running, second));
+    let elsewhere = windows.other_conversation.clone();
+    windows.show(first, &elsewhere);
+    windows.running.turn_until("the other one asks", |running| {
+        !asks(running, first) && asks(running, second)
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_terminal_outlives_the_main_window() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let spawn = TerminalBrowserMsg::PtySpawnTabWithShell(Some("sh".into()));
+    windows.dispatch(other, spawn);
+    windows.running.turn();
+    let terminal = windows.running.store(other).tools().terminal();
+    let session_id = terminal.active_pty_id().get_untracked();
+    windows.close(MAIN);
+    let print = TerminalBrowserMsg::PtySendInput {
+        session_id,
+        bytes: b"echo x$((70000+5))\n".to_vec(),
+    };
+    windows.dispatch(other, print);
+    windows
+        .running
+        .turn_until("the terminal goes on", |running| {
+            let screen = running.store(other).tools().terminal().pty_screen();
+            let screen = screen.get_untracked();
+            let shown: String = screen.cells.iter().map(|cell| cell.text.as_str()).collect();
+            shown.contains("x70005")
+        });
+}

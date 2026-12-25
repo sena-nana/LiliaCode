@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+
+use lilia_harness::ConversationRunState;
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::StorePath;
 use nana_ui::{MenuEntry, RuntimeProgramContext, Tray, TraySupport};
@@ -5,7 +8,10 @@ use nana_ui_platform::WindowId;
 use nana_ui_platform::host::WindowCommand;
 
 use crate::messages::{DesktopMessage, PendingConfirmAction, ShellMsg};
-use crate::store::{ShellStoreStoreFields, WorkbenchStoreStoreFields};
+use crate::store::{
+    ConversationStoreStoreFields, LiveStreamStoreStoreFields, ShellStoreStoreFields,
+    WorkbenchStoreStoreFields,
+};
 
 use super::project_page::Closing;
 use super::{DesktopError, LiliaDesktopApp};
@@ -177,7 +183,7 @@ impl LiliaDesktopApp {
     ) -> Result<Vec<WindowCommand>, DesktopError> {
         match event {
             TrayEvent::ShowWindow => {
-                self.ui.window_hidden = false;
+                self.ui.hidden_windows.remove(&window_id);
                 Ok(vec![
                     WindowCommand::SetSkipTaskbar {
                         id: window_id,
@@ -191,7 +197,7 @@ impl LiliaDesktopApp {
                 ])
             }
             TrayEvent::HideWindow => {
-                self.ui.window_hidden = true;
+                self.ui.hidden_windows.insert(window_id);
                 Ok(vec![
                     WindowCommand::SetMinimized {
                         id: window_id,
@@ -204,7 +210,7 @@ impl LiliaDesktopApp {
                 ])
             }
             TrayEvent::NewConversation => {
-                self.ui.window_hidden = false;
+                self.ui.hidden_windows.remove(&window_id);
                 let active_project = self
                     .windows
                     .get(&window_id)
@@ -262,7 +268,7 @@ impl LiliaDesktopApp {
         }
     }
 
-    /// The main window goes last, because closing it ends what the others use.
+    /// The main window goes last.
     pub(super) fn next_to_quit(&self) -> Option<WindowId> {
         let windows = self.windows.keys().copied();
         windows.max_by_key(|id| (*id != WindowId::PRIMARY, id.0))
@@ -299,7 +305,7 @@ impl LiliaDesktopApp {
                 )
                 .is_ok()
         {
-            self.ui.window_hidden &= window_id != WindowId::PRIMARY;
+            self.ui.hidden_windows.remove(&window_id);
             return vec![
                 WindowCommand::SetSkipTaskbar {
                     id: window_id,
@@ -356,7 +362,19 @@ impl LiliaDesktopApp {
         }
     }
 
-    pub(super) fn sync_tray_running_count(&mut self, count: usize) {
+    pub(super) fn sync_tray_running_count(&mut self) {
+        let mut running = BTreeSet::new();
+        for session in self.windows.values() {
+            let live = session.store.conversation().live();
+            running.extend(live.generating_conversation_ids().get_untracked());
+            // Also those whose window has closed.
+            session.store.shell().conversations().with(|rows| {
+                let rows = rows.iter();
+                let rows = rows.filter(|row| row.run_state == ConversationRunState::Running);
+                running.extend(rows.map(|row| row.id.clone()));
+            });
+        }
+        let count = running.len();
         if let Some(tray) = &mut self.tray
             && tray.running_conversation_count != count
         {

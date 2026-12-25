@@ -18,8 +18,8 @@ use std::sync::atomic::Ordering;
 
 use lilia_contracts::ProjectArchiveState;
 use lilia_harness::{
-    ConversationId, HarnessError, InteractionRequest, LiliaHarnessRuntime, LiliaMode,
-    LiliaProviderProfile, LiliaTrajectoryView, ProductConversation, Project, ProjectId,
+    ConversationId, ConversationRunState, HarnessError, InteractionRequest, LiliaHarnessRuntime,
+    LiliaMode, LiliaProviderProfile, LiliaTrajectoryView, ProductConversation, Project, ProjectId,
     ReasoningEffort, WorkspaceSandbox,
 };
 use nana_ui::RuntimeProgramContext;
@@ -51,7 +51,7 @@ use crate::composer::{
 use crate::messages::{
     ArchivedConversationUndoItem, CodingMsg, ConversationCheckpointInfo, ConversationMsg,
     ConversationSelectionPayload, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg,
-    TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd, reply,
+    TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
 };
 use crate::store::{
     ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields,
@@ -133,8 +133,7 @@ pub(in crate::app) fn reconcile_servers(
         &harness.read().unwrap_or_else(|e| e.into_inner()),
         workspace,
     );
-    reply(
-        dispatch_ctx,
+    dispatch_ctx.dispatch(
         crate::messages::SettingsMsg::McpRowsLoaded {
             rows,
             toast: None,
@@ -434,21 +433,10 @@ impl LiliaDesktopApp {
             }
             ShellMsg::SystemAppearanceChanged(sys) => {
                 self.ui.system_appearance = Some(sys);
-                if self.ui.theme_preference == ThemePreference::System {
-                    let resolved = self.ui.theme_preference.resolve(Some(sys));
-                    if self.ui.appearance != resolved {
-                        self.ui.appearance = resolved;
-                        install_theme_definition(cx, &self.theme_definition())?;
-                        let theme_str = appearance_name(resolved);
-                        if let Some(session) = self.windows.get(&window_id)
-                            && session.store.shell().theme_name().get_untracked() != theme_str
-                        {
-                            session.store.shell().theme_name().set(theme_str.to_owned());
-                        }
-                        cx.flush_reactive()?;
-                    }
-                }
+                self.ui.appearance = self.ui.theme_preference.resolve(Some(sys));
+                self.show_appearance(window_id, cx)?;
             }
+            ShellMsg::AppearanceChosen => self.show_appearance(window_id, cx)?,
             ShellMsg::TogglePinProject(project_id) => {
                 self.toggle_pin_project(window_id, cx, &project_id)?;
             }
@@ -465,7 +453,7 @@ impl LiliaDesktopApp {
                 self.show_message_hits(window_id, cx, seq, hits)?;
             }
             ShellMsg::NotificationActivated { tag } => {
-                self.ui.window_hidden = false;
+                self.ui.hidden_windows.remove(&window_id);
                 if let Some(conversation_id) =
                     tag.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 {
@@ -1429,11 +1417,15 @@ impl LiliaDesktopApp {
 
     pub(in crate::app) fn sync_store_from_harness(
         &mut self,
-        store: Store<WorkbenchStore>,
+        window_id: WindowId,
         preferred_project_id: Option<&str>,
         preferred_conversation_id: Option<&str>,
         _status_override: Option<String>,
     ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
         let guard = self.harness_read();
         let projects = guard.list_projects()?;
         let conversations = guard.list_conversations()?;
@@ -1590,7 +1582,7 @@ impl LiliaDesktopApp {
 
         self.sync_providers(store)?;
         self.sync_runtime_introspection(store)?;
-        self.sync_browser_viewport(store, None);
+        self.sync_browser_viewport(window_id, None);
         self.sync_remote(store)?;
         self.sync_git_passive(store)?;
         let workspace_id = active_workspace_id(store);
@@ -2335,13 +2327,13 @@ impl LiliaDesktopApp {
             (!project_id.is_empty()).then_some(project_id),
             Some(conversation_id),
         )?;
-        self.sync_browser_viewport(store, None);
+        self.sync_browser_viewport(window_id, None);
         if workspace_switched {
             Self::sync_open_files_project_tabs(store, &active_workspace_id(store));
             self.sync_skills_from_report(store);
             self.sync_workspace_tree_for_project(window_id, None, true)?;
             let _ = self.refresh_diff_with_ctx(window_id, cx, None);
-            self.terminal_follows_workspace(window_id, cx, None)?;
+            self.terminal_follows_workspace(window_id, cx)?;
         }
         Ok(())
     }
@@ -2394,8 +2386,10 @@ impl LiliaDesktopApp {
         store: Store<WorkbenchStore>,
         shown: SelectionLoad,
     ) {
-        let load = store.shell().loading_selection().get_untracked();
-        self.spawn_load_conversation_selection(dispatch_ctx, load.unwrap_or(shown));
+        let loading = store.shell().loading_selection();
+        let chosen = loading.get_untracked();
+        self.spawn_load_conversation_selection(dispatch_ctx, chosen.clone().unwrap_or(shown));
+        loading.set(chosen);
     }
 
     pub(in crate::app) fn spawn_load_conversation_selection(
@@ -2516,7 +2510,7 @@ impl LiliaDesktopApp {
                 Ok(payload) => ShellMsg::ConversationSelectionLoaded(Box::new(payload)),
                 Err(_) => ShellMsg::ConversationSelectionFailed { request_seq },
             };
-            reply(&dispatch_ctx, answer.into());
+            dispatch_ctx.dispatch(answer.into());
         });
     }
 
@@ -2535,10 +2529,13 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         shell.selection_shown().set(request_seq);
+        let chosen = shell.loading_selection().get_untracked().is_some();
         shell.loading_selection().set(None);
         let awaited = store.conversation().timeline().awaited_message();
         awaited.set(None);
-        self.show_toast(store, "error", "会话加载失败，请重试");
+        if chosen {
+            self.show_toast(store, "error", "会话加载失败，请重试");
+        }
         cx.flush_reactive()?;
         Ok(())
     }
@@ -2556,10 +2553,6 @@ impl LiliaDesktopApp {
         let store = session.store;
         if payload.request_seq < store.shell().selection_request().get_untracked() {
             return Ok(());
-        }
-        // Also loaded in the background, which must not close the tasks.
-        if store.shell().active_tab().get_untracked() == WorkbenchTab::Settings {
-            store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
         let workspace_switched = self.apply_conversation_selection_to_store(
             store,
@@ -2611,7 +2604,7 @@ impl LiliaDesktopApp {
         if !attachments.is_empty() {
             self.schedule_attachment_thumbnails(window_id, context, &attachments);
         }
-        self.sync_browser_viewport(store, None);
+        self.sync_browser_viewport(window_id, None);
         if workspace_switched {
             self.sync_workspace_tree_for_project(window_id, context, true)?;
         } else if store.shell().active_tab().get_untracked() == WorkbenchTab::Files {
@@ -2619,7 +2612,7 @@ impl LiliaDesktopApp {
         }
         if workspace_switched {
             self.refresh_diff_with_ctx(window_id, cx, context)?;
-            self.terminal_follows_workspace(window_id, cx, context)?;
+            self.terminal_follows_workspace(window_id, cx)?;
         }
         self.refresh_global_pending_interactions(window_id, None);
         self.persist_workspace_layout_prefs(window_id);
@@ -2685,17 +2678,10 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        if window_id == WindowId::PRIMARY {
-            for (id, session) in &self.windows {
-                if *id != window_id
-                    && let Some(other) = &session.program_context
-                {
-                    let message = Box::new(ShellMsg::RunStatesChanged.into());
-                    other.dispatch(DesktopMessage::ForWindow(*id, message));
-                }
-            }
-        }
         if let Some(session) = self.windows.get(&window_id) {
+            let store = session.store;
+            let shown = store.shell().active_conversation_id().get_untracked();
+            let mut shown_run_ended = false;
             let current = session.store.shell().conversations().get_untracked();
             let mut rows = current.clone();
             {
@@ -2706,6 +2692,9 @@ impl LiliaDesktopApp {
                     };
                     let state = guard.run_states().state(&conversation_id);
                     if row.run_state != state {
+                        shown_run_ended |= row.id == shown
+                            && row.run_state == ConversationRunState::Running
+                            && !Self::is_conversation_generating(store, &shown);
                         row.run_state = state;
                         row.updated_at_ms = crate::store::current_unix_ms();
                     }
@@ -2720,13 +2709,20 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             if changed {
                 self.search_again_soon();
+                self.sync_tray_running_count();
+            }
+            // Another window, the phone or an automation ran it, and only that one was told.
+            if shown_run_ended && let Some(context) = self.dispatch_context_for(window_id, None) {
+                let project = store.shell().active_project_id().get_untracked();
+                let shown = SelectionLoad {
+                    project_id: (!project.is_empty()).then_some(project),
+                    conversation_id: Some(shown),
+                    current_conversation_id: None,
+                };
+                self.spawn_reload_selection(context, store, shown);
             }
         }
         self.refresh_global_pending_interactions(window_id, None);
-        if window_id != WindowId::PRIMARY {
-            // What a turn reports arrives in the main window.
-            return Ok(());
-        }
         self.send_waiting_prompt(window_id, cx, None)
     }
 
@@ -2743,9 +2739,7 @@ impl LiliaDesktopApp {
                 let conversations = guard.list_conversations().unwrap_or_default();
                 let rows = collect_global_pending_interactions(&guard, &projects, &conversations);
                 drop(guard);
-                let refreshed = Box::new(ShellMsg::GlobalPendingRefreshed(rows).into());
-                let window = dispatch_ctx.window_id();
-                dispatch_ctx.dispatch(DesktopMessage::ForWindow(window, refreshed));
+                dispatch_ctx.dispatch(ShellMsg::GlobalPendingRefreshed(rows).into());
             });
             return;
         }

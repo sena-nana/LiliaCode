@@ -482,6 +482,30 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
+    pub(super) fn show_lsp_diagnostics(
+        &self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        path: &str,
+        diagnostics: Vec<LspDiagnosticRow>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let shown = session.store.tools().files().lsp_diagnostics();
+        let path = path.trim().replace('\\', "/");
+        let current = shown.get_untracked();
+        let mut merged = current.clone();
+        merged.retain(|row| row.path.trim().replace('\\', "/") != path);
+        merged.extend(diagnostics);
+        merged.truncate(200);
+        if merged != current {
+            shown.set(merged);
+            cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
     pub(in crate::app) fn sync_active_buffer_to_lsp(
         &mut self,
         window_id: WindowId,

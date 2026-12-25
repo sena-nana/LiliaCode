@@ -1595,7 +1595,7 @@ fn m9_dual_track_terminal_pty_spawn_echo_resize_close_and_agent_cancel() {
 
     // Spawn a second real persistent interactive ConPTY tab
     let sid = app
-        .pty_spawn_tab(WindowId::PRIMARY, document.context_mut(), None)
+        .pty_spawn_tab(WindowId::PRIMARY, document.context_mut())
         .expect("spawn pty tab");
     assert!(!sid.is_empty());
     assert_ne!(sid, auto_id);

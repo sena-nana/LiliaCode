@@ -1025,7 +1025,7 @@ impl LiliaDesktopApp {
                 title.clone()
             };
             self.show_toast(store, toast_tone, &toast_msg);
-            if !self.ui.window_focused || self.ui.window_hidden {
+            if !self.is_in_front() {
                 let _ = lilia_platform::send_desktop_notification(&title, &body);
             }
         }

@@ -9,7 +9,6 @@ use lilia_harness::{
     UsageRange,
 };
 use lilia_product::{MilestoneChange, TaskChange};
-use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::{ActionId, StableNodeId};
 use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
@@ -126,7 +125,7 @@ pub enum WorkplaceMsg {
     },
     /// The project cannot have worktrees, so the choice is taken back.
     WorktreeUnavailable(String),
-    /// Another window changed where this conversation works.
+    /// Another window changed where this conversation works or what it remembers.
     PlaceChanged(String),
     SetBranch(String),
     PlaceSettled(String),
@@ -352,6 +351,8 @@ pub enum ShellMsg {
     AnswerProjectCommands(bool),
     /// A conversation started or stopped working, possibly from the phone or an automation.
     RunStatesChanged,
+    /// The light or dark or the appearance settings of the app were chosen in one of its windows.
+    AppearanceChosen,
     GlobalPendingRefreshed(Vec<crate::store::GlobalPendingInteractionRow>),
     OpenSidebarContextMenu {
         kind: crate::store::SidebarMenuKind,
@@ -1007,6 +1008,8 @@ pub enum CodingMsg {
         path: String,
         diagnostics: Vec<crate::store::LspDiagnosticRow>,
     },
+    /// From a language server. The path of the file is not relative to the project of a window.
+    LspDiagnosticsPublished(lilia_harness::LspFileDiagnostics),
     WorkspaceFilesWatchTriggered,
     ExpandFullDiff,
     FullDiffLoaded {
@@ -1133,6 +1136,14 @@ pub enum CodingMsg {
     SetFilesShowAllDiagnostics(bool),
 }
 
+/// Where the picture of a browser tab lies in the textures of every window.
+#[derive(Clone, Debug)]
+pub struct BrowserPicture {
+    pub tab_key: String,
+    pub slot: String,
+    pub size: [u32; 2],
+}
+
 #[derive(Debug)]
 pub enum TerminalBrowserMsg {
     SetTerminalSubtab(&'static str),
@@ -1232,6 +1243,8 @@ pub enum TerminalBrowserMsg {
         height: u32,
         rgba: Vec<u8>,
     },
+    /// What a tab shows now, for the other windows that show the tab.
+    BrowserPictureChanged(BrowserPicture),
     BrowserSnapshotDecodeFailed {
         tab_key: String,
         artifact_path: String,
@@ -1750,19 +1763,80 @@ pub enum DesktopMessage {
     TerminalBrowser(TerminalBrowserMsg),
     Settings(SettingsMsg),
     BackgroundTasksFinished,
-    /// What another thread sends arrives in the main window unless it names its own. Dropped if that
-    /// is closed.
-    ForWindow(WindowId, Box<DesktopMessage>),
     #[cfg(debug_assertions)]
     AgentDebug(crate::agent_debug::DebugRequestEnvelope),
 }
 
-/// Sends `message` to the window of `context`.
-pub fn reply(context: &RuntimeProgramContext<DesktopMessage>, message: DesktopMessage) {
-    context.dispatch(DesktopMessage::ForWindow(
-        context.window_id(),
-        Box::new(message),
-    ));
+impl DesktopMessage {
+    /// A copy, if this is news of a service that all windows share. Every window takes it in,
+    /// whichever one it was sent from.
+    pub(crate) fn for_every_window(&self) -> Option<Self> {
+        match self {
+            Self::Shell(ShellMsg::RunStatesChanged) => Some(ShellMsg::RunStatesChanged.into()),
+            Self::Shell(ShellMsg::AppearanceChosen) => Some(ShellMsg::AppearanceChosen.into()),
+            Self::TerminalBrowser(TerminalBrowserMsg::PtyWakeup(event)) => {
+                Some(TerminalBrowserMsg::PtyWakeup(event.clone()).into())
+            }
+            Self::Coding(CodingMsg::LspDiagnosticsPublished(file)) => {
+                Some(CodingMsg::LspDiagnosticsPublished(file.clone()).into())
+            }
+            Self::Conversation(ConversationMsg::SubagentApprovalsSynced(rows)) => {
+                Some(ConversationMsg::SubagentApprovalsSynced(rows.clone()).into())
+            }
+            Self::Conversation(ConversationMsg::SessionActivitySynced(activity)) => {
+                Some(ConversationMsg::SessionActivitySynced(activity.clone()).into())
+            }
+            Self::Settings(SettingsMsg::McpElicitationsSynced(rows)) => {
+                Some(SettingsMsg::McpElicitationsSynced(rows.clone()).into())
+            }
+            _ => None,
+        }
+    }
+
+    /// What another window has to take in once the window it was sent from has closed, because it
+    /// changes more than that window.
+    pub(crate) fn after_its_window(mut self) -> Option<Self> {
+        if let Self::Settings(SettingsMsg::M10OperationCompleted {
+            clear_memory_draft,
+            clear_automation_draft,
+            ..
+        }) = &mut self
+        {
+            // The drafts of the other window are not what was saved.
+            *clear_memory_draft = false;
+            *clear_automation_draft = false;
+        }
+        matches!(
+            self,
+            Self::Conversation(
+                ConversationMsg::TurnFinished { .. }
+                    | ConversationMsg::CompactSessionCompleted { .. }
+                    | ConversationMsg::InlineImagesDecoded(_)
+                    | ConversationMsg::AttachmentThumbnailsDecoded(_)
+            ) | Self::Shell(
+                ShellMsg::ApplyPendingCliPrompt(_)
+                    | ShellMsg::ApplyLaunchRequest(_)
+                    | ShellMsg::NotificationActivated { .. }
+                    | ShellMsg::TrayActivated
+                    | ShellMsg::ProjectFolderOpened {
+                        pending_prompt: Some(_),
+                        ..
+                    }
+            ) | Self::Workplace(WorkplaceMsg::PlaceSettled(_))
+                | Self::Settings(
+                    SettingsMsg::AutomationTickCompleted { .. }
+                        | SettingsMsg::M10OperationCompleted { .. }
+                        | SettingsMsg::RemoteSynced { .. }
+                )
+                | Self::TerminalBrowser(
+                    TerminalBrowserMsg::BrowserScreencastFrameDecoded { .. }
+                        | TerminalBrowserMsg::BrowserSnapshotDecoded { .. }
+                        | TerminalBrowserMsg::BrowserSnapshotDecodeFailed { .. }
+                        | TerminalBrowserMsg::BrowserSurfaceInputFinished { .. }
+                )
+        )
+        .then_some(self)
+    }
 }
 
 impl From<ShellMsg> for DesktopMessage {

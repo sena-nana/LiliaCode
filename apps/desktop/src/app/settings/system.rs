@@ -946,7 +946,7 @@ impl LiliaDesktopApp {
             report.imported.memories,
             report.imported.automations
         );
-        self.sync_store_from_harness(store, None, None, Some(msg.clone()))?;
+        self.sync_store_from_harness(window_id, None, None, Some(msg.clone()))?;
         self.sync_m10_settings_data(store);
         self.show_toast(store, "success", msg);
         self.sync_breadcrumb(window_id, cx)?;

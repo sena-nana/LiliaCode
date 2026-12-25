@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -13,6 +13,7 @@ use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
+use crate::app::settings::collect_mcp_elicitation_rows;
 use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::messages::{ConversationMsg, DesktopMessage, SubagentApprovalChoice};
 use crate::store::{
@@ -82,20 +83,33 @@ fn collect_subagent_approvals(
         .collect()
 }
 
+/// The turn that watches the processes of a conversation, by what says that it has ended.
+pub(in crate::app) type ProcessWatches = std::sync::Mutex<HashMap<ConversationId, Arc<AtomicBool>>>;
+
 /// Reports what a session's agent is doing until its turn and all its processes have ended.
 pub(in crate::app) fn watch_session_activity(
     harness: &Arc<RwLock<LiliaHarnessRuntime>>,
     queue: &SubagentApprovalQueue,
-    watched: &std::sync::Mutex<BTreeSet<String>>,
+    watches: &ProcessWatches,
     context: &RuntimeProgramContext<DesktopMessage>,
     conversation_id: &ConversationId,
-    turn_ended: &AtomicBool,
+    turn_ended: &Arc<AtomicBool>,
 ) {
-    // Only the process watch outlives the turn, and one per session is enough.
+    // Only the process watch outlives the turn. The one of a later turn takes over from it.
+    let watch = || {
+        watches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    watch().insert(conversation_id.clone(), Arc::clone(turn_ended));
+    let is_latest = |watches: &HashMap<ConversationId, Arc<AtomicBool>>| {
+        watches
+            .get(conversation_id)
+            .is_some_and(|latest| Arc::ptr_eq(latest, turn_ended))
+    };
     let harness = Arc::downgrade(harness);
     let mut last_activity = None;
     let mut last_approvals = Vec::new();
-    let mut holds_watch = false;
     loop {
         let ended = turn_ended.load(Ordering::Acquire);
         let Some(shared) = harness.upgrade() else {
@@ -118,19 +132,12 @@ pub(in crate::app) fn watch_session_activity(
                 last_activity = Some(activity.clone());
                 context.dispatch(ConversationMsg::SessionActivitySynced(Box::new(activity)).into());
             }
-            if ended {
-                if !running {
-                    break;
-                }
-                if !holds_watch {
-                    holds_watch = watched.lock().is_ok_and(|mut conversations| {
-                        conversations.insert(conversation_id.as_str().to_owned())
-                    });
-                    if !holds_watch {
-                        return;
-                    }
-                }
+            if ended && !running {
+                break;
             }
+        }
+        if ended && !is_latest(&watch()) {
+            return;
         }
         std::thread::sleep(if ended {
             PROCESS_POLL_INTERVAL
@@ -138,8 +145,9 @@ pub(in crate::app) fn watch_session_activity(
             TURN_POLL_INTERVAL
         });
     }
-    if holds_watch && let Ok(mut conversations) = watched.lock() {
-        conversations.remove(conversation_id.as_str());
+    let mut watches = watch();
+    if is_latest(&watches) {
+        watches.remove(conversation_id);
     }
 }
 
@@ -231,11 +239,19 @@ impl LiliaDesktopApp {
         approvals.set(rows);
         if let Some(row) = added {
             let message = format!("子代理请求使用 `{}`", row.tool);
-            if store.shell().active_conversation_id().get_untracked() != row.conversation_id {
+            let shown = self.windows.values().any(|window| {
+                window
+                    .store
+                    .shell()
+                    .active_conversation_id()
+                    .get_untracked()
+                    == row.conversation_id
+            });
+            if !shown {
                 self.show_toast(store, "warning", message.clone());
                 self.sync_window_toast(window_id, cx)?;
             }
-            if !self.ui.window_focused {
+            if !self.is_in_front() && self.is_first_window(window_id) {
                 let _ = lilia_platform::send_desktop_notification_with_tag(
                     "子代理等待批准",
                     &message,
@@ -245,6 +261,31 @@ impl LiliaDesktopApp {
         }
         cx.flush_reactive()?;
         Ok(())
+    }
+
+    /// Shows a window that opens what is waiting for the user already.
+    pub(in crate::app) fn show_waiting_requests(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(store) = self.windows.get(&window_id).map(|window| window.store) else {
+            return Ok(());
+        };
+        let (approvals, elicitations) = {
+            let harness = self.harness_read();
+            (
+                collect_subagent_approvals(&harness, &self.subagent_approvals),
+                collect_mcp_elicitation_rows(&harness),
+            )
+        };
+        self.apply_mcp_elicitations_update(window_id, store, elicitations);
+        self.apply_subagent_approvals(window_id, cx, approvals)
+    }
+
+    /// The one window that does what is done once for all, or for a window that has closed.
+    pub(in crate::app) fn is_first_window(&self, window_id: WindowId) -> bool {
+        self.windows.keys().min() == Some(&window_id)
     }
 
     pub(in crate::app) fn decide_subagent_approval(

@@ -28,7 +28,7 @@ use crate::store::{
 use crate::target_ids;
 
 mod milestones;
-mod overview;
+pub(super) mod overview;
 
 struct Page {
     desk: Desk,

@@ -26,7 +26,9 @@ use crate::composer::{
     attachments_to_content_parts, expand_prompt_mentions_with_mcp, format_mcp_resource_value,
     format_prompt_with_attachments, parse_slash_command, unrecognized_slash_command,
 };
-use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg, TerminalBrowserMsg};
+use crate::messages::{
+    ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg, TerminalBrowserMsg, WorkplaceMsg,
+};
 use crate::store::{
     AskUserCardRow, AskUserOptionRow, AskUserQuestionRow, ComposerStoreStoreFields,
     ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, FilesStoreStoreFields,
@@ -870,7 +872,7 @@ impl LiliaDesktopApp {
         self.persistence.remove_conversation_draft(&conversation_id);
         self.persist_drafts_sync();
         self.sync_store_from_harness(
-            store,
+            window_id,
             (!project_id.is_empty()).then_some(project_id.as_str()),
             Some(&conversation_id),
             None,
@@ -1407,7 +1409,7 @@ impl LiliaDesktopApp {
                 active_conversation.as_str()
             };
             self.sync_store_from_harness(
-                store,
+                window_id,
                 (!active_project.is_empty()).then_some(active_project.as_str()),
                 Some(sync_conversation),
                 None,
@@ -1455,7 +1457,7 @@ impl LiliaDesktopApp {
             "已关闭计划模式"
         };
         self.sync_store_from_harness(
-            store,
+            window_id,
             (!project_id.is_empty()).then_some(project_id.as_str()),
             Some(&conversation_id),
             None,
@@ -1515,7 +1517,7 @@ impl LiliaDesktopApp {
             store.shell().active_tab().set(WorkbenchTab::Conversation);
         }
         self.sync_store_from_harness(
-            store,
+            window_id,
             (!project_id.is_empty()).then_some(project_id.as_str()),
             Some(forked.id.as_str()),
             None,
@@ -1649,12 +1651,15 @@ impl LiliaDesktopApp {
                 };
                 if active_conversation == conversation_id {
                     self.sync_store_from_harness(
-                        store,
+                        window_id,
                         (!current_project.is_empty()).then_some(current_project.as_str()),
                         Some(conversation_id),
                         None,
                     )?;
                 }
+                self.tell_other_windows(window_id, || {
+                    WorkplaceMsg::PlaceChanged(conversation_id.to_owned()).into()
+                });
                 self.show_toast(store, "info", msg);
             }
             Err(err) => {
@@ -1788,7 +1793,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if !Self::is_conversation_generating(store, conversation_id) {
+        if !self.is_conversation_running(store, conversation_id) {
             return Ok(());
         }
         if let Ok(parsed) = ConversationId::new(conversation_id) {
@@ -1859,7 +1864,7 @@ impl LiliaDesktopApp {
         }
         let active_project = store.shell().active_project_id().get_untracked();
         self.sync_store_from_harness(
-            store,
+            window_id,
             (!active_project.is_empty()).then_some(active_project.as_str()),
             (!conversation_id.is_empty()).then_some(conversation_id.as_str()),
             None,
@@ -2004,7 +2009,7 @@ impl LiliaDesktopApp {
             let _ = exec.run_prepared_turn(&prepared)?;
             let current_project = store.shell().active_project_id().get_untracked();
             self.sync_store_from_harness(
-                store,
+                window_id,
                 (!current_project.is_empty()).then_some(current_project.as_str()),
                 Some(&conversation_id),
                 None,

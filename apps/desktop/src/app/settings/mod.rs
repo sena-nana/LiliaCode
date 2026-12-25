@@ -9,7 +9,7 @@ use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
-use crate::messages::{DesktopMessage, SettingsMsg, reply};
+use crate::messages::{DesktopMessage, SettingsMsg};
 use crate::store::{
     ContextProviderRow, RuntimeScopeRow, RuntimeToolRow, SettingsEditor, SettingsSection,
     SettingsStoreStoreFields, ShellStoreStoreFields, TelemetrySnapshot, UserPluginRow,
@@ -454,7 +454,7 @@ impl LiliaDesktopApp {
                     match result {
                         Ok((msg, m10)) => {
                             store.settings().legacy_preview_ready().set(false);
-                            self.sync_store_from_harness(store, None, None, Some(msg.clone()))?;
+                            self.sync_store_from_harness(window_id, None, None, Some(msg.clone()))?;
                             apply_m10_settings_payload(store, *m10);
                             self.show_toast(store, "success", msg);
                             self.sync_breadcrumb(window_id, cx)?;
@@ -1092,16 +1092,14 @@ impl LiliaDesktopApp {
                 let (extras, elicitations) =
                     collect_mcp_extras_and_elicitations(&guard, &workspace);
                 drop(guard);
-                reply(
-                    &dispatch_ctx,
+                dispatch_ctx.dispatch(
                     SettingsMsg::McpExtrasSynced {
                         extras,
                         elicitations,
                     }
                     .into(),
                 );
-                reply(
-                    &dispatch_ctx,
+                dispatch_ctx.dispatch(
                     SettingsMsg::McpRowsLoaded {
                         rows: mcp_rows,
                         toast: None,
@@ -1109,8 +1107,7 @@ impl LiliaDesktopApp {
                     }
                     .into(),
                 );
-                reply(
-                    &dispatch_ctx,
+                dispatch_ctx.dispatch(
                     SettingsMsg::PluginOperationCompleted {
                         toast_tone: "info",
                         toast_msg: String::from("已刷新运行环境与扩展配置"),
@@ -1177,8 +1174,7 @@ impl LiliaDesktopApp {
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
                 if let Ok(providers) = collect_providers_sync_payload(&guard) {
-                    reply(
-                        &dispatch_ctx,
+                    dispatch_ctx.dispatch(
                         SettingsMsg::ProvidersSynced {
                             payload: Box::new(providers),
                             toast: None,
@@ -1189,25 +1185,20 @@ impl LiliaDesktopApp {
                     );
                 }
                 let m10 = collect_m10_settings_payload(&guard);
-                reply(
-                    &dispatch_ctx,
-                    SettingsMsg::M10SettingsLoaded(Box::new(m10)).into(),
-                );
+                dispatch_ctx.dispatch(SettingsMsg::M10SettingsLoaded(Box::new(m10)).into());
                 if needs_extensions {
                     let mcp_rows = collect_mcp_server_rows(&guard, &workspace);
                     let (extras, elicitations) =
                         collect_mcp_extras_and_elicitations(&guard, &workspace);
                     let introspection = guard.inspect_runtime().ok();
-                    reply(
-                        &dispatch_ctx,
+                    dispatch_ctx.dispatch(
                         SettingsMsg::McpExtrasSynced {
                             extras,
                             elicitations,
                         }
                         .into(),
                     );
-                    reply(
-                        &dispatch_ctx,
+                    dispatch_ctx.dispatch(
                         SettingsMsg::McpRowsLoaded {
                             rows: mcp_rows,
                             toast: None,
@@ -1216,8 +1207,7 @@ impl LiliaDesktopApp {
                         .into(),
                     );
                     if introspection.is_some() {
-                        reply(
-                            &dispatch_ctx,
+                        dispatch_ctx.dispatch(
                             SettingsMsg::PluginOperationCompleted {
                                 toast_tone: "info",
                                 toast_msg: String::new(),
@@ -1229,10 +1219,7 @@ impl LiliaDesktopApp {
                     }
                 } else {
                     let elicitations = collect_mcp_elicitation_rows(&guard);
-                    reply(
-                        &dispatch_ctx,
-                        SettingsMsg::McpElicitationsSynced(elicitations).into(),
-                    );
+                    dispatch_ctx.dispatch(SettingsMsg::McpElicitationsSynced(elicitations).into());
                 }
             });
             self.sync_breadcrumb(window_id, cx)?;
@@ -1368,7 +1355,7 @@ impl LiliaDesktopApp {
 
     pub(in crate::app) fn apply_mcp_elicitations_update(
         &mut self,
-        _window_id: WindowId,
+        window_id: WindowId,
         store: Store<WorkbenchStore>,
         mut elicitations: Vec<crate::store::McpElicitationRow>,
     ) {
@@ -1426,7 +1413,7 @@ impl LiliaDesktopApp {
                         new_req.server_name, new_req.message
                     ),
                 );
-                if !self.ui.window_focused {
+                if !self.is_in_front() && self.is_first_window(window_id) {
                     let title = format!("MCP 服务 {} 等待确认", new_req.server_name);
                     let body = new_req.message.clone();
                     let _ = lilia_platform::send_desktop_notification_with_tag(

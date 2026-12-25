@@ -20,6 +20,7 @@ use super::desk::{Desk, open_app, snapshot};
 use super::project_page::run;
 use super::snapshots::{Host, host_of};
 use super::support::{ScriptedAdapter, text};
+use crate::app::LiliaDesktopApp;
 use crate::messages::{ConversationMsg, DesktopMessage, ProjectPageMsg, SettingsMsg, ShellMsg};
 use crate::store::{
     AwaitedMessage, ConversationRow, ConversationStoreStoreFields, MessageHits,
@@ -291,9 +292,9 @@ fn a_message_the_window_does_not_show_yet_is_loaded_and_a_gone_one_is_not_replac
 }
 
 /// The application with the threads it starts, and with more than one window.
-struct Running {
-    host: Host,
-    _dirs: (tempfile::TempDir, tempfile::TempDir),
+pub(super) struct Running {
+    pub(super) host: Host,
+    _dirs: Vec<tempfile::TempDir>,
 }
 
 impl Running {
@@ -317,20 +318,24 @@ impl Running {
             };
             conversations.iter().map(add).collect()
         };
-        let mut running = Self {
-            host: host_of(app),
-            _dirs: dirs,
-        };
+        let mut running = Self::with(app, vec![dirs.0, dirs.1]);
         running.select(&running.active());
         (running, ids)
     }
 
-    fn turn(&mut self) {
+    pub(super) fn with(app: LiliaDesktopApp, dirs: Vec<tempfile::TempDir>) -> Self {
+        Self {
+            host: host_of(app),
+            _dirs: dirs,
+        }
+    }
+
+    pub(super) fn turn(&mut self) {
         self.host.turn();
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    fn turn_until(&mut self, what: &str, is_so: impl Fn(&Self) -> bool) {
+    pub(super) fn turn_until(&mut self, what: &str, is_so: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !is_so(self) {
             assert!(Instant::now() < deadline, "{what}");
@@ -338,14 +343,14 @@ impl Running {
         }
     }
 
-    fn turn_for(&mut self, time: Duration) {
+    pub(super) fn turn_for(&mut self, time: Duration) {
         let end = Instant::now() + time;
         while Instant::now() < end {
             self.turn();
         }
     }
 
-    fn select(&mut self, id: &str) {
+    pub(super) fn select(&mut self, id: &str) {
         self.host
             .update(ShellMsg::SelectConversation(id.to_owned()).into());
         let id = id.to_owned();
@@ -354,7 +359,7 @@ impl Running {
         });
     }
 
-    fn open_window(&mut self, conversation: &str) -> WindowId {
+    pub(super) fn open_window(&mut self, conversation: &str) -> WindowId {
         let message = ShellMsg::OpenConversationInNewWindow(conversation.to_owned());
         self.host.update(message.into());
         self.turn_until("the window opens", |running| {
@@ -364,7 +369,7 @@ impl Running {
         ids.find(|id| *id != WindowId::PRIMARY).unwrap()
     }
 
-    fn store(&self, window: WindowId) -> Store<WorkbenchStore> {
+    pub(super) fn store(&self, window: WindowId) -> Store<WorkbenchStore> {
         let app = &self.host.program().state.inner;
         app.window_session(window).unwrap().store
     }
@@ -375,8 +380,7 @@ impl Running {
     }
 
     fn send(&mut self, window: WindowId, message: impl Into<DesktopMessage>) {
-        let message = Box::new(message.into());
-        self.host.update(DesktopMessage::ForWindow(window, message));
+        self.host.context_for(window).dispatch(message.into());
         self.turn();
     }
 
@@ -566,6 +570,18 @@ fn a_conversation_that_fails_to_load_is_not_opened_later() {
     );
     assert!(shell.toast_visible().get_untracked());
 
+    // What is loaded again without being asked for fails without a word.
+    let failed = shell.toast_message().get_untracked();
+    shell.toast_message().set(String::new());
+    rename("conversations", "gone");
+    running.host.update(ended(&ids[1]));
+    running.turn_until("the reload fails", |_| {
+        shell.selection_shown().get_untracked() == shell.selection_request().get_untracked()
+    });
+    running.turn_for(Duration::from_millis(500));
+    rename("gone", "conversations");
+    assert_ne!(shell.toast_message().get_untracked(), failed);
+
     running.host.update(ended(&ids[1]));
     running.turn_for(Duration::from_millis(500));
     assert_eq!(running.active(), ids[1]);
@@ -674,7 +690,7 @@ fn run_states_reach_every_window_once() {
             .settled
     );
     assert_eq!(running.active(), shown);
-    assert_eq!(request.get_untracked(), before);
+    assert_eq!(request.get_untracked(), before + 1);
 }
 
 #[test]

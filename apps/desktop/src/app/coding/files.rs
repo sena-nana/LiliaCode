@@ -1586,6 +1586,7 @@ impl LiliaDesktopApp {
 
     /// Forgets the open files of a workspace that is gone, in all windows.
     pub(in crate::app) fn drop_open_files_of(&mut self, workspace: &str) {
+        let mut changed = None;
         for (&window_id, session) in &self.windows {
             let files = session.store.tools().files();
             files
@@ -1596,9 +1597,12 @@ impl LiliaDesktopApp {
                 files.pending_close_dirty_tab().set(String::new());
                 files.pending_close_panel_confirm().set(false);
                 Self::clear_selected_file_fields(session.store);
-                // Any message makes the window draw what changed.
-                self.tasks.dispatch(window_id, ShellMsg::RunStatesChanged);
+                changed = Some(window_id);
             }
+        }
+        if let Some(window_id) = changed {
+            // It makes every window draw what changed.
+            self.tasks.dispatch(window_id, ShellMsg::RunStatesChanged);
         }
         self.sync_unsaved_files();
     }

@@ -31,7 +31,7 @@ impl LiliaDesktopApp {
         if let Some(mode) = mode_for_action_id(action) {
             self.switch_session_mode(&current_conversation, mode)?;
             self.sync_store_from_harness(
-                store,
+                window_id,
                 (!current_project.is_empty()).then_some(current_project.as_str()),
                 (!current_conversation.is_empty()).then_some(current_conversation.as_str()),
                 Some(format!(
@@ -73,9 +73,14 @@ impl LiliaDesktopApp {
         }
 
         if action.as_str() == ACTION_TOGGLE_THEME {
-            let next = match self.ui.appearance {
-                ThemeAppearance::Light => ThemeAppearance::Dark,
-                ThemeAppearance::Dark | ThemeAppearance::Custom => ThemeAppearance::Light,
+            let shows_light = self.windows.get(&window_id).is_some_and(|session| {
+                session.store.shell().theme_name().get_untracked()
+                    == appearance_name(ThemeAppearance::Light)
+            });
+            let next = if shows_light {
+                ThemeAppearance::Dark
+            } else {
+                ThemeAppearance::Light
             };
             return self.set_theme(window_id, cx, next);
         }
@@ -605,10 +610,7 @@ impl LiliaDesktopApp {
         pref: ThemePreference,
     ) -> Result<(), DesktopError> {
         self.ui.theme_preference = pref;
-        let resolved = pref.resolve(self.ui.system_appearance);
-        self.ui.appearance = resolved;
-        let theme_str = appearance_name(resolved);
-        let pref_str = pref.as_str();
+        self.ui.appearance = pref.resolve(self.ui.system_appearance);
         let home = self.harness_read().paths().home().to_path_buf();
         if self.dispatch_context_for(window_id, None).is_some() {
             std::thread::spawn(move || {
@@ -617,20 +619,8 @@ impl LiliaDesktopApp {
         } else {
             let _ = write_theme_preference_to_home(&home, pref);
         }
-        install_theme_definition(cx, &self.theme_definition())?;
-        if let Some(session) = self.windows.get(&window_id) {
-            if session.store.shell().theme_name().get_untracked() != theme_str {
-                session.store.shell().theme_name().set(theme_str.to_owned());
-            }
-            if session.store.shell().theme_preference().get_untracked() != pref_str {
-                session
-                    .store
-                    .shell()
-                    .theme_preference()
-                    .set(pref_str.to_owned());
-            }
-        }
-        cx.flush_reactive()?;
+        self.show_appearance(window_id, cx)?;
+        self.tasks.dispatch(window_id, ShellMsg::AppearanceChosen);
         Ok(())
     }
 
@@ -658,8 +648,6 @@ impl LiliaDesktopApp {
             self.ui.appearance = next_pref.resolve(self.ui.system_appearance);
         }
         let pref = self.ui.theme_preference;
-        let pref_str = pref.as_str();
-        let theme_str = appearance_name(self.ui.appearance);
         let home = self.harness_read().paths().home().to_path_buf();
         let settings_snapshot = self.ui.appearance_settings;
         if self.dispatch_context_for(window_id, None).is_some() {
@@ -671,27 +659,37 @@ impl LiliaDesktopApp {
             let _ = write_theme_preference_to_home(&home, pref);
             let _ = write_appearance_settings_to_home(&home, &settings_snapshot);
         }
-        install_theme_definition(cx, &self.theme_definition())?;
-        if let Some(session) = self.windows.get(&window_id) {
-            if session.store.shell().theme_name().get_untracked() != theme_str {
-                session.store.shell().theme_name().set(theme_str.to_owned());
-            }
-            if session.store.shell().theme_preference().get_untracked() != pref_str {
-                session
-                    .store
-                    .shell()
-                    .theme_preference()
-                    .set(pref_str.to_owned());
-            }
-            if session.store.shell().appearance_settings().get_untracked()
-                != self.ui.appearance_settings
-            {
-                session
-                    .store
-                    .shell()
-                    .appearance_settings()
-                    .set(self.ui.appearance_settings);
-            }
+        self.show_appearance(window_id, cx)?;
+        self.tasks.dispatch(window_id, ShellMsg::AppearanceChosen);
+        Ok(())
+    }
+
+    /// Brings a window to the light or dark and the appearance settings of the app.
+    pub(in crate::app) fn show_appearance(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let shell = session.store.shell();
+        let theme = appearance_name(self.ui.appearance);
+        let preference = self.ui.theme_preference.as_str();
+        let settings = self.ui.appearance_settings;
+        let same_theme = shell.theme_name().get_untracked() == theme;
+        let same_settings = shell.appearance_settings().get_untracked() == settings;
+        if !same_theme || !same_settings {
+            install_theme_definition(cx, &self.theme_definition())?;
+        }
+        if !same_theme {
+            shell.theme_name().set(theme.to_owned());
+        }
+        if !same_settings {
+            shell.appearance_settings().set(settings);
+        }
+        if shell.theme_preference().get_untracked() != preference {
+            shell.theme_preference().set(preference.to_owned());
         }
         cx.flush_reactive()?;
         Ok(())

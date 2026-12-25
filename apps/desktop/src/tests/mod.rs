@@ -13,6 +13,7 @@ mod snapshots;
 #[path = "../../../../crates/lilia-harness/tests/support/mod.rs"]
 mod support;
 mod turn_result;
+mod windows;
 mod workbench;
 mod workplace;
 

@@ -893,6 +893,8 @@ pub(crate) fn moved(err: &reqwest::Error, what: &'static str) -> Option<McpError
             let mut url = url.clone();
             url.set_query(None);
             url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
             let address = visible(url.as_str());
             return Some(McpError::Moved { what, address });
         }

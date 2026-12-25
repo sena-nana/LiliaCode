@@ -16,6 +16,7 @@ pub(crate) use composer::{reasoning_effort_to_step, step_to_reasoning_effort};
 pub use timeline_row::build_timeline_row;
 pub(crate) use workplace::build_workplace_menu;
 
+use lilia_harness::ConversationRunState;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
@@ -56,6 +57,17 @@ pub(crate) fn is_active_conversation_generating(store: Store<WorkbenchStore>) ->
             .get()
             .iter()
             .any(|id| id == &active_conversation)
+}
+
+/// Also if another window, the phone or an automation runs it.
+pub(crate) fn is_active_conversation_running(store: Store<WorkbenchStore>) -> bool {
+    let active_conversation = store.shell().active_conversation_id().get();
+    is_active_conversation_generating(store)
+        || store.shell().conversations().with(|rows| {
+            rows.iter().any(|row| {
+                row.id == active_conversation && row.run_state == ConversationRunState::Running
+            })
+        })
 }
 
 pub(crate) fn active_live_stream(

@@ -71,7 +71,7 @@ impl LiliaDesktopApp {
                     .browser()
                     .browser_visible_window()
                     .set(is_visible);
-                self.sync_browser_viewport(store, None);
+                self.sync_browser_viewport(window_id, None);
                 self.show_toast(
                     store,
                     "info",
@@ -97,12 +97,11 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         scope: &BrowserScope,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        if !self.windows.contains_key(&window_id) {
             return Ok(());
-        };
-        let store = session.store;
+        }
         self.harness_read().browser_human_takeover(scope)?;
-        self.sync_browser_viewport(store, Some(scope));
+        self.sync_browser_viewport(window_id, Some(scope));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -113,12 +112,11 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         scope: &BrowserScope,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        if !self.windows.contains_key(&window_id) {
             return Ok(());
-        };
-        let store = session.store;
+        }
         self.harness_read().browser_human_resume(scope)?;
-        self.sync_browser_viewport(store, Some(scope));
+        self.sync_browser_viewport(window_id, Some(scope));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -129,12 +127,11 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         scope: &BrowserScope,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        if !self.windows.contains_key(&window_id) {
             return Ok(());
-        };
-        let store = session.store;
+        }
         self.harness_read().browser_close_scope(scope)?;
-        self.sync_browser_viewport(store, None);
+        self.sync_browser_viewport(window_id, None);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -145,13 +142,12 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         request_id: u64,
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        if !self.windows.contains_key(&window_id) {
             return Ok(());
-        };
-        let store = session.store;
+        }
         self.harness_read()
             .browser_decide_host_request(request_id, BrowserHostDecision::Reject)?;
-        self.sync_browser_viewport(store, None);
+        self.sync_browser_viewport(window_id, None);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -375,9 +371,13 @@ impl LiliaDesktopApp {
 
     pub(in crate::app) fn sync_browser_viewport(
         &mut self,
-        store: Store<WorkbenchStore>,
+        window_id: WindowId,
         preferred_scope: Option<&BrowserScope>,
     ) {
+        let Some(session) = self.windows.get(&window_id) else {
+            return;
+        };
+        let store = session.store;
         self.sync_browser(store);
         let tabs = store.tools().browser().browser_tabs().get_untracked();
         let target_key = preferred_scope
@@ -454,11 +454,7 @@ impl LiliaDesktopApp {
                     .browser()
                     .browser_viewport_size()
                     .set(Some(dims));
-            } else if let Some(ctx) = self
-                .windows
-                .values()
-                .find_map(|session| session.program_context.clone())
-            {
+            } else if let Some(ctx) = self.dispatch_context_for(window_id, None) {
                 let decode_key = (tab.key.clone(), artifact.clone(), tab.page_version);
                 if self.media.browser_pending_decodes.insert(decode_key) {
                     let tab_key = tab.key.clone();
@@ -596,26 +592,50 @@ impl LiliaDesktopApp {
             rgba: Arc::from(rgba),
             uploaded_windows,
         });
-        if let Some(session) = self.windows.get(&window_id) {
-            let store = session.store;
-            if store
-                .tools()
-                .browser()
-                .active_browser_tab_key()
-                .get_untracked()
-                == tab_key
-            {
-                store.tools().browser().browser_viewport_slot().set(slot);
-                store
-                    .tools()
-                    .browser()
-                    .browser_viewport_size()
-                    .set(Some([width, height]));
-                cx.flush_reactive()?;
-            }
+        self.browser_picture_changed(
+            window_id,
+            cx,
+            BrowserPicture {
+                tab_key,
+                slot,
+                size: [width, height],
+            },
+        )
+    }
+
+    /// Shows it in this window and in the others that show the tab.
+    fn browser_picture_changed(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        picture: BrowserPicture,
+    ) -> Result<(), DesktopError> {
+        self.tell_other_windows(window_id, || {
+            TerminalBrowserMsg::BrowserPictureChanged(picture.clone()).into()
+        });
+        self.show_browser_picture(window_id, cx, picture)
+    }
+
+    pub(in crate::app) fn show_browser_picture(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        picture: BrowserPicture,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let browser = store.tools().browser();
+        if browser.active_browser_tab_key().get_untracked() == picture.tab_key {
+            browser.browser_viewport_slot().set(picture.slot);
+            browser.browser_viewport_size().set(Some(picture.size));
+            self.sync_browser_logs_for_active_tab(store);
+            cx.flush_reactive()?;
         }
         Ok(())
     }
+
     pub(in crate::app) fn handle_browser_screencast_frame_decoded(
         &mut self,
         window_id: WindowId,
@@ -631,26 +651,15 @@ impl LiliaDesktopApp {
             rgba,
         } = frame;
         let _ = self.upload_rgba8_to_all_windows(&slot, width, height, &rgba);
-        if let Some(session) = self.windows.get(&window_id) {
-            let store = session.store;
-            if store
-                .tools()
-                .browser()
-                .active_browser_tab_key()
-                .get_untracked()
-                == tab_key
-            {
-                store.tools().browser().browser_viewport_slot().set(slot);
-                store
-                    .tools()
-                    .browser()
-                    .browser_viewport_size()
-                    .set(Some([width, height]));
-                self.sync_browser_logs_for_active_tab(store);
-                cx.flush_reactive()?;
-            }
-        }
-        Ok(())
+        self.browser_picture_changed(
+            window_id,
+            cx,
+            BrowserPicture {
+                tab_key,
+                slot,
+                size: [width, height],
+            },
+        )
     }
 
     pub fn open_browser_image_preview(
@@ -766,7 +775,7 @@ impl LiliaDesktopApp {
             .browser()
             .active_browser_tab_key()
             .set(key.to_owned());
-        self.sync_browser_viewport(store, None);
+        self.sync_browser_viewport(window_id, None);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -813,13 +822,13 @@ impl LiliaDesktopApp {
         let store = session.store;
         match result {
             Ok(_) => {
-                self.sync_browser_viewport(store, Some(scope));
+                self.sync_browser_viewport(window_id, Some(scope));
                 if let Some(msg) = toast_on_success {
                     self.show_toast(store, "success", msg);
                 }
             }
             Err(err) => {
-                self.sync_browser_viewport(store, Some(scope));
+                self.sync_browser_viewport(window_id, Some(scope));
                 self.show_toast(store, "error", err);
             }
         }
@@ -1377,11 +1386,11 @@ impl LiliaDesktopApp {
         let store = session.store;
         match result {
             Ok(_) => {
-                self.sync_browser_viewport(store, Some(scope));
+                self.sync_browser_viewport(window_id, Some(scope));
             }
             Err(err) => {
                 self.media.browser_surface_pending.clear();
-                self.sync_browser_viewport(store, Some(scope));
+                self.sync_browser_viewport(window_id, Some(scope));
                 self.show_toast(store, "error", err);
                 self.sync_window_toast(window_id, cx)?;
             }
@@ -1492,7 +1501,7 @@ impl LiliaDesktopApp {
         }
         self.harness_read()
             .browser_decide_host_request(request_id, decision)?;
-        self.sync_browser_viewport(store, None);
+        self.sync_browser_viewport(window_id, None);
         let msg = format!("已批准网页请求 #{request_id}");
         self.show_toast(store, "success", msg);
         cx.flush_reactive()?;
@@ -1510,7 +1519,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        self.sync_browser_viewport(store, None);
+        self.sync_browser_viewport(window_id, None);
         match result {
             Ok(()) => {
                 let msg = format!("已批准网页请求 #{request_id}");
@@ -1607,7 +1616,7 @@ impl LiliaDesktopApp {
             let _ = self
                 .harness_read()
                 .browser_capture_viewport_if_dirty(&scope);
-            self.sync_browser_viewport(store, Some(&scope));
+            self.sync_browser_viewport(window_id, Some(&scope));
             cx.flush_reactive()?;
         }
         Ok(())
@@ -1622,44 +1631,42 @@ impl LiliaDesktopApp {
             && is_dock_pane_open_untracked(session.store, WorkbenchTab::Browser)
     }
 
-    pub(in crate::app) fn trigger_browser_dirty_capture(
-        &self,
-        window_id: WindowId,
-        context: &RuntimeProgramContext<DesktopMessage>,
-    ) {
-        if !self.is_browser_panel_visible(window_id) {
-            return;
-        }
+    pub(in crate::app) fn trigger_browser_dirty_capture(&self, window_id: WindowId) {
         let Some(session) = self.windows.get(&window_id) else {
+            return;
+        };
+        let Some(dispatch_ctx) = session.program_context.clone() else {
             return;
         };
         let Some(scope) = self.active_existing_browser_scope(session.store) else {
             return;
         };
-        if self
-            .timers
-            .browser_dirty_capture_in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let in_flight = Arc::clone(&self.timers.browser_dirty_capture_in_flight);
-        let turn_executor = self.harness_read().turn_executor();
-        let dispatch_ctx = context.clone();
         let tab_key = format!(
             "{}:{}:{}",
             scope.project_id.as_str(),
             scope.conversation_id.as_str(),
             scope.tab_id
         );
+        let captures = Arc::clone(&self.timers.browser_captures);
+        let is_new = captures
+            .lock()
+            .is_ok_and(|mut tabs| tabs.insert(tab_key.clone()));
+        if !is_new {
+            return;
+        }
+        let turn_executor = self.harness_read().turn_executor();
         let slot = browser_texture_slot_for_tab(&tab_key);
+        let finish = move |tab_key: &str| {
+            if let Ok(mut tabs) = captures.lock() {
+                tabs.remove(tab_key);
+            }
+        };
         std::thread::spawn(move || {
             let _ = turn_executor.browser_start_screencast(&scope);
             if let Ok(Some(frame)) = turn_executor.browser_take_latest_screencast_frame(&scope)
                 && let Ok((width, height, rgba)) = decode_browser_image_bytes(&frame.bytes)
             {
-                in_flight.store(false, Ordering::Release);
+                finish(&tab_key);
                 dispatch_ctx.dispatch(
                     TerminalBrowserMsg::BrowserScreencastFrameDecoded {
                         tab_key,
@@ -1674,7 +1681,7 @@ impl LiliaDesktopApp {
                 return;
             }
             let captured = turn_executor.browser_capture_viewport_if_dirty(&scope);
-            in_flight.store(false, Ordering::Release);
+            finish(&tab_key);
             if let Ok(Some(state)) = captured {
                 dispatch_ctx.dispatch(
                     TerminalBrowserMsg::BrowserViewportSynced {

@@ -496,7 +496,7 @@ pub struct ShellStore {
     pub selection_request: u64,
     /// The selection whose conversation the window shows. An older one than requested while it loads.
     pub selection_shown: u64,
-    /// The selection that loads now.
+    /// What the user chose while it loads. A reload in the background is not listed.
     pub loading_selection: Option<SelectionLoad>,
     /// The active conversation when it works in its own worktree, otherwise empty.
     pub worktree_conversation_id: String,

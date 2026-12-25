@@ -20,7 +20,7 @@ use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use super::{DesktopError, LiliaDesktopApp};
 use crate::messages::{
     CodingMsg, DesktopMessage, MergeDone, ParallelChoice, PendingConfirmAction, RemovedWorktree,
-    ShellMsg, WorkplaceMsg, WorktreeEnd, WorktreeLeft, reply,
+    ShellMsg, WorkplaceMsg, WorktreeEnd, WorktreeLeft,
 };
 use crate::store::{
     ChangeView, ComposerStoreStoreFields, ConversationStoreStoreFields, GitStoreStoreFields,
@@ -161,7 +161,7 @@ impl LiliaDesktopApp {
                     let project = shell.active_project_id().get_untracked();
                     let project = (!project.is_empty()).then_some(project);
                     self.sync_store_from_harness(
-                        store,
+                        window_id,
                         project.as_deref(),
                         Some(&conversation_id),
                         None,
@@ -418,7 +418,7 @@ impl LiliaDesktopApp {
                 self.spawn_reload_selection(context, store, shown);
                 Ok(())
             }
-            None => self.sync_store_from_harness(store, project.as_deref(), Some(shown), None),
+            None => self.sync_store_from_harness(window_id, project.as_deref(), Some(shown), None),
         }
     }
 
@@ -431,7 +431,7 @@ impl LiliaDesktopApp {
             if *id != window_id
                 && let Some(context) = &session.program_context
             {
-                reply(context, message());
+                context.dispatch(message());
             }
         }
     }
@@ -718,7 +718,7 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
         self.send_waiting_prompt(window_id, cx, None)?;
-        self.tell_other_windows(window_id, || ShellMsg::RunStatesChanged.into());
+        self.tasks.dispatch(window_id, ShellMsg::RunStatesChanged);
         Ok(())
     }
 
@@ -733,25 +733,22 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        for session in self.windows.values() {
-            let shown = session.store;
-            let parallel = shown.conversation().workplace().parallel();
-            if parallel.get_untracked().is_some() {
-                let active = shown.shell().active_conversation_id().get_untracked();
-                let current = self.parallel_work(shown, &active);
-                if parallel.get_untracked() != current {
-                    parallel.set(current);
-                }
+        let parallel = store.conversation().workplace().parallel();
+        if parallel.get_untracked().is_some() {
+            let active = store.shell().active_conversation_id().get_untracked();
+            let current = self.parallel_work(store, &active);
+            if parallel.get_untracked() != current {
+                parallel.set(current);
             }
         }
         let waiting = self.composer.waiting_for_directory.clone();
         for (conversation_id, owner) in waiting {
-            let owner = if self.windows.contains_key(&owner) {
-                owner
+            let is_mine = if self.windows.contains_key(&owner) {
+                owner == window_id
             } else {
-                WindowId::PRIMARY
+                self.is_first_window(window_id)
             };
-            if owner != window_id
+            if !is_mine
                 || self.is_conversation_running(store, &conversation_id)
                 || self.parallel_work(store, &conversation_id).is_some()
             {

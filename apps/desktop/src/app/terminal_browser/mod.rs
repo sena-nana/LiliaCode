@@ -19,7 +19,7 @@ use nana_ui::runtime::{AppContext, Entity, OverlayHost};
 use nana_ui::{HostTextureRegistry, HostTextureRgba8Format};
 use nana_ui_platform::WindowId;
 
-use crate::messages::{CodingMsg, DesktopMessage, TerminalBrowserMsg};
+use crate::messages::{BrowserPicture, CodingMsg, DesktopMessage, TerminalBrowserMsg};
 use crate::store::{
     BrowserConsoleRow, BrowserHostRequestRow, BrowserNetworkRow, BrowserStoreStoreFields,
     BrowserTabRow, PtyTabRow, ShellStoreStoreFields, TerminalStoreStoreFields,
@@ -61,11 +61,9 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
-            TerminalBrowserMsg::PtySpawnTab => {
-                self.pty_spawn_tab(window_id, cx, context).map(|_| ())
-            }
+            TerminalBrowserMsg::PtySpawnTab => self.pty_spawn_tab(window_id, cx).map(|_| ()),
             TerminalBrowserMsg::PtySpawnTabWithShell(shell) => self
-                .pty_spawn_tab_with_shell(window_id, cx, context, shell.as_deref())
+                .pty_spawn_tab_with_shell(window_id, cx, shell.as_deref())
                 .map(|_| ()),
             TerminalBrowserMsg::PtyAvailableShellsLoaded(shells) => {
                 if let Some(session) = self.windows.get(&window_id) {
@@ -80,7 +78,7 @@ impl LiliaDesktopApp {
                 Ok(())
             }
             TerminalBrowserMsg::PtyAutoSpawnIfNeeded => {
-                self.pty_auto_spawn_if_needed(window_id, cx, context)
+                self.pty_auto_spawn_if_needed(window_id, cx)
             }
             TerminalBrowserMsg::PtyPasteClipboard => self.pty_paste_clipboard(window_id, cx),
             TerminalBrowserMsg::PtyCopySelection(text) => {
@@ -302,6 +300,9 @@ impl LiliaDesktopApp {
                     rgba,
                 },
             ),
+            TerminalBrowserMsg::BrowserPictureChanged(picture) => {
+                self.show_browser_picture(window_id, cx, picture)
+            }
             TerminalBrowserMsg::BrowserEvaluateConsole(expr) => {
                 self.browser_evaluate_console(window_id, cx, context, expr)
             }
@@ -340,7 +341,7 @@ impl LiliaDesktopApp {
                 self.handle_browser_visible_window_changed(window_id, cx, result)
             }
             TerminalBrowserMsg::ToggleRightTerminalDock => {
-                self.toggle_right_terminal_dock(window_id, cx, context)
+                self.toggle_right_terminal_dock(window_id, cx)
             }
             TerminalBrowserMsg::PtyScrollbackStep(delta) => {
                 self.pty_scrollback_step(window_id, cx, delta)
@@ -366,13 +367,9 @@ impl LiliaDesktopApp {
                 height: _,
                 state,
             } => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    let store = session.store;
-                    if let Some(st) = state {
-                        self.sync_browser_viewport(store, Some(&st.scope));
-                    } else {
-                        self.sync_browser_viewport(store, None);
-                    }
+                if self.windows.contains_key(&window_id) {
+                    let scope = state.as_ref().map(|state| &state.scope);
+                    self.sync_browser_viewport(window_id, scope);
                     cx.flush_reactive()?;
                 }
                 Ok(())

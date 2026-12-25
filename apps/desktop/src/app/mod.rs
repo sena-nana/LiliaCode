@@ -312,8 +312,8 @@ pub(in crate::app) struct WindowUiState {
     pub(super) close_to_tray_toast_shown: bool,
     pub(super) content_zoom: f32,
     pub(super) pending_window_commands: Vec<WindowCommand>,
-    pub(super) window_focused: bool,
-    pub(super) window_hidden: bool,
+    pub(super) focused_windows: HashSet<WindowId>,
+    pub(super) hidden_windows: HashSet<WindowId>,
     pub(super) theme_preference: ThemePreference,
     pub(super) system_appearance: Option<SystemAppearance>,
     pub(super) appearance: ThemeAppearance,
@@ -360,7 +360,7 @@ pub(in crate::app) struct StreamingAndTimersState {
     pub(super) draft_persist_at: Option<Instant>,
     pub(super) lsp_sync_at: Option<(WindowId, Instant)>,
     pub(super) browser_poll_at: Option<Instant>,
-    pub(super) browser_dirty_capture_in_flight: Arc<AtomicBool>,
+    pub(super) browser_captures: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 pub(in crate::app) struct MediaAndBrowserRuntimeState {
@@ -390,7 +390,7 @@ pub struct LiliaDesktopApp {
     dedicated_conversation_windows: HashMap<String, WindowId>,
     remote_bridge: Arc<std::sync::Mutex<Option<RemoteBridgeServer>>>,
     subagent_approvals: Arc<lilia_harness::SubagentApprovalQueue>,
-    watched_process_conversations: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    process_watches: Arc<turn::session_activity::ProcessWatches>,
     tray: Option<tray::SystemTray>,
     keep_awake_guard: Option<lilia_platform::power::KeepAwakeGuard>,
     persistence: persistence::AppPersistence,
@@ -405,7 +405,7 @@ pub struct LiliaDesktopApp {
     /// Shows a web address to the user.
     pub(crate) open_address: fn(&str) -> lilia_platform::PlatformResult<()>,
     pub(in crate::app) timers: StreamingAndTimersState,
-    pub(in crate::app) workspace_tree: coding::WorkspaceTreeController,
+    workspace_trees: HashMap<WindowId, coding::WorkspaceTreeController>,
     pub(in crate::app) media: MediaAndBrowserRuntimeState,
     #[cfg(debug_assertions)]
     debug_listener_started: bool,
@@ -546,7 +546,7 @@ impl LiliaDesktopApp {
             unsaved_tabs: Default::default(),
             remote_bridge: Arc::new(std::sync::Mutex::new(remote_bridge)),
             subagent_approvals,
-            watched_process_conversations: Arc::default(),
+            process_watches: Arc::default(),
             tray: None,
             keep_awake_guard: None,
             persistence,
@@ -560,8 +560,8 @@ impl LiliaDesktopApp {
                 close_to_tray_toast_shown: false,
                 content_zoom: 1.0,
                 pending_window_commands: Vec::new(),
-                window_focused: true,
-                window_hidden: false,
+                focused_windows: HashSet::from([WindowId::PRIMARY]),
+                hidden_windows: HashSet::new(),
                 theme_preference,
                 system_appearance: None,
                 appearance,
@@ -598,9 +598,9 @@ impl LiliaDesktopApp {
                 draft_persist_at: None,
                 lsp_sync_at: None,
                 browser_poll_at: None,
-                browser_dirty_capture_in_flight: Arc::new(AtomicBool::new(false)),
+                browser_captures: Arc::default(),
             },
-            workspace_tree: coding::WorkspaceTreeController::new(),
+            workspace_trees: HashMap::new(),
             media: MediaAndBrowserRuntimeState {
                 host_textures: HashMap::new(),
                 gpu_context: None,
@@ -1230,6 +1230,11 @@ impl LiliaDesktopApp {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn browser_poll_deadline(&self) -> Option<Instant> {
+        self.timers.browser_poll_at
+    }
+
     pub fn automation_tick_deadline(&self) -> Option<Instant> {
         self.timers.automation_tick_at
     }
@@ -1519,7 +1524,7 @@ impl LiliaDesktopApp {
             .unwrap_or(false);
         let background_active = has_remote_bridge || self.timers.automation_tick_at.is_some();
         if id == WindowId::PRIMARY && tray_native && (close_to_tray || background_active) {
-            self.ui.window_hidden = true;
+            self.ui.hidden_windows.insert(id);
             if let Some(session) = self.windows.get(&id)
                 && let Some(cx) = cx.as_deref_mut()
             {
@@ -1685,22 +1690,33 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    pub(super) fn sync_browser_poll_schedule(&mut self, window_id: WindowId) {
-        let should_poll = self.is_browser_panel_visible(window_id)
-            && self.windows.get(&window_id).is_some_and(|s| {
-                !s.store
-                    .tools()
-                    .browser()
-                    .active_browser_tab_key()
-                    .get_untracked()
-                    .is_empty()
-            });
-        if should_poll {
-            if self.timers.browser_poll_at.is_none() {
-                self.timers.browser_poll_at = Some(Instant::now() + Duration::from_millis(250));
+    /// Whether the user has one of the windows before them.
+    pub(crate) fn is_in_front(&self) -> bool {
+        let hidden = &self.ui.hidden_windows;
+        self.ui
+            .focused_windows
+            .iter()
+            .any(|id| !hidden.contains(id))
+    }
+
+    /// One window for each browser tab that is on screen.
+    fn windows_on_browser_tabs(&self) -> BTreeMap<String, WindowId> {
+        let mut shown = BTreeMap::new();
+        for (id, session) in &self.windows {
+            let tab = session.store.tools().browser().active_browser_tab_key();
+            let tab = tab.get_untracked();
+            if !tab.is_empty() && self.is_browser_panel_visible(*id) {
+                shown.insert(tab, *id);
             }
-        } else {
+        }
+        shown
+    }
+
+    pub(super) fn sync_browser_poll_schedule(&mut self) {
+        if self.windows_on_browser_tabs().is_empty() {
             self.timers.browser_poll_at = None;
+        } else if self.timers.browser_poll_at.is_none() {
+            self.timers.browser_poll_at = Some(Instant::now() + Duration::from_millis(250));
         }
     }
 
@@ -2075,10 +2091,13 @@ impl ApplicationState for LiliaDesktopApp {
 
     fn window_closed(&mut self, id: WindowId) {
         self.windows.remove(&id);
+        self.ui.focused_windows.remove(&id);
+        self.ui.hidden_windows.remove(&id);
         self.sync_unsaved_files();
         self.tasks.close_window(id);
         self.harness_read().close_window_workspace(id.0);
         self.tell_other_windows(id, || ShellMsg::RefreshProjectCommands.into());
+        self.workspace_trees.remove(&id);
         self.forget_project_page(id);
         self.pending_window_initial_selection.remove(&id);
         self.dedicated_conversation_windows
@@ -2088,7 +2107,8 @@ impl ApplicationState for LiliaDesktopApp {
         #[cfg(debug_assertions)]
         self.fail_pending_frame_probes_for_window(id);
         self.persistence.flush_all_sync();
-        if id == WindowId::PRIMARY {
+        self.sync_tray_running_count();
+        if self.windows.is_empty() {
             lilia_platform::launcher::set_launch_request_callback(None);
             lilia_platform::register_notification_activation_callback(None);
             if let Some(handle) = self
@@ -2111,7 +2131,6 @@ impl ApplicationState for LiliaDesktopApp {
             self.harness_read()
                 .lsp_manager()
                 .set_diagnostics_callback(None);
-            self.workspace_tree.clear_watcher();
             self.shutdown_tray_and_keep_awake();
             lilia_platform::cleanup_desktop_notifications();
         }
@@ -2162,6 +2181,7 @@ impl ApplicationState for LiliaDesktopApp {
         let task_ctx = context.clone();
         self.tasks
             .attach(window_id, move |message| task_ctx.dispatch(message));
+        self.show_waiting_requests(window_id, window.document.context_mut())?;
         if window_id == WindowId::PRIMARY {
             let launch_ctx = context.clone();
             lilia_platform::launcher::set_launch_request_callback(Some(Arc::new(move |req| {
@@ -2192,23 +2212,12 @@ impl ApplicationState for LiliaDesktopApp {
                     run_ctx.dispatch(ShellMsg::RunStatesChanged.into());
                 })));
             self.start_system_tray(window_id, Some(context), cfg!(test));
-            self.sync_browser_poll_schedule(window_id);
+            self.sync_browser_poll_schedule();
             let lsp_ctx = context.clone();
             self.harness_read()
                 .lsp_manager()
-                .set_diagnostics_callback(Some(Arc::new(move |file_diag| {
-                    let path = file_diag
-                        .path
-                        .clone()
-                        .unwrap_or_else(|| file_diag.uri.clone());
-                    let rows = coding::lsp_file_diagnostics_to_rows(file_diag);
-                    lsp_ctx.dispatch(
-                        CodingMsg::LspDiagnosticsPushed {
-                            path,
-                            diagnostics: rows,
-                        }
-                        .into(),
-                    );
+                .set_diagnostics_callback(Some(Arc::new(move |file| {
+                    lsp_ctx.dispatch(CodingMsg::LspDiagnosticsPublished(file).into());
                 })));
             let cli_prompts = take_cli_prompts(self.harness_read().paths().home());
             for prompt in cli_prompts {
@@ -2250,31 +2259,21 @@ impl ApplicationState for LiliaDesktopApp {
         if let WindowEvent::FocusChanged { id, focused } = event {
             self.note_window_focus(*id, *focused);
             if *focused {
+                self.ui.focused_windows.insert(*id);
                 context.dispatch(ProjectPageMsg::WindowFocused.into());
-            }
-        }
-        if let WindowEvent::FocusChanged {
-            id: win_id,
-            focused,
-        } = event
-            && *win_id == WindowId::PRIMARY
-        {
-            self.ui.window_focused = *focused;
-            if *focused {
                 context.dispatch(ShellMsg::WindowFocusChanged(true).into());
+            } else {
+                self.ui.focused_windows.remove(id);
             }
         }
-        if let WindowEvent::VisibilityChanged { id: win_id, hidden } = event
-            && *win_id == WindowId::PRIMARY
-        {
-            self.ui.window_hidden = *hidden;
+        if let WindowEvent::VisibilityChanged { id, hidden } = event {
+            if *hidden {
+                self.ui.hidden_windows.insert(*id);
+            } else {
+                self.ui.hidden_windows.remove(id);
+            }
         }
-        if let WindowEvent::AppearanceChanged {
-            id: win_id,
-            appearance,
-        } = event
-            && *win_id == WindowId::PRIMARY
-        {
+        if let WindowEvent::AppearanceChanged { appearance, .. } = event {
             context.dispatch(ShellMsg::SystemAppearanceChanged(*appearance).into());
         }
         if let WindowEvent::Ready { geometry, .. } = event {
@@ -2528,11 +2527,15 @@ impl ApplicationState for LiliaDesktopApp {
             self.timers.stream_flush_at,
             self.timers.draft_persist_at,
             self.timers.lsp_sync_at.map(|(_, at)| at),
-            self.workspace_tree.next_wakeup(),
             self.next_sidebar_search(),
             self.timers.browser_poll_at,
         ]
         .into_iter()
+        .chain(
+            self.workspace_trees
+                .values()
+                .map(coding::WorkspaceTreeController::next_wakeup),
+        )
         .flatten()
         .min()
     }
@@ -2575,21 +2578,12 @@ impl ApplicationState for LiliaDesktopApp {
             .take_if(|(_, deadline)| now >= *deadline)
             && let Some(window) = windows.get_mut(&window_id)
         {
-            let _ = self.sync_active_buffer_to_lsp(
-                window_id,
-                window.document.context_mut(),
-                Some(context),
-            );
+            let _ = self.sync_active_buffer_to_lsp(window_id, window.document.context_mut(), None);
         }
-        if let Some(window) = windows.get_mut(&WindowId::PRIMARY)
-            && self.poll_workspace_tree_timers(
-                now,
-                WindowId::PRIMARY,
-                window.document.context_mut(),
-                context,
-            )
-        {
-            redrawn_windows.insert(WindowId::PRIMARY);
+        for (&id, window) in windows.iter_mut() {
+            if self.poll_workspace_tree_timers(now, id, window.document.context_mut()) {
+                redrawn_windows.insert(id);
+            }
         }
         if self
             .timers
@@ -2623,27 +2617,12 @@ impl ApplicationState for LiliaDesktopApp {
             .browser_poll_at
             .is_some_and(|deadline| now >= deadline)
         {
-            let browser_active = windows
-                .get(&WindowId::PRIMARY)
-                .and_then(|window| {
-                    let cx = window.document.context();
-                    self.live_store(WindowId::PRIMARY, cx)
-                })
-                .is_some_and(|store| {
-                    self.is_browser_panel_visible(WindowId::PRIMARY)
-                        && !store
-                            .tools()
-                            .browser()
-                            .active_browser_tab_key()
-                            .get_untracked()
-                            .is_empty()
-                });
-            if browser_active {
-                self.trigger_browser_dirty_capture(WindowId::PRIMARY, context);
-                self.timers.browser_poll_at = Some(now + Duration::from_millis(50));
-            } else {
-                self.timers.browser_poll_at = None;
+            let shown = self.windows_on_browser_tabs();
+            for id in shown.values() {
+                self.trigger_browser_dirty_capture(*id);
             }
+            let next = now + Duration::from_millis(50);
+            self.timers.browser_poll_at = (!shown.is_empty()).then_some(next);
         }
         match redrawn_windows.len() {
             0 => RuntimeProgramUpdate::default(),
@@ -2676,16 +2655,42 @@ impl ApplicationState for LiliaDesktopApp {
         windows: &mut HashMap<WindowId, ApplicationWindow>,
         context: &RuntimeProgramContext<Self::Message>,
     ) -> RuntimeProgramUpdate {
-        let (window_id, message) = match message {
-            DesktopMessage::ForWindow(id, message) if windows.contains_key(&id) => (id, *message),
-            DesktopMessage::ForWindow(..) => return RuntimeProgramUpdate::default(),
-            message => (context.window_id(), message),
-        };
+        if let Some(news) = message.for_every_window() {
+            let mut ids: Vec<WindowId> = windows.keys().copied().collect();
+            ids.sort();
+            return ids
+                .into_iter()
+                .filter_map(|id| Some((id, news.for_every_window()?)))
+                .fold(RuntimeProgramUpdate::default(), |update, (id, news)| {
+                    update.merge(self.update_window(id, windows, context, news))
+                });
+        }
+        let sender = context.window_id();
+        if windows.contains_key(&sender) {
+            return self.update_window(sender, windows, context, message);
+        }
+        windows
+            .keys()
+            .min()
+            .copied()
+            .zip(message.after_its_window())
+            .map(|(id, message)| self.update_window(id, windows, context, message))
+            .unwrap_or_default()
+    }
+}
+
+impl LiliaDesktopApp {
+    fn update_window(
+        &mut self,
+        window_id: WindowId,
+        windows: &mut HashMap<WindowId, ApplicationWindow>,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        message: DesktopMessage,
+    ) -> RuntimeProgramUpdate {
         let context = if window_id == context.window_id() {
-            context.clone()
+            Some(context.clone())
         } else {
             self.dispatch_context_for(window_id, None)
-                .unwrap_or_else(|| context.clone())
         };
         let Some(window) = windows.get_mut(&window_id) else {
             return RuntimeProgramUpdate::default();
@@ -2701,7 +2706,7 @@ impl ApplicationState for LiliaDesktopApp {
             return update;
         }
         let mut update = RuntimeProgramUpdate::redraw(window_id);
-        match self.process_desktop_message(window_id, cx, Some(&context), message) {
+        match self.process_desktop_message(window_id, cx, context.as_ref(), message) {
             Ok(window_commands) => update.window_commands = window_commands,
             Err(err) => self.record_error_status(window_id, cx, &err),
         }
@@ -2713,9 +2718,7 @@ impl ApplicationState for LiliaDesktopApp {
             .extend(self.take_file_dialog_commands());
         update
     }
-}
 
-impl LiliaDesktopApp {
     pub(crate) fn process_desktop_message(
         &mut self,
         window_id: WindowId,
@@ -2785,9 +2788,6 @@ impl LiliaDesktopApp {
                     None => {}
                 }
             }
-            DesktopMessage::ForWindow(_, message) => {
-                return self.process_desktop_message(window_id, cx, context, *message);
-            }
             #[cfg(debug_assertions)]
             DesktopMessage::AgentDebug(_) => unreachable!(),
         }
@@ -2795,7 +2795,7 @@ impl LiliaDesktopApp {
             self.sync_unsaved_files();
         }
         self.see_failure_on_screen(window_id, cx, context)?;
-        self.sync_browser_poll_schedule(window_id);
+        self.sync_browser_poll_schedule();
         self.sync_window_toast(window_id, cx)?;
         self.sync_dock_targets(window_id, cx);
         Ok(window_commands)

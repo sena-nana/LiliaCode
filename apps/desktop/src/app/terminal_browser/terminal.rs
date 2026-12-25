@@ -6,16 +6,14 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<String, DesktopError> {
-        self.pty_spawn_tab_with_shell(window_id, cx, context, None)
+        self.pty_spawn_tab_with_shell(window_id, cx, None)
     }
 
     pub fn pty_spawn_tab_with_shell(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        context: Option<&RuntimeProgramContext<DesktopMessage>>,
         shell: Option<&str>,
     ) -> Result<String, DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
@@ -30,12 +28,6 @@ impl LiliaDesktopApp {
         let cols = store.tools().terminal().pty_cols().get_untracked().max(40);
         let rows = store.tools().terminal().pty_rows().get_untracked().max(12);
         let terminal_service = self.harness_read().terminal_service();
-        if let Some(ctx) = context {
-            let dispatch_ctx = ctx.clone();
-            terminal_service.set_wakeup_sink(Some(Arc::new(move |ev| {
-                dispatch_ctx.dispatch(TerminalBrowserMsg::PtyWakeup(ev).into());
-            })));
-        }
         let cleaned_shell = shell.map(str::trim).filter(|s| !s.is_empty());
         let info = terminal_service
             .spawn_session(&cwd, cleaned_shell, cols, rows)
@@ -63,7 +55,6 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -99,7 +90,7 @@ impl LiliaDesktopApp {
             .filter(|dir| dir.is_dir())
         else {
             if tabs.is_empty() {
-                self.pty_spawn_tab_with_shell(window_id, cx, context, None)?;
+                self.pty_spawn_tab_with_shell(window_id, cx, None)?;
             }
             cx.flush_reactive()?;
             return Ok(());
@@ -118,7 +109,7 @@ impl LiliaDesktopApp {
         } else if let Some(tab) = at_root.first() {
             self.pty_select_tab(window_id, cx, &tab.session_id)?;
         } else {
-            self.pty_spawn_tab_with_shell(window_id, cx, context, None)?;
+            self.pty_spawn_tab_with_shell(window_id, cx, None)?;
         }
         Ok(())
     }
@@ -128,7 +119,6 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<(), DesktopError> {
         let open = self.windows.get(&window_id).is_some_and(|session| {
             let store = session.store;
@@ -140,7 +130,7 @@ impl LiliaDesktopApp {
                 || store.shell().active_tab().get_untracked() == WorkbenchTab::Terminal
         });
         if open {
-            self.pty_auto_spawn_if_needed(window_id, cx, context)?;
+            self.pty_auto_spawn_if_needed(window_id, cx)?;
         }
         Ok(())
     }
@@ -338,7 +328,14 @@ impl LiliaDesktopApp {
                 &terminal_service.list_sessions(),
             ));
         if store.tools().terminal().active_pty_id().get_untracked() == session_id {
-            if let Ok(delta) = terminal_service.take_screen_delta(session_id) {
+            // Changes can be taken only once.
+            let windows = self.windows.values().filter(|session| {
+                let shown = session.store.tools().terminal().active_pty_id();
+                shown.get_untracked() == session_id
+            });
+            if windows.count() == 1
+                && let Ok(delta) = terminal_service.take_screen_delta(session_id)
+            {
                 let mut current = store.tools().terminal().pty_screen().get_untracked();
                 if apply_grid_delta_to_snapshot(&mut current, delta) {
                     store.tools().terminal().pty_screen().set(current);
@@ -479,7 +476,6 @@ impl LiliaDesktopApp {
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
-        context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<(), DesktopError> {
         self.toggle_right_panel(window_id, cx, WorkbenchTab::Terminal)?;
         if let Some(session) = self.windows.get(&window_id) {
@@ -487,7 +483,7 @@ impl LiliaDesktopApp {
             if is_dock_pane_open_untracked(store, WorkbenchTab::Terminal)
                 && store.tools().terminal().pty_tabs().is_empty()
             {
-                let _ = self.pty_auto_spawn_if_needed(window_id, cx, context);
+                let _ = self.pty_auto_spawn_if_needed(window_id, cx);
             }
         }
         Ok(())

@@ -79,10 +79,7 @@ impl DesktopDispatcher {
         if let Ok(guard) = self.context.lock()
             && let Some(context) = guard.as_ref()
         {
-            context.dispatch(DesktopMessage::ForWindow(
-                context.window_id(),
-                Box::new(message),
-            ));
+            context.dispatch(message);
             return;
         }
         if let Ok(mut pending) = self.pending.lock() {

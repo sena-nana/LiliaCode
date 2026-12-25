@@ -323,7 +323,7 @@ impl LiliaDesktopApp {
             )?;
             let current_project = store.shell().active_project_id().get_untracked();
             self.sync_store_from_harness(
-                store,
+                window_id,
                 (!current_project.is_empty()).then_some(current_project.as_str()),
                 Some(&conversation_id),
                 None,
@@ -388,7 +388,7 @@ impl LiliaDesktopApp {
             vec![answer],
         )?;
         self.sync_store_from_harness(
-            store,
+            window_id,
             (!current_project.is_empty()).then_some(current_project.as_str()),
             Some(&current_conversation),
             None,

@@ -14,7 +14,7 @@ use lilia_contracts::ConversationWorkspace;
 use lilia_harness::{
     ConversationId, ConversationRunState, GitConflictSide, GitDiffResult, HarnessError,
     LiliaHarnessRuntime, Project, ShownHunk, SubagentNode, WindowWorkspace, WorkspaceRef,
-    WorkspaceSandbox, WorkspaceSearchOptions, is_private_file,
+    WorkspaceSandbox, WorkspaceSearchOptions, file_uri_to_path, is_private_file,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -431,12 +431,12 @@ impl LiliaDesktopApp {
                 project_id,
                 files,
             } => {
+                if generation != self.workspace_tree(window_id).generation {
+                    return Ok(());
+                }
                 let Some(session) = self.windows.get(&window_id) else {
                     return Ok(());
                 };
-                if generation != self.workspace_tree.generation {
-                    return Ok(());
-                }
                 let store = session.store;
                 if active_workspace_id(store) == project_id {
                     let truncated = files.len() >= MAX_WORKSPACE_FILE_ENTRIES;
@@ -1395,28 +1395,30 @@ impl LiliaDesktopApp {
                 Ok(())
             }
             CodingMsg::LspDiagnosticsPushed { path, diagnostics } => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    let store = session.store;
-                    let norm_target = path.trim().replace('\\', "/");
-                    let mut merged: Vec<LspDiagnosticRow> = store
-                        .tools()
-                        .files()
-                        .lsp_diagnostics()
-                        .get_untracked()
-                        .into_iter()
-                        .filter(|row| row.path.trim().replace('\\', "/") != norm_target)
-                        .collect();
-                    merged.extend(diagnostics);
-                    merged.truncate(200);
-                    if store.tools().files().lsp_diagnostics().get_untracked() != merged {
-                        store.tools().files().lsp_diagnostics().set(merged);
-                        cx.flush_reactive()?;
-                    }
-                }
-                Ok(())
+                self.show_lsp_diagnostics(window_id, cx, &path, diagnostics)
+            }
+            CodingMsg::LspDiagnosticsPublished(mut file) => {
+                let Some(session) = self.windows.get(&window_id) else {
+                    return Ok(());
+                };
+                let root = self.active_workspace_root(session.store)?;
+                let root = root.and_then(|root| root.canonicalize().ok());
+                let Some(path) = root
+                    .zip(file_uri_to_path(&file.uri))
+                    .and_then(|(root, path)| {
+                        let path = path.canonicalize().unwrap_or(path);
+                        let path = path.strip_prefix(root).ok()?;
+                        Some(path.to_string_lossy().replace('\\', "/"))
+                    })
+                else {
+                    return Ok(());
+                };
+                file.path = Some(path.clone());
+                let rows = lsp_file_diagnostics_to_rows(file);
+                self.show_lsp_diagnostics(window_id, cx, &path, rows)
             }
             CodingMsg::WorkspaceFilesWatchTriggered => {
-                self.workspace_tree.schedule_watch_flush();
+                self.workspace_tree(window_id).schedule_watch_flush();
                 Ok(())
             }
             CodingMsg::ExpandFullDiff => self.expand_full_diff_with_ctx(window_id, cx, context),

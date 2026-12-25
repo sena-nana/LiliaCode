@@ -320,6 +320,10 @@ pub(in crate::app) fn build_root_tree_snapshot_sync(
 }
 
 impl LiliaDesktopApp {
+    pub(super) fn workspace_tree(&mut self, window_id: WindowId) -> &mut WorkspaceTreeController {
+        self.workspace_trees.entry(window_id).or_default()
+    }
+
     pub(in crate::app) fn sync_workspace_tree_for_project(
         &mut self,
         window_id: WindowId,
@@ -338,30 +342,28 @@ impl LiliaDesktopApp {
         if let Some(ref dir) = root
             && dir.is_dir()
         {
-            self.workspace_tree.ensure_watcher(dir, context);
+            self.workspace_tree(window_id).ensure_watcher(dir, context);
         } else {
-            self.workspace_tree.clear_watcher();
+            self.workspace_tree(window_id).clear_watcher();
         }
 
         let root_canon = root
             .as_deref()
             .and_then(|d| std::fs::canonicalize(d).ok())
             .or_else(|| root.clone());
-        let switched = self.workspace_tree.active_project_id != active_project
-            || self.workspace_tree.active_root != root_canon;
+        let tree = self.workspace_tree(window_id);
+        let switched = tree.active_project_id != active_project || tree.active_root != root_canon;
 
         if switched {
-            self.workspace_tree.generation = self.workspace_tree.generation.wrapping_add(1);
-            self.workspace_tree.active_project_id = active_project.clone();
-            self.workspace_tree.active_root = root_canon;
-            self.workspace_tree.sandbox = None;
-            self.workspace_tree.flat_index_dirty = false;
-            self.workspace_tree.in_flight_dirs.clear();
-            self.workspace_tree.filter_debounce_at = None;
-            self.workspace_tree
-                .filter_cancel
-                .store(true, Ordering::Release);
-            self.workspace_tree.filter_cancel = Arc::new(AtomicBool::new(false));
+            tree.generation = tree.generation.wrapping_add(1);
+            tree.active_project_id = active_project.clone();
+            tree.active_root = root_canon;
+            tree.sandbox = None;
+            tree.flat_index_dirty = false;
+            tree.in_flight_dirs.clear();
+            tree.filter_debounce_at = None;
+            tree.filter_cancel.store(true, Ordering::Release);
+            tree.filter_cancel = Arc::new(AtomicBool::new(false));
             if !store
                 .tools()
                 .files()
@@ -507,11 +509,11 @@ impl LiliaDesktopApp {
             .files()
             .files_tree_filter()
             .set(filter.clone());
-        self.workspace_tree
+        self.workspace_tree(window_id)
             .filter_cancel
             .store(true, Ordering::Release);
-        self.workspace_tree.filter_cancel = Arc::new(AtomicBool::new(false));
-        self.workspace_tree.filter_debounce_at = None;
+        self.workspace_tree(window_id).filter_cancel = Arc::new(AtomicBool::new(false));
+        self.workspace_tree(window_id).filter_debounce_at = None;
 
         let trimmed = filter.trim().to_owned();
         if trimmed.is_empty() {
@@ -539,7 +541,7 @@ impl LiliaDesktopApp {
                 snap.filter_loading = true;
                 store.tools().files().workspace_tree().set(Arc::new(snap));
             }
-            self.workspace_tree.filter_debounce_at = Some((
+            self.workspace_tree(window_id).filter_debounce_at = Some((
                 Instant::now() + Duration::from_millis(FILTER_DEBOUNCE_MS),
                 trimmed,
             ));
@@ -551,7 +553,7 @@ impl LiliaDesktopApp {
         let root = self.active_workspace_root(store)?;
         let (entries, truncated) = match root.as_deref() {
             Some(dir) if dir.is_dir() => self
-                .workspace_tree
+                .workspace_tree(window_id)
                 .cached_sandbox(dir)
                 .and_then(|sb| {
                     sb.filter_workspace_entries(
@@ -646,7 +648,7 @@ impl LiliaDesktopApp {
         let child_prefix = format!("{trimmed}/");
         let matches_prefix = |path: &str| path == trimmed || path.starts_with(&child_prefix);
 
-        self.workspace_tree
+        self.workspace_tree(window_id)
             .in_flight_dirs
             .retain(|dir| !matches_prefix(dir));
 
@@ -677,7 +679,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<(), DesktopError> {
-        if !self.workspace_tree.flat_index_dirty {
+        if !self.workspace_tree(window_id).flat_index_dirty {
             return Ok(());
         }
         let Some(session) = self.windows.get(&window_id) else {
@@ -712,15 +714,18 @@ impl LiliaDesktopApp {
         if !root.is_dir() {
             return Ok(());
         }
-        let sandbox = self.workspace_tree.cached_sandbox(&root);
+        let sandbox = self.workspace_tree(window_id).cached_sandbox(&root);
 
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             let mut dirs_to_fetch = Vec::new();
             for dir in dirs {
-                if !force_reload && self.workspace_tree.in_flight_dirs.contains(&dir) {
+                if !force_reload && self.workspace_tree(window_id).in_flight_dirs.contains(&dir) {
                     continue;
                 }
-                if self.workspace_tree.in_flight_dirs.insert(dir.clone())
+                if self
+                    .workspace_tree(window_id)
+                    .in_flight_dirs
+                    .insert(dir.clone())
                     || (force_reload && !dirs_to_fetch.contains(&dir))
                 {
                     dirs_to_fetch.push(dir);
@@ -737,7 +742,7 @@ impl LiliaDesktopApp {
             }
             store.tools().files().workspace_tree().set(Arc::new(snap));
 
-            let generation = self.workspace_tree.generation;
+            let generation = self.workspace_tree(window_id).generation;
             std::thread::spawn(move || {
                 let mut loaded = Vec::with_capacity(dirs_to_fetch.len());
                 for dir in dirs_to_fetch {
@@ -777,12 +782,12 @@ impl LiliaDesktopApp {
         project_id: String,
         dirs: Vec<(String, Vec<WorkspaceFileEntryRow>)>,
     ) -> Result<(), DesktopError> {
+        if generation != self.workspace_tree(window_id).generation {
+            return Ok(());
+        }
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
-        if generation != self.workspace_tree.generation {
-            return Ok(());
-        }
         let store = session.store;
         if active_workspace_id(store) != project_id {
             return Ok(());
@@ -790,7 +795,7 @@ impl LiliaDesktopApp {
         let mut snap = Arc::unwrap_or_clone(store.tools().files().workspace_tree().get_untracked());
         snap.project_id = project_id;
         for (dir, rows) in dirs {
-            self.workspace_tree.in_flight_dirs.remove(&dir);
+            self.workspace_tree(window_id).in_flight_dirs.remove(&dir);
             snap.loading_dirs.remove(&dir);
             prune_stale_descendants(&mut snap, &dir, &rows);
             snap.dir_children.insert(dir, Arc::from(rows));
@@ -813,12 +818,12 @@ impl LiliaDesktopApp {
             entries,
             truncated,
         } = result;
+        if generation != self.workspace_tree(window_id).generation {
+            return Ok(());
+        }
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
-        if generation != self.workspace_tree.generation {
-            return Ok(());
-        }
         let store = session.store;
         if active_workspace_id(store) != project_id {
             return Ok(());
@@ -849,21 +854,24 @@ impl LiliaDesktopApp {
         now: Instant,
         window_id: WindowId,
         cx: &mut AppContext,
-        context: &RuntimeProgramContext<DesktopMessage>,
     ) -> bool {
+        let Some(context) = self.dispatch_context_for(window_id, None) else {
+            return false;
+        };
+        let context = &context;
         let mut changed = false;
         if self
-            .workspace_tree
+            .workspace_tree(window_id)
             .watch_flush_at
             .is_some_and(|deadline| now >= deadline)
         {
-            self.workspace_tree.watch_flush_at = None;
+            self.workspace_tree(window_id).watch_flush_at = None;
             if let Some(session) = self.windows.get(&window_id) {
                 self.refresh_project_commands(session.store);
                 let _ = cx.flush_reactive();
             }
             let (dirty_dirs, invalidate_all) = self
-                .workspace_tree
+                .workspace_tree(window_id)
                 .dirty_dirs
                 .lock()
                 .map(|mut guard| {
@@ -874,12 +882,12 @@ impl LiliaDesktopApp {
                 })
                 .unwrap_or_default();
             if invalidate_all {
-                self.workspace_tree.flat_index_dirty = true;
+                self.workspace_tree(window_id).flat_index_dirty = true;
                 let _ =
                     self.invalidate_workspace_tree_dirs(window_id, cx, Some(context), None, false);
                 changed = true;
             } else if !dirty_dirs.is_empty() {
-                self.workspace_tree.flat_index_dirty = true;
+                self.workspace_tree(window_id).flat_index_dirty = true;
                 let _ = self.invalidate_workspace_tree_dirs(
                     window_id,
                     cx,
@@ -893,19 +901,19 @@ impl LiliaDesktopApp {
         }
 
         if self
-            .workspace_tree
+            .workspace_tree(window_id)
             .filter_debounce_at
             .as_ref()
             .is_some_and(|(deadline, _)| now >= *deadline)
-            && let Some((_, query)) = self.workspace_tree.filter_debounce_at.take()
+            && let Some((_, query)) = self.workspace_tree(window_id).filter_debounce_at.take()
         {
-            let generation = self.workspace_tree.generation;
-            let project_id = self.workspace_tree.active_project_id.clone();
-            let root = self.workspace_tree.active_root.clone();
+            let generation = self.workspace_tree(window_id).generation;
+            let project_id = self.workspace_tree(window_id).active_project_id.clone();
+            let root = self.workspace_tree(window_id).active_root.clone();
             let cached_sandbox = root
                 .as_deref()
-                .and_then(|dir| self.workspace_tree.cached_sandbox(dir));
-            let cancel = Arc::clone(&self.workspace_tree.filter_cancel);
+                .and_then(|dir| self.workspace_tree(window_id).cached_sandbox(dir));
+            let cancel = Arc::clone(&self.workspace_tree(window_id).filter_cancel);
             let dispatch_ctx = context.clone();
             std::thread::spawn(move || {
                 let (entries, truncated) = match cached_sandbox {
@@ -951,22 +959,22 @@ impl LiliaDesktopApp {
         let store = session.store;
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             if self
-                .workspace_tree
+                .workspace_tree(window_id)
                 .flat_index_in_flight
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
-                self.workspace_tree
+                self.workspace_tree(window_id)
                     .flat_index_rescan
                     .store(true, Ordering::Release);
                 return Ok(());
             }
-            self.workspace_tree.flat_index_dirty = false;
-            let in_flight = Arc::clone(&self.workspace_tree.flat_index_in_flight);
-            let rescan = Arc::clone(&self.workspace_tree.flat_index_rescan);
+            self.workspace_tree(window_id).flat_index_dirty = false;
+            let in_flight = Arc::clone(&self.workspace_tree(window_id).flat_index_in_flight);
+            let rescan = Arc::clone(&self.workspace_tree(window_id).flat_index_rescan);
             let root_owned = root.map(Path::to_path_buf);
             let project_owned = project_id.to_owned();
-            let generation = self.workspace_tree.generation;
+            let generation = self.workspace_tree(window_id).generation;
             std::thread::spawn(move || {
                 struct FlatIndexGuard {
                     in_flight: Arc<AtomicBool>,
@@ -1003,7 +1011,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
 
-        self.workspace_tree.flat_index_dirty = false;
+        self.workspace_tree(window_id).flat_index_dirty = false;
         self.refresh_workspace_files_in_store(store)?;
         Ok(())
     }

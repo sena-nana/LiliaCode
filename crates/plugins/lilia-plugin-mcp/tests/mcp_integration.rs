@@ -2779,7 +2779,7 @@ fn signing_in_leaves_the_project_alone_and_counts_in_its_worktrees() {
 #[test]
 fn a_server_does_not_send_headers_on_to_another_address() {
     let (elsewhere, received) = listener();
-    let other = elsewhere.clone();
+    let other = elsewhere.replace("://", "://user:password@");
     let origin = serve(move |_, _, _| {
         let to = format!("Location: {other}?k=secret\r\n");
         reply("307 no", &to, &json!({}))

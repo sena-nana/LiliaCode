@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+
 use super::*;
 use crate::app::workplace::prepare_directory;
+use crate::app::{PendingStreamDelta, STREAM_FLUSH_INTERVAL};
 use crate::store::SelectionLoad;
 
 impl LiliaDesktopApp {
@@ -173,13 +176,7 @@ impl LiliaDesktopApp {
                 .generating_conversation_ids()
                 .set(gen_ids);
         }
-        let running_count = store
-            .conversation()
-            .live()
-            .generating_conversation_ids()
-            .get_untracked()
-            .len();
-        self.sync_tray_running_count(running_count);
+        self.sync_tray_running_count();
         let mut streams = store.conversation().live().live_streams().get_untracked();
         let mut stream_state = LiveConversationStreamState::empty(conversation_id.clone());
         stream_state.status_label = initial_status.to_owned();
@@ -223,7 +220,7 @@ impl LiliaDesktopApp {
         let elicit_harness = self.harness_arc();
         let activity_harness = self.harness_arc();
         let subagent_approvals = Arc::clone(&self.subagent_approvals);
-        let watched_processes = Arc::clone(&self.watched_process_conversations);
+        let process_watches = Arc::clone(&self.process_watches);
         let dispatch_ctx = context.clone();
         std::thread::spawn(move || {
             let _turn_keep_awake = lilia_platform::power::KeepAwakeGuard::acquire().ok();
@@ -477,7 +474,7 @@ impl LiliaDesktopApp {
                 super::session_activity::watch_session_activity(
                     &activity_harness,
                     &subagent_approvals,
-                    &watched_processes,
+                    &process_watches,
                     &activity_ctx,
                     &activity_conversation,
                     &activity_stop,
@@ -1146,14 +1143,13 @@ impl LiliaDesktopApp {
             .generating_conversation_ids()
             .get_untracked();
         gen_ids.retain(|id| id != conversation_id);
-        let running_count = gen_ids.len();
         let any_still_generating = !gen_ids.is_empty();
         store
             .conversation()
             .live()
             .generating_conversation_ids()
             .set(gen_ids);
-        self.sync_tray_running_count(running_count);
+        self.sync_tray_running_count();
 
         let is_archived_conversation =
             crate::store::conversation_read_only_reason_untracked(store, conversation_id).is_some();
@@ -1265,7 +1261,7 @@ impl LiliaDesktopApp {
             self.refresh_diff_with_ctx(window_id, cx, None)?;
         } else {
             self.sync_store_from_harness(
-                store,
+                window_id,
                 (!active_project.is_empty()).then_some(active_project.as_str()),
                 Some(sync_conversation),
                 None,
@@ -1291,7 +1287,7 @@ impl LiliaDesktopApp {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| conversation_id.to_owned());
 
-        if (!self.ui.window_focused || self.ui.window_hidden) && !cancelled {
+        if !self.is_in_front() && !cancelled {
             let notification = if let Some(err_msg) = error.as_deref() {
                 Some((
                     "LiliaCode · 任务失败",
@@ -1494,13 +1490,26 @@ impl LiliaDesktopApp {
             self.timers.stream_flush_at = None;
             return Ok(());
         }
-        let pending = std::mem::take(&mut self.timers.pending_stream_deltas);
-        self.timers.stream_flush_at = None;
-        self.timers.last_stream_flush = Some(Instant::now());
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
+        // What runs in another window is shown there.
+        let (pending, elsewhere): (HashMap<String, PendingStreamDelta>, _) =
+            std::mem::take(&mut self.timers.pending_stream_deltas)
+                .into_iter()
+                .partition(|(id, _)| {
+                    Self::is_conversation_generating(store, id)
+                        || !self
+                            .windows
+                            .values()
+                            .any(|session| Self::is_conversation_generating(session.store, id))
+                });
+        self.timers.pending_stream_deltas = elsewhere;
+        let now = Instant::now();
+        self.timers.stream_flush_at =
+            (!self.timers.pending_stream_deltas.is_empty()).then(|| now + STREAM_FLUSH_INTERVAL);
+        self.timers.last_stream_flush = Some(now);
         let active_conversation = store.shell().active_conversation_id().get_untracked();
         let mut streams = store.conversation().live().live_streams().get_untracked();
         let mut image_texts = Vec::new();

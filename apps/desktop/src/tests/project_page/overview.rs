@@ -72,7 +72,7 @@ impl Page {
     }
 }
 
-fn refused() -> super::super::support::Reply {
+pub(in crate::tests) fn refused() -> super::super::support::Reply {
     Err(ProtocolError {
         code: "agent.adapter.timeout".into(),
         class: ProtocolErrorClass::NonRetryable,

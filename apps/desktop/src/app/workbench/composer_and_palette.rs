@@ -1353,9 +1353,7 @@ impl LiliaDesktopApp {
                     return Ok(true);
                 }
             }
-            let active_conversation_generating =
-                Self::is_conversation_generating(store, &active_conversation);
-            if !active_conversation_generating {
+            if !self.is_conversation_running(store, &active_conversation) {
                 if store.shell().toast_visible().get_untracked() {
                     self.dismiss_toast(window_id, cx)?;
                     return Ok(true);

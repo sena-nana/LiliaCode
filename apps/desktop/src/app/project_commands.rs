@@ -39,6 +39,12 @@ impl LiliaDesktopApp {
         } else {
             self.harness_read().unanswered_project_commands(&workspace)
         };
+        // This window no longer shows what it asked about, so another one may have to.
+        if shown.get_untracked().is_some() {
+            self.tell_other_windows(WindowId(workspace.window), || {
+                ShellMsg::RefreshProjectCommands.into()
+            });
+        }
         let next = (!requests.is_empty()).then_some(ProjectCommandsPrompt {
             workspace,
             requests,

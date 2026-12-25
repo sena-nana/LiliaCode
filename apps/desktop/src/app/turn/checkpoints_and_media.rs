@@ -292,7 +292,7 @@ impl LiliaDesktopApp {
                 if rewind_conversation {
                     let active_project = store.shell().active_project_id().get_untracked();
                     self.sync_store_from_harness(
-                        store,
+                        window_id,
                         (!active_project.is_empty()).then_some(active_project.as_str()),
                         Some(conversation_id),
                         None,

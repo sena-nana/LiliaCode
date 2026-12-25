@@ -14,7 +14,7 @@ use nana_ui_platform::WindowId;
 use crate::app::project_page::user_command;
 use crate::app::turn::search_matches_for_entries;
 use crate::app::{DesktopError, LiliaDesktopApp};
-use crate::messages::{DesktopMessage, ShellMsg};
+use crate::messages::ShellMsg;
 use crate::store::{
     AwaitedMessage, ConversationStoreStoreFields, MessageHits, ShellStoreStoreFields,
     TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
@@ -245,9 +245,7 @@ impl LiliaDesktopApp {
             std::thread::spawn(move || {
                 let is_wanted = || latest.load(Ordering::Acquire) == seq;
                 if let Some(hits) = hits_for(&texts, &query, is_wanted) {
-                    let answer = ShellMsg::SidebarMessageSearchCompleted { seq, hits };
-                    let answer = Box::new(answer.into());
-                    context.dispatch(DesktopMessage::ForWindow(context.window_id(), answer));
+                    context.dispatch(ShellMsg::SidebarMessageSearchCompleted { seq, hits }.into());
                 }
             });
         }
