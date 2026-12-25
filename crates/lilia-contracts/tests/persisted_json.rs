@@ -1,9 +1,9 @@
 //! JSON that installed clients send and existing homes store. Its keys must survive renames.
 
 use lilia_contracts::{
-    AgentDebugObservation, ArtifactProjection, AutomationSignalEnvelope, BrowserTabRestoration,
-    ChatContextUsage, ChatConversationReference, MemoryTurnInjection, PendingProjection,
-    TimelineProjectionEvent, TodoProjection,
+    AgentDebugObservation, ArtifactProjection, BrowserTabRestoration, ChatContextUsage,
+    ChatConversationReference, MemoryTurnInjection, PendingProjection, TimelineProjectionEvent,
+    TodoProjection,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -55,20 +55,6 @@ fn conversation_scoped_contracts_keep_their_json() {
     }));
     assert_eq!(injection.conversation_id, "task-1");
     assert_eq!(injection.turn_id, "turn-1");
-
-    let signal: AutomationSignalEnvelope = load(json!({
-        "id": "signal-1",
-        "kind": "agentEvent",
-        "projectId": "project-1",
-        "taskId": "task-1",
-        "backend": "native-agentkit",
-        "eventKind": "turnCompleted",
-        "automationRunId": "run-1",
-        "payload": { "ok": true },
-        "createdAt": 1
-    }));
-    assert_eq!(signal.conversation_id.as_deref(), Some("task-1"));
-    assert_eq!(signal.automation_run_id.as_deref(), Some("run-1"));
 }
 
 #[test]

@@ -1,43 +1,26 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
-    AgentSessionRef, ConversationId, ExpectedRevision, ProductEntity, ProductEntityKind,
-    ProductRevision, ProductWorkflow, ProductWorkflowRun, ProductWorkflowRunStatus,
-    ProductWorkflowStatus, WorkflowId, WorkflowRunId,
+    AgentSessionRef, AgentStep, ConversationId, ExpectedRevision, ProductEntity, ProductEntityKind,
+    ProductError, ProductWorkflow, ProductWorkflowRun, ProductWorkflowRunStatus,
+    ProductWorkflowStatus, WorkflowAction, WorkflowDefinition, WorkflowId, WorkflowRunId,
+    WorkflowStep, WorkflowStepRun,
 };
-use lilia_storage::{ProductRepository as _, SqliteProductStore};
-use rusqlite::params;
+use lilia_storage::{
+    NewWorkflowRun, ProductRepository as _, SqliteProductStore, WorkflowStepResult,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::HarnessError;
+use crate::conversation_bridge::LiliaConversationBridge;
 use crate::permission_mode::LiliaPermissionMode;
 
-const DEFAULT_AUTOMATION_LEASE_MS: u64 = 120_000;
-const DEFAULT_LEASE_RENEW_INTERVAL_MS: u64 = 40_000;
-
-const AUTOMATION_RUN_LOGS_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS automation_run_logs (
-  run_id TEXT PRIMARY KEY NOT NULL,
-  automation_id TEXT NOT NULL,
-  conversation_id TEXT,
-  status TEXT NOT NULL,
-  run_status TEXT,
-  started_at_ms INTEGER NOT NULL,
-  finished_at_ms INTEGER,
-  summary TEXT NOT NULL DEFAULT '',
-  error TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_automation_run_logs_auto
-  ON automation_run_logs(automation_id, started_at_ms DESC);
-CREATE TABLE IF NOT EXISTS automation_leases (
-  automation_id TEXT PRIMARY KEY NOT NULL,
-  owner_id TEXT NOT NULL,
-  leased_until_ms INTEGER NOT NULL
-);
-"#;
+/// The only step of an automation. Runs of older versions were recorded with the same name.
+const AGENT_STEP: &str = "agent";
+const INTERRUPTED: &str =
+    "运行中断，没有完成。可以查看会话了解进度，或点击「立即运行」再运行一次。";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationSpec {
@@ -113,31 +96,10 @@ pub enum AutomationRunStatus {
     Completed,
     Cancelled,
     Failed,
+    Interrupted,
 }
 
 impl AutomationRunStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Running => "running",
-            Self::WaitingApproval => "waiting_approval",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-            Self::Failed => "failed",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "queued" => Self::Queued,
-            "running" => Self::Running,
-            "waiting_approval" | "waiting" => Self::WaitingApproval,
-            "completed" => Self::Completed,
-            "cancelled" => Self::Cancelled,
-            _ => Self::Failed,
-        }
-    }
-
     pub const fn from_product_status(status: ProductWorkflowRunStatus) -> Self {
         match status {
             ProductWorkflowRunStatus::Queued => Self::Queued,
@@ -146,6 +108,7 @@ impl AutomationRunStatus {
             ProductWorkflowRunStatus::Completed => Self::Completed,
             ProductWorkflowRunStatus::Cancelled => Self::Cancelled,
             ProductWorkflowRunStatus::Failed => Self::Failed,
+            ProductWorkflowRunStatus::Interrupted => Self::Interrupted,
         }
     }
 }
@@ -175,20 +138,26 @@ impl AutomationRunRecord {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AutomationExecutionOutput {
-    pub conversation_id: Option<ConversationId>,
-    pub session_id: Option<String>,
-    pub summary: String,
-}
-
+/// How the agent step of an automation went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomationExecutionOutcome {
     pub status: ProductWorkflowRunStatus,
-    pub conversation_id: Option<ConversationId>,
     pub session_id: Option<String>,
     pub summary: String,
     pub error: Option<String>,
+}
+
+/// Executes the agent step of an automation.
+pub trait AutomationAgent {
+    /// Where the step takes place: the conversation of the automation, or a new one.
+    fn conversation(&self, automation: &AutomationSpec) -> Result<ConversationId, HarnessError>;
+
+    fn run(
+        &self,
+        conversation_id: &ConversationId,
+        step: &AgentStep,
+        turn_id: &str,
+    ) -> Result<AutomationExecutionOutcome, HarnessError>;
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -218,24 +187,27 @@ struct WorkflowDefinitionPayload {
     next_run_at_ms: Option<u64>,
 }
 
-/// Durable automation CRUD + proactive scheduler over `product.db` `ProductWorkflow` &
-/// `ProductWorkflowRun` entities.
+/// Automations and their schedule. An automation is a workflow with one agent step; its runs are
+/// recorded before they do anything.
 #[derive(Clone)]
 pub struct AutomationService {
     product_store: Arc<SqliteProductStore>,
+    /// How steps ended that could not be written yet.
+    unwritten: Arc<Mutex<Vec<(ProductWorkflowRun, WorkflowStepResult)>>>,
+    /// The runs that the exit before this start cut off.
+    cut_off: Arc<Mutex<Vec<CutOff>>>,
 }
 
+/// A run and the conversation it took place in.
+type CutOff = (WorkflowRunId, Option<ConversationId>);
+
 impl AutomationService {
-    pub fn new(product_store: Arc<SqliteProductStore>) -> Result<Self, HarnessError> {
-        {
-            let db = product_store.db();
-            let guard = db.lock();
-            guard
-                .execute_batch(AUTOMATION_RUN_LOGS_SCHEMA)
-                .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-            ensure_automation_run_log_columns(&guard)?;
+    pub fn new(product_store: Arc<SqliteProductStore>) -> Self {
+        Self {
+            product_store,
+            unwritten: Arc::default(),
+            cut_off: Arc::default(),
         }
-        Ok(Self { product_store })
     }
 
     pub fn list_automations(&self) -> Result<Vec<AutomationSpec>, HarnessError> {
@@ -470,476 +442,425 @@ impl AutomationService {
     }
 
     pub fn delete_automation(&self, id: &str) -> Result<bool, HarnessError> {
-        let target = id.trim();
-        if target.is_empty() {
-            return Ok(false);
-        }
-        let db = self.product_store.db();
-        let mut guard = db.lock();
-        let tx = guard
-            .transaction()
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        let _ = tx
-            .execute(
-                "DELETE FROM automation_run_logs WHERE automation_id = ?1",
-                params![target],
-            )
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        let deleted = tx
-            .execute(
-                "DELETE FROM product_entities WHERE kind = 'workflow' AND id = ?1",
-                params![target],
-            )
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        tx.commit()
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        Ok(deleted > 0)
+        Ok(self.product_store.delete_workflow(id.trim())?)
     }
 
     pub fn list_automation_runs(
         &self,
         automation_id: Option<&str>,
     ) -> Result<Vec<AutomationRunRecord>, HarnessError> {
-        let db = self.product_store.db();
-        let guard = db.lock();
-        let mut stmt = guard
-            .prepare(
-                "SELECT run_id, automation_id, conversation_id, status, run_status, started_at_ms, finished_at_ms, summary, error
-                 FROM automation_run_logs
-                 ORDER BY started_at_ms DESC, run_id DESC",
-            )
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let status = parse_run_status(&row.get::<_, String>(3)?);
-                let run_status = row
-                    .get::<_, Option<String>>(4)?
-                    .map(|raw| AutomationRunStatus::parse(&raw))
-                    .unwrap_or_else(|| AutomationRunStatus::from_product_status(status));
-                Ok(AutomationRunRecord {
-                    run_id: row.get(0)?,
-                    automation_id: row.get(1)?,
-                    conversation_id: row.get(2)?,
-                    status,
-                    run_status,
-                    started_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
-                    finished_at_ms: row.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
-                    summary: row.get(7)?,
-                    error: row.get(8)?,
-                })
-            })
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let record = row.map_err(|err| HarnessError::Persistence(err.to_string()))?;
-            if let Some(filter) = automation_id
-                && record.automation_id != filter
-            {
-                continue;
+        self.write_results();
+        let runs = self.product_store.list_workflow_runs(automation_id)?;
+        Ok(runs.iter().filter_map(run_record).collect())
+    }
+
+    /// Runs an automation, whether it is due or not.
+    pub fn run_automation_now(
+        &self,
+        id: &str,
+        now_ms: u64,
+        agent: &impl AutomationAgent,
+    ) -> Result<AutomationRunRecord, HarnessError> {
+        self.run_automation(id, now_ms, false, agent)?
+            .ok_or_else(|| HarnessError::Agent("定时任务已删除".into()))
+    }
+
+    /// Runs every enabled automation that is due at `now_ms`, unless it is still running. Fails only
+    /// if none could run.
+    pub fn tick_due_automations(
+        &self,
+        now_ms: u64,
+        agent: &impl AutomationAgent,
+    ) -> Result<Vec<AutomationRunRecord>, HarnessError> {
+        self.write_results();
+        let (mut executed, mut failure) = (Vec::new(), None);
+        for automation in self.list_automations()? {
+            if is_automation_due(&automation, now_ms) {
+                match self.run_automation(&automation.id, now_ms, true, agent) {
+                    Ok(run) => executed.extend(run),
+                    Err(error) => failure = Some(error),
+                }
             }
-            out.push(record);
         }
-        Ok(out)
+        match failure {
+            Some(error) if executed.is_empty() => Err(error),
+            _ => {
+                if let Some(error) = failure {
+                    eprintln!("warning: automations: {error}");
+                }
+                Ok(executed)
+            }
+        }
     }
 
-    /// Executes a single automation immediately using `execute`, persisting both the
-    /// `ProductEntity::WorkflowRun` and detailed run log + updating schedule timestamps.
-    pub fn run_automation_now_with_executor<F>(
+    /// The runs that the program did not end before it was started this time.
+    pub fn interrupted_runs(&self) -> Result<Vec<AutomationRunRecord>, HarnessError> {
+        let runs = self.cut_off_runs()?;
+        Ok(runs.iter().filter_map(run_record).collect())
+    }
+
+    pub(crate) fn cut_off_runs(&self) -> Result<Vec<ProductWorkflowRun>, HarnessError> {
+        let ids = lock(&self.cut_off).clone();
+        let mut runs = Vec::new();
+        for (id, _) in ids {
+            runs.extend(self.product_store.get_workflow_run(&id)?);
+        }
+        Ok(runs)
+    }
+
+    /// Whether a run that was cut off took place in the conversation and is still news.
+    pub fn is_cut_off_in(&self, conversation: &ConversationId) -> bool {
+        let runs = lock(&self.cut_off);
+        runs.iter().any(|(_, of)| of.as_ref() == Some(conversation))
+    }
+
+    /// The user looked at the conversation. Returns whether that was news.
+    pub(crate) fn forget_cut_off_in(&self, conversation: &ConversationId) -> bool {
+        let mut runs = lock(&self.cut_off);
+        let before = runs.len();
+        runs.retain(|(_, of)| of.as_ref() != Some(conversation));
+        runs.len() < before
+    }
+
+    /// The user looked at the run. Returns its conversation if that was news.
+    pub(crate) fn forget_cut_off(&self, run: &WorkflowRunId) -> Option<Option<ConversationId>> {
+        let mut runs = lock(&self.cut_off);
+        let at = runs.iter().position(|(id, _)| id == run)?;
+        Some(runs.remove(at).1)
+    }
+
+    /// `None` if there was nothing to do or the automation was deleted while it ran.
+    fn run_automation(
         &self,
         id: &str,
         now_ms: u64,
-        execute: F,
-    ) -> Result<AutomationRunRecord, HarnessError>
-    where
-        F: FnOnce(&AutomationSpec) -> Result<AutomationExecutionOutput, HarnessError>,
-    {
-        self.run_automation_now_with_outcome_executor(id, now_ms, |spec| {
-            let output = execute(spec)?;
-            Ok(AutomationExecutionOutcome {
-                status: ProductWorkflowRunStatus::Completed,
-                conversation_id: output.conversation_id,
-                session_id: output.session_id,
-                summary: output.summary,
-                error: None,
-            })
-        })
-    }
-
-    /// Executes a single automation immediately with explicit status/error reporting (so e.g.
-    /// `WaitingApproval` is recorded as `Failed` with preserved `conversation_id` rather than `Completed`).
-    pub fn run_automation_now_with_outcome_executor<F>(
-        &self,
-        id: &str,
-        now_ms: u64,
-        execute: F,
-    ) -> Result<AutomationRunRecord, HarnessError>
-    where
-        F: FnOnce(&AutomationSpec) -> Result<AutomationExecutionOutcome, HarnessError>,
-    {
-        let target = id.trim();
-        let ProductEntity::Workflow(mut wf) = self
+        only_if_due: bool,
+        agent: &impl AutomationAgent,
+    ) -> Result<Option<AutomationRunRecord>, HarnessError> {
+        self.write_results();
+        let id = id.trim();
+        let turn_id = format!("turn-{}", Uuid::new_v4());
+        let run_id = WorkflowRunId::new(format!("run-{id}-{}", Uuid::new_v4()))?;
+        // Automations that were due at the same time run one after the other.
+        let started_at_ms = now_ms.max(now_unix_ms());
+        let mut planned = None;
+        let run = self
             .product_store
-            .get_entity(ProductEntityKind::Workflow, target)?
-        else {
-            return Err(HarnessError::Agent(format!(
-                "automation `{target}` not found"
-            )));
+            .start_workflow_run(id, |workflow, running| {
+                let automation = workflow_to_spec(workflow);
+                if only_if_due && !is_automation_due(&automation, now_ms) {
+                    return None;
+                }
+                // Before it runs, so that it is not due again if the program ends meanwhile.
+                update_payload(workflow, |payload, enabled| {
+                    payload.next_run_at_ms = payload.next_run_after(enabled, started_at_ms);
+                });
+                if only_if_due && running {
+                    return None;
+                }
+                let step = AgentStep {
+                    prompt: automation.prompt.clone(),
+                    permission_mode: automation
+                        .permission_mode
+                        .map(|mode| mode.as_str().to_owned()),
+                    cost_limit_cents: automation.cost_limit_cents,
+                    project_id: automation.project_id.clone(),
+                };
+                let run = NewWorkflowRun {
+                    id: run_id,
+                    definition: WorkflowDefinition {
+                        steps: vec![WorkflowStep {
+                            id: AGENT_STEP.into(),
+                            action: WorkflowAction::Agent(step.clone()),
+                        }],
+                    },
+                    conversation_id: automation
+                        .conversation_id
+                        .as_deref()
+                        .and_then(|id| ConversationId::new(id).ok()),
+                    turn_id: turn_id.clone(),
+                    started_at: started_at_ms as i64,
+                };
+                planned = Some((automation, step));
+                Some(run)
+            });
+        let run = match run {
+            Err(ProductError::NotFound { .. }) if only_if_due => None,
+            run => run?,
         };
-        let spec = workflow_to_spec(&wf);
-        let run_id_raw = format!("run-{}-{}", wf.id.as_str(), Uuid::new_v4());
-        let run_id = WorkflowRunId::new(run_id_raw.clone())?;
-        let initial_conversation_id = spec
-            .conversation_id
-            .as_deref()
-            .and_then(|raw| ConversationId::new(raw.to_owned()).ok());
-
-        let mut wf_run = ProductWorkflowRun {
-            id: run_id.clone(),
-            workflow_id: wf.id.clone(),
-            workflow_version: wf.version,
-            conversation_id: initial_conversation_id.clone(),
-            status: ProductWorkflowRunStatus::Running,
-            node_projection_ref: None,
-            agent_session: None,
-            revision: ProductRevision::INITIAL,
+        let (Some(run), Some((automation, step))) = (run, planned) else {
+            return Ok(None);
         };
-        self.product_store.create_workflow_run(wf_run.clone())?;
-
-        let started_at_ms = now_ms;
-        let exec_result = execute(&spec);
+        let mut attempt = RunningStep {
+            service: self,
+            run,
+            finished: false,
+        };
+        let outcome = agent.conversation(&automation).and_then(|conversation_id| {
+            if !attempt.take_place_in(&conversation_id)? {
+                return Ok(None);
+            }
+            agent.run(&conversation_id, &step, &turn_id).map(Some)
+        });
+        let outcome = match outcome {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => {
+                attempt.finished = true;
+                return Ok(None);
+            }
+            Err(err) => AutomationExecutionOutcome {
+                status: ProductWorkflowRunStatus::Failed,
+                session_id: None,
+                summary: String::new(),
+                error: Some(err.to_string()),
+            },
+        };
+        attempt.finished = true;
         let finished_at_ms = now_unix_ms().max(started_at_ms);
+        self.finish_run(&attempt.run, &automation.name, outcome, finished_at_ms)
+    }
 
-        let (final_status, final_conversation_id, summary, error_text, session_ref) =
-            match exec_result {
-                Ok(outcome) => (
-                    outcome.status,
-                    outcome.conversation_id.or(initial_conversation_id),
-                    outcome.summary,
-                    outcome.error,
-                    outcome
-                        .session_id
-                        .and_then(|sid| AgentSessionRef::new(sid).ok()),
-                ),
-                Err(err) => (
-                    ProductWorkflowRunStatus::Failed,
-                    initial_conversation_id,
-                    String::new(),
-                    Some(err.to_string()),
-                    None,
-                ),
+    /// Compares the runs that were not finished when the program ended with their conversations.
+    /// Nothing is executed again. The logs of the conversations must have been recovered. Returns
+    /// what went wrong; the other runs are settled all the same.
+    pub(crate) fn settle_unfinished_runs(
+        &self,
+        conversations: &LiliaConversationBridge<'_>,
+    ) -> Vec<HarnessError> {
+        let runs = match self.product_store.list_running_workflow_runs() {
+            Ok(runs) => runs,
+            Err(error) => return vec![error.into()],
+        };
+        let mut failures = Vec::new();
+        for run in runs {
+            let settled = match run.steps.last() {
+                Some(step) if step.turn_id.is_none() => {
+                    self.settle_old_run(&run, step, conversations)
+                }
+                Some(step) => match conversations.logged_outcome(step) {
+                    Some((outcome, finished_at_ms)) => self
+                        .finish_run(&run, &run.name, outcome, finished_at_ms)
+                        .map(drop),
+                    None => {
+                        lock(&self.cut_off).push((run.id.clone(), step.conversation_id.clone()));
+                        self.finish_step(&run, interrupted()).map(drop)
+                    }
+                },
+                None => Ok(()),
             };
-
-        let expected_run = ExpectedRevision::new(wf_run.revision.get())?;
-        wf_run.conversation_id = final_conversation_id.clone();
-        wf_run.status = final_status;
-        wf_run.agent_session = session_ref;
-        wf_run.revision = wf_run.revision.next();
-        self.product_store
-            .update_workflow_run(wf_run, expected_run)?;
-
-        // Update workflow schedule timestamps (`last_run_at_ms` & `next_run_at_ms`).
-        let expected_wf = ExpectedRevision::new(wf.revision.get())?;
-        let mut payload = parse_definition_payload(wf.definition_ref.as_deref());
-        payload.last_run_at_ms = Some(finished_at_ms);
-        payload.next_run_at_ms = if wf.status == ProductWorkflowStatus::Published {
-            Some(
-                compute_next_run_ms(
-                    payload.cron_expr.as_deref(),
-                    payload.timezone.as_deref(),
-                    payload.interval_secs.max(1),
-                    Some(finished_at_ms),
-                    finished_at_ms,
-                )
-                .unwrap_or_else(|_| {
-                    finished_at_ms
-                        .saturating_add(payload.interval_secs.max(1).saturating_mul(1_000))
-                }),
-            )
-        } else {
-            None
-        };
-        if payload.conversation_id.is_none()
-            && let Some(ref tid) = final_conversation_id
-        {
-            payload.conversation_id = Some(tid.as_str().to_owned());
+            failures.extend(settled.err());
         }
-        wf.definition_ref = Some(serde_json::to_string(&payload)?);
-        wf.revision = wf.revision.next();
-        self.product_store
-            .update_workflow(wf.clone(), expected_wf)?;
+        failures
+    }
 
-        let run_status = AutomationRunStatus::from_product_status(final_status);
-        let record = AutomationRunRecord {
-            run_id: run_id_raw,
-            automation_id: wf.id.as_str().to_owned(),
-            conversation_id: final_conversation_id.map(|t| t.as_str().to_owned()),
-            status: final_status,
-            run_status,
-            started_at_ms,
-            finished_at_ms: Some(finished_at_ms),
-            summary,
-            error: error_text,
+    /// Settles a run of a version that did not record which turn it wanted, only that it started
+    /// when its automation was due or before.
+    fn settle_old_run(
+        &self,
+        run: &ProductWorkflowRun,
+        step: &WorkflowStepRun,
+        conversations: &LiliaConversationBridge<'_>,
+    ) -> Result<(), HarnessError> {
+        let turns = match &step.conversation_id {
+            Some(id) => conversations.turns_since(id, step.started_at),
+            // The conversation of a first run was recorded only at its end.
+            None => None,
         };
-        self.persist_run_log(&record)?;
-        Ok(record)
+        if turns.as_ref().is_some_and(Vec::is_empty) {
+            // It started earlier, or did nothing yet. What was due is made up for.
+            let result = WorkflowStepResult {
+                started_at: Some(0),
+                ..interrupted()
+            };
+            self.product_store
+                .finish_workflow_step(&run.id, step, &result, |_| {})?;
+            return Ok(());
+        }
+        let automation = self.get_automation(run.workflow_id.as_str());
+        let prompt = automation
+            .ok()
+            .flatten()
+            .map(|automation| automation.prompt);
+        let mut turns = turns.into_iter().flatten();
+        let outcome = turns
+            .find(|(_, asked)| Some(asked) == prompt.as_ref())
+            .and_then(|(turn_id, _)| {
+                conversations.logged_outcome(&WorkflowStepRun {
+                    turn_id: Some(turn_id),
+                    ..step.clone()
+                })
+            });
+        match outcome {
+            Some((outcome, at)) => self.finish_run(run, &run.name, outcome, at)?,
+            None => self.finish_step(run, interrupted())?,
+        };
+        Ok(())
     }
 
-    /// Evaluates every enabled automation and runs those whose `next_run_at_ms <= now_ms`.
-    pub fn tick_due_automations_with_executor<F>(
+    /// Records how the running step of `run` went, unless the step is not waited for any more.
+    /// Returns how the run stands, `None` if it was deleted.
+    fn finish_run(
         &self,
-        now_ms: u64,
-        mut execute: F,
-    ) -> Result<Vec<AutomationRunRecord>, HarnessError>
-    where
-        F: FnMut(&AutomationSpec) -> Result<AutomationExecutionOutput, HarnessError>,
-    {
-        self.tick_due_automations_with_outcome_executor(now_ms, |spec| {
-            let output = execute(spec)?;
-            Ok(AutomationExecutionOutcome {
-                status: ProductWorkflowRunStatus::Completed,
-                conversation_id: output.conversation_id,
-                session_id: output.session_id,
-                summary: output.summary,
-                error: None,
-            })
-        })
-    }
-
-    pub fn try_claim_automation_lease(
-        &self,
-        automation_id: &str,
-        owner_id: &str,
-        now_ms: u64,
-        lease_ttl_ms: u64,
-    ) -> Result<bool, HarnessError> {
-        let expires_at = now_ms.saturating_add(lease_ttl_ms.max(1_000));
-        let db = self.product_store.db();
-        let guard = db.lock();
-        let changed = guard
-            .execute(
-                "INSERT INTO automation_leases (automation_id, owner_id, leased_until_ms)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(automation_id) DO UPDATE SET
-                   owner_id = excluded.owner_id,
-                   leased_until_ms = excluded.leased_until_ms
-                 WHERE automation_leases.leased_until_ms <= ?4
-                    OR automation_leases.owner_id = excluded.owner_id",
-                params![
-                    automation_id.trim(),
-                    owner_id.trim(),
-                    expires_at as i64,
-                    now_ms as i64
-                ],
-            )
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        Ok(changed > 0)
-    }
-
-    pub fn renew_lease(
-        &self,
-        automation_id: &str,
-        owner_id: &str,
-        now_ms: u64,
-        lease_ttl_ms: u64,
-    ) -> Result<bool, HarnessError> {
-        let expires_at = now_ms.saturating_add(lease_ttl_ms.max(1_000));
-        let db = self.product_store.db();
-        let guard = db.lock();
-        let updated = guard
-            .execute(
-                "UPDATE automation_leases
-                 SET leased_until_ms = ?3
-                 WHERE automation_id = ?1 AND owner_id = ?2",
-                params![automation_id.trim(), owner_id.trim(), expires_at as i64],
-            )
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        Ok(updated > 0)
-    }
-
-    pub fn release_automation_lease(
-        &self,
-        automation_id: &str,
-        owner_id: &str,
-    ) -> Result<bool, HarnessError> {
-        let db = self.product_store.db();
-        let guard = db.lock();
-        let deleted = guard
-            .execute(
-                "DELETE FROM automation_leases WHERE automation_id = ?1 AND owner_id = ?2",
-                params![automation_id.trim(), owner_id.trim()],
-            )
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        Ok(deleted > 0)
-    }
-
-    pub fn tick_due_automations_with_outcome_executor<F>(
-        &self,
-        now_ms: u64,
-        execute: F,
-    ) -> Result<Vec<AutomationRunRecord>, HarnessError>
-    where
-        F: FnMut(&AutomationSpec) -> Result<AutomationExecutionOutcome, HarnessError>,
-    {
-        self.tick_due_automations_with_lease_config(
-            now_ms,
-            DEFAULT_AUTOMATION_LEASE_MS,
-            DEFAULT_LEASE_RENEW_INTERVAL_MS,
-            execute,
-        )
-    }
-
-    pub fn tick_due_automations_with_lease_config<F>(
-        &self,
-        now_ms: u64,
-        lease_ttl_ms: u64,
-        renew_interval_ms: u64,
-        mut execute: F,
-    ) -> Result<Vec<AutomationRunRecord>, HarnessError>
-    where
-        F: FnMut(&AutomationSpec) -> Result<AutomationExecutionOutcome, HarnessError>,
-    {
-        let automations = self.list_automations()?;
-        let owner_id = format!("tick-{}", Uuid::new_v4());
-        let mut executed = Vec::new();
-        for auto in automations {
-            if !is_automation_due(&auto, now_ms) {
-                continue;
-            }
-            if !self.try_claim_automation_lease(&auto.id, &owner_id, now_ms, lease_ttl_ms)? {
-                continue;
-            }
-            let mut lease_guard = AutomationLeaseGuard::new(self, &auto.id, &owner_id);
-            // Re-verify fresh spec after claiming the cross-process SQLite lease.
-            let fresh = self.get_automation(&auto.id)?;
-            let run_result = if let Some(current) = fresh
-                && is_automation_due(&current, now_ms)
+        run: &ProductWorkflowRun,
+        name: &str,
+        outcome: AutomationExecutionOutcome,
+        finished_at_ms: u64,
+    ) -> Result<Option<AutomationRunRecord>, HarnessError> {
+        let result = WorkflowStepResult {
+            status: outcome.status,
+            agent_session: outcome
+                .session_id
+                .and_then(|id| AgentSessionRef::new(id).ok()),
+            started_at: None,
+            finished_at: Some(finished_at_ms as i64),
+            summary: if outcome.status == ProductWorkflowRunStatus::Completed
+                && outcome.summary.is_empty()
             {
-                let hb_stop = Arc::clone(&lease_guard.stop_heartbeat);
-                let hb_svc = self.clone();
-                let hb_auto_id = current.id.clone();
-                let hb_owner = owner_id.clone();
-                let step_ms = renew_interval_ms.clamp(25, lease_ttl_ms.max(50) / 2);
-                lease_guard.hb_thread = std::thread::Builder::new()
-                    .name(format!("auto-lease-hb-{}", current.id))
-                    .spawn(move || {
-                        let mut elapsed = 0u64;
-                        while !hb_stop.load(Ordering::Acquire) {
-                            let sleep_ms = 25u64.min(step_ms.saturating_sub(elapsed).max(1));
-                            std::thread::sleep(Duration::from_millis(sleep_ms));
-                            elapsed = elapsed.saturating_add(sleep_ms);
-                            if hb_stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            if elapsed >= step_ms {
-                                elapsed = 0;
-                                let _ = hb_svc.renew_lease(
-                                    &hb_auto_id,
-                                    &hb_owner,
-                                    now_unix_ms(),
-                                    lease_ttl_ms,
-                                );
+                format!("Completed automation `{name}`")
+            } else {
+                outcome.summary
+            },
+            error: outcome.error,
+        };
+        self.finish_step(run, result)
+    }
+
+    /// Records `result` and when the automation is due next. A result that cannot be written now is
+    /// kept, because until it is written the automation does not run again.
+    fn finish_step(
+        &self,
+        run: &ProductWorkflowRun,
+        result: WorkflowStepResult,
+    ) -> Result<Option<AutomationRunRecord>, HarnessError> {
+        if self.write_result(run, &result).is_err() {
+            let mut finished = run.clone();
+            finished.status = result.status;
+            if let Some(step) = finished.steps.last_mut() {
+                step.status = result.status;
+                step.finished_at = result.finished_at;
+                step.summary = result.summary.clone();
+                step.error = result.error.clone();
+            }
+            lock(&self.unwritten).push((run.clone(), result));
+            return Ok(run_record(&finished));
+        }
+        let run = self.product_store.get_workflow_run(&run.id)?;
+        Ok(run.as_ref().and_then(run_record))
+    }
+
+    fn write_results(&self) {
+        lock(&self.unwritten).retain(|(run, result)| self.write_result(run, result).is_err());
+    }
+
+    fn write_result(
+        &self,
+        run: &ProductWorkflowRun,
+        result: &WorkflowStepResult,
+    ) -> Result<(), HarnessError> {
+        let Some(step) = run.steps.last() else {
+            return Ok(());
+        };
+        let started_at_ms = step.started_at.max(0) as u64;
+        let finished_at_ms = result.finished_at.map(|at| at.max(0) as u64);
+        self.product_store
+            .finish_workflow_step(&run.id, step, result, |workflow| {
+                update_payload(workflow, |payload, enabled| {
+                    match finished_at_ms {
+                        Some(at) => {
+                            payload.last_run_at_ms = Some(at);
+                            payload.next_run_at_ms = payload.next_run_after(enabled, at);
+                        }
+                        // Nobody knows how it went: it runs again when it would have been due.
+                        None => {
+                            payload.last_run_at_ms =
+                                payload.last_run_at_ms.max(Some(started_at_ms));
+                            // Older versions planned the next one only at the end.
+                            if payload
+                                .next_run_at_ms
+                                .is_none_or(|next| next <= started_at_ms)
+                            {
+                                payload.next_run_at_ms =
+                                    payload.next_run_after(enabled, now_unix_ms());
                             }
                         }
-                    })
-                    .ok();
-
-                let outcome =
-                    self.run_automation_now_with_outcome_executor(&current.id, now_ms, |spec| {
-                        execute(spec)
-                    });
-                Some(outcome)
-            } else {
-                None
-            };
-            drop(lease_guard);
-            if let Some(res) = run_result {
-                executed.push(res?);
-            }
-        }
-        Ok(executed)
-    }
-
-    fn persist_run_log(&self, record: &AutomationRunRecord) -> Result<(), HarnessError> {
-        let db = self.product_store.db();
-        let guard = db.lock();
-        guard
-            .execute(
-                "INSERT INTO automation_run_logs
-                   (run_id, automation_id, conversation_id, status, run_status, started_at_ms, finished_at_ms, summary, error)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(run_id) DO UPDATE SET
-                   conversation_id = excluded.conversation_id,
-                   status = excluded.status,
-                   run_status = excluded.run_status,
-                   finished_at_ms = excluded.finished_at_ms,
-                   summary = excluded.summary,
-                   error = excluded.error",
-                params![
-                    record.run_id,
-                    record.automation_id,
-                    record.conversation_id.as_deref(),
-                    run_status_str(record.status),
-                    record.run_status.as_str(),
-                    record.started_at_ms as i64,
-                    record.finished_at_ms.map(|v| v as i64),
-                    record.summary,
-                    record.error.as_deref(),
-                ],
-            )
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+                    }
+                    if payload.conversation_id.is_none() {
+                        payload.conversation_id = step
+                            .conversation_id
+                            .as_ref()
+                            .map(|id| id.as_str().to_owned());
+                    }
+                });
+            })?;
         Ok(())
     }
 }
 
-struct AutomationLeaseGuard<'a> {
-    svc: &'a AutomationService,
-    automation_id: String,
-    owner_id: String,
-    stop_heartbeat: Arc<AtomicBool>,
-    hb_thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl<'a> AutomationLeaseGuard<'a> {
-    fn new(svc: &'a AutomationService, automation_id: &str, owner_id: &str) -> Self {
-        Self {
-            svc,
-            automation_id: automation_id.to_owned(),
-            owner_id: owner_id.to_owned(),
-            stop_heartbeat: Arc::new(AtomicBool::new(false)),
-            hb_thread: None,
-        }
+fn interrupted() -> WorkflowStepResult {
+    WorkflowStepResult {
+        status: ProductWorkflowRunStatus::Interrupted,
+        agent_session: None,
+        started_at: None,
+        finished_at: None,
+        summary: String::new(),
+        error: None,
     }
 }
 
-impl Drop for AutomationLeaseGuard<'_> {
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A step being executed. It counts as interrupted if the execution panics.
+struct RunningStep<'a> {
+    service: &'a AutomationService,
+    run: ProductWorkflowRun,
+    finished: bool,
+}
+
+impl RunningStep<'_> {
+    /// Records where the step takes place. Returns whether it is still to be executed.
+    fn take_place_in(&mut self, conversation_id: &ConversationId) -> Result<bool, HarnessError> {
+        let Some(step) = self.run.steps.last_mut() else {
+            return Ok(false);
+        };
+        step.conversation_id = Some(conversation_id.clone());
+        Ok(self.service.product_store.set_workflow_step_conversation(
+            &self.run.id,
+            step,
+            conversation_id,
+        )?)
+    }
+}
+
+impl Drop for RunningStep<'_> {
     fn drop(&mut self) {
-        self.stop_heartbeat.store(true, Ordering::Release);
-        if let Some(handle) = self.hb_thread.take() {
-            let _ = handle.join();
+        if !self.finished {
+            let _ = self.service.finish_step(&self.run, interrupted());
         }
-        let _ = self
-            .svc
-            .release_automation_lease(&self.automation_id, &self.owner_id);
     }
 }
 
-fn ensure_automation_run_log_columns(conn: &rusqlite::Connection) -> Result<(), HarnessError> {
-    let mut stmt = conn
-        .prepare("PRAGMA table_info(automation_run_logs)")
-        .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-    let cols: Vec<String> = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|err| HarnessError::Persistence(err.to_string()))?
-        .filter_map(Result::ok)
-        .collect();
-    if !cols.iter().any(|c| c == "run_status") {
-        conn.execute(
-            "ALTER TABLE automation_run_logs ADD COLUMN run_status TEXT",
-            [],
-        )
-        .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-    }
-    Ok(())
+fn run_record(run: &ProductWorkflowRun) -> Option<AutomationRunRecord> {
+    let first: &WorkflowStepRun = run.steps.first()?;
+    let last = run.steps.last()?;
+    Some(AutomationRunRecord {
+        run_id: run.id.as_str().to_owned(),
+        automation_id: run.workflow_id.as_str().to_owned(),
+        conversation_id: last
+            .conversation_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        status: last.status,
+        run_status: AutomationRunStatus::from_product_status(last.status),
+        started_at_ms: first.started_at.max(0) as u64,
+        finished_at_ms: last.finished_at.map(|at| at.max(0) as u64),
+        summary: last.summary.clone(),
+        error: match last.status {
+            ProductWorkflowRunStatus::Interrupted => Some(INTERRUPTED.to_owned()),
+            _ => last.error.clone(),
+        },
+    })
 }
 
 fn is_automation_due(auto: &AutomationSpec, now_ms: u64) -> bool {
@@ -979,6 +900,38 @@ fn compute_next_run_ms(
     Ok(last_run_at_ms
         .map(|last| last.saturating_add(interval_secs.max(1).saturating_mul(1_000)))
         .unwrap_or(now_ms))
+}
+
+impl WorkflowDefinitionPayload {
+    /// When the automation is due after a run at `at_ms`. `None` if it is not `enabled`.
+    fn next_run_after(&self, enabled: bool, at_ms: u64) -> Option<u64> {
+        let interval_secs = self.interval_secs.max(1);
+        enabled.then(|| {
+            compute_next_run_ms(
+                self.cron_expr.as_deref(),
+                self.timezone.as_deref(),
+                interval_secs,
+                Some(at_ms),
+                at_ms,
+            )
+            .unwrap_or_else(|_| at_ms.saturating_add(interval_secs.saturating_mul(1_000)))
+        })
+    }
+}
+
+/// `change` also gets whether the automation is enabled.
+fn update_payload(
+    workflow: &mut ProductWorkflow,
+    change: impl FnOnce(&mut WorkflowDefinitionPayload, bool),
+) {
+    let mut payload = parse_definition_payload(workflow.definition_ref.as_deref());
+    change(
+        &mut payload,
+        workflow.status == ProductWorkflowStatus::Published,
+    );
+    if let Ok(encoded) = serde_json::to_string(&payload) {
+        workflow.definition_ref = Some(encoded);
+    }
 }
 
 fn workflow_to_spec(wf: &ProductWorkflow) -> AutomationSpec {
@@ -1029,28 +982,6 @@ fn parse_definition_payload(raw: Option<&str>) -> WorkflowDefinitionPayload {
         parsed.interval_ms = parsed.interval_secs.saturating_mul(1_000);
     }
     parsed
-}
-
-const fn run_status_str(status: ProductWorkflowRunStatus) -> &'static str {
-    match status {
-        ProductWorkflowRunStatus::Queued => "queued",
-        ProductWorkflowRunStatus::Running => "running",
-        ProductWorkflowRunStatus::Waiting => "waiting",
-        ProductWorkflowRunStatus::Completed => "completed",
-        ProductWorkflowRunStatus::Cancelled => "cancelled",
-        ProductWorkflowRunStatus::Failed => "failed",
-    }
-}
-
-fn parse_run_status(raw: &str) -> ProductWorkflowRunStatus {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "queued" => ProductWorkflowRunStatus::Queued,
-        "running" => ProductWorkflowRunStatus::Running,
-        "waiting" => ProductWorkflowRunStatus::Waiting,
-        "completed" => ProductWorkflowRunStatus::Completed,
-        "cancelled" => ProductWorkflowRunStatus::Cancelled,
-        _ => ProductWorkflowRunStatus::Failed,
-    }
 }
 
 const fn default_true() -> bool {
@@ -1730,10 +1661,371 @@ fn civil_from_days(z: i64) -> (i64, usize, usize) {
 mod tests {
     use super::*;
 
+    /// Answers with a function, in a conversation of its own.
+    struct Agent<F>(F);
+
+    impl<F> AutomationAgent for Agent<F>
+    where
+        F: Fn(&AgentStep) -> Result<AutomationExecutionOutcome, HarnessError>,
+    {
+        fn conversation(&self, _: &AutomationSpec) -> Result<ConversationId, HarnessError> {
+            Ok(ConversationId::new("conversation-1")?)
+        }
+
+        fn run(
+            &self,
+            _: &ConversationId,
+            step: &AgentStep,
+            _: &str,
+        ) -> Result<AutomationExecutionOutcome, HarnessError> {
+            (self.0)(step)
+        }
+    }
+
+    fn agent(
+        answer: impl Fn(&AgentStep) -> Result<AutomationExecutionOutcome, HarnessError>,
+    ) -> impl AutomationAgent {
+        Agent(answer)
+    }
+
+    fn completed(summary: &str) -> AutomationExecutionOutcome {
+        AutomationExecutionOutcome {
+            status: ProductWorkflowRunStatus::Completed,
+            session_id: Some("session-1".into()),
+            summary: summary.into(),
+            error: None,
+        }
+    }
+
+    fn hourly() -> (Arc<SqliteProductStore>, AutomationService) {
+        let store = Arc::new(SqliteProductStore::open_in_memory().unwrap());
+        let service = AutomationService::new(Arc::clone(&store));
+        service.save_automation(input("first prompt")).unwrap();
+        (store, service)
+    }
+
+    fn input(prompt: &str) -> SaveAutomationInput {
+        SaveAutomationInput {
+            id: Some("hourly".into()),
+            name: "Hourly".into(),
+            prompt: prompt.into(),
+            interval_secs: 3_600,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn pinned_prompts(store: &SqliteProductStore) -> Vec<(i64, String)> {
+        let db = store.db();
+        let conn = db.lock();
+        conn.prepare(
+            "SELECT workflow_version, json_extract(definition_json, '$.steps[0].prompt')
+             FROM workflow_runs AS run
+             JOIN workflow_versions AS version
+               ON version.workflow_id = run.workflow_id AND version = workflow_version
+             ORDER BY workflow_version",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    #[test]
+    fn an_edit_during_a_run_changes_only_the_next_run() {
+        let (store, service) = hourly();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let now = now_unix_ms();
+
+        let run = service
+            .run_automation_now(
+                "hourly",
+                now,
+                &agent(|step| {
+                    let mut edited = input("second prompt");
+                    edited.interval_secs = 60;
+                    service.save_automation(edited).unwrap();
+                    seen.borrow_mut().push(step.prompt.clone());
+                    Ok(completed("done"))
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(run.status, ProductWorkflowRunStatus::Completed);
+        assert_eq!(
+            service.list_automation_runs(None).unwrap(),
+            std::slice::from_ref(&run)
+        );
+        let edited = service.get_automation("hourly").unwrap().unwrap();
+        assert_eq!(
+            (edited.prompt.as_str(), edited.version),
+            ("second prompt", 2)
+        );
+        assert_eq!(edited.last_run_at_ms, run.finished_at_ms);
+        assert_eq!(
+            edited.next_run_at_ms,
+            run.finished_at_ms.map(|at| at + 60_000)
+        );
+        assert_eq!(edited.conversation_id.as_deref(), Some("conversation-1"));
+        service
+            .run_automation_now(
+                "hourly",
+                now,
+                &agent(|step| {
+                    seen.borrow_mut().push(step.prompt.clone());
+                    Ok(completed("done"))
+                }),
+            )
+            .unwrap();
+        assert_eq!(*seen.borrow(), ["first prompt", "second prompt"]);
+        assert_eq!(
+            pinned_prompts(&store),
+            [(1, "first prompt".into()), (2, "second prompt".into())]
+        );
+    }
+
+    #[test]
+    fn switching_an_automation_off_during_a_run_keeps_its_result() {
+        let (_, service) = hourly();
+
+        let run = service
+            .run_automation_now(
+                "hourly",
+                now_unix_ms(),
+                &agent(|_| {
+                    service.toggle_automation("hourly", false).unwrap();
+                    Ok(completed("done"))
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(service.list_automation_runs(None).unwrap(), [run]);
+        let automation = service.get_automation("hourly").unwrap().unwrap();
+        assert_eq!(
+            (automation.enabled, automation.next_run_at_ms),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn a_run_is_recorded_with_its_conversation_before_it_does_anything() {
+        let (_, service) = hourly();
+        let far = now_unix_ms() + 10 * 3_600_000;
+
+        service
+            .tick_due_automations(
+                now_unix_ms(),
+                &agent(|_| {
+                    let [run] = &service.list_automation_runs(None).unwrap()[..] else {
+                        panic!("the run is not recorded");
+                    };
+                    assert_eq!(run.status, ProductWorkflowRunStatus::Running);
+                    assert_eq!(run.conversation_id.as_deref(), Some("conversation-1"));
+                    let overlapping = service
+                        .tick_due_automations(far, &agent(|_| panic!("it is still running")))
+                        .unwrap();
+                    assert!(overlapping.is_empty());
+                    let next = service.get_automation("hourly").unwrap().unwrap();
+                    assert!(!is_automation_due(&next, far));
+                    Ok(completed("done"))
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(service.list_automation_runs(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_result_that_comes_too_late_changes_nothing() {
+        let (_, service) = hourly();
+
+        let run = service
+            .run_automation_now(
+                "hourly",
+                now_unix_ms(),
+                &agent(|_| {
+                    let [run] = &service.product_store.list_running_workflow_runs().unwrap()[..]
+                    else {
+                        panic!("the run is not recorded");
+                    };
+                    service.finish_step(run, interrupted()).unwrap();
+                    Ok(completed("too late"))
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(run.status, ProductWorkflowRunStatus::Interrupted);
+        assert_eq!((run.summary.as_str(), run.finished_at_ms), ("", None));
+        assert_eq!(
+            service.list_automation_runs(None).unwrap(),
+            std::slice::from_ref(&run)
+        );
+        let automation = service.get_automation("hourly").unwrap().unwrap();
+        assert_eq!(automation.last_run_at_ms, Some(run.started_at_ms));
+    }
+
+    #[test]
+    fn an_interrupted_run_of_an_older_version_does_not_make_the_automation_due() {
+        let (store, service) = hourly();
+        let due = service.get_automation("hourly").unwrap().unwrap();
+        let started_at = due.next_run_at_ms.unwrap() as i64;
+        let run = store
+            .start_workflow_run("hourly", |_, _| {
+                Some(NewWorkflowRun {
+                    id: WorkflowRunId::new("run-1").unwrap(),
+                    definition: serde_json::from_value(serde_json::json!({
+                        "steps": [{ "id": "agent", "kind": "agent", "prompt": "go" }]
+                    }))
+                    .unwrap(),
+                    conversation_id: None,
+                    turn_id: "turn-1".into(),
+                    started_at,
+                })
+            })
+            .unwrap()
+            .unwrap();
+
+        service.finish_step(&run, interrupted()).unwrap();
+
+        let automation = service.get_automation("hourly").unwrap().unwrap();
+        assert!(!is_automation_due(&automation, now_unix_ms()));
+    }
+
+    fn sql(store: &SqliteProductStore, statements: &str) {
+        store.db().lock().execute_batch(statements).unwrap();
+    }
+
+    const FULL_DISK: &str = "CREATE TRIGGER full_disk BEFORE UPDATE OF status ON workflow_steps
+                             BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+
+    #[test]
+    fn a_result_that_cannot_be_written_is_written_later_and_the_automation_goes_on() {
+        let (store, service) = hourly();
+        sql(&store, FULL_DISK);
+
+        let runs = service
+            .tick_due_automations(now_unix_ms(), &agent(|_| Ok(completed("done"))))
+            .unwrap();
+
+        let [run] = &runs[..] else {
+            panic!("{runs:?}");
+        };
+        assert_eq!(run.status, ProductWorkflowRunStatus::Completed);
+        let later = now_unix_ms() + 2 * 3_600_000;
+        let blocked = service
+            .tick_due_automations(later, &agent(|_| panic!("it is not known to have ended")))
+            .unwrap();
+        assert!(blocked.is_empty());
+
+        sql(&store, "DROP TRIGGER full_disk;");
+        let again = service
+            .tick_due_automations(later, &agent(|_| Ok(completed("again"))))
+            .unwrap();
+        assert_eq!(again.len(), 1);
+        let history = service.list_automation_runs(None).unwrap();
+        assert_eq!(history[1], *run);
+        assert_eq!((history.len(), &history[0]), (2, &again[0]));
+    }
+
+    #[test]
+    fn an_automation_that_cannot_run_does_not_stop_the_others() {
+        let (store, service) = hourly();
+        for id in ["another", "zeroth"] {
+            let mut other = input(id);
+            other.id = Some(id.into());
+            other.name = id.into();
+            service.save_automation(other).unwrap();
+        }
+        sql(
+            &store,
+            "CREATE TRIGGER refused BEFORE INSERT ON workflow_runs WHEN new.workflow_id = 'hourly'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        );
+
+        let runs = service
+            .tick_due_automations(now_unix_ms(), &agent(|_| Ok(completed("done"))))
+            .unwrap();
+
+        assert_eq!(runs.len(), 2);
+    }
+
+    #[test]
+    fn deleting_an_automation_during_a_run_leaves_nothing_behind() {
+        let (store, service) = hourly();
+
+        let result = service.run_automation_now(
+            "hourly",
+            now_unix_ms(),
+            &agent(|_| {
+                assert!(service.delete_automation("hourly").unwrap());
+                Ok(completed("done"))
+            }),
+        );
+
+        assert!(result.is_err());
+        assert!(service.list_automation_runs(None).unwrap().is_empty());
+        assert!(service.list_automations().unwrap().is_empty());
+        assert!(pinned_prompts(&store).is_empty());
+    }
+
+    #[test]
+    fn an_automation_deleted_by_an_earlier_one_is_skipped() {
+        let (_, service) = hourly();
+        let mut second = input("second");
+        second.id = Some("second".into());
+        second.name = "Second".into();
+        service.save_automation(second).unwrap();
+
+        let runs = service
+            .tick_due_automations(
+                now_unix_ms(),
+                &agent(|_| {
+                    service.delete_automation("second").unwrap();
+                    Ok(completed("done"))
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(runs.len(), 1);
+    }
+
+    #[test]
+    fn a_panic_ends_the_run_and_does_not_block_the_next_one() {
+        let (_, service) = hourly();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            service.tick_due_automations(now_unix_ms(), &agent(|_| panic!("simulated")))
+        }));
+        assert!(panicked.is_err());
+
+        let next = service.get_automation("hourly").unwrap().unwrap();
+        let runs = service
+            .tick_due_automations(
+                next.next_run_at_ms.unwrap(),
+                &agent(|_| Ok(completed("done"))),
+            )
+            .unwrap();
+
+        assert_eq!(runs.len(), 1);
+        let statuses: Vec<_> = service
+            .list_automation_runs(None)
+            .unwrap()
+            .iter()
+            .map(|run| run.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                ProductWorkflowRunStatus::Completed,
+                ProductWorkflowRunStatus::Interrupted
+            ]
+        );
+    }
+
     #[test]
     fn automation_service_crud_toggle_tick_and_run_history_work() {
         let store = Arc::new(SqliteProductStore::open_in_memory().expect("open store"));
-        let svc = AutomationService::new(Arc::clone(&store)).expect("init automation service");
+        let svc = AutomationService::new(store);
 
         let saved = svc
             .save_automation(SaveAutomationInput {
@@ -1756,13 +2048,10 @@ mod tests {
 
         let now = now_unix_ms().saturating_add(1_000);
         let due_runs = svc
-            .tick_due_automations_with_executor(now, |spec| {
-                Ok(AutomationExecutionOutput {
-                    conversation_id: None,
-                    session_id: Some("sess-auto-1".into()),
-                    summary: format!("Ran: {}", spec.prompt),
-                })
-            })
+            .tick_due_automations(
+                now,
+                &agent(|step| Ok(completed(&format!("Ran: {}", step.prompt)))),
+            )
             .expect("tick due");
         assert_eq!(due_runs.len(), 1);
         assert_eq!(due_runs[0].status, ProductWorkflowRunStatus::Completed);
@@ -1770,17 +2059,13 @@ mod tests {
 
         // Immediately ticking again at `now` should NOT fire because `next_run_at_ms` advanced +60s.
         let second_tick = svc
-            .tick_due_automations_with_executor(now, |_| {
-                panic!("should not fire before interval elapses")
-            })
+            .tick_due_automations(
+                now,
+                &agent(|_| panic!("should not fire before interval elapses")),
+            )
             .expect("second tick");
         assert!(second_tick.is_empty());
 
-        // Persisted `ProductEntity::WorkflowRun` exists in `product.db`.
-        let runs_in_db = store
-            .list_entities(ProductEntityKind::WorkflowRun)
-            .expect("list workflow runs");
-        assert_eq!(runs_in_db.len(), 1);
         assert_eq!(
             svc.list_automation_runs(Some("auto-nightly"))
                 .expect("list run logs")
@@ -1796,7 +2081,7 @@ mod tests {
         // Even far in the future, disabled automation does not fire.
         let far_future = now.saturating_add(3_600_000);
         assert!(
-            svc.tick_due_automations_with_executor(far_future, |_| panic!("disabled"))
+            svc.tick_due_automations(far_future, &agent(|_| panic!("disabled")))
                 .expect("tick disabled")
                 .is_empty()
         );
@@ -1815,7 +2100,7 @@ mod tests {
     }
 
     #[test]
-    fn cron_parser_and_atomic_lease_prevent_duplicate_firing() {
+    fn cron_expressions_give_the_next_time_in_their_timezone() {
         validate_cron_expr("*/15 9-17 * * mon-fri").expect("valid cron");
         assert!(validate_cron_expr("invalid cron").is_err());
 
@@ -1843,122 +2128,14 @@ mod tests {
                 .next_after_ms_with_offset_secs(mon_09_00_ms, local_offset)
                 .unwrap()
         );
-
-        let store = Arc::new(SqliteProductStore::open_in_memory().expect("open store"));
-        let svc = AutomationService::new(store).expect("init svc");
-        assert!(
-            svc.try_claim_automation_lease("auto-1", "desktop", 1_000, 60_000)
-                .expect("desktop claims")
-        );
-        assert!(
-            !svc.try_claim_automation_lease("auto-1", "daemon", 1_500, 60_000)
-                .expect("daemon blocked while lease active")
-        );
-        assert!(
-            svc.renew_lease("auto-1", "desktop", 50_000, 60_000)
-                .expect("renew lease extends deadline")
-        );
-        // At 61_000ms the original lease would have expired, but renewal pushed it to 110_000ms.
-        assert!(
-            !svc.try_claim_automation_lease("auto-1", "daemon", 61_000, 60_000)
-                .expect("daemon still blocked by renewed lease")
-        );
-        assert!(
-            svc.try_claim_automation_lease("auto-1", "daemon", 111_000, 60_000)
-                .expect("daemon claims after renewed expiry")
-        );
     }
 
     #[test]
-    fn lease_heartbeat_prevents_double_fire_and_waiting_approval_status_is_explicit() {
-        let store = Arc::new(SqliteProductStore::open_in_memory().expect("open store"));
-        let svc = AutomationService::new(Arc::clone(&store)).expect("init svc");
+    fn cron_handles_dst_iana_and_clearing_timezone() {
+        let store = Arc::new(SqliteProductStore::open_in_memory().unwrap());
+        let svc = AutomationService::new(store);
 
-        svc.save_automation(SaveAutomationInput {
-            id: Some("auto-long-approval".into()),
-            name: "Long Job".into(),
-            prompt: "Run slow check".into(),
-            interval_secs: 60,
-            cron_expr: None,
-            permission_mode: None,
-            cost_limit_cents: None,
-            project_id: None,
-            conversation_id: None,
-            enabled: true,
-        })
-        .expect("save");
-
-        let now = now_unix_ms();
-        let svc_concurrent = svc.clone();
-        let runs = svc
-            .tick_due_automations_with_lease_config(now, 1_000, 50, |spec| {
-                // Sleep past the initial lease window (or wait for heartbeat) and verify another worker cannot claim
-                std::thread::sleep(Duration::from_millis(120));
-                assert!(
-                    !svc_concurrent
-                        .try_claim_automation_lease(&spec.id, "other-daemon", now_unix_ms(), 1_000)
-                        .expect("lease check"),
-                    "concurrent worker must be blocked while heartbeat renews lease"
-                );
-                Ok(AutomationExecutionOutcome {
-                    status: ProductWorkflowRunStatus::Waiting,
-                    conversation_id: None,
-                    session_id: None,
-                    summary: "Paused pending approval".into(),
-                    error: None,
-                })
-            })
-            .expect("tick with heartbeat");
-
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].status, ProductWorkflowRunStatus::Waiting);
-        assert_eq!(runs[0].run_status, AutomationRunStatus::WaitingApproval);
-        assert!(runs[0].is_waiting_approval());
-
-        let persisted = svc
-            .list_automation_runs(Some("auto-long-approval"))
-            .expect("list runs");
-        assert_eq!(persisted.len(), 1);
-        assert_eq!(
-            persisted[0].run_status,
-            AutomationRunStatus::WaitingApproval
-        );
-        assert!(persisted[0].is_waiting_approval());
-    }
-
-    #[test]
-    fn lease_raii_guard_releases_on_panic_and_cron_handles_dst_iana_and_clearing_timezone() {
-        // 1. RAII Drop guard stops heartbeat and releases SQLite lease even if executor panics
-        let store = Arc::new(SqliteProductStore::open_in_memory().expect("open store"));
-        let svc = AutomationService::new(Arc::clone(&store)).expect("init svc");
-        svc.save_automation(SaveAutomationInput {
-            id: Some("auto-panic".into()),
-            name: "Panic Job".into(),
-            prompt: "boom".into(),
-            interval_secs: 60,
-            cron_expr: None,
-            permission_mode: None,
-            cost_limit_cents: None,
-            project_id: None,
-            conversation_id: None,
-            enabled: true,
-        })
-        .unwrap();
-
-        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = svc.tick_due_automations_with_lease_config(now_unix_ms(), 60_000, 25, |_| {
-                panic!("simulated executor panic");
-            });
-        }));
-        assert!(panic_res.is_err());
-        // Another worker can immediately claim the lease because Drop released it cleanly!
-        assert!(
-            svc.try_claim_automation_lease("auto-panic", "other-worker", now_unix_ms(), 60_000)
-                .unwrap(),
-            "lease must be released by RAII Drop guard after panic"
-        );
-
-        // 2. Timezone validation (±14:00 + IANA zones) and clearing back to None
+        // 1. Timezone validation (±14:00 + IANA zones) and clearing back to None
         assert!(
             next_cron_run_after_ms_in_timezone("0 9 * * *", 1_767_603_600_000, Some("+14:00"))
                 .is_ok()
@@ -2018,7 +2195,7 @@ mod tests {
             expected_ny_fall_ms
         );
 
-        // 3. AutomationSpec.timezone persisted, used by is_automation_due, and clearable back to None
+        // 2. AutomationSpec.timezone persisted, used by is_automation_due, and clearable back to None
         let created = svc
             .save_automation_with_timezone(
                 SaveAutomationInput {

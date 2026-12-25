@@ -16,8 +16,8 @@ use lilia_contracts::{
     ConversationWorkspace, DEFAULT_WORKSPACE_PROJECT_NAME, ExpectedRevision, MilestoneId,
     ProductConversation, ProductEntity, ProductEntityKind, ProductError, ProductMilestone,
     ProductResult, ProductRevision, ProductTask, ProductTaskPriority, ProductTaskStatus,
-    ProductWorkflow, ProductWorkflowRun, Project, ProjectArchiveState, ProjectId, TaskId,
-    WorkflowId, default_workspace_project_id, is_default_workspace_project_id,
+    ProductWorkflow, Project, ProjectArchiveState, ProjectId, TaskId, WorkflowId,
+    default_workspace_project_id, is_default_workspace_project_id,
 };
 
 use crate::{Db, DbError, HomeWriter, LiliaDataPaths, open_owned_for_reading};
@@ -396,23 +396,6 @@ impl ProductRepository for SqliteProductStore {
         Ok(workflow)
     }
 
-    fn create_workflow_run(&self, run: ProductWorkflowRun) -> ProductResult<ProductWorkflowRun> {
-        let entity = ProductEntity::WorkflowRun(run.clone());
-        self.with_conn(|conn| insert_entity_on(conn, &entity))?;
-        Ok(run)
-    }
-
-    fn update_workflow_run(
-        &self,
-        mut run: ProductWorkflowRun,
-        expected: ExpectedRevision,
-    ) -> ProductResult<ProductWorkflowRun> {
-        run.revision = ProductRevision::new(expected.get())?.next();
-        let entity = ProductEntity::WorkflowRun(run.clone());
-        self.with_conn(|conn| update_entity_on(conn, &entity, expected))?;
-        Ok(run)
-    }
-
     fn get_entity(&self, kind: ProductEntityKind, id: &str) -> ProductResult<ProductEntity> {
         match kind {
             ProductEntityKind::Project => ProjectId::new(id)
@@ -580,6 +563,15 @@ impl ProductRepository for SqliteProductStore {
 
     fn set_failure_seen(&self, id: &ConversationId, seen: bool) -> ProductResult<bool> {
         SqliteProductStore::set_failure_seen(self, id, seen)
+    }
+
+    fn follow_workflow_turn(
+        &self,
+        id: &ConversationId,
+        turn_id: &str,
+        next: &str,
+    ) -> ProductResult<()> {
+        SqliteProductStore::follow_workflow_turn(self, id, turn_id, next)
     }
 
     fn delete_conversation(&self, id: &ConversationId) -> ProductResult<()> {

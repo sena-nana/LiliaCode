@@ -26,7 +26,7 @@
 | 终端 | LiliaCode 持有 PTY、进程、工作目录和权限 | 本地 NanaUI 终端网格及 PTY 输入/尺寸已接线；底部终端工具区和真实完整交互尚未验收 |
 | 设置、扩展 | SettingsView 持有管理页与控件生命周期，Settings/Extensions 模块和配置服务提供数据 | 设置呈现已从 Shell 移出；继续收敛业务编辑状态、投影和服务访问范围，补齐全部业务表面 |
 | 架构、路线图、记忆 | 三个 Feature 持有 mutation 事件发布，UI 模块使用类型化领域服务；Roadmap 校验里程碑项目归属，Architecture 校验项目与任务归属 | 项目资源导航及按模块挂载尚未完整迁移 |
-| 自动化 | 产品自动化服务、桌面管理入口与 `DesktopAutomationOperationService` | 内核作业只注册自动化运行服务；服务直接拥有产品权威、任务、待办、时间线事件与窄 Agent 回合端口。继续将 Agent 回合适配从 DesktopApplication 兼容门面中抽离，并验收管理页返回、运行状态与任务跳转 |
+| 自动化 | 自动化是流程，运行由 lilia-harness 的 `AutomationService` 持久化并执行；桌面端只持有定时唤醒与管理入口，后台服务按间隔检查到期 | 见 `product-domain-architecture.md` 第 3.4 节 |
 | 浏览器 | lilia-agent 原生浏览器工具与应用 Windows WebView2 平台宿主；保留旧 BrowserGateway snapshot 兼容路径 | 旧 HTTP snapshot 路径不是新页面操作实现；本地 WebView2 合成、任务标签与 Agent 工具已接线，完整运行验收仍未完成 |
 
 ## 已有框架能力与本次改动
@@ -68,7 +68,7 @@ Mutsuki 现有 `BrowserGateway` 仅有 `snapshot(&BrowserNavigateRequest)` 和 `
 | 计划项 | 当前实施状态 | 剩余工作及验收条件 |
 | --- | --- | --- |
 | 1. 功能、数据与性能基线 | 部分实施：已有阶段差异、行为测试、截图和性能记录 | 已有[功能与所有权清单](workbench-functional-inventory.md)，按入口、命令组、后台生命周期和跨端消费者列出验收单位；仍需逐控件补运行证据。已有实施后结果不能补称无改动基线。保留第一阶段性能原记录 |
-| 2. 领域服务与万能入口 | 已移除 ApplicationKey/Feature 和 UiModuleContext::application；Memory、Roadmap、Architecture、Settings、Hook 文档与执行、Composer、Documents、扩展注册、建议生成、轮次提交、注册文件监视及自动化作业使用显式服务 | 未完成 DesktopApplication 的纯装配收敛。自动化 Feature 已注册 `DesktopAutomationOperationService`，不再将整个 DesktopApplication 作为 `AutomationOperationPort`；服务直接拥有产品权威、任务查询、待办服务和时间线事件，Agent 回合通过窄端口适配。轮次提交栅栏、耐久队列及提交存储已收敛在 TurnSubmissionService；Hook 源解析、插件 Hook 装载、每轮执行栅栏及完成/失败持久化已收敛在 HookExecutionService；注册文件监视持有路径、项目查询、事件发布及自身线程生命周期。Todo/guide dispatch、Update、Provider runtime settings、ProjectSettings、Worktree、ProjectFiles、ProjectCommandRun、SessionSearch 已归服务；将剩余校验、存储和协调迁入真实领域服务及显式 ports，不能仅改字段名 |
+| 2. 领域服务与万能入口 | 已移除 ApplicationKey/Feature 和 UiModuleContext::application；Memory、Roadmap、Architecture、Settings、Hook 文档与执行、Composer、Documents、扩展注册、建议生成、轮次提交、注册文件监视及自动化作业使用显式服务 | 未完成 DesktopApplication 的纯装配收敛。自动化由 lilia-harness 的 `AutomationService` 持有。轮次提交栅栏、耐久队列及提交存储已收敛在 TurnSubmissionService；Hook 源解析、插件 Hook 装载、每轮执行栅栏及完成/失败持久化已收敛在 HookExecutionService；注册文件监视持有路径、项目查询、事件发布及自身线程生命周期。Todo/guide dispatch、Update、Provider runtime settings、ProjectSettings、Worktree、ProjectFiles、ProjectCommandRun、SessionSearch 已归服务；将剩余校验、存储和协调迁入真实领域服务及显式 ports，不能仅改字段名 |
 | 3. 模块自有视图 | 部分实施：模块拥有类型化消息、编辑状态及受限 Projection 借用 | Memory/Roadmap/Architecture、Timeline、Pending 与 Composer 已由模块自有 view 管理生命周期，TaskView 组合任务正文、审批和输入区，Shell 挂载其区域。UiModule 注册表仍未统一视图生命周期，ErasedUiModule::project 仍写 PrimaryShellSnapshot，其他域仍集中持有控件并 sync；逐个迁移后删除平铺总快照、重复桥接和 shell 业务路由 |
 | 4. 权威数据与每窗口状态 | 已有共享文档服务、条件修订写入和窗口/窗格/资源目标；主/辅助窗口复用 WorkspacePaneView | 未验收同一文档双视图光标、选区、滚动和焦点独立；任务关闭期间异步取消及生命周期校验尚需全链核对。业务事实继续由共享 Product/Agent 权威持有 |
 | 5. 统一导航与恢复 | WindowRoute 已区分工作区/设置/自动化/项目，管理页面返回记录已接线；PrimaryShellSnapshot 直接携带该路由，设置和自动化不再有独立布尔写入来源 | 逐验各管理页、多窗口、项目资源返回与焦点恢复；不能只以任务/草稿恢复测试代替 |

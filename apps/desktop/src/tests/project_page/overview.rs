@@ -1,6 +1,9 @@
-use lilia_contracts::LocalDate;
-use lilia_harness::{ConversationUsage, ProjectUsage, UsageRange};
+use lilia_contracts::{
+    AgentStep, LocalDate, WorkflowAction, WorkflowDefinition, WorkflowRunId, WorkflowStep,
+};
+use lilia_harness::{ConversationUsage, ProjectUsage, SaveAutomationInput, UsageRange};
 use lilia_product::{AttentionReason, NewMilestone, readiness};
+use lilia_storage::NewWorkflowRun;
 use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
 use nana_ui::runtime::{SegmentedOption, SegmentedOptionChosen};
 use serde_json::json;
@@ -225,6 +228,69 @@ fn a_failure_leaves_the_overview_once_it_was_seen() {
     page.show();
     page.handle_program_messages();
     assert!(!page.is_shown(&row));
+}
+
+#[test]
+fn a_run_cut_off_before_its_turn_leaves_the_overview_once_it_was_seen() {
+    let page = Page::open_first(&ScriptedAdapter::new(vec![text("完成")]));
+    let run = page.with_harness(|harness| {
+        let conversation = harness.create_conversation(Some(&page.project), "每日整理");
+        let conversation = conversation.unwrap().id;
+        let input = SaveAutomationInput {
+            id: Some("daily".into()),
+            name: "每日整理".into(),
+            prompt: "整理".into(),
+            interval_secs: 86_400,
+            project_id: Some(page.project.as_str().into()),
+            enabled: true,
+            ..Default::default()
+        };
+        harness.save_automation(input).unwrap();
+        record_start(harness, "daily", conversation)
+    });
+
+    let mut page = page.restart();
+    page.show_tab(ProjectPageView::Overview);
+
+    let row = target_ids::overview_attention_target_id("run", run.as_str());
+    assert!(page.is_shown(&row));
+    page.click(&row);
+    page.show();
+    page.handle_program_messages();
+    assert!(!page.is_shown(&row));
+}
+
+/// Leaves the automation as if it was about to send its prompt.
+fn record_start(
+    harness: &LiliaHarnessRuntime,
+    automation: &str,
+    conversation: ConversationId,
+) -> WorkflowRunId {
+    let id = WorkflowRunId::new("run-cut-off").unwrap();
+    let step = AgentStep {
+        prompt: "整理".into(),
+        permission_mode: None,
+        cost_limit_cents: None,
+        project_id: None,
+    };
+    let plan = harness
+        .product_store()
+        .start_workflow_run(automation, |_, _| {
+            Some(NewWorkflowRun {
+                id: id.clone(),
+                definition: WorkflowDefinition {
+                    steps: vec![WorkflowStep {
+                        id: "agent".into(),
+                        action: WorkflowAction::Agent(step),
+                    }],
+                },
+                conversation_id: Some(conversation),
+                turn_id: "turn-wanted".into(),
+                started_at: 1,
+            })
+        });
+    plan.unwrap();
+    id
 }
 
 #[test]

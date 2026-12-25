@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use lilia_contracts::{ConversationId, LocalDate, ProductConversation, ProjectId};
+use lilia_contracts::{
+    ConversationId, LocalDate, ProductConversation, ProductWorkflowRun, ProjectId, WorkflowRunId,
+};
 use lilia_product::{
     Attention, AttentionReason, AttentionSubject, ProjectOverview, RunFailure, project_overview,
     visible_excerpt, visible_line,
@@ -298,7 +300,9 @@ impl LiliaHarnessRuntime {
     ) -> Result<ProjectOverview, HarnessError> {
         let store = self.product_store();
         let seen = store.conversations_with_seen_failure(project_id)?;
+        let (runs, said) = self.interrupted_runs(project_id)?;
         let mut conversations = asked_elsewhere;
+        conversations.extend(runs);
         for conversation in store.list_conversations()? {
             let subject = AttentionSubject::Conversation(conversation.id.clone());
             if conversation.archived
@@ -309,7 +313,9 @@ impl LiliaHarnessRuntime {
             }
             let reason = match self.run_states().state(&conversation.id) {
                 ConversationRunState::WaitingUser => Some(self.question_of(&conversation.id)),
-                ConversationRunState::Failed if !seen.contains(&conversation.id) => {
+                ConversationRunState::Failed
+                    if !seen.contains(&conversation.id) && !said.contains(&conversation.id) =>
+                {
                     Some(self.failure_of(&conversation))
                 }
                 _ => None,
@@ -335,18 +341,55 @@ impl LiliaHarnessRuntime {
         ))
     }
 
-    /// Takes the failure of the last run from the overview. The next run that fails is news again.
+    /// The runs of automations that the exit before this start cut off and nothing followed, with
+    /// the conversations they say it for.
+    fn interrupted_runs(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<(Vec<Attention>, HashSet<ConversationId>), HarnessError> {
+        let store = self.product_store();
+        let (mut attention, mut said) = (Vec::new(), HashSet::new());
+        for run in self.automation_service().cut_off_runs()? {
+            let is_shown = project_of(store, &run).is_none_or(|id| id == *project_id);
+            let latest = store.list_workflow_runs(Some(run.workflow_id.as_str()))?;
+            let is_latest = latest.first().is_some_and(|latest| latest.id == run.id);
+            let Some(step) = run.steps.last().filter(|_| is_shown && is_latest) else {
+                continue;
+            };
+            said.extend(step.conversation_id.clone());
+            attention.push(Attention {
+                subject: AttentionSubject::Run(run.id),
+                title: visible_line(&run.name),
+                reason: AttentionReason::Interrupted,
+                since: Some(step.started_at),
+            });
+        }
+        Ok((attention, said))
+    }
+
+    /// Takes the failure of the last run, or that it was cut off, from the overview. The next run
+    /// that fails is news again.
     /// Returns whether the user had not seen it before.
     pub fn mark_failure_seen(
         &self,
         conversation_id: &ConversationId,
     ) -> Result<bool, HarnessError> {
-        if self.run_states().state(conversation_id) != ConversationRunState::Failed {
+        let failed = self.run_states().state(conversation_id) == ConversationRunState::Failed;
+        let store = self.product_store();
+        let is_news = failed && store.set_failure_seen(conversation_id, true)?;
+        Ok(self.automation_service().forget_cut_off_in(conversation_id) || is_news)
+    }
+
+    /// Takes a run that was cut off from the overview, like looking at its conversation does.
+    /// Returns whether the user had not seen it before.
+    pub fn mark_run_seen(&self, run: &WorkflowRunId) -> Result<bool, HarnessError> {
+        let Some(conversation) = self.automation_service().forget_cut_off(run) else {
             return Ok(false);
+        };
+        if let Some(conversation) = conversation {
+            self.mark_failure_seen(&conversation)?;
         }
-        Ok(self
-            .product_store()
-            .set_failure_seen(conversation_id, true)?)
+        Ok(true)
     }
 
     fn question_of(&self, conversation_id: &ConversationId) -> AttentionReason {
@@ -405,6 +448,14 @@ impl LiliaHarnessRuntime {
         let started_at = self.run_states().new_turn_started_at(conversation_id);
         (digest.last_turn_at >= started_at).then_some(digest)
     }
+}
+
+/// The project of a run, or else that of the conversation it took place in.
+fn project_of(store: &SqliteProductStore, run: &ProductWorkflowRun) -> Option<ProjectId> {
+    run.project_id.clone().or_else(|| {
+        let conversation = run.steps.last()?.conversation_id.as_ref()?;
+        Some(store.get_conversation(conversation).ok()?.project_id)
+    })
 }
 
 /// The words of an approval, a question or an error in the overview.

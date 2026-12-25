@@ -229,6 +229,7 @@ fn build_attention_row(
         AttentionSubject::Milestone(id) => {
             target_ids::overview_attention_target_id("milestone", id.as_str())
         }
+        AttentionSubject::Run(id) => target_ids::overview_attention_target_id("run", id.as_str()),
     };
     let own = subject.clone();
     let item = computed(move || {
@@ -238,7 +239,7 @@ fn build_attention_row(
         })
     });
     let title = move || item.with(|item| item.as_ref().map(|item| item.title.clone()));
-    let reason = move || item.with(|item| item.as_ref().map(|item| reason_text(&item.reason)));
+    let reason = move || item.with(|item| item.as_ref().map(reason_text));
     let time = computed(move || {
         let now = store.shell().now_unix_ms().get();
         item.with(|item| {
@@ -297,6 +298,7 @@ fn open_message(subject: &AttentionSubject) -> DesktopMessage {
         }
         AttentionSubject::Task(id) => ProjectPageMsg::OpenTask(id.as_str().to_owned()).into(),
         AttentionSubject::Milestone(id) => MilestoneMsg::Select(id.as_str().to_owned()).into(),
+        AttentionSubject::Run(id) => ProjectPageMsg::OpenRun(id.as_str().to_owned()).into(),
     }
 }
 
@@ -314,12 +316,12 @@ fn attention_icon(item: &Attention) -> (Icon, SemanticColorRole) {
     }
 }
 
-fn reason_text(reason: &AttentionReason) -> String {
+fn reason_text(item: &Attention) -> String {
     let with = |what: String, detail: &str| match detail.trim() {
         "" => what,
         detail => format!("{what}：{detail}"),
     };
-    match reason {
+    match &item.reason {
         AttentionReason::Approval { tool, text, more } => {
             let what = match more {
                 0 => String::from("会话等你批准"),
@@ -334,7 +336,10 @@ fn reason_text(reason: &AttentionReason) -> String {
             failure.as_ref().map_or("", failure_text),
         ),
         AttentionReason::LimitReached => String::from("会话已达到预算上限"),
-        AttentionReason::Interrupted => String::from("会话运行时被中断"),
+        AttentionReason::Interrupted => match item.subject {
+            AttentionSubject::Run(_) => String::from("自动化运行时被中断"),
+            _ => String::from("会话运行时被中断"),
+        },
         AttentionReason::Blocked(why) => {
             with(String::from("任务受阻"), why.as_deref().unwrap_or_default())
         }
@@ -362,7 +367,12 @@ fn time_text(item: &Attention, now: i64, today: LocalDate) -> String {
         return String::new();
     };
     let is_recent = now - since < DAY_MS;
-    if is_recent && matches!(item.subject, AttentionSubject::Conversation(_)) {
+    if is_recent
+        && matches!(
+            item.subject,
+            AttentionSubject::Conversation(_) | AttentionSubject::Run(_)
+        )
+    {
         let elapsed = format_relative_time_compact(since, now);
         return if elapsed.contains(' ') {
             format!("{elapsed}前")

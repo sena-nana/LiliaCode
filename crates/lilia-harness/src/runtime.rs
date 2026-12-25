@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use lilia_contracts::{
     BrowserHostDecision, BrowserHostRequest, BrowserScope, BrowserState, ConversationId,
-    ConversationWorkspace, ExpectedRevision, ProductConversation, ProductWorkflowRunStatus,
-    Project, ProjectId, TimelineProjectionEvent,
+    ConversationWorkspace, ExpectedRevision, ProductConversation, Project, ProjectId,
+    TimelineProjectionEvent,
 };
 use lilia_plugin_browser::{
     BrowserBackend, BrowserConsoleLogEntry, BrowserHostDecisionReceipt, BrowserNetworkLogEntry,
@@ -60,9 +60,8 @@ use lilia_storage::{
     list_migration_runs as query_migration_runs, preview_legacy_import as inspect_legacy_import,
 };
 use mutsuki_agent_contracts::{
-    AgentContentPart, AgentMessage, AgentPermissionMode, AgentRole, AgentRunResult, AgentRunStatus,
-    AgentRuntimeProfile, AgentSession, InteractionRequest, InteractionResolution,
-    PermissionDecision,
+    AgentContentPart, AgentMessage, AgentPermissionMode, AgentRunResult, AgentRuntimeProfile,
+    AgentSession, InteractionRequest, InteractionResolution, PermissionDecision,
 };
 use mutsuki_runtime_host::{PluginLifetime, PluginScopeManager, ScopeId, ScopeSnapshot};
 use serde::{Deserialize, Serialize};
@@ -72,8 +71,8 @@ use crate::attachments::{
     PreparedChatAttachment, prepare_clipboard_image_attachment, prepare_file_attachment,
 };
 use crate::automation_service::{
-    AutomationExecutionOutcome, AutomationRunRecord, AutomationService, AutomationSpec,
-    SaveAutomationInput, now_unix_ms as automation_now_unix_ms,
+    AutomationRunRecord, AutomationService, AutomationSpec, SaveAutomationInput,
+    now_unix_ms as automation_now_unix_ms,
 };
 use crate::checkpoint::{
     CheckpointRestorePreview, CheckpointRestoreResult, WorkspaceCheckpointSummary,
@@ -502,7 +501,7 @@ impl LiliaHarnessRuntime {
             Arc::clone(&conversation_workspace_resolver) as Arc<dyn WorkspaceResolver>;
 
         let memory_service = Arc::new(MemoryService::new(Arc::clone(&product_store))?);
-        let automation_service = Arc::new(AutomationService::new(Arc::clone(&product_store))?);
+        let automation_service = Arc::new(AutomationService::new(Arc::clone(&product_store)));
 
         let shared_mode = Arc::new(Mutex::new(SharedHarnessMode {
             active_mode: initial_mode,
@@ -740,6 +739,12 @@ impl LiliaHarnessRuntime {
                 }
             }
             Err(err) => report(None, err.to_string()),
+        }
+        for err in self
+            .automation_service
+            .settle_unfinished_runs(&self.conversation_bridge())
+        {
+            report(None, err.to_string());
         }
         diagnostics
     }
@@ -2847,25 +2852,16 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn run_automation_now(&self, id: &str) -> Result<AutomationRunRecord, HarnessError> {
-        self.automation_service
-            .run_automation_now_with_outcome_executor(id, automation_now_unix_ms(), |spec| {
-                self.execute_automation_spec(spec)
-            })
+        self.automation_service.run_automation_now(
+            id,
+            automation_now_unix_ms(),
+            &self.conversation_bridge(),
+        )
     }
 
     pub fn tick_due_automations(&self) -> Result<Vec<AutomationRunRecord>, HarnessError> {
         self.automation_service
-            .tick_due_automations_with_outcome_executor(automation_now_unix_ms(), |spec| {
-                self.execute_automation_spec(spec)
-            })
-    }
-
-    fn execute_automation_spec(
-        &self,
-        spec: &AutomationSpec,
-    ) -> Result<AutomationExecutionOutcome, HarnessError> {
-        let bridge = self.conversation_bridge();
-        execute_automation_spec_with_bridge(self.product_store.as_ref(), &bridge, spec)
+            .tick_due_automations(automation_now_unix_ms(), &self.conversation_bridge())
     }
 
     // --- Legacy Import (Explicit Read-Only) ---
@@ -3503,83 +3499,6 @@ pub fn ensure_home_schema_supported(writer: &HomeWriter) -> Result<(), HarnessEr
 /// reported before any window opens. Opening the runtime does the same.
 pub fn upgrade_home(writer: &HomeWriter) -> Result<(), HarnessError> {
     Ok(SqliteProductStore::upgrade_existing(writer)?)
-}
-
-fn execute_automation_spec_with_bridge(
-    product_store: &SqliteProductStore,
-    bridge: &LiliaConversationBridge<'_>,
-    spec: &AutomationSpec,
-) -> Result<AutomationExecutionOutcome, HarnessError> {
-    let project_id = spec
-        .project_id
-        .as_deref()
-        .and_then(|raw| ProjectId::new(raw.to_owned()).ok());
-    let conversation_id = match spec
-        .conversation_id
-        .as_deref()
-        .and_then(|raw| ConversationId::new(raw.to_owned()).ok())
-    {
-        Some(existing) if product_store.get_conversation(&existing).is_ok() => existing,
-        _ => {
-            let created = bridge
-                .create_conversation(project_id.as_ref(), &format!("Automation: {}", spec.name))?;
-            created.id
-        }
-    };
-    if let Some(perm_mode) = spec.permission_mode {
-        bridge.set_conversation_lilia_permission_mode(&conversation_id, perm_mode)?;
-    }
-    let run = bridge.run_unattended_prompt(
-        &conversation_id,
-        &spec.prompt,
-        spec.cost_limit_cents.map(|cents| cents as f64 / 100.0),
-    )?;
-    let session_id = product_store
-        .list_bindings_for_conversation(&conversation_id)?
-        .first()
-        .map(|b| b.agent_session.as_str().to_owned());
-    let assistant_summary = run
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == AgentRole::Assistant && !m.content.trim().is_empty())
-        .map(|m| m.content.trim().to_owned());
-
-    let (status, summary, error) = match run.status {
-        AgentRunStatus::Completed => (
-            ProductWorkflowRunStatus::Completed,
-            assistant_summary.unwrap_or_else(|| format!("Completed automation `{}`", spec.name)),
-            None,
-        ),
-        AgentRunStatus::WaitingApproval | AgentRunStatus::WaitingInteraction => (
-            ProductWorkflowRunStatus::Waiting,
-            assistant_summary.unwrap_or_default(),
-            Some("需要人工审批，后台自动化已暂停".to_owned()),
-        ),
-        AgentRunStatus::Cancelled => (
-            ProductWorkflowRunStatus::Cancelled,
-            assistant_summary.unwrap_or_default(),
-            Some("后台自动化已取消".to_owned()),
-        ),
-        AgentRunStatus::BudgetExceeded => (
-            ProductWorkflowRunStatus::Failed,
-            assistant_summary.unwrap_or_default(),
-            Some("后台自动化超出步数或令牌预算".to_owned()),
-        ),
-        AgentRunStatus::Failed => (
-            ProductWorkflowRunStatus::Failed,
-            assistant_summary.unwrap_or_default(),
-            Some("后台自动化执行失败".to_owned()),
-        ),
-    };
-
-    Ok(AutomationExecutionOutcome {
-        status,
-        conversation_id: Some(conversation_id),
-        session_id,
-        summary,
-        error,
-    })
 }
 
 /// Cloneable, `Send + Sync` turn executor that background UI worker threads can use
@@ -4252,20 +4171,17 @@ impl LiliaTurnExecutor {
             .cleanup_subagent_worktree(subagent_id)
     }
 
-    pub fn tick_due_automations(&self) -> Result<Vec<AutomationRunRecord>, HarnessError> {
-        let bridge = self.conversation_bridge();
-        self.automation_service
-            .tick_due_automations_with_outcome_executor(automation_now_unix_ms(), |spec| {
-                execute_automation_spec_with_bridge(self.product_store.as_ref(), &bridge, spec)
-            })
+    pub fn run_automation_now(&self, id: &str) -> Result<AutomationRunRecord, HarnessError> {
+        self.automation_service.run_automation_now(
+            id,
+            automation_now_unix_ms(),
+            &self.conversation_bridge(),
+        )
     }
 
-    pub fn run_automation_now(&self, id: &str) -> Result<AutomationRunRecord, HarnessError> {
-        let bridge = self.conversation_bridge();
+    pub fn tick_due_automations(&self) -> Result<Vec<AutomationRunRecord>, HarnessError> {
         self.automation_service
-            .run_automation_now_with_outcome_executor(id, automation_now_unix_ms(), |spec| {
-                execute_automation_spec_with_bridge(self.product_store.as_ref(), &bridge, spec)
-            })
+            .tick_due_automations(automation_now_unix_ms(), &self.conversation_bridge())
     }
 
     pub fn list_automation_runs(

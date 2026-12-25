@@ -11,7 +11,7 @@ use lilia_contracts::{
 
 use crate::{DbError, HomeWriter, open_owned_for_reading};
 
-pub const PRODUCT_SCHEMA_VERSION: i64 = 10;
+pub const PRODUCT_SCHEMA_VERSION: i64 = 11;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -292,6 +292,154 @@ CREATE TABLE replaced_agent_sessions (
 );
 "#;
 
+/// Runs and their steps. Until version 10 a run was an entity, which stayed `running` when the
+/// program ended, and what it brought was only in the log, a table of the harness.
+const MIGRATION_V11: &str = r#"
+CREATE TABLE workflow_versions (
+  workflow_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  definition_json TEXT NOT NULL,
+  PRIMARY KEY (workflow_id, version)
+);
+CREATE TABLE workflow_runs (
+  id TEXT PRIMARY KEY NOT NULL,
+  workflow_id TEXT NOT NULL,
+  workflow_version INTEGER NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'interrupted',
+  project_id TEXT,
+  task_id TEXT,
+  permission_mode TEXT,
+  cost_limit_cents INTEGER,
+  agents_json TEXT NOT NULL DEFAULT '{}',
+  chain_depth INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX workflow_runs_of_workflow ON workflow_runs(workflow_id);
+CREATE TABLE workflow_steps (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  step_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  conversation_id TEXT,
+  agent_session TEXT,
+  turn_id TEXT,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  summary TEXT NOT NULL DEFAULT '',
+  error TEXT,
+  waits_for TEXT,
+  due_at INTEGER,
+  problems INTEGER,
+  comment TEXT,
+  goes_to TEXT,
+  cost_before INTEGER,
+  cost INTEGER,
+  UNIQUE (run_id, step_id, attempt),
+  FOREIGN KEY (run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
+);
+CREATE INDEX workflow_steps_of_conversation ON workflow_steps(conversation_id);
+
+-- What an event is to start, and by which run it was started.
+CREATE TABLE workflow_triggers (
+  workflow_id TEXT NOT NULL,
+  event_sequence INTEGER NOT NULL,
+  task_id TEXT NOT NULL,
+  chain_depth INTEGER NOT NULL,
+  run_id TEXT,
+  PRIMARY KEY (workflow_id, event_sequence, task_id)
+);
+-- The last event that was looked at for that.
+CREATE TABLE workflow_event_cursor (sequence INTEGER NOT NULL);
+INSERT INTO workflow_event_cursor SELECT COALESCE(MAX(sequence), 0) FROM product_events;
+ALTER TABLE product_events ADD COLUMN signals_json TEXT;
+ALTER TABLE conversations ADD COLUMN workflow_run_id TEXT;
+
+CREATE TEMP TABLE old_runs AS
+SELECT rowid AS position, id,
+       json_extract(payload_json, '$.value.workflowId') AS workflow_id,
+       json_extract(payload_json, '$.value.workflowVersion') AS version,
+       json_extract(payload_json, '$.value.status') AS status,
+       json_extract(payload_json, '$.value.conversationId') AS conversation_id,
+       json_extract(payload_json, '$.value.agentSession') AS agent_session
+FROM product_entities
+WHERE kind = 'workflow_run' AND json_valid(payload_json);
+
+INSERT INTO workflow_runs(id, workflow_id, workflow_version)
+SELECT run_id, automation_id, COALESCE(version, 0)
+FROM automation_run_logs LEFT JOIN old_runs ON id = run_id
+ORDER BY started_at_ms, run_id;
+INSERT INTO workflow_steps(
+  run_id, step_id, attempt, status, conversation_id, agent_session, started_at, finished_at,
+  summary, error
+)
+SELECT run_id, 'agent', 1,
+       CASE COALESCE(run_status, log.status)
+         WHEN 'waiting_approval' THEN 'waiting'
+         WHEN 'waiting' THEN 'waiting'
+         WHEN 'completed' THEN 'completed'
+         WHEN 'cancelled' THEN 'cancelled'
+         ELSE 'failed'
+       END,
+       log.conversation_id, agent_session, started_at_ms, finished_at_ms, summary, error
+FROM automation_run_logs AS log LEFT JOIN old_runs ON id = run_id
+ORDER BY started_at_ms, run_id;
+
+-- What is not in the log ended with the program or could not be written. Its times are unknown. The
+-- newest run of a workflow that is still due may have started when that was due; its conversation
+-- will tell.
+CREATE TEMP TABLE unlogged_runs AS
+SELECT run.*, due.at AS due_at
+FROM old_runs AS run
+JOIN product_entities AS workflow ON workflow.kind = 'workflow' AND workflow.id = run.workflow_id
+LEFT JOIN (
+  SELECT id,
+         CASE WHEN json_valid(definition) THEN json_extract(definition, '$.next_run_at_ms') END AS at
+  FROM (
+    SELECT id,
+           CASE WHEN json_valid(payload_json)
+             THEN json_extract(payload_json, '$.value.definitionRef')
+           END AS definition
+    FROM product_entities WHERE kind = 'workflow'
+  )
+) AS due
+  ON due.id = run.workflow_id
+  AND due.at <= CAST(strftime('%s', 'now') AS INTEGER) * 1000
+  AND run.status = 'running'
+  AND run.position = (
+    SELECT MAX(position) FROM old_runs WHERE workflow_id = run.workflow_id
+  )
+WHERE run.id NOT IN (SELECT id FROM workflow_runs);
+INSERT INTO workflow_runs(id, workflow_id, workflow_version)
+SELECT id, workflow_id, COALESCE(version, 0) FROM unlogged_runs ORDER BY position;
+INSERT INTO workflow_steps(
+  run_id, step_id, attempt, status, conversation_id, agent_session, started_at
+)
+SELECT id, 'agent', 1,
+       CASE
+         WHEN due_at IS NOT NULL THEN 'running'
+         WHEN status = 'waiting_approval' THEN 'waiting'
+         WHEN status IN ('waiting', 'completed', 'cancelled', 'failed') THEN status
+         ELSE 'interrupted'
+       END,
+       conversation_id, agent_session, COALESCE(due_at, 0)
+FROM unlogged_runs ORDER BY position;
+
+UPDATE workflow_steps SET waits_for = 'answer' WHERE status = 'waiting';
+UPDATE workflow_runs SET
+  status = (SELECT step.status FROM workflow_steps AS step WHERE step.run_id = workflow_runs.id),
+  name = COALESCE((
+    SELECT CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.value.name') END
+    FROM product_entities WHERE kind = 'workflow' AND id = workflow_id
+  ), '');
+
+DROP TABLE unlogged_runs;
+DROP TABLE old_runs;
+DROP TABLE automation_run_logs;
+DROP TABLE IF EXISTS automation_leases;
+DELETE FROM product_entities WHERE kind = 'workflow_run';
+"#;
+
 /// Fails when the product database of the home `writer` owns was written by a newer LiliaCode,
 /// without changing what it contains. A missing file is supported.
 pub fn ensure_product_schema_supported(writer: &HomeWriter) -> Result<(), DbError> {
@@ -376,6 +524,11 @@ fn upgrade_in_transaction(
                 transaction.execute_batch(sql)?;
                 record_version(&transaction, version)?;
             }
+        }
+        if current < 11 {
+            complete_automation_log(&transaction)?;
+            transaction.execute_batch(MIGRATION_V11)?;
+            record_version(&transaction, 11)?;
         }
         Ok(transaction)
     };
@@ -738,6 +891,27 @@ fn rename_task_columns(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The harness created the log when it first opened, at first without `run_status`.
+fn complete_automation_log(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS automation_run_logs (
+           run_id TEXT PRIMARY KEY NOT NULL,
+           automation_id TEXT NOT NULL,
+           conversation_id TEXT,
+           status TEXT NOT NULL,
+           run_status TEXT,
+           started_at_ms INTEGER NOT NULL,
+           finished_at_ms INTEGER,
+           summary TEXT NOT NULL DEFAULT '',
+           error TEXT
+         );",
+    )?;
+    if !has_column(conn, "automation_run_logs", "run_status")? {
+        conn.execute_batch("ALTER TABLE automation_run_logs ADD COLUMN run_status TEXT;")?;
+    }
+    Ok(())
+}
+
 fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -759,7 +933,8 @@ mod tests {
     use super::*;
     use crate::{LiliaDataPaths, ProductRepository, SqliteProductStore, WriterRole};
     use lilia_contracts::{
-        ConversationId, ProductConversation, ProductEntity, ProductEntityKind, ProjectId,
+        ConversationId, ProductConversation, ProductEntity, ProductEntityKind,
+        ProductWorkflowRunStatus, ProjectId,
     };
 
     const MIGRATIONS: [&str; 7] = [
@@ -1005,17 +1180,15 @@ mod tests {
         assert_eq!(messages(&store, "task-a"), ["by task", "by conversation"]);
         assert_eq!(messages(&store, "conv-hidden"), ["hidden"]);
 
-        let runs = store.list_entities(ProductEntityKind::WorkflowRun).unwrap();
+        let runs = store.list_workflow_runs(Some("wf-1")).unwrap();
         let owners = runs
             .iter()
-            .map(|run| match run {
-                ProductEntity::WorkflowRun(run) => {
-                    run.conversation_id.as_ref().map(ConversationId::as_str)
-                }
-                _ => unreachable!(),
+            .map(|run| {
+                let owner = run.steps[0].conversation_id.as_ref();
+                (run.id.as_str(), owner.map(ConversationId::as_str))
             })
             .collect::<Vec<_>>();
-        assert_eq!(owners, [Some("task-a"), None]);
+        assert_eq!(owners, [("run-1", Some("task-a")), ("run-2", None)]);
         let ProductEntity::Artifact(artifact) = store
             .get_entity(ProductEntityKind::Artifact, "art-1")
             .unwrap()
@@ -1052,10 +1225,6 @@ mod tests {
             assert_eq!(
                 text("SELECT scope FROM product_memories WHERE id = 'mem-2'"),
                 "project"
-            );
-            assert_eq!(
-                text("SELECT conversation_id FROM automation_run_logs"),
-                "task-a"
             );
             assert_eq!(
                 text("SELECT group_concat(entity) FROM product_events WHERE actor_json IS NULL"),
@@ -1360,6 +1529,126 @@ mod tests {
         let seen = store.conversations_with_seen_failure(&project).unwrap();
         assert_eq!(seen, [ConversationId::new("old").unwrap()].into());
         assert!(backups(&paths)[0].to_string_lossy().contains(".v9-"));
+    }
+
+    #[test]
+    fn a_home_of_version_10_keeps_its_runs_and_leaves_the_last_one_to_be_checked() {
+        let (_home, paths) = home();
+        let conn = create(&paths, 7, "");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        separate_conversations_from_tasks(&conn).unwrap();
+        record_version(&conn, 8).unwrap();
+        for (version, sql) in [(9, MIGRATION_V9), (10, MIGRATION_V10)] {
+            conn.execute_batch(sql).unwrap();
+            record_version(&conn, version).unwrap();
+        }
+        let entity = |kind: &str, value: Value| {
+            let payload = serde_json::json!({ "kind": kind, "value": value });
+            conn.execute(
+                "INSERT INTO product_entities VALUES (?1, ?2, ?3, 1)",
+                params![kind, value["id"].as_str(), payload.to_string()],
+            )
+            .unwrap();
+        };
+        for (id, definition) in [
+            ("due", r#"{"prompt":"go","next_run_at_ms":500}"#),
+            (
+                "planned",
+                r#"{"prompt":"go","next_run_at_ms":99999999999999}"#,
+            ),
+            ("imported", "interval:60"),
+        ] {
+            entity(
+                "workflow",
+                serde_json::json!({
+                    "id": id, "name": id, "version": 4, "status": "published",
+                    "definitionRef": definition, "revision": 1
+                }),
+            );
+        }
+        for (id, workflow, status) in [
+            ("z-first", "due", "completed"),
+            ("logged-waiting", "due", "failed"),
+            ("unlogged", "due", "completed"),
+            ("killed-before", "due", "running"),
+            ("killed-last", "due", "running"),
+            ("killed-manual", "planned", "running"),
+            ("killed-import", "imported", "running"),
+            ("orphan", "deleted", "running"),
+        ] {
+            entity(
+                "workflow_run",
+                serde_json::json!({
+                    "id": id, "workflowId": workflow, "workflowVersion": 3,
+                    "conversationId": "chat", "status": status, "nodeProjectionRef": null,
+                    "agentSession": "session", "revision": 2
+                }),
+            );
+        }
+        conn.execute_batch(
+            "INSERT INTO product_entities VALUES ('workflow_run', 'broken', 'no json', 1);
+             CREATE TABLE automation_run_logs (
+               run_id TEXT PRIMARY KEY NOT NULL, automation_id TEXT NOT NULL,
+               conversation_id TEXT, status TEXT NOT NULL, run_status TEXT,
+               started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER,
+               summary TEXT NOT NULL DEFAULT '', error TEXT
+             );
+             INSERT INTO automation_run_logs VALUES
+               ('z-first', 'due', 'chat', 'completed', NULL, 100, 150, 'all good', NULL),
+               ('logged-waiting', 'due', 'chat', 'failed', 'waiting_approval', 200, 250, '', 'asks');
+             CREATE TABLE automation_leases (
+               automation_id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL,
+               leased_until_ms INTEGER NOT NULL
+             );
+             INSERT INTO automation_leases VALUES ('due', 'dead process', 99999999999999);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = open(&paths).unwrap();
+
+        let runs = store.list_workflow_runs(None).unwrap();
+        let mut found: Vec<_> = runs
+            .iter()
+            .map(|run| {
+                let [step] = &run.steps[..] else {
+                    panic!("{run:?}");
+                };
+                assert_eq!((run.workflow_version, step.attempt), (3, 1));
+                assert_eq!((run.status, &step.turn_id), (step.status, &None));
+                assert_eq!(run.name, run.workflow_id.as_str());
+                (run.id.as_str(), step.status, step.started_at)
+            })
+            .collect();
+        assert_eq!(found[0].0, "killed-last");
+        found.sort_by_key(|(id, ..)| *id);
+        use ProductWorkflowRunStatus::{Completed, Interrupted, Running, Waiting};
+        assert_eq!(
+            found,
+            [
+                ("killed-before", Interrupted, 0),
+                ("killed-import", Interrupted, 0),
+                ("killed-last", Running, 500),
+                ("killed-manual", Interrupted, 0),
+                ("logged-waiting", Waiting, 200),
+                ("unlogged", Completed, 0),
+                ("z-first", Completed, 100),
+            ]
+        );
+        let first = &runs
+            .iter()
+            .find(|run| run.id.as_str() == "z-first")
+            .unwrap();
+        assert_eq!(first.steps[0].summary, "all good");
+        assert_eq!(first.steps[0].finished_at, Some(150));
+        assert_eq!(
+            store
+                .list_entities(ProductEntityKind::Workflow)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(backups(&paths)[0].to_string_lossy().contains(".v10-"));
     }
 
     #[test]

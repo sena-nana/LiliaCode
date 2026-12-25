@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;
 
-use lilia_contracts::{ConversationId, ProjectId};
+use lilia_contracts::{ConversationId, ProjectId, WorkflowRunId};
 use lilia_harness::{ConversationRunState, HarnessError};
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -12,9 +12,9 @@ use nana_ui_platform::WindowId;
 
 use crate::app::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use crate::app::{DesktopError, LiliaDesktopApp};
-use crate::messages::{DesktopMessage, ProjectPageMsg};
+use crate::messages::{DesktopMessage, ProjectPageMsg, SettingsMsg};
 use crate::store::{
-    Answer, ProjectPageStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
+    Answer, ProjectPageStoreStoreFields, SettingsSection, ShellStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields, asked_elsewhere, overview_on_screen, today,
 };
 
@@ -33,7 +33,10 @@ impl Looks {
     }
 }
 
-fn failure_on_screen(store: Store<WorkbenchStore>) -> Option<(String, i64)> {
+fn failure_on_screen(
+    store: Store<WorkbenchStore>,
+    is_cut_off: impl Fn(&str) -> bool,
+) -> Option<(String, i64)> {
     untrack(|| {
         let shell = store.shell();
         let is_loading = shell.selection_shown().get() != shell.selection_request().get();
@@ -44,7 +47,7 @@ fn failure_on_screen(store: Store<WorkbenchStore>) -> Option<(String, i64)> {
         shell.conversations().with(|rows| {
             rows.iter()
                 .find(|row| row.id == active)
-                .filter(|row| row.run_state == ConversationRunState::Failed)
+                .filter(|row| row.run_state == ConversationRunState::Failed || is_cut_off(&row.id))
                 .map(|row| (row.id.clone(), row.updated_at_ms))
         })
     })
@@ -70,9 +73,17 @@ impl LiliaDesktopApp {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
+        let store = session.store;
+        let harness = self.harness_arc();
+        // It may have been cut off before its turn began.
+        let is_cut_off = |id: &str| {
+            let harness = harness.read().unwrap_or_else(PoisonError::into_inner);
+            let automations = harness.automation_service();
+            ConversationId::new(id).is_ok_and(|id| automations.is_cut_off_in(&id))
+        };
         let looks = &mut self.project_page.looks;
         let failure =
-            failure_on_screen(session.store).filter(|_| !looks.unfocused.contains(&window_id));
+            failure_on_screen(store, is_cut_off).filter(|_| !looks.unfocused.contains(&window_id));
         let Some(failure) = failure else {
             looks.failures.remove(&window_id);
             return Ok(());
@@ -119,6 +130,40 @@ impl LiliaDesktopApp {
         });
         self.run_task(cx, context, work)?;
         self.read_usage(window_id, cx, context, store)
+    }
+
+    /// Shows where the run is: the conversation of its last step that has one, or else its
+    /// automation.
+    pub(super) fn open_run(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        store: Store<WorkbenchStore>,
+        id: &str,
+    ) -> Result<(), DesktopError> {
+        let id = WorkflowRunId::new(id).map_err(HarnessError::from)?;
+        let run = self.harness_read().product_store().get_workflow_run(&id);
+        let Some(run) = run.map_err(HarnessError::from)? else {
+            self.show_toast(store, "error", "这次运行已被删除");
+            cx.flush_reactive()?;
+            return Ok(());
+        };
+        let mut steps = run.steps.into_iter().rev();
+        match steps.find_map(|step| step.conversation_id) {
+            Some(conversation) => {
+                self.open_automation_run_conversation_action(window_id, cx, conversation.as_str())
+            }
+            None => {
+                let section = SettingsSection::MemoryAutomations;
+                for message in [
+                    SettingsMsg::SetMemoryAutoSubtab("automations"),
+                    SettingsMsg::SelectSettingsSection(section),
+                ] {
+                    self.tasks.dispatch(window_id, message);
+                }
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn read_usage(

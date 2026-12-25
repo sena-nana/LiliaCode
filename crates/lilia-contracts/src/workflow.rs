@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentSessionRef, AssignmentId, ConversationId, ProductRevision, TaskId, WorkflowId,
+    AgentSessionRef, AssignmentId, ConversationId, ProductRevision, ProjectId, TaskId, WorkflowId,
     WorkflowRunId,
 };
 
@@ -144,6 +144,8 @@ pub enum ProductWorkflowRunStatus {
     Completed,
     Cancelled,
     Failed,
+    /// The program ended while the step ran, and its conversation does not say how it ended.
+    Interrupted,
 }
 
 impl ProductWorkflowRunStatus {
@@ -152,17 +154,68 @@ impl ProductWorkflowRunStatus {
     }
 }
 
+/// What one version of a workflow does. A run keeps the version it started with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowDefinition {
+    pub steps: Vec<WorkflowStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStep {
+    pub id: String,
+    #[serde(flatten)]
+    pub action: WorkflowAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkflowAction {
+    Agent(AgentStep),
+}
+
+/// Sends a prompt to a conversation and waits for the turn to end.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AgentStep {
+    pub prompt: String,
+    pub permission_mode: Option<String>,
+    /// Most the step may spend, in US cents.
+    pub cost_limit_cents: Option<u64>,
+    /// Where the conversation is created if there is none yet.
+    pub project_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProductWorkflowRun {
     pub id: WorkflowRunId,
     pub workflow_id: WorkflowId,
+    /// 0 if it was not recorded.
     pub workflow_version: u64,
-    pub conversation_id: Option<ConversationId>,
+    /// What the workflow was called when the run started.
+    pub name: String,
+    /// How the last step stands.
     pub status: ProductWorkflowRunStatus,
-    pub node_projection_ref: Option<String>,
+    pub project_id: Option<ProjectId>,
+    /// In the order they were started.
+    pub steps: Vec<WorkflowStepRun>,
+}
+
+/// One attempt at a step of a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowStepRun {
+    pub step_id: String,
+    pub attempt: u32,
+    pub status: ProductWorkflowRunStatus,
+    pub conversation_id: Option<ConversationId>,
     pub agent_session: Option<AgentSessionRef>,
-    pub revision: ProductRevision,
+    /// The turn it wants from the agent, chosen before the turn starts. `None` in runs of versions
+    /// that did not record it.
+    pub turn_id: Option<String>,
+    /// Unix epoch milliseconds, 0 if it was not recorded.
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub summary: String,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,30 +283,6 @@ impl ProductWorkflow {
     }
 }
 
-impl ProductWorkflowRun {
-    pub fn new(
-        id: WorkflowRunId,
-        workflow: &ProductWorkflow,
-        conversation_id: Option<ConversationId>,
-    ) -> Result<Self, crate::ProductError> {
-        if workflow.status != ProductWorkflowStatus::Published {
-            return Err(crate::ProductError::InvalidState {
-                message: "workflow must be published before starting a run".into(),
-            });
-        }
-        Ok(Self {
-            id,
-            workflow_id: workflow.id.clone(),
-            workflow_version: workflow.version,
-            conversation_id,
-            status: ProductWorkflowRunStatus::Queued,
-            node_projection_ref: None,
-            agent_session: None,
-            revision: ProductRevision::INITIAL,
-        })
-    }
-}
-
 impl ProductAssignment {
     pub fn new(
         id: AssignmentId,
@@ -295,26 +324,19 @@ mod tests {
     const AGENT_WORKFLOW_CONTRACT: &str = include_str!("../contracts/lilia-workflow-contract.json");
 
     #[test]
-    fn workflow_run_requires_published_workflow_and_does_not_require_agent_session() {
-        let mut workflow =
-            ProductWorkflow::new(WorkflowId::new("workflow-1").unwrap(), "Review").unwrap();
-        assert!(matches!(
-            ProductWorkflowRun::new(
-                WorkflowRunId::new("run-1").unwrap(),
-                &workflow,
-                Some(ConversationId::new("conversation-1").unwrap())
-            ),
-            Err(crate::ProductError::InvalidState { .. })
-        ));
-        assert!(workflow.publish());
-        let run = ProductWorkflowRun::new(
-            WorkflowRunId::new("run-1").unwrap(),
-            &workflow,
-            Some(ConversationId::new("conversation-1").unwrap()),
-        )
-        .unwrap();
-        assert_eq!(run.status, ProductWorkflowRunStatus::Queued);
-        assert!(run.agent_session.is_none());
+    fn stored_workflow_versions_keep_their_json() {
+        let stored = json!({ "steps": [{
+            "id": "agent",
+            "kind": "agent",
+            "prompt": "Summarize",
+            "permissionMode": "auto_edit",
+            "costLimitCents": 150,
+            "projectId": "project-1"
+        }] });
+
+        let definition: WorkflowDefinition = serde_json::from_value(stored.clone()).unwrap();
+
+        assert_eq!(serde_json::to_value(definition).unwrap(), stored);
     }
 
     #[test]

@@ -1622,6 +1622,7 @@ pub enum ProjectPageMsg {
     /// Shows the tasks of the project from this status on.
     OpenStatus(ProductTaskStatus),
     RefreshOverview,
+    OpenRun(String),
     OverviewRead(Box<OverviewAnswer>),
     SetUsageRange(UsageRange),
     UsageRead(Box<UsageAnswer>),

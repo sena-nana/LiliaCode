@@ -727,6 +727,7 @@ impl LiliaDesktopApp {
             ProjectPageMsg::RefreshOverview => {
                 self.refresh_overview(window_id, cx, context, store)?
             }
+            ProjectPageMsg::OpenRun(id) => self.open_run(window_id, cx, store, &id)?,
             ProjectPageMsg::OverviewRead(answer) => page
                 .overview()
                 .update(|shown| Answer::replace(shown, *answer)),

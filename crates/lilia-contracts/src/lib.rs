@@ -8,7 +8,6 @@ mod agent_debug;
 mod artifact;
 mod assistant;
 mod attachment;
-mod automation;
 mod binding;
 mod browser;
 mod command;
@@ -61,10 +60,6 @@ pub use assistant::{
 pub use attachment::{
     ChatAttachment, ChatAttachmentDirectoryMeta, ChatAttachmentKind, ChatContextSearchMatch,
     ChatContextSearchResult,
-};
-pub use automation::{
-    AutomationBeginRunInput, AutomationOperationRequest, AutomationOperationResult,
-    AutomationSignalEnvelope, AutomationSwitchCases,
 };
 pub use binding::{AgentSessionBinding, AgentSessionRef};
 pub use browser::{
@@ -135,6 +130,7 @@ pub use terminal::{
     TerminalGridSnapshot,
 };
 pub use workflow::{
-    AssignmentStatus, LiliaAgentWorkflow, LiliaReviewTarget, ProductAssignment, ProductWorkflow,
-    ProductWorkflowRun, ProductWorkflowRunStatus, ProductWorkflowStatus,
+    AgentStep, AssignmentStatus, LiliaAgentWorkflow, LiliaReviewTarget, ProductAssignment,
+    ProductWorkflow, ProductWorkflowRun, ProductWorkflowRunStatus, ProductWorkflowStatus,
+    WorkflowAction, WorkflowDefinition, WorkflowStep, WorkflowStepRun,
 };

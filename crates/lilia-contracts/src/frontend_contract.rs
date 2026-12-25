@@ -37,8 +37,7 @@ mod tests {
         AgentSessionBinding, AgentSessionRef, ArtifactId, AssignmentId, BindingId, ConversationId,
         MilestoneId, ProductArtifact, ProductAssignment, ProductConversation, ProductEntity,
         ProductEntityKind, ProductMilestone, ProductRevision, ProductTask, ProductWorkflow,
-        ProductWorkflowRun, Project, ProjectAsset, ProjectAssetId, ProjectAssetKind, ProjectId,
-        TaskId, WorkflowId, WorkflowRunId,
+        Project, ProjectAsset, ProjectAssetId, ProjectAssetKind, ProjectId, TaskId, WorkflowId,
     };
 
     use super::PRODUCT_CORE_FRONTEND_CONTRACT_JSON;
@@ -111,15 +110,7 @@ mod tests {
                 profile_id: None,
                 revision: ProductRevision::INITIAL,
             }),
-            ProductEntity::Workflow(workflow.clone()),
-            ProductEntity::WorkflowRun(
-                ProductWorkflowRun::new(
-                    WorkflowRunId::new("run-1").unwrap(),
-                    &workflow,
-                    Some(conversation_id.clone()),
-                )
-                .unwrap(),
-            ),
+            ProductEntity::Workflow(workflow),
             ProductEntity::Assignment(
                 ProductAssignment::new(
                     AssignmentId::new("assignment-1").unwrap(),

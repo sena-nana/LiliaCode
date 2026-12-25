@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AgentSessionBinding, ProductArtifact, ProductAssignment, ProductConversation, ProductMilestone,
-    ProductRevision, ProductTask, ProductWorkflow, ProductWorkflowRun, Project, ProjectAsset,
+    ProductRevision, ProductTask, ProductWorkflow, Project, ProjectAsset,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -14,21 +14,19 @@ pub enum ProductEntityKind {
     Milestone,
     Binding,
     Workflow,
-    WorkflowRun,
     Assignment,
     Artifact,
     ProjectAsset,
 }
 
 impl ProductEntityKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::Project,
         Self::Task,
         Self::Conversation,
         Self::Milestone,
         Self::Binding,
         Self::Workflow,
-        Self::WorkflowRun,
         Self::Assignment,
         Self::Artifact,
         Self::ProjectAsset,
@@ -42,7 +40,6 @@ impl ProductEntityKind {
             Self::Milestone => "milestone",
             Self::Binding => "binding",
             Self::Workflow => "workflow",
-            Self::WorkflowRun => "workflow_run",
             Self::Assignment => "assignment",
             Self::Artifact => "artifact",
             Self::ProjectAsset => "project_asset",
@@ -59,7 +56,6 @@ pub enum ProductEntity {
     Milestone(ProductMilestone),
     Binding(AgentSessionBinding),
     Workflow(ProductWorkflow),
-    WorkflowRun(ProductWorkflowRun),
     Assignment(ProductAssignment),
     Artifact(ProductArtifact),
     ProjectAsset(ProjectAsset),
@@ -74,7 +70,6 @@ impl ProductEntity {
             Self::Milestone(_) => ProductEntityKind::Milestone,
             Self::Binding(_) => ProductEntityKind::Binding,
             Self::Workflow(_) => ProductEntityKind::Workflow,
-            Self::WorkflowRun(_) => ProductEntityKind::WorkflowRun,
             Self::Assignment(_) => ProductEntityKind::Assignment,
             Self::Artifact(_) => ProductEntityKind::Artifact,
             Self::ProjectAsset(_) => ProductEntityKind::ProjectAsset,
@@ -89,7 +84,6 @@ impl ProductEntity {
             Self::Milestone(value) => value.id.as_str(),
             Self::Binding(value) => value.binding_id.as_str(),
             Self::Workflow(value) => value.id.as_str(),
-            Self::WorkflowRun(value) => value.id.as_str(),
             Self::Assignment(value) => value.id.as_str(),
             Self::Artifact(value) => value.id.as_str(),
             Self::ProjectAsset(value) => value.id.as_str(),
@@ -104,7 +98,6 @@ impl ProductEntity {
             Self::Milestone(value) => value.revision,
             Self::Binding(value) => value.revision,
             Self::Workflow(value) => value.revision,
-            Self::WorkflowRun(value) => value.revision,
             Self::Assignment(value) => value.revision,
             Self::Artifact(value) => value.revision,
             Self::ProjectAsset(value) => value.revision,
@@ -119,7 +112,6 @@ impl ProductEntity {
             Self::Milestone(value) => value.revision = revision,
             Self::Binding(value) => value.revision = revision,
             Self::Workflow(value) => value.revision = revision,
-            Self::WorkflowRun(value) => value.revision = revision,
             Self::Assignment(value) => value.revision = revision,
             Self::Artifact(value) => value.revision = revision,
             Self::ProjectAsset(value) => value.revision = revision,

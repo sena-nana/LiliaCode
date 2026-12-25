@@ -21,6 +21,7 @@ mod repository;
 mod runtime_state;
 mod sqlite;
 mod timeline;
+mod workflow_run;
 mod writer;
 
 pub use agentkit_registry::{
@@ -62,6 +63,7 @@ pub use project_consent::{
 pub use repository::{ProductRepository, ensure_expected_revision};
 pub use runtime_state::SqliteAgentRuntimeStateStore;
 pub use sqlite::SqliteTimelineProjectionStore;
+pub use workflow_run::{NewWorkflowRun, WorkflowStepResult};
 pub use writer::{HomeWriter, HomeWriterError, WriterHolder, WriterRole};
 pub use timeline::{
     InMemoryTimelineProjectionStore, ProjectionApplyResult, TimelineProjectionRepository,

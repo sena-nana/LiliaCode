@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 
 use lilia_contracts::{
     ConversationId, LocalDate, MilestoneId, ProductMilestoneStatus, ProductTask, ProductTaskStatus,
-    TaskId,
+    TaskId, WorkflowRunId,
 };
 
 use crate::{MilestoneOverview, TaskName, readiness, visible_line};
@@ -28,6 +28,8 @@ pub enum AttentionSubject {
     Conversation(ConversationId),
     Task(TaskId),
     Milestone(MilestoneId),
+    /// A run of an automation.
+    Run(WorkflowRunId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,8 +97,8 @@ pub struct ProjectOverview {
     pub active_milestones: Vec<MilestoneOverview>,
 }
 
-/// `conversations` are the ones that need attention. `tasks` and `milestones` are those of the
-/// project, archived tasks included.
+/// `conversations` are the ones and the runs that need attention. `tasks` and `milestones` are
+/// those of the project, archived tasks included.
 pub fn project_overview(
     conversations: Vec<Attention>,
     tasks: &[ProductTask],

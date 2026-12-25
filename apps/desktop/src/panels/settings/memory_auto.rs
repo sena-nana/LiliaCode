@@ -36,6 +36,7 @@ fn automation_run_status_display(raw: &str) -> (&'static str, StatusTone) {
             ("等待审批", StatusTone::Warning)
         }
         "已取消" | "cancelled" | "canceled" => ("已取消", StatusTone::Warning),
+        "已中断" | "interrupted" => ("已中断", StatusTone::Warning),
         "运行中" | "running" => ("运行中", StatusTone::Info),
         "排队中" | "queued" => ("排队中", StatusTone::Neutral),
         _ => ("已记录", StatusTone::Neutral),

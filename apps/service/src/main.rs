@@ -373,6 +373,7 @@ fn publish_automation_run_event(
             ProductWorkflowRunStatus::Waiting => "waiting_approval",
             ProductWorkflowRunStatus::Queued => "queued",
             ProductWorkflowRunStatus::Running => "running",
+            ProductWorkflowRunStatus::Interrupted => "interrupted",
         }
     };
     bridge.publish_event(
@@ -478,12 +479,17 @@ fn start_service_daemon(
             let _keep_awake = keep_awake_guard;
             let _published_address = published_address;
 
-            while !worker_shutdown.load(Ordering::Acquire) {
-                if let Ok(runs) = runtime.tick_due_automations() {
+            let publish = |runs: Result<Vec<_>, _>| match runs {
+                Ok(runs) => {
                     for run in &runs {
                         publish_automation_run_event(&bridge, run);
                     }
                 }
+                Err(error) => eprintln!("warning: automations: {error}"),
+            };
+            publish(runtime.automation_service().interrupted_runs());
+            while !worker_shutdown.load(Ordering::Acquire) {
+                publish(runtime.tick_due_automations());
                 let mut slept = Duration::ZERO;
                 let step = Duration::from_millis(25);
                 while slept < tick_interval && !worker_shutdown.load(Ordering::Acquire) {
@@ -1417,8 +1423,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut completed_runs = 0usize;
         let store = Arc::new(SqliteProductStore::open_read_only(&paths).expect("reopen store"));
-        let automation_service =
-            lilia_harness::AutomationService::new(Arc::clone(&store)).expect("automation service");
+        let automation_service = lilia_harness::AutomationService::new(Arc::clone(&store));
         while std::time::Instant::now() < deadline {
             let runs = automation_service
                 .list_automation_runs(Some("auto-service-tick"))

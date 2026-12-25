@@ -1,6 +1,7 @@
 mod answered_by;
 pub mod ask_user;
 pub mod attachments;
+mod automation_agent;
 pub mod automation_service;
 pub mod checkpoint;
 mod command_isolation;
@@ -67,9 +68,9 @@ pub use attachments::{
     read_header_magic_bytes,
 };
 pub use automation_service::{
-    AutomationExecutionOutcome, AutomationExecutionOutput, AutomationRunRecord,
-    AutomationRunStatus, AutomationService, AutomationSpec, CronSchedule, SaveAutomationInput,
-    next_cron_run_after_ms, validate_cron_expr,
+    AutomationAgent, AutomationExecutionOutcome, AutomationRunRecord, AutomationRunStatus,
+    AutomationService, AutomationSpec, CronSchedule, SaveAutomationInput, next_cron_run_after_ms,
+    validate_cron_expr,
 };
 pub use checkpoint::{
     CHECKPOINTS_DIR_NAME, CheckpointFileAction, CheckpointFilePreview, CheckpointRestorePreview,

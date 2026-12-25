@@ -102,7 +102,8 @@ impl RemoteControlManager {
                 keep_awake_active: false,
             }),
             keep_awake_backend: Mutex::new(None),
-            next_event_id: AtomicU64::new(1),
+            // Above those of an earlier process, so that a client that comes back gets all of them.
+            next_event_id: AtomicU64::new(now_unix_ms()),
             replay_window_ms: AtomicU64::new(DEFAULT_REPLAY_WINDOW_MS),
             event_tx,
             revocation_tx,

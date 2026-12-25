@@ -153,8 +153,8 @@ pub(crate) fn create_conversation_in(
 }
 
 pub struct LiliaConversationBridge<'a> {
-    product_store: &'a dyn ProductRepository,
-    engine: &'a LiliaAgentEngine,
+    pub(crate) product_store: &'a dyn ProductRepository,
+    pub(crate) engine: &'a LiliaAgentEngine,
     default_profile_id: Cow<'a, str>,
     default_permission_mode: LiliaPermissionMode,
 }
@@ -1083,12 +1083,14 @@ impl<'a> LiliaConversationBridge<'a> {
                 stop_feedback_prompt(&feedback),
                 Vec::new(),
                 None,
+                self.turn_after(conversation_id, turn_id),
                 1,
             );
         }
         if let Some(prompt) = self.background_results_prompt(conversation_id, session_id) {
             let session = self.ensure_conversation_session(conversation_id)?;
-            return self.run_turn_loop(conversation_id, session, prompt, Vec::new(), None, 0);
+            let next = self.turn_after(conversation_id, turn_id);
+            return self.run_turn_loop(conversation_id, session, prompt, Vec::new(), None, next, 0);
         }
         for notice in notices {
             result.messages.push(AgentMessage::system(notice));
@@ -1104,11 +1106,12 @@ impl<'a> LiliaConversationBridge<'a> {
         self.run_conversation_prompt_with_parts(conversation_id, prompt, Vec::new())
     }
 
-    /// Runs a prompt nobody is watching, spending at most `cost_limit_usd` on it.
+    /// Runs a prompt nobody is watching as the turn `turn_id`, spending at most `cost_limit_usd`.
     pub(crate) fn run_unattended_prompt(
         &self,
         conversation_id: &ConversationId,
         prompt: &str,
+        turn_id: String,
         cost_limit_usd: Option<f64>,
     ) -> Result<AgentRunResult, HarnessError> {
         let _unattended = self
@@ -1118,7 +1121,7 @@ impl<'a> LiliaConversationBridge<'a> {
         self.seed_conversation_cost(conversation_id);
         let _limit =
             cost_limit_usd.map(|limit| self.engine.limit_run_cost(conversation_id.as_str(), limit));
-        self.run_conversation_prompt(conversation_id, prompt)
+        self.run_prompt_as_turn(conversation_id, prompt, Vec::new(), None, turn_id)
     }
 
     pub fn run_conversation_prompt_with_parts(
@@ -1136,6 +1139,17 @@ impl<'a> LiliaConversationBridge<'a> {
         prompt: &str,
         parts: Vec<AgentContentPart>,
         editor: Option<EditorContext>,
+    ) -> Result<AgentRunResult, HarnessError> {
+        self.run_prompt_as_turn(conversation_id, prompt, parts, editor, new_turn_id())
+    }
+
+    fn run_prompt_as_turn(
+        &self,
+        conversation_id: &ConversationId,
+        prompt: &str,
+        parts: Vec<AgentContentPart>,
+        editor: Option<EditorContext>,
+        turn_id: String,
     ) -> Result<AgentRunResult, HarnessError> {
         self.require_mutable_conversation(conversation_id)?;
         if prompt.trim().is_empty() && parts.is_empty() {
@@ -1205,7 +1219,8 @@ impl<'a> LiliaConversationBridge<'a> {
         }
         self.track_run(conversation_id, false, |servers| {
             if let Err(err) = servers {
-                self.record_unanswered_prompt(&session.session_id, &effective_prompt, &parts);
+                let session_id = &session.session_id;
+                self.record_unanswered_prompt(session_id, &effective_prompt, &parts, turn_id);
                 return Err(err);
             }
             let failed = self
@@ -1226,7 +1241,15 @@ impl<'a> LiliaConversationBridge<'a> {
                     session = updated;
                 }
             }
-            self.run_turn_loop(conversation_id, session, effective_prompt, parts, editor, 0)
+            self.run_turn_loop(
+                conversation_id,
+                session,
+                effective_prompt,
+                parts,
+                editor,
+                turn_id,
+                0,
+            )
         })
     }
 
@@ -1285,7 +1308,7 @@ impl<'a> LiliaConversationBridge<'a> {
         result
     }
 
-    fn bound_session(&self, conversation_id: &ConversationId) -> Option<String> {
+    pub(crate) fn bound_session(&self, conversation_id: &ConversationId) -> Option<String> {
         let bindings = self
             .product_store
             .list_bindings_for_conversation(conversation_id)
@@ -1294,11 +1317,16 @@ impl<'a> LiliaConversationBridge<'a> {
     }
 
     /// Keeps a message whose turn was cancelled before it began.
-    fn record_unanswered_prompt(&self, session_id: &str, prompt: &str, parts: &[AgentContentPart]) {
+    fn record_unanswered_prompt(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        parts: &[AgentContentPart],
+        turn_id: String,
+    ) {
         let Ok(session) = self.engine.get_session(session_id) else {
             return;
         };
-        let turn_id = format!("turn-{}", Uuid::new_v4());
         let event = AgentEventEnvelope {
             session_id: session_id.to_owned(),
             sequence: session.next_event_sequence.saturating_add(1),
@@ -1340,6 +1368,17 @@ impl<'a> LiliaConversationBridge<'a> {
         ConversationRunState::from_session(&session)
     }
 
+    /// The id of a turn that goes on with the work of `turn_id`.
+    fn turn_after(&self, conversation_id: &ConversationId, turn_id: &str) -> String {
+        let next = new_turn_id();
+        // If that is not recorded, nobody knows after an exit how the step of a workflow went.
+        let _ = self
+            .product_store
+            .follow_workflow_turn(conversation_id, turn_id, &next);
+        next
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_turn_loop(
         &self,
         conversation_id: &ConversationId,
@@ -1347,6 +1386,7 @@ impl<'a> LiliaConversationBridge<'a> {
         mut effective_prompt: String,
         parts: Vec<AgentContentPart>,
         editor: Option<EditorContext>,
+        mut turn_id: String,
         mut stop_continuations: usize,
     ) -> Result<AgentRunResult, HarnessError> {
         self.seed_conversation_cost(conversation_id);
@@ -1428,7 +1468,6 @@ impl<'a> LiliaConversationBridge<'a> {
             let pre_turn_seq = session.next_event_sequence;
             let profile_id = session.profile_id.clone();
             let mut active_session_id = pre_turn_session_id.clone();
-            let mut turn_id = format!("turn-{}", Uuid::new_v4());
 
             let run_outcome = self
                 .execute_turn_with_retry(
@@ -1504,6 +1543,7 @@ impl<'a> LiliaConversationBridge<'a> {
                                     &mut session,
                                     Some(&followup_msg),
                                 )?;
+                                turn_id = self.turn_after(conversation_id, &turn_id);
                                 continue;
                             }
                             return Err(HarnessError::Agent(feedback));
@@ -1521,6 +1561,7 @@ impl<'a> LiliaConversationBridge<'a> {
                                 &mut session,
                                 Some(&followup_msg),
                             )?;
+                            turn_id = self.turn_after(conversation_id, &turn_id);
                             continue;
                         }
                     } else {
@@ -1599,6 +1640,7 @@ impl<'a> LiliaConversationBridge<'a> {
                                     conversation_id,
                                     "上下文已自动压缩，正在继续...",
                                 );
+                                turn_id = self.turn_after(conversation_id, &turn_id);
                                 continue;
                             }
                             Err(cancel_err @ HarnessError::Cancelled { .. }) => {
@@ -1802,7 +1844,7 @@ impl<'a> LiliaConversationBridge<'a> {
                         *active_session_id = rewound.session_id;
                     }
                     attempt += 1;
-                    *turn_id = format!("turn-{}", Uuid::new_v4());
+                    *turn_id = self.turn_after(conversation_id, turn_id);
                 }
             }
         }
@@ -4005,6 +4047,10 @@ fn is_terminal_run_status(status: &AgentRunStatus) -> bool {
         status,
         AgentRunStatus::Completed | AgentRunStatus::Failed | AgentRunStatus::Cancelled
     )
+}
+
+fn new_turn_id() -> String {
+    format!("turn-{}", Uuid::new_v4())
 }
 
 pub(crate) fn is_retryable_turn_error(err: &HarnessError) -> bool {

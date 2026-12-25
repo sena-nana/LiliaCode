@@ -455,3 +455,20 @@ async fn loopback_bridge_stays_plaintext_and_unannounced() {
     );
     bridge.shutdown().await;
 }
+
+#[test]
+fn events_of_a_new_process_follow_those_a_client_already_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let publish = |manager: &RemoteControlManager| {
+        manager.publish_event("automation.run", None, None, json!({}))
+    };
+    let known = publish(&open_enabled(dir.path()));
+    // The next process starts later by the clock.
+    std::thread::sleep(Duration::from_millis(5));
+
+    let manager = open_enabled(dir.path());
+    let missed = publish(&manager);
+
+    let events = manager.events_since(known.id);
+    assert!(events.iter().any(|event| event.id == missed.id));
+}

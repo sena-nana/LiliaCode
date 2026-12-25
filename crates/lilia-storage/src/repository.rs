@@ -1,7 +1,7 @@
 use lilia_contracts::{
     AgentSessionBinding, ConflictKind, ConversationId, ConversationWorkspace, ExpectedRevision,
     ProductConversation, ProductEntity, ProductEntityKind, ProductError, ProductResult,
-    ProductRevision, ProductTask, ProductWorkflow, ProductWorkflowRun, Project, ProjectId, TaskId,
+    ProductRevision, ProductTask, ProductWorkflow, Project, ProjectId, TaskId,
 };
 
 pub fn ensure_expected_revision(
@@ -34,13 +34,6 @@ pub trait ProductRepository: Send + Sync {
         workflow: ProductWorkflow,
         expected: ExpectedRevision,
     ) -> ProductResult<ProductWorkflow>;
-    fn create_workflow_run(&self, run: ProductWorkflowRun) -> ProductResult<ProductWorkflowRun>;
-    /// Stores `run` with the revision after `expected`, which the stored one must have.
-    fn update_workflow_run(
-        &self,
-        run: ProductWorkflowRun,
-        expected: ExpectedRevision,
-    ) -> ProductResult<ProductWorkflowRun>;
 
     fn create_project(&self, project: Project) -> ProductResult<Project>;
     fn update_project(&self, project: Project) -> ProductResult<Project>;
@@ -79,6 +72,13 @@ pub trait ProductRepository: Send + Sync {
     ) -> ProductResult<ProductConversation>;
     fn touch_conversation(&self, id: &ConversationId, at_ms: i64) -> ProductResult<()>;
     fn set_failure_seen(&self, id: &ConversationId, seen: bool) -> ProductResult<bool>;
+    /// If a workflow step wants the turn `turn_id` of the conversation, it wants `next` from now on.
+    fn follow_workflow_turn(
+        &self,
+        id: &ConversationId,
+        turn_id: &str,
+        next: &str,
+    ) -> ProductResult<()>;
     fn delete_conversation(&self, id: &ConversationId) -> ProductResult<()>;
     fn record_binding(&self, binding: AgentSessionBinding) -> ProductResult<AgentSessionBinding>;
     fn replace_binding_for_conversation(

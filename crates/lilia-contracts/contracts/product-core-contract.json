@@ -15,7 +15,6 @@
     "milestone",
     "binding",
     "workflow",
-    "workflow_run",
     "assignment",
     "artifact",
     "project_asset"
@@ -97,16 +96,6 @@
       "version",
       "status",
       "definitionRef",
-      "revision"
-    ],
-    "workflow_run": [
-      "id",
-      "workflowId",
-      "workflowVersion",
-      "conversationId",
-      "status",
-      "nodeProjectionRef",
-      "agentSession",
       "revision"
     ],
     "assignment": [

@@ -1244,6 +1244,7 @@ pub(crate) fn automation_run_row_from_record(run: &AutomationRunRecord) -> Autom
             lilia_harness::ProductWorkflowRunStatus::Failed => String::from("失败"),
             lilia_harness::ProductWorkflowRunStatus::Cancelled => String::from("已取消"),
             lilia_harness::ProductWorkflowRunStatus::Queued => String::from("排队中"),
+            lilia_harness::ProductWorkflowRunStatus::Interrupted => String::from("已中断"),
             lilia_harness::ProductWorkflowRunStatus::Waiting => String::from("等待审批"),
         }
     };
