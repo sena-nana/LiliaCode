@@ -60,6 +60,7 @@ pub(crate) use terminal_browser::{
     PendingBrowserSurfaceInput, browser_texture_slot_for_tab, decode_browser_png_bytes,
     push_coalesced_browser_surface_input,
 };
+pub use turn::CheckpointPreview;
 #[cfg(test)]
 pub(crate) use turn::build_ask_user_answers;
 pub(crate) use turn::interaction_rows_from_requests;

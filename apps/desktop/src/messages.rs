@@ -3,13 +3,15 @@ use std::path::PathBuf;
 
 use lilia_contracts::{ProductRevision, ProductTask};
 use lilia_harness::{
-    BrowserScope, ConversationChanges, DiscoveredProviderModel, ProviderConnectionTestResult,
+    BrowserScope, CheckpointRestoreResult, ConversationChanges, DiscoveredProviderModel,
+    ProviderConnectionTestResult,
 };
 use lilia_product::TaskChange;
 use nana_ui::runtime::{ActionId, StableNodeId};
 use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
 
+use crate::app::CheckpointPreview;
 use crate::store::{ChangeView, ReviewComment, SettingsSection, TaskField, WorkbenchTab};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -426,16 +428,13 @@ pub enum ConversationMsg {
     CodeCheckpointPreviewLoaded {
         conversation_id: String,
         turn_id: String,
-        reverted_turns: Vec<String>,
-        files: Vec<String>,
-        diff_summary: String,
-        error: Option<String>,
+        result: Result<CheckpointPreview, String>,
     },
     CodeCheckpointRestored {
         conversation_id: String,
         turn_id: String,
         rewind_conversation: bool,
-        result: Result<(usize, usize), String>,
+        result: Result<CheckpointRestoreResult, String>,
     },
     ToggleAskUserOption {
         interaction_id: String,

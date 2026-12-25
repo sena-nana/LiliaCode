@@ -220,7 +220,7 @@ pub(super) fn build_checkpoint_restore_dialog(
                         .checkpoint_restore_reverted_turns()
                         .get();
                     let files = conv_store.overlays().checkpoint_restore_files().get();
-                    if files.is_empty() {
+                    let mut text = if files.is_empty() {
                         String::from("将还原选定轮次及之后的工作区变更")
                     } else {
                         format!(
@@ -229,7 +229,13 @@ pub(super) fn build_checkpoint_restore_dialog(
                             files.len(),
                             files.join("\n")
                         )
+                    };
+                    let kept = conv_store.overlays().checkpoint_restore_kept().get();
+                    if !kept.is_empty() {
+                        text.push_str("\n\n以下内容无法还原，因此对话记录也不能一起回退：\n");
+                        text.push_str(&kept.join("\n"));
                     }
+                    text
                 }),
                 when(
                     move || {

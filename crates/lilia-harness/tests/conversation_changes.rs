@@ -14,10 +14,24 @@ use serde_json::json;
 use support::{Reply, ScriptedAdapter, text, tool_call};
 
 struct Fixture {
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
     workspace: tempfile::TempDir,
     adapter: Arc<ScriptedAdapter>,
     runtime: LiliaHarnessRuntime,
+}
+
+fn open(home: &Path, workspace: &Path, adapter: &Arc<ScriptedAdapter>) -> LiliaHarnessRuntime {
+    LiliaHarnessRuntime::open_with_options(
+        support::writer(home),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            workspace_root: Some(workspace.to_path_buf()),
+            providers: vec![adapter.config("scripted", "scripted-model")],
+            default_provider_id: Some("scripted".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open harness")
 }
 
 impl Fixture {
@@ -29,19 +43,9 @@ impl Fixture {
         write(workspace.path(), "a.txt", "one\ntwo\nthree\n");
         write(workspace.path(), "b.txt", "keep\n");
         let adapter = ScriptedAdapter::new(vec![text("ok")]);
-        let runtime = LiliaHarnessRuntime::open_with_options(
-            support::writer(home.path()),
-            LiliaMode::Standard,
-            LiliaHarnessOptions {
-                workspace_root: Some(workspace.path().to_path_buf()),
-                providers: vec![adapter.config("scripted", "scripted-model")],
-                default_provider_id: Some("scripted".into()),
-                ..Default::default()
-            },
-        )
-        .expect("open harness");
+        let runtime = open(home.path(), workspace.path(), &adapter);
         Self {
-            _home: home,
+            home,
             workspace,
             adapter,
             runtime,
@@ -570,4 +574,152 @@ fn unsaved_text_of_the_editor_never_reaches_the_phone() {
         assert!(!sent.contains("TYPED"), "{sent}");
         assert!(!sent.contains("working directory"), "{sent}");
     }
+}
+
+#[test]
+fn the_last_undo_of_a_conversation_is_taken_back_until_the_conversation_is_deleted() {
+    let fixture = Fixture::new();
+    let root = fixture.workspace.path();
+    let conversation = fixture.conversation("undo");
+    std::fs::create_dir(root.join("old")).unwrap();
+    write(root, "old/small", "small\n");
+    let large = vec![7; 17 << 20];
+    std::fs::write(root.join("old/large"), &large).unwrap();
+    let rename = |id: &str, from: &str, to: &str| {
+        let input = json!({ "from": from, "to": to });
+        tool_call(id, "workspace.rename_path", input)
+    };
+    fixture.turn(
+        &conversation,
+        vec![
+            rename("folder", "old", "new"),
+            write_call("new/small", "changed\n"),
+        ],
+    );
+    fixture.turn(
+        &conversation,
+        vec![
+            tool_call(
+                "exec",
+                "terminal.exec",
+                json!({ "program": "git", "args": ["init", "-q", "--bare", "made"] }),
+            ),
+            rename("large", "new/large", "large"),
+        ],
+    );
+
+    let checkpoints = fixture
+        .runtime
+        .list_conversation_checkpoints(&conversation.id)
+        .unwrap();
+    // The conversation goes on in another session.
+    let undone = fixture
+        .runtime
+        .restore_conversation_checkpoint_with_options(
+            &conversation.id,
+            &checkpoints[0].turn_id,
+            true,
+        )
+        .unwrap();
+    assert!(undone.not_undone.is_empty());
+    assert_eq!(std::fs::read(root.join("old/large")).unwrap(), large);
+    let small = std::fs::read_to_string(root.join("old/small")).unwrap();
+    assert_eq!(small, "small\n");
+    let is_there = |path: &str| root.join(path).exists();
+    assert!(!is_there("new") && !is_there("large") && !is_there("made/HEAD"));
+
+    write(root, "a.txt", "by the user\n");
+    let back = fixture
+        .runtime
+        .undo_last_conversation_restore(&conversation.id)
+        .unwrap();
+    assert!(back.not_undone.is_empty());
+    assert_eq!(std::fs::read(root.join("large")).unwrap(), large);
+    let small = std::fs::read_to_string(root.join("new/small")).unwrap();
+    assert_eq!(small, "changed\n");
+    assert!(!is_there("old") && is_there("made/HEAD"));
+    let user = std::fs::read_to_string(root.join("a.txt")).unwrap();
+    assert_eq!(user, "by the user\n");
+
+    fixture.turn(&conversation, vec![write_call("c.txt", "new\n")]);
+    let checkpoints = fixture
+        .runtime
+        .list_conversation_checkpoints(&conversation.id)
+        .unwrap();
+    let last = &checkpoints.last().unwrap().turn_id;
+    fixture
+        .runtime
+        .restore_conversation_checkpoint(&conversation.id, last)
+        .unwrap();
+    let stores = fixture.home.path().join("checkpoints/undone.d");
+    assert_eq!(std::fs::read_dir(&stores).unwrap().count(), 1);
+    fixture
+        .runtime
+        .delete_conversation(&conversation.id)
+        .unwrap();
+    assert_eq!(std::fs::read_dir(&stores).unwrap().count(), 0);
+}
+
+#[test]
+fn an_undo_that_was_interrupted_is_taken_back_when_the_program_starts() {
+    let fixture = Fixture::new();
+    let names = ["deleted", "moved", "replaced"];
+    for (n, name) in names.iter().enumerate() {
+        std::fs::write(fixture.workspace.path().join(name), vec![n as u8; 17 << 20]).unwrap();
+    }
+    let conversation = fixture.conversation("undo");
+    let delete = json!({ "path": "deleted" });
+    let rename = json!({ "from": "moved", "to": "replaced" });
+    fixture.turn(
+        &conversation,
+        vec![
+            tool_call("delete", "workspace.delete_file", delete),
+            tool_call("move", "workspace.rename_path", rename),
+            write_call("a.txt", "changed\n"),
+        ],
+    );
+    let Fixture {
+        home,
+        workspace,
+        adapter,
+        runtime,
+    } = fixture;
+    // What each of the files starts with.
+    let now = || {
+        names.map(|name| {
+            std::fs::read(workspace.path().join(name))
+                .ok()?
+                .first()
+                .copied()
+        })
+    };
+    let undo = |runtime: &LiliaHarnessRuntime| {
+        assert_eq!(now(), [None, None, Some(1)]);
+        let checkpoints = runtime
+            .list_conversation_checkpoints(&conversation.id)
+            .unwrap();
+        let undone = runtime
+            .restore_conversation_checkpoint(&conversation.id, &checkpoints[0].turn_id)
+            .unwrap();
+        assert!(undone.not_undone.is_empty());
+        assert_eq!(now(), [Some(0), Some(1), Some(2)]);
+    };
+    undo(&runtime);
+    drop(runtime);
+
+    // The program ended before the last line of the log was written.
+    let mut undos = std::fs::read_dir(home.path().join("checkpoints/undone.d")).unwrap();
+    let log = undos.next().unwrap().unwrap().path().join("1/steps.jsonl");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let end = text.trim_end().rfind('\n').unwrap();
+    std::fs::write(&log, &text[..=end]).unwrap();
+
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    let a = std::fs::read_to_string(workspace.path().join("a.txt")).unwrap();
+    assert_eq!(a, "changed\n");
+    let stream = runtime
+        .subscribe_conversation_stream(&conversation.id)
+        .unwrap();
+    assert_eq!(stream.tracker.drain_status_notes().len(), 1);
+    undo(&runtime);
 }

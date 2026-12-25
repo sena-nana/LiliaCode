@@ -2820,6 +2820,14 @@ impl LiliaHarnessRuntime {
             .restore_conversation_checkpoint(conversation_id, turn_id)
     }
 
+    pub fn undo_last_conversation_restore(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        self.conversation_bridge()
+            .undo_last_conversation_restore(conversation_id)
+    }
+
     pub fn restore_conversation_checkpoint_with_options(
         &self,
         conversation_id: &ConversationId,
@@ -4456,6 +4464,14 @@ impl LiliaTurnExecutor {
     ) -> Result<CheckpointRestoreResult, HarnessError> {
         self.conversation_bridge()
             .restore_conversation_checkpoint(conversation_id, turn_id)
+    }
+
+    pub fn undo_last_conversation_restore(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        self.conversation_bridge()
+            .undo_last_conversation_restore(conversation_id)
     }
 
     pub fn restore_conversation_checkpoint_with_options(
