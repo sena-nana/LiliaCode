@@ -1169,6 +1169,8 @@ impl LiliaDesktopApp {
             initial.conversation.session.todos = guard.conversation_todos(&parsed_conversation);
             initial.conversation.turn_results =
                 crate::store::load_turn_results(&guard, &parsed_conversation);
+            initial.conversation.undos.undos =
+                guard.undos(&parsed_conversation).unwrap_or_default();
             initial.conversation.composer.conversation_provider_override =
                 guard.conversation_provider_override(&parsed_conversation);
             initial.conversation.composer.conversation_model_override =
@@ -1813,6 +1815,11 @@ impl LiliaDesktopApp {
                 .shell()
                 .active_conversation_id()
                 .set(active_conversation_id.to_owned());
+            store
+                .conversation()
+                .overlays()
+                .answer_replacement()
+                .set(None);
             self.sync_active_queued_prompts_to_store(store, active_conversation_id);
             if !store.shell().activity_focus_id().get_untracked().is_empty() {
                 store.shell().activity_focus_id().set(String::new());

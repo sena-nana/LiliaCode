@@ -12,6 +12,7 @@ mod conversation_changes;
 mod conversation_workspace;
 mod directory_settings;
 pub mod domain_views;
+mod dropped_answers;
 mod editor_context;
 pub mod engine;
 pub mod eval;
@@ -48,6 +49,7 @@ pub mod timeline_projection;
 pub mod todo;
 pub mod trajectory;
 mod turn_summary;
+mod undos;
 mod unsaved_files;
 pub mod usage_stats;
 mod waiting_approval;
@@ -71,10 +73,11 @@ pub use automation_service::{
 };
 pub use checkpoint::{
     CHECKPOINTS_DIR_NAME, CheckpointFileAction, CheckpointFilePreview, CheckpointRestorePreview,
-    CheckpointRestoreResult, PreTurnFileState, WorkspaceCheckpointStore,
-    WorkspaceCheckpointSummary,
+    CheckpointRestoreResult, PreTurnFileState, RestoreChange, RestoreChangeKind, StoredUndo,
+    WorkspaceCheckpointStore, WorkspaceCheckpointSummary,
 };
 pub use command_isolation::CommandIsolationPrefs;
+pub use command_line::command_words;
 pub use compact::{
     COMPACTION_MESSAGE_NAME, COMPACTION_PROVIDER_ID, ContextBudgetPlan, ContextCompactionOptions,
     ContextCompactionReport, DEFAULT_MODEL_COMPACTION_INPUT_CHARS, MicroCompactionOutcome,
@@ -98,6 +101,7 @@ pub use directory_settings::{DirectorySettings, changed_hook};
 pub use domain_views::{
     DomainItemSummary, DomainSummary, read_domain_summary, read_domain_summary_with_memories,
 };
+pub use dropped_answers::{DroppedAnswers, DroppedFilesRestore};
 pub use editor_context::{EditorContext, EditorFile, EditorSelection, is_private_file};
 pub use engine::{
     ConversationDurableStream, ConversationLiveStream, ConversationModelOverridesState,
@@ -221,7 +225,6 @@ pub use mutsuki_agent_contracts::{
 pub use mutsuki_runtime_contracts::{
     ResourceAccess, ResourceId, ResourceLifetime, ResourceSealState, ResourceSemantic,
 };
-pub use command_line::command_words;
 pub use permission_mode::{
     LiliaPermissionMode, PermissionModeRegistry, PermissionRule, PermissionRuleAction,
     approval_can_become_rule, extract_command_and_paths_from_args, grant_can_last,

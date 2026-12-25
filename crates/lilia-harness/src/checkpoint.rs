@@ -24,7 +24,8 @@ mod undo_store;
 pub use command_snapshot::WorkspaceExecSnapshot;
 use entries::{Root, copy_tree, exists, file_state, is_in, is_real_dir, place, rebase, slashed};
 use restore_plan::{RestorePlan, preview_change};
-use undo_store::{Opened, TakenBack, UndoStore};
+pub use undo_store::StoredUndo;
+use undo_store::{Opened, ReadUndos, TakenBack, UndoStore};
 
 pub const CHECKPOINTS_DIR_NAME: &str = "checkpoints";
 /// In the directory of a turn that an undo began with.
@@ -98,6 +99,32 @@ pub struct CheckpointRestorePreview {
     pub moves: Vec<(String, String)>,
     #[serde(default)]
     pub not_undone: Vec<String>,
+    /// What happens to which file or folder, by the name it has afterwards.
+    #[serde(default)]
+    pub changes: Vec<RestoreChange>,
+    /// Some of these files were changed again after the last turn that touched them.
+    #[serde(default)]
+    pub changed_later: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreChange {
+    pub path: String,
+    pub kind: RestoreChangeKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreChangeKind {
+    PutBack,
+    Recreate,
+    Remove,
+    RemoveFolder,
+    MoveBack {
+        from: String,
+        /// It gets its old content as well.
+        is_edited: bool,
+    },
 }
 
 /// Persisted original pre-turn state of one workspace file.
@@ -387,6 +414,7 @@ pub(crate) const STALE_TMP_AGE: Duration = Duration::from_secs(600);
 pub struct WorkspaceCheckpointStore {
     root_dir: PathBuf,
     io_lock: Mutex<()>,
+    read_undos: ReadUndos,
 }
 
 impl std::fmt::Debug for WorkspaceCheckpointStore {
@@ -426,6 +454,7 @@ impl WorkspaceCheckpointStore {
         Self {
             root_dir: root_dir.into(),
             io_lock: Mutex::new(()),
+            read_undos: ReadUndos::default(),
         }
     }
 
@@ -756,6 +785,12 @@ impl WorkspaceCheckpointStore {
             .collect())
     }
 
+    /// Whether what `turn_id` changed is known: a damaged checkpoint is missing from every list.
+    pub(crate) fn can_read_turn(&self, session_id: &str, turn_id: &str) -> bool {
+        self.turn_dir(session_id, turn_id)
+            .is_ok_and(|dir| read_manifest_if_exists(&dir).is_ok())
+    }
+
     /// Files that `turn_id`, or every turn, of `session_id` touched, each with its content before
     /// the first touch, plus whether some files were too large or too many to follow.
     pub(crate) fn first_touches(
@@ -861,10 +896,10 @@ impl WorkspaceCheckpointStore {
                 target.as_ref(),
             ));
         }
-        for path in plan.dir_removals {
-            let exists = place(root, &path).is_some_and(|path| is_real_dir(&path));
+        for path in &plan.dir_removals {
+            let exists = place(root, path).is_some_and(|path| is_real_dir(&path));
             files.push(CheckpointFilePreview {
-                path,
+                path: path.clone(),
                 action: if exists {
                     CheckpointFileAction::Remove
                 } else {
@@ -873,6 +908,7 @@ impl WorkspaceCheckpointStore {
                 unified_diff: String::new(),
             });
         }
+        let changes = plan.changes(root, &files);
         let (sources, targets): (BTreeSet<&String>, BTreeSet<&String>) =
             plan.moves.iter().map(|(from, to)| (from, to)).unzip();
         // Names in between two moves are left out.
@@ -894,13 +930,54 @@ impl WorkspaceCheckpointStore {
             }
         }
 
+        let changed_later = self.is_changed_later(root, session_id, &plan, &changes)?;
         Ok(CheckpointRestorePreview {
             turn_id: turn_id.to_owned(),
             reverted_turns: turns_of(&plan.reverted_turns),
             files,
             moves: plan.moves,
             not_undone: plan.not_undone.into_iter().collect(),
+            changes,
+            changed_later,
         })
+    }
+
+    fn is_changed_later(
+        &self,
+        root: &Path,
+        session_id: &str,
+        plan: &RestorePlan,
+        changes: &[RestoreChange],
+    ) -> Result<bool, HarnessError> {
+        let mut changed_at = BTreeMap::new();
+        for change in changes {
+            let path = match &change.kind {
+                RestoreChangeKind::PutBack | RestoreChangeKind::Remove => &change.path,
+                RestoreChangeKind::MoveBack { from, .. } => from,
+                RestoreChangeKind::Recreate | RestoreChangeKind::RemoveFolder => continue,
+            };
+            let meta = fs::symlink_metadata(root.join(path)).ok();
+            if let Some(meta) = meta.filter(|meta| !meta.is_dir())
+                && let Ok(modified) = meta.modified()
+            {
+                changed_at.insert(path, unix_ms(modified));
+            }
+        }
+        if changed_at.is_empty() {
+            return Ok(false);
+        }
+        let mut touched_until = BTreeMap::new();
+        for manifest in self.load_sorted_session_manifests(session_id)? {
+            if plan.reverted_turns.contains(&manifest.turn_id) {
+                let ended_at = self.turn_ended_at(session_id, turn_of(&manifest.turn_id));
+                let paths = manifest.touched_paths().into_iter();
+                touched_until.extend(paths.map(|path| (path, ended_at)));
+            }
+        }
+        Ok(changed_at.into_iter().any(|(path, at)| {
+            let until = touched_until.get(path).copied().flatten();
+            until.is_some_and(|until| at > until)
+        }))
     }
 
     /// Restores `turn_id` AND all later turns in `session_id` in reverse chronological order so
@@ -976,17 +1053,18 @@ impl WorkspaceCheckpointStore {
         Ok(result)
     }
 
-    /// Takes the last undo of `conversation_id` back; after that the one before is the last. What
-    /// has changed since stays and is named in `not_undone`; the rest of the undo can then still be
-    /// taken back later.
+    /// Takes the undo `undo_id` of `conversation_id` back if it is the last one; after that the one
+    /// before is the last. What has changed since stays and is named in `not_undone`; the rest of
+    /// the undo can then still be taken back later.
     pub fn undo_last_restore(
         &self,
         sandbox: &WorkspaceSandbox,
         conversation_id: &str,
+        undo_id: &str,
         lsp_manager: Option<&LspManager>,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
         let _guard = self.lock_io()?;
-        let taken = take_last_back(&self.undo_dir(conversation_id)?, sandbox.root())?;
+        let taken = take_last_back(&self.undo_dir(conversation_id)?, sandbox.root(), undo_id)?;
         let restored_files: Vec<String> = taken.restored.iter().cloned().collect();
         notify_saved(sandbox, lsp_manager, &restored_files);
         Ok(CheckpointRestoreResult {
@@ -998,6 +1076,47 @@ impl WorkspaceCheckpointStore {
             not_undone: taken.not_done.into_iter().collect(),
             rewind_skipped: false,
         })
+    }
+
+    /// The undos of `conversation_id` that can be taken back, the last one at the end. Does not
+    /// wait for one that is going on. `root` is where the project is now.
+    pub(crate) fn undos(&self, conversation_id: &str, root: Option<&Path>) -> Vec<StoredUndo> {
+        self.undo_dir(conversation_id)
+            .map(|dir| self.read_undos.all(&dir, root))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn has_undos(&self, conversation_id: &str) -> bool {
+        self.undo_dir(conversation_id)
+            .is_ok_and(|dir| !undo_store::undos_in(&dir).is_empty())
+    }
+
+    /// Notes that `turns` are no longer in the conversation.
+    pub(crate) fn mark_undos_rewound(
+        &self,
+        conversation_id: &str,
+        turns: &HashSet<&str>,
+    ) -> Result<(), HarnessError> {
+        let _guard = self.lock_io()?;
+        for undo in undo_store::undos_in(&self.undo_dir(conversation_id)?) {
+            if let Opened::Undo(undo) = UndoStore::open(&undo)? {
+                undo.mark_rewound(|part| turns.contains(turn_of(part)))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether undoing in `conversation_id` put something away that is still kept.
+    pub(crate) fn has_undone_content(&self, conversation_id: &str) -> bool {
+        let undos = self
+            .undo_dir(conversation_id)
+            .ok()
+            .and_then(|dir| fs::read_dir(dir).ok());
+        undos
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|undo| undo_store::has_items(&undo.path()))
     }
 
     /// Forgets the undos of `conversation_id` with everything they had removed.
@@ -1220,8 +1339,8 @@ impl WorkspaceCheckpointStore {
         let cascade = &manifests[target_idx..];
         for recorded in cascade.iter().filter_map(|manifest| manifest.root.as_ref()) {
             if !recorded.is(root) {
-                return Err(HarnessError::Agent(format!(
-                    "这些改动发生在另一个项目文件夹（{}），不能在当前项目中撤销。{OTHER_FOLDER_ADVICE}",
+                return Err(HarnessError::Restore(format!(
+                    "这些改动发生在另一个项目文件夹（{}），不能在当前项目中还原。{OTHER_FOLDER_ADVICE}",
                     recorded.path.display()
                 )));
             }
@@ -1483,29 +1602,44 @@ fn finish_interrupted(
     Ok(not_done)
 }
 
-fn take_last_back(dir: &Path, root: &Path) -> Result<TakenBack, HarnessError> {
+fn take_last_back(dir: &Path, root: &Path, id: &str) -> Result<TakenBack, HarnessError> {
     while let Some(undo) = undo_store::undos_in(dir).pop() {
         match UndoStore::open(&undo)? {
             Opened::Empty => entries::remove_tree(&undo)?,
             Opened::Damaged => {
-                return Err(HarnessError::Agent(format!(
-                    "上次撤销的记录已损坏，无法自动恢复。撤销时移走的文件保存在 {}",
+                return Err(HarnessError::Restore(format!(
+                    "最近一次还原的记录已损坏，无法撤回。还原时移走的文件保存在 {}",
                     undo_store::retire(&undo).display()
                 )));
             }
             Opened::Undo(store) => {
+                let is_wanted = store.header().tag == id;
+                if !is_wanted && store.is_finished() {
+                    break;
+                }
                 let old_root = &store.header().root;
                 if !old_root.is(root) {
-                    return Err(HarnessError::Agent(format!(
-                        "上次撤销发生在另一个项目文件夹（{}），不能在当前项目中恢复。{OTHER_FOLDER_ADVICE}",
+                    return Err(HarnessError::Restore(format!(
+                        "最近一次还原发生在另一个项目文件夹（{}），不能在当前项目中撤回。{OTHER_FOLDER_ADVICE}",
                         old_root.path.display()
                     )));
                 }
-                return store.take_back(root);
+                // Another one that was interrupted has no end that the user could wish for.
+                let taken = store.take_back(root)?;
+                if is_wanted {
+                    return Ok(taken);
+                }
+                if !taken.not_done.is_empty() {
+                    let names: Vec<String> = taken.not_done.into_iter().collect();
+                    return Err(HarnessError::Restore(format!(
+                        "后来有一次还原没有完成，已经先撤回，但以下内容没有撤回：{}",
+                        names.join("、")
+                    )));
+                }
             }
         }
     }
-    Err(HarnessError::Agent("没有可以恢复的撤销".into()))
+    Err(HarnessError::Restore("还原记录已有变化，请再试一次".into()))
 }
 
 fn read_manifest_if_exists(
@@ -1717,6 +1851,20 @@ fn is_windows_reserved_name(name: &str) -> bool {
     )
 }
 
+/// Why files are not restored. `None` if there are only words for developers.
+pub(crate) fn reason_in_words(err: &HarnessError) -> Option<String> {
+    let HarnessError::Io(err) = err else {
+        return matches!(err, HarnessError::Restore(_)).then(|| err.to_string());
+    };
+    let words = match err.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "磁盘空间不足",
+        ErrorKind::PermissionDenied => "没有写入的权限",
+        ErrorKind::ReadOnlyFilesystem => "磁盘是只读的",
+        _ => return None,
+    };
+    Some(words.into())
+}
+
 const OTHER_FOLDER_ADVICE: &str = "请先把对话移回那个项目。如果是项目文件夹改了名称、换了位置或被复制过，请把它放回原来的位置再试。";
 
 /// Tells since when it is there: a kept file has the times of the original.
@@ -1778,7 +1926,7 @@ fn now_unix_ms() -> u64 {
     unix_ms(SystemTime::now())
 }
 
-fn unix_ms(time: SystemTime) -> u64 {
+pub(crate) fn unix_ms(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis() as u64)
         .unwrap_or(0)

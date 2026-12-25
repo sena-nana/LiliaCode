@@ -32,8 +32,8 @@ use nana_ui::runtime::{
 use nana_ui::settings::AppearanceSettings;
 use nana_ui::theme::{CompiledTheme, ThemeAppearance, ThemeDefinition, install_theme_definition};
 use nana_ui::{
-    ApplicationState, ApplicationWindow, RegionId, RoutedInput, RuntimeProgramContext,
-    RuntimeProgramUpdate,
+    ApplicationState, ApplicationWindow, InputClaim, InputProbe, RegionId, RoutedInput,
+    RuntimeProgramContext, RuntimeProgramUpdate,
 };
 use nana_ui_platform::host::WindowCommand;
 use nana_ui_platform::{
@@ -61,7 +61,6 @@ pub(crate) use terminal_browser::{
     PendingBrowserSurfaceInput, browser_texture_slot_for_tab, decode_browser_png_bytes,
     push_coalesced_browser_surface_input,
 };
-pub use turn::CheckpointPreview;
 #[cfg(test)]
 pub(crate) use turn::build_ask_user_answers;
 pub(crate) use turn::interaction_rows_from_requests;
@@ -349,6 +348,15 @@ pub(in crate::app) struct SubmittedDraft {
     pub(super) prompt: String,
     pub(super) attachments: Vec<ComposerAttachmentRow>,
     pub(super) skipped_editor_files: BTreeSet<String>,
+    pub(super) edited: Option<EditedMessage>,
+    /// The turn before it.
+    pub(super) latest_turn: Option<String>,
+}
+
+/// The message that a submitted one replaces.
+pub(in crate::app) struct EditedMessage {
+    pub(super) user_turn_index: usize,
+    pub(super) draft_before: Option<(String, Vec<ComposerAttachmentRow>)>,
 }
 
 pub(in crate::app) struct StreamingAndTimersState {
@@ -387,6 +395,7 @@ pub struct LiliaDesktopApp {
     next_browser_tab_seq: AtomicU64,
     next_selection_req_seq: AtomicU64,
     next_markdown_texture_seq: AtomicU64,
+    undoing: turn::UndoingConversations,
     pending_window_initial_selection: HashMap<WindowId, (String, String)>,
     dedicated_conversation_windows: HashMap<String, WindowId>,
     remote_bridge: Arc<std::sync::Mutex<Option<RemoteBridgeServer>>>,
@@ -542,6 +551,7 @@ impl LiliaDesktopApp {
             next_browser_tab_seq: AtomicU64::new(1),
             next_selection_req_seq: AtomicU64::new(1),
             next_markdown_texture_seq: AtomicU64::new(1),
+            undoing: Default::default(),
             pending_window_initial_selection: HashMap::new(),
             dedicated_conversation_windows: HashMap::new(),
             unsaved_tabs: Default::default(),
@@ -635,6 +645,11 @@ impl LiliaDesktopApp {
 
     pub(crate) fn compiled_theme(&self) -> Arc<CompiledTheme> {
         crate::theme::compile_lilia_theme(self.ui.appearance, self.ui.appearance_settings)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn undoing(&self) -> turn::UndoingConversations {
+        self.undoing.clone()
     }
 
     #[cfg(test)]
@@ -1292,11 +1307,25 @@ impl LiliaDesktopApp {
             let _ = self.close_command_palette(window_id, cx);
         }
         let unsaved = self.unsaved_files_lost_by(&action);
+        let deletes_undone = match &action {
+            PendingConfirmAction::DeleteConversation(id)
+            | PendingConfirmAction::EndWorktree {
+                conversation_id: id,
+                end: WorktreeEnd::Delete,
+                ..
+            } => {
+                ConversationId::new(id).is_ok_and(|id| self.harness_read().has_undone_content(&id))
+            }
+            _ => false,
+        };
         let Some(session) = self.windows.get_mut(&window_id) else {
             return Ok(());
         };
         let shell = session.store.shell();
         let (title, mut message, action_label) = confirm_copy_for_action(&action);
+        if deletes_undone {
+            message.push_str("\n还原时移走的内容也会一起删除。");
+        }
         if matches!(action, PendingConfirmAction::ConfirmCloseWindow(_)) {
             message = close_message(session.store);
         } else if !unsaved.is_empty() {
@@ -1406,9 +1435,6 @@ impl LiliaDesktopApp {
             }
             PendingConfirmAction::DeleteWorkspaceDir(path) => {
                 self.delete_workspace_dir(window_id, cx, &path)?;
-            }
-            PendingConfirmAction::RestoreCodeCheckpoint { turn_id, .. } => {
-                self.confirm_restore_code_checkpoint(window_id, cx, None, &turn_id, false)?;
             }
             PendingConfirmAction::DeleteProviderProfile(id) => {
                 self.delete_provider_profile(window_id, cx, &id)?;
@@ -2303,6 +2329,30 @@ impl ApplicationState for LiliaDesktopApp {
         RuntimeProgramUpdate::default()
     }
 
+    fn claim_input(
+        &mut self,
+        id: WindowId,
+        probe: InputProbe<'_>,
+        _windows: &mut HashMap<WindowId, ApplicationWindow>,
+        _context: &RuntimeProgramContext<Self::Message>,
+    ) -> InputClaim {
+        let InputPayload::Key(key) = &probe.event.payload else {
+            return InputClaim::Pass;
+        };
+        let answers = matches!(key.logical.0.as_ref(), "Enter" | " " | "Space");
+        let is_asked = || {
+            let modal = self.windows.get(&id).map(|session| session.store);
+            modal.and_then(crate::store::active_modal_untracked)
+                == Some(crate::store::ModalSurface::ReplaceAnswers)
+        };
+        // The key that opened the dialog may still be down, and must not answer it.
+        if key.repeat && answers && is_asked() {
+            InputClaim::Claim
+        } else {
+            InputClaim::Pass
+        }
+    }
+
     fn input_event(
         &mut self,
         id: WindowId,
@@ -3002,13 +3052,6 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("删除文件夹"),
             format!("确定从磁盘删除文件夹 `{path}` 及其全部内容吗？此操作不可撤销。"),
             String::from("删除文件夹"),
-        ),
-        PendingConfirmAction::RestoreCodeCheckpoint { file_summary, .. } => (
-            String::from("恢复代码快照"),
-            format!(
-                "确定将工作区恢复到此轮对话开始前的代码状态吗？\n\n受影响文件：{file_summary}\n\n当前未提交的对应修改将被覆盖或移除。"
-            ),
-            String::from("恢复代码"),
         ),
         PendingConfirmAction::DeleteProviderProfile(id) => (
             String::from("删除模型服务"),

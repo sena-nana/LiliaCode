@@ -25,6 +25,7 @@ use crate::timeline::end_of_turn;
 use crate::view::DesktopDispatcher;
 
 use super::live_stream::build_live_streaming_row;
+use super::undo_row::build_undo_rows;
 
 pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
@@ -75,7 +76,11 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((list, build_live_streaming_row(store)));
+    .children((
+        build_undo_rows(store, None),
+        list,
+        build_live_streaming_row(store),
+    ));
 
     let gutter = ThemeToken::Space(SpacingStep::PageTight);
     let scroller = widget(

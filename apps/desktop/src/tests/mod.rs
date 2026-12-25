@@ -7,12 +7,14 @@ mod m8_m10;
 mod persisted_json;
 mod project_commands;
 mod project_page;
+mod replace_answers;
 mod review;
 mod session;
 mod snapshots;
 #[path = "../../../../crates/lilia-harness/tests/support/mod.rs"]
 mod support;
 mod turn_result;
+mod undos;
 mod windows;
 mod workbench;
 mod workplace;

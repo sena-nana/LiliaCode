@@ -830,10 +830,10 @@ struct WaitingNote {
 }
 
 fn interrupted_undo_note(not_brought_back: &BTreeSet<String>) -> String {
-    let mut note = String::from("上次撤销没有完成，文件已恢复到撤销之前的样子");
+    let mut note = String::from("上次还原没有完成，文件已回到还原之前的样子");
     if !not_brought_back.is_empty() {
         let names: Vec<&str> = not_brought_back.iter().map(String::as_str).collect();
-        note.push_str(&format!("，但以下内容未能恢复：{}", names.join("、")));
+        note.push_str(&format!("，但以下内容没有撤回：{}", names.join("、")));
     }
     note
 }
@@ -1876,7 +1876,7 @@ impl LiliaAgentEngine {
         for (conversation_id, folder, told) in waiting_undos {
             let note = WaitingNote {
                 text: format!(
-                    "上次撤销没有完成，因为找不到项目文件夹（{}）。文件夹放回原来的位置后，重新启动就会把文件恢复到撤销之前的样子",
+                    "上次还原没有完成，因为找不到项目文件夹（{}）。文件夹放回原来的位置后，重新启动就会让文件回到还原之前的样子",
                     folder.display()
                 ),
                 told: Some(told),
@@ -2879,11 +2879,13 @@ impl LiliaAgentEngine {
     pub fn undo_last_conversation_restore(
         &self,
         conversation_id: &str,
+        undo_id: &str,
         sandbox: &WorkspaceSandbox,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
         self.checkpoint_store.undo_last_restore(
             sandbox,
             conversation_id,
+            undo_id,
             Some(self.lsp_manager.as_ref()),
         )
     }
@@ -6876,17 +6878,22 @@ impl HarnessPtcHookBridge {
             .map(|sandbox| sandbox.root().to_path_buf())
     }
 
-    /// The conversation turn that file changes of `session_id` belong to. Subagents have no turn of
-    /// their own: working in the parent's directory they change the parent's files, so undoing the
-    /// parent's turn has to cover them. One with its own worktree has no owner.
-    fn checkpoint_owner(&self, session_id: Option<&str>) -> Option<(String, String)> {
+    /// The conversation turn that the work of `session_id` belongs to. Subagents have no turn of
+    /// their own.
+    fn turn_owner(&self, session_id: Option<&str>) -> Option<(String, String)> {
         let session = session_id?;
         if let Some(turn) = self.active_turn_id(session_id) {
             return Some((session.to_owned(), turn));
         }
-        let owner = self.subagent_turns.lock().ok()?.get(session)?.clone();
-        (self.resolve_workspace(Some(&owner.0)) == self.resolve_workspace(session_id))
-            .then_some(owner)
+        self.subagent_turns.lock().ok()?.get(session).cloned()
+    }
+
+    /// Whether `session_id` changes the files of the turn it belongs to: a subagent that works in
+    /// the parent's directory does, so undoing the parent's turn has to cover it. One with its own
+    /// worktree does not.
+    fn shares_directory(&self, owner: &str, session_id: Option<&str>) -> bool {
+        session_id == Some(owner)
+            || self.resolve_workspace(Some(owner)) == self.resolve_workspace(session_id)
     }
 
     fn active_turn_id(&self, session_id: Option<&str>) -> Option<String> {
@@ -6931,12 +6938,14 @@ impl HarnessPtcHookBridge {
         if let Some(reason) = self.unsaved_changes_refusal(tool_name, input, session_id) {
             return Err(reason);
         }
-        let Some(owner) = self.checkpoint_owner(session_id) else {
+        let Some(owner) = self.turn_owner(session_id) else {
             return Ok(());
         };
         let (sid, tid) = &owner;
-        let staged = self
-            .resolve_workspace_sandbox(Some(sid))
+        let elsewhere = !self.shares_directory(sid, session_id);
+        let staged = (!elsewhere)
+            .then(|| self.resolve_workspace_sandbox(Some(sid)))
+            .flatten()
             .map(|sandbox| {
                 capture_checkpoints_for_tool_if_first_touch(
                     &self.checkpoint_store,
@@ -6950,7 +6959,7 @@ impl HarnessPtcHookBridge {
             .unwrap_or_default();
         let call = bridged_call(session_id, tool_name, input);
         self.checkpoint_store
-            .record_command_start(sid, tid, &call, tool_name, input);
+            .record_command_start(sid, tid, &call, tool_name, input, elsewhere);
         if let Ok(mut guard) = self.running_calls.lock() {
             guard
                 .entry(call)
@@ -8170,6 +8179,7 @@ impl Runner for HookInterceptingToolRunner {
                         task.task_id.as_str(),
                         &req.name,
                         &req.input,
+                        false,
                     );
                 }
 

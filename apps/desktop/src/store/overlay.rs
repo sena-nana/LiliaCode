@@ -19,6 +19,7 @@ pub enum ModalSurface {
     BrowserImagePreview,
     ArtifactPreview,
     CheckpointRestore,
+    ReplaceAnswers,
     SubagentWorktreeDiff,
     MergeConversation,
     NewTask,
@@ -28,7 +29,7 @@ pub enum ModalSurface {
 
 impl ModalSurface {
     /// Front-most first: `Escape` closes the first open entry.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::ProjectCommands,
         Self::CommandPalette,
         Self::WorkspaceSettings,
@@ -36,6 +37,7 @@ impl ModalSurface {
         Self::BrowserImagePreview,
         Self::ArtifactPreview,
         Self::CheckpointRestore,
+        Self::ReplaceAnswers,
         Self::SubagentWorktreeDiff,
         Self::MergeConversation,
         Self::NewTask,
@@ -57,6 +59,10 @@ impl ModalSurface {
             }
             Self::ArtifactPreview => overlays.artifact_preview_open().get_untracked(),
             Self::CheckpointRestore => overlays.checkpoint_restore_open().get_untracked(),
+            Self::ReplaceAnswers => overlays
+                .answer_replacement()
+                .get_untracked()
+                .is_some_and(|replacement| replacement.asked().is_some()),
             Self::SubagentWorktreeDiff => tools
                 .subagents()
                 .subagent_worktree_diff_open()

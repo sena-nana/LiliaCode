@@ -237,7 +237,7 @@ fn actions(
         },
         move || {
             let turn_id = undone.clone();
-            let mut button = Button::new("撤销本轮")
+            let mut button = Button::new("还原本轮")
                 .kind(ButtonKind::Subtle)
                 .size(ControlSize::Small);
             button.style = button

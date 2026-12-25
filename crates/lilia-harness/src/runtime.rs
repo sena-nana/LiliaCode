@@ -87,6 +87,7 @@ use crate::conversation_workspace::{
 };
 use crate::directory_settings::DirectorySettings;
 use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
+use crate::dropped_answers::{self, DroppedAnswers, DroppedFilesRestore};
 use crate::editor_context::EditorContext;
 use crate::engine::{
     ConversationStreamHandle, DEFAULT_MAX_WORKSPACE_READ_BYTES, DEFAULT_TURN_TIMEOUT_SECS,
@@ -170,6 +171,12 @@ pub enum HarnessError {
     Extensions(#[from] lilia_plugin_extensions::ExtensionsError),
     #[error(transparent)]
     Coding(#[from] lilia_plugin_coding::CodingError),
+    /// The answers to replace are not the ones that the user saw.
+    #[error("对话已有变化，请再试一次")]
+    AnswersChanged,
+    /// Why files are not restored, in words for the user.
+    #[error("{0}")]
+    Restore(String),
     /// Someone else was faster, or the question is gone.
     #[error("这个请求已经处理过了")]
     AlreadyAnswered,
@@ -2619,9 +2626,10 @@ impl LiliaHarnessRuntime {
     pub fn undo_last_conversation_restore(
         &self,
         conversation_id: &ConversationId,
+        undo_id: &str,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
         self.conversation_bridge()
-            .undo_last_conversation_restore(conversation_id)
+            .undo_last_conversation_restore(conversation_id, undo_id)
     }
 
     pub fn restore_conversation_checkpoint_with_options(
@@ -4018,6 +4026,47 @@ impl LiliaTurnExecutor {
             .interrupt_conversation(conversation_id)
     }
 
+    /// The answers that replacing the message `user_turn_index` drops, that is every turn from there
+    /// on, and what is left of their work.
+    pub fn dropped_answers(
+        &self,
+        conversation: &ConversationId,
+        user_turn_index: usize,
+    ) -> Result<DroppedAnswers, HarnessError> {
+        dropped_answers::find(
+            &self.conversation_bridge(),
+            self.product_store.as_ref(),
+            &self.engine,
+            conversation,
+            user_turn_index,
+        )
+    }
+
+    /// Fails when the conversation changed since `dropped` was read.
+    pub fn check_dropped_answers(
+        &self,
+        conversation: &ConversationId,
+        dropped: &DroppedAnswers,
+    ) -> Result<(), HarnessError> {
+        dropped_answers::check(
+            self.product_store.as_ref(),
+            &self.engine,
+            conversation,
+            dropped,
+        )
+    }
+
+    /// Puts the files back to what they were before the answers in `dropped`.
+    pub fn restore_dropped_answers(
+        &self,
+        conversation: &ConversationId,
+        dropped: &DroppedAnswers,
+    ) -> Result<DroppedFilesRestore, HarnessError> {
+        self.check_dropped_answers(conversation, dropped)?;
+        let bridge = self.conversation_bridge();
+        Ok(dropped_answers::restore(&bridge, conversation, dropped))
+    }
+
     pub fn prepare_regenerate_session(
         &self,
         conversation_id: &ConversationId,
@@ -4255,9 +4304,10 @@ impl LiliaTurnExecutor {
     pub fn undo_last_conversation_restore(
         &self,
         conversation_id: &ConversationId,
+        undo_id: &str,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
         self.conversation_bridge()
-            .undo_last_conversation_restore(conversation_id)
+            .undo_last_conversation_restore(conversation_id, undo_id)
     }
 
     pub fn restore_conversation_checkpoint_with_options(

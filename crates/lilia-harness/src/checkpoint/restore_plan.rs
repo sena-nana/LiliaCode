@@ -8,8 +8,8 @@ use super::entries::{
 };
 use super::{
     CheckpointFileAction, CheckpointFilePreview, EXEC_SNAPSHOT_LIMIT_REACHED,
-    MAX_CHECKPOINT_FILE_BYTES, PreTurnFileState, read_blob, render_unified_diff, resolve_blob_path,
-    unix_ms, validate_checkpoint_rel_path,
+    MAX_CHECKPOINT_FILE_BYTES, PreTurnFileState, RestoreChange, RestoreChangeKind, read_blob,
+    render_unified_diff, resolve_blob_path, unix_ms, validate_checkpoint_rel_path,
 };
 use crate::HarnessError;
 
@@ -57,6 +57,61 @@ impl RestorePlan {
                 path
             }
         })
+    }
+
+    /// What happens to each name, given what happens to the content. What is in the way of a file
+    /// that moves back is a change of its own.
+    pub(super) fn changes(
+        &self,
+        root: &Path,
+        contents: &[CheckpointFilePreview],
+    ) -> Vec<RestoreChange> {
+        let mut changes = BTreeMap::new();
+        for file in contents {
+            let kind = match file.action {
+                CheckpointFileAction::Unchanged => continue,
+                CheckpointFileAction::Remove if self.dir_removals.contains(&file.path) => {
+                    RestoreChangeKind::RemoveFolder
+                }
+                CheckpointFileAction::Remove => RestoreChangeKind::Remove,
+                CheckpointFileAction::Restore
+                    if self
+                        .existing(root, &file.path)
+                        .is_some_and(|place| !is_real_dir(&place)) =>
+                {
+                    RestoreChangeKind::PutBack
+                }
+                CheckpointFileAction::Restore => RestoreChangeKind::Recreate,
+            };
+            changes.insert(file.path.clone(), kind);
+        }
+        // Some go back by way of other names.
+        let mut origins: BTreeMap<&String, &String> = BTreeMap::new();
+        for (from, to) in &self.moves {
+            let origin = origins.remove(from).unwrap_or(from);
+            origins.insert(to, origin);
+        }
+        let mut all = Vec::new();
+        for (to, from) in origins {
+            let content = changes.remove(to);
+            if self.clear.contains(to) {
+                all.push(RestoreChange {
+                    path: to.clone(),
+                    kind: RestoreChangeKind::Remove,
+                });
+            }
+            all.push(RestoreChange {
+                path: to.clone(),
+                kind: RestoreChangeKind::MoveBack {
+                    from: from.clone(),
+                    is_edited: content == Some(RestoreChangeKind::PutBack),
+                },
+            });
+        }
+        let others = changes.into_iter();
+        all.extend(others.map(|(path, kind)| RestoreChange { path, kind }));
+        all.sort_by(|a, b| a.path.cmp(&b.path));
+        all
     }
 
     fn is_blocked(&self, path: &str) -> bool {

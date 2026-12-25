@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,13 +46,13 @@ use crate::engine::{
 };
 use crate::mode::{LiliaMode, builtin_profile_id};
 use crate::model_middleware::is_cost_refusal;
-use crate::prompt_engine::ResolvedPromptTarget;
 use crate::permission_mode::{AutomaticDecision, LiliaPermissionMode};
 use crate::plan_mode::{
     plan_mode_active_reminder, plan_mode_approved_reminder, plan_mode_exited_reminder,
     resolution_approves_plan,
 };
 use crate::project_overview::spent_usd;
+use crate::prompt_engine::ResolvedPromptTarget;
 use crate::run_state::ConversationRunState;
 use crate::subagent::{
     SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
@@ -1116,10 +1116,8 @@ impl<'a> LiliaConversationBridge<'a> {
             .subagent_manager()
             .mark_unattended(conversation_id.as_str());
         self.seed_conversation_cost(conversation_id);
-        let _limit = cost_limit_usd.map(|limit| {
-            self.engine
-                .limit_run_cost(conversation_id.as_str(), limit)
-        });
+        let _limit =
+            cost_limit_usd.map(|limit| self.engine.limit_run_cost(conversation_id.as_str(), limit));
         self.run_conversation_prompt(conversation_id, prompt)
     }
 
@@ -1379,8 +1377,8 @@ impl<'a> LiliaConversationBridge<'a> {
         )?;
 
         loop {
-            let base_prefix_injections = self
-                .base_prefix_injections_for_conversation(&session, conversation_id);
+            let base_prefix_injections =
+                self.base_prefix_injections_for_conversation(&session, conversation_id);
             let mut user_message =
                 AgentMessage::user(&effective_prompt).with_parts(effective_parts.clone());
             let mut prefix_injections = base_prefix_injections;
@@ -1450,7 +1448,8 @@ impl<'a> LiliaConversationBridge<'a> {
                             .effective_max_steps_for_profile(&profile_id)
                             .unwrap_or(DEFAULT_CODING_MAX_STEPS);
                         request.permission_mode = permission_mode;
-                        request.approval_denial_policy = ApprovalDenialPolicy::ContinueWithToolError;
+                        request.approval_denial_policy =
+                            ApprovalDenialPolicy::ContinueWithToolError;
                         request.stream = true;
                         self.apply_conversation_request_overrides(
                             conversation_id,
@@ -1545,8 +1544,11 @@ impl<'a> LiliaConversationBridge<'a> {
                     if overflow_compaction_attempts < MAX_OVERFLOW_COMPACTION_ATTEMPTS
                         && is_context_overflow_error(&err)
                     {
-                        let committed_side_effects =
-                            self.turn_committed_side_effects(&active_session_id, pre_turn_seq, &turn_id);
+                        let committed_side_effects = self.turn_committed_side_effects(
+                            &active_session_id,
+                            pre_turn_seq,
+                            &turn_id,
+                        );
                         if !committed_side_effects {
                             let _ = self.rewind_conversation_session_if_advanced(
                                 conversation_id,
@@ -1556,7 +1558,10 @@ impl<'a> LiliaConversationBridge<'a> {
                             );
                         }
                         let completed_tools = if committed_side_effects {
-                            self.collect_completed_turn_tool_actions(&active_session_id, pre_turn_seq)
+                            self.collect_completed_turn_tool_actions(
+                                &active_session_id,
+                                pre_turn_seq,
+                            )
                         } else {
                             Vec::new()
                         };
@@ -1656,9 +1661,8 @@ impl<'a> LiliaConversationBridge<'a> {
         prompt_target: &ResolvedPromptTarget,
         incoming: Option<&AgentMessage>,
     ) -> u64 {
-        let incoming_tokens = incoming.map_or(0, |msg| {
-            estimate_messages_tokens(std::slice::from_ref(msg))
-        });
+        let incoming_tokens =
+            incoming.map_or(0, |msg| estimate_messages_tokens(std::slice::from_ref(msg)));
         let profile_tools = self.engine.tools_for_profile(&session.profile_id);
         let base_prefix_injections = self.engine.profile_system_injections_for_model(
             &session.profile_id,
@@ -2760,6 +2764,7 @@ impl<'a> LiliaConversationBridge<'a> {
             baseline,
         );
         self.clear_interruption(&conversation.id);
+        self.note_dropped_turns(&conversation.id, &turns_after(&source, cut_seq));
         let _ = self
             .product_store
             .touch_conversation(&conversation.id, now_unix_ms());
@@ -2773,6 +2778,12 @@ impl<'a> LiliaConversationBridge<'a> {
             editor: None,
             user_turn_index,
         })
+    }
+
+    /// Taking an undo back does not bring these messages back; it only tells about that.
+    fn note_dropped_turns(&self, conversation_id: &ConversationId, turns: &HashSet<&str>) {
+        let checkpoints = self.engine.checkpoint_store();
+        let _ = checkpoints.mark_undos_rewound(conversation_id.as_str(), turns);
     }
 
     pub fn regenerate_last_reply(
@@ -3117,8 +3128,9 @@ impl<'a> LiliaConversationBridge<'a> {
         let target_profile_id = self.effective_profile_id_for_conversation(conversation_id);
         let provider_override = self.conversation_provider_override(conversation_id);
         let model_override = self.conversation_model_override(conversation_id);
-        let plan = budget_plan
-            .unwrap_or_else(|| self.budget_plan_for_conversation(conversation_id, &target_profile_id));
+        let plan = budget_plan.unwrap_or_else(|| {
+            self.budget_plan_for_conversation(conversation_id, &target_profile_id)
+        });
         self.seed_conversation_cost(conversation_id);
         let summary_request = format!("compaction-{}", Uuid::new_v4());
         let summarized = if options.use_model_summary && self.engine.has_registered_provider() {
@@ -3187,15 +3199,17 @@ impl<'a> LiliaConversationBridge<'a> {
         let compacted_estimated_tokens = estimate_messages_tokens(&compacted_messages);
         let compacted_message_count = compacted_messages.len();
 
-        let compacted_session = self.engine.create_compacted_session(
-            &target_profile_id,
-            source
-                .title
-                .clone()
-                .or_else(|| Some(conversation.title.clone())),
-            compacted_messages,
-            compacted_events,
-        )
+        let compacted_session = self
+            .engine
+            .create_compacted_session(
+                &target_profile_id,
+                source
+                    .title
+                    .clone()
+                    .or_else(|| Some(conversation.title.clone())),
+                compacted_messages,
+                compacted_events,
+            )
             .map_err(give_up)?;
         let _ = self
             .engine
@@ -3642,10 +3656,8 @@ impl<'a> LiliaConversationBridge<'a> {
             .product_store
             .list_bindings_for_conversation(conversation_id)?;
         let Some(binding) = bindings.first() else {
-            let mut empty = LiliaTrajectoryView::empty(format!(
-                "unbound:{}",
-                conversation_id.as_str()
-            ));
+            let mut empty =
+                LiliaTrajectoryView::empty(format!("unbound:{}", conversation_id.as_str()));
             let profile_id = self.effective_profile_id_for_conversation(conversation_id);
             let plan = self.budget_plan_for_conversation(conversation_id, &profile_id);
             empty.context_window = Some(plan.context_window);
@@ -3848,14 +3860,12 @@ impl<'a> LiliaConversationBridge<'a> {
         })?;
         let session_id = binding.agent_session.as_str().to_owned();
         let sandbox = self.engine.resolve_workspace_sandbox(Some(&session_id))?;
-        let mut restored = self
-            .engine
-            .restore_conversation_checkpoint(
-                conversation_id.as_str(),
-                &session_id,
-                turn_id,
-                &sandbox,
-            )?;
+        let mut restored = self.engine.restore_conversation_checkpoint(
+            conversation_id.as_str(),
+            &session_id,
+            turn_id,
+            &sandbox,
+        )?;
 
         // The messages tell what happened to files that are still changed.
         restored.rewind_skipped = rewind_conversation && !restored.not_undone.is_empty();
@@ -3903,16 +3913,19 @@ impl<'a> LiliaConversationBridge<'a> {
                 .product_store
                 .touch_conversation(conversation_id, now_unix_ms());
             self.engine.run_states().settle(conversation_id, state);
+            let dropped = turns_after(&source, cut_seq);
+            self.note_dropped_turns(conversation_id, &dropped);
         }
 
         Ok(restored)
     }
 
-    /// Brings back the files as they were before the last restore of a checkpoint. What has changed
-    /// since is not overwritten but named in `not_undone`. The messages stay as they are.
+    /// Brings back the files as they were before the restore `undo_id` if it is the last one. What
+    /// has changed since is not overwritten but named in `not_undone`. The messages stay as they are.
     pub fn undo_last_conversation_restore(
         &self,
         conversation_id: &ConversationId,
+        undo_id: &str,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
         self.require_mutable_conversation(conversation_id)?;
         let bindings = self
@@ -3923,7 +3936,7 @@ impl<'a> LiliaConversationBridge<'a> {
             .map(|binding| binding.agent_session.as_str());
         let sandbox = self.engine.resolve_workspace_sandbox(session_id)?;
         self.engine
-            .undo_last_conversation_restore(conversation_id.as_str(), &sandbox)
+            .undo_last_conversation_restore(conversation_id.as_str(), undo_id, &sandbox)
     }
 
     fn maybe_auto_extract_memories(
@@ -4097,9 +4110,7 @@ fn format_overflow_continuation_prompt(
             "{lead} Continue from the compacted summary and complete any remaining work {closing}"
         );
     }
-    let mut prompt = format!(
-        "{lead} Completed actions in the interrupted turn:\n"
-    );
+    let mut prompt = format!("{lead} Completed actions in the interrupted turn:\n");
     for tool in completed_tools {
         prompt.push_str(&format!("- {tool}\n"));
     }
@@ -4132,6 +4143,18 @@ fn chose_criteria_only(session: &AgentSession, request: &PermissionRequest) -> b
                 && provenance.source_id == request.action_id
                 && provenance.source_version == request.version.to_string())
     })
+}
+
+/// The turns whose message comes after `sequence`.
+fn turns_after(session: &AgentSession, sequence: Option<u64>) -> HashSet<&str> {
+    let later = session.events.iter();
+    let later = later.filter(|env| sequence.is_none_or(|sequence| env.sequence > sequence));
+    later
+        .filter_map(|env| match &env.event {
+            AgentEvent::UserMessage { turn_id, .. } => Some(turn_id.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn last_user_prompt_from_session(session: &AgentSession) -> String {

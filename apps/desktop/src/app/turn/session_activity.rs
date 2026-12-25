@@ -187,6 +187,7 @@ impl LiliaDesktopApp {
         if turn_results.get_untracked() != results {
             turn_results.set(results);
         }
+        self.show_undos(store, conversation_id);
         Self::apply_activity(store, activity);
     }
 

@@ -8,6 +8,7 @@ mod timeline;
 mod timeline_primitives;
 pub(crate) mod timeline_row;
 mod turn_result;
+mod undo_row;
 mod usage;
 mod workplace;
 
@@ -263,8 +264,11 @@ fn build_dock_workspace(store: Store<WorkbenchStore>) -> impl IntoView {
 
 fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
-    let is_empty =
-        move || conv.timeline().timeline_entries().is_empty() && !is_active_stream_visible(store);
+    let is_empty = move || {
+        conv.timeline().timeline_entries().is_empty()
+            && conv.undos().with(|undos| undos.undos.is_empty())
+            && !is_active_stream_visible(store)
+    };
     let top_stage_inner = dynamic(is_empty, move |empty| {
         if *empty {
             let v_spacer = |grow: f32| {

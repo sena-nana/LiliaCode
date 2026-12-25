@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use lilia_contracts::ConversationId;
 use lilia_plugin_coding::{DiffLine, git_ignored_paths, parse_unified_diff};
@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::answered_by::{AnsweredBy, PricedModel, by_answering_model};
 use crate::checkpoint::{
-    WorkspaceCheckpointStore, render_unified_diff, sha256_hex, write_file_atomic,
+    WorkspaceCheckpointStore, render_unified_diff, sha256_hex, unix_ms, write_file_atomic,
 };
 use crate::conversation_changes::read_current;
 use crate::engine::LiliaAgentEngine;
@@ -93,6 +93,9 @@ pub struct TestCount {
 struct TurnRecord {
     turn_id: String,
     active_ms: u64,
+    /// Older records do not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_at_unix_ms: Option<u64>,
     commands: Vec<CommandRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     summary: Option<TurnSummary>,
@@ -103,6 +106,12 @@ struct CommandRecord {
     call: String,
     /// The same for a repeated command.
     identity: String,
+    /// Empty in records made before it was kept.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    text: String,
+    /// Ran in the directory of a subagent, not in the one of the turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    elsewhere: bool,
     running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     process_id: Option<String>,
@@ -165,6 +174,7 @@ impl WorkspaceCheckpointStore {
         call: &str,
         tool_name: &str,
         input: &Value,
+        elsewhere: bool,
     ) {
         if !matches!(tool_name, "terminal.exec" | "terminal.start") {
             return;
@@ -176,6 +186,8 @@ impl WorkspaceCheckpointStore {
         let command = CommandRecord {
             call: call.to_owned(),
             identity: sha256_hex(identity.to_string().as_bytes()),
+            text: commands::full(&request),
+            elsewhere,
             running: true,
             process_id: None,
             success_is_proof: recognized.as_ref().is_some_and(|c| c.success_is_proof),
@@ -257,6 +269,34 @@ impl WorkspaceCheckpointStore {
         });
     }
 
+    /// What a turn and its subagents ran, repeated commands once. An error when that is not known.
+    pub(crate) fn commands_of_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Vec<String>, HarnessError> {
+        let path = self.turn_dir(session_id, turn_id)?.join(RECORD_FILE_NAME);
+        let commands = read_record(&path)?.map_or_else(Vec::new, |record| record.commands);
+        let mut texts: Vec<String> = Vec::new();
+        for command in commands {
+            let text = match command.check {
+                Some(check) if command.text.is_empty() => check.command,
+                _ => command.text,
+            };
+            if text.is_empty() || !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+        Ok(texts)
+    }
+
+    pub(crate) fn turn_ended_at(&self, session_id: &str, turn_id: &str) -> Option<u64> {
+        let dir = self.turn_dir(session_id, turn_id).ok()?;
+        read_record(&dir.join(RECORD_FILE_NAME))
+            .ok()??
+            .ended_at_unix_ms
+    }
+
     fn update_record(
         &self,
         session_id: &str,
@@ -270,7 +310,11 @@ impl WorkspaceCheckpointStore {
             return;
         };
         let path = dir.join(RECORD_FILE_NAME);
-        let mut record = read_record(&path).unwrap_or_else(|| TurnRecord {
+        // Starting anew would claim that nothing ran before.
+        let Ok(known) = read_record(&path) else {
+            return;
+        };
+        let mut record = known.unwrap_or_else(|| TurnRecord {
             turn_id: turn_id.to_owned(),
             ..TurnRecord::default()
         });
@@ -295,8 +339,11 @@ impl WorkspaceCheckpointStore {
         };
         let mut summaries = BTreeMap::new();
         for entry in entries {
-            if let Some(summary) =
-                read_record(&entry?.path().join(RECORD_FILE_NAME)).and_then(|record| record.summary)
+            let record = read_record(&entry?.path().join(RECORD_FILE_NAME));
+            if let Ok(Some(TurnRecord {
+                summary: Some(summary),
+                ..
+            })) = record
             {
                 summaries.insert(summary.turn_id.clone(), summary);
             }
@@ -313,13 +360,20 @@ pub(crate) fn clone_turn_record(
     allowed_turn_ids: Option<&BTreeSet<String>>,
 ) -> Result<(), HarnessError> {
     let source = source_turn_dir.join(RECORD_FILE_NAME);
-    let Some(record) = read_record(&source) else {
+    let Some(name) = source_turn_dir.file_name().filter(|_| source.is_file()) else {
         return Ok(());
     };
-    if allowed_turn_ids.is_some_and(|allowed| !allowed.contains(&record.turn_id)) {
+    let session_dir = store.session_dir(target_session_id)?;
+    let target_dir = session_dir.join(name);
+    let is_allowed = |allowed: &BTreeSet<String>| {
+        let dirs = allowed
+            .iter()
+            .map(|id| store.turn_dir(target_session_id, id));
+        dirs.flatten().any(|dir| dir == target_dir)
+    };
+    if !allowed_turn_ids.is_none_or(is_allowed) {
         return Ok(());
     }
-    let target_dir = store.turn_dir(target_session_id, &record.turn_id)?;
     let target = target_dir.join(RECORD_FILE_NAME);
     if !target.exists() {
         fs::create_dir_all(&target_dir)?;
@@ -328,8 +382,12 @@ pub(crate) fn clone_turn_record(
     Ok(())
 }
 
-fn read_record(path: &Path) -> Option<TurnRecord> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+fn read_record(path: &Path) -> Result<Option<TurnRecord>, HarnessError> {
+    match fs::read(path) {
+        Ok(record) => Ok(Some(serde_json::from_slice(&record)?)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[derive(Default)]
@@ -387,11 +445,13 @@ impl LiliaAgentEngine {
                 if waits_for_user {
                     return true;
                 }
-                if changes.files == 0 && !changes.incomplete && record.commands.is_empty() {
+                record.ended_at_unix_ms = Some(unix_ms(SystemTime::now()));
+                let mut commands = record.commands.iter().filter(|c| !c.elsewhere).peekable();
+                if changes.files == 0 && !changes.incomplete && commands.peek().is_none() {
                     return false;
                 }
                 let mut checks: Vec<(&str, TurnCheck)> = Vec::new();
-                for command in &record.commands {
+                for command in commands {
                     if let Some(check) = &command.check {
                         checks.retain(|(identity, _)| *identity != command.identity);
                         checks.push((&command.identity, check.clone()));
@@ -444,6 +504,26 @@ impl LiliaAgentEngine {
         let ignored = git_ignored_paths(&sandbox, created).unwrap_or_default();
         changed.retain(|(path, ..)| !ignored.contains(path));
 
+        // The same content under another name is one file, and no line of it changed.
+        let mut new_files: Vec<_> = changed
+            .extract_if(.., |(_, before, _)| before.is_none())
+            .collect();
+        let mut renamed = 0;
+        changed.retain(|(_, before, after)| {
+            let is_gone = after.is_none() && before.as_ref().is_some_and(|b| !b.is_empty());
+            let same = is_gone.then(|| {
+                let is_same = |new: &(String, _, _)| new.2 == *before;
+                new_files.iter().position(is_same)
+            });
+            if let Some(index) = same.flatten() {
+                new_files.swap_remove(index);
+                renamed += 1;
+                return false;
+            }
+            true
+        });
+        changed.append(&mut new_files);
+
         let (mut added, mut removed) = (0, 0);
         for (path, before, after) in &changed {
             let diff = render_unified_diff(path, before.as_deref(), after.as_deref());
@@ -460,7 +540,7 @@ impl LiliaAgentEngine {
             }
         }
         Ok(TurnChangeTotals {
-            files: changed.len(),
+            files: changed.len() + renamed,
             added_lines: added,
             removed_lines: removed,
             incomplete,

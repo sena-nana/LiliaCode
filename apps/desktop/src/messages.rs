@@ -14,7 +14,6 @@ use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
 use nana_ui_platform::WindowId;
 
-use crate::app::CheckpointPreview;
 use crate::store::{
     AwaitedMessage, ChangeView, MessageHits, MilestoneField, OverviewAnswer, ReviewComment,
     SettingsSection, TaskField, UsageAnswer, WorkbenchTab,
@@ -45,10 +44,6 @@ pub enum PendingConfirmAction {
     },
     DeleteWorkspaceFile(String),
     DeleteWorkspaceDir(String),
-    RestoreCodeCheckpoint {
-        turn_id: String,
-        file_summary: String,
-    },
     DeleteProviderProfile(String),
     DeleteMcpServer {
         name: String,
@@ -458,12 +453,27 @@ pub enum ConversationMsg {
         turn_id: String,
         rewind_conversation: bool,
     },
+    /// What the answers did that are to be replaced.
+    DroppedAnswersRead {
+        replacement: crate::store::AnswerReplacement,
+        /// `None` when the conversation changed.
+        dropped: Option<std::sync::Arc<lilia_harness::DroppedAnswers>>,
+    },
+    ReplaceAnswers {
+        restore_files: bool,
+    },
+    CancelReplaceAnswers,
+    DroppedFilesRestored {
+        replacement: crate::store::AnswerReplacement,
+        /// `None` when the conversation changed.
+        restored: Option<lilia_harness::DroppedFilesRestore>,
+    },
     CloseCheckpointRestoreDialog,
     MarkCheckpointRestoreDialogClosed,
     CodeCheckpointPreviewLoaded {
         conversation_id: String,
         turn_id: String,
-        result: Result<CheckpointPreview, String>,
+        result: Result<crate::store::CheckpointPreview, String>,
     },
     CodeCheckpointRestored {
         conversation_id: String,
@@ -471,6 +481,14 @@ pub enum ConversationMsg {
         rewind_conversation: bool,
         result: Result<CheckpointRestoreResult, String>,
     },
+    TakeBackUndo {
+        undo_id: String,
+    },
+    UndoTakenBack {
+        result: Result<CheckpointRestoreResult, String>,
+    },
+    /// In this conversation something was undone or taken back, or that is going on.
+    UndosChanged(String),
     ToggleAskUserOption {
         interaction_id: String,
         question_id: String,
@@ -655,8 +673,10 @@ impl ConversationMsg {
             | Self::TimelineRegenerate(_)
             | Self::TimelineStartEdit(_)
             | Self::RequestRestoreCodeCheckpoint(_)
+            | Self::TakeBackUndo { .. }
             | Self::SetCheckpointRewindConversation(_)
             | Self::ConfirmRestoreCodeCheckpoint { .. }
+            | Self::ReplaceAnswers { .. }
             | Self::ToggleAskUserOption { .. }
             | Self::SetAskUserFreeText { .. }
             | Self::SetPlanRevisionFeedback { .. }
@@ -697,6 +717,11 @@ impl ConversationMsg {
             | Self::MarkCheckpointRestoreDialogClosed
             | Self::CodeCheckpointPreviewLoaded { .. }
             | Self::CodeCheckpointRestored { .. }
+            | Self::UndoTakenBack { .. }
+            | Self::UndosChanged(_)
+            | Self::DroppedAnswersRead { .. }
+            | Self::CancelReplaceAnswers
+            | Self::DroppedFilesRestored { .. }
             | Self::AddDurablePermissionRule { .. }
             | Self::RemoveDurablePermissionRule(_)
             | Self::SetConversationPermissionMode(_)
@@ -1780,6 +1805,9 @@ impl DesktopMessage {
             }
             Self::Conversation(ConversationMsg::SubagentApprovalsSynced(rows)) => {
                 Some(ConversationMsg::SubagentApprovalsSynced(rows.clone()).into())
+            }
+            Self::Conversation(ConversationMsg::UndosChanged(id)) => {
+                Some(ConversationMsg::UndosChanged(id.clone()).into())
             }
             Self::Conversation(ConversationMsg::SessionActivitySynced(activity)) => {
                 Some(ConversationMsg::SessionActivitySynced(activity.clone()).into())

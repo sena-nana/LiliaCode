@@ -5,6 +5,7 @@ use lilia_plugin_terminal::TerminalExecRequest;
 use super::{CheckKind, TestCount};
 
 const MAX_COMMAND_CHARS: usize = 300;
+const MAX_KEPT_COMMAND_CHARS: usize = 4_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Separator {
@@ -27,6 +28,15 @@ pub(super) struct CheckCommand {
 
 /// The command as the user would type it, without the shell that wraps it.
 pub(super) fn display(request: &TerminalExecRequest) -> String {
+    shortened(request, MAX_COMMAND_CHARS)
+}
+
+/// [`display`] with much more of a long command.
+pub(super) fn full(request: &TerminalExecRequest) -> String {
+    shortened(request, MAX_KEPT_COMMAND_CHARS)
+}
+
+fn shortened(request: &TerminalExecRequest, max_chars: usize) -> String {
     let words = words_of(request);
     let text = shell_script(&words).unwrap_or_else(|| {
         words
@@ -42,7 +52,7 @@ pub(super) fn display(request: &TerminalExecRequest) -> String {
             .join(" ")
     });
     let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((end, _)) = line.char_indices().nth(MAX_COMMAND_CHARS) {
+    if let Some((end, _)) = line.char_indices().nth(max_chars) {
         line.truncate(end);
         line.push('…');
     }

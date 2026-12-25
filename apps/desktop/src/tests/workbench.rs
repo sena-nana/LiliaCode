@@ -7695,24 +7695,17 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
             conv.overlays().checkpoint_restore_turn_id().get_untracked(),
             "turn-42"
         );
-        let files = conv.overlays().checkpoint_restore_files().get_untracked();
-        assert_eq!(files.len(), 2, "unexpected restore files: {files:?}");
-        assert!(
-            files.iter().any(|f| f.contains("src/app.rs")),
-            "restore files missing app.rs: {files:?}"
-        );
-        assert!(
-            files.iter().any(|f| f.contains("src/extra.rs")),
-            "restore files missing extra.rs: {files:?}"
-        );
-        let diff_summary = conv
-            .overlays()
-            .checkpoint_restore_diff_summary()
-            .get_untracked();
-        assert!(
-            diff_summary.contains("src/app.rs"),
-            "diff summary missing app.rs: {diff_summary}"
-        );
+        let preview = conv.overlays().checkpoint_restore_preview().get_untracked();
+        let changes = [
+            ("src/app.rs", lilia_harness::RestoreChangeKind::PutBack),
+            ("src/extra.rs", lilia_harness::RestoreChangeKind::Remove),
+        ];
+        let changes = changes.map(|(path, kind)| lilia_harness::RestoreChange {
+            path: path.into(),
+            kind,
+        });
+        assert_eq!(preview.changes, changes);
+        assert_eq!(preview.not_restorable, [""; 0]);
     }
 
     // Confirm executes restore_conversation_checkpoint, restores disk state, shows success toast, refreshes files.
@@ -7748,14 +7741,6 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
         assert_eq!(
             session.store.shell().toast_tone().get_untracked(),
             "success"
-        );
-        assert!(
-            session
-                .store
-                .shell()
-                .toast_message()
-                .get_untracked()
-                .contains("已恢复代码快照")
         );
     }
 }
@@ -7822,10 +7807,16 @@ fn an_incomplete_restore_is_told_and_leaves_the_conversation_alone() {
         .expect("session")
         .store;
     let overlays = store.conversation().overlays();
-    assert_eq!(overlays.checkpoint_restore_kept().get_untracked(), ["one2"]);
-    let files = overlays.checkpoint_restore_files().get_untracked();
-    assert_eq!(files.len(), 1, "{files:?}");
-    assert!(files[0].contains("two2") && files[0].contains("two"));
+    let preview = overlays.checkpoint_restore_preview().get_untracked();
+    assert_eq!(preview.not_restorable, ["one2"]);
+    let moved = lilia_harness::RestoreChange {
+        path: String::from("two"),
+        kind: lilia_harness::RestoreChangeKind::MoveBack {
+            is_edited: false,
+            from: String::from("two2"),
+        },
+    };
+    assert_eq!(preview.changes, [moved]);
 
     send(
         &mut app,
@@ -9446,11 +9437,6 @@ fn wave2_approval_denial_reason_scoped_rule_and_diff_parsing() {
     );
     assert_eq!(del_cmd, None);
     assert_eq!(del_glob.as_deref(), Some("apps/desktop/tmp_dir/**"));
-
-    let diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n";
-    let hunks = crate::app::turn::parse_unified_diff_to_hunks(diff);
-    assert_eq!(hunks.len(), 1);
-    assert_eq!(hunks[0].lines.len(), 3);
 }
 
 #[test]
@@ -11589,18 +11575,7 @@ fn p1_15_automation_edit_loads_and_clears_timezone() {
 }
 
 #[test]
-fn p2_parse_unified_diff_rejects_plain_prose_bullets_and_select_conversation_exits_settings() {
-    let prose = "- first bullet item\n+ second bullet item\nnormal text\n";
-    assert!(
-        crate::app::turn::parse_unified_diff_to_hunks(prose).is_empty(),
-        "plain prose with leading -/+ must not produce fake diff hunks"
-    );
-    let valid = "@@ -1,2 +1,2 @@\n-old\n+new\n";
-    assert_eq!(
-        crate::app::turn::parse_unified_diff_to_hunks(valid).len(),
-        1
-    );
-
+fn p2_select_conversation_exits_settings() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let conversation = runtime

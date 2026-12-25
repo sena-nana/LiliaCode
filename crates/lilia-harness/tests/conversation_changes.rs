@@ -628,10 +628,20 @@ fn the_last_undo_of_a_conversation_is_taken_back_until_the_conversation_is_delet
     let is_there = |path: &str| root.join(path).exists();
     assert!(!is_there("new") && !is_there("large") && !is_there("made/HEAD"));
 
+    let undos = || fixture.runtime.undos(&conversation.id).unwrap();
+    let [undo] = &undos()[..] else {
+        panic!("one undo")
+    };
+    // old/small, old/large and what is in the new folder.
+    assert!(undo.files > 2 && undo.is_rewound);
+    assert!(undo.not_undone.is_empty() && undo.not_taken_back.is_empty());
+    assert_eq!(undo.after_turn, None);
+    assert!(fixture.runtime.has_undone_content(&conversation.id));
+
     write(root, "a.txt", "by the user\n");
     let back = fixture
         .runtime
-        .undo_last_conversation_restore(&conversation.id)
+        .undo_last_conversation_restore(&conversation.id, &undo.id)
         .unwrap();
     assert!(back.not_undone.is_empty());
     assert_eq!(std::fs::read(root.join("large")).unwrap(), large);
@@ -640,6 +650,8 @@ fn the_last_undo_of_a_conversation_is_taken_back_until_the_conversation_is_delet
     assert!(!is_there("old") && is_there("made/HEAD"));
     let user = std::fs::read_to_string(root.join("a.txt")).unwrap();
     assert_eq!(user, "by the user\n");
+    assert!(undos().is_empty());
+    assert!(!fixture.runtime.has_undone_content(&conversation.id));
 
     fixture.turn(&conversation, vec![write_call("c.txt", "new\n")]);
     let checkpoints = fixture
@@ -651,6 +663,13 @@ fn the_last_undo_of_a_conversation_is_taken_back_until_the_conversation_is_delet
         .runtime
         .restore_conversation_checkpoint(&conversation.id, last)
         .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    fixture.turn(&conversation, vec![]);
+    let [undo] = &undos()[..] else {
+        panic!("one undo")
+    };
+    assert_eq!(undo.after_turn.as_ref(), Some(last));
+    assert!(undo.files == 1 && !undo.is_rewound);
     let stores = fixture.home.path().join("checkpoints/undone.d");
     assert_eq!(std::fs::read_dir(&stores).unwrap().count(), 1);
     fixture

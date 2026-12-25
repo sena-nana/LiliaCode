@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 
+use lilia_harness::{AgentMessage, AgentRole};
+use nana_ui::runtime::view::Store;
+
 use super::*;
 use crate::app::workplace::prepare_directory;
 use crate::app::{PendingStreamDelta, STREAM_FLUSH_INTERVAL};
-use crate::store::SelectionLoad;
+use crate::store::{SelectionLoad, WorkbenchStore};
 
 impl LiliaDesktopApp {
     pub(super) fn spawn_turn_worker<F>(
@@ -222,8 +225,23 @@ impl LiliaDesktopApp {
         let subagent_approvals = Arc::clone(&self.subagent_approvals);
         let process_watches = Arc::clone(&self.process_watches);
         let dispatch_ctx = context.clone();
+        let undoing = self.undoing.clone();
+        undoing.begin_answer(&conversation_id);
         std::thread::spawn(move || {
             let _turn_keep_awake = lilia_platform::power::KeepAwakeGuard::acquire().ok();
+            if !undoing.wait_for(&conversation_id) {
+                dispatch_ctx.dispatch(
+                    ConversationMsg::TurnFinished {
+                        conversation_id,
+                        status_note: Some(String::from("已停止生成")),
+                        error: None,
+                        cancelled: true,
+                        completed_cleanly: false,
+                    }
+                    .into(),
+                );
+                return;
+            }
             let prepared = match prepare_fn(&turn_executor, &parsed_conversation) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -242,6 +260,8 @@ impl LiliaDesktopApp {
                 }
             };
             let (target_session_id, prepared_payload) = prepared;
+            // Answers that this drops do not come back with their files.
+            dispatch_ctx.dispatch(ConversationMsg::UndosChanged(conversation_id.clone()).into());
 
             let stop_flag = Arc::new(AtomicBool::new(false));
             let term_sub = turn_executor.subscribe_terminal_stream();
@@ -661,6 +681,31 @@ impl LiliaDesktopApp {
             ))));
         }
 
+        let editing_turn = store
+            .conversation()
+            .composer()
+            .editing_user_turn_index()
+            .get_untracked()
+            .filter(|_| override_prompt.is_none());
+        let edit = match editing_turn {
+            Some(turn) => {
+                let wish = ReplacementWish::ResendEdited;
+                let dropped = self.replaceable_answers(
+                    window_id,
+                    cx,
+                    context,
+                    &active_conversation,
+                    turn,
+                    wish,
+                )?;
+                let Some(dropped) = dropped else {
+                    return Ok(());
+                };
+                Some((turn, dropped))
+            }
+            None => None,
+        };
+
         if self.hold_for_parallel_work(
             window_id,
             cx,
@@ -685,21 +730,19 @@ impl LiliaDesktopApp {
             (current_project, current_conversation)
         };
 
-        let editing_turn = if override_prompt.is_some() {
+        if override_prompt.is_some() {
             store
                 .conversation()
                 .composer()
                 .editing_user_turn_index()
                 .set(None);
             self.composer.pre_edit_drafts.remove(&conversation_id);
-            None
-        } else {
-            store
-                .conversation()
-                .composer()
-                .editing_user_turn_index()
-                .get_untracked()
-        };
+        }
+        store
+            .conversation()
+            .overlays()
+            .answer_replacement()
+            .set(None);
 
         let title_seed = if trimmed_raw.is_empty() {
             attachments
@@ -709,7 +752,7 @@ impl LiliaDesktopApp {
         } else {
             trimmed_raw.clone()
         };
-        if editing_turn.is_none()
+        if edit.is_none()
             && let Ok(parsed_conversation) = ConversationId::new(&conversation_id)
         {
             let _ = self
@@ -717,9 +760,14 @@ impl LiliaDesktopApp {
                 .auto_title_conversation_if_default(&parsed_conversation, &title_seed);
         }
         let saved_for_recovery = clear_draft.then(|| SubmittedDraft {
+            latest_turn: self.latest_turn(&conversation_id),
             prompt: raw_prompt.clone(),
             attachments: attachments.clone(),
             skipped_editor_files: forget_skipped_editor_files(store, &active_conversation),
+            edited: edit.as_ref().map(|(user_turn_index, _)| EditedMessage {
+                user_turn_index: *user_turn_index,
+                draft_before: self.composer.pre_edit_drafts.remove(&conversation_id),
+            }),
         });
         if clear_draft {
             if !trimmed_raw.is_empty() {
@@ -754,7 +802,7 @@ impl LiliaDesktopApp {
         };
         let notify = context.clone();
         let sent_conversation = conversation_id.clone();
-        let spawn_result = if let Some(user_turn_index) = editing_turn {
+        let spawn_result = if let Some((user_turn_index, dropped)) = edit {
             let mut entries = store
                 .conversation()
                 .timeline()
@@ -791,6 +839,7 @@ impl LiliaDesktopApp {
                     );
                     let effective_prompt =
                         format_prompt_with_attachments(&expanded_raw, &attachments);
+                    exec.check_dropped_answers(tid, &dropped)?;
                     let mut prepared = exec.prepare_edit_session_with_parts(
                         tid,
                         user_turn_index,
@@ -829,9 +878,7 @@ impl LiliaDesktopApp {
         };
         if spawn_result.is_err() {
             if let Some(draft) = saved_for_recovery {
-                self.set_active_draft_prompt(window_id, cx, draft.prompt);
-                self.set_active_draft_attachments(window_id, cx, draft.attachments);
-                skip_editor_files(store, &sent_conversation, draft.skipped_editor_files);
+                self.put_back_submitted_draft(window_id, cx, store, &sent_conversation, draft);
                 let _ = cx.flush_reactive();
             }
         } else {
@@ -904,6 +951,14 @@ impl LiliaDesktopApp {
         let Some(target_turn) = target_entry.user_turn_index else {
             return Ok(());
         };
+        let wish = ReplacementWish::Regenerate {
+            row_id: row_id.to_owned(),
+        };
+        let Some(dropped) =
+            self.replaceable_answers(window_id, cx, context, &conversation_id, target_turn, wish)?
+        else {
+            return Ok(());
+        };
         self.spawn_turn_worker_with_prepare(
             window_id,
             cx,
@@ -911,6 +966,7 @@ impl LiliaDesktopApp {
             conversation_id,
             "正在重新生成...",
             move |exec, tid| {
+                exec.check_dropped_answers(tid, &dropped)?;
                 let prepared = exec.prepare_regenerate_session(tid, Some(target_turn))?;
                 Ok((prepared.session_id.clone(), prepared))
             },
@@ -1074,6 +1130,39 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
+    fn put_back_submitted_draft(
+        &mut self,
+        window_id: WindowId,
+        cx: &AppContext,
+        store: Store<WorkbenchStore>,
+        conversation_id: &str,
+        draft: SubmittedDraft,
+    ) {
+        // A message that is gone cannot be replaced; the draft then takes its place at the end.
+        if let Some(edited) = draft.edited
+            && edited.user_turn_index < self.user_messages(conversation_id)
+        {
+            let editing = store.conversation().composer().editing_user_turn_index();
+            editing.set(Some(edited.user_turn_index));
+            if let Some(before) = edited.draft_before {
+                let drafts = &mut self.composer.pre_edit_drafts;
+                drafts.insert(conversation_id.to_owned(), before);
+            }
+        }
+        self.set_active_draft_prompt(window_id, cx, draft.prompt);
+        self.set_active_draft_attachments(window_id, cx, draft.attachments);
+        skip_editor_files(store, conversation_id, draft.skipped_editor_files);
+    }
+
+    fn user_messages(&self, conversation_id: &str) -> usize {
+        let Ok(conversation) = ConversationId::new(conversation_id) else {
+            return 0;
+        };
+        let messages = self.harness_read().conversation_messages(&conversation);
+        let of_user = |message: &&AgentMessage| message.role == AgentRole::User;
+        messages.map_or(0, |messages| messages.iter().filter(of_user).count())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn handle_turn_finished(
         &mut self,
@@ -1112,28 +1201,25 @@ impl LiliaDesktopApp {
             self.put_back_queued_prompt(window_id, conversation_id, item);
         }
         let submitted = self.composer.submitted_drafts.remove(conversation_id);
-        if error.is_some()
-            && !had_streamed_reply
-            && let Some(SubmittedDraft {
-                prompt,
-                attachments,
-                skipped_editor_files,
-            }) = submitted
+        if let Some(draft) = submitted
+            && ((error.is_some() && !had_streamed_reply)
+                || (cancelled && self.latest_turn(conversation_id) == draft.latest_turn))
         {
             let composer = store.conversation().composer();
             if is_background_conversation {
                 if !self.persistence.has_conversation_draft(conversation_id) {
-                    self.persistence
-                        .set_conversation_draft(conversation_id, prompt, attachments);
+                    self.persistence.set_conversation_draft(
+                        conversation_id,
+                        draft.prompt,
+                        draft.attachments,
+                    );
                     self.persist_drafts_sync();
-                    skip_editor_files(store, conversation_id, skipped_editor_files);
+                    skip_editor_files(store, conversation_id, draft.skipped_editor_files);
                 }
             } else if composer.draft_prompt().get_untracked().trim().is_empty()
                 && composer.composer_attachments().get_untracked().is_empty()
             {
-                self.set_active_draft_prompt(window_id, cx, prompt);
-                self.set_active_draft_attachments(window_id, cx, attachments);
-                skip_editor_files(store, conversation_id, skipped_editor_files);
+                self.put_back_submitted_draft(window_id, cx, store, conversation_id, draft);
             }
         }
 

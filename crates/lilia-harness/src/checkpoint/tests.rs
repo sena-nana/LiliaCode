@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::entries::{Transfer, faults, files_in, fingerprint_at, overlap};
@@ -179,7 +179,12 @@ fn terminal_exec_delta_restore_and_redo_work() {
 
     // Redo brings back v2 on edit.txt and recreates created.txt!
     let redone = store
-        .undo_last_restore(&sandbox, "sess-exec", None)
+        .undo_last_restore(
+            &sandbox,
+            "sess-exec",
+            &store.undos("sess-exec", None)[0].id,
+            None,
+        )
         .expect("redo");
     assert!(redone.restored_files.contains(&"edit.txt".to_owned()));
     assert!(redone.restored_files.contains(&"created.txt".to_owned()));
@@ -527,9 +532,18 @@ impl Changes {
 
     fn take_back(&self) -> Vec<String> {
         self.store
-            .undo_last_restore(&self.sandbox, "s", None)
+            .undo_last_restore(&self.sandbox, "s", &self.last_undo(), None)
             .expect("take back")
             .not_undone
+    }
+
+    fn undos(&self) -> Vec<StoredUndo> {
+        self.store.undos("s", Some(self.sandbox.root()))
+    }
+
+    /// Empty if there is none that can be taken back.
+    fn last_undo(&self) -> String {
+        self.undos().pop().map_or(String::new(), |undo| undo.id)
     }
 
     fn files(&self) -> BTreeMap<String, String> {
@@ -633,6 +647,7 @@ fn a_rename_that_cannot_be_undone_leaves_both_places_alone() {
         .expect("undo");
     assert_eq!(restored.not_undone, ["x"]);
     assert_eq!(changes.files(), expected);
+    assert!(changes.undos().is_empty());
 }
 
 #[test]
@@ -652,7 +667,15 @@ fn taking_an_undo_back_keeps_what_changed_since() {
     changes.put("created", "by the user");
     let mut expected = changes.files();
     expected.insert("also edited".into(), sha256_hex(b"new"));
+    let undo = || changes.undos().pop();
+    let before = undo().expect("an undo");
+    // The folder counts once, what was edited in it as well.
+    assert_eq!(before.files, 5);
+    assert!(before.not_taken_back.is_empty());
     assert_eq!(changes.take_back(), ["a", "created", "edited"]);
+    let after = undo().expect("the rest of it");
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.not_taken_back, ["a", "created", "edited"]);
     assert_eq!(changes.files(), expected);
 
     // Once the places are free, the rest comes back as well.
@@ -661,6 +684,7 @@ fn taking_an_undo_back_keeps_what_changed_since() {
         fs::remove_file(changes.root().join(path)).expect("remove");
     }
     assert!(changes.take_back().is_empty());
+    assert_eq!(undo(), None);
     let new = sha256_hex(b"new");
     assert!(changes.files().values().all(|content| *content == new));
     assert_eq!(changes.names(), ["also edited", "b/x", "created", "edited"]);
@@ -677,16 +701,24 @@ fn undos_are_taken_back_one_after_the_other_until_the_conversation_ends() {
     assert!(changes.undo("2").is_empty());
     assert!(changes.undo("1").is_empty());
     assert!(changes.names().is_empty());
+    let undos = changes.undos();
+    assert_eq!(undos.len(), 2);
     assert!(changes.take_back().is_empty());
+    assert_eq!(changes.undos(), undos[..1]);
     assert_eq!(changes.names(), ["a"]);
     assert!(changes.take_back().is_empty());
     assert_eq!(changes.files(), after);
-    let nothing = changes.store.undo_last_restore(&changes.sandbox, "s", None);
+    let nothing =
+        changes
+            .store
+            .undo_last_restore(&changes.sandbox, "s", &changes.last_undo(), None);
     assert!(nothing.is_err());
 
     assert!(changes.undo("1").is_empty());
     changes.store.discard_undos("s").expect("discard");
-    let gone = changes.store.undo_last_restore(&changes.sandbox, "s", None);
+    let gone = changes
+        .store
+        .undo_last_restore(&changes.sandbox, "s", &changes.last_undo(), None);
     assert!(gone.is_err());
     assert!(!changes.store.undo_dir("s").expect("dir").exists());
 }
@@ -905,6 +937,16 @@ fn an_undo_that_is_killed_twice_names_nothing_that_is_back() {
 }
 
 #[test]
+fn only_words_for_the_user_tell_why_files_are_not_restored() {
+    let words = |err: HarnessError| reason_in_words(&err);
+    assert!(words(std::io::Error::from(ErrorKind::StorageFull).into()).is_some());
+    assert_eq!(words(std::io::Error::other("os error").into()), None);
+    assert_eq!(words(HarnessError::Runtime("lock".into())), None);
+    let known = HarnessError::Restore("还原记录已有变化".into());
+    assert_eq!(words(known), Some("还原记录已有变化".into()));
+}
+
+#[test]
 fn an_undo_on_a_full_disk_loses_nothing() {
     for free in (0..).step_by(40) {
         let (changes, before) = varied_changes();
@@ -927,6 +969,7 @@ fn an_undo_on_a_full_disk_loses_nothing() {
         }
         if result.is_ok_and(|result| result.not_undone.is_empty()) {
             assert!(free > 400);
+            assert_eq!(changes.undos().len(), 1, "{free}");
             assert!(changes.undo("1").is_empty());
             assert_eq!(changes.files(), before);
             assert!(changes.take_back().is_empty());
@@ -1022,6 +1065,155 @@ fn a_second_undo_that_cannot_do_anything_leaves_the_first_one_alone() {
 }
 
 #[test]
+fn only_the_undo_that_was_asked_for_is_taken_back() {
+    let make = || {
+        let changes = Changes::new();
+        for path in ["a", "c", "d"] {
+            changes.write("1", path, "new");
+        }
+        changes.write("2", "b", "new");
+        changes
+    };
+    let take_back = |changes: &Changes, id: &str| {
+        changes
+            .store
+            .undo_last_restore(&changes.sandbox, "s", id, None)
+    };
+    let changes = make();
+    let after = changes.files();
+    assert!(changes.undo("2").is_empty());
+    let second = changes.last_undo();
+    assert!(changes.undo("1").is_empty());
+    let undone = changes.files();
+    assert!(take_back(&changes, &second).is_err());
+    assert_eq!(changes.files(), undone);
+
+    // The last one was interrupted: the row of the one before is the only one.
+    let is_unfinished = |changes: &Changes| changes.undos().len() == 1;
+    for is_blocked in [false, true] {
+        let changes = make();
+        assert!(changes.undo("2").is_empty());
+        let second = changes.last_undo();
+        assert!(is_killed(3, || drop(changes.undo("1"))));
+        assert!(is_unfinished(&changes));
+        assert_ne!(changes.files(), after);
+        // Killing it left the lock of the store unusable.
+        let store = WorkspaceCheckpointStore::from_lilia_home(changes.home.path());
+        let changes = Changes { store, ..changes };
+        if is_blocked {
+            // Somebody has put something where the interrupted one took a file away.
+            let gone = after
+                .keys()
+                .find(|path| !changes.files().contains_key(*path));
+            let gone = gone.expect("a file that was taken away").clone();
+            changes.put(&gone, "by the user");
+            assert!(take_back(&changes, &second).is_err());
+            assert_eq!(changes.files().get("b"), None);
+            continue;
+        }
+        assert!(
+            take_back(&changes, &second)
+                .expect("take back")
+                .not_undone
+                .is_empty()
+        );
+        assert_eq!(changes.files(), after);
+    }
+}
+
+#[test]
+fn an_undo_of_an_older_version_has_the_time_of_its_log() {
+    let changes = Changes::new();
+    changes.write("1", "a", "new");
+    assert!(changes.undo("1").is_empty());
+    let log = changes
+        .store
+        .undo_dir("s")
+        .expect("dir")
+        .join("1/steps.jsonl");
+    let text = fs::read_to_string(&log).expect("log");
+    let (header, steps) = text.split_once('\n').expect("a header");
+    let mut header: serde_json::Value = serde_json::from_str(header).expect("json");
+    let undo = header["Undo"].as_object_mut().expect("a header");
+    assert!(undo.remove("at_unix_ms").is_some());
+    fs::write(&log, format!("{header}\n{steps}")).expect("write");
+    let at = SystemTime::UNIX_EPOCH + Duration::from_millis(1_700_000_000_000);
+    let file = fs::File::options().write(true).open(&log).expect("open");
+    file.set_modified(at).expect("time");
+    assert_eq!(changes.undos()[0].at_unix_ms, 1_700_000_000_000);
+
+    // Taking back a part of it writes to the log.
+    let now = SystemTime::now() + Duration::from_secs(60);
+    file.set_modified(now).expect("time");
+    let begun = changes.undos()[0].at_unix_ms;
+    assert!(begun < unix_ms(now) - 1_000);
+    file.set_modified(now + Duration::from_secs(60))
+        .expect("time");
+    assert_eq!(changes.undos()[0].at_unix_ms, begun);
+}
+
+#[test]
+fn an_undo_may_have_to_wait_for_a_newer_one_in_another_folder() {
+    let mut changes = Changes::new();
+    let undo = |changes: &Changes, dir: &str, turn: &str| {
+        fs::create_dir(changes.root().join(dir)).expect("dir");
+        let sandbox = WorkspaceSandbox::new(changes.root().join(dir)).expect("sandbox");
+        let recorded = changes
+            .store
+            .record_pre_turn_file(&sandbox, "s", turn, "new");
+        recorded.expect("record");
+        fs::write(sandbox.root().join("new"), turn).expect("write");
+        let undo = || changes.store.restore_checkpoint(&sandbox, "s", turn, None);
+        if turn == "1" {
+            undo().expect("undo");
+        } else {
+            assert!(is_killed(2, || drop(undo())));
+        }
+        sandbox
+    };
+    let here = undo(&changes, "here", "1");
+    let elsewhere = undo(&changes, "elsewhere", "2");
+    let elsewhere = Some(elsewhere.root().to_path_buf());
+    // Killing it left the lock of the store unusable.
+    changes.store = WorkspaceCheckpointStore::from_lilia_home(changes.home.path());
+    changes.sandbox = here;
+    let undos = changes.undos();
+    assert_eq!(undos.len(), 1);
+    assert_eq!(undos[0].other_folder, None);
+    assert_eq!(undos[0].newer_in_other_folder, elsewhere);
+}
+
+#[test]
+fn a_preview_tells_where_a_moved_file_is_and_what_is_in_its_old_place() {
+    let changes = Changes::new();
+    changes.put("plan", "old");
+    changes.rename("1", "plan", "roadmap");
+    changes.write("2", "roadmap", "edited");
+    changes.write("2", "plan", "another one");
+    let preview = changes
+        .store
+        .preview_checkpoint_restore(&changes.sandbox, "s", "s", "1")
+        .expect("preview");
+    let from = String::from("roadmap");
+    let is_edited = true;
+    let kinds: Vec<_> = preview
+        .changes
+        .into_iter()
+        .map(|change| (change.path, change.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("plan".into(), RestoreChangeKind::Remove),
+            (
+                "plan".into(),
+                RestoreChangeKind::MoveBack { from, is_edited }
+            )
+        ]
+    );
+}
+
+#[test]
 fn an_undo_follows_a_moved_project_folder_but_not_the_conversation() {
     let mut changes = Changes::new();
     fs::create_dir(changes.root().join("project")).expect("dir");
@@ -1041,14 +1233,24 @@ fn an_undo_follows_a_moved_project_folder_but_not_the_conversation() {
             .store
             .restore_checkpoint(&changes.sandbox, "s", turn, None)
     };
-    let take_back =
-        |changes: &Changes| changes.store.undo_last_restore(&changes.sandbox, "s", None);
+    let take_back = |changes: &Changes| {
+        changes
+            .store
+            .undo_last_restore(&changes.sandbox, "s", &changes.last_undo(), None)
+    };
     assert!(undo(&changes, "2").is_ok());
 
     // Another project has files of the same names.
     changes.put("other/1", "of the other project");
     let theirs = files_with_content(&changes.root().join("other"));
+    let other_folder = |changes: &Changes| changes.undos()[0].other_folder.clone();
+    assert_eq!(other_folder(&changes), None);
     changes.sandbox = open(&changes, "other");
+    assert_eq!(
+        other_folder(&changes),
+        Some(changes.root().join("project")),
+        "it cannot be taken back here"
+    );
     assert!(undo(&changes, "1").is_err());
     assert!(
         changes
@@ -1061,6 +1263,7 @@ fn an_undo_follows_a_moved_project_folder_but_not_the_conversation() {
 
     fs::rename(changes.root().join("project"), changes.root().join("moved")).expect("move");
     changes.sandbox = open(&changes, "moved");
+    assert_eq!(other_folder(&changes), None);
     assert!(undo(&changes, "1").expect("undo").not_undone.is_empty());
     assert!(
         take_back(&changes)
@@ -1120,8 +1323,11 @@ fn an_unfinished_undo_does_not_touch_another_project() {
             assert_eq!(files_with_content(&changes.root().join("away")), after);
             continue;
         }
-        let take_back =
-            |changes: &Changes| changes.store.undo_last_restore(&changes.sandbox, "s", None);
+        let take_back = |changes: &Changes| {
+            changes
+                .store
+                .undo_last_restore(&changes.sandbox, "s", &changes.last_undo(), None)
+        };
         let place = "请把它放回原来的位置";
         assert!(undo(&changes).unwrap_err().to_string().contains(place));
         assert!(take_back(&changes).unwrap_err().to_string().contains(place));

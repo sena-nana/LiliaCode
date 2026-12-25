@@ -1,7 +1,9 @@
 mod checkpoints_and_media;
 mod interactions;
+mod replacement;
 pub(in crate::app) mod session_activity;
 mod streaming;
+mod undos;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,7 +21,7 @@ use lilia_harness::{
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::view::StorePath;
-use nana_ui::runtime::{AppContext, DiffHunk, DiffLine, Entity, NativeMarkdown, OverlayHost};
+use nana_ui::runtime::{AppContext, Entity, NativeMarkdown, OverlayHost};
 use nana_ui_platform::WindowId;
 
 use crate::composer::{
@@ -33,11 +35,11 @@ use crate::store::{
     AskUserCardRow, AskUserOptionRow, AskUserQuestionRow, ComposerStoreStoreFields,
     ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, FilesStoreStoreFields,
     GitStoreStoreFields, InteractionsStoreStoreFields, LiveConversationStreamState,
-    LiveStreamStoreStoreFields, PlanReviewCardRow, PlanStepRow, SettingsStoreStoreFields,
-    ShellStoreStoreFields, TerminalStoreStoreFields, TimelineStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab, WorkplaceStoreStoreFields,
-    has_blocking_interaction_untracked, lilia_permission_mode_key, parse_lilia_permission_mode,
-    permission_mode_label_zh,
+    LiveStreamStoreStoreFields, PlanReviewCardRow, PlanStepRow, ReplacementWish,
+    SettingsStoreStoreFields, ShellStoreStoreFields, TerminalStoreStoreFields,
+    TimelineStoreStoreFields, ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab,
+    WorkplaceStoreStoreFields, has_blocking_interaction_untracked, lilia_permission_mode_key,
+    parse_lilia_permission_mode, permission_mode_label_zh,
 };
 use crate::timeline::{StepKind, TimelineRole};
 
@@ -45,20 +47,19 @@ use self::streaming::attached_files;
 use super::coding::{forget_skipped_editor_files, skip_editor_files};
 use super::file_dialog::FileDialogPurpose;
 use super::workplace::prepare_directory;
-use super::{ApprovalResolution, DesktopError, LiliaDesktopApp, SubmittedDraft};
+use super::{ApprovalResolution, DesktopError, EditedMessage, LiliaDesktopApp, SubmittedDraft};
 
-pub use checkpoints_and_media::CheckpointPreview;
 #[cfg(test)]
 pub(crate) use checkpoints_and_media::{
     build_markdown_export_from_entries, write_artifact_preview_file,
 };
 pub(crate) use checkpoints_and_media::{
-    decode_image_rgba8_bytes, parse_unified_diff_to_hunks, refresh_search_matches,
-    search_matches_for_entries,
+    decode_image_rgba8_bytes, refresh_search_matches, search_matches_for_entries,
 };
 #[cfg(test)]
 pub(crate) use interactions::build_ask_user_answers;
 pub(crate) use interactions::{extract_approval_rule_scope, interaction_rows_from_requests};
+pub(crate) use undos::UndoingConversations;
 
 impl LiliaDesktopApp {
     pub(in crate::app) fn handle_conversation_message(
@@ -259,6 +260,18 @@ impl LiliaDesktopApp {
                 &turn_id,
                 rewind_conversation,
             ),
+            ConversationMsg::DroppedAnswersRead {
+                replacement,
+                dropped,
+            } => self.handle_dropped_answers(window_id, cx, context, &replacement, dropped),
+            ConversationMsg::ReplaceAnswers { restore_files } => {
+                self.replace_answers(window_id, cx, context, restore_files)
+            }
+            ConversationMsg::CancelReplaceAnswers => self.cancel_replacement(window_id, cx),
+            ConversationMsg::DroppedFilesRestored {
+                replacement,
+                restored,
+            } => self.handle_dropped_files_restored(window_id, cx, context, &replacement, restored),
             ConversationMsg::CloseCheckpointRestoreDialog => {
                 self.close_checkpoint_restore_dialog(window_id, cx)
             }
@@ -290,6 +303,15 @@ impl LiliaDesktopApp {
                 rewind_conversation,
                 result,
             ),
+            ConversationMsg::TakeBackUndo { undo_id } => {
+                self.take_back_undo(window_id, cx, context, &undo_id)
+            }
+            ConversationMsg::UndoTakenBack { result } => {
+                self.handle_undo_taken_back(window_id, cx, context, result)
+            }
+            ConversationMsg::UndosChanged(conversation_id) => {
+                self.sync_undos(window_id, cx, &conversation_id)
+            }
             ConversationMsg::ToggleAskUserOption {
                 interaction_id,
                 question_id,
@@ -1746,6 +1768,11 @@ impl LiliaDesktopApp {
             .composer()
             .editing_user_turn_index()
             .set(None);
+        store
+            .conversation()
+            .overlays()
+            .answer_replacement()
+            .set(None);
         let (restored_draft, restored_attachments) = self
             .composer
             .pre_edit_drafts
@@ -1792,6 +1819,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         if let Ok(parsed) = ConversationId::new(conversation_id) {
+            self.undoing.stop(conversation_id);
             let _ = self.harness_read().interrupt_conversation(&parsed);
         }
         let mut streams = store.conversation().live().live_streams().get_untracked();
@@ -1983,6 +2011,14 @@ impl LiliaDesktopApp {
         };
 
         if let Some(ctx) = context {
+            let wish = ReplacementWish::Retry {
+                row_id: row_id.to_owned(),
+            };
+            let Some(dropped) =
+                self.replaceable_answers(window_id, cx, ctx, &conversation_id, target_turn, wish)?
+            else {
+                return Ok(());
+            };
             self.spawn_turn_worker_with_prepare(
                 window_id,
                 cx,
@@ -1990,6 +2026,7 @@ impl LiliaDesktopApp {
                 conversation_id,
                 "正在重试本轮...",
                 move |exec, tid| {
+                    exec.check_dropped_answers(tid, &dropped)?;
                     let prepared = exec.prepare_regenerate_session(tid, Some(target_turn))?;
                     Ok((prepared.session_id.clone(), prepared))
                 },

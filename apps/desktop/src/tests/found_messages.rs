@@ -400,11 +400,15 @@ impl Running {
         hits.with(|hits| (**hits).clone())
     }
 
-    fn is_mounted(&self, window: WindowId, target: &str) -> bool {
+    pub(super) fn is_mounted(&self, window: WindowId, target: &str) -> bool {
         self.node(window, target).is_some()
     }
 
-    fn node(&self, window: WindowId, target: &str) -> Option<nana_ui::runtime::StableNodeId> {
+    pub(super) fn node(
+        &self,
+        window: WindowId,
+        target: &str,
+    ) -> Option<nana_ui::runtime::StableNodeId> {
         let app = &self.host.program().state.inner;
         let targets = &app.window_session(window).unwrap().targets;
         let node = self.host.with_document(window, |document| {

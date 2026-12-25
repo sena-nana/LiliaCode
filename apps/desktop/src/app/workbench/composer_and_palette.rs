@@ -1638,6 +1638,7 @@ impl LiliaDesktopApp {
             ModalSurface::CheckpointRestore => {
                 self.close_checkpoint_restore_dialog(window_id, cx)?;
             }
+            ModalSurface::ReplaceAnswers => self.cancel_replacement(window_id, cx)?,
             ModalSurface::SubagentWorktreeDiff => {
                 if let Some(session) = self.windows.get(&window_id) {
                     session

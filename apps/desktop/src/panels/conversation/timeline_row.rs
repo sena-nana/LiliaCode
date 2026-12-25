@@ -35,6 +35,7 @@ use super::timeline_primitives::{
     timeline_body_column, title_weight_for_role,
 };
 use super::turn_result::build_turn_result;
+use super::undo_row::build_undo_rows;
 
 /// Widest a user bubble grows before it wraps.
 pub(crate) const BUBBLE_MAX_WIDTH: f32 = 620.0;
@@ -148,6 +149,7 @@ where
     let ring_row_id = row.id().get_untracked();
     let result_row_id = ring_row_id.clone();
     let fork_row_id = ring_row_id.clone();
+    let undo_rows = wb.map(|wb| build_undo_rows(wb, Some(ring_row_id.clone())));
     let fork_divider = wb.map(|wb| {
         when(
             move || fork_end.with(|end| end.as_ref() == Some(&fork_row_id)),
@@ -181,7 +183,12 @@ where
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
-    .children((entry, build_turn_result(wb, result_row_id), fork_divider))
+    .children((
+        entry,
+        build_turn_result(wb, result_row_id),
+        undo_rows,
+        fork_divider,
+    ))
 }
 
 fn timeline_markdown_style(role: TimelineRole) -> NodeStyle {
@@ -632,9 +639,8 @@ where
     let fork_target = target_ids::timeline_fork_target_id(&fork_id);
 
     let wb = use_context::<Store<WorkbenchStore>>();
-    let can_mutate = move || {
-        wb.is_none_or(|w| active_conversation_capabilities(w).can_mutate_timeline)
-    };
+    let can_mutate =
+        move || wb.is_none_or(|w| active_conversation_capabilities(w).can_mutate_timeline);
 
     let can_edit = move || can_mutate() && row.get().can_edit();
     let can_restore_checkpoint = move || can_mutate() && row.get().can_restore_checkpoint();
@@ -706,7 +712,7 @@ where
     );
     let restore_checkpoint = bind_target(
         widget(
-            Button::new("恢复代码")
+            Button::new("还原")
                 .kind(ButtonKind::Text)
                 .size(ControlSize::Small)
                 .icon(tabler::HISTORY),

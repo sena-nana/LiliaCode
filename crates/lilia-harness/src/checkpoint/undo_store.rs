@@ -8,6 +8,8 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +59,14 @@ impl UndoStep {
             Self::Moved { from, .. } => from,
         }
     }
+
+    /// Where that is until it is taken back.
+    fn place_now(&self) -> &String {
+        match self {
+            Self::Moved { to, .. } => to,
+            step => step.path(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -68,6 +78,8 @@ pub(super) struct UndoHeader {
     turns: HashSet<String>,
     /// Part of all temporary names in the workspace.
     pub(super) tag: String,
+    #[serde(default)]
+    at_unix_ms: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,6 +89,8 @@ enum Line {
     /// These steps are not in effect: they failed, or were taken back.
     Cancelled(Vec<usize>),
     TakingBack,
+    /// The messages of the turns were dropped as well.
+    Rewound,
     /// Nothing is going on any more. After an undo, with the names of what could not be undone.
     End(Option<Vec<String>>),
 }
@@ -93,6 +107,7 @@ struct UndoLog {
     has_unreadable_lines: bool,
     is_finished: bool,
     not_undone: Option<Vec<String>>,
+    is_rewound: bool,
     /// Nothing can be added any more.
     is_broken: bool,
 }
@@ -115,8 +130,57 @@ impl UndoLog {
             has_unreadable_lines: false,
             is_finished: false,
             not_undone: None,
+            is_rewound: false,
             is_broken: false,
         }
+    }
+
+    /// Reads the log of the undo in `dir`. `None` if `bytes` do not tell which undo it is.
+    fn read(dir: &Path, file: File, bytes: &[u8]) -> Option<(UndoHeader, Self)> {
+        let len = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |end| end + 1);
+        let mut lines = bytes[..len]
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(|line| serde_json::from_slice::<Line>(line).ok());
+        let Some(Some(Line::Undo(mut header))) = lines.next() else {
+            return None;
+        };
+        if header.at_unix_ms == 0 {
+            // Older versions did not note it. The log grows when something is taken back.
+            let meta = file.metadata().ok()?;
+            let written = meta.modified().ok()?;
+            let begun = meta.created().map_or(written, |at| at.min(written));
+            header.at_unix_ms = super::unix_ms(begun);
+        }
+        let mut log = Self::new(file);
+        log.len = len as u64;
+        let mut was_taking_back = false;
+        for line in lines {
+            match line {
+                Some(Line::Step(at, step)) => {
+                    log.next = log.next.max(at + 1);
+                    log.steps.insert(at, step);
+                }
+                Some(Line::Cancelled(steps)) => log.cancelled.extend(steps),
+                Some(Line::TakingBack) => {
+                    log.is_finished = false;
+                    was_taking_back = true;
+                }
+                Some(Line::Rewound) => log.is_rewound = true,
+                Some(Line::End(not_undone)) => {
+                    log.is_finished = true;
+                    log.not_undone = not_undone;
+                }
+                Some(Line::Undo(_)) | None => log.has_unreadable_lines = true,
+            }
+        }
+        if !log.is_finished && !was_taking_back && exists(&dir.join(COMPLETE_FILE_NAME)) {
+            log.is_finished = true;
+            log.not_undone = Some(Vec::new());
+        }
+        Some((header, log))
     }
 
     /// Returns once `lines` are on the disk.
@@ -187,6 +251,159 @@ pub(super) struct Undone {
     pub(super) moves: HashMap<(String, String), usize>,
 }
 
+/// An undo that can be taken back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredUndo {
+    pub id: String,
+    pub at_unix_ms: u64,
+    /// The last turn before it that is still in the conversation.
+    pub after_turn: Option<String>,
+    /// How many files it brought back or put away.
+    pub files: usize,
+    /// What could not be undone.
+    pub not_undone: Vec<String>,
+    /// The messages of the turns are gone too.
+    pub is_rewound: bool,
+    /// What stayed undone when it was taken back.
+    pub not_taken_back: Vec<String>,
+    /// The folder that has to be the project folder again before it can be taken back.
+    pub other_folder: Option<PathBuf>,
+    /// The same for a newer undo, which was interrupted and has to be brought to an end first.
+    pub newer_in_other_folder: Option<PathBuf>,
+}
+
+/// What the log of an undo says as long as it stays the same.
+#[derive(Clone)]
+struct ReadUndo {
+    root: Root,
+    is_finished: bool,
+    /// `None` unless something can be taken back.
+    undo: Option<StoredUndo>,
+}
+
+/// The size of the log, its time, and whether there is a mark beside it.
+type LogState = (u64, SystemTime, bool);
+
+/// Keeps what was read, because a log can be long.
+#[derive(Default)]
+pub(super) struct ReadUndos(Mutex<HashMap<PathBuf, (LogState, Option<ReadUndo>)>>);
+
+impl ReadUndos {
+    fn read(&self, dir: &Path) -> Option<ReadUndo> {
+        let meta = fs::metadata(dir.join(STEPS_FILE_NAME)).ok()?;
+        let has_mark = exists(&dir.join(COMPLETE_FILE_NAME));
+        let state = (meta.len(), meta.modified().ok()?, has_mark);
+        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((read_at, undo)) = known.get(dir)
+            && *read_at == state
+        {
+            return undo.clone();
+        }
+        let undo = ReadUndo::read(dir);
+        known.insert(dir.to_path_buf(), (state, undo.clone()));
+        undo
+    }
+
+    /// The undos in `dir` that can be taken back, the last one at the end. `root` is where the
+    /// project is now. Another undo may be going on meanwhile.
+    pub(super) fn all(&self, dir: &Path, root: Option<&Path>) -> Vec<StoredUndo> {
+        let dirs = undos_in(dir);
+        let mut undos = Vec::new();
+        let mut waits_for = None;
+        for undo in &dirs {
+            let Some(read) = self.read(undo) else {
+                continue;
+            };
+            let other_folder =
+                (!root.is_some_and(|root| read.root.is(root))).then_some(read.root.path);
+            if let Some(undo) = read.undo {
+                undos.push(StoredUndo {
+                    other_folder,
+                    ..undo
+                });
+                waits_for = None;
+            } else if !read.is_finished {
+                waits_for = other_folder;
+            }
+        }
+        if let Some(last) = undos.last_mut() {
+            last.newer_in_other_folder = waits_for;
+        }
+        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        known.retain(|undo, _| !undo.starts_with(dir) || dirs.contains(undo));
+        undos
+    }
+}
+
+impl ReadUndo {
+    fn read(dir: &Path) -> Option<Self> {
+        let mut file = File::open(dir.join(STEPS_FILE_NAME)).ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        let (header, log) = UndoLog::read(dir, file, &bytes)?;
+        Some(Self {
+            root: header.root.clone(),
+            is_finished: log.is_finished,
+            undo: log
+                .is_finished
+                .then(|| StoredUndo::of(dir, header, &log))
+                .flatten(),
+        })
+    }
+}
+
+impl StoredUndo {
+    fn of(dir: &Path, header: UndoHeader, log: &UndoLog) -> Option<Self> {
+        let mut files = BTreeSet::new();
+        let mut left = BTreeSet::new();
+        for (at, step) in log.in_effect() {
+            match step {
+                UndoStep::Stashed { path } => {
+                    if !is_real_dir(&dir.join(ITEMS_DIR_NAME).join(at.to_string())) {
+                        files.insert(path);
+                    }
+                }
+                UndoStep::Wrote { path, .. } => {
+                    files.insert(path);
+                }
+                UndoStep::Moved { from, to } => {
+                    files.remove(from);
+                    files.insert(to);
+                }
+                UndoStep::RemovedDir { .. } => {}
+            }
+            left.insert(step.place_now());
+        }
+        if left.is_empty() {
+            return None;
+        }
+        let is_partly_back = log.not_undone.is_none();
+        let is_named = |path: &str| {
+            let mut above = Path::new(path).ancestors().skip(1);
+            above.any(|dir| {
+                dir.to_str()
+                    .is_some_and(|dir| left.contains(&dir.to_owned()))
+            })
+        };
+        Some(Self {
+            id: header.tag,
+            at_unix_ms: header.at_unix_ms,
+            after_turn: None,
+            files: files.len(),
+            is_rewound: log.is_rewound,
+            not_taken_back: if is_partly_back {
+                let outermost = left.iter().filter(|path| !is_named(path));
+                outermost.map(|path| (*path).clone()).collect()
+            } else {
+                Vec::new()
+            },
+            not_undone: log.not_undone.clone().unwrap_or_default(),
+            other_folder: None,
+            newer_in_other_folder: None,
+        })
+    }
+}
+
 pub(super) struct UndoStore {
     dir: PathBuf,
     root: PathBuf,
@@ -223,9 +440,9 @@ pub(super) fn conversation_of(dir: &Path) -> Option<String> {
 
 fn lock(file: &File) -> Result<(), HarnessError> {
     match file.try_lock() {
-        Err(TryLockError::WouldBlock) => {
-            Err(HarnessError::Agent("另一次撤销正在进行，请稍后再试".into()))
-        }
+        Err(TryLockError::WouldBlock) => Err(HarnessError::Restore(
+            "另一次还原正在进行，请稍后再试".into(),
+        )),
         // Not every file system has locks.
         Ok(()) | Err(TryLockError::Error(_)) => Ok(()),
     }
@@ -280,6 +497,7 @@ impl UndoStore {
             turn_id: turns.first().cloned().unwrap_or_default(),
             turns: turns.iter().cloned().collect(),
             tag: uuid::Uuid::new_v4().simple().to_string(),
+            at_unix_ms: super::now_unix_ms(),
         };
         let mut store = Self {
             dir,
@@ -320,43 +538,11 @@ impl UndoStore {
         lock(&file)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let len = bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |end| end + 1);
-        let mut lines = bytes[..len]
-            .split_inclusive(|byte| *byte == b'\n')
-            .map(|line| serde_json::from_slice::<Line>(line).ok());
-        let Some(Some(Line::Undo(header))) = lines.next() else {
+        let Some((header, log)) = UndoLog::read(dir, file, &bytes) else {
             return Ok(without_log());
         };
-        let mut log = UndoLog::new(file);
-        log.len = len as u64;
-        let mut was_taking_back = false;
-        for line in lines {
-            match line {
-                Some(Line::Step(at, step)) => {
-                    log.next = log.next.max(at + 1);
-                    log.steps.insert(at, step);
-                }
-                Some(Line::Cancelled(steps)) => log.cancelled.extend(steps),
-                Some(Line::TakingBack) => {
-                    log.is_finished = false;
-                    was_taking_back = true;
-                }
-                Some(Line::End(not_undone)) => {
-                    log.is_finished = true;
-                    log.not_undone = not_undone;
-                }
-                Some(Line::Undo(_)) | None => log.has_unreadable_lines = true,
-            }
-        }
-        if !log.is_finished && !was_taking_back && exists(&dir.join(COMPLETE_FILE_NAME)) {
-            log.is_finished = true;
-            log.not_undone = Some(Vec::new());
-        }
         // Half a line announces something that was never done.
-        if bytes.len() > len {
+        if bytes.len() as u64 > log.len {
             log.file.set_len(log.len)?;
         }
         Ok(Opened::Undo(Box::new(Self {
@@ -411,6 +597,18 @@ impl UndoStore {
         }
         undone.turns = std::mem::take(&mut self.header.turns);
         undone
+    }
+
+    /// Notes that messages were dropped, `is_dropped` tells of which turns.
+    pub(super) fn mark_rewound(
+        mut self,
+        is_dropped: impl Fn(&str) -> bool,
+    ) -> Result<(), HarnessError> {
+        let was_dropped = self.header.turns.iter().any(|turn| is_dropped(turn));
+        if was_dropped && self.log.is_finished && !self.log.is_rewound {
+            self.log.append(&[Line::Rewound])?;
+        }
+        Ok(())
     }
 
     fn place(&self, rel: &str) -> Result<PathBuf, HarnessError> {
@@ -750,8 +948,10 @@ impl UndoStore {
             if let Err(err) = self.log.append(&[end])
                 && !(not_undone.is_empty() && self.mark_complete().is_ok())
             {
-                return Err(HarnessError::Agent(format!(
-                    "无法保存撤销记录，撤销没有完成。下次启动或撤销时，文件会先回到撤销之前的样子。（{err}）"
+                let reason = super::reason_in_words(&err)
+                    .map_or_else(String::new, |reason| format!("{reason}，"));
+                return Err(HarnessError::Restore(format!(
+                    "{reason}无法保存还原记录，还原没有完成。下次启动或还原时，文件会先回到还原之前的样子。"
                 )));
             }
         } else {
@@ -907,10 +1107,7 @@ impl UndoStore {
             }
             faults::may_crash();
             if stays {
-                out.not_done.insert(match step {
-                    UndoStep::Moved { to, .. } => to.clone(),
-                    step => step.path().clone(),
-                });
+                out.not_done.insert(step.place_now().clone());
                 left.insert(at);
             }
         }
@@ -1008,7 +1205,7 @@ impl UndoStore {
     }
 }
 
-fn has_items(dir: &Path) -> bool {
+pub(super) fn has_items(dir: &Path) -> bool {
     match fs::read_dir(dir.join(ITEMS_DIR_NAME)) {
         Ok(mut items) => items.next().is_some(),
         Err(err) => err.kind() != ErrorKind::NotFound,

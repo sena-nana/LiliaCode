@@ -2226,6 +2226,19 @@ impl nana_ui::ApplicationState for IsolatedDesktopApp {
         self.inner.window_event(event, context)
     }
 
+    fn claim_input(
+        &mut self,
+        id: nana_ui_platform::WindowId,
+        probe: nana_ui::InputProbe<'_>,
+        windows: &mut std::collections::HashMap<
+            nana_ui_platform::WindowId,
+            nana_ui::ApplicationWindow,
+        >,
+        context: &nana_ui::RuntimeProgramContext<Self::Message>,
+    ) -> nana_ui::InputClaim {
+        self.inner.claim_input(id, probe, windows, context)
+    }
+
     fn input_event(
         &mut self,
         id: nana_ui_platform::WindowId,
