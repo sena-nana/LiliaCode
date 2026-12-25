@@ -24,6 +24,10 @@ const STEPS_FILE_NAME: &str = "steps.jsonl";
 const ITEMS_DIR_NAME: &str = "items";
 /// What an undo had written and taking it back removed again; checkpoints have the same content.
 const WRITTEN_DIR_NAME: &str = "written";
+/// Stands for the end of a complete undo when the log could not take that line.
+const COMPLETE_FILE_NAME: &str = "complete";
+/// The user knows that the undo waits for its project folder.
+const TOLD_FILE_NAME: &str = "told";
 
 /// Something undoing did.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -229,11 +233,18 @@ fn lock(file: &File) -> Result<(), HarnessError> {
 
 /// Puts an undo whose log is damaged aside, with everything that is in it. Returns where it is.
 pub(super) fn retire(dir: &Path) -> PathBuf {
-    let retired = dir.with_extension("damaged");
-    match rename_to_free(dir, &retired) {
-        Ok(()) => retired,
-        Err(_) => dir.to_path_buf(),
+    let mut retired = dir.with_extension("damaged");
+    // The numbers of retired undos are used again.
+    for number in 2.. {
+        match rename_to_free(dir, &retired) {
+            Ok(()) => return retired,
+            Err(_) if exists(&retired) => {
+                retired = dir.with_extension(format!("damaged-{number}"));
+            }
+            Err(_) => break,
+        }
     }
+    dir.to_path_buf()
 }
 
 pub(super) enum Opened {
@@ -321,6 +332,7 @@ impl UndoStore {
         };
         let mut log = UndoLog::new(file);
         log.len = len as u64;
+        let mut was_taking_back = false;
         for line in lines {
             match line {
                 Some(Line::Step(at, step)) => {
@@ -328,13 +340,20 @@ impl UndoStore {
                     log.steps.insert(at, step);
                 }
                 Some(Line::Cancelled(steps)) => log.cancelled.extend(steps),
-                Some(Line::TakingBack) => log.is_finished = false,
+                Some(Line::TakingBack) => {
+                    log.is_finished = false;
+                    was_taking_back = true;
+                }
                 Some(Line::End(not_undone)) => {
                     log.is_finished = true;
                     log.not_undone = not_undone;
                 }
                 Some(Line::Undo(_)) | None => log.has_unreadable_lines = true,
             }
+        }
+        if !log.is_finished && !was_taking_back && exists(&dir.join(COMPLETE_FILE_NAME)) {
+            log.is_finished = true;
+            log.not_undone = Some(Vec::new());
         }
         // Half a line announces something that was never done.
         if bytes.len() > len {
@@ -354,6 +373,14 @@ impl UndoStore {
 
     pub(super) fn is_finished(&self) -> bool {
         self.log.is_finished
+    }
+
+    /// The folder that an unfinished undo waits for, and where to note that the user was told.
+    pub(super) fn missing_root(&self) -> Option<(PathBuf, PathBuf)> {
+        let root = &self.header.root.path;
+        let told = self.dir.join(TOLD_FILE_NAME);
+        (!self.log.is_finished && !is_real_dir(root) && !exists(&told))
+            .then(|| (root.clone(), told))
     }
 
     pub(super) fn into_undone(mut self) -> Undone {
@@ -719,12 +746,27 @@ impl UndoStore {
     /// An undo that did nothing leaves nothing behind.
     pub(super) fn finish(mut self, not_undone: &BTreeSet<String>) -> Result<(), HarnessError> {
         if self.log.in_effect().next().is_some() || has_items(&self.dir) {
-            self.log
-                .append(&[Line::End(Some(not_undone.iter().cloned().collect()))])?;
+            let end = Line::End(Some(not_undone.iter().cloned().collect()));
+            if let Err(err) = self.log.append(&[end])
+                && !(not_undone.is_empty() && self.mark_complete().is_ok())
+            {
+                return Err(HarnessError::Agent(format!(
+                    "无法保存撤销记录，撤销没有完成。下次启动或撤销时，文件会先回到撤销之前的样子。（{err}）"
+                )));
+            }
         } else {
             self.discard();
         }
         Ok(())
+    }
+
+    /// An empty file still fits on a full disk.
+    fn mark_complete(&self) -> std::io::Result<()> {
+        let mark = self.dir.join(COMPLETE_FILE_NAME);
+        File::create(&mark)?;
+        sync_parent(&mark).inspect_err(|_| {
+            let _ = fs::remove_file(&mark);
+        })
     }
 
     fn discard(self) {
@@ -739,6 +781,11 @@ impl UndoStore {
     pub(super) fn take_back(mut self, root: &Path) -> Result<TakenBack, HarnessError> {
         self.root = root.to_path_buf();
         self.log.append(&[Line::TakingBack])?;
+        let mark = self.dir.join(COMPLETE_FILE_NAME);
+        if exists(&mark) {
+            fs::remove_file(&mark)?;
+            sync_parent(&mark)?;
+        }
 
         let mut out = TakenBack {
             turn_id: self.header.turn_id.clone(),
@@ -755,9 +802,32 @@ impl UndoStore {
         let mut done: Vec<(usize, &str, bool)> = Vec::new();
         let mut blocked: Vec<String> = Vec::new();
         let mut is_stopped = false;
+        let mut not_in_effect = Vec::new();
+        let mut maybe_cut_off = Vec::new();
         for (at, step) in &steps {
             let at = *at;
-            self.settle(at, step);
+            let has_not_happened = match step {
+                UndoStep::Moved { from, to } => {
+                    self.place(from).is_ok_and(|path| exists(&path))
+                        && self.place(to).is_ok_and(|path| {
+                            // An empty folder makes room just before the move.
+                            !exists(&path) || empty_tree(&path).is_some()
+                        })
+                }
+                _ => false,
+            };
+            if has_not_happened {
+                // Or it is taken back already.
+                not_in_effect.push(at);
+                continue;
+            }
+            if !matches!(step, UndoStep::Wrote { .. }) {
+                // Once something comes back to the places of these, they do not tell that any more.
+                let _ = self.log.cancel(std::mem::take(&mut not_in_effect));
+            }
+            if let Some(copy) = self.settle(at, step) {
+                maybe_cut_off.push((step.path().clone(), copy));
+            }
             let is_blocked =
                 |path: &str| is_stopped || blocked.iter().any(|dir| overlap(path, dir));
             let mut stays = false;
@@ -784,22 +854,13 @@ impl UndoStore {
                                 out.removed.insert(path.clone());
                                 done.push((at, path, false));
                             }
-                            Some(false) => {}
+                            Some(false) => not_in_effect.push(at),
                             None => stays = true,
                         }
                     }
                     Err(_) => stays = exists(&self.root.join(path)),
                 },
                 UndoStep::Moved { from, to } => {
-                    let has_not_happened = self.place(from).is_ok_and(|path| exists(&path))
-                        && self.place(to).is_ok_and(|path| {
-                            // An empty folder makes room just before the move.
-                            !exists(&path) || empty_tree(&path).is_some()
-                        });
-                    if has_not_happened {
-                        // Or it is taken back already.
-                        continue;
-                    }
                     if !is_blocked(from)
                         && !is_blocked(to)
                         && move_within(&self.root, to, from).is_ok()
@@ -859,7 +920,11 @@ impl UndoStore {
         // The log does not tell where these belong.
         let mut lost: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(self.dir.join(ITEMS_DIR_NAME))? {
-            let name = entry?.file_name();
+            let entry = entry?;
+            if maybe_cut_off.iter().any(|(_, copy)| *copy == entry.path()) {
+                continue;
+            }
+            let name = entry.file_name();
             let at = name.to_str().and_then(|name| name.parse().ok());
             if !at.is_some_and(|at| left.contains(&at)) {
                 lost.push(Path::new(ITEMS_DIR_NAME).join(name));
@@ -868,14 +933,15 @@ impl UndoStore {
         if self.log.has_unreadable_lines {
             lost.push(PathBuf::from(STEPS_FILE_NAME));
         }
-        if left.is_empty() && lost.is_empty() {
+        if left.is_empty() && lost.is_empty() && maybe_cut_off.is_empty() {
             self.discard();
             return Ok(out);
         }
         let done = steps.iter().map(|(at, _)| *at);
         let _ = self.log.cancel(done.filter(|at| !left.contains(at)));
         let _ = self.log.append(&[Line::End(None)]);
-        let mut dir = self.dir.clone();
+        let old_dir = self.dir.clone();
+        let mut dir = old_dir.clone();
         drop(self);
         if left.is_empty() {
             // It must not be in the way of the undo before.
@@ -883,6 +949,13 @@ impl UndoStore {
         }
         out.not_done
             .extend(lost.iter().map(|path| dir.join(path).display().to_string()));
+        out.not_done
+            .extend(maybe_cut_off.into_iter().map(|(path, copy)| {
+                let copy = copy
+                    .strip_prefix(&old_dir)
+                    .map_or(copy.clone(), |rest| dir.join(rest));
+                format!("{path}（可能不完整，保存在 {}）", copy.display())
+            }));
         Ok(out)
     }
 
@@ -914,17 +987,24 @@ impl UndoStore {
         None
     }
 
-    /// Brings a copy between volumes that was interrupted to an end.
-    fn settle(&self, at: usize, step: &UndoStep) {
+    /// Brings a copy between volumes that was interrupted to an end. Returns the only copy of
+    /// something if it may be cut off.
+    fn settle(&self, at: usize, step: &UndoStep) -> Option<PathBuf> {
         let dir = match step {
             UndoStep::Stashed { .. } => ITEMS_DIR_NAME,
             UndoStep::Wrote { .. } => WRITTEN_DIR_NAME,
-            UndoStep::Moved { .. } | UndoStep::RemovedDir { .. } => return,
+            UndoStep::Moved { .. } | UndoStep::RemovedDir { .. } => return None,
         };
-        if let Ok(place) = self.place(step.path()) {
-            self.take(place.clone(), dir, at).settle();
-            self.give(place, dir, at).settle();
+        let place = self.place(step.path()).ok()?;
+        // Checkpoints have what was written.
+        let is_original = matches!(step, UndoStep::Stashed { .. });
+        let taking = self.take(place.clone(), dir, at);
+        let giving = self.give(place, dir, at);
+        let is_left = taking.settle(is_original);
+        if giving.settle(is_original && !exists(&giving.src)) {
+            return Some(giving.partial);
         }
+        is_left.then_some(taking.partial)
     }
 }
 

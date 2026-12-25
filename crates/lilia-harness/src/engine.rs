@@ -820,7 +820,13 @@ impl ConversationSessionTracker {
 pub(crate) struct ConversationLiveStreamHub {
     trackers: Mutex<HashMap<String, Arc<ConversationSessionTracker>>>,
     /// Status notes from before the conversation had a tracker.
-    waiting_notes: Mutex<HashMap<String, String>>,
+    waiting_notes: Mutex<HashMap<String, Vec<WaitingNote>>>,
+}
+
+struct WaitingNote {
+    text: String,
+    /// Created when the note is shown, so that the next start does not show it again.
+    told: Option<PathBuf>,
 }
 
 fn interrupted_undo_note(not_brought_back: &BTreeSet<String>) -> String {
@@ -837,9 +843,9 @@ impl ConversationLiveStreamHub {
         Self::default()
     }
 
-    fn note_when_opened(&self, conversation_id: String, note: String) {
+    fn note_when_opened(&self, conversation_id: String, note: WaitingNote) {
         if let Ok(mut notes) = self.waiting_notes.lock() {
-            notes.insert(conversation_id, note);
+            notes.entry(conversation_id).or_default().push(note);
         }
     }
 
@@ -850,13 +856,16 @@ impl ConversationLiveStreamHub {
         baseline_after_seq: u64,
     ) -> Arc<ConversationSessionTracker> {
         let tracker = ConversationSessionTracker::new(session_id, baseline_after_seq);
-        let note = self
+        let notes = self
             .waiting_notes
             .lock()
             .ok()
             .and_then(|mut notes| notes.remove(conversation_id));
-        if let Some(note) = note {
-            tracker.push_status_note(note);
+        for note in notes.into_iter().flatten() {
+            tracker.push_status_note(note.text);
+            if let Some(told) = note.told {
+                let _ = std::fs::File::create(told);
+            }
         }
         Arc::new(tracker)
     }
@@ -1536,6 +1545,7 @@ impl LiliaAgentEngine {
             };
         let checkpoint_store = Arc::new(WorkspaceCheckpointStore::from_lilia_home(&lilia_home));
         let interrupted_undos = checkpoint_store.recover();
+        let waiting_undos = checkpoint_store.waiting_undos();
         let checkpoints_dir = checkpoint_store.root_dir().to_path_buf();
         std::thread::spawn(move || {
             WorkspaceCheckpointStore::remove_stale_files(&checkpoints_dir, STALE_TMP_AGE);
@@ -1857,8 +1867,21 @@ impl LiliaAgentEngine {
         let provider_model_limits = Arc::new(Mutex::new(initial_provider_model_limits));
         let conversation_stream_hub = Arc::new(ConversationLiveStreamHub::new());
         for (conversation_id, not_brought_back) in interrupted_undos {
-            conversation_stream_hub
-                .note_when_opened(conversation_id, interrupted_undo_note(&not_brought_back));
+            let note = WaitingNote {
+                text: interrupted_undo_note(&not_brought_back),
+                told: None,
+            };
+            conversation_stream_hub.note_when_opened(conversation_id, note);
+        }
+        for (conversation_id, folder, told) in waiting_undos {
+            let note = WaitingNote {
+                text: format!(
+                    "上次撤销没有完成，因为找不到项目文件夹（{}）。文件夹放回原来的位置后，重新启动就会把文件恢复到撤销之前的样子",
+                    folder.display()
+                ),
+                told: Some(told),
+            };
+            conversation_stream_hub.note_when_opened(conversation_id, note);
         }
         let adapter_middleware = AdapterMiddlewareContext::new(
             Arc::clone(&pending_denials),

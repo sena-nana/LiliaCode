@@ -180,8 +180,10 @@ pub(super) fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     let wide =
         |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() };
     let (from, to) = (wide(src), wide(dst));
+    // Otherwise the new name could be lost in a power failure.
+    const MOVEFILE_WRITE_THROUGH: u32 = 8;
     // SAFETY: both are strings that end with a zero and live until the call returns.
-    match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } {
+    match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } {
         0 => Err(std::io::Error::last_os_error()),
         _ => Ok(()),
     }
@@ -226,6 +228,7 @@ impl Transfer {
     }
 
     fn copy(&self) -> std::io::Result<()> {
+        sync_parent(&self.aside)?;
         copy_tree(&self.aside, &self.partial)?;
         faults::may_crash();
         sync_parent(&self.partial)?;
@@ -234,11 +237,19 @@ impl Transfer {
         sync_parent(&self.dst)
     }
 
-    /// Brings one that was interrupted to its end or back to its beginning.
-    pub(super) fn settle(&self) {
+    /// Brings one that was interrupted to its end or back to its beginning. `is_only_copy` tells
+    /// that nothing else has what is in `partial` when the original is gone. Returns whether that
+    /// is left: somebody may have removed `aside`, so nothing tells whether it is whole.
+    pub(super) fn settle(&self, is_only_copy: bool) -> bool {
         if !exists(&self.aside) {
-            let _ = remove_tree(&self.partial);
-            return;
+            let is_left = is_only_copy
+                && exists(&self.partial)
+                && !is_part_of(&self.partial, &self.dst)
+                && !is_part_of(&self.partial, &self.src);
+            if !is_left {
+                let _ = remove_tree(&self.partial);
+            }
+            return is_left;
         }
         let is_complete = !exists(&self.partial) && is_part_of(&self.aside, &self.dst);
         let _ = remove_tree(&self.partial);
@@ -246,21 +257,24 @@ impl Transfer {
         if is_complete || !is_back() && self.copy().is_ok() {
             let _ = remove_tree(&self.aside);
         }
+        false
     }
 }
 
 /// Makes sure that a new name in the directory of `path` outlasts a power failure.
 pub(super) fn sync_parent(path: &Path) -> std::io::Result<()> {
+    path.parent().map_or(Ok(()), sync_dir)
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        match File::open(parent)?.sync_all() {
-            // Not every file system can do that for directories.
-            Err(err) if matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {}
-            result => result?,
-        }
+    match File::open(dir)?.sync_all() {
+        // Not every file system can do that for directories.
+        Err(err) if matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {}
+        result => result?,
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = dir;
     Ok(())
 }
 
@@ -308,7 +322,7 @@ pub(super) fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
             let entry = entry?;
             copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
         }
-        sync_parent(&dst.join("."))?;
+        sync_dir(dst)?;
         fs::set_permissions(dst, meta.permissions())
     } else if meta.is_file() {
         if let Some(parent) = dst.parent() {
