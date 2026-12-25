@@ -861,6 +861,50 @@ fn an_undo_or_taking_it_back_can_be_killed_anywhere() {
 }
 
 #[test]
+fn an_undo_that_is_killed_twice_names_nothing_that_is_back() {
+    for is_other_volume in [false, true] {
+        faults::IS_OTHER_VOLUME.set(is_other_volume);
+        let mut first = 0..;
+        'undo: for undo_at in first.by_ref() {
+            for back_at in 0.. {
+                let context = format!("{is_other_volume} {undo_at} {back_at}");
+                let changes = Changes::new();
+                for path in ["edited", "a/x", "gone"] {
+                    changes.put(path, format!("old {path}"));
+                }
+                changes.write("1", "edited", "new");
+                changes.write("1", "a/x", "new x");
+                changes.rename("1", "a", "b");
+                changes.write("1", "a", "a file now");
+                changes.delete("1", "gone");
+                let after = changes.files();
+                let store = &changes.store;
+                if !is_killed(undo_at, || {
+                    drop(store.restore_checkpoint(&changes.sandbox, "s", "1", None));
+                }) {
+                    break 'undo;
+                }
+                let store = WorkspaceCheckpointStore::from_lilia_home(changes.home.path());
+                let is_killed_again = is_killed(back_at, || drop(store.recover()));
+                let store = WorkspaceCheckpointStore::from_lilia_home(changes.home.path());
+                let left = store.recover();
+                assert!(
+                    left.iter().all(|(_, names)| names.is_empty()),
+                    "{context}: {left:?}"
+                );
+                if is_killed_again {
+                    assert_eq!(changes.files(), after, "{context}");
+                } else {
+                    break;
+                }
+            }
+        }
+        assert!(first.start > 10, "{first:?}");
+    }
+    faults::IS_OTHER_VOLUME.set(false);
+}
+
+#[test]
 fn an_undo_on_a_full_disk_loses_nothing() {
     for free in (0..).step_by(40) {
         let (changes, before) = varied_changes();
@@ -870,9 +914,23 @@ fn an_undo_on_a_full_disk_loses_nothing() {
             .store
             .restore_checkpoint(&changes.sandbox, "s", "1", None);
         faults::FREE_SPACE.set(None);
+        let is_complete = result
+            .as_ref()
+            .is_ok_and(|result| result.not_undone.is_empty());
+        if result.is_err() || is_complete {
+            assert!(is_complete || changes.files() != before, "{free}");
+            // What was reported is still true after a start.
+            let left = changes.store.recover();
+            assert!(left.iter().all(|(_, names)| names.is_empty()), "{free}");
+            let expected = if is_complete { &before } else { &after };
+            assert_eq!(changes.files(), *expected, "{free}");
+        }
         if result.is_ok_and(|result| result.not_undone.is_empty()) {
-            assert_eq!(changes.files(), before);
             assert!(free > 400);
+            assert!(changes.undo("1").is_empty());
+            assert_eq!(changes.files(), before);
+            assert!(changes.take_back().is_empty());
+            assert_eq!(changes.files(), after);
             break;
         }
         let undone = changes.files();
@@ -921,6 +979,27 @@ fn what_a_damaged_log_does_not_tell_is_named_and_kept() {
     // It is not in the way of the undo before.
     assert!(changes.take_back().is_empty());
     assert!(changes.names().contains(&"c".to_owned()));
+}
+
+#[test]
+fn undos_with_a_damaged_log_are_told_once() {
+    let changes = Changes::new();
+    for content in ["first", "second", "third"] {
+        changes.write("1", "a", content);
+        assert!(changes.undo("1").is_empty());
+        let undo = changes.store.undo_dir("s").expect("dir").join("1");
+        fs::write(undo.join("steps.jsonl"), "damaged\n").expect("damage");
+        let named = changes
+            .store
+            .restore_checkpoint(&changes.sandbox, "s", "1", None)
+            .expect("undo")
+            .not_undone;
+        assert_eq!(named.len(), 1, "{named:?}");
+        let kept = files_with_content(Path::new(&named[0]));
+        let content = sha256_hex(content.as_bytes());
+        assert!(kept.values().any(|now| *now == content));
+        assert!(changes.undo("1").is_empty());
+    }
 }
 
 #[test]
@@ -997,6 +1076,129 @@ fn an_undo_follows_a_moved_project_folder_but_not_the_conversation() {
     );
     assert!(changes.root().join("moved/1").exists());
     assert!(changes.root().join("moved/2").exists());
+}
+
+#[test]
+fn an_unfinished_undo_does_not_touch_another_project() {
+    for is_renamed in [false, true] {
+        let mut changes = Changes::new();
+        let open = |changes: &Changes, dir: &str| {
+            WorkspaceSandbox::new(changes.root().join(dir)).expect("sandbox")
+        };
+        for project in ["project", "other"] {
+            changes.put(&format!("{project}/LICENSE"), format!("of {project}"));
+            changes.put(&format!("{project}/d/file"), format!("in {project}"));
+        }
+        changes.sandbox = open(&changes, "project");
+        changes.rename("1", "d", "e");
+        changes
+            .store
+            .record_pre_turn_file(&changes.sandbox, "s", "1", "LICENSE")
+            .expect("record");
+        changes.put("project/LICENSE", "new");
+        let after = files_with_content(&changes.root().join("project"));
+        let theirs = files_with_content(&changes.root().join("other"));
+        let undo = |changes: &Changes| {
+            changes
+                .store
+                .restore_checkpoint(&changes.sandbox, "s", "1", None)
+        };
+        // The log takes the header, the move and the two steps for the file.
+        assert!(is_killed(5, || drop(undo(&changes))));
+        changes.store = WorkspaceCheckpointStore::from_lilia_home(changes.home.path());
+        assert_ne!(
+            files_with_content(&changes.root().join("project")),
+            after,
+            "it is unfinished"
+        );
+
+        fs::rename(changes.root().join("project"), changes.root().join("away")).expect("move");
+        changes.sandbox = open(&changes, if is_renamed { "away" } else { "other" });
+        if is_renamed {
+            assert!(undo(&changes).expect("undo").not_undone.is_empty());
+            assert_eq!(changes.take_back(), Vec::<String>::new());
+            assert_eq!(files_with_content(&changes.root().join("away")), after);
+            continue;
+        }
+        let take_back =
+            |changes: &Changes| changes.store.undo_last_restore(&changes.sandbox, "s", None);
+        let place = "请把它放回原来的位置";
+        assert!(undo(&changes).unwrap_err().to_string().contains(place));
+        assert!(take_back(&changes).unwrap_err().to_string().contains(place));
+        assert_eq!(files_with_content(&changes.root().join("other")), theirs);
+
+        // The folder is there again.
+        fs::rename(changes.root().join("away"), changes.root().join("project")).expect("move");
+        changes.store.recover();
+        assert_eq!(files_with_content(&changes.root().join("project")), after);
+    }
+}
+
+#[test]
+fn a_copy_that_may_be_cut_off_is_named_and_not_restored() {
+    for is_replaced in [false, true] {
+        let mut changes = Changes::new();
+        changes.write("1", "earlier", "new");
+        changes.write("2", "a", "of the turn");
+        faults::IS_OTHER_VOLUME.set(true);
+        assert!(changes.undo("2").is_empty());
+        changes.write("3", "b", "of the turn");
+        // Killed while the copy is written; then somebody tidies up.
+        assert!(is_killed(3, || {
+            drop(
+                changes
+                    .store
+                    .restore_checkpoint(&changes.sandbox, "s", "3", None),
+            );
+        }));
+        faults::IS_OTHER_VOLUME.set(false);
+        changes.store = WorkspaceCheckpointStore::from_lilia_home(changes.home.path());
+        let undos = changes.store.undo_dir("s").expect("dir");
+        fs::write(undos.join("2/items/0.part"), "of the").expect("cut off");
+        for path in files_in(changes.root()).expect("files") {
+            let name = path.file_name().expect("name").to_string_lossy();
+            if name.starts_with(".lilia-undo-") {
+                fs::remove_file(&path).expect("tidy up");
+            }
+        }
+        if is_replaced {
+            changes.put("b", "by the user");
+        }
+        let before = changes.files();
+        assert!(
+            !before
+                .values()
+                .any(|now| *now == sha256_hex(b"of the turn"))
+        );
+
+        let left = changes.store.recover();
+        let names: Vec<&String> = left.iter().flat_map(|(_, names)| names).collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].starts_with('b'), "{names:?}");
+        assert_eq!(changes.files(), before);
+        let kept = files_with_content(&undos);
+        assert!(kept.values().any(|now| *now == sha256_hex(b"of the")));
+        // It is told once and is not in the way of the undo before.
+        assert!(changes.store.recover().is_empty());
+        assert!(changes.take_back().is_empty());
+        assert_eq!(changes.files()["a"], sha256_hex(b"of the turn"));
+    }
+}
+
+#[test]
+fn a_mark_of_a_complete_undo_does_not_hide_an_unfinished_take_back() {
+    let (mut changes, before) = varied_changes();
+    let after = changes.files();
+    assert!(changes.undo("1").is_empty());
+    assert!(is_killed(6, || drop(changes.take_back())));
+    changes.store = WorkspaceCheckpointStore::from_lilia_home(changes.home.path());
+    let now = changes.files();
+    assert!(now != before && now != after, "it is unfinished");
+    // An older version does not remove it.
+    let undo = changes.store.undo_dir("s").expect("dir").join("1");
+    fs::write(undo.join("complete"), "").expect("mark");
+    assert_eq!(changes.store.recover().len(), 1);
+    assert_eq!(changes.files(), after);
 }
 
 #[test]
@@ -1084,17 +1286,39 @@ fn names_that_are_not_text_are_kept_exactly_or_told() {
 #[test]
 fn what_is_left_of_a_killed_checkpoint_is_removed_later() {
     let changes = Changes::new();
-    changes.put("a", "old");
-    changes.write("1", "a", "new");
+    changes.put_large("large", "old");
+    let day = Duration::from_secs(24 * 60 * 60);
+    File::options()
+        .write(true)
+        .open(changes.root().join("large"))
+        .and_then(|file| file.set_modified(std::time::SystemTime::now() - day))
+        .expect("set time");
+    let staged = changes
+        .store
+        .capture_removed_file(&changes.sandbox, ("s", "1"), "large")
+        .expect("capture");
     let blobs = changes.store.turn_dir("s", "1").expect("dir").join("blobs");
-    let left = blobs.join(".tmp-ckpt-1-1");
-    fs::write(&left, "half").expect("write");
+    let left = || fs::read_dir(&blobs).expect("list").count();
     let remove = |age| WorkspaceCheckpointStore::remove_stale_files(changes.store.root_dir(), age);
     remove(STALE_TMP_AGE);
-    assert!(left.exists(), "it may be in use");
+    assert_eq!(left(), 1, "it is in use, however old the file is");
+    // The program is killed.
+    std::mem::forget(staged);
     remove(Duration::ZERO);
-    assert!(!left.exists());
-    assert!(changes.undo("1").is_empty());
+    assert_eq!(left(), 0);
+    // Older versions did not write the time into the names.
+    for name in [
+        "1-1",
+        "4ab2a5e0-8c1f-4a59-9d8e-0f6a1c9b2d3e",
+        "12345678-8c1f-4a59-9d8e-0f6a1c9b2d3e",
+    ] {
+        fs::write(blobs.join(format!(".tmp-ckpt-{name}")), "half").expect("write");
+    }
+    remove(STALE_TMP_AGE);
+    assert_eq!(left(), 3);
+    remove(Duration::ZERO);
+    assert_eq!(left(), 0);
+    assert!(changes.root().join("large").exists());
 }
 
 #[test]

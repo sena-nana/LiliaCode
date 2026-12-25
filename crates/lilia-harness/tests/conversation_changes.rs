@@ -714,6 +714,25 @@ fn an_undo_that_was_interrupted_is_taken_back_when_the_program_starts() {
     let end = text.trim_end().rfind('\n').unwrap();
     std::fs::write(&log, &text[..=end]).unwrap();
 
+    // While the project folder is gone, that is told once.
+    let away = tempfile::tempdir().unwrap();
+    let project = home.path().join("elsewhere");
+    let notes = |runtime: &LiliaHarnessRuntime| {
+        let stream = runtime
+            .subscribe_conversation_stream(&conversation.id)
+            .unwrap();
+        stream.tracker.drain_status_notes()
+    };
+    std::fs::create_dir(&project).unwrap();
+    let away = away.path().join("away");
+    std::fs::rename(workspace.path(), &away).unwrap();
+    drop(open(home.path(), &project, &adapter));
+    let told = notes(&open(home.path(), &project, &adapter));
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains(&workspace.path().display().to_string()));
+    assert!(notes(&open(home.path(), &project, &adapter)).is_empty());
+    std::fs::rename(&away, workspace.path()).unwrap();
+
     let runtime = open(home.path(), workspace.path(), &adapter);
     let a = std::fs::read_to_string(workspace.path().join("a.txt")).unwrap();
     assert_eq!(a, "changed\n");

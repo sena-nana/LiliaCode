@@ -39,7 +39,6 @@ const MANIFEST_VERSION: u32 = 3;
 const DIFF_TIMEOUT: Duration = Duration::from_millis(500);
 pub(crate) const MAX_CHECKPOINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 static CHECKPOINT_MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Summary of workspace files snapshotted before a turn mutated them.
@@ -520,7 +519,7 @@ impl WorkspaceCheckpointStore {
             .join(BLOBS_DIR_NAME);
         fs::create_dir_all(&blobs).ok()?;
         let kept = KeptCopy {
-            path: blobs.join(format!("{TMP_FILE_PREFIX}{}", uuid::Uuid::new_v4())),
+            path: blobs.join(temporary_name()),
         };
         // Through another name of the file its content could still change.
         #[cfg(unix)]
@@ -1011,6 +1010,27 @@ impl WorkspaceCheckpointStore {
         Ok(())
     }
 
+    /// Undos that cannot be finished because their project folder is gone, unless the user was told:
+    /// the conversation, the folder, and a file to create when the user is told.
+    pub(crate) fn waiting_undos(&self) -> Vec<(String, PathBuf, PathBuf)> {
+        let Ok(_guard) = self.lock_io() else {
+            return Vec::new();
+        };
+        fs::read_dir(self.root_dir.join(UNDO_STORES_DIR_NAME))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|entry| undo_store::undos_in(&entry.path()))
+            .filter_map(|undo| match UndoStore::open(&undo).ok()? {
+                Opened::Undo(undo) => {
+                    let (root, told) = undo.missing_root()?;
+                    Some((undo.header().conversation_id.clone(), root, told))
+                }
+                Opened::Empty | Opened::Damaged => None,
+            })
+            .collect()
+    }
+
     /// Takes back the undos and take-backs that were interrupted when the program ended. Returns
     /// the conversations with the names of what could not be brought back.
     pub(crate) fn recover(&self) -> Vec<(String, BTreeSet<String>)> {
@@ -1050,23 +1070,13 @@ impl WorkspaceCheckpointStore {
             .flat_map(|dir| dirs_in(dir));
         for dir in turns.flat_map(|turn| [turn.join(BLOBS_DIR_NAME), turn]) {
             for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-                let is_temporary = entry
+                let made_at = entry
                     .file_name()
                     .to_str()
-                    .is_some_and(|name| name.starts_with(TMP_FILE_PREFIX));
-                // A kept file has the time of the original, its directory entry a recent one.
-                let is_stale = || {
-                    let meta = entry.metadata().ok()?;
-                    #[cfg(unix)]
-                    let changed = {
-                        use std::os::unix::fs::MetadataExt;
-                        UNIX_EPOCH + Duration::from_secs(meta.ctime().max(0) as u64)
-                    };
-                    #[cfg(not(unix))]
-                    let changed = meta.modified().ok()?;
-                    Some(changed.elapsed().ok()? > min_age)
-                };
-                if is_temporary && is_stale() == Some(true) {
+                    .and_then(|name| name.strip_prefix(TMP_FILE_PREFIX))
+                    .and_then(|name| made_at(name).or_else(|| changed_at(&entry.path())));
+                let age = made_at.and_then(|made_at| made_at.elapsed().ok());
+                if age.is_some_and(|age| age >= min_age) {
                     let _ = fs::remove_file(entry.path());
                 }
             }
@@ -1211,7 +1221,7 @@ impl WorkspaceCheckpointStore {
         for recorded in cascade.iter().filter_map(|manifest| manifest.root.as_ref()) {
             if !recorded.is(root) {
                 return Err(HarnessError::Agent(format!(
-                    "这些改动发生在另一个项目文件夹（{}），不能在当前项目中撤销。请先把对话移回原来的项目。",
+                    "这些改动发生在另一个项目文件夹（{}），不能在当前项目中撤销。{OTHER_FOLDER_ADVICE}",
                     recorded.path.display()
                 )));
             }
@@ -1458,9 +1468,9 @@ fn finish_interrupted(
             Opened::Undo(store) => {
                 let old_root = &store.header().root;
                 let root = root
-                    .filter(|root| old_root.is(root) || !exists(&old_root.path))
+                    .filter(|root| old_root.is(root))
                     .map_or_else(|| old_root.path.clone(), Path::to_path_buf);
-                // Otherwise the folder may come back, or is moved and then known by the next undo.
+                // Otherwise the folder may come back, or was renamed and is known by the next undo.
                 if is_real_dir(&root) {
                     let mut taken = store.take_back(&root)?;
                     not_done
@@ -1485,10 +1495,9 @@ fn take_last_back(dir: &Path, root: &Path) -> Result<TakenBack, HarnessError> {
             }
             Opened::Undo(store) => {
                 let old_root = &store.header().root;
-                // It never overwrites anything, so that it can follow a folder that was moved.
-                if !old_root.is(root) && exists(&old_root.path) {
+                if !old_root.is(root) {
                     return Err(HarnessError::Agent(format!(
-                        "上次撤销发生在另一个项目文件夹（{}）。请先把对话移回原来的项目，再恢复。",
+                        "上次撤销发生在另一个项目文件夹（{}），不能在当前项目中恢复。{OTHER_FOLDER_ADVICE}",
                         old_root.path.display()
                     )));
                 }
@@ -1708,14 +1717,42 @@ fn is_windows_reserved_name(name: &str) -> bool {
     )
 }
 
+const OTHER_FOLDER_ADVICE: &str = "请先把对话移回那个项目。如果是项目文件夹改了名称、换了位置或被复制过，请把它放回原来的位置再试。";
+
+/// Tells since when it is there: a kept file has the times of the original.
+fn temporary_name() -> String {
+    format!(
+        "{TMP_FILE_PREFIX}{}-{}",
+        now_unix_ms(),
+        uuid::Uuid::new_v4()
+    )
+}
+
+/// The time in what [`temporary_name`] puts after the prefix.
+fn made_at(name: &str) -> Option<SystemTime> {
+    let (made_at, id) = name.split_once('-')?;
+    uuid::Uuid::parse_str(id).ok()?;
+    Some(UNIX_EPOCH + Duration::from_millis(made_at.parse().ok()?))
+}
+
+/// For names of older versions, which do not tell the time.
+fn changed_at(path: &Path) -> Option<SystemTime> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        let changed = std::os::unix::fs::MetadataExt::ctime(&meta);
+        Some(UNIX_EPOCH + Duration::from_secs(changed.max(0) as u64))
+    }
+    #[cfg(not(unix))]
+    meta.modified().ok()
+}
+
 pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), HarnessError> {
     let parent = target
         .parent()
         .ok_or_else(|| HarnessError::Agent("target path has no parent directory".into()))?;
     fs::create_dir_all(parent)?;
-    let pid = std::process::id();
-    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!("{TMP_FILE_PREFIX}{pid}-{seq}"));
+    let tmp_path = parent.join(temporary_name());
     let mut file: File = OpenOptions::new()
         .write(true)
         .create_new(true)
