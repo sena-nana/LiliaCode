@@ -7761,6 +7761,93 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
 }
 
 #[test]
+fn an_incomplete_restore_is_told_and_leaves_the_conversation_alone() {
+    use crate::messages::{ConversationMsg, DesktopMessage};
+    use lilia_harness::WorkspaceCheckpointStore;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let workspace = tempfile::tempdir().expect("temp workspace");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
+    let project = runtime
+        .create_project("Partial", Some(&workspace.path().display().to_string()))
+        .expect("project");
+    let conversation = runtime
+        .create_conversation(Some(&project.id), "Partial")
+        .expect("task");
+    let session_id = runtime
+        .ensure_conversation_session(&conversation.id)
+        .expect("ensure session")
+        .session_id;
+    let sandbox = lilia_harness::WorkspaceSandbox::new(workspace.path()).expect("sandbox");
+    let cp_store = WorkspaceCheckpointStore::from_lilia_home(home.path());
+    for (from, to) in [("one", "one2"), ("two", "two2")] {
+        sandbox.write_atomic(from, b"old").expect("seed");
+        let staged =
+            WorkspaceCheckpointStore::capture_pre_move(&sandbox, from, to).expect("capture");
+        sandbox.rename_path(from, to).expect("rename");
+        cp_store
+            .record_staged_snapshot(&sandbox, &session_id, "turn-1", staged)
+            .expect("record");
+    }
+    sandbox
+        .write_atomic("one", b"by the user")
+        .expect("take the place");
+
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let doc_id = DocumentId::new(2103).expect("doc id");
+    let mut document = RuntimeDocument::new(doc_id);
+    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
+        .expect("mount");
+    app.select_conversation(
+        WindowId::PRIMARY,
+        document.context_mut(),
+        conversation.id.as_str(),
+    )
+    .expect("select task");
+    let mut send = |app: &mut LiliaDesktopApp, message: ConversationMsg| {
+        app.process_desktop_message(
+            WindowId::PRIMARY,
+            document.context_mut(),
+            None,
+            DesktopMessage::from(message),
+        )
+        .expect("message");
+    };
+    send(
+        &mut app,
+        ConversationMsg::RequestRestoreCodeCheckpoint(String::from("turn-1")),
+    );
+    let store = app
+        .window_session(WindowId::PRIMARY)
+        .expect("session")
+        .store;
+    let overlays = store.conversation().overlays();
+    assert_eq!(overlays.checkpoint_restore_kept().get_untracked(), ["one2"]);
+    let files = overlays.checkpoint_restore_files().get_untracked();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].contains("two2") && files[0].contains("two"));
+
+    send(
+        &mut app,
+        ConversationMsg::ConfirmRestoreCodeCheckpoint {
+            turn_id: String::from("turn-1"),
+            rewind_conversation: true,
+        },
+    );
+    assert!(workspace.path().join("two").exists());
+    assert_eq!(store.shell().toast_tone().get_untracked(), "warning");
+    let message = store.shell().toast_message().get_untracked();
+    assert!(message.contains("one2"), "{message}");
+    let harness = app.harness_arc();
+    let session = harness
+        .read()
+        .expect("harness")
+        .ensure_conversation_session(&conversation.id)
+        .expect("session");
+    assert_eq!(session.session_id, session_id);
+}
+
+#[test]
 fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
     use crate::messages::{DesktopMessage, ShellMsg};
     use crate::panels::left_rail::{format_relative_time_compact, sort_sidebar_conversations};

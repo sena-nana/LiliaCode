@@ -47,6 +47,7 @@ use super::file_dialog::FileDialogPurpose;
 use super::workplace::prepare_directory;
 use super::{ApprovalResolution, DesktopError, LiliaDesktopApp, SubmittedDraft};
 
+pub use checkpoints_and_media::CheckpointPreview;
 #[cfg(test)]
 pub(crate) use checkpoints_and_media::{
     build_markdown_export_from_entries, write_artifact_preview_file,
@@ -267,19 +268,13 @@ impl LiliaDesktopApp {
             ConversationMsg::CodeCheckpointPreviewLoaded {
                 conversation_id,
                 turn_id,
-                reverted_turns,
-                files,
-                diff_summary,
-                error,
+                result,
             } => self.handle_code_checkpoint_preview_loaded(
                 window_id,
                 cx,
                 &conversation_id,
                 &turn_id,
-                reverted_turns,
-                files,
-                diff_summary,
-                error,
+                result,
             ),
             ConversationMsg::CodeCheckpointRestored {
                 conversation_id,

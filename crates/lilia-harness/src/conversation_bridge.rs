@@ -2547,6 +2547,10 @@ impl<'a> LiliaConversationBridge<'a> {
             .permission_modes()
             .remove_conversation(conversation_id);
         self.product_store.delete_conversation(conversation_id)?;
+        let _ = self
+            .engine
+            .checkpoint_store()
+            .discard_undos(conversation_id.as_str());
         self.engine.run_states().forget(conversation_id);
         Ok(())
     }
@@ -3810,8 +3814,12 @@ impl<'a> LiliaConversationBridge<'a> {
         })?;
         let session_id = binding.agent_session.as_str();
         let sandbox = self.engine.resolve_workspace_sandbox(Some(session_id))?;
-        self.engine
-            .preview_session_checkpoint_restore(session_id, turn_id, &sandbox)
+        self.engine.preview_conversation_checkpoint_restore(
+            conversation_id.as_str(),
+            session_id,
+            turn_id,
+            &sandbox,
+        )
     }
 
     pub fn restore_conversation_checkpoint(
@@ -3840,11 +3848,18 @@ impl<'a> LiliaConversationBridge<'a> {
         })?;
         let session_id = binding.agent_session.as_str().to_owned();
         let sandbox = self.engine.resolve_workspace_sandbox(Some(&session_id))?;
-        let restored = self
+        let mut restored = self
             .engine
-            .restore_session_checkpoint(&session_id, turn_id, &sandbox)?;
+            .restore_conversation_checkpoint(
+                conversation_id.as_str(),
+                &session_id,
+                turn_id,
+                &sandbox,
+            )?;
 
-        if rewind_conversation {
+        // The messages tell what happened to files that are still changed.
+        restored.rewind_skipped = rewind_conversation && !restored.not_undone.is_empty();
+        if rewind_conversation && !restored.rewind_skipped {
             let source = self.engine.get_session(&session_id)?;
             let cut_seq = source
                 .events
@@ -3891,6 +3906,24 @@ impl<'a> LiliaConversationBridge<'a> {
         }
 
         Ok(restored)
+    }
+
+    /// Brings back the files as they were before the last restore of a checkpoint. What has changed
+    /// since is not overwritten but named in `not_undone`. The messages stay as they are.
+    pub fn undo_last_conversation_restore(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        self.require_mutable_conversation(conversation_id)?;
+        let bindings = self
+            .product_store
+            .list_bindings_for_conversation(conversation_id)?;
+        let session_id = bindings
+            .first()
+            .map(|binding| binding.agent_session.as_str());
+        let sandbox = self.engine.resolve_workspace_sandbox(session_id)?;
+        self.engine
+            .undo_last_conversation_restore(conversation_id.as_str(), &sandbox)
     }
 
     fn maybe_auto_extract_memories(

@@ -1,3 +1,7 @@
+use std::collections::BTreeMap;
+
+use lilia_harness::CheckpointRestoreResult;
+
 use super::*;
 use crate::store::WorkbenchStore;
 use nana_ui::runtime::view::Store;
@@ -47,6 +51,7 @@ impl LiliaDesktopApp {
         conv.overlays()
             .checkpoint_restore_files()
             .set(fallback_files);
+        conv.overlays().checkpoint_restore_kept().set(Vec::new());
         conv.overlays()
             .checkpoint_restore_diff_summary()
             .set(String::new());
@@ -74,67 +79,36 @@ impl LiliaDesktopApp {
                     &conversation_id_owned,
                     &turn_id_owned,
                 );
-                let msg = match res {
-                    Ok((reverted_turns, files, diff_summary)) => {
-                        ConversationMsg::CodeCheckpointPreviewLoaded {
-                            conversation_id: conversation_id_owned,
-                            turn_id: turn_id_owned,
-                            reverted_turns,
-                            files,
-                            diff_summary,
-                            error: None,
-                        }
-                    }
-                    Err(err) => ConversationMsg::CodeCheckpointPreviewLoaded {
+                dispatch_ctx.dispatch(
+                    ConversationMsg::CodeCheckpointPreviewLoaded {
                         conversation_id: conversation_id_owned,
                         turn_id: turn_id_owned,
-                        reverted_turns: Vec::new(),
-                        files: Vec::new(),
-                        diff_summary: String::new(),
-                        error: Some(err),
-                    },
-                };
-                dispatch_ctx.dispatch(msg.into());
+                        result: res,
+                    }
+                    .into(),
+                );
             });
             return Ok(());
         }
         let harness = self.harness_arc();
-        match preview_conversation_checkpoint_via_harness(&harness, &active_conversation, turn_id) {
-            Ok((reverted_turns, files, diff_summary)) => self
-                .handle_code_checkpoint_preview_loaded(
-                    window_id,
-                    cx,
-                    &active_conversation,
-                    turn_id,
-                    reverted_turns,
-                    files,
-                    diff_summary,
-                    None,
-                ),
-            Err(err) => self.handle_code_checkpoint_preview_loaded(
-                window_id,
-                cx,
-                &active_conversation,
-                turn_id,
-                Vec::new(),
-                Vec::new(),
-                String::new(),
-                Some(err),
-            ),
-        }
+        let res =
+            preview_conversation_checkpoint_via_harness(&harness, &active_conversation, turn_id);
+        self.handle_code_checkpoint_preview_loaded(
+            window_id,
+            cx,
+            &active_conversation,
+            turn_id,
+            res,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn handle_code_checkpoint_preview_loaded(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
         conversation_id: &str,
         turn_id: &str,
-        reverted_turns: Vec<String>,
-        files: Vec<String>,
-        diff_summary: String,
-        error: Option<String>,
+        result: Result<CheckpointPreview, String>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -152,18 +126,21 @@ impl LiliaDesktopApp {
         }
         let conv = store.conversation();
         conv.overlays().checkpoint_restore_loading().set(false);
-        conv.overlays()
-            .checkpoint_restore_reverted_turns()
-            .set(reverted_turns);
-        if !files.is_empty() {
-            conv.overlays().checkpoint_restore_files().set(files);
+        match result {
+            Ok(preview) => {
+                conv.overlays()
+                    .checkpoint_restore_reverted_turns()
+                    .set(preview.reverted_turns);
+                conv.overlays()
+                    .checkpoint_restore_files()
+                    .set(preview.files);
+                conv.overlays().checkpoint_restore_kept().set(preview.kept);
+                conv.overlays()
+                    .checkpoint_restore_diff_summary()
+                    .set(preview.diff_summary);
+            }
+            Err(err) => conv.overlays().checkpoint_restore_error().set(err),
         }
-        conv.overlays()
-            .checkpoint_restore_diff_summary()
-            .set(diff_summary);
-        conv.overlays()
-            .checkpoint_restore_error()
-            .set(error.unwrap_or_default());
         cx.flush_reactive()?;
         Ok(())
     }
@@ -273,23 +250,17 @@ impl LiliaDesktopApp {
         conversation_id: &str,
         _turn_id: &str,
         rewind_conversation: bool,
-        result: Result<(usize, usize), String>,
+        result: Result<CheckpointRestoreResult, String>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
         match result {
-            Ok((restored_count, removed_count)) => {
-                let msg = if removed_count > 0 {
-                    format!(
-                        "已恢复代码快照（还原 {restored_count} 个文件，移除 {removed_count} 个新建文件）"
-                    )
-                } else {
-                    format!("已恢复代码快照（还原 {restored_count} 个文件）")
-                };
-                self.show_toast(store, "success", msg);
-                if rewind_conversation {
+            Ok(restored) => {
+                let (tone, message) = checkpoint_restored_notice(&restored);
+                self.show_toast(store, tone, message);
+                if rewind_conversation && !restored.rewind_skipped {
                     let active_project = store.shell().active_project_id().get_untracked();
                     self.sync_store_from_harness(
                         window_id,
@@ -904,18 +875,37 @@ pub(super) fn decode_image_thumbnail_rgba8(
     Ok((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
+/// What the dialog shows before a checkpoint is restored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckpointPreview {
+    pub(crate) reverted_turns: Vec<String>,
+    pub(crate) files: Vec<String>,
+    /// What cannot go back.
+    pub(crate) kept: Vec<String>,
+    pub(crate) diff_summary: String,
+}
+
 pub(super) fn preview_conversation_checkpoint_via_harness(
     harness: &std::sync::Arc<std::sync::RwLock<lilia_harness::LiliaHarnessRuntime>>,
     conversation_id: &str,
     turn_id: &str,
-) -> Result<(Vec<String>, Vec<String>, String), String> {
+) -> Result<CheckpointPreview, String> {
     let parsed_conversation =
         ConversationId::new(conversation_id).map_err(|err| err.to_string())?;
     let guard = harness.read().unwrap_or_else(|e| e.into_inner());
     let preview = guard
         .preview_conversation_checkpoint_restore(&parsed_conversation, turn_id)
         .map_err(|err| err.to_string())?;
-    let mut files = Vec::new();
+    // By the new name; some files go back by way of other names.
+    let mut moved: BTreeMap<String, String> = BTreeMap::new();
+    for (from, to) in preview.moves {
+        let origin = moved.remove(&from).unwrap_or(from);
+        moved.insert(to, origin);
+    }
+    let mut files: Vec<String> = moved
+        .iter()
+        .map(|(to, from)| format!("[移回] {from} → {to}"))
+        .collect();
     let mut diff_chunks = Vec::new();
     for file in preview.files {
         let action_label = match file.action {
@@ -923,7 +913,13 @@ pub(super) fn preview_conversation_checkpoint_via_harness(
             lilia_harness::CheckpointFileAction::Remove => "删除",
             lilia_harness::CheckpointFileAction::Unchanged => continue,
         };
-        files.push(format!("[{action_label}] {}", file.path));
+        let is_moved_only = file.unified_diff.is_empty()
+            && moved
+                .iter()
+                .any(|(to, from)| *to == file.path || *from == file.path);
+        if !is_moved_only {
+            files.push(format!("[{action_label}] {}", file.path));
+        }
         if !file.unified_diff.trim().is_empty() {
             diff_chunks.push(format!(
                 "--- [{}] {}\n{}",
@@ -931,8 +927,12 @@ pub(super) fn preview_conversation_checkpoint_via_harness(
             ));
         }
     }
-    let diff_summary = diff_chunks.join("\n\n");
-    Ok((preview.reverted_turns, files, diff_summary))
+    Ok(CheckpointPreview {
+        reverted_turns: preview.reverted_turns,
+        files,
+        kept: preview.not_undone,
+        diff_summary: diff_chunks.join("\n\n"),
+    })
 }
 
 pub(super) fn restore_conversation_checkpoint_via_harness(
@@ -940,18 +940,52 @@ pub(super) fn restore_conversation_checkpoint_via_harness(
     conversation_id: &str,
     turn_id: &str,
     rewind_conversation: bool,
-) -> Result<(usize, usize), String> {
+) -> Result<CheckpointRestoreResult, String> {
     let parsed_conversation =
         ConversationId::new(conversation_id).map_err(|err| err.to_string())?;
     let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-    let outcome = guard
+    guard
         .restore_conversation_checkpoint_with_options(
             &parsed_conversation,
             turn_id,
             rewind_conversation,
         )
-        .map_err(|err| err.to_string())?;
-    Ok((outcome.restored_files.len(), outcome.removed_files.len()))
+        .map_err(|err| err.to_string())
+}
+
+/// Tone and text of the message after a checkpoint was restored.
+fn checkpoint_restored_notice(restored: &CheckpointRestoreResult) -> (&'static str, String) {
+    const SHOWN_NAMES: usize = 3;
+    let restored_count = restored.restored_files.len();
+    let removed_count = restored.removed_files.len();
+    let counts = if removed_count > 0 {
+        format!("还原 {restored_count} 个文件，移除 {removed_count} 个文件")
+    } else {
+        format!("还原 {restored_count} 个文件")
+    };
+    let is_unchanged = restored_count + removed_count == 0;
+    let kept = &restored.not_undone;
+    if kept.is_empty() {
+        return if is_unchanged {
+            ("info", String::from("没有需要还原的改动"))
+        } else {
+            ("success", format!("已恢复代码快照（{counts}）"))
+        };
+    }
+    let mut message = if is_unchanged {
+        String::from("没有还原任何文件。")
+    } else {
+        format!("只恢复了一部分代码（{counts}）。")
+    };
+    let names = kept[..kept.len().min(SHOWN_NAMES)].join("、");
+    message.push_str(&format!("以下内容未能还原：{names}"));
+    if kept.len() > SHOWN_NAMES {
+        message.push_str(&format!(" 等 {} 项", kept.len()));
+    }
+    if restored.rewind_skipped {
+        message.push_str("。对话没有回退");
+    }
+    ("warning", message)
 }
 
 pub(crate) fn parse_unified_diff_to_hunks(raw: &str) -> Vec<DiffHunk> {

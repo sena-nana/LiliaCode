@@ -79,8 +79,8 @@ use crate::answered_by::{
 };
 use crate::ask_user::{ask_user_tool_descriptor, pending_interactions_from_events};
 use crate::checkpoint::{
-    CheckpointRestorePreview, CheckpointRestoreResult, StagedFileSnapshot,
-    WorkspaceCheckpointStore, WorkspaceCheckpointSummary, WorkspaceExecSnapshot,
+    CheckpointRestorePreview, CheckpointRestoreResult, STALE_TMP_AGE, StagedFileSnapshot,
+    StagedPreState, WorkspaceCheckpointStore, WorkspaceCheckpointSummary, WorkspaceExecSnapshot,
 };
 use crate::command_isolation::{CommandIsolationPrefs, CommandIsolationStore};
 use crate::compact::{ContextBudgetPlan, estimate_messages_tokens};
@@ -819,11 +819,46 @@ impl ConversationSessionTracker {
 #[derive(Default)]
 pub(crate) struct ConversationLiveStreamHub {
     trackers: Mutex<HashMap<String, Arc<ConversationSessionTracker>>>,
+    /// Status notes from before the conversation had a tracker.
+    waiting_notes: Mutex<HashMap<String, String>>,
+}
+
+fn interrupted_undo_note(not_brought_back: &BTreeSet<String>) -> String {
+    let mut note = String::from("上次撤销没有完成，文件已恢复到撤销之前的样子");
+    if !not_brought_back.is_empty() {
+        let names: Vec<&str> = not_brought_back.iter().map(String::as_str).collect();
+        note.push_str(&format!("，但以下内容未能恢复：{}", names.join("、")));
+    }
+    note
 }
 
 impl ConversationLiveStreamHub {
     fn new() -> Self {
         Self::default()
+    }
+
+    fn note_when_opened(&self, conversation_id: String, note: String) {
+        if let Ok(mut notes) = self.waiting_notes.lock() {
+            notes.insert(conversation_id, note);
+        }
+    }
+
+    fn new_tracker(
+        &self,
+        conversation_id: &str,
+        session_id: &str,
+        baseline_after_seq: u64,
+    ) -> Arc<ConversationSessionTracker> {
+        let tracker = ConversationSessionTracker::new(session_id, baseline_after_seq);
+        let note = self
+            .waiting_notes
+            .lock()
+            .ok()
+            .and_then(|mut notes| notes.remove(conversation_id));
+        if let Some(note) = note {
+            tracker.push_status_note(note);
+        }
+        Arc::new(tracker)
     }
 
     fn tracker_for_conversation(
@@ -836,10 +871,7 @@ impl ConversationLiveStreamHub {
         let tracker = guard
             .entry(conversation_id.to_owned())
             .or_insert_with(|| {
-                Arc::new(ConversationSessionTracker::new(
-                    initial_session_id,
-                    baseline_after_seq,
-                ))
+                self.new_tracker(conversation_id, initial_session_id, baseline_after_seq)
             })
             .clone();
         if let Ok(mut known) = tracker.known_sessions.write() {
@@ -855,10 +887,7 @@ impl ConversationLiveStreamHub {
         } else {
             guard.insert(
                 conversation_id.to_owned(),
-                Arc::new(ConversationSessionTracker::new(
-                    session_id,
-                    baseline_after_seq,
-                )),
+                self.new_tracker(conversation_id, session_id, baseline_after_seq),
             );
         }
     }
@@ -1506,6 +1535,11 @@ impl LiliaAgentEngine {
                 }),
             };
         let checkpoint_store = Arc::new(WorkspaceCheckpointStore::from_lilia_home(&lilia_home));
+        let interrupted_undos = checkpoint_store.recover();
+        let checkpoints_dir = checkpoint_store.root_dir().to_path_buf();
+        std::thread::spawn(move || {
+            WorkspaceCheckpointStore::remove_stale_files(&checkpoints_dir, STALE_TMP_AGE);
+        });
         let projects = Arc::new(SessionProjects {
             workspace_root: config.workspace_root.clone(),
             store: config.product_store.clone(),
@@ -1822,6 +1856,10 @@ impl LiliaAgentEngine {
         let provider_context_windows = Arc::new(Mutex::new(initial_provider_context_windows));
         let provider_model_limits = Arc::new(Mutex::new(initial_provider_model_limits));
         let conversation_stream_hub = Arc::new(ConversationLiveStreamHub::new());
+        for (conversation_id, not_brought_back) in interrupted_undos {
+            conversation_stream_hub
+                .note_when_opened(conversation_id, interrupted_undo_note(&not_brought_back));
+        }
         let adapter_middleware = AdapterMiddlewareContext::new(
             Arc::clone(&pending_denials),
             Arc::clone(&session_context_anchors),
@@ -2784,26 +2822,45 @@ impl LiliaAgentEngine {
         self.checkpoint_store.list_session_checkpoints(session_id)
     }
 
-    pub fn preview_session_checkpoint_restore(
+    pub fn preview_conversation_checkpoint_restore(
         &self,
+        conversation_id: &str,
         session_id: &str,
         turn_id: &str,
         sandbox: &WorkspaceSandbox,
     ) -> Result<CheckpointRestorePreview, HarnessError> {
-        self.checkpoint_store
-            .preview_checkpoint_restore(sandbox, session_id, turn_id)
+        self.checkpoint_store.preview_checkpoint_restore(
+            sandbox,
+            conversation_id,
+            session_id,
+            turn_id,
+        )
     }
 
-    pub fn restore_session_checkpoint(
+    pub fn restore_conversation_checkpoint(
         &self,
+        conversation_id: &str,
         session_id: &str,
         turn_id: &str,
         sandbox: &WorkspaceSandbox,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
-        self.checkpoint_store.restore_checkpoint(
+        self.checkpoint_store.restore_conversation_checkpoint(
             sandbox,
+            conversation_id,
             session_id,
             turn_id,
+            Some(self.lsp_manager.as_ref()),
+        )
+    }
+
+    pub fn undo_last_conversation_restore(
+        &self,
+        conversation_id: &str,
+        sandbox: &WorkspaceSandbox,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        self.checkpoint_store.undo_last_restore(
+            sandbox,
+            conversation_id,
             Some(self.lsp_manager.as_ref()),
         )
     }
@@ -6512,20 +6569,26 @@ fn capture_checkpoints_for_tool_if_first_touch(
     input: &Value,
 ) -> Vec<StagedFileSnapshot> {
     let mut snapshots = Vec::new();
-    let rename_from_is_dir = tool_name == "workspace.rename_path"
-        && input
-            .get("from")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .is_some_and(|from| sandbox.resolve_existing(from).is_ok_and(|p| p.is_dir()));
     let mut truncated_paths = Vec::new();
-    for (idx, raw_path) in extract_checkpoint_target_paths(tool_name, input)
-        .into_iter()
-        .enumerate()
+    let targets = extract_checkpoint_target_paths(tool_name, input);
+    if tool_name == "workspace.rename_path"
+        && let [from, to] = targets[..]
+        && let Ok(mut moved) = WorkspaceCheckpointStore::capture_pre_move(sandbox, from, to)
     {
-        let create_dir_intent =
-            tool_name == "workspace.create_dir" || (rename_from_is_dir && idx == 1);
+        if WorkspaceCheckpointStore::capture_pre_mutation(sandbox, to).is_err() {
+            if let Some(kept) = store.capture_removed_file(sandbox, (session_id, turn_id), to)
+                && let StagedPreState::MovedFrom { saved, .. } = &mut moved.pre_state
+            {
+                saved.push(kept);
+            } else {
+                // It is replaced without a copy.
+                let _ = store.record_unsaved(sandbox, (session_id, turn_id), &[to.to_owned()]);
+            }
+        }
+        return vec![moved];
+    }
+    let create_dir_intent = tool_name == "workspace.create_dir";
+    for raw_path in targets {
         let staged_list = match WorkspaceCheckpointStore::capture_pre_mutation_recursive(
             sandbox,
             raw_path,
@@ -6533,8 +6596,14 @@ fn capture_checkpoints_for_tool_if_first_touch(
         ) {
             Ok(list) => list,
             Err(_) => {
-                truncated_paths.push(raw_path.to_owned());
-                continue;
+                let kept = (tool_name == "workspace.delete_file")
+                    .then(|| store.capture_removed_file(sandbox, (session_id, turn_id), raw_path))
+                    .flatten();
+                let Some(kept) = kept else {
+                    truncated_paths.push(raw_path.to_owned());
+                    continue;
+                };
+                vec![kept]
             }
         };
         if staged_list.len() >= 256 {
@@ -6553,7 +6622,7 @@ fn capture_checkpoints_for_tool_if_first_touch(
         }
     }
     if !truncated_paths.is_empty() {
-        let _ = store.record_truncated_paths(session_id, turn_id, &truncated_paths);
+        let _ = store.record_unsaved(sandbox, (session_id, turn_id), &truncated_paths);
     }
     snapshots
 }
@@ -6897,10 +6966,11 @@ impl HarnessPtcHookBridge {
             CallEnd::Failed | CallEnd::Unknown => None,
         };
         if !matches!(end, CallEnd::Failed) {
-            for staged in staged {
+            let sandbox = self.resolve_workspace_sandbox(Some(&sid));
+            for (staged, sandbox) in staged.into_iter().zip(sandbox.iter().cycle()) {
                 let _ = self
                     .checkpoint_store
-                    .record_staged_snapshot(&sid, &tid, staged);
+                    .record_staged_snapshot(sandbox, &sid, &tid, staged);
             }
         }
         if !matches!(end, CallEnd::Unknown) {
@@ -8191,15 +8261,15 @@ impl Runner for HookInterceptingToolRunner {
                                 }
                             }
                         } else {
-                            if let Some((sid, tid)) = &hook_ctx.checkpoint_owner {
+                            if let Some((sid, tid)) = &hook_ctx.checkpoint_owner
+                                && let Some(sandbox) = self.resolve_workspace_sandbox(Some(sid))
+                            {
                                 for staged in hook_ctx.staged_checkpoints {
                                     let _ = self
                                         .checkpoint_store
-                                        .record_staged_snapshot(sid, tid, staged);
+                                        .record_staged_snapshot(&sandbox, sid, tid, staged);
                                 }
-                                if let Some(ref pre_exec) = hook_ctx.exec_snapshot
-                                    && let Some(sandbox) = self.resolve_workspace_sandbox(Some(sid))
-                                {
+                                if let Some(ref pre_exec) = hook_ctx.exec_snapshot {
                                     let _ = self
                                         .checkpoint_store
                                         .commit_terminal_exec_delta(&sandbox, sid, tid, pre_exec);

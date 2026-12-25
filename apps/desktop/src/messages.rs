@@ -5,8 +5,8 @@ use lilia_contracts::{
     MilestoneId, ProductMilestone, ProductRevision, ProductTask, ProductTaskStatus, TaskId,
 };
 use lilia_harness::{
-    BrowserScope, ConversationChanges, DiscoveredProviderModel, ProviderConnectionTestResult,
-    UsageRange,
+    BrowserScope, CheckpointRestoreResult, ConversationChanges, DiscoveredProviderModel,
+    ProviderConnectionTestResult, UsageRange,
 };
 use lilia_product::{MilestoneChange, TaskChange};
 use nana_ui::runtime::{ActionId, StableNodeId};
@@ -14,6 +14,7 @@ use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
 use nana_ui_platform::WindowId;
 
+use crate::app::CheckpointPreview;
 use crate::store::{
     AwaitedMessage, ChangeView, MessageHits, MilestoneField, OverviewAnswer, ReviewComment,
     SettingsSection, TaskField, UsageAnswer, WorkbenchTab,
@@ -462,16 +463,13 @@ pub enum ConversationMsg {
     CodeCheckpointPreviewLoaded {
         conversation_id: String,
         turn_id: String,
-        reverted_turns: Vec<String>,
-        files: Vec<String>,
-        diff_summary: String,
-        error: Option<String>,
+        result: Result<CheckpointPreview, String>,
     },
     CodeCheckpointRestored {
         conversation_id: String,
         turn_id: String,
         rewind_conversation: bool,
-        result: Result<(usize, usize), String>,
+        result: Result<CheckpointRestoreResult, String>,
     },
     ToggleAskUserOption {
         interaction_id: String,
