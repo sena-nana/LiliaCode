@@ -1,6 +1,7 @@
 //! Milestone commands. Which tasks belong to a milestone is a field of the tasks, see
 //! [`crate::TaskChange::SetMilestone`].
 
+mod note;
 mod progress;
 mod prompt;
 
@@ -14,11 +15,13 @@ use crate::service::{Applied, AppliedEvent};
 use crate::task::{MILESTONE_CHANGED, invalid, not_found, optional_text, refused};
 use crate::{CommandError, CommandValue, MilestoneChange, MilestonePatch, NewMilestone, TaskName};
 
+pub(crate) use note::save as save_note;
+pub use note::{MILESTONE_NOTE_MAX_CHARS, MILESTONE_NOTE_SAVED, NoteState, note_basis, note_state};
 pub use progress::{
     MilestoneOverview, MilestoneProgress, TaskCounts, milestone_overview, milestone_progress,
     tasks_to_add,
 };
-pub use prompt::milestone_prompt;
+pub use prompt::{milestone_note_prompt, milestone_prompt};
 
 /// The statuses a user may choose for a milestone that has `status` now. A completed or cancelled
 /// one must be reopened first.

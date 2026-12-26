@@ -223,7 +223,7 @@ impl ProductTx<'_> {
             &format!(
                 "INSERT INTO tasks({TASK_COLUMNS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                         ?17, ?18, ?19, ?20)"
+                         ?17, ?18, ?19, ?20, ?21)"
             ),
         )?;
         self.store_dependencies(task)
@@ -251,7 +251,7 @@ impl ProductTx<'_> {
                assignment_id = ?7, completion_criteria_json = ?8, milestone_id = ?9,
                workflow_id = ?10, agent_profile_id = ?11, blocked_reason = ?12, sort_order = ?13,
                archived = ?14, tags_json = ?15, created_at = ?16, updated_at = ?17, revision = ?18,
-               remind_when_ready = ?19, ready_notice = ?20
+               remind_when_ready = ?19, ready_notice = ?20, principle_ids_json = ?21
              WHERE id = ?1",
         )?;
         self.conn
@@ -325,7 +325,7 @@ impl ProductTx<'_> {
         Ok(unreferenced)
     }
 
-    fn raise_revisions(
+    pub(crate) fn raise_revisions(
         &self,
         sql: &str,
         referred_to: &str,
@@ -389,7 +389,8 @@ impl ProductTx<'_> {
         update_entity_on(self.conn, &ProductEntity::Milestone(milestone), expected)
     }
 
-    /// Deletes a milestone. Its tasks stay, lose the reference and have their revisions raised.
+    /// Deletes a milestone with its note. Its tasks stay, lose the reference and have their
+    /// revisions raised.
     /// Returns them.
     pub fn delete_milestone(
         &self,
@@ -400,6 +401,7 @@ impl ProductTx<'_> {
              WHERE milestone_id = ?1 RETURNING id, revision",
             id.as_str(),
         )?;
+        self.delete_milestone_note(id)?;
         self.conn
             .execute(
                 "DELETE FROM product_entities WHERE kind = 'milestone' AND id = ?1",
@@ -607,6 +609,7 @@ impl ProductTx<'_> {
                     task.revision.get() as i64,
                     task.remind_when_ready,
                     task.ready_notice,
+                    encode_json(&task.principle_ids)?,
                 ],
             )
             .map_err(db_err)?;
@@ -629,7 +632,10 @@ impl ProductTx<'_> {
 /// A revision that is not a positive number counts as the first one.
 const READABLE_REVISION: &str = "MAX(CAST(revision AS INTEGER), 1)";
 
-fn map_revision(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<ProductRevision> {
+pub(crate) fn map_revision(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<ProductRevision> {
     ProductRevision::new(row.get::<_, i64>(column)? as u64).map_err(invalid_id)
 }
 
@@ -657,7 +663,7 @@ fn read_project_tasks(
                 let id = row.get_ref(0).map_err(db_err)?;
                 unreadable.push(UnreadableTask {
                     id: id.as_str().unwrap_or_default().into(),
-                    revision: map_revision(row, 20).map_err(db_err)?,
+                    revision: map_revision(row, 21).map_err(db_err)?,
                     error: error.to_string(),
                 });
             }

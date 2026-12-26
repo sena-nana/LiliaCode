@@ -499,6 +499,7 @@ fn offscreen_snapshots_render_signature_timeline_in_light_and_dark_themes() {
             checkpoint_file_count: 0,
             attached_files: Vec::new(),
             recalled_memories: Vec::new(),
+            used_principles: Vec::new(),
         },
         TimelineEntryRow::step(
             "sig-step-expanded",

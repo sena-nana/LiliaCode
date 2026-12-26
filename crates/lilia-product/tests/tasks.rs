@@ -7,8 +7,8 @@ use lilia_contracts::{
     TaskId, WorkflowRunId,
 };
 use lilia_product::{
-    CommandError, CommandOutcome, CommandResult, CommandValue, NewTask, ProductCommand,
-    ProductService, TaskChange, TaskPatch, readiness, waiting_tasks,
+    CommandError, CommandOutcome, CommandResult, CommandValue, NEW_TASKS_MAX, NEW_TASKS_MAX_CHARS,
+    NewTask, ProductCommand, ProductService, TaskChange, TaskPatch, readiness, waiting_tasks,
 };
 use lilia_storage::{HomeWriter, LiliaDataPaths, SqliteProductStore, WriterRole};
 
@@ -1310,4 +1310,55 @@ fn a_command_without_an_actor_is_refused() {
     let missing = TaskId::new("missing").unwrap();
     assert!(bench.service.task(&missing).is_err());
     assert_eq!(bench.events(), 0);
+}
+
+#[test]
+fn several_tasks_are_created_together_or_not_at_all() {
+    let bench = Bench::new();
+    let before = bench.create("Before");
+    let new = |title: &str| NewTask::new(project_id("p-1"), title);
+    let mut last = new("Last");
+    last.depends_on = vec![before.id.clone()];
+    let command = ProductCommand::CreateTasks(vec![new("First"), last.clone()]);
+    let key = meta("several", None);
+    let outcome = bench.service.execute(&key, &command).unwrap();
+
+    let created: Vec<ProductTask> = outcome.tasks().into_iter().cloned().collect();
+    let titles: Vec<&str> = created.iter().map(|task| &*task.title).collect();
+    assert_eq!(titles, ["First", "Last"]);
+    assert_eq!(created[1].depends_on, std::slice::from_ref(&before.id));
+    let stored = || bench.service.tasks_in_project(&project_id("p-1")).unwrap();
+    assert_eq!(stored()[1..], created);
+    let ids: Vec<_> = outcome
+        .events
+        .iter()
+        .map(|event| &event.entity_id)
+        .collect();
+    assert_eq!(ids, [created[0].id.as_str(), created[1].id.as_str()]);
+    let again = bench.service.execute(&key, &command).unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.tasks(), outcome.tasks());
+    assert_eq!(stored().len(), 3);
+
+    let events = bench.events();
+    let try_create = |new: Vec<NewTask>| {
+        let command = ProductCommand::CreateTasks(new);
+        bench.service.execute(&meta(&unique(), None), &command)
+    };
+    last.depends_on = vec![TaskId::new("missing").unwrap()];
+    try_create(vec![new("Good"), last]).unwrap_err();
+    let mut long = new("Long");
+    long.description = Some("x".repeat(NEW_TASKS_MAX_CHARS - 5));
+    for refused in [
+        Vec::new(),
+        vec![new("One"); NEW_TASKS_MAX + 1],
+        vec![long.clone(), new("Two")],
+    ] {
+        assert!(matches!(
+            product_error(try_create(refused)),
+            ProductError::InvalidInput { field, .. } if field == "tasks"
+        ));
+    }
+    assert_eq!((stored().len(), bench.events()), (3, events));
+    try_create(vec![long, new("2")]).unwrap();
 }

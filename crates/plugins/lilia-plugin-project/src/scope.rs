@@ -125,6 +125,7 @@ pub(crate) fn command_error(error: CommandError) -> AgentError {
         CommandError::UnfinishedTasks { .. } => {
             AgentError::new("task.invalid_state", error.to_string())
         }
+        CommandError::NoteOutdated => AgentError::new("task.stale", error.to_string()),
         CommandError::Stale { .. } => AgentError::new("task.stale", error.to_string()),
     }
 }

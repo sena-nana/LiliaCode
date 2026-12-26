@@ -16,7 +16,7 @@ use lilia_contracts::{
     ConversationWorkspace, DEFAULT_WORKSPACE_PROJECT_NAME, ExpectedRevision, MilestoneId,
     ProductConversation, ProductEntity, ProductEntityKind, ProductError, ProductMilestone,
     ProductResult, ProductRevision, ProductTask, ProductTaskPriority, ProductTaskStatus,
-    ProductWorkflow, Project, ProjectArchiveState, ProjectId, TaskId, WorkflowId,
+    ProductWorkflow, Project, ProjectArchiveState, ProjectAssetId, ProjectId, TaskId, WorkflowId,
     default_workspace_project_id, is_default_workspace_project_id,
 };
 
@@ -136,13 +136,12 @@ impl SqliteProductStore {
         self.with_conn(|conn| {
             let git_workspace_json = encode_json(&project.git_workspace)?;
             let settings_json = encode_json(&project.settings)?;
-            let asset_ids_json = encode_json(&project.asset_ids)?;
             conn.execute(
                 r#"INSERT INTO projects(
                      id, name, workspace_path, pinned, sort_order, archive,
-                     git_workspace_json, settings_json, asset_ids_json, revision
+                     git_workspace_json, settings_json, revision
                    )
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                    ON CONFLICT(id) DO UPDATE SET
                      name=excluded.name,
                      workspace_path=excluded.workspace_path,
@@ -151,7 +150,6 @@ impl SqliteProductStore {
                      archive=excluded.archive,
                      git_workspace_json=excluded.git_workspace_json,
                      settings_json=excluded.settings_json,
-                     asset_ids_json=excluded.asset_ids_json,
                      revision=excluded.revision"#,
                 params![
                     project.id.as_str(),
@@ -162,7 +160,6 @@ impl SqliteProductStore {
                     archive_to_str(project.archive),
                     git_workspace_json,
                     settings_json,
-                    asset_ids_json,
                     project.revision.get() as i64,
                 ],
             )
@@ -188,7 +185,7 @@ impl SqliteProductStore {
         self.with_conn(|conn| {
             conn.query_row(
                 r#"SELECT id, name, workspace_path, pinned, sort_order, archive,
-                          git_workspace_json, settings_json, asset_ids_json, revision
+                          git_workspace_json, settings_json, revision
                    FROM projects WHERE id = ?1"#,
                 params![id.as_str()],
                 map_project_row,
@@ -207,7 +204,7 @@ impl SqliteProductStore {
             let mut stmt = conn
                 .prepare(
                     r#"SELECT id, name, workspace_path, pinned, sort_order, archive,
-                              git_workspace_json, settings_json, asset_ids_json, revision
+                              git_workspace_json, settings_json, revision
                        FROM projects
                        ORDER BY pinned DESC, sort_order ASC, id ASC"#,
                 )
@@ -258,7 +255,9 @@ impl SqliteProductStore {
         })
     }
 
-    /// Deletes a project. Its tasks, milestones and conversations move to the default workspace.
+    /// Deletes a project. Its tasks, milestones, conversations, workflows and assets move to the
+    /// default workspace. The assets are switched off there: they were not meant for its
+    /// conversations.
     pub fn delete_project(&self, project_id: &ProjectId) -> ProductResult<()> {
         if is_default_workspace_project_id(project_id.as_str()) {
             return Err(ProductError::InvalidState {
@@ -290,6 +289,7 @@ impl SqliteProductStore {
             move_milestones_on(&transaction, project_id, &default_project.id)?;
             let tx = ProductTx { conn: &transaction };
             tx.move_workflows(project_id, &default_project.id)?;
+            tx.move_assets(project_id, &default_project.id)?;
             transaction
                 .execute(
                     "DELETE FROM projects WHERE id = ?1",
@@ -420,6 +420,9 @@ impl ProductRepository for SqliteProductStore {
                         id: id.into(),
                     })
             }
+            ProductEntityKind::ProjectAsset => ProjectAssetId::new(id)
+                .and_then(|id| self.get_asset(&id))
+                .map(ProductEntity::ProjectAsset),
             _ => self.with_conn(|conn| {
                 entity_on(conn, kind, id)?.ok_or_else(|| ProductError::NotFound {
                     entity: kind.as_str().into(),
@@ -446,6 +449,12 @@ impl ProductRepository for SqliteProductStore {
             ProductEntityKind::Binding => self
                 .list_all_bindings()
                 .map(|values| values.into_iter().map(ProductEntity::Binding).collect()),
+            ProductEntityKind::ProjectAsset => self.list_assets().map(|values| {
+                values
+                    .into_iter()
+                    .map(ProductEntity::ProjectAsset)
+                    .collect()
+            }),
             _ => self.with_conn(|conn| {
                 let mut stmt = conn
                     .prepare(
@@ -629,8 +638,8 @@ fn insert_project_on(conn: &Connection, project: &Project) -> ProductResult<()> 
     conn.execute(
         r#"INSERT INTO projects(
              id, name, workspace_path, pinned, sort_order, archive,
-             git_workspace_json, settings_json, asset_ids_json, revision
-           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"#,
+             git_workspace_json, settings_json, revision
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#,
         params![
             project.id.as_str(),
             project.name,
@@ -640,7 +649,6 @@ fn insert_project_on(conn: &Connection, project: &Project) -> ProductResult<()> 
             archive_to_str(project.archive),
             encode_json(&project.git_workspace)?,
             encode_json(&project.settings)?,
-            encode_json(&project.asset_ids)?,
             project.revision.get() as i64,
         ],
     )
@@ -717,6 +725,7 @@ macro_rules! milestone_field {
         )
     };
 }
+pub(crate) use milestone_field;
 
 /// The milestones of a project in their order, without those that cannot be read.
 pub(crate) fn milestones_on(
@@ -906,7 +915,7 @@ fn ensure_default_workspace_project_on(
 pub(crate) fn load_project_on(conn: &Connection, id: &ProjectId) -> ProductResult<Option<Project>> {
     conn.query_row(
         r#"SELECT id, name, workspace_path, pinned, sort_order, archive,
-                  git_workspace_json, settings_json, asset_ids_json, revision
+                  git_workspace_json, settings_json, revision
            FROM projects WHERE id = ?1"#,
         params![id.as_str()],
         map_project_row,
@@ -919,7 +928,6 @@ fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
     let archive: String = row.get(5)?;
     let git_workspace_json: Option<String> = row.get(6)?;
     let settings_json: String = row.get(7)?;
-    let asset_ids_json: String = row.get(8)?;
     Ok(Project {
         id: ProjectId::new(row.get::<_, String>(0)?).map_err(invalid_id)?,
         name: row.get(1)?,
@@ -933,15 +941,14 @@ fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
             .transpose()?
             .flatten(),
         settings: decode_json(&settings_json)?,
-        asset_ids: decode_json(&asset_ids_json)?,
-        revision: ProductRevision::new(row.get::<_, i64>(9)? as u64).map_err(invalid_id)?,
+        revision: ProductRevision::new(row.get::<_, i64>(8)? as u64).map_err(invalid_id)?,
     })
 }
 
 pub(crate) const TASK_COLUMNS: &str = "id, project_id, title, description, status, priority, \
      assignment_id, completion_criteria_json, milestone_id, workflow_id, agent_profile_id, \
      blocked_reason, sort_order, archived, tags_json, created_at, updated_at, revision, \
-     remind_when_ready, ready_notice";
+     remind_when_ready, ready_notice, principle_ids_json";
 
 pub(crate) fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductTask> {
     let status: String = row.get(4)?;
@@ -951,6 +958,7 @@ pub(crate) fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductT
     let milestone_id: Option<String> = row.get(8)?;
     let workflow_id: Option<String> = row.get(9)?;
     let tags_json: String = row.get(14)?;
+    let principle_ids_json: String = row.get(20)?;
     Ok(ProductTask {
         id: TaskId::new(row.get::<_, String>(0)?).map_err(invalid_id)?,
         project_id: ProjectId::new(row.get::<_, String>(1)?).map_err(invalid_id)?,
@@ -979,6 +987,7 @@ pub(crate) fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductT
         sort_order: row.get(12)?,
         archived: row.get::<_, i64>(13)? != 0,
         tags: decode_json(&tags_json)?,
+        principle_ids: decode_json(&principle_ids_json)?,
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
         revision: ProductRevision::new(row.get::<_, i64>(17)? as u64).map_err(invalid_id)?,
@@ -1028,7 +1037,7 @@ mod tests {
 
     use super::*;
     use crate::WriterRole;
-    use lilia_contracts::{AgentSessionRef, ConversationWorktree, GitWorkspaceRef, ProjectAssetId};
+    use lilia_contracts::{AgentSessionRef, ConversationWorktree, GitWorkspaceRef};
 
     fn conversation(store: &SqliteProductStore, id: &str) -> ProductConversation {
         let project = store.ensure_default_workspace_project(None).unwrap();
@@ -1103,7 +1112,6 @@ mod tests {
             .settings
             .values
             .insert("theme".into(), "system".into());
-        project.asset_ids = vec![ProjectAssetId::new("asset-1").unwrap()];
         store.upsert_project(&project).unwrap();
         insert_task(&store, "task-1", "p1");
         let stored = ProductConversation {

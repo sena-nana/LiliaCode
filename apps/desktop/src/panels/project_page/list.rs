@@ -170,17 +170,19 @@ pub(super) fn build_list(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 pub(super) fn tasks_failed(title: &'static str) -> impl IntoView {
-    load_failed(title, target_ids::TASKS_RETRY, || ProjectPageMsg::Reload)
+    let reload = || ProjectPageMsg::Reload;
+    load_failed(title, "重试", target_ids::TASKS_RETRY, reload)
 }
 
 pub(super) fn load_failed(
     title: &'static str,
+    action: &'static str,
     retry: &'static str,
     message: fn() -> ProjectPageMsg,
 ) -> impl IntoView {
     widget(centered_empty_slot()).children(
         empty_state(title).action(bind_target(
-            button("重试")
+            button(action)
                 .kind(ButtonKind::Subtle)
                 .on_cx(move |_, _: &Activate, cx| {
                     send(cx, message());

@@ -18,6 +18,8 @@ pub struct TurnResult {
     pub added_lines: usize,
     pub removed_lines: usize,
     pub incomplete: bool,
+    pub ran_tests: bool,
+    pub took_screenshot: bool,
     pub lines: Vec<TurnResultLine>,
 }
 
@@ -33,6 +35,7 @@ pub enum ResultState {
     Failed,
     Unclear,
     Passed,
+    Screenshot,
     NotRun,
     Open,
 }
@@ -92,11 +95,22 @@ impl From<TurnSummary> for TurnResult {
                 command: None,
             });
         }
-        if summary
+        let ran_tests = summary
             .checks
             .iter()
-            .all(|check| check.kind == CheckKind::Checks)
-        {
+            .any(|check| check.kind != CheckKind::Checks);
+        let only_took_screenshot = summary.took_screenshot
+            && summary.files_changed == 0
+            && !summary.incomplete
+            && !summary.ran_commands
+            && summary.checks.is_empty();
+        if only_took_screenshot {
+            lines.push(TurnResultLine {
+                state: ResultState::Screenshot,
+                label: String::from("已截图"),
+                command: None,
+            });
+        } else if !ran_tests {
             lines.push(TurnResultLine {
                 state: ResultState::NotRun,
                 label: String::from("未运行测试"),
@@ -121,6 +135,8 @@ impl From<TurnSummary> for TurnResult {
             added_lines: summary.added_lines,
             removed_lines: summary.removed_lines,
             incomplete: summary.incomplete,
+            ran_tests,
+            took_screenshot: summary.took_screenshot,
             lines,
         }
     }

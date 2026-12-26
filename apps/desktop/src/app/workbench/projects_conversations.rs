@@ -318,6 +318,7 @@ impl LiliaDesktopApp {
         if is_gone {
             let awaited = store.conversation().timeline().awaited_message();
             awaited.set(None);
+            store.outputs().awaited().set(None);
             self.show_toast(store, "error", "会话已不存在");
             cx.flush_reactive()?;
             return Ok(());

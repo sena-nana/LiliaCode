@@ -48,6 +48,12 @@ pub struct TurnSummary {
     pub incomplete: bool,
     /// Test and check commands in the order they ran. A repeated command keeps its newest result.
     pub checks: Vec<TurnCheck>,
+    /// Any command, also one that is not in `checks`. Older records do not tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ran_commands: bool,
+    /// Older records do not tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub took_screenshot: bool,
     pub unfinished_todos: Vec<String>,
 }
 
@@ -97,6 +103,8 @@ struct TurnRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended_at_unix_ms: Option<u64>,
     commands: Vec<CommandRecord>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    took_screenshot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     summary: Option<TurnSummary>,
 }
@@ -113,6 +121,9 @@ struct CommandRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     elsewhere: bool,
     running: bool,
+    /// Older records do not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     process_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,6 +139,31 @@ fn requested_command(input: &Value) -> TerminalExecRequest {
         args: serde_json::from_value(field("args")).unwrap_or_default(),
         ..TerminalExecRequest::new(field("program").as_str().unwrap_or_default())
     }
+}
+
+/// The same for calls that are told the same command and directory.
+pub(crate) fn command_identity(input: &Value) -> String {
+    let field = |name: &str| input.get(name).cloned().unwrap_or_default();
+    let identity = Value::from(vec![field("program"), field("args"), field("cwd")]);
+    sha256_hex(identity.to_string().as_bytes())
+}
+
+/// The same for calls that run the same command, in any directory.
+pub(crate) fn program_identity(input: &Value) -> String {
+    let request = requested_command(input);
+    let identity = Value::from(vec![Value::from(request.program), request.args.into()]);
+    sha256_hex(identity.to_string().as_bytes())
+}
+
+/// A command with tests that a turn ran in its own directory.
+pub(crate) struct TestRun {
+    pub(crate) turn_id: String,
+    /// See [`command_identity`].
+    pub(crate) identity: String,
+    pub(crate) check: TurnCheck,
+    /// When it started, or when its turn ended in older records.
+    pub(crate) at_unix_ms: Option<u64>,
+    pub(crate) is_start_known: bool,
 }
 
 /// The command a tool call would run, as the user would type it.
@@ -179,16 +215,15 @@ impl WorkspaceCheckpointStore {
         if !matches!(tool_name, "terminal.exec" | "terminal.start") {
             return;
         }
-        let field = |name: &str| input.get(name).cloned().unwrap_or_default();
         let request = requested_command(input);
-        let identity = Value::from(vec![field("program"), field("args"), field("cwd")]);
         let recognized = commands::recognize(&request);
         let command = CommandRecord {
             call: call.to_owned(),
-            identity: sha256_hex(identity.to_string().as_bytes()),
+            identity: command_identity(input),
             text: commands::full(&request),
             elsewhere,
             running: true,
+            started_at_unix_ms: Some(unix_ms(SystemTime::now())),
             process_id: None,
             success_is_proof: recognized.as_ref().is_some_and(|c| c.success_is_proof),
             failure_is_proof: recognized.as_ref().is_some_and(|c| c.failure_is_proof),
@@ -327,23 +362,91 @@ impl WorkspaceCheckpointStore {
         }
     }
 
+    fn read_records(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<Result<TurnRecord, HarnessError>>, HarnessError> {
+        let entries = match fs::read_dir(self.session_dir(session_id)?) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut records = Vec::new();
+        for entry in entries {
+            records.extend(read_record(&entry?.path().join(RECORD_FILE_NAME)).transpose());
+        }
+        Ok(records)
+    }
+
+    /// A screenshot stays the one of its page, so later calls name it as well.
+    pub(crate) fn record_screenshot(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        (tool_name, input): (&str, &Value),
+        output: Option<&Value>,
+    ) {
+        let is_taken = tool_name == "browser.act"
+            && input["action"] == "screenshot"
+            && output.is_some_and(|output| output["page"]["screenshotArtifact"].is_string());
+        if is_taken {
+            self.update_record(session_id, turn_id, |record| {
+                !std::mem::replace(&mut record.took_screenshot, true)
+            });
+        }
+    }
+
+    /// The commands with tests that have ended, or whose turn has. `sessions` are those of one
+    /// conversation: the one it works in now comes first, and the replaced ones hold copies of the
+    /// same turns. Also returns whether all records were read.
+    pub(crate) fn test_runs(
+        &self,
+        sessions: &[&str],
+    ) -> Result<(Vec<TestRun>, bool), HarnessError> {
+        let mut records = BTreeMap::new();
+        let mut is_whole = true;
+        for session in sessions {
+            for record in self.read_records(session)? {
+                match record {
+                    Ok(record) => {
+                        records.entry(record.turn_id.clone()).or_insert(record);
+                    }
+                    Err(_) => is_whole = false,
+                }
+            }
+        }
+        let mut runs = Vec::new();
+        for record in records.into_values() {
+            for command in record.commands {
+                let is_going_on = command.running && record.ended_at_unix_ms.is_none();
+                let has_tests = |check: &TurnCheck| check.kind != CheckKind::Checks;
+                if let Some(check) = command.check.filter(has_tests)
+                    && !command.elsewhere
+                    && !is_going_on
+                {
+                    runs.push(TestRun {
+                        turn_id: record.turn_id.clone(),
+                        identity: command.identity,
+                        check,
+                        at_unix_ms: command.started_at_unix_ms.or(record.ended_at_unix_ms),
+                        is_start_known: command.started_at_unix_ms.is_some(),
+                    });
+                }
+            }
+        }
+        Ok((runs, is_whole))
+    }
+
     fn turn_summaries(
         &self,
         session_id: &str,
     ) -> Result<BTreeMap<String, TurnSummary>, HarnessError> {
-        let session_dir = self.session_dir(session_id)?;
-        let entries = match fs::read_dir(&session_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(error) => return Err(error.into()),
-        };
         let mut summaries = BTreeMap::new();
-        for entry in entries {
-            let record = read_record(&entry?.path().join(RECORD_FILE_NAME));
-            if let Ok(Some(TurnRecord {
+        for record in self.read_records(session_id)? {
+            if let Ok(TurnRecord {
                 summary: Some(summary),
                 ..
-            })) = record
+            }) = record
             {
                 summaries.insert(summary.turn_id.clone(), summary);
             }
@@ -447,7 +550,12 @@ impl LiliaAgentEngine {
                 }
                 record.ended_at_unix_ms = Some(unix_ms(SystemTime::now()));
                 let mut commands = record.commands.iter().filter(|c| !c.elsewhere).peekable();
-                if changes.files == 0 && !changes.incomplete && commands.peek().is_none() {
+                let ran_commands = commands.peek().is_some();
+                if changes.files == 0
+                    && !changes.incomplete
+                    && !ran_commands
+                    && !record.took_screenshot
+                {
                     return false;
                 }
                 let mut checks: Vec<(&str, TurnCheck)> = Vec::new();
@@ -467,6 +575,8 @@ impl LiliaAgentEngine {
                     removed_lines: changes.removed_lines,
                     incomplete: changes.incomplete,
                     checks,
+                    ran_commands,
+                    took_screenshot: record.took_screenshot,
                     unfinished_todos: self.unfinished_todos(session_id),
                 });
                 true
@@ -641,7 +751,8 @@ fn usage_by_turn(events: &[AgentEventEnvelope]) -> BTreeMap<&str, Vec<AnsweredUs
 }
 
 impl LiliaHarnessRuntime {
-    /// Summaries of the turns of `conversation` that changed files or ran commands, by turn.
+    /// Summaries of the turns of `conversation` that changed files, ran commands or took
+    /// screenshots, by turn.
     pub fn turn_summaries(
         &self,
         conversation: &ConversationId,

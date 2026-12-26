@@ -4,7 +4,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use lilia_contracts::ConversationId;
-use lilia_harness::{AgentRunStatus, HookEvent, HookRule, HookScope, LiliaPermissionMode};
+use lilia_harness::{
+    AgentRunStatus, ConversationRunState, HookEvent, HookRule, HookScope, LiliaPermissionMode,
+};
 use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
 use nana_ui::RuntimeProgramUpdate;
 use nana_ui::runtime::view::StorePath;
@@ -587,13 +589,22 @@ fn a_stopped_compaction_is_no_failure() {
         .harness_arc();
     let executor = harness.read().unwrap().turn_executor();
     let (asked, is_asked) = channel();
+    let (go_on, may_go_on) = channel::<()>();
     conversation.adapter.set_script(move |_| {
         asked.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(600));
+        may_go_on.recv().unwrap();
         text(ANSWER)
     });
     let of_phone = std::thread::spawn(move || executor.run_conversation_prompt(&id, "手机一"));
     is_asked.recv().unwrap();
+    // Until then there is nothing to stop in the window.
+    conversation
+        .running
+        .turn_until("the window knows of the run", |running| {
+            let rows = running.store(MAIN).shell().conversations().get_untracked();
+            let mut states = rows.iter().map(|row| row.run_state);
+            states.any(|state| state == ConversationRunState::Running)
+        });
     let toast = |running: &Running| {
         let shell = running.store(MAIN).shell();
         let (tone, words) = (shell.toast_tone(), shell.toast_message());
@@ -603,6 +614,7 @@ fn a_stopped_compaction_is_no_failure() {
     let begun = toast(&conversation.running);
     std::thread::sleep(Duration::from_millis(100));
     conversation.dispatch(ConversationMsg::StopGeneration);
+    go_on.send(()).unwrap();
     conversation
         .running
         .turn_until("the compaction ended", |running| toast(running) != begun);

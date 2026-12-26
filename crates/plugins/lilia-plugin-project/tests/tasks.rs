@@ -1,18 +1,19 @@
 use std::sync::Arc;
 
 use lilia_contracts::{
-    Actor, AgentSessionBinding, AgentSessionRef, BindingId, ConversationId, IdempotencyKey,
-    ProductCommandMeta, ProductConversation, ProductMilestone, ProductMilestoneStatus,
-    ProductRevision, ProductTask, ProductTaskStatus, Project, ProjectArchiveState, ProjectId,
-    TaskId,
+    Actor, AgentSessionBinding, AgentSessionRef, AssetContent, AssetUsage, BindingId,
+    ConversationId, DesignPrinciple, IdempotencyKey, ProductCommandMeta, ProductConversation,
+    ProductMilestone, ProductMilestoneStatus, ProductRevision, ProductTask, ProductTaskStatus,
+    Project, ProjectArchiveState, ProjectAsset, ProjectId, TaskId,
 };
 use lilia_plugin_project::{
     ApprovalChange, ApprovalDescription, Outdated, TaskScope, TaskTools, WRITE_TOOLS, check_call,
-    criteria_only, current_task_context, describe_approval, execute_tool_request, tool_descriptors,
+    criteria_only, current_task_context, describe_approval, execute_tool_request,
+    principles_context, tool_descriptors, used_principle,
 };
 use lilia_product::{
-    CommandOutcome, MilestoneChange, NewMilestone, NewTask, ProductCommand, ProductService,
-    TaskChange, TaskPatch,
+    AssetChange, AssetPatch, CommandOutcome, MilestoneChange, NewAsset, NewMilestone, NewTask,
+    ProductCommand, ProductService, TaskChange, TaskPatch,
 };
 use lilia_storage::SqliteProductStore;
 use mutsuki_agent_contracts::{
@@ -168,6 +169,49 @@ impl Bench {
         describe_approval(&self.tools, &request, &asked.input)
             .unwrap()
             .unwrap()
+    }
+
+    fn principle(
+        &self,
+        project_id: &str,
+        title: &str,
+        text: &str,
+        usage: AssetUsage,
+    ) -> ProjectAsset {
+        let content = AssetContent::DesignPrinciple(DesignPrinciple {
+            title: title.into(),
+            text: text.into(),
+            ..DesignPrinciple::default()
+        });
+        let new = NewAsset {
+            project_id: project(project_id),
+            content,
+            usage,
+        };
+        let outcome = self.run(ProductCommand::CreateAsset(new), None);
+        outcome.asset().unwrap().clone()
+    }
+
+    fn change_usage(&self, asset: &ProjectAsset, usage: AssetUsage) -> ProjectAsset {
+        let command = ProductCommand::ChangeAsset {
+            id: asset.id.clone(),
+            change: AssetChange::Edit(AssetPatch {
+                usage: Some(usage),
+                ..AssetPatch::default()
+            }),
+        };
+        let outcome = self.run(command, Some(asset.revision));
+        outcome.asset().unwrap().clone()
+    }
+
+    fn link(&self, task: &ProductTask) -> ProductTask {
+        let conversation = ConversationId::new("c-1").unwrap();
+        self.change(task, TaskChange::LinkConversation(conversation))
+    }
+
+    fn tasks(&self, project_id: &str) -> Vec<ProductTask> {
+        let tasks = self.tools.service.tasks_in_project(&project(project_id));
+        tasks.unwrap()
     }
 
     fn stored(&self, id: &TaskId) -> ProductTask {
@@ -1039,4 +1083,362 @@ fn an_agent_reads_milestones_and_puts_tasks_into_them_with_approval() {
     rename["title"] = json!("改名");
     rename.as_object_mut().unwrap().remove("milestone_id");
     assert_eq!(bench.describe("task.update", rename).changes.len(), 1);
+}
+
+#[test]
+fn a_turn_gets_what_always_applies_and_what_the_task_chose() {
+    let bench = Bench::new();
+    let task = bench.link(&bench.create("p-1", "Task", &[]));
+    let always = bench.principle("p-1", "一个入口", "都走命令", AssetUsage::Always);
+    let chosen = bench.principle("p-1", "可以取消", "超过一秒", AssetUsage::WithTask);
+    let other = bench.principle("p-1", "少用弹窗", "放进页面", AssetUsage::WithTask);
+    let off = bench.principle("p-1", "停用的", "旧规则", AssetUsage::Disabled);
+    bench.principle("p-2", "Foreign", "elsewhere", AssetUsage::Always);
+    bench.change(&task, TaskChange::SetPrinciples(vec![chosen.id.clone()]));
+
+    let used = || {
+        let texts = principles_context(&bench.tools, SESSION, |_| true).into_iter();
+        texts
+            .filter_map(|part| used_principle(&part.source_id, &part.text))
+            .map(|used| (used.id, used.title, used.version))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        used(),
+        [
+            (always.id.clone(), "一个入口".into(), 1),
+            (chosen.id.clone(), "可以取消".into(), 1)
+        ]
+    );
+    let parts = principles_context(&bench.tools, SESSION, |_| true);
+    assert!(parts[1].text.contains("超过一秒"));
+    let list = &parts.last().unwrap().text;
+    assert!(list.contains("少用弹窗") && list.contains(other.id.as_str()));
+    assert!(!list.contains("放进页面"), "only its title is given");
+    let all: String = parts.iter().map(|part| part.text.as_str()).collect();
+    assert!(!all.contains("旧规则") && !all.contains("elsewhere"));
+
+    // The user switched it off, whatever the task says.
+    bench.change_usage(&chosen, AssetUsage::Disabled);
+    assert_eq!(used().len(), 1);
+    assert_eq!(used()[0].0, always.id);
+    let listed = bench.call("principle.list", "l", json!({})).unwrap();
+    assert_eq!(listed["total"], 2);
+    let read = bench.call("principle.get", "g", json!({ "principle_id": off.id }));
+    assert_eq!(read.unwrap()["text"], "旧规则");
+}
+
+#[test]
+fn a_principle_that_does_not_fit_is_listed_and_not_cut() {
+    let bench = Bench::new();
+    let long = "长".repeat(6_000);
+    for title in ["第一", "第二", "第三"] {
+        bench.principle("p-1", title, &long, AssetUsage::Always);
+    }
+    bench.principle("p-1", "第四", "短", AssetUsage::Always);
+    let parts = principles_context(&bench.tools, SESSION, |_| true);
+    let titles: Vec<_> = parts
+        .iter()
+        .filter_map(|part| used_principle(&part.source_id, &part.text))
+        .map(|used| used.title)
+        .collect();
+    assert_eq!(titles, ["第一", "第二", "第四"]);
+    assert!(parts[1].text.contains(&long));
+    let list = &parts.last().unwrap().text;
+    assert!(list.contains("第三") && !list.contains(&long));
+
+    // Who cannot read the others only hears which ones apply as well.
+    bench.principle("p-1", "可选", "短", AssetUsage::WithTask);
+    let parts = principles_context(&bench.tools, SESSION, |_| false);
+    assert_eq!(parts.len(), 4);
+    let list = &parts[3].text;
+    assert!(list.contains("第三") && !list.contains("可选"));
+    assert!(!list.contains("principle.") && !list.contains("principle_id"));
+}
+
+#[test]
+fn an_agent_changes_the_text_of_a_principle_with_approval() {
+    let bench = Bench::new();
+    let input = json!({ "title": "可以\u{202e}取消", "text": "超过一秒", "usage": "with_task" });
+    let card = bench.describe("principle.create", input.clone());
+    assert_eq!(card.title, "在项目“p-1”中新建设计原则：可以取消");
+    let shown: Vec<_> = card.changes.iter().map(ApprovalChange::to_text).collect();
+    assert_eq!(shown, ["原则：超过一秒", "使用方式：任务选中时提供"]);
+    let made = bench.call("principle.create", "c", input.clone()).unwrap();
+    let again = bench.call("principle.create", "c", input).unwrap();
+    assert_eq!(again["result"], "already_applied");
+    let id = made["principle"]["id"].clone();
+    let get = || {
+        bench
+            .call("principle.get", "g", json!({ "principle_id": id }))
+            .unwrap()
+    };
+    assert_eq!(
+        (get()["version"].clone(), get()["title"].clone()),
+        (json!(1), json!("可以取消"))
+    );
+
+    let revision = get()["revision"].clone();
+    let update = json!({ "principle_id": id, "revision": revision, "scope": "访问网络的操作" });
+    let card = bench.describe("principle.update", update.clone());
+    assert_eq!(card.title, "修改设计原则：可以取消");
+    assert_eq!(
+        card.changes,
+        [ApprovalChange::Rewrite {
+            label: "适用范围",
+            before: None,
+            after: Some("访问网络的操作".into())
+        }]
+    );
+    bench.call("principle.update", "u", update.clone()).unwrap();
+    let repeated = bench.call("principle.update", "u", update.clone()).unwrap();
+    assert_eq!(repeated["result"], "already_applied");
+    let now = get();
+    assert_eq!(
+        (&now["version"], &now["text"]),
+        (&json!(2), &json!("超过一秒"))
+    );
+
+    // Whoever read the first version hears what the second one says.
+    let card = bench.describe("principle.update", update.clone());
+    assert_eq!(card.outdated, Some(Outdated::Principle));
+    let stale = bench.call("principle.update", "late", update).unwrap();
+    assert_eq!(stale["result"], "stale");
+    assert_eq!(stale["principle"]["scope"], "访问网络的操作");
+    assert_eq!(get()["version"], 2);
+}
+
+#[test]
+fn a_log_from_before_the_note_on_permissions_still_names_its_principles() {
+    let text = "Design principle of this project, to be followed where it applies: 一个入口\n\n旧";
+    let used = used_principle("asset-1@3", text).unwrap();
+    assert_eq!((used.title.as_str(), used.version), ("一个入口", 3));
+}
+
+#[test]
+fn nobody_is_asked_about_a_change_that_changes_nothing_or_of_a_disabled_principle() {
+    let bench = Bench::new();
+    let asset = bench.principle("p-1", "一个入口", "都走命令", AssetUsage::Always);
+    let update = |revision: &Value, text: &str| json!({ "principle_id": asset.id, "revision": revision, "text": text });
+    let refused = |input: &Value| {
+        let asked = request("principle.update", "call", input.clone());
+        let request = asked.approval.unwrap().request;
+        let error = check_call(&bench.tools, &request, input).unwrap_err();
+        assert_eq!(bench.refusal("principle.update", input.clone()), error.code);
+        error.code
+    };
+    let same = update(&json!(asset.revision), "都走\u{202e}命令\n");
+    assert_eq!(refused(&same), "agent.invalid_input");
+
+    let asset = bench.change_usage(&asset, AssetUsage::Disabled);
+    let other = update(&json!(asset.revision), "别的说法");
+    assert_eq!(refused(&other), "task.principle_disabled");
+    let read = bench.call("principle.get", "g", json!({ "principle_id": asset.id }));
+    assert_eq!(read.unwrap()["usage"], "disabled");
+}
+
+#[test]
+fn principles_out_of_reach_or_out_of_bounds_are_refused() {
+    let bench = Bench::new();
+    let foreign = bench.principle("p-2", "Foreign", "elsewhere", AssetUsage::Always);
+    let own = bench.principle("p-1", "Own", "here", AssetUsage::Always);
+    let id = json!({ "principle_id": foreign.id });
+    let other_project = "task.scope.other_project";
+    assert_eq!(bench.refusal("principle.get", id), other_project);
+    let change = |id: &str, fields: Value| {
+        let mut input = json!({ "principle_id": id, "revision": 1 });
+        let fields = fields.as_object().unwrap().clone();
+        input.as_object_mut().unwrap().extend(fields);
+        input
+    };
+    let into_foreign = change(foreign.id.as_str(), json!({ "text": "mine" }));
+    assert_eq!(
+        bench.refusal("principle.update", into_foreign),
+        other_project
+    );
+    for fields in [
+        json!({}),
+        json!({ "text": "" }),
+        json!({ "text": "长".repeat(6_001) }),
+        json!({ "usage": "disabled" }),
+    ] {
+        let code = bench.refusal("principle.update", change(own.id.as_str(), fields));
+        assert_eq!(code, "agent.invalid_input");
+    }
+    let new = json!({ "title": "T", "text": "t", "usage": "disabled" });
+    assert_eq!(
+        bench.refusal("principle.create", new),
+        "agent.invalid_input"
+    );
+}
+
+#[test]
+fn several_tasks_are_shown_in_one_card_and_created_together() {
+    let bench = Bench::new();
+    let release = bench.milestone("p-1", "首个版本", "");
+    let before = bench.create("p-1", "先做", &[]);
+    let input = json!({
+        "milestone_id": release.id,
+        "tasks": [
+            {
+                "title": "打包",
+                "description": "做安装包\n再试装",
+                "priority": "high",
+                "completion_criteria": ["能安装", "能卸载"],
+                "depends_on": [before.id],
+            },
+            { "title": "写说明" },
+        ],
+    });
+    let card = bench.describe("task.create_many", input.clone());
+    assert_eq!(
+        card.to_text(),
+        "在项目“p-1”中新建 2 个任务\n里程碑：“首个版本”\n任务“打包”\n  说明：做安装包\n      再试装\n  \
+         优先级：高\n  完成条件：能安装\n  完成条件：能卸载\n  依赖任务：“先做”\n任务“写说明”"
+    );
+    assert_eq!(bench.tasks("p-1"), std::slice::from_ref(&before));
+
+    let made = bench.call("task.create_many", "many", input.clone());
+    let made = made.unwrap();
+    assert_eq!(made["result"], "created");
+    let stored = bench.tasks("p-1");
+    let titles: Vec<&str> = stored[1..].iter().map(|task| &*task.title).collect();
+    assert_eq!(titles, ["打包", "写说明"]);
+    for (task, receipt) in stored[1..].iter().zip(made["tasks"].as_array().unwrap()) {
+        assert_eq!(receipt["id"], json!(task.id));
+        assert_eq!(task.milestone_id.as_ref(), Some(&release.id));
+    }
+    assert_eq!(stored[1].depends_on, [before.id]);
+    let again = bench.call("task.create_many", "many", input).unwrap();
+    assert_eq!(again["result"], "already_applied");
+    assert_eq!(bench.tasks("p-1").len(), 3);
+
+    let invalid = "agent.invalid_input";
+    for tasks in [
+        json!([]),
+        json!([{ "title": "好" }, { "title": " " }]),
+        json!([{ "title": "好", "milestone_id": release.id }]),
+        json!([{ "title": "好", "link_conversation": true }]),
+        json!([{ "title": "好", "project_id": "p-2" }]),
+    ] {
+        let input = json!({ "tasks": tasks });
+        let refused = bench.refusal("task.create_many", input);
+        assert!([invalid, "task.scope.from_host"].contains(&&*refused));
+    }
+    let id = release.id.clone();
+    let change = MilestoneChange::Delete;
+    bench.run(
+        ProductCommand::ChangeMilestone { id, change },
+        Some(release.revision),
+    );
+    let late = json!({ "milestone_id": release.id, "tasks": [{ "title": "晚了" }] });
+    let asked = request("task.create_many", "call", late.clone());
+    let asked = asked.approval.unwrap().request;
+    let card = describe_approval(&bench.tools, &asked, &late);
+    let card = card.unwrap().unwrap();
+    assert_eq!(card.outdated, Some(Outdated::Milestone));
+    let refused = bench.refusal("task.create_many", late);
+    assert_eq!(refused, "task.milestone_closed");
+    assert_eq!(bench.tasks("p-1").len(), 3);
+}
+
+#[test]
+fn a_note_is_saved_for_the_milestone_the_model_read_and_changes_nothing_else() {
+    let bench = Bench::new();
+    let release = bench.milestone("p-1", "首个版本", "");
+    let foreign = bench.milestone("p-2", "Foreign", "");
+    let task = bench.create("p-1", "打包", &[]);
+    let inside = TaskChange::SetMilestone(Some(release.id.clone()));
+    let task = bench.change(&task, inside);
+    let read = || {
+        let read = bench.call(
+            "task.milestones",
+            "m",
+            json!({ "milestone_id": release.id }),
+        );
+        read.unwrap()["milestone"].clone()
+    };
+    let note = |basis: &Value, text: &str| json!({ "milestone_id": release.id, "basis": basis, "text": text });
+    let first = read();
+    assert!(first.get("last_note").is_none());
+
+    let input = note(&first["basis"], "打包还没开始。\n没有受阻。");
+    let card = bench.describe("task.save_milestone_note", input.clone());
+    assert_eq!(
+        card.to_text(),
+        "保存进展说明\n里程碑：“首个版本”\n说明：打包还没开始。\n    没有受阻。\n依据：“打包”"
+    );
+    let saved = bench.call("task.save_milestone_note", "n-1", input.clone());
+    assert_eq!(saved.unwrap()["result"], "saved");
+    assert_eq!(bench.stored(&task.id), task);
+    let milestones = || bench.tools.service.milestones_in_project(&project("p-1"));
+    assert_eq!(milestones().unwrap(), std::slice::from_ref(&release));
+    let stored = bench
+        .tools
+        .service
+        .milestone_notes(&project("p-1"))
+        .unwrap();
+    assert_eq!(stored[0].conversation_id.as_str(), "c-1");
+    assert_eq!(
+        read()["last_note"],
+        json!({ "text": "打包还没开始。\n没有受阻。", "still_fits": true })
+    );
+
+    let card = bench.describe("task.save_milestone_note", input.clone());
+    assert_eq!(card.note.as_deref(), Some("会替换现有的进展说明。"));
+
+    let started = TaskChange::SetStatus {
+        status: ProductTaskStatus::InProgress,
+        blocked_reason: None,
+    };
+    bench.change(&task, started);
+    assert_eq!(read()["last_note"]["still_fits"], false);
+    let late = note(&first["basis"], "旧的看法");
+    let card = bench.describe("task.save_milestone_note", late.clone());
+    assert_eq!(card.outdated, Some(Outdated::Note));
+    assert!(!card.to_text().contains("旧的看法"));
+    let answer = bench.call("task.save_milestone_note", "n-2", late).unwrap();
+    assert_eq!(answer["result"], "stale");
+    // The first call again, as after a restart.
+    let again = bench.call("task.save_milestone_note", "n-1", input);
+    assert_eq!(again.unwrap()["result"], "already_applied");
+    let stored = bench
+        .tools
+        .service
+        .milestone_notes(&project("p-1"))
+        .unwrap();
+    assert_eq!(stored[0].text, "打包还没开始。\n没有受阻。");
+
+    let basis = &read()["basis"];
+    let refused = bench.refusal("task.save_milestone_note", note(basis, " "));
+    assert_eq!(refused, "agent.invalid_input");
+    let mut elsewhere = note(basis, "别的项目");
+    elsewhere["milestone_id"] = json!(foreign.id);
+    let refused = bench.refusal("task.save_milestone_note", elsewhere.clone());
+    assert_eq!(refused, "agent.not_found");
+    // As after the conversation moved to another project.
+    let inside = json!({ "milestone_id": foreign.id, "title": "晚了" });
+    let several = json!({ "milestone_id": foreign.id, "tasks": [{ "title": "晚了" }] });
+    for (tool, input) in [
+        ("task.save_milestone_note", elsewhere),
+        ("task.create", inside),
+        ("task.create_many", several),
+    ] {
+        let asked = request(tool, "call", input.clone());
+        let asked = asked.approval.unwrap().request;
+        let card = describe_approval(&bench.tools, &asked, &input);
+        assert_eq!(card.unwrap().unwrap().outdated, Some(Outdated::Elsewhere));
+    }
+
+    let last = note(basis, "晚了");
+    let id = release.id.clone();
+    let change = MilestoneChange::Delete;
+    bench.run(
+        ProductCommand::ChangeMilestone { id, change },
+        Some(release.revision),
+    );
+    let asked = request("task.save_milestone_note", "call", last.clone());
+    let asked = asked.approval.unwrap().request;
+    let card = describe_approval(&bench.tools, &asked, &last);
+    assert_eq!(card.unwrap().unwrap().outdated, Some(Outdated::Milestone));
 }

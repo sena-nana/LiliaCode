@@ -1,7 +1,9 @@
 //! The user's changes of milestones.
 
 use lilia_contracts::{ProductMilestone, ProductMilestoneStatus};
-use lilia_product::{MilestoneChange, NewMilestone, milestone_progress, milestone_prompt};
+use lilia_product::{
+    MilestoneChange, NewMilestone, milestone_note_prompt, milestone_progress, milestone_prompt,
+};
 use nana_ui::runtime::view::untrack;
 
 use super::*;
@@ -115,7 +117,13 @@ pub(super) fn show_loaded_milestones(store: Store<WorkbenchStore>, loaded: &mut 
     }
     let kept = shown
         .into_iter()
-        .filter(|one| loaded.failed_projects.contains(one.project_id.as_str()));
+        .filter(|one| loaded.failed_projects.contains(one.project_id.as_str()))
+        .collect::<Vec<_>>();
+    let mut notes = page.milestone_notes().get_untracked();
+    notes.retain(|note| kept.iter().any(|one| one.id == note.milestone_id));
+    loaded.milestone_notes.extend(notes);
+    page.milestone_notes()
+        .set(std::mem::take(&mut loaded.milestone_notes));
     loaded.milestones.extend(kept);
     page.milestones()
         .set(std::mem::take(&mut loaded.milestones));
@@ -283,10 +291,8 @@ impl LiliaDesktopApp {
                     let message = page
                         .tasks()
                         .with(|tasks| delete_milestone_message(&milestone, tasks, &lost));
-                    let action = PendingConfirmAction::DeleteMilestone {
-                        milestone_id: id,
-                        message,
-                    };
+                    let seen = Box::new(milestone);
+                    let action = PendingConfirmAction::DeleteMilestone { seen, message };
                     self.request_confirm(window_id, cx, action)?;
                 }
             }
@@ -327,29 +333,45 @@ impl LiliaDesktopApp {
                 self.load_tasks(window_id, cx, context)?;
             }
             MilestoneMsg::SplitIntoTasks(id) => {
-                let Some(milestone) = milestone_untracked(store, &id) else {
-                    return Ok(());
-                };
-                // Text that is still on its way to the store belongs to it as well.
-                let milestone = page
-                    .milestone_drafts()
-                    .with(|drafts| match drafts.get(&id) {
-                        Some(draft) => draft.applied_to(milestone.clone()),
-                        None => milestone.clone(),
-                    });
-                let tasks = page.tasks().get_untracked();
-                self.open_new_conversation(window_id, cx, context, store, &id, move |harness| {
-                    let project = milestone.project_id.clone();
-                    let created =
-                        create_conversation(harness, &project, &milestone.title, |_| Ok(()))?;
-                    Ok((project, created, milestone_prompt(&milestone, &tasks)))
-                })?
+                self.talk_about_milestone(window_id, cx, context, store, &id, milestone_prompt)?
+            }
+            MilestoneMsg::ExplainProgress(id) => {
+                let prompt = |milestone: &_, _: &[_]| milestone_note_prompt(milestone);
+                self.talk_about_milestone(window_id, cx, context, store, &id, prompt)?
             }
         }
         Ok(())
     }
 
-    pub(in crate::app) fn change_milestone(
+    /// Opens a new conversation with what `prompt` makes of the milestone and the tasks of the
+    /// project in the composer.
+    fn talk_about_milestone(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        store: Store<WorkbenchStore>,
+        id: &str,
+        prompt: impl FnOnce(&ProductMilestone, &[ProductTask]) -> String + Send + 'static,
+    ) -> Result<(), DesktopError> {
+        let Some(milestone) = milestone_untracked(store, id) else {
+            return Ok(());
+        };
+        let page = store.project_page();
+        // Text that is still on its way to the store belongs to it as well.
+        let milestone = page.milestone_drafts().with(|drafts| match drafts.get(id) {
+            Some(draft) => draft.applied_to(milestone.clone()),
+            None => milestone.clone(),
+        });
+        let tasks = page.tasks().get_untracked();
+        self.open_new_conversation(window_id, cx, context, store, id, move |harness| {
+            let project = milestone.project_id.clone();
+            let created = create_conversation(harness, &project, &milestone.title, |_| Ok(()))?;
+            Ok((project, created, prompt(&milestone, &tasks)))
+        })
+    }
+
+    fn change_milestone(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
@@ -364,7 +386,7 @@ impl LiliaDesktopApp {
         }
     }
 
-    fn run_milestone_change(
+    pub(in crate::app) fn run_milestone_change(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,

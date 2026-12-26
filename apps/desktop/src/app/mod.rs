@@ -1,5 +1,6 @@
 mod coding;
 mod file_dialog;
+mod outputs;
 mod persistence;
 mod project_commands;
 mod project_page;
@@ -21,7 +22,7 @@ use lilia_harness::{
     AgentMessage, ConversationId, EditorContext, HarnessError, LiliaHarnessRuntime, LiliaMode,
     LiliaTrajectoryView, RemoteBridgeServer, SubagentNode,
 };
-use lilia_product::{MilestoneChange, TaskChange};
+use lilia_product::{AssetChange, MilestoneChange, TaskChange};
 use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
@@ -37,7 +38,7 @@ use nana_ui::{
 };
 use nana_ui_platform::host::WindowCommand;
 use nana_ui_platform::{
-    FileDragKind, InputPayload, PointerPhase, SystemAppearance, WindowEvent, WindowId,
+    FileDragKind, InputPayload, KeyState, PointerPhase, SystemAppearance, WindowEvent, WindowId,
 };
 use thiserror::Error;
 
@@ -151,6 +152,8 @@ pub struct WindowSession {
     pub live_terminal_call_id: String,
     pub layout_resize_dirty: bool,
     pub(super) sidebar_search: workbench::SidebarSearch,
+    /// What had the focus when Enter or Space last went down.
+    pressed_at: Option<StableNodeId>,
 }
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
@@ -394,6 +397,8 @@ pub struct LiliaDesktopApp {
     pub(in crate::app) ui: WindowUiState,
     pub(in crate::app) composer: ComposerRuntimeState,
     project_page: project_page::ProjectPage,
+    /// Kept for what it knows of the logs.
+    outputs_reader: Option<lilia_harness::TaskOutputsReader>,
     /// Shows a web address to the user.
     pub(crate) open_address: fn(&str) -> lilia_platform::PlatformResult<()>,
     pub(in crate::app) timers: StreamingAndTimersState,
@@ -562,6 +567,7 @@ impl LiliaDesktopApp {
                 pending_toasts: VecDeque::new(),
             },
             project_page: project_page::ProjectPage::default(),
+            outputs_reader: None,
             open_address: lilia_platform::launcher::open_external,
             composer: ComposerRuntimeState {
                 expanded_timeline_ids: HashSet::new(),
@@ -1022,6 +1028,7 @@ impl LiliaDesktopApp {
                 live_terminal_call_id: String::new(),
                 layout_resize_dirty: false,
                 sidebar_search: Default::default(),
+                pressed_at: None,
             },
         );
         self.sync_dock_targets(window_id, cx);
@@ -1395,9 +1402,15 @@ impl LiliaDesktopApp {
             PendingConfirmAction::DeleteTask { task_id, .. } => {
                 self.change_task_by_id(window_id, cx, &task_id, TaskChange::Delete)?;
             }
-            PendingConfirmAction::DeleteMilestone { milestone_id, .. } => {
+            PendingConfirmAction::DeleteMilestone { seen, .. } => {
                 let change = MilestoneChange::Delete;
-                self.change_milestone(window_id, cx, None, &milestone_id, change)?;
+                self.run_milestone_change(window_id, cx, None, *seen, change, None)?;
+            }
+            PendingConfirmAction::DeletePrinciple { seen, .. } => {
+                self.run_principle_change(window_id, cx, None, *seen, AssetChange::Delete)?;
+            }
+            PendingConfirmAction::DropNewPrinciple(key) => {
+                self.drop_principle_draft(window_id, cx, &key)?;
             }
             PendingConfirmAction::ArchiveTask { task_id, .. } => {
                 self.change_task_by_id(window_id, cx, &task_id, TaskChange::SetArchived(true))?;
@@ -2286,6 +2299,10 @@ impl ApplicationState for LiliaDesktopApp {
                 context.dispatch(ShellMsg::WindowFocusChanged(true).into());
             } else {
                 self.ui.focused_windows.remove(id);
+                // A key that is down when the window has the focus again was pressed elsewhere.
+                if let Some(session) = self.windows.get_mut(id) {
+                    session.pressed_at = None;
+                }
             }
         }
         if let WindowEvent::VisibilityChanged { id, hidden } = event {
@@ -2328,30 +2345,35 @@ impl ApplicationState for LiliaDesktopApp {
         &mut self,
         id: WindowId,
         probe: InputProbe<'_>,
-        windows: &mut HashMap<WindowId, ApplicationWindow>,
+        _windows: &mut HashMap<WindowId, ApplicationWindow>,
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> InputClaim {
         let InputPayload::Key(key) = &probe.event.payload else {
             return InputClaim::Pass;
         };
-        let answers = matches!(key.logical.0.as_ref(), "Enter" | " " | "Space");
+        if key.state != KeyState::Pressed
+            || !matches!(key.logical.0.as_ref(), "Enter" | " " | "Space")
+        {
+            return InputClaim::Pass;
+        }
+        let Some(session) = self.windows.get_mut(&id) else {
+            return InputClaim::Pass;
+        };
+        if !key.repeat {
+            session.pressed_at = probe.focused;
+            return InputClaim::Pass;
+        }
         let is_asked = || {
-            let modal = self.windows.get(&id).map(|session| session.store);
-            modal.and_then(crate::store::active_modal_untracked)
+            crate::store::active_modal_untracked(session.store)
                 == Some(crate::store::ModalSurface::ReplaceAnswers)
         };
-        // What the button saves may have changed since the key went down.
-        let is_on_save = || {
-            let window = windows.get(&id).zip(self.windows.get(&id));
-            window.is_some_and(|(window, session)| {
-                let world = window.document.context().world();
-                let save = crate::target_ids::AUTOMATION_SAVE;
-                let save = session.targets.mounted_node_id(world, save);
-                save.is_some() && probe.focused == save
-            })
+        let is_on_single_press = || {
+            let is_named = crate::target_ids::takes_single_presses;
+            let mut focused = probe.focused.into_iter();
+            focused.any(|node| session.targets.is_named(node, is_named))
         };
-        // The key that opened the dialog may still be down, and must not answer it.
-        if key.repeat && answers && (is_asked() || is_on_save()) {
+        // A key that is still down acts on nothing but what it was pressed on.
+        if probe.focused != session.pressed_at || is_asked() || is_on_single_press() {
             InputClaim::Claim
         } else {
             InputClaim::Pass
@@ -2805,6 +2827,9 @@ impl LiliaDesktopApp {
             DesktopMessage::ProjectPage(msg) => {
                 self.handle_project_page_message(window_id, cx, context, msg)?;
             }
+            DesktopMessage::Outputs(msg) => {
+                self.handle_outputs_message(window_id, cx, context, msg)?;
+            }
             DesktopMessage::TerminalBrowser(msg) => {
                 self.handle_terminal_browser_message(window_id, cx, context, msg)?;
             }
@@ -3026,6 +3051,16 @@ fn confirm_copy_for_action(
             String::from("删除里程碑"),
             message.clone(),
             String::from("删除里程碑"),
+        ),
+        PendingConfirmAction::DeletePrinciple { message, .. } => (
+            String::from("删除这条原则？"),
+            message.clone(),
+            String::from("删除"),
+        ),
+        PendingConfirmAction::DropNewPrinciple(_) => (
+            String::from("放弃这条原则？"),
+            String::from("你写的内容还没保存，放弃后不能恢复。"),
+            String::from("放弃"),
         ),
         PendingConfirmAction::ArchiveTask { message, .. } => (
             String::from("归档任务"),

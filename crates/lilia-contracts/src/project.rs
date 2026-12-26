@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ExpectedRevision, ProductRevision, ProjectAssetId, ProjectId};
+use crate::{ExpectedRevision, ProductRevision, ProjectId};
 
 pub const DEFAULT_WORKSPACE_PROJECT_ID: &str = "proj-default-workspace";
 pub const DEFAULT_WORKSPACE_PROJECT_NAME: &str = "默认工作区";
@@ -55,8 +55,6 @@ pub struct Project {
     pub git_workspace: Option<GitWorkspaceRef>,
     #[serde(default)]
     pub settings: ProjectSettings,
-    #[serde(default)]
-    pub asset_ids: Vec<ProjectAssetId>,
     pub revision: ProductRevision,
 }
 
@@ -91,7 +89,6 @@ impl Project {
             archive: ProjectArchiveState::Active,
             git_workspace: None,
             settings: ProjectSettings::default(),
-            asset_ids: Vec::new(),
             revision: ProductRevision::INITIAL,
         })
     }

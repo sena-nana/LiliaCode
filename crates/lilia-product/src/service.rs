@@ -4,19 +4,22 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
-    Actor, ConflictKind, ConversationId, LocalDate, Page, PageRequest, ProductAssignment,
-    ProductCommandMeta, ProductConversation, ProductEntityKind, ProductError, ProductEvent,
-    ProductEventSequence, ProductMilestone, ProductResult, ProductRevision, ProductRole,
-    ProductTask, Project, ProjectId, TaskId, TaskSignal,
+    Actor, AssetVersion, ConflictKind, ConversationId, LocalDate, MilestoneId, MilestoneNote, Page,
+    PageRequest, ProductAssignment, ProductCommandMeta, ProductConversation, ProductEntity,
+    ProductEntityKind, ProductError, ProductEvent, ProductEventSequence, ProductMilestone,
+    ProductResult, ProductRevision, ProductRole, ProductTask, Project, ProjectAsset,
+    ProjectAssetId, ProjectId, TaskId, TaskSignal,
 };
-use lilia_storage::{NewProductEvent, ProductTx, SqliteProductStore, UnreadableTask};
+use lilia_storage::{
+    NewProductEvent, ProductRepository, ProductTx, SqliteProductStore, UnreadableTask,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::notify::Subscribers;
 use crate::{
-    CommandError, CommandOutcome, CommandResult, CommandValue, MilestoneOverview, ProductCommand,
-    Subscription, conversation, milestone, milestone_overview, task,
+    AssetVersions, CommandError, CommandOutcome, CommandResult, CommandValue, MilestoneOverview,
+    ProductCommand, Subscription, asset, conversation, milestone, milestone_overview, task,
 };
 
 /// Subscribers hear only of the commands of their own service, so a store must have one service.
@@ -164,6 +167,23 @@ impl ProductService {
         self.store.list_project_milestones(project_id)
     }
 
+    pub fn milestone(&self, id: &MilestoneId) -> ProductResult<ProductMilestone> {
+        let kind = ProductEntityKind::Milestone;
+        match self.store.get_entity(kind, id.as_str())? {
+            ProductEntity::Milestone(milestone) => Ok(milestone),
+            _ => Err(ProductError::NotFound {
+                entity: "milestone".into(),
+                id: id.as_str().into(),
+            }),
+        }
+    }
+
+    /// The last note of each milestone that has one. [`crate::note_state`] tells whether it still
+    /// fits.
+    pub fn milestone_notes(&self, project_id: &ProjectId) -> ProductResult<Vec<MilestoneNote>> {
+        self.store.list_milestone_notes(project_id)
+    }
+
     /// The milestones as [`Self::milestones_in_project`], each with what follows from its tasks.
     /// `today` is the date where the user is.
     pub fn milestone_overviews(
@@ -177,6 +197,46 @@ impl ProductService {
             .into_iter()
             .map(|one| milestone_overview(one, &tasks, today))
             .collect())
+    }
+
+    /// In their order, disabled ones included. See also [`Self::unreadable_assets`].
+    pub fn assets_in_project(&self, project_id: &ProjectId) -> ProductResult<Vec<ProjectAsset>> {
+        self.store.list_project_assets(project_id)
+    }
+
+    /// Those whose content cannot be read, with their revisions. They can only be deleted.
+    pub fn unreadable_assets(
+        &self,
+        project_id: &ProjectId,
+    ) -> ProductResult<Vec<(ProjectAssetId, ProductRevision)>> {
+        self.store.list_unreadable_assets(project_id)
+    }
+
+    pub fn asset(&self, id: &ProjectAssetId) -> ProductResult<ProjectAsset> {
+        self.store.get_asset(id)
+    }
+
+    /// At most `limit` versions below `before`, or from the current one on, which is included.
+    /// Continue below the last one while there are older ones. [`crate::asset_changes`] tells how
+    /// one differs from another.
+    pub fn asset_versions(
+        &self,
+        id: &ProjectAssetId,
+        before: Option<u32>,
+        limit: u32,
+    ) -> ProductResult<AssetVersions> {
+        let limit = limit.clamp(1, 500);
+        let (items, has_older) = self.store.list_asset_versions(id, before, limit)?;
+        Ok(AssetVersions { items, has_older })
+    }
+
+    /// `None` if the asset has no such version or is gone.
+    pub fn asset_version(
+        &self,
+        id: &ProjectAssetId,
+        number: u32,
+    ) -> ProductResult<Option<AssetVersion>> {
+        self.store.get_asset_version(id, number)
     }
 
     pub fn conversation(&self, id: &ConversationId) -> ProductResult<ProductConversation> {
@@ -241,6 +301,10 @@ fn run(tx: &ProductTx<'_>, meta: &ProductCommandMeta, command: &ProductCommand) 
             expect_nothing(meta)?;
             task::create(tx, context, new)?
         }
+        ProductCommand::CreateTasks(new) => {
+            expect_nothing(meta)?;
+            task::create_many(tx, context, new)?
+        }
         ProductCommand::ChangeTask { id, change } => {
             task::change(tx, context, id, meta.expected_revision, change)?
         }
@@ -250,6 +314,17 @@ fn run(tx: &ProductTx<'_>, meta: &ProductCommandMeta, command: &ProductCommand) 
         }
         ProductCommand::ChangeMilestone { id, change } => {
             milestone::change(tx, id, meta.expected_revision, change)?
+        }
+        ProductCommand::SaveMilestoneNote(new) => {
+            expect_nothing(meta)?;
+            milestone::save_note(tx, context, new)?
+        }
+        ProductCommand::CreateAsset(new) => {
+            expect_nothing(meta)?;
+            asset::create(tx, context, new)?
+        }
+        ProductCommand::ChangeAsset { id, change } => {
+            asset::change(tx, context, id, meta.expected_revision, change)?
         }
         ProductCommand::ChangeConversation { id, change } => {
             conversation::change(tx, id, meta.expected_revision, change)?

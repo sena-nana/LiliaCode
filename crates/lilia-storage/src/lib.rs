@@ -8,10 +8,11 @@
 //! loaded here for Host / Shared Services.
 
 mod agentkit_registry;
-mod artifact_policy;
+mod asset;
 mod conversation;
 mod db;
 mod legacy_import;
+mod milestone_note;
 mod paths;
 mod product;
 mod product_schema;
@@ -34,11 +35,6 @@ pub use agentkit_registry::{
     mcp_registry_path, plugin_manifest_path, plugins_registry_path, plugins_root_path,
     project_hooks_document_path, registry_status_json, save_hooks_document, save_mcp_registry,
     save_plugins_registry, save_skills_registry, skills_registry_path, user_hooks_document_path,
-};
-pub use artifact_policy::{
-    ARTIFACT_DEFAULT_COMPAT_UNTIL, ARTIFACT_STATUS_AVAILABLE, ARTIFACT_STATUS_EXPIRED,
-    ARTIFACT_STATUS_INACCESSIBLE, ARTIFACT_STATUS_PINNED, ArtifactPolicyDecision,
-    ArtifactRetentionPolicy, apply_retention_for_conversation, evaluate_artifact, pin_artifact_row,
 };
 pub use db::{Db, DbError, Migration, open_owned_for_reading, open_read_only_connection};
 pub use legacy_import::{

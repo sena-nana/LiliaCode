@@ -237,6 +237,7 @@ impl HarnessError {
                 words.to_owned()
             }
             Self::Storage(error) => error.to_string(),
+            Self::MessageRefused(error) => error.user_message(),
             error => error.to_string(),
         }
     }

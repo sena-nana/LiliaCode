@@ -2,9 +2,15 @@
 
 use std::sync::Arc;
 
-use lilia_contracts::{Actor, IdempotencyKey, ProductCommandMeta, ProductTask, ProductTaskStatus};
+use lilia_contracts::{
+    Actor, AssetContent, AssetUsage, DesignPrinciple, IdempotencyKey, ProductCommandMeta,
+    ProductRevision, ProductTask, ProductTaskStatus,
+};
 use lilia_harness::LiliaPermissionMode;
-use lilia_product::{NewTask, ProductCommand, TaskChange, TaskPatch};
+use lilia_product::{
+    AssetChange, NewAsset, NewMilestone, NewTask, ProductCommand, ProductService, TaskChange,
+    TaskPatch, note_basis,
+};
 use mutsuki_agent_contracts::{AgentToolCall, AgentUsage};
 use nana_ui::runtime::view::StorePath;
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
@@ -17,9 +23,10 @@ use super::support::{ScriptedAdapter, reply, text};
 use crate::messages::ConversationMsg;
 use crate::store::{
     ApprovalRow, ConversationStoreStoreFields, InteractionsStoreStoreFields, ShellStoreStoreFields,
-    WorkbenchStoreStoreFields,
+    TimelineStoreStoreFields, WorkbenchStoreStoreFields,
 };
 use crate::target_ids;
+use crate::timeline::{StepKind, TimelineRole};
 
 struct Card {
     desk: Desk,
@@ -35,6 +42,82 @@ impl Card {
 
     /// A conversation about a task whose agent makes `calls` in one answer and now waits.
     fn with_calls(calls: impl Fn(&ProductTask) -> Vec<(&'static str, Value)>) -> Self {
+        Self::prepared(|_, task| calls(task))
+    }
+
+    /// The agent wants to change a design principle that it works with.
+    fn principle(title: &str, scope: &str, new_scope: &str) -> Self {
+        Self::prepared(|service, task| {
+            let content = AssetContent::DesignPrinciple(DesignPrinciple {
+                title: title.into(),
+                text: "超过一秒的工作可以取消，界面不等待它。".into(),
+                scope: scope.into(),
+                ..DesignPrinciple::default()
+            });
+            let command = ProductCommand::CreateAsset(NewAsset {
+                project_id: task.project_id.clone(),
+                content,
+                usage: AssetUsage::Always,
+            });
+            let mut meta =
+                ProductCommandMeta::create("asset", IdempotencyKey::new("asset").unwrap()).unwrap();
+            meta.actor = Some(Actor::User);
+            let outcome = service.execute(&meta, &command).unwrap();
+            let asset = outcome.asset().unwrap();
+            let input = json!({
+                "principle_id": asset.id, "revision": asset.revision, "scope": new_scope
+            });
+            vec![("principle.update", input)]
+        })
+    }
+
+    /// The agent suggests what a milestone needs.
+    fn several_tasks() -> Self {
+        Self::open("task.create_many", |_| {
+            json!({ "tasks": [
+                {
+                    "title": "统一读取入口",
+                    "description": "所有读取经过同一个服务，旧的直接读取全部移除。",
+                    "completion_criteria": ["没有直接读取", "测试通过"],
+                },
+                { "title": "拒绝过期的修改", "description": "把当前内容交给代理。" },
+                { "title": "补上迁移测试", "priority": "high" },
+                { "title": "更新文档" },
+            ] })
+        })
+    }
+
+    /// The agent explains how a milestone with the task is going.
+    fn milestone_note() -> Self {
+        Self::prepared(|service, task| {
+            let run = |key: &str, revision: Option<ProductRevision>, command: &ProductCommand| {
+                let key = IdempotencyKey::new(key).unwrap();
+                let mut meta = ProductCommandMeta::create(key.as_str(), key.clone()).unwrap();
+                meta.actor = Some(Actor::User);
+                meta.expected_revision = revision.map(Into::into);
+                service.execute(&meta, command).unwrap()
+            };
+            let new = NewMilestone::new(task.project_id.clone(), "统一写入");
+            let created = run("milestone", None, &ProductCommand::CreateMilestone(new));
+            let milestone = created.milestone().unwrap();
+            let into = ProductCommand::ChangeTask {
+                id: task.id.clone(),
+                change: TaskChange::SetMilestone(Some(milestone.id.clone())),
+            };
+            run("into", Some(task.revision), &into);
+            let tasks = service.tasks_in_project(&task.project_id).unwrap();
+            let input = json!({
+                "milestone_id": milestone.id,
+                "basis": note_basis(milestone, &tasks),
+                "text": "写入入口已经合并，还差移除旧的调用。\n没有受阻的任务。",
+            });
+            vec![("task.save_milestone_note", input)]
+        })
+    }
+
+    fn prepared(
+        calls: impl Fn(&ProductService, &ProductTask) -> Vec<(&'static str, Value)>,
+    ) -> Self {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let adapter = ScriptedAdapter::new(vec![text("完成")]);
         let mut desk = Desk::open(dirs[0].path(), dirs[1].path(), &adapter);
@@ -61,7 +144,9 @@ impl Card {
             harness
                 .set_conversation_lilia_permission_mode(&conversation, LiliaPermissionMode::Ask)
                 .unwrap();
-            let calls = calls(&task).into_iter().enumerate();
+            let calls = calls(harness.product_service(), &task)
+                .into_iter()
+                .enumerate();
             let calls = calls.map(|(index, (name, input))| AgentToolCall {
                 call_id: format!("call-{index}"),
                 name: name.into(),
@@ -135,6 +220,21 @@ impl Card {
             .app
             .handle_key_shortcut(WindowId::PRIMARY, cx, None, &key, false)
             .unwrap()
+    }
+
+    /// Opens the line in the conversation that tells which principles the turn worked with.
+    fn show_principles(&mut self) -> String {
+        let entries = self.desk.store().conversation().timeline();
+        let entries = entries.timeline_entries().get_untracked();
+        let mut lines = entries
+            .into_iter()
+            .filter(|row| row.role == TimelineRole::Step(StepKind::Principles));
+        let line = lines.next().unwrap();
+        assert!(lines.next().is_none());
+        self.desk
+            .send(ConversationMsg::TimelineToggleExpand(line.id.clone()));
+        self.desk.layout();
+        line.id
     }
 
     fn has(&self, file: &str) -> bool {
@@ -372,8 +472,17 @@ fn the_card_fits_wide_and_narrow_windows_in_both_themes() {
             "action": "edit", "title": long.repeat(2), "description": long.repeat(12),
         })
     });
+    let mut principle = Card::principle("后台工作可以取消", "超过一秒的操作", &long.repeat(2));
+    principle.show_principles();
     let mut snapshots = OffscreenSnapshots::new().unwrap();
-    for (name, mut card) in [("finish", Card::finish()), ("edit", edit)] {
+    let cards = [
+        ("finish", Card::finish()),
+        ("edit", edit),
+        ("principle", principle),
+        ("tasks", Card::several_tasks()),
+        ("note", Card::milestone_note()),
+    ];
+    for (name, mut card) in cards {
         assert!(card.row().unwrap().task.is_some());
         for (theme_name, theme) in [
             ("dark", ThemeAppearance::Dark),
@@ -384,7 +493,7 @@ fn the_card_fits_wide_and_narrow_windows_in_both_themes() {
                 .context_mut()
                 .set_theme_tokens(builtin_theme_arc(theme))
                 .unwrap();
-            for width in [1280, 720] {
+            for width in [1280, 720, 560] {
                 card.desk.viewport = Size { width, height: 800 };
                 card.desk.layout();
                 snapshot(
@@ -396,4 +505,95 @@ fn the_card_fits_wide_and_narrow_windows_in_both_themes() {
             }
         }
     }
+}
+
+#[test]
+fn a_conversation_shows_its_principles_and_the_user_decides_about_a_change() {
+    let mut card = Card::principle("可以取消", "超过一秒", "访问网络");
+    let line = card.show_principles();
+    let timeline = card.desk.store().conversation().timeline();
+    let entries = timeline.timeline_entries().get_untracked();
+    let row = entries.into_iter().find(|row| row.id == line).unwrap();
+    assert_eq!(row.title, "使用了 1 条设计原则");
+    assert!(row.body_visible());
+    let used = &row.used_principles[0];
+    assert_eq!((used.title.as_str(), used.version), ("可以取消", 1));
+
+    let project = card.task.project_id.clone();
+    card.press(target_ids::approval_approve_target_id);
+    let harness = card.desk.app.harness_arc();
+    let harness = harness.read().unwrap();
+    let assets = harness
+        .product_service()
+        .assets_in_project(&project)
+        .unwrap();
+    let AssetContent::DesignPrinciple(now) = &assets[0].current.content;
+    assert_eq!(
+        (assets[0].current.number, now.scope.as_str()),
+        (2, "访问网络")
+    );
+}
+
+#[test]
+fn a_card_whose_principle_was_deleted_can_only_be_dismissed() {
+    let mut card = Card::principle("可以取消", "超过一秒", "访问网络");
+    let shell = card.desk.store().shell();
+    let conversation = shell.active_conversation_id().get_untracked();
+    {
+        let harness = card.desk.app.harness_arc();
+        let harness = harness.read().unwrap();
+        let service = harness.product_service();
+        let assets = service.assets_in_project(&card.task.project_id).unwrap();
+        let mut meta =
+            ProductCommandMeta::create("delete", IdempotencyKey::new("delete").unwrap()).unwrap();
+        meta.actor = Some(Actor::User);
+        meta.expected_revision = Some(assets[0].revision.into());
+        let id = assets[0].id.clone();
+        let change = AssetChange::Delete;
+        let command = ProductCommand::ChangeAsset { id, change };
+        service.execute(&meta, &command).unwrap();
+    }
+    let cx = card.desk.document.context_mut();
+    card.desk
+        .app
+        .select_conversation(WindowId::PRIMARY, cx, &conversation)
+        .unwrap();
+    card.desk.layout();
+
+    let row = card.row().unwrap();
+    assert!(row.task.unwrap().shown.changes.is_empty());
+    assert!(!card.mounted(&target_ids::approval_approve_target_id(&row.action_id)));
+    card.press(target_ids::approval_deny_target_id);
+}
+
+#[test]
+fn several_tasks_and_a_note_are_each_decided_with_one_press() {
+    let mut card = Card::several_tasks();
+    let project = card.task.project_id.clone();
+    card.press(target_ids::approval_approve_target_id);
+    let service = |card: &Card| {
+        let harness = card.desk.app.harness_arc();
+        let harness = harness.read().unwrap();
+        Arc::clone(harness.product_service())
+    };
+    let tasks = service(&card).tasks_in_project(&project).unwrap();
+    let titles: Vec<&str> = tasks[1..].iter().map(|task| &*task.title).collect();
+    assert_eq!(
+        titles,
+        ["统一读取入口", "拒绝过期的修改", "补上迁移测试", "更新文档"]
+    );
+
+    let mut card = Card::milestone_note();
+    let project = card.task.project_id.clone();
+    for lasting in [
+        target_ids::approval_allow_session_target_id,
+        target_ids::approval_allow_durable_target_id,
+    ] {
+        let action = card.row().unwrap().action_id;
+        assert!(!card.mounted(&lasting(&action)));
+    }
+    card.press(target_ids::approval_approve_target_id);
+    let notes = service(&card).milestone_notes(&project).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].conversation_id.as_str(), card.desk.active());
 }

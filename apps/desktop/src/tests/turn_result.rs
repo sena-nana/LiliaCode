@@ -311,11 +311,52 @@ fn passed_commands_never_hide_the_others() {
         added_lines: 0,
         removed_lines: 0,
         checks,
+        ran_commands: true,
+        took_screenshot: false,
         unfinished_todos: Vec::new(),
     });
     let states: Vec<_> = result.lines.iter().map(|line| line.state).collect();
     assert_eq!(states[..2], [ResultState::Failed, ResultState::Unclear]);
     assert_eq!(result.lines.len(), 6, "five commands and one count");
+}
+
+#[test]
+fn only_a_turn_that_did_nothing_else_is_shown_by_its_screenshot() {
+    let alone = TurnSummary {
+        incomplete: false,
+        turn_id: "turn".into(),
+        duration_ms: 1,
+        cost_usd: None,
+        files_changed: 0,
+        added_lines: 0,
+        removed_lines: 0,
+        checks: Vec::new(),
+        ran_commands: false,
+        took_screenshot: true,
+        unfinished_todos: Vec::new(),
+    };
+    let states = |summary: &TurnSummary| -> Vec<_> {
+        let result = TurnResult::from(summary.clone());
+        result.lines.iter().map(|line| line.state).collect()
+    };
+    assert_eq!(states(&alone), [ResultState::Screenshot]);
+    let others = [
+        TurnSummary {
+            ran_commands: true,
+            ..alone.clone()
+        },
+        TurnSummary {
+            files_changed: 1,
+            ..alone.clone()
+        },
+        TurnSummary {
+            incomplete: true,
+            ..alone
+        },
+    ];
+    for other in &others {
+        assert_eq!(states(other), [ResultState::NotRun]);
+    }
 }
 
 /// Set `LILIA_RESULT_SNAPSHOT_DIR` to keep the images.
@@ -349,6 +390,8 @@ fn the_card_fits_wide_and_narrow_windows_in_both_themes() {
             CheckOutcome::Passed,
             Some((42, 0)),
         )],
+        ran_commands: true,
+        took_screenshot: false,
         unfinished_todos: vec!["移除旧的直接写入调用".into()],
     };
     let mixed = TurnSummary {
@@ -371,6 +414,12 @@ fn the_card_fits_wide_and_narrow_windows_in_both_themes() {
         unfinished_todos: Vec::new(),
         ..passed.clone()
     };
+    let screenshot = TurnSummary {
+        files_changed: 0,
+        ran_commands: false,
+        took_screenshot: true,
+        ..untested.clone()
+    };
     let out = std::env::var_os("LILIA_RESULT_SNAPSHOT_DIR").map(std::path::PathBuf::from);
     let mut snapshots = OffscreenSnapshots::new().unwrap();
     for (theme_name, theme) in [
@@ -386,6 +435,8 @@ fn the_card_fits_wide_and_narrow_windows_in_both_themes() {
             ("mixed", &mixed, 1100),
             ("mixed-narrow", &mixed, 640),
             ("untested", &untested, 1100),
+            ("screenshot", &screenshot, 1100),
+            ("screenshot-narrow", &screenshot, 640),
         ] {
             let size = Size::new(width, 800);
             let result = TurnResult::from(summary.clone());

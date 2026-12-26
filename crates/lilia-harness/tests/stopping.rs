@@ -214,14 +214,14 @@ fn a_stop_reaches_a_message_that_waits_behind_a_run() {
         begins.recv().unwrap();
         let executor = runtime.turn_executor();
         let waits = scope.spawn(move || executor.run_conversation_prompt(conversation, "waits"));
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_secs(1));
         assert!(!waits.is_finished());
         runtime.interrupt_conversation(conversation).unwrap();
         go_on.send(()).unwrap();
         assert!(waits.join().unwrap().unwrap_err().is_cancelled());
         let _ = run.join().unwrap();
     });
-    assert_eq!(fixture.adapter.requests().len(), 1);
+    assert!(begins.try_recv().is_err(), "the model was asked again");
     assert_eq!(fixture.times_said("waits"), 1);
 }
 

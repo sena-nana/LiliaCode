@@ -3,11 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use lilia_contracts::{ConversationId, ProductConversation};
+use lilia_contracts::{Actor, ConversationId, ProductConversation};
 use lilia_harness::{
     ConversationRunState, LiliaPermissionMode, PermissionDecisionKind, SaveAutomationInput,
     SubagentApprovalBroker,
 };
+use lilia_product::{NewTask, ProductCommand, TaskChange};
 use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
 use nana_ui::RuntimeProgramUpdate;
 use nana_ui::runtime::ActionId;
@@ -25,8 +26,9 @@ use super::found_messages::Running;
 use super::support::{Reply, ScriptedAdapter, text, tool_call};
 use crate::actions::ACTION_TOGGLE_THEME;
 use crate::messages::{
-    AutomationMsg, CodingMsg, ConversationMsg, DesktopMessage, ParallelChoice, SettingsMsg,
-    ShellMsg, SubagentApprovalChoice, TerminalBrowserMsg, WorkplaceMsg,
+    AutomationMsg, CodingMsg, ConversationMsg, DesktopMessage, OutputsMsg, ParallelChoice,
+    ProjectPageMsg, SettingsMsg, ShellMsg, SubagentApprovalChoice, TerminalBrowserMsg,
+    WorkplaceMsg,
 };
 use crate::store::{
     AutomationsStoreStoreFields, BrowserStoreStoreFields, ComposerStoreStoreFields,
@@ -1036,4 +1038,48 @@ fn a_terminal_outlives_the_main_window() {
             let shown: String = screen.cells.iter().map(|cell| cell.text.as_str()).collect();
             shown.contains("x70005")
         });
+}
+
+#[test]
+fn a_window_closes_with_the_outputs_of_a_task_open() {
+    for closes_main in [false, true] {
+        let mut windows = TwoWindows::open();
+        let (window, conversation) = if closes_main {
+            (MAIN, windows.main_conversation.clone())
+        } else {
+            (windows.other, windows.other_conversation.clone())
+        };
+        let harness = windows.running.host.program().state.inner.harness_arc();
+        let (project, task) = {
+            let harness = harness.read().unwrap();
+            let id = ConversationId::new(conversation).unwrap();
+            let conversation = harness.product_store().get_conversation(&id).unwrap();
+            let service = harness.product_service();
+            let execute = |command| super::project_page::run(service, Actor::User, None, command);
+            let project = conversation.project_id;
+            let new = NewTask::new(project.clone(), "统一写入入口");
+            let task = execute(ProductCommand::CreateTask(new)).unwrap().id;
+            execute(ProductCommand::ChangeTask {
+                id: task.clone(),
+                change: TaskChange::LinkConversation(id),
+            });
+            (project.as_str().to_owned(), task.as_str().to_owned())
+        };
+        windows.dispatch(window, ProjectPageMsg::Open(project));
+        windows.running.turn_until("the task is read", |running| {
+            let tasks = running.store(window).project_page().tasks();
+            tasks.with(|tasks| !tasks.is_empty())
+        });
+        windows.dispatch(window, ProjectPageMsg::OpenTask(task.clone()));
+        windows.running.turn_until("the task is shown", |running| {
+            running.is_mounted(window, target_ids::TASK_OUTPUTS)
+        });
+        windows.dispatch(window, OutputsMsg::OpenInTask(task));
+        windows
+            .running
+            .turn_until("its outputs are shown", |running| {
+                running.is_mounted(window, target_ids::OUTPUTS_TITLE)
+            });
+        windows.close(window);
+    }
 }

@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::thread;
 
 use lilia_contracts::{
-    AgentSessionRef, ArtifactId, MilestoneId, ProductArtifact, ProductEntity, ProductMilestone,
-    ProductWorkflow, ProjectAsset, ProjectAssetId, ProjectAssetKind, WorkflowId,
+    Actor, AgentSessionRef, ArtifactId, AssetContent, AssetUsage, AssetVersion, DesignPrinciple,
+    MilestoneId, ProductArtifact, ProductEntity, ProductMilestone, ProductRevision,
+    ProductWorkflow, ProjectAsset, ProjectAssetId, WorkflowId,
 };
 use lilia_harness::{
     DelegationBudget, DelegationScope, DomainSummary, LiliaHarnessOptions, LiliaHarnessRuntime,
@@ -625,15 +626,28 @@ fn m3_providers_json_persistence_and_domain_summary_over_product_db() {
         .create_workflow(workflow)
         .expect("create workflow");
 
-    let asset = ProjectAsset::new(
-        ProjectAssetId::new("asset-arch").unwrap(),
-        project.id,
-        ProjectAssetKind::Architecture,
-        "V2 Harness",
-        "docs/design/v2-harness-architecture.md",
-    )
-    .unwrap();
-    insert(ProductEntity::ProjectAsset(asset));
+    let asset = ProjectAsset {
+        id: ProjectAssetId::new("asset-arch").unwrap(),
+        project_id: project.id,
+        usage: AssetUsage::Always,
+        sort_order: 0,
+        current: AssetVersion {
+            number: 1,
+            content: AssetContent::DesignPrinciple(DesignPrinciple {
+                title: "V2 Harness".into(),
+                text: "One way in".into(),
+                ..Default::default()
+            }),
+            author: Actor::User,
+            created_at: 1,
+            restored_from: None,
+        },
+        revision: ProductRevision::INITIAL,
+    };
+    runtime
+        .product_store()
+        .transact(|tx| tx.insert_asset(&asset))
+        .unwrap();
 
     let mut memory = ProductArtifact::new(
         ArtifactId::new("art-mem-1").unwrap(),

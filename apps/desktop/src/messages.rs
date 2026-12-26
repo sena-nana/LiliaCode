@@ -2,21 +2,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use lilia_contracts::{
-    MilestoneId, ProductMilestone, ProductRevision, ProductTask, ProductTaskStatus, TaskId,
+    MilestoneId, MilestoneNote, ProductMilestone, ProductRevision, ProductTask, ProductTaskStatus,
+    ProjectAsset, ProjectAssetId, TaskId,
 };
 use lilia_harness::{
     BrowserScope, CheckpointRestoreResult, ConversationChanges, DiscoveredProviderModel,
     ProviderConnectionTestResult, UsageRange,
 };
-use lilia_product::{MilestoneChange, TaskChange};
+use lilia_product::{AssetChange, AssetVersions, MilestoneChange, TaskChange};
 use nana_ui::runtime::{ActionId, StableNodeId};
 use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
 use nana_ui_platform::WindowId;
 
 use crate::store::{
-    AwaitedMessage, ChangeView, ConversationRow, MessageHits, MilestoneField, OverviewAnswer,
-    ReviewComment, SettingsSection, TaskAgents, TaskField, UsageAnswer, WorkbenchTab,
+    AwaitedMessage, ChangeView, ConversationRow, MessageHits, MilestoneField, OutputAct,
+    OutputGroup, OutputsAnswer, OverviewAnswer, ReviewComment, SettingsSection, TaskAgents,
+    TaskField, UsageAnswer, WorkbenchTab,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,9 +32,17 @@ pub enum PendingConfirmAction {
         message: String,
     },
     DeleteMilestone {
-        milestone_id: String,
+        /// As the user saw it when asked.
+        seen: Box<ProductMilestone>,
         message: String,
     },
+    DeletePrinciple {
+        /// As the user saw it when asked.
+        seen: Box<ProjectAsset>,
+        message: String,
+    },
+    /// The key of one that is being written.
+    DropNewPrinciple(String),
     ArchiveTask {
         task_id: String,
         message: String,
@@ -1589,12 +1599,37 @@ pub enum SettingsMsg {
 }
 
 #[derive(Debug)]
+pub enum OutputsMsg {
+    /// Beside the conversation that is shown.
+    Open,
+    /// In place of the detail of the task.
+    OpenInTask(String),
+    /// The detail of the task is not shown any more.
+    LeftTask(String),
+    Refresh,
+    Read(Box<OutputsAnswer>),
+    ShowWhole(OutputGroup),
+    OpenScreenshot {
+        location: PathBuf,
+        title: String,
+    },
+    ScreenshotUnreadable,
+    Act {
+        /// Where the output comes from.
+        conversation_id: String,
+        act: OutputAct,
+    },
+    /// The conversation that the user was sent to is shown now.
+    Arrived,
+}
+
+#[derive(Debug)]
 pub enum ProjectPageMsg {
     Open(String),
     Reload,
     Loaded(Box<TasksLoaded>),
     LoadFailed,
-    /// Tasks and milestones changed anywhere, each with whether an agent did it.
+    /// Tasks, milestones and principles changed anywhere, each with whether an agent did it.
     Changed(Vec<(String, bool)>),
     Select(String),
     Change {
@@ -1621,8 +1656,15 @@ pub enum ProjectPageMsg {
         task_id: String,
         milestone: MilestoneId,
     },
+    /// Chooses a design principle for the task or takes it away.
+    ChoosePrinciple {
+        task_id: String,
+        principle: ProjectAssetId,
+        chosen: bool,
+    },
     Milestone(MilestoneMsg),
     Automation(AutomationMsg),
+    Principle(PrincipleMsg),
     /// The detail of the task came into view.
     Opened(String),
     /// Shows the task in its project.
@@ -1832,6 +1874,8 @@ pub enum MilestoneMsg {
     Created(Option<Box<ProductMilestone>>),
     /// Opens a conversation about splitting the milestone into tasks.
     SplitIntoTasks(String),
+    /// Opens a conversation about how the milestone is going.
+    ExplainProgress(String),
 }
 
 #[derive(Debug)]
@@ -1857,13 +1901,64 @@ pub enum MilestoneChangeResult {
     Refused(String),
 }
 
+/// `String`s without a name are the keys of [`crate::store::PrinciplesStore`].
+#[derive(Debug)]
+pub enum PrincipleMsg {
+    /// Goes on with the principle that is being written for the project, or begins one.
+    OpenNew,
+    /// Asks first if there is something to lose.
+    CancelNew(String),
+    Close,
+    /// Saves what the user sees, as a new version if the text changed.
+    Save(String),
+    Created {
+        key: String,
+        /// Or why it was not created.
+        result: Result<Box<ProjectAsset>, String>,
+    },
+    KeepEdits(String),
+    DropEdits(String),
+    /// Asks first.
+    Delete(String),
+    ChangeDone(Box<PrincipleChangeDone>),
+    OpenHistory(String),
+    CloseHistory,
+    /// Reads the versions below those that are shown, or again what could not be read.
+    ReadVersions,
+    VersionsRead {
+        id: String,
+        /// The version below which was read. `None` if from the newest one on.
+        before: Option<u32>,
+        read: Option<AssetVersions>,
+    },
+    /// Writes the content of the chosen version as a new one.
+    Restore(String),
+}
+
+#[derive(Debug)]
+pub struct PrincipleChangeDone {
+    pub id: String,
+    pub change: AssetChange,
+    pub result: PrincipleChangeResult,
+}
+
+#[derive(Clone, Debug)]
+pub enum PrincipleChangeResult {
+    Saved(Box<ProjectAsset>),
+    /// By this change or before it.
+    Deleted,
+    /// Somebody else changed the principle first. This is how it is now.
+    Late(Box<ProjectAsset>),
+    Refused(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewTaskFrom {
     Dialog { start_conversation: bool },
     Conversation,
 }
 
-/// What of a window changed a task or milestone, as the first and the last revision with nobody else between.
+/// What of a window changed a task, milestone or principle, as the first and the last revision with nobody else between.
 pub type OwnChanges = BTreeMap<String, (ProductRevision, ProductRevision)>;
 
 #[derive(Debug, Default)]
@@ -1871,7 +1966,11 @@ pub struct TasksLoaded {
     pub projects: BTreeSet<String>,
     pub tasks: Vec<ProductTask>,
     pub milestones: Vec<ProductMilestone>,
+    pub milestone_notes: Vec<MilestoneNote>,
+    pub principles: Vec<ProjectAsset>,
     pub failed_projects: BTreeSet<String>,
+    /// Projects whose principles could not be read.
+    pub failed_principles: BTreeSet<String>,
     pub unreadable: BTreeMap<String, usize>,
     pub conversation_tasks: BTreeMap<String, String>,
     pub own: OwnChanges,
@@ -1906,6 +2005,7 @@ pub enum DesktopMessage {
     Coding(CodingMsg),
     Workplace(WorkplaceMsg),
     ProjectPage(ProjectPageMsg),
+    Outputs(OutputsMsg),
     TerminalBrowser(TerminalBrowserMsg),
     Settings(SettingsMsg),
     BackgroundTasksFinished,
@@ -2012,9 +2112,21 @@ impl From<ProjectPageMsg> for DesktopMessage {
     }
 }
 
+impl From<OutputsMsg> for DesktopMessage {
+    fn from(msg: OutputsMsg) -> Self {
+        Self::Outputs(msg)
+    }
+}
+
 impl From<AutomationMsg> for DesktopMessage {
     fn from(msg: AutomationMsg) -> Self {
         ProjectPageMsg::Automation(msg).into()
+    }
+}
+
+impl From<PrincipleMsg> for DesktopMessage {
+    fn from(msg: PrincipleMsg) -> Self {
+        ProjectPageMsg::Principle(msg).into()
     }
 }
 

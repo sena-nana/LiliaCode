@@ -688,8 +688,9 @@ fn desktop_save_provider_profile_writes_non_secret_providers_json() {
 #[test]
 fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
     use lilia_contracts::{
-        AgentSessionRef, ArtifactId, MilestoneId, ProductArtifact, ProductEntity, ProductMilestone,
-        ProductWorkflow, ProjectAsset, ProjectAssetId, ProjectAssetKind, WorkflowId,
+        Actor, AgentSessionRef, ArtifactId, AssetContent, AssetUsage, AssetVersion,
+        DesignPrinciple, MilestoneId, ProductArtifact, ProductEntity, ProductMilestone,
+        ProductRevision, ProductWorkflow, ProjectAsset, ProjectAssetId, WorkflowId,
     };
     use lilia_harness::{AgentRole, SubAgentRunStatus, SubagentNode};
     use lilia_storage::ProductRepository as _;
@@ -737,15 +738,28 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
         .create_workflow(workflow)
         .expect("store workflow");
 
-    let asset = ProjectAsset::new(
-        ProjectAssetId::new("asset-desktop-1").expect("asset id"),
-        project.id,
-        ProjectAssetKind::Architecture,
-        "Style Standard",
-        "docs/design/style-standard.md",
-    )
-    .expect("asset");
-    insert(ProductEntity::ProjectAsset(asset));
+    let asset = ProjectAsset {
+        id: ProjectAssetId::new("asset-desktop-1").unwrap(),
+        project_id: project.id,
+        usage: AssetUsage::Always,
+        sort_order: 0,
+        current: AssetVersion {
+            number: 1,
+            content: AssetContent::DesignPrinciple(DesignPrinciple {
+                title: "Style Standard".into(),
+                text: "One way in".into(),
+                ..Default::default()
+            }),
+            author: Actor::User,
+            created_at: 1,
+            restored_from: None,
+        },
+        revision: ProductRevision::INITIAL,
+    };
+    runtime
+        .product_store()
+        .transact(|tx| tx.insert_asset(&asset))
+        .unwrap();
 
     let mut memory = ProductArtifact::new(
         ArtifactId::new("mem-desktop-1").expect("artifact id"),

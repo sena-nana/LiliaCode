@@ -43,6 +43,7 @@ pub(super) struct RelatedTask {
     pub archived: bool,
     /// How many tasks one that is still to do waits for, where that is of interest.
     waiting: usize,
+    deleted: bool,
 }
 
 impl RelatedTask {
@@ -53,6 +54,18 @@ impl RelatedTask {
             status: Some(task.status),
             archived: task.archived,
             waiting: 0,
+            deleted: false,
+        }
+    }
+
+    pub(super) fn deleted(id: &str, title: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            status: None,
+            archived: false,
+            waiting: 0,
+            deleted: true,
         }
     }
 
@@ -74,7 +87,9 @@ impl RelatedTask {
 
     /// An archived task nobody can finish says so, because that is what keeps the others waiting.
     fn state(&self) -> String {
-        if self.archived && !self.is_done() {
+        if self.deleted {
+            String::from("已删除")
+        } else if self.archived && !self.is_done() {
             String::from("已归档")
         } else if self.waiting > 0 {
             format!("等待 {} 项", self.waiting)
@@ -103,6 +118,7 @@ fn dependencies_of(task: &ProductTask, tasks: &[ProductTask]) -> Vec<RelatedTask
             status: None,
             archived: false,
             waiting: 0,
+            deleted: false,
         });
     let known = tasks
         .iter()
@@ -205,6 +221,15 @@ pub(super) fn build_dependencies(shown: &Shown) -> impl IntoView + use<> {
 
 /// Opens the task when chosen, unless it cannot be read.
 pub(super) fn related_task(store: Store<WorkbenchStore>, task: RelatedTask) -> impl IntoView {
+    let target = target_ids::task_related_target_id(&task.id);
+    related_task_at(store, task, target)
+}
+
+pub(super) fn related_task_at(
+    store: Store<WorkbenchStore>,
+    task: RelatedTask,
+    target: String,
+) -> impl IntoView {
     let done = task.is_done();
     let state = task.state();
     let mut item = ListItem::new(format!("{}，{state}", task.title)).role(ListItemRole::Button);
@@ -229,7 +254,6 @@ pub(super) fn related_task(store: Store<WorkbenchStore>, task: RelatedTask) -> i
         widget(Stack::spacer()),
         widget(hint().nowrap(true)).flex_shrink(0.0).value(state),
     ));
-    let target = target_ids::task_related_target_id(&task.id);
     let id = task.id;
     bind_target(
         widget(item)

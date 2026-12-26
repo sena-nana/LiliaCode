@@ -6,6 +6,7 @@
 
 mod agent_debug;
 mod artifact;
+mod asset;
 mod assistant;
 mod attachment;
 mod binding;
@@ -37,10 +38,8 @@ pub use agent_debug::{
     AgentDebugObservation, AgentDebugRequest, AgentDebugResponse, AgentDebugSnapshotTarget,
     AgentDebugTargetKind, AgentDebugTheme, AgentDebugUiSnapshot,
 };
-pub use artifact::{
-    ArtifactMaterializationStatus, ArtifactRetention, ProductArtifact, ProjectAsset,
-    ProjectAssetKind, ProjectAssetProposalStatus,
-};
+pub use artifact::{ArtifactMaterializationStatus, ArtifactRetention, ProductArtifact};
+pub use asset::{AssetContent, AssetUsage, AssetVersion, DesignPrinciple, ProjectAsset};
 pub use assistant::{
     AutoTurnDecisionTierPolicy, ModelSelectionContextThresholds, auto_context_thresholds_for_scale,
     auto_model_for_provider_family_tier, auto_preset_for_context_scale,
@@ -94,7 +93,7 @@ pub use ids::{
 pub use memory::{
     MEMORY_TURN_INJECTION_CONTRACT, MemoryScopeDisplay, MemoryTurnInjection, memory_scope_display,
 };
-pub use milestone::{ProductMilestone, ProductMilestoneStatus};
+pub use milestone::{MilestoneNote, MilestoneNoteTask, ProductMilestone, ProductMilestoneStatus};
 pub use project::{
     DEFAULT_WORKSPACE_PROJECT_ID, DEFAULT_WORKSPACE_PROJECT_NAME, GitWorkspaceRef,
     ProductProjectReorderEntry, ProductProjectReorderOutcome, Project, ProjectArchiveState,
@@ -106,7 +105,8 @@ pub use projection::{
     TimelineAttachedFile, TimelineContract, TimelineDisplayLimits, TimelineDisplayPayload,
     TimelinePayloadPolicy, TimelineProjectionCommand, TimelineProjectionCursor,
     TimelineProjectionEvent, TimelineProjectionPage, TimelineRecalledMemory, TimelineRole,
-    TimelineStepKind, TimelineTone, TodoProjection, is_running_timeline_status, is_terminal_timeline_status, is_tool_window_kind,
+    TimelineStepKind, TimelineTone, TimelineUsedPrinciple, TodoProjection,
+    is_running_timeline_status, is_terminal_timeline_status, is_tool_window_kind,
     normalize_timeline_status, sanitize_timeline_payload, timeline_action_kind_for_event,
     timeline_contract, truncate_timeline_text,
 };

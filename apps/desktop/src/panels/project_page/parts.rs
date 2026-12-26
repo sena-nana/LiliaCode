@@ -1,4 +1,4 @@
-//! What the details of a task and of a milestone are made of.
+//! What the details of a task, a milestone and a principle are made of.
 
 use std::sync::Arc;
 
@@ -8,11 +8,11 @@ use nana_ui::runtime::view::{
     IntoProp, IntoView, NodeRef, Signal, button, dynamic, node_ref, on_mount, signal, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, AppContext, Entity, FocusWithinChanged, IconButton, IconGlyph, LengthSpec,
-    LineHeightSpec, ListItem, ListItemRole, ScrollAxes, ScrollView, SemanticColorRole, SizeChanged,
-    StableNodeId, Stack, Text, TextArea, TextChanged, TextSubmitted,
+    Activate, AlignSpec, AppContext, Entity, FlexWrap, FocusWithinChanged, IconButton, IconGlyph,
+    LengthSpec, LineHeightSpec, ListItem, ListItemRole, ScrollAxes, ScrollView, SemanticColorRole,
+    SizeChanged, StableNodeId, Stack, Text, TextArea, TextChanged, TextSubmitted, ViewContext,
 };
-use nana_ui::theme::{RadiusTier, TextWeight, ThemeToken, TypeRole};
+use nana_ui::theme::{HAIRLINE, RadiusTier, TextWeight, ThemeToken, TypeRole};
 
 use super::send;
 use crate::messages::ProjectPageMsg;
@@ -26,7 +26,7 @@ const FIELD_HEIGHT_PX: f32 = 32.0;
 /// What is left beside the label of a field.
 const CHIP_MAX_PX: f32 = 250.0;
 pub(super) const CHIP_HEIGHT_PX: f32 = 28.0;
-const CHEVRON_PX: f32 = 12.0;
+pub(super) const CHEVRON_PX: f32 = 12.0;
 const DONE_OPACITY: f32 = 0.6;
 pub(super) const TEXT_LINE_PX: f32 = 21.0;
 const REVEAL_MARGIN_PX: f32 = 8.0;
@@ -109,6 +109,16 @@ pub(super) fn with_footer(detail: impl IntoView, footer: impl IntoView) -> impl 
     ))
 }
 
+/// The look of what [`with_footer`] keeps below a detail.
+pub(super) fn footer(content: Stack) -> Stack {
+    content
+        .width(LengthSpec::Fill)
+        .shrink(0.0)
+        .border(SemanticColorRole::BorderSoft, 0.0)
+        .padding_xy(INSET_PX, 10.0)
+        .with_layout(|layout| layout.border_sides.top_width = Some(HAIRLINE))
+}
+
 /// A line that opens something, high enough to press.
 pub(super) fn link_row(label: String, height: f32, inset: f32) -> ListItem {
     let mut item = ListItem::new(label).role(ListItemRole::Button);
@@ -128,7 +138,7 @@ pub(super) fn link_row(label: String, height: f32, inset: f32) -> ListItem {
 pub(super) fn detail_top(
     leading: impl IntoView,
     menu: impl IntoView,
-    close: impl Fn() + Send + 'static,
+    close: impl Fn(&mut ViewContext<'_, IconButton>) + Send + 'static,
 ) -> impl IntoView {
     widget(
         Stack::row(0.0)
@@ -146,7 +156,8 @@ pub(super) fn detail_top(
         widget(Stack::spacer()),
         menu,
         bind_target(
-            widget(IconButton::tool(tabler::X, "关闭详情")).on(move |_: &Activate| close()),
+            widget(IconButton::tool(tabler::X, "关闭详情"))
+                .on_cx(move |_, _: &Activate, cx| close(cx)),
             target_ids::TASK_CLOSE,
         ),
     ))
@@ -251,7 +262,10 @@ fn note_box(title: &'static str, text: String, actions: impl IntoView) -> impl I
         widget(
             Stack::row(8.0)
                 .align(AlignSpec::Center)
+                .width(LengthSpec::Fill)
+                .min_width(LengthSpec::Px(0.0))
                 .with_layout(|layout| {
+                    layout.flex_wrap = FlexWrap::Wrap;
                     layout.padding_left = Some(LengthSpec::Px(NOTE_ICON_PX + 8.0));
                 }),
         )

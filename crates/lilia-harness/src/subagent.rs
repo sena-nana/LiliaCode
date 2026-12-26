@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use lilia_plugin_coding::{git_diff_bounded, git_status, git_worktree_add, git_worktree_remove};
 use lilia_plugin_extensions::HookDecisionKind;
-use lilia_plugin_project::CONTEXT_PROVIDER_ID as TASK_CONTEXT_PROVIDER_ID;
+use lilia_plugin_project::{
+    CONTEXT_PROVIDER_ID as TASK_CONTEXT_PROVIDER_ID, TaskTools, WRITE_TOOLS as TASK_WRITE_TOOLS,
+    principles_context,
+};
 use lilia_plugin_terminal::TerminalExecutionTracker;
 use lilia_plugin_workspace::{WorkspaceResolver, WorkspaceSandbox};
 use mutsuki_agent_bundle::{AgentLoop, ModelGateway, SessionStore, ToolRegistry};
@@ -906,6 +909,7 @@ pub struct SubagentManager {
     workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
     session_workspace_overrides: SessionWorkspaceOverrides,
     mcp: Option<Arc<McpDirectories>>,
+    task_tools: Option<TaskTools>,
     worktree_git_lock: Arc<Mutex<()>>,
     product_store: Option<Arc<SqliteProductStore>>,
     conversation_overrides: Option<Arc<ConversationModelSettingsRegistry>>,
@@ -1059,6 +1063,7 @@ impl SubagentManager {
             workspace_resolver: None,
             session_workspace_overrides: SessionWorkspaceOverrides::new(),
             mcp: None,
+            task_tools: None,
             worktree_git_lock: Arc::new(Mutex::new(())),
             product_store: None,
             conversation_overrides: None,
@@ -1120,6 +1125,12 @@ impl SubagentManager {
                 },
             });
         }
+    }
+
+    /// For the design principles of the project a session works in.
+    pub(crate) fn with_task_tools(mut self, tools: Option<TaskTools>) -> Self {
+        self.task_tools = tools;
+        self
     }
 
     pub fn with_active_session_skills(
@@ -2406,10 +2417,12 @@ impl SubagentManager {
             parent_scope,
             &requested_scope,
         );
-        // A subagent spawns no subagents, and the lists and tasks belong to its parent.
+        // A subagent spawns no subagents. The lists and tasks belong to its parent, and so does
+        // what the design principles say.
         effective_scope.allowed_tools.retain(|tool| {
             !tool.starts_with("subagent.")
                 && !tool.starts_with("task.")
+                && !TASK_WRITE_TOOLS.contains(&tool.as_str())
                 && tool != crate::todo::TODO_WRITE_TOOL_NAME
         });
 
@@ -2774,6 +2787,11 @@ impl SubagentManager {
             .iter()
             .map(|d| (d.name.clone(), d.clone()))
             .collect();
+        if let Some(tools) = &self.task_tools {
+            let has_tool = |name: &str| child_tool_map.contains_key(name);
+            let principles = principles_context(tools, parent_session_id, has_tool).into_iter();
+            child_system_instructions.extend(principles.map(|principle| principle.text));
+        }
 
         let (status, summary, mut output) = self.execute_child_loop(ChildLoopParams {
             subagent_id: &subagent_id,

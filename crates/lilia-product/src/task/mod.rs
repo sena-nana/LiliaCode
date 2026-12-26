@@ -12,7 +12,7 @@ use lilia_contracts::{
 use lilia_storage::{ProductTx, ensure_expected_revision};
 
 use crate::service::{Applied, AppliedEvent, Context};
-use crate::{CommandError, CommandValue, NewTask, TaskChange, milestone, readiness};
+use crate::{CommandError, CommandValue, NewTask, TaskChange, asset, milestone, readiness};
 
 pub use rules::allowed_statuses;
 pub(crate) use rules::optional_text;
@@ -72,6 +72,48 @@ pub(crate) fn create(
         events.extend(link(tx, &task, conversation)?);
     }
     Ok(applied(task, events))
+}
+
+/// How many tasks one command may create.
+pub const NEW_TASKS_MAX: usize = 20;
+/// How long all texts of the tasks of one command may be together. A person has to read them before
+/// they agree.
+pub const NEW_TASKS_MAX_CHARS: usize = 20_000;
+
+pub(crate) fn create_many(
+    tx: &ProductTx<'_>,
+    context: &Context<'_>,
+    new: &[NewTask],
+) -> Result<Applied, CommandError> {
+    if !(1..=NEW_TASKS_MAX).contains(&new.len()) {
+        let message = format!("must be between 1 and {NEW_TASKS_MAX} tasks");
+        return Err(invalid("tasks", &message));
+    }
+    let chars: usize = new
+        .iter()
+        .flat_map(|task| {
+            let texts = [&task.title].into_iter().chain(&task.description);
+            texts.chain(&task.tags).chain(&task.completion_criteria)
+        })
+        .map(|text| text.trim().chars().count())
+        .sum();
+    if chars > NEW_TASKS_MAX_CHARS {
+        let message =
+            format!("have {chars} characters together, at most {NEW_TASKS_MAX_CHARS} are possible");
+        return Err(invalid("tasks", &message));
+    }
+    let (mut created, mut events) = (Vec::new(), Vec::new());
+    for new in new {
+        let applied = create(tx, context, new)?;
+        if let CommandValue::Entity(task) = applied.value {
+            created.push(*task);
+        }
+        events.extend(applied.events);
+    }
+    Ok(Applied {
+        value: CommandValue::Entities(created),
+        events,
+    })
 }
 
 pub(crate) fn change(
@@ -195,6 +237,11 @@ pub(crate) fn change(
             }
             task.milestone_id = milestone.clone();
             MILESTONE_CHANGED
+        }
+        TaskChange::SetPrinciples(chosen) => {
+            task.principle_ids =
+                asset::validate_choice(tx, &task.project_id, chosen, &stored.principle_ids)?;
+            asset::PRINCIPLES_CHANGED
         }
         TaskChange::SetReadyReminder(remind) => {
             task.remind_when_ready = *remind;

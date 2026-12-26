@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Actor, AssignmentId, MilestoneId, ProductError, ProductResult, ProductRevision, ProjectId,
-    TaskId, WorkflowId,
+    Actor, AssignmentId, MilestoneId, ProductError, ProductResult, ProductRevision, ProjectAssetId,
+    ProjectId, TaskId, WorkflowId,
 };
 
 /// Set by the user, never by a finished turn.
@@ -66,6 +66,9 @@ pub struct ProductTask {
     pub sort_order: i64,
     pub archived: bool,
     pub tags: Vec<String>,
+    /// The design principles chosen for the task, in the order of the choice.
+    #[serde(default)]
+    pub principle_ids: Vec<ProjectAssetId>,
     /// Unix epoch milliseconds. Hosts set this through their clock port.
     pub created_at: i64,
     /// Unix epoch milliseconds.
@@ -105,6 +108,7 @@ impl ProductTask {
             sort_order: 0,
             archived: false,
             tags: Vec::new(),
+            principle_ids: Vec::new(),
             created_at: 0,
             updated_at: 0,
             revision: ProductRevision::INITIAL,

@@ -4,11 +4,15 @@ use lilia_contracts::{
     CompletionCriterion, ExpectedRevision, MilestoneId, ProductMilestone, ProductTask,
     ProductTaskPriority, ProductTaskStatus, TaskId,
 };
-use mutsuki_agent_contracts::{AgentResult, PermissionRequest};
+use lilia_product::note_basis;
+use mutsuki_agent_contracts::{AgentError, AgentResult, PermissionRequest};
 use serde_json::Value;
 
-use crate::input::{CreateInput, ProgressInput, UpdateAction, WriteInput};
-use crate::scope::{milestones_in_scope, open_milestone, product_error, resolve, task_in_scope};
+use crate::input::{CreateInput, NoteInput, ProgressInput, UpdateAction, WriteInput};
+use crate::principle;
+use crate::scope::{
+    milestone, milestones_in_scope, open_milestone, product_error, resolve, task_in_scope,
+};
 use crate::text::line;
 use crate::tools::{TaskTools, WRITE_TOOLS};
 use crate::view::checked;
@@ -34,6 +38,13 @@ pub enum Outdated {
     Task,
     /// The milestone it is for is gone or takes no more tasks.
     Milestone,
+    /// The design principle was changed after the model read it.
+    Principle,
+    PrincipleDeleted,
+    /// The milestone or its tasks were changed after the model read them for its note.
+    Note,
+    /// The conversation left the project of what the call is for.
+    Elsewhere,
 }
 
 impl Outdated {
@@ -41,6 +52,10 @@ impl Outdated {
         match self {
             Self::Task => "任务刚刚有了新的修改，批准后也不会写入。",
             Self::Milestone => "里程碑已删除或已结束，批准后也不会写入。",
+            Self::Note => "里程碑或它的任务刚刚有了新的修改，批准后也不会写入。",
+            Self::Principle => "这条原则刚刚有了新的修改，批准后也不会写入。",
+            Self::PrincipleDeleted => "这条原则已删除，批准后也不会写入。",
+            Self::Elsewhere => "会话已移到另一个项目，批准后也不会写入。",
         }
     }
 
@@ -54,6 +69,23 @@ impl Outdated {
             Self::Milestone => {
                 "the project has no such open milestone: it was deleted, completed or cancelled, \
                  so nothing was written; see task.milestones"
+            }
+            Self::Note => {
+                "the milestone or its tasks were changed since you read them, so nothing was \
+                 written; read the milestone with task.milestones and its tasks again, then write \
+                 the note anew with the new basis"
+            }
+            Self::Principle => {
+                "the design principle was changed since you read it, so nothing was written; read \
+                 it with principle.get and check whether the change still makes sense"
+            }
+            Self::PrincipleDeleted => {
+                "the user deleted this design principle, so nothing was written and it does not \
+                 apply any more"
+            }
+            Self::Elsewhere => {
+                "this conversation was moved to another project and what the change is for stayed \
+                 in the old one, so nothing was written"
             }
         }
     }
@@ -69,10 +101,21 @@ pub enum ApprovalChange {
         before: Option<String>,
         after: Option<String>,
     },
+    /// Like [`Self::Set`], for longer text that is read side by side.
+    Rewrite {
+        label: &'static str,
+        before: Option<String>,
+        after: Option<String>,
+    },
+    /// One of several tasks to be created, with what it gets.
+    NewTask {
+        title: String,
+        fields: Vec<ApprovalChange>,
+    },
 }
 
 impl ApprovalDescription {
-    fn new(title: String) -> Self {
+    pub(crate) fn new(title: String) -> Self {
         Self {
             title,
             note: None,
@@ -81,7 +124,7 @@ impl ApprovalDescription {
         }
     }
 
-    fn outdated(self, by: Outdated) -> Self {
+    pub(crate) fn outdated(self, by: Outdated) -> Self {
         Self {
             note: Some(by.note().into()),
             outdated: Some(by),
@@ -89,14 +132,29 @@ impl ApprovalDescription {
         }
     }
 
-    fn set(&mut self, label: &'static str, before: Option<String>, after: Option<String>) {
-        let shown = |text: Option<String>| {
-            text.filter(|text| !text.is_empty())
-                .map(|text| shortened(&text))
-        };
-        let (before, after) = (shown(before), shown(after));
-        if before != after {
+    pub(crate) fn set(
+        &mut self,
+        label: &'static str,
+        before: Option<String>,
+        after: Option<String>,
+    ) {
+        if let Some((before, after)) = differing(before, after) {
             self.changes.push(ApprovalChange::Set {
+                label,
+                before,
+                after,
+            });
+        }
+    }
+
+    pub(crate) fn rewrite(
+        &mut self,
+        label: &'static str,
+        before: Option<String>,
+        after: Option<String>,
+    ) {
+        if let Some((before, after)) = differing(before, after) {
+            self.changes.push(ApprovalChange::Rewrite {
                 label,
                 before,
                 after,
@@ -122,8 +180,24 @@ impl ApprovalChange {
                 label,
                 before: None,
                 after: Some(after),
+            }
+            | Self::Rewrite {
+                label,
+                before: None,
+                after: Some(after),
             } => format!("{label}：{}", indented(after)),
+            Self::NewTask { title, fields } => {
+                let fields = fields
+                    .iter()
+                    .map(|field| format!("\n  {}", field.to_text().replace('\n', "\n  ")));
+                format!("任务“{title}”{}", fields.collect::<String>())
+            }
             Self::Set {
+                label,
+                before,
+                after,
+            }
+            | Self::Rewrite {
                 label,
                 before,
                 after,
@@ -163,7 +237,7 @@ pub fn criteria_only(tool: &str, input: &Value) -> Option<Value> {
     Some(input)
 }
 
-/// Describes the call behind `request`, whose arguments are `input`, against the task as it is now.
+/// Describes the call behind `request`, whose arguments are `input`, against the data as it is now.
 /// `None` for a tool of another plugin. Only reads; whether the call can succeed is up to
 /// [`check_call`].
 pub fn describe_approval(
@@ -183,11 +257,18 @@ pub fn describe_approval(
             .map_err(product_error)
     };
     let milestones = || milestones_in_scope(&tools.service, &scope);
+    let project_name = || {
+        let project = tools.service.project(&scope.project_id);
+        Ok::<_, AgentError>(line(&project.map_err(product_error)?.name))
+    };
+    let gone = |id: &MilestoneId| match tools.service.milestone(id) {
+        Ok(milestone) if milestone.project_id != scope.project_id => Outdated::Elsewhere,
+        _ => Outdated::Milestone,
+    };
     let read_task = |id: &TaskId| task_in_scope(&tools.service, &scope, id);
     let description = match &input {
         WriteInput::Create(input) => {
-            let project = tools.service.project(&scope.project_id);
-            let project = line(&project.map_err(product_error)?.name);
+            let project = project_name()?;
             let siblings = if input.depends_on.is_empty() {
                 Vec::new()
             } else {
@@ -200,9 +281,33 @@ pub fn describe_approval(
             let description =
                 ApprovalDescription::new(format!("在项目“{project}”中新建任务“{}”？", input.title));
             let target = input.milestone_id.as_ref();
-            match target.map(|id| open_milestone(&milestones, id)) {
-                Some(None) => description.outdated(Outdated::Milestone),
-                target => create(description, input, &siblings, target.flatten()),
+            match target.map(|id| open_milestone(&milestones, id).ok_or_else(|| gone(id))) {
+                Some(Err(by)) => description.outdated(by),
+                target => create(description, input, &siblings, target.and_then(Result::ok)),
+            }
+        }
+        WriteInput::CreateMany(tasks) => {
+            let project = project_name()?;
+            let description =
+                ApprovalDescription::new(format!("在项目“{project}”中新建 {} 个任务", tasks.len()));
+            let siblings = siblings()?;
+            let milestones = milestones()?;
+            let target = tasks.first().and_then(|task| task.milestone_id.as_ref());
+            match target.map(|id| open_milestone(&milestones, id).ok_or_else(|| gone(id))) {
+                Some(Err(by)) => description.outdated(by),
+                target => create_many(description, tasks, &siblings, target.and_then(Result::ok)),
+            }
+        }
+        WriteInput::SaveNote(input) => {
+            let description = ApprovalDescription::new("保存进展说明".into());
+            match milestone(&milestones()?, &input.milestone_id) {
+                Ok(milestone) => {
+                    let notes = tools.service.milestone_notes(&scope.project_id);
+                    let mut notes = notes.map_err(product_error)?.into_iter();
+                    let replaces = notes.any(|note| note.milestone_id == milestone.id);
+                    save_note(description, input, milestone, &siblings()?, replaces)
+                }
+                Err(_) => description.outdated(gone(&input.milestone_id)),
             }
         }
         WriteInput::Update(input) => {
@@ -229,6 +334,10 @@ pub fn describe_approval(
                 description = description.outdated(Outdated::Task);
             }
             description
+        }
+        WriteInput::CreatePrinciple(input) => principle::describe_create(&project_name()?, input),
+        WriteInput::UpdatePrinciple(input) => {
+            principle::describe_update(&tools.service, &scope, input)?
         }
     };
     Ok(Some(description))
@@ -261,6 +370,50 @@ fn create(
     description.set("依赖任务", None, task_names(&input.depends_on, siblings));
     if input.link_conversation {
         description.set("关联会话", None, Some("当前会话".into()));
+    }
+    description
+}
+
+fn create_many(
+    mut description: ApprovalDescription,
+    tasks: &[CreateInput],
+    siblings: &[ProductTask],
+    milestone: Option<&ProductMilestone>,
+) -> ApprovalDescription {
+    description.set(MILESTONE, None, milestone.map(milestone_name));
+    for task in tasks {
+        let fields = create(
+            ApprovalDescription::new(String::new()),
+            task,
+            siblings,
+            None,
+        );
+        description.changes.push(ApprovalChange::NewTask {
+            title: task.title.clone(),
+            fields: fields.changes,
+        });
+    }
+    description
+}
+
+fn save_note(
+    mut description: ApprovalDescription,
+    input: &NoteInput,
+    milestone: &ProductMilestone,
+    tasks: &[ProductTask],
+    replaces: bool,
+) -> ApprovalDescription {
+    description.set(MILESTONE, None, Some(milestone_name(milestone)));
+    if note_basis(milestone, tasks) != input.basis {
+        return description.outdated(Outdated::Note);
+    }
+    description.set("说明", None, Some(input.text.clone()));
+    let mut inside = tasks.to_vec();
+    inside.retain(|task| task.milestone_id.as_ref() == Some(&milestone.id));
+    let ids: Vec<TaskId> = inside.iter().map(|task| task.id.clone()).collect();
+    description.set("依据", None, task_names(&ids, &inside));
+    if replaces {
+        description.note = Some("会替换现有的进展说明。".into());
     }
     description
 }
@@ -461,6 +614,18 @@ fn task_names(ids: &[TaskId], siblings: &[ProductTask]) -> Option<String> {
 
 fn milestone_name(milestone: &ProductMilestone) -> String {
     format!("“{}”", shortened(&milestone.title))
+}
+
+fn differing(
+    before: Option<String>,
+    after: Option<String>,
+) -> Option<(Option<String>, Option<String>)> {
+    let shown = |text: Option<String>| {
+        text.filter(|text| !text.is_empty())
+            .map(|text| shortened(&text))
+    };
+    let (before, after) = (shown(before), shown(after));
+    (before != after).then_some((before, after))
 }
 
 fn shortened(text: &str) -> String {

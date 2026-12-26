@@ -29,7 +29,6 @@
       "archive",
       "gitWorkspace",
       "settings",
-      "assetIds",
       "revision"
     ],
     "task": [
@@ -51,6 +50,7 @@
       "sortOrder",
       "archived",
       "tags",
+      "principleIds",
       "createdAt",
       "updatedAt",
       "revision"
@@ -126,12 +126,9 @@
     "project_asset": [
       "id",
       "projectId",
-      "kind",
-      "title",
-      "contentRef",
-      "version",
-      "proposalStatus",
-      "rollbackOf",
+      "usage",
+      "sortOrder",
+      "current",
       "revision"
     ]
   }

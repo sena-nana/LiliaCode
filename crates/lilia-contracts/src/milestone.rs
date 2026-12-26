@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{LocalDate, MilestoneId, ProductRevision, ProjectId};
+use crate::{ConversationId, LocalDate, MilestoneId, ProductRevision, ProjectId, TaskId};
 
 /// Set by the user, never by the state of the tasks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,4 +53,29 @@ impl ProductMilestone {
             revision: ProductRevision::INITIAL,
         })
     }
+}
+
+/// What an agent last wrote about how a milestone is going. A newer one takes its place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MilestoneNote {
+    pub milestone_id: MilestoneId,
+    pub text: String,
+    /// Stands for what the milestone said then, see `note_state` in `lilia-product`.
+    pub milestone_state: String,
+    /// The tasks the text rests on: all that were in the milestone, in their order.
+    pub tasks: Vec<MilestoneNoteTask>,
+    /// Where it was written. It may be gone.
+    pub conversation_id: ConversationId,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MilestoneNoteTask {
+    pub id: TaskId,
+    /// As it was then, for when the task is gone.
+    pub title: String,
+    /// Stands for how the task was then.
+    pub state: String,
 }

@@ -3,18 +3,19 @@ use lilia_contracts::{
     ProductCommandMeta, ProductTask, ProductTaskPriority,
 };
 use lilia_product::{
-    CommandError, CommandOutcome, NewTask, ProductCommand, ProductService, TaskChange, TaskPatch,
+    CommandError, CommandOutcome, NewMilestoneNote, NewTask, ProductCommand, ProductService,
+    TaskChange, TaskPatch,
 };
 use mutsuki_agent_contracts::{AgentError, AgentResult, PermissionRequest};
 use serde_json::{Value, json};
 
 use crate::input::{CreateInput, UpdateAction, WriteInput};
 use crate::scope::{
-    command_error, milestones_in_scope, open_milestone, product_error, task_in_scope,
+    command_error, milestone, milestones_in_scope, open_milestone, product_error, task_in_scope,
 };
 use crate::text::shown;
 use crate::view;
-use crate::{Outdated, TaskScope};
+use crate::{Outdated, TaskScope, principle};
 
 /// A call to be approved. The same call always yields the same key, however often it runs.
 pub(crate) struct Call {
@@ -55,52 +56,68 @@ pub(crate) fn run(
     call: &Call,
     input: WriteInput,
 ) -> AgentResult<Value> {
-    let (command, revision) = command(scope, input);
+    let (command, revision) = command(service, scope, input)?;
     let done = match &command {
-        ProductCommand::CreateTask(_) => "created",
         ProductCommand::ChangeTask { id, .. } => {
             task_in_scope(service, scope, id)?;
             "updated"
         }
-        ProductCommand::CreateMilestone(_)
-        | ProductCommand::ChangeMilestone { .. }
-        | ProductCommand::ChangeConversation { .. } => {
-            unreachable!("no tool changes milestones or conversations")
-        }
+        ProductCommand::ChangeAsset { .. } => "updated",
+        ProductCommand::SaveMilestoneNote(_) => "saved",
+        _ => "created",
     };
     match service.execute(&call.meta(revision)?, &command) {
         Ok(outcome) => Ok(written(&outcome, done)),
-        Err(error) => match error.current_task() {
-            Some(current) => Ok(json!({
-                "result": "stale",
-                "message": "Nothing was written, because the task was changed since you read it. \
-                            `task` is how it is now. Check whether the change still makes sense, \
-                            then call again with its revision.",
-                "task": view::task(&shown(current.clone())),
-            })),
-            None => Err(refusal(service, scope, &command, error)),
-        },
+        Err(CommandError::NoteOutdated) => Ok(json!({
+            "result": "stale",
+            "message": Outdated::Note.refusal(),
+        })),
+        Err(error) => {
+            if let Some(current) = error.current_task() {
+                Ok(stale("task", view::task(&shown(current.clone()))))
+            } else if let Some(current) = error.current_asset() {
+                Ok(stale("principle", principle::full(current)))
+            } else {
+                Err(refusal(service, scope, &command, error))
+            }
+        }
     }
 }
 
-/// Refuses what [`run`] would refuse now. A task that was changed since the model read it is no
-/// refusal: the model then gets the current one. A revision that the task never had is one.
+fn stale(what: &str, current: Value) -> Value {
+    json!({
+        "result": "stale",
+        "message": format!(
+            "Nothing was written, because the {what} was changed since you read it. `{what}` is \
+             how it is now. Check whether the change still makes sense, then call again with its \
+             revision."
+        ),
+        what: current,
+    })
+}
+
+/// Refuses what [`run`] would refuse now. What was changed since the model read it is no refusal:
+/// the model then gets the current state. A revision that never existed is one.
 pub(crate) fn would_apply(
     service: &ProductService,
     scope: &TaskScope,
     call: &Call,
     input: WriteInput,
 ) -> AgentResult<()> {
-    let (command, revision) = command(scope, input);
-    let Err(error) = service.check(&call.meta(revision)?, &command) else {
-        return Ok(());
+    let (command, revision) = command(service, scope, input)?;
+    let error = match service.check(&call.meta(revision)?, &command) {
+        Ok(()) | Err(CommandError::NoteOutdated) => return Ok(()),
+        Err(error) => error,
     };
-    match (revision, error.current_task()) {
-        (Some(given), Some(task)) if given.get() > task.revision.get() => {
+    match (revision, error.current_task(), error.current_asset()) {
+        (Some(given), Some(task), _) if given.get() > task.revision.get() => {
             Err(unknown_revision(given, task))
         }
-        (_, Some(_)) => Ok(()),
-        _ => Err(refusal(service, scope, &command, error)),
+        (Some(given), _, Some(asset)) if given.get() > asset.revision.get() => {
+            Err(principle::unknown_revision(given, asset))
+        }
+        (_, None, None) => Err(refusal(service, scope, &command, error)),
+        _ => Ok(()),
     }
 }
 
@@ -112,6 +129,7 @@ fn refusal(
 ) -> AgentError {
     let target = match command {
         ProductCommand::CreateTask(new) => new.milestone_id.as_ref(),
+        ProductCommand::CreateTasks(new) => new.first().and_then(|task| task.milestone_id.as_ref()),
         ProductCommand::ChangeTask {
             change: TaskChange::SetMilestone(id),
             ..
@@ -138,10 +156,36 @@ pub(crate) fn unknown_revision(given: ExpectedRevision, task: &ProductTask) -> A
     )
 }
 
-fn command(scope: &TaskScope, input: WriteInput) -> (ProductCommand, Option<ExpectedRevision>) {
+fn command(
+    service: &ProductService,
+    scope: &TaskScope,
+    input: WriteInput,
+) -> AgentResult<(ProductCommand, Option<ExpectedRevision>)> {
     let (id, revision, change) = match input {
         WriteInput::Create(input) => {
-            return (ProductCommand::CreateTask(new_task(scope, input)), None);
+            return Ok((ProductCommand::CreateTask(new_task(scope, input)), None));
+        }
+        WriteInput::CreateMany(tasks) => {
+            let tasks = tasks.into_iter().map(|task| new_task(scope, task));
+            return Ok((ProductCommand::CreateTasks(tasks.collect()), None));
+        }
+        WriteInput::SaveNote(input) => {
+            milestone(&milestones_in_scope(service, scope)?, &input.milestone_id)?;
+            let note = NewMilestoneNote {
+                milestone_id: input.milestone_id,
+                text: input.text,
+                basis: input.basis,
+                conversation: scope.conversation_id.clone(),
+            };
+            return Ok((ProductCommand::SaveMilestoneNote(note), None));
+        }
+        WriteInput::CreatePrinciple(input) => {
+            return Ok((principle::create_command(scope, input), None));
+        }
+        WriteInput::UpdatePrinciple(input) => {
+            let revision = input.revision;
+            let command = principle::update_command(service, scope, input)?;
+            return Ok((command, Some(revision)));
         }
         WriteInput::Update(input) => (
             input.task_id,
@@ -159,7 +203,7 @@ fn command(scope: &TaskScope, input: WriteInput) -> (ProductCommand, Option<Expe
             },
         ),
     };
-    (ProductCommand::ChangeTask { id, change }, Some(revision))
+    Ok((ProductCommand::ChangeTask { id, change }, Some(revision)))
 }
 
 fn new_task(scope: &TaskScope, input: CreateInput) -> NewTask {
@@ -178,7 +222,7 @@ fn new_task(scope: &TaskScope, input: CreateInput) -> NewTask {
     }
 }
 
-/// The task is as the command left it, also when the command ran before. With a newer revision the
+/// What was written is as the command left it, also when the command ran before. With a newer revision the
 /// model could overwrite changes it has not read.
 fn written(outcome: &CommandOutcome, done: &str) -> Value {
     let result = if outcome.duplicate {
@@ -188,7 +232,17 @@ fn written(outcome: &CommandOutcome, done: &str) -> Value {
     } else {
         done
     };
-    json!({ "result": result, "task": outcome.task().map(view::receipt) })
+    let tasks = outcome.tasks();
+    if let Some(asset) = outcome.asset() {
+        json!({ "result": result, "principle": principle::receipt(asset) })
+    } else if let Some(milestone) = outcome.milestone() {
+        json!({ "result": result, "milestone_id": milestone.id })
+    } else if !tasks.is_empty() {
+        let tasks: Vec<Value> = tasks.into_iter().map(view::named_receipt).collect();
+        json!({ "result": result, "tasks": tasks })
+    } else {
+        json!({ "result": result, "task": outcome.task().map(view::receipt) })
+    }
 }
 
 fn update_change(scope: &TaskScope, action: UpdateAction) -> TaskChange {

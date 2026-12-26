@@ -68,6 +68,7 @@ pub(super) fn build_automations(store: Store<WorkbenchStore>) -> impl IntoView {
         .into_any(),
         (_, true, _) => load_failed(
             "自动化没有读取成功",
+            "重试",
             target_ids::AUTOMATIONS_RETRY,
             || ProjectPageMsg::Automation(AutomationMsg::Reload),
         )

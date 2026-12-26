@@ -18,6 +18,7 @@ mod command_snapshot;
 #[cfg(test)]
 mod conversation_tests;
 mod entries;
+mod left_files;
 mod ownership;
 mod recording;
 mod restore_plan;
@@ -27,6 +28,7 @@ mod tests;
 mod undo_store;
 
 use entries::{Root, copy_tree, exists, file_state, is_in, is_real_dir, rebase, slashed};
+pub(crate) use left_files::LeftFile;
 use ownership::{
     EntryState, MoveKey, OthersWork, Return, Touch, Touches, Trail, TurnPlan, add_touch,
 };
@@ -1365,31 +1367,31 @@ impl WorkspaceCheckpointStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<TurnCheckpointManifest>, HarnessError> {
+        let manifests = self.read_session_manifests(session_id)?;
+        Ok(in_order(manifests.into_iter().flatten().collect()))
+    }
+
+    fn read_session_manifests(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<Result<TurnCheckpointManifest, HarnessError>>, HarnessError> {
         let session_dir = self.session_dir(session_id)?;
         if !session_dir.is_dir() {
             return Ok(Vec::new());
         }
         let mut manifests = Vec::new();
         for entry in fs::read_dir(&session_dir)? {
-            let entry = entry?;
-            let path = entry.path();
+            let path = entry?.path();
             if !path.is_dir() {
                 continue;
             }
-            let Ok(Some(manifest)) = read_manifest_if_exists(&path) else {
-                continue;
-            };
-            if manifest.session_id != session_id {
-                continue;
-            }
-            manifests.push(manifest);
+            let manifest = read_manifest_if_exists(&path).transpose();
+            manifests.extend(manifest.filter(|manifest| {
+                let is_other =
+                    |manifest: &TurnCheckpointManifest| manifest.session_id != session_id;
+                !manifest.as_ref().is_ok_and(is_other)
+            }));
         }
-        manifests.sort_by(|a, b| {
-            a.created_at_unix_ms
-                .cmp(&b.created_at_unix_ms)
-                .then_with(|| a.sequence.cmp(&b.sequence))
-                .then_with(|| a.turn_id.cmp(&b.turn_id))
-        });
         Ok(manifests)
     }
 
@@ -2089,6 +2091,16 @@ fn resolve_blob_path(turn_dir: &Path, bytes_blob: &str) -> Result<PathBuf, Harne
         )));
     }
     Ok(turn_dir.join(BLOBS_DIR_NAME).join(file_name))
+}
+
+fn in_order(mut manifests: Vec<TurnCheckpointManifest>) -> Vec<TurnCheckpointManifest> {
+    manifests.sort_by(|a, b| {
+        a.created_at_unix_ms
+            .cmp(&b.created_at_unix_ms)
+            .then_with(|| a.sequence.cmp(&b.sequence))
+            .then_with(|| a.turn_id.cmp(&b.turn_id))
+    });
+    manifests
 }
 
 /// The turn that `part` belongs to, see [`WorkspaceCheckpointStore::open_part`].

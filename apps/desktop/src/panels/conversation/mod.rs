@@ -31,7 +31,8 @@ use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole};
 
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
 use crate::panels::{
-    CHAT_CONTENT_MAX_WIDTH, build_dock_tool_pane, build_project_page, build_settings_view,
+    CHAT_CONTENT_MAX_WIDTH, beside_outputs, build_dock_tool_pane, build_project_page,
+    build_settings_view,
 };
 use crate::store::{
     ConversationStoreStoreFields, InterruptedConversationRowStoreFields,
@@ -186,7 +187,7 @@ pub fn build_center_stage(store: Store<WorkbenchStore>) -> impl IntoView {
         move |page| match page {
             WorkbenchTab::Settings => build_settings_view(store).into_any(),
             WorkbenchTab::Tasks => build_project_page(store).into_any(),
-            _ => build_dock_workspace(store).into_any(),
+            _ => beside_outputs(store, build_dock_workspace(store)).into_any(),
         },
     )
     .grow()

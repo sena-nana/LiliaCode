@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    AgentSessionRef, ArtifactId, ConversationId, ProductRevision, ProjectAssetId, ProjectId,
-};
+use crate::{AgentSessionRef, ArtifactId, ConversationId, ProductRevision};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,39 +38,6 @@ pub struct ProductArtifact {
     pub materialization: ArtifactMaterializationStatus,
     pub retention: ArtifactRetention,
     pub provenance: Option<String>,
-    pub revision: ProductRevision,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectAssetKind {
-    Architecture,
-    DesignPrinciple,
-    Specification,
-    Other,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectAssetProposalStatus {
-    Draft,
-    Proposed,
-    Applied,
-    Rejected,
-    RolledBack,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectAsset {
-    pub id: ProjectAssetId,
-    pub project_id: ProjectId,
-    pub kind: ProjectAssetKind,
-    pub title: String,
-    pub content_ref: String,
-    pub version: u64,
-    pub proposal_status: ProjectAssetProposalStatus,
-    pub rollback_of: Option<ProjectAssetId>,
     pub revision: ProductRevision,
 }
 
@@ -138,73 +103,6 @@ impl ProductArtifact {
     }
 }
 
-impl ProjectAsset {
-    pub fn new(
-        id: ProjectAssetId,
-        project_id: ProjectId,
-        kind: ProjectAssetKind,
-        title: impl Into<String>,
-        content_ref: impl Into<String>,
-    ) -> Result<Self, crate::ProductError> {
-        let title = title.into();
-        let content_ref = content_ref.into();
-        if title.trim().is_empty() || content_ref.trim().is_empty() {
-            return Err(crate::ProductError::InvalidInput {
-                field: if title.trim().is_empty() {
-                    "title".into()
-                } else {
-                    "content_ref".into()
-                },
-                message: "project asset title and content_ref must not be empty".into(),
-            });
-        }
-        Ok(Self {
-            id,
-            project_id,
-            kind,
-            title,
-            content_ref,
-            version: 1,
-            proposal_status: ProjectAssetProposalStatus::Draft,
-            rollback_of: None,
-            revision: ProductRevision::INITIAL,
-        })
-    }
-
-    pub fn transition_proposal(
-        &mut self,
-        next: ProjectAssetProposalStatus,
-    ) -> Result<bool, crate::ProductError> {
-        let allowed = matches!(
-            (self.proposal_status, next),
-            (
-                ProjectAssetProposalStatus::Draft,
-                ProjectAssetProposalStatus::Proposed
-            ) | (
-                ProjectAssetProposalStatus::Proposed,
-                ProjectAssetProposalStatus::Applied
-            ) | (
-                ProjectAssetProposalStatus::Proposed,
-                ProjectAssetProposalStatus::Rejected
-            ) | (
-                ProjectAssetProposalStatus::Applied,
-                ProjectAssetProposalStatus::RolledBack
-            )
-        );
-        if self.proposal_status == next {
-            return Ok(false);
-        }
-        if !allowed {
-            return Err(crate::ProductError::InvalidState {
-                message: "invalid project asset proposal transition".into(),
-            });
-        }
-        self.proposal_status = next;
-        self.revision = self.revision.next();
-        Ok(true)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,32 +130,6 @@ mod tests {
                 )
                 .unwrap()
         );
-    }
-
-    #[test]
-    fn asset_proposal_uses_explicit_lifecycle() {
-        let mut asset = ProjectAsset::new(
-            ProjectAssetId::new("asset-1").unwrap(),
-            ProjectId::new("project-1").unwrap(),
-            ProjectAssetKind::Architecture,
-            "Architecture",
-            "resource://architecture",
-        )
-        .unwrap();
-        assert!(
-            asset
-                .transition_proposal(ProjectAssetProposalStatus::Proposed)
-                .unwrap()
-        );
-        assert!(
-            asset
-                .transition_proposal(ProjectAssetProposalStatus::Applied)
-                .unwrap()
-        );
-        assert!(matches!(
-            asset.transition_proposal(ProjectAssetProposalStatus::Rejected),
-            Err(crate::ProductError::InvalidState { .. })
-        ));
     }
 
     #[test]

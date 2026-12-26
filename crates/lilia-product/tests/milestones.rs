@@ -2,15 +2,17 @@ use std::sync::{Arc, Barrier};
 
 use ProductMilestoneStatus::{Active, Cancelled, Completed, Planned};
 use lilia_contracts::{
-    Actor, ExpectedRevision, IdempotencyKey, LocalDate, MilestoneId, ProductCommandMeta,
+    Actor, AssetContent, AssetUsage, ConversationId, DesignPrinciple, ExpectedRevision,
+    IdempotencyKey, LocalDate, MilestoneId, MilestoneNote, ProductCommandMeta, ProductConversation,
     ProductEntity, ProductError, ProductEventSequence, ProductMilestone, ProductMilestoneStatus,
-    ProductTask, ProductTaskStatus, Project, ProjectArchiveState, ProjectId, TaskId,
+    ProductTask, ProductTaskStatus, Project, ProjectArchiveState, ProjectAsset, ProjectId, TaskId,
     default_workspace_project_id,
 };
 use lilia_product::{
-    CommandError, CommandOutcome, CommandResult, MilestoneChange, MilestoneOverview,
-    MilestonePatch, NewMilestone, NewTask, ProductCommand, ProductService, TaskChange, TaskCounts,
-    milestone_prompt, tasks_to_add,
+    AssetChange, CommandError, CommandOutcome, CommandResult, MILESTONE_NOTE_MAX_CHARS,
+    MilestoneChange, MilestoneOverview, MilestonePatch, NewAsset, NewMilestone, NewMilestoneNote,
+    NewTask, NoteState, ProductCommand, ProductService, TaskChange, TaskCounts, milestone_prompt,
+    note_basis, note_state, tasks_to_add,
 };
 use lilia_storage::{HomeWriter, LiliaDataPaths, SqliteProductStore, WriterRole};
 
@@ -136,6 +138,21 @@ impl Bench {
         outcome.task().unwrap().clone()
     }
 
+    fn principle(&self, title: &str) -> ProjectAsset {
+        let content = DesignPrinciple {
+            title: title.into(),
+            text: "text".into(),
+            ..DesignPrinciple::default()
+        };
+        let new = NewAsset {
+            project_id: project_id("p-1"),
+            content: AssetContent::DesignPrinciple(content),
+            usage: AssetUsage::WithTask,
+        };
+        let made = self.execute(ProductCommand::CreateAsset(new), None);
+        made.unwrap().asset().unwrap().clone()
+    }
+
     fn task_in(&self, milestone: &ProductMilestone, title: &str) -> ProductTask {
         self.change_task(&self.task(title), into(milestone))
     }
@@ -157,6 +174,43 @@ impl Bench {
             .into_iter()
             .find(|one| one.milestone.id == milestone.id)
             .unwrap()
+    }
+
+    /// A note written from what is stored now.
+    fn note(&self, milestone: &ProductMilestone, text: &str) -> NewMilestoneNote {
+        let conversation = ConversationId::new("chat").unwrap();
+        if self.store.get_conversation(&conversation).is_err() {
+            let project = milestone.project_id.clone();
+            let chat = ProductConversation::new(conversation.clone(), project, "Chat").unwrap();
+            self.store.create_conversation(chat).unwrap();
+        }
+        let milestones = self.service.milestones_in_project(&milestone.project_id);
+        let mut milestones = milestones.unwrap().into_iter();
+        let current = milestones.find(|one| one.id == milestone.id).unwrap();
+        let tasks = self.service.tasks_in_project(&milestone.project_id);
+        NewMilestoneNote {
+            milestone_id: milestone.id.clone(),
+            text: text.into(),
+            basis: note_basis(&current, &tasks.unwrap()),
+            conversation,
+        }
+    }
+
+    fn save(&self, note: NewMilestoneNote) -> CommandResult {
+        self.execute(ProductCommand::SaveMilestoneNote(note), None)
+    }
+
+    fn notes(&self, project: &ProjectId) -> Vec<MilestoneNote> {
+        self.service.milestone_notes(project).unwrap()
+    }
+
+    /// Of the only milestone with a note.
+    fn note_state(&self, project: &ProjectId) -> NoteState {
+        let note = &self.notes(project)[0];
+        let milestones = self.service.milestones_in_project(project).unwrap();
+        let milestone = milestones.iter().find(|one| one.id == note.milestone_id);
+        let tasks = self.service.tasks_in_project(project).unwrap();
+        note_state(note, milestone.unwrap(), &tasks)
     }
 
     fn events(&self) -> usize {
@@ -665,4 +719,194 @@ fn the_prompt_stays_short_and_hides_nothing() {
     assert_eq!(lines.len(), 20);
     assert!(lines[0].starts_with("- 任务 "));
     assert!(text.ends_with("\n等 21 个"));
+}
+
+#[test]
+fn a_milestone_keeps_its_last_note_and_stays_as_it_is() {
+    let bench = Bench::new();
+    let project = project_id("p-1");
+    let milestone = bench.milestone("Release");
+    let task = bench.task_in(&milestone, "Inside");
+    bench.task("Outside");
+
+    let saved = bench.save(bench.note(&milestone, "  First  ")).unwrap();
+
+    assert_eq!(milestone_of(&saved), milestone);
+    assert_eq!(saved.events.len(), 1);
+    assert_eq!(bench.milestones(), std::slice::from_ref(&milestone));
+    assert_eq!(bench.service.task(&task.id).unwrap(), task);
+    let notes = bench.notes(&project);
+    assert_eq!(notes[0].text, "First");
+    assert_eq!(notes[0].conversation_id.as_str(), "chat");
+    let based_on = &notes[0].tasks;
+    assert_eq!(based_on.len(), 1);
+    assert_eq!((&based_on[0].id, &*based_on[0].title), (&task.id, "Inside"));
+
+    bench.save(bench.note(&milestone, "Second")).unwrap();
+    let texts: Vec<_> = bench.notes(&project).into_iter().map(|n| n.text).collect();
+    assert_eq!(texts, ["Second"]);
+    assert!(bench.notes(&project_id("p-2")).is_empty());
+
+    let fits = "x".repeat(MILESTONE_NOTE_MAX_CHARS);
+    for wrong in [String::from(" "), format!("{fits}x")] {
+        assert!(matches!(
+            product_error(bench.save(bench.note(&milestone, &wrong))),
+            ProductError::InvalidInput { field, .. } if field == "text"
+        ));
+    }
+    let elsewhere = bench.milestone_in("p-2", "Elsewhere");
+    let foreign = bench.note(&elsewhere, "From another project");
+    assert!(matches!(
+        product_error(bench.save(foreign)),
+        ProductError::InvalidInput { field, .. } if field == "conversation"
+    ));
+    assert_eq!(bench.notes(&project)[0].text, "Second");
+    bench.save(bench.note(&milestone, &fits)).unwrap();
+}
+
+#[test]
+fn a_note_is_only_saved_for_what_its_author_read() {
+    let bench = Bench::new();
+    let milestone = bench.milestone("Release");
+    let task = bench.task_in(&milestone, "Task");
+    let note = bench.note(&milestone, "Read before");
+    let task = bench.change_task(&task, task_status(ProductTaskStatus::Done));
+    assert_eq!(bench.save(note), Err(CommandError::NoteOutdated));
+    assert!(bench.notes(&project_id("p-1")).is_empty());
+
+    let note = bench.note(&milestone, "Read before");
+    bench.change(&milestone, status(Active));
+    assert_eq!(bench.save(note), Err(CommandError::NoteOutdated));
+
+    // The same call again gets its first answer, whatever happened since.
+    let command = ProductCommand::SaveMilestoneNote(bench.note(&milestone, "Read now"));
+    let key = IdempotencyKey::new("call").unwrap();
+    let mut meta = ProductCommandMeta::create("call", key).unwrap();
+    meta.actor = Some(Actor::User);
+    let first = bench.service.execute(&meta, &command).unwrap();
+    bench.change_task(&task, TaskChange::SetMilestone(None));
+    let again = bench.service.execute(&meta, &command).unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.value, first.value);
+}
+
+#[test]
+fn a_note_is_outdated_once_its_tasks_or_its_milestone_change_but_not_by_their_order() {
+    let bench = Bench::new();
+    let project = project_id("p-1");
+    let (other, milestone) = (bench.milestone("Other"), bench.milestone("Release"));
+    let first = bench.task_in(&milestone, "First");
+    let second = bench.task_in(&milestone, "Second");
+    let write = || bench.save(bench.note(&milestone, "Note")).unwrap();
+    write();
+
+    let second = bench.change_task(&second, TaskChange::Reorder { after: None });
+    let second = bench.change_task(
+        &second,
+        TaskChange::SetReadyReminder(!second.remind_when_ready),
+    );
+    let rule = bench.principle("Rule");
+    let second = bench.change_task(&second, TaskChange::SetPrinciples(vec![rule.id.clone()]));
+    let change = AssetChange::Delete;
+    let forget = ProductCommand::ChangeAsset {
+        id: rule.id,
+        change,
+    };
+    bench.execute(forget, Some(rule.revision.into())).unwrap();
+    let mut tasks = bench.service.tasks_in_project(&project).unwrap();
+    tasks.retain(|task| task.id == second.id);
+    let second = tasks.remove(0);
+    let milestone = bench.change(&milestone, after(None));
+    bench.change(&other, status(Active));
+    let outside = bench.task("Outside");
+    assert_eq!(bench.note_state(&project), NoteState::Current);
+
+    let read_before = bench.note(&milestone, "Read before the order changed");
+    let second = bench.change_task(&second, TaskChange::Reorder { after: None });
+    bench.save(read_before).unwrap();
+    // An archived task goes on counting for the progress.
+    let second = bench.change_task(&second, TaskChange::SetArchived(true));
+    assert_eq!(bench.note_state(&project), NoteState::Current);
+    let second = bench.change_task(&second, TaskChange::SetArchived(false));
+
+    let second = bench.change_task(&second, task_status(ProductTaskStatus::Done));
+    assert_eq!(bench.note_state(&project), NoteState::TasksChanged);
+    write();
+    assert_eq!(bench.note_state(&project), NoteState::Current);
+    let outside = bench.change_task(&outside, into(&milestone));
+    assert_eq!(bench.note_state(&project), NoteState::TasksChanged);
+    bench.change_task(&outside, TaskChange::SetMilestone(None));
+    assert_eq!(bench.note_state(&project), NoteState::Current);
+    bench.try_change_task(&first, TaskChange::Delete).unwrap();
+    assert_eq!(bench.note_state(&project), NoteState::TasksChanged);
+    assert_eq!(bench.notes(&project)[0].tasks.len(), 2);
+    write();
+    let milestone = bench.change(&milestone, status(Active));
+    assert_eq!(bench.note_state(&project), NoteState::MilestoneChanged);
+    write();
+    bench.change_task(&second, task_status(ProductTaskStatus::Todo));
+    assert_eq!(bench.note_state(&project), NoteState::TasksChanged);
+
+    bench
+        .try_change(&milestone, MilestoneChange::Delete)
+        .unwrap();
+    assert!(bench.notes(&project).is_empty());
+}
+
+#[test]
+fn a_note_is_outdated_once_a_task_starts_or_stops_waiting_for_one_outside() {
+    let bench = Bench::new();
+    let project = project_id("p-1");
+    let milestone = bench.milestone("Release");
+    let outside = bench.task("Outside");
+    let inside = bench.task_in(&milestone, "Inside");
+    let waits = TaskChange::SetDependencies(vec![outside.id.clone()]);
+    bench.change_task(&inside, waits);
+    let write = || bench.save(bench.note(&milestone, "Note")).unwrap();
+    let is_outdated = || bench.note_state(&project) == NoteState::TasksChanged;
+
+    write();
+    let read_before = bench.note(&milestone, "Still waiting");
+    let outside = bench.change_task(&outside, task_status(ProductTaskStatus::InProgress));
+    assert!(!is_outdated());
+    let outside = bench.change_task(&outside, task_status(ProductTaskStatus::Done));
+    assert!(is_outdated());
+    assert!(matches!(
+        bench.save(read_before),
+        Err(CommandError::NoteOutdated)
+    ));
+
+    write();
+    let outside = bench.change_task(&outside, task_status(ProductTaskStatus::Todo));
+    assert!(is_outdated());
+    write();
+    bench.try_change_task(&outside, TaskChange::Delete).unwrap();
+    assert!(is_outdated());
+}
+
+#[test]
+fn notes_go_with_the_milestones_of_a_deleted_project() {
+    let bench = Bench::new();
+    let (kept, changed) = (bench.milestone("Kept"), bench.milestone("Changed"));
+    bench.task_in(&kept, "Task");
+    let task = bench.task_in(&changed, "Task");
+    for milestone in [&kept, &changed] {
+        bench.save(bench.note(milestone, &milestone.title)).unwrap();
+    }
+    bench.change_task(&task, task_status(ProductTaskStatus::Done));
+
+    bench.store.delete_project(&project_id("p-1")).unwrap();
+
+    let home = default_workspace_project_id();
+    let milestones = bench.service.milestones_in_project(&home).unwrap();
+    let tasks = bench.service.tasks_in_project(&home).unwrap();
+    let notes = bench.notes(&home);
+    let state = |text: &str| {
+        let note = notes.iter().find(|note| note.text == text).unwrap();
+        let mut milestones = milestones.iter();
+        let milestone = milestones.find(|one| one.id == note.milestone_id).unwrap();
+        note_state(note, milestone, &tasks)
+    };
+    assert_eq!(state("Kept"), NoteState::Current);
+    assert_eq!(state("Changed"), NoteState::TasksChanged);
 }

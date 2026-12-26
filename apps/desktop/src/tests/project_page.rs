@@ -6,7 +6,9 @@ use lilia_contracts::{
     Actor, AgentSessionRef, IdempotencyKey, ProductCommandMeta, ProductTask, ProductTaskPriority,
     ProductTaskStatus, ProjectId, TaskId,
 };
-use lilia_harness::{ConversationId, ConversationRunState, LiliaHarnessRuntime};
+use lilia_harness::{
+    ConversationId, ConversationRunState, LiliaHarnessOptions, LiliaHarnessRuntime,
+};
 use lilia_product::{NewTask, ProductCommand, ProductService, TaskChange, TaskPatch};
 use nana_ui::runtime::view::{StorePath, untrack};
 use nana_ui::runtime::{Checkbox, Entity, ScrollView, ToggleChanged};
@@ -29,7 +31,10 @@ use crate::target_ids;
 
 mod automations;
 mod milestones;
+mod outputs;
 pub(super) mod overview;
+mod principles;
+mod together;
 
 struct Page {
     desk: Desk,
@@ -62,9 +67,16 @@ impl Page {
 
     /// The page of a project that was never looked at.
     fn open_first(adapter: &Arc<ScriptedAdapter>) -> Self {
+        Self::open_with(adapter, |_| {})
+    }
+
+    fn open_with(
+        adapter: &Arc<ScriptedAdapter>,
+        edit: impl FnOnce(&mut LiliaHarnessOptions),
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let desk = Desk::open(home.path(), workspace.path(), adapter);
+        let desk = Desk::open_with(home.path(), workspace.path(), adapter, edit);
         let project = {
             let harness = desk.app.harness_arc();
             let harness = harness.read().unwrap();

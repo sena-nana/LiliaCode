@@ -1,5 +1,5 @@
-//! Lets an agent work with the tasks of the project its conversation belongs to, and read its
-//! milestones.
+//! Lets an agent work with the tasks and the design principles of the project its conversation
+//! belongs to, read its milestones and write notes about them.
 //!
 //! Every write is a [`lilia_product`] command, so an agent is under the same rules as the user.
 //! Which project and conversation a call is about comes from the host through [`ScopeResolver`],
@@ -8,6 +8,7 @@
 mod approval;
 mod context;
 mod input;
+mod principle;
 mod scope;
 mod text;
 mod tools;
@@ -21,8 +22,13 @@ pub use context::{
     CONTEXT_PLUGIN_ID, CONTEXT_PROVIDER_ID, context_plugin, context_plugin_descriptor,
     current_task_context,
 };
+pub use principle::{
+    OTHER_PRINCIPLES, PRINCIPLE_SOURCE, PrincipleText, UsedPrinciple, principles_context,
+    used_principle,
+};
 pub use scope::{ScopeResolver, TaskScope};
 pub use tools::{
-    PLUGIN_ID, SET_PROGRESS, TASK_TOOL_PROTOCOL, TOOLS_RUNNER_ID, TaskToolProtocol, TaskTools,
-    WRITE_TOOLS, execute_tool_request, tool_descriptors, tools_plugin, tools_plugin_descriptor,
+    CREATE_MANY, PLUGIN_ID, PRINCIPLE_CREATE, PRINCIPLE_GET, PRINCIPLE_UPDATE, SAVE_MILESTONE_NOTE,
+    SET_PROGRESS, TASK_TOOL_PROTOCOL, TOOLS_RUNNER_ID, TaskToolProtocol, TaskTools, WRITE_TOOLS,
+    execute_tool_request, tool_descriptors, tools_plugin, tools_plugin_descriptor,
 };

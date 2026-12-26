@@ -183,13 +183,7 @@ impl LiliaDesktopApp {
             }
             self.sync_tab_passive_data(window_id, cx, store, tab)?;
         }
-        self.refresh_global_pending_interactions(window_id, None);
-        self.sync_dock_layout_prefs_from_store(store, cx);
-        self.persist_workspace_layout_prefs(window_id);
-        self.sync_breadcrumb(window_id, cx)?;
-        cx.flush_reactive()?;
-        self.sync_runtime_dock(window_id, cx)?;
-        Ok(())
+        self.settle_dock(window_id, cx, store)
     }
 
     pub fn open_activity_detail(
@@ -221,13 +215,7 @@ impl LiliaDesktopApp {
                 TerminalBrowserMsg::PtyAutoSpawnIfNeeded,
             );
         }
-        self.refresh_global_pending_interactions(window_id, None);
-        self.sync_dock_layout_prefs_from_store(store, cx);
-        self.persist_workspace_layout_prefs(window_id);
-        self.sync_breadcrumb(window_id, cx)?;
-        cx.flush_reactive()?;
-        self.sync_runtime_dock(window_id, cx)?;
-        Ok(())
+        self.settle_dock(window_id, cx, store)
     }
 
     pub fn toggle_right_panel(
@@ -257,13 +245,7 @@ impl LiliaDesktopApp {
                 );
             }
         }
-        self.refresh_global_pending_interactions(window_id, None);
-        self.sync_dock_layout_prefs_from_store(store, cx);
-        self.persist_workspace_layout_prefs(window_id);
-        self.sync_breadcrumb(window_id, cx)?;
-        cx.flush_reactive()?;
-        self.sync_runtime_dock(window_id, cx)?;
-        Ok(())
+        self.settle_dock(window_id, cx, store)
     }
 
     pub fn close_right_panel(
@@ -278,6 +260,16 @@ impl LiliaDesktopApp {
         let active_panel =
             normalize_right_panel(store.shell().active_right_panel().get_untracked());
         hide_dock_pane_in_store(store, active_panel);
+        self.settle_dock(window_id, cx, store)
+    }
+
+    /// Shows and keeps what was changed about the panels in the store.
+    pub(in crate::app) fn settle_dock(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        store: Store<WorkbenchStore>,
+    ) -> Result<(), DesktopError> {
         self.refresh_global_pending_interactions(window_id, None);
         self.sync_dock_layout_prefs_from_store(store, cx);
         self.persist_workspace_layout_prefs(window_id);
@@ -704,8 +696,9 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let open_now = store.shell().inspector_visible().get_untracked();
-        if open_now {
+        let shows_outputs = !store.shell().active_tab().get_untracked().is_full_page()
+            && store.outputs().beside_conversation().get_untracked();
+        if shows_outputs || store.shell().inspector_visible().get_untracked() {
             hide_all_dock_panes_in_store(store);
         } else {
             let panel = normalize_right_panel(store.shell().active_right_panel().get_untracked());
@@ -720,13 +713,7 @@ impl LiliaDesktopApp {
                 );
             }
         }
-        self.refresh_global_pending_interactions(window_id, None);
-        self.sync_dock_layout_prefs_from_store(store, cx);
-        self.persist_workspace_layout_prefs(window_id);
-        self.sync_breadcrumb(window_id, cx)?;
-        cx.flush_reactive()?;
-        self.sync_runtime_dock(window_id, cx)?;
-        Ok(())
+        self.settle_dock(window_id, cx, store)
     }
 
     pub fn resize_inspector(
@@ -966,6 +953,7 @@ pub(super) fn open_dock_pane_in_store(store: Store<WorkbenchStore>, tab: Workben
     let Some(dock_id) = dock_id_for_tab(tab) else {
         return;
     };
+    store.outputs().beside_conversation().set(false);
     let shell = store.shell();
     let mut hidden = shell.dock_hidden().get_untracked();
     if hidden.iter().any(|id| id == dock_id) {
@@ -1045,7 +1033,8 @@ pub(super) fn hide_dock_pane_in_store(store: Store<WorkbenchStore>, tab: Workben
     }
 }
 
-pub(super) fn hide_all_dock_panes_in_store(store: Store<WorkbenchStore>) {
+pub(in crate::app) fn hide_all_dock_panes_in_store(store: Store<WorkbenchStore>) {
+    store.outputs().beside_conversation().set(false);
     let shell = store.shell();
     let hidden = default_dock_hidden();
     if shell.dock_hidden().get_untracked() != hidden {

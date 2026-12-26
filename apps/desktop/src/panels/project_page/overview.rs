@@ -95,6 +95,7 @@ pub(super) fn build_overview(store: Store<WorkbenchStore>) -> impl IntoView {
         ReadState::Reading => ().into_any(),
         ReadState::Failed => load_failed(
             "总览没有读取成功",
+            "重试",
             target_ids::OVERVIEW_RETRY,
             || ProjectPageMsg::RefreshOverview,
         )

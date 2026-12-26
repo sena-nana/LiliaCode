@@ -39,6 +39,8 @@ use super::undo_row::build_undo_rows;
 
 /// Widest a user bubble grows before it wraps.
 pub(crate) const BUBBLE_MAX_WIDTH: f32 = 620.0;
+/// Keeps the version close to its title.
+const PRINCIPLES_MAX_WIDTH: f32 = 400.0;
 
 /// `fork_end` is the last row that a fork took over from its source.
 pub fn build_timeline_row<P>(row: P, fork_end: Computed<Option<String>>) -> impl IntoView
@@ -553,7 +555,9 @@ where
         initial_role,
         TimelineRole::Step(StepKind::Edit | StepKind::FileChange)
     );
-    let body_view = if is_edit_step {
+    let body_view = if initial_role == TimelineRole::Step(StepKind::Principles) {
+        used_principles(row).into_any()
+    } else if is_edit_step {
         let md_for_diff = row;
         let inline_hunks = move || {
             let md = md_for_diff.markdown().get();
@@ -613,6 +617,41 @@ where
         SpacingStep::Xs,
         step_body,
     )
+}
+
+fn used_principles<P>(row: P) -> impl IntoView
+where
+    P: StorePath<Value = TimelineEntryRow> + TimelineEntryRowStoreFields,
+{
+    let rows: Vec<_> = row
+        .used_principles()
+        .get_untracked()
+        .into_iter()
+        .map(|used| {
+            let mut title = Text::new(used.title).role(TypeRole::Body);
+            title.style.layout_mut().min_width = Some(LengthSpec::Px(0.0));
+            let version = Text::new(format!("版本 {}", used.version))
+                .role(TypeRole::Meta)
+                .color(SemanticColorRole::Muted);
+            widget(
+                Stack::bar(0.0)
+                    .gap_step(SpacingStep::Md)
+                    .justify(JustifySpec::SpaceBetween)
+                    .width(LengthSpec::Fill),
+            )
+            .children((
+                widget(title).flex_shrink(1.0),
+                widget(version).flex_shrink(0.0),
+            ))
+        })
+        .collect();
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Sm)
+            .width(LengthSpec::Fill)
+            .max_width(PRINCIPLES_MAX_WIDTH),
+    )
+    .children(rows)
 }
 
 /// Actions keep their layout space and reveal on hover/focus so text never shifts.

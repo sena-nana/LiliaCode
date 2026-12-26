@@ -1,8 +1,9 @@
-//! The tasks and milestones of the projects: loading, live updates and the user's changes.
+//! The tasks, milestones and design principles of the projects: loading, live updates and the user's changes.
 
 mod automations;
 mod milestones;
 mod overview;
+mod principles;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,13 +11,13 @@ use std::time::{Duration, Instant};
 
 use lilia_contracts::{
     Actor, ConversationId, IdempotencyKey, MilestoneId, ProductCommandMeta, ProductEntityKind,
-    ProductError, ProductEventSequence, ProductResult, ProductRevision, ProductTask,
-    ProductTaskStatus, ProjectId, TaskId,
+    ProductError, ProductEvent, ProductEventSequence, ProductResult, ProductRevision, ProductTask,
+    ProductTaskStatus, ProjectAssetId, ProjectId, TaskId,
 };
 use lilia_harness::{HarnessError, LiliaHarnessRuntime};
 use lilia_product::{
-    CommandError, CommandOutcome, CommandValue, NewTask, ProductCommand, ProductService,
-    TaskChange, TaskPatch, readiness,
+    CommandError, CommandOutcome, CommandValue, MILESTONE_NOTE_SAVED, NewTask, ProductCommand,
+    ProductService, TaskChange, TaskPatch, readiness,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -24,6 +25,7 @@ use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
 use self::milestones::{settle_milestones, show_loaded_milestones};
+use self::principles::show_loaded_principles;
 use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use super::workbench::apply_project_defaults;
 use super::{DesktopError, LiliaDesktopApp};
@@ -33,9 +35,10 @@ use crate::messages::{
 };
 use crate::store::{
     Answer, ComposerStoreStoreFields, ConversationStoreStoreFields, MilestoneField, NewTaskDraft,
-    NewTaskDraftStoreFields, ProjectPageStoreStoreFields, ProjectPageView, ShellStoreStoreFields,
-    TaskAgents, TaskField, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
-    archive_message, delete_message, edit_draft, show_project_view, show_run, task_untracked,
+    NewTaskDraftStoreFields, PrinciplesStoreStoreFields, ProjectPageStoreStoreFields,
+    ProjectPageView, ShellStoreStoreFields, TaskAgents, TaskField, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab, archive_message, delete_message, edit_draft,
+    show_principle, show_project_view, show_run, task_untracked,
 };
 
 const GONE: &str = "任务已不存在";
@@ -81,6 +84,8 @@ enum Edit {
     RemoveDependency(TaskId),
     JoinMilestone(MilestoneId),
     LeaveMilestone(MilestoneId),
+    AddPrinciple(ProjectAssetId),
+    RemovePrinciple(ProjectAssetId),
 }
 
 impl Edit {
@@ -119,6 +124,20 @@ impl Edit {
                 }
                 let same = depends_on.len() == task.depends_on.len();
                 return (!same).then_some(TaskChange::SetDependencies(depends_on));
+            }
+            Self::AddPrinciple(id) => {
+                let mut chosen = task.principle_ids.clone();
+                if chosen.contains(id) {
+                    return None;
+                }
+                chosen.push(id.clone());
+                return Some(TaskChange::SetPrinciples(chosen));
+            }
+            Self::RemovePrinciple(id) => {
+                let mut chosen = task.principle_ids.clone();
+                chosen.retain(|other| other != id);
+                let same = chosen.len() == task.principle_ids.len();
+                return (!same).then_some(TaskChange::SetPrinciples(chosen));
             }
         }
         Some(TaskChange::Edit(TaskPatch {
@@ -180,6 +199,7 @@ impl OwnLog {
             CommandValue::Entity(entity) => {
                 own.insert(id.to_owned(), (first, entity.revision()));
             }
+            CommandValue::Entities(_) => {}
             CommandValue::Deleted { .. } => {
                 own.remove(id);
                 // What referred to it changed along.
@@ -245,6 +265,9 @@ impl OwnLog {
                         (CommandError::Product(error), TaskChange::SetMilestone(_)) => {
                             milestones::joining_refusal(error, before.archived)
                         }
+                        (CommandError::Product(error), TaskChange::SetPrinciples(_)) => {
+                            principles::choosing_refusal(error, before.archived)
+                        }
                         (CommandError::Product(error), _) => refusal(error, before.archived),
                         _ => SAVE_FAILED.into(),
                     }),
@@ -286,26 +309,55 @@ fn link_refusal(error: &CommandError) -> String {
     }
 }
 
+/// The entities that `events` changed, each with whether an agent did it. `None` if the page has
+/// nothing to read anew.
+fn changed_by(mut events: Vec<ProductEvent>) -> Option<Vec<(String, bool)>> {
+    let relevant = |entity: &str| {
+        entity == ProductEntityKind::Task.as_str()
+            || entity == ProductEntityKind::Milestone.as_str()
+            || entity == ProductEntityKind::Conversation.as_str()
+            || entity == ProductEntityKind::Assignment.as_str()
+            || entity == ProductEntityKind::ProjectAsset.as_str()
+    };
+    events.retain(|event| relevant(&event.entity));
+    if events.is_empty() {
+        return None;
+    }
+    let changed = events
+        .into_iter()
+        .filter(|event| event.action != MILESTONE_NOTE_SAVED);
+    let by_agent = |event: &ProductEvent| matches!(event.actor, Some(Actor::Agent { .. }));
+    Some(
+        changed
+            .map(|event| (event.entity_id.clone(), by_agent(&event)))
+            .collect(),
+    )
+}
+
 fn load(service: &ProductService, harness: &LiliaHarnessRuntime) -> ProductResult<TasksLoaded> {
     let store = harness.product_store();
     let mut loaded = TasksLoaded::default();
     for project in store.list_projects()? {
         let id = project.id.as_str().to_owned();
         loaded.projects.insert(id.clone());
-        match service.tasks_in_project(&project.id) {
-            Ok(tasks) => match service.milestones_in_project(&project.id) {
-                Ok(milestones) => {
-                    loaded.tasks.extend(tasks);
-                    loaded.milestones.extend(milestones);
-                }
-                Err(_) => {
-                    loaded.failed_projects.insert(id);
-                    continue;
-                }
-            },
+        let read = service.tasks_in_project(&project.id).and_then(|tasks| {
+            let milestones = service.milestones_in_project(&project.id)?;
+            Ok((tasks, milestones, service.milestone_notes(&project.id)?))
+        });
+        match read {
+            Ok((tasks, milestones, notes)) => {
+                loaded.tasks.extend(tasks);
+                loaded.milestones.extend(milestones);
+                loaded.milestone_notes.extend(notes);
+            }
             Err(_) => {
-                loaded.failed_projects.insert(id);
-                continue;
+                loaded.failed_projects.insert(id.clone());
+            }
+        }
+        match service.assets_in_project(&project.id) {
+            Ok(principles) => loaded.principles.extend(principles),
+            Err(_) => {
+                loaded.failed_principles.insert(id.clone());
             }
         }
         if let Ok(unreadable) = service.unreadable_tasks_in_project(&project.id)
@@ -437,24 +489,7 @@ impl LiliaDesktopApp {
             drop(service);
             tell(&|| ProjectPageMsg::Reload.into());
             while let Some(news) = subscription.next() {
-                let changed: Option<Vec<(String, bool)>> = news.ok().and_then(|news| {
-                    let relevant = |entity: &str| {
-                        entity == ProductEntityKind::Task.as_str()
-                            || entity == ProductEntityKind::Milestone.as_str()
-                            || entity == ProductEntityKind::Conversation.as_str()
-                            || entity == ProductEntityKind::Assignment.as_str()
-                    };
-                    let events = news.events.into_iter();
-                    let changed: Vec<_> = events
-                        .filter(|event| relevant(&event.entity))
-                        .map(|event| {
-                            let by_agent = matches!(event.actor, Some(Actor::Agent { .. }));
-                            (event.entity_id, by_agent)
-                        })
-                        .collect();
-                    (!changed.is_empty()).then_some(changed)
-                });
-                if let Some(changed) = changed {
+                if let Some(changed) = news.ok().and_then(|news| changed_by(news.events)) {
                     tell(&|| ProjectPageMsg::Changed(changed.clone()).into());
                 }
             }
@@ -485,10 +520,15 @@ impl LiliaDesktopApp {
             }
             ProjectPageMsg::Loaded(loaded) => {
                 self.show_loaded_tasks(window_id, cx, store, *loaded)?;
+                self.follow_history(window_id, cx, context, store)?;
                 self.refresh_overview(window_id, cx, context, store)?;
+                self.refresh_outputs(window_id, cx, context)?;
             }
             ProjectPageMsg::LoadFailed => {
                 let project = page.project_id().get_untracked();
+                page.principles().failed_projects().update(|failed| {
+                    failed.insert(project.clone());
+                });
                 page.failed_projects().update(|failed| {
                     failed.insert(project);
                 });
@@ -549,6 +589,23 @@ impl LiliaDesktopApp {
                     self.change_task(window_id, cx, context, seen, edit, None)?;
                 }
             }
+            ProjectPageMsg::ChoosePrinciple {
+                task_id,
+                principle,
+                chosen,
+            } => {
+                if let Some(seen) = task_untracked(store, &task_id) {
+                    let edit = if chosen {
+                        Edit::AddPrinciple(principle)
+                    } else {
+                        Edit::RemovePrinciple(principle)
+                    };
+                    self.change_task(window_id, cx, context, seen, edit, None)?;
+                }
+            }
+            ProjectPageMsg::Principle(message) => {
+                self.handle_principle_message(window_id, cx, context, store, message)?
+            }
             ProjectPageMsg::Milestone(message) => {
                 self.handle_milestone_message(window_id, cx, context, store, message)?
             }
@@ -558,6 +615,7 @@ impl LiliaDesktopApp {
             ProjectPageMsg::Opened(task_id) => {
                 self.see_ready(window_id, cx, context, store, &task_id)?;
                 self.read_agents(window_id, cx, context, store, &task_id)?;
+                self.refresh_outputs(window_id, cx, context)?;
             }
             ProjectPageMsg::AgentsRead(agents) => {
                 if agents.task == page.selected().get_untracked() {
@@ -824,6 +882,7 @@ impl LiliaDesktopApp {
             clear_filters(store);
             page.selected_milestone().set(String::new());
             show_run(store, String::new());
+            show_principle(store, String::new());
             page.new_task().tags().set(Vec::new());
         }
         if another || selected.is_some() {
@@ -886,6 +945,7 @@ impl LiliaDesktopApp {
             .filter(|task| loaded.failed_projects.contains(task.project_id.as_str()));
         loaded.tasks.extend(kept);
         show_loaded_milestones(store, &mut loaded);
+        show_loaded_principles(store, &mut loaded);
         let ids: Vec<String> = page
             .drafts()
             .with(|drafts| drafts.keys().cloned().collect());

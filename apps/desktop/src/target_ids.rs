@@ -6,7 +6,7 @@ use nana_ui::runtime::view::{El, NodeRef, node_ref, on_cleanup, on_mount, use_co
 use nana_ui::runtime::{ComponentView, StableNodeId, UiWorld};
 use nana_ui::theme::ThemeAppearance;
 
-use crate::store::WorkbenchTab;
+use crate::store::{OutputGroup, WorkbenchTab};
 
 pub const TAB_CONVERSATION: &str = "lilia.workbench.tab.conversation";
 pub const TAB_DIFF: &str = "lilia.workbench.tab.diff";
@@ -130,6 +130,9 @@ pub const TASKS_TAB: &str = "lilia.tasks.tab.tasks";
 pub const MILESTONES_TAB: &str = "lilia.tasks.tab.milestones";
 pub const TASKS_RETRY: &str = "lilia.tasks.retry";
 pub const TASK_DETAIL: &str = "lilia.tasks.detail";
+pub const TASK_OUTPUTS: &str = "lilia.tasks.detail.outputs";
+pub const OUTPUTS_TITLE: &str = "lilia.outputs.title";
+pub const OUTPUTS_RETRY: &str = "lilia.outputs.retry";
 pub const TASK_CLOSE: &str = "lilia.tasks.detail.close";
 pub const TASK_MENU: &str = "lilia.tasks.detail.menu";
 pub const TASK_ARCHIVE: &str = "lilia.tasks.detail.archive";
@@ -168,8 +171,30 @@ pub const MILESTONE_DUE: &str = "lilia.milestones.detail.due";
 pub const MILESTONE_ADD_TASK: &str = "lilia.milestones.detail.task.add";
 pub const MILESTONE_COMPLETE: &str = "lilia.milestones.detail.complete";
 pub const MILESTONE_SPLIT: &str = "lilia.milestones.detail.split";
+pub const MILESTONE_NOTE_ASK: &str = "lilia.milestones.detail.note.ask";
+pub const MILESTONE_NOTE_BASIS: &str = "lilia.milestones.detail.note.basis";
+pub const MILESTONE_NOTE_SOURCE: &str = "lilia.milestones.detail.note.source";
 pub const MILESTONE_MENU: &str = "lilia.milestones.detail.menu";
 pub const MILESTONE_DELETE: &str = "lilia.milestones.detail.delete";
+pub const PRINCIPLES_TAB: &str = "lilia.tasks.tab.principles";
+pub const PRINCIPLES_NEW: &str = "lilia.principles.new";
+pub const PRINCIPLES_RETRY: &str = "lilia.principles.retry";
+pub const PRINCIPLE_TITLE: &str = "lilia.principles.detail.title";
+pub const PRINCIPLE_TEXT: &str = "lilia.principles.detail.text";
+pub const PRINCIPLE_SCOPE: &str = "lilia.principles.detail.scope";
+pub const PRINCIPLE_EXAMPLES: &str = "lilia.principles.detail.examples";
+pub const PRINCIPLE_COUNTEREXAMPLES: &str = "lilia.principles.detail.counterexamples";
+pub const PRINCIPLE_USAGE: &str = "lilia.principles.detail.usage";
+pub const PRINCIPLE_MENU: &str = "lilia.principles.detail.menu";
+pub const PRINCIPLE_DELETE: &str = "lilia.principles.detail.delete";
+pub const PRINCIPLE_CANCEL: &str = "lilia.principles.detail.cancel";
+pub const PRINCIPLE_SAVE: &str = "lilia.principles.detail.save";
+pub const PRINCIPLE_HISTORY: &str = "lilia.principles.detail.history";
+pub const PRINCIPLE_HISTORY_BACK: &str = "lilia.principles.history.back";
+pub const PRINCIPLE_HISTORY_OLDER: &str = "lilia.principles.history.older";
+pub const PRINCIPLE_HISTORY_RETRY: &str = "lilia.principles.history.retry";
+pub const PRINCIPLE_RESTORE: &str = "lilia.principles.history.restore";
+pub const TASK_PRINCIPLES: &str = "lilia.tasks.detail.principles";
 pub const NEW_MILESTONE_DIALOG: &str = "lilia.milestones.new-dialog";
 pub const NEW_MILESTONE_TITLE: &str = "lilia.milestones.new-dialog.title";
 pub const NEW_MILESTONE_DESCRIPTION: &str = "lilia.milestones.new-dialog.description";
@@ -325,6 +350,7 @@ pub const TIMELINE_FORK_PREFIX: &str = "lilia.timeline.fork.";
 pub const TIMELINE_RESTORE_CHECKPOINT_PREFIX: &str = "lilia.timeline.restore-checkpoint.";
 pub const TURN_RESULT_PREFIX: &str = "lilia.turn-result.card.";
 pub const TURN_RESULT_CHANGES_PREFIX: &str = "lilia.turn-result.changes.";
+pub const TURN_RESULT_OUTPUTS_PREFIX: &str = "lilia.turn-result.outputs.";
 pub const TURN_RESULT_UNDO_PREFIX: &str = "lilia.turn-result.undo.";
 pub const CONVERSATION_UNDO_ROW_PREFIX: &str = "lilia.undo.row.";
 pub const CONVERSATION_UNDO_TAKE_BACK: &str = "lilia.undo.take-back";
@@ -757,6 +783,13 @@ impl TargetRegistry {
         is_node_visible_in_world(world, node).then_some(node)
     }
 
+    pub fn is_named(&self, node: StableNodeId, is: impl Fn(&str) -> bool) -> bool {
+        let Ok(guard) = self.nodes.lock() else {
+            return false;
+        };
+        guard.iter().any(|(id, &named)| named == node && is(id))
+    }
+
     pub fn mounted_targets(&self, world: &UiWorld) -> HashSet<String> {
         let Ok(guard) = self.nodes.lock() else {
             return HashSet::new();
@@ -782,7 +815,7 @@ impl TargetRegistry {
     }
 }
 
-fn is_node_visible_in_world(world: &UiWorld, node: StableNodeId) -> bool {
+pub fn is_node_visible_in_world(world: &UiWorld, node: StableNodeId) -> bool {
     world.is_mounted(node) && world.is_overlay_reachable(node) && !world.is_inert(node)
 }
 
@@ -1154,6 +1187,19 @@ pub fn turn_result_changes_target_id(turn_id: &str) -> String {
     format!("{TURN_RESULT_CHANGES_PREFIX}{turn_id}")
 }
 
+pub fn turn_result_outputs_target_id(turn_id: &str) -> String {
+    format!("{TURN_RESULT_OUTPUTS_PREFIX}{turn_id}")
+}
+
+pub fn outputs_whole_target_id(group: OutputGroup) -> String {
+    format!("lilia.outputs.{}.whole", group.as_str())
+}
+
+/// `part` of the row of one output: `open`, `menu`, `step` or `quote`.
+pub fn output_target_id(group: OutputGroup, key: &str, part: &str) -> String {
+    format!("lilia.outputs.{}.{part}.{key}", group.as_str())
+}
+
 pub fn turn_result_task_target_id(turn_id: &str) -> String {
     format!("lilia.turn-result.task.{turn_id}")
 }
@@ -1410,6 +1456,10 @@ pub fn milestone_task_remove_target_id(id: &str) -> String {
     format!("lilia.milestones.detail.task.remove.{id}")
 }
 
+pub fn milestone_note_task_target_id(id: &str) -> String {
+    format!("lilia.milestones.detail.note.task.{id}")
+}
+
 pub fn milestone_status_choice_target_id(id: &str) -> String {
     format!("lilia.milestones.detail.status.choice.{id}")
 }
@@ -1523,4 +1573,42 @@ pub fn files_tab_target_id(path: &str) -> String {
 
 pub fn files_tab_close_target_id(path: &str) -> String {
     format!("{FILES_TAB_CLOSE_PREFIX}{path}")
+}
+
+pub fn principle_row_target_id(key: &str) -> String {
+    format!("lilia.principles.row.{key}")
+}
+
+pub fn principle_usage_choice_target_id(usage: &str) -> String {
+    format!("lilia.principles.detail.usage.{usage}")
+}
+
+pub fn principle_version_target_id(number: u32) -> String {
+    format!("lilia.principles.history.version.{number}")
+}
+
+pub fn task_principle_choice_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.principles.choice.{id}")
+}
+
+/// Whether a key that is held down presses this only once: what it says may have changed since the
+/// key went down.
+pub fn takes_single_presses(id: &str) -> bool {
+    matches!(
+        id,
+        AUTOMATION_SAVE
+            | CONFIRM_DIALOG_CANCEL
+            | CONFIRM_DIALOG_CONFIRM
+            | PRINCIPLES_NEW
+            | PRINCIPLE_CANCEL
+            | PRINCIPLE_HISTORY
+            | PRINCIPLE_HISTORY_BACK
+            | PRINCIPLE_RESTORE
+            | TASK_PRINCIPLES
+    ) || id.starts_with(&principle_row_target_id(""))
+        || id.starts_with(&task_principle_choice_target_id(""))
+}
+
+pub fn task_principle_remove_target_id(id: &str) -> String {
+    format!("lilia.tasks.detail.principles.remove.{id}")
 }

@@ -1,7 +1,8 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use lilia_contracts::TimelineAttachedFile;
+use lilia_contracts::{TimelineAttachedFile, TimelineUsedPrinciple};
+use lilia_plugin_project::{PRINCIPLE_SOURCE, used_principle};
 use mutsuki_agent_contracts::{
     AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentUsage, PermissionRequest,
     SessionTrajectory, SessionTrajectoryGroup, TrajectoryMetrics, derive_model_messages,
@@ -16,6 +17,7 @@ use crate::pricing::{
     ResolvedModelLimits, estimate_usage_cost_usd_for_protocol,
     input_tokens_exclude_cache_for_protocol, resolve_model_limits,
 };
+use crate::sent_message::sent_message;
 use crate::session_digest::with_usage_increases;
 use crate::timeline_projection::started_input;
 use crate::waiting_approval::PendingApproval;
@@ -57,6 +59,10 @@ pub struct LiliaTrajectoryView {
     pub interrupted_turn_ids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub recalled_memories_by_turn: BTreeMap<String, Vec<RecalledMemoryRef>>,
+    /// The design principles that each turn worked with, in the version of that time. Without a turn
+    /// that the agent added on its own and that worked with the same as the one before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub principles_by_turn: BTreeMap<String, Vec<TimelineUsedPrinciple>>,
     /// The events of approvals whose call did not run, waiting ones included.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub approvals_not_run: BTreeSet<u64>,
@@ -83,6 +89,7 @@ impl LiliaTrajectoryView {
             settled_turn_ids: BTreeSet::new(),
             interrupted_turn_ids: BTreeSet::new(),
             recalled_memories_by_turn: BTreeMap::new(),
+            principles_by_turn: BTreeMap::new(),
             approvals_not_run: BTreeSet::new(),
             attached_files_by_turn: BTreeMap::new(),
         }
@@ -147,6 +154,7 @@ impl LiliaTrajectoryView {
             settled_turn_ids,
             interrupted_turn_ids,
             recalled_memories_by_turn,
+            principles_by_turn: principles_from_events(events),
             approvals_not_run,
             attached_files_by_turn: attached_files_from_events(events),
         }
@@ -479,6 +487,52 @@ fn attached_files_from_events(
             _ => None,
         })
         .collect()
+}
+
+fn principles_from_events(
+    events: &[AgentEventEnvelope],
+) -> BTreeMap<String, Vec<TimelineUsedPrinciple>> {
+    let mut turns: Vec<(&str, bool, Vec<TimelineUsedPrinciple>)> = Vec::new();
+    // A turn that went on after an approval has them again.
+    let mut known = HashSet::new();
+    for envelope in events {
+        if let AgentEvent::UserMessage { turn_id, .. } = &envelope.event
+            && let Some((sent, _)) = sent_message(envelope)
+        {
+            match turns.iter_mut().rev().find(|(turn, ..)| turn == turn_id) {
+                Some((_, goes_on, _)) => *goes_on = sent.goes_on(),
+                None => turns.push((turn_id, sent.goes_on(), Vec::new())),
+            }
+        } else if let AgentEvent::ContextInjected {
+            turn_id,
+            text,
+            provenance,
+            ..
+        } = &envelope.event
+            && provenance.source_kind == PRINCIPLE_SOURCE
+            && known.insert((turn_id, &provenance.source_id))
+            && let Some(used) = used_principle(&provenance.source_id, text)
+        {
+            let used = TimelineUsedPrinciple {
+                title: used.title,
+                version: used.version,
+            };
+            match turns.iter_mut().rev().find(|(turn, ..)| turn == turn_id) {
+                Some((.., all)) => all.push(used),
+                None => turns.push((turn_id, false, vec![used])),
+            }
+        }
+    }
+    let mut by_turn = BTreeMap::new();
+    let mut before = Vec::new();
+    for (turn, goes_on, used) in turns {
+        // The user sent nothing in between, so this would be the same line again.
+        if !used.is_empty() && !(goes_on && used == before) {
+            by_turn.insert(turn.to_owned(), used.clone());
+        }
+        before = used;
+    }
+    by_turn
 }
 
 fn recalled_memories_from_events(

@@ -28,39 +28,7 @@ impl LiliaDesktopApp {
                 )
             }
         {
-            let mut next = timeline_entries_from_harness(
-                &messages,
-                Some(&trajectory),
-                &self.composer.expanded_timeline_ids,
-            );
-            let checkpoint_pairs: Vec<(String, usize)> = store
-                .conversation()
-                .timeline()
-                .checkpoints()
-                .get_untracked()
-                .iter()
-                .map(|cp| (cp.turn_id.clone(), cp.files.len()))
-                .collect();
-            attach_checkpoints_to_timeline(&mut next, &checkpoint_pairs);
-            if !next.is_empty()
-                || store
-                    .conversation()
-                    .timeline()
-                    .timeline_entries()
-                    .get_untracked()
-                    .is_empty()
-            {
-                if store
-                    .conversation()
-                    .timeline()
-                    .timeline_entries()
-                    .get_untracked()
-                    != next
-                {
-                    store.conversation().timeline().timeline_entries().set(next);
-                }
-                reprojected = true;
-            }
+            reprojected = self.project_timeline(store, &messages, &trajectory);
         }
         if !reprojected {
             let mut entries = store
@@ -81,6 +49,34 @@ impl LiliaDesktopApp {
         }
         cx.flush_reactive()?;
         Ok(())
+    }
+
+    /// Shows the conversation with the rows that are expanded now. Returns whether there was
+    /// something to show.
+    pub(in crate::app) fn project_timeline(
+        &self,
+        store: Store<WorkbenchStore>,
+        messages: &[lilia_harness::AgentMessage],
+        trajectory: &LiliaTrajectoryView,
+    ) -> bool {
+        let timeline = store.conversation().timeline();
+        let expanded = &self.composer.expanded_timeline_ids;
+        let mut next = timeline_entries_from_harness(messages, Some(trajectory), expanded);
+        let checkpoints: Vec<(String, usize)> = timeline.checkpoints().with(|checkpoints| {
+            let checkpoints = checkpoints.iter();
+            checkpoints
+                .map(|cp| (cp.turn_id.clone(), cp.files.len()))
+                .collect()
+        });
+        attach_checkpoints_to_timeline(&mut next, &checkpoints);
+        let shown = timeline.timeline_entries();
+        if next.is_empty() && !shown.with(Vec::is_empty) {
+            return false;
+        }
+        if shown.with(|shown| *shown != next) {
+            shown.set(next);
+        }
+        true
     }
 
     pub fn timeline_quote(
@@ -108,7 +104,20 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let body = entry.quote_text();
-        let trimmed = body.trim();
+        self.quote_in_draft(window_id, cx, &body)
+    }
+
+    pub(in crate::app) fn quote_in_draft(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        text: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             return Ok(());
         }
@@ -130,6 +139,15 @@ impl LiliaDesktopApp {
             format!("{existing}\n\n{quoted}\n\n")
         };
         self.set_active_draft_prompt(window_id, cx, next);
+        self.tell_quoted(window_id, cx, store)
+    }
+
+    pub(in crate::app) fn tell_quoted(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        store: Store<WorkbenchStore>,
+    ) -> Result<(), DesktopError> {
         self.show_toast(store, "info", "已引用到输入框");
         cx.flush_reactive()?;
         self.sync_window_toast(window_id, cx)?;

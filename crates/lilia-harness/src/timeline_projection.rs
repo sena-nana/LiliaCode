@@ -7,9 +7,9 @@ use lilia_contracts::{
 };
 pub use lilia_contracts::{
     TimelineAttachedFile, TimelineDisplayPayload, TimelineRecalledMemory, TimelineRole,
-    TimelineStepKind, TimelineTone,
+    TimelineStepKind, TimelineTone, TimelineUsedPrinciple,
 };
-use lilia_plugin_project::{TaskTools, describe_approval};
+use lilia_plugin_project::{PRINCIPLE_SOURCE, TaskTools, describe_approval};
 use lilia_product::show_hidden_characters;
 use mutsuki_agent_contracts::{
     AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentSession, PermissionRequest,
@@ -104,6 +104,7 @@ pub fn project_trajectory_to_timeline_events(
             }
         }
 
+        let mut turns_with_principles = HashSet::new();
         for (group_idx, group) in view.groups.iter().enumerate() {
             let items: Vec<TrajItemView<'_>> = group
                 .items
@@ -166,6 +167,22 @@ pub fn project_trajectory_to_timeline_events(
                         &mut alloc_seq,
                     );
                     out.extend(entries);
+                }
+                PRINCIPLE_SOURCE => {
+                    let turn = items.iter().find_map(|item| item.turn_id);
+                    let used = turn.and_then(|turn| view.principles_by_turn.get_key_value(turn));
+                    if let Some((turn, used)) = used
+                        && turns_with_principles.insert(turn)
+                    {
+                        let sequence = alloc_seq(items[0].sequence);
+                        out.push(build_principles_projection(
+                            conversation_id,
+                            agent_session,
+                            sequence,
+                            turn,
+                            used,
+                        ));
+                    }
                 }
                 _ => {
                     if is_internal_context_assembly_group(&group.source_kind) {
@@ -412,6 +429,7 @@ fn build_user_projection(
         key_node: true,
         user_turn_index: None,
         recalled_memories: Vec::new(),
+        used_principles: Vec::new(),
         attached_files,
     };
 
@@ -474,6 +492,7 @@ fn build_reply_projection(args: ReplyProjectionArgs<'_>) -> TimelineProjectionEv
                 title: mem.title.clone(),
             })
             .collect(),
+        used_principles: Vec::new(),
         attached_files: Vec::new(),
     };
 
@@ -527,6 +546,7 @@ fn build_step_projection(args: StepProjectionArgs<'_>) -> TimelineProjectionEven
         key_node: false,
         user_turn_index: None,
         recalled_memories: Vec::new(),
+        used_principles: Vec::new(),
         attached_files: Vec::new(),
     };
     let mut payload = display.to_json_object();
@@ -556,6 +576,44 @@ fn build_step_projection(args: StepProjectionArgs<'_>) -> TimelineProjectionEven
             .then(|| truncate_timeline_text(&args.detail, limits.summary)),
         payload: sanitize_timeline_payload(JsonValue::Object(payload)),
         projected: args.projected,
+    }
+}
+
+fn build_principles_projection(
+    conversation_id: &ConversationId,
+    agent_session: &AgentSessionRef,
+    sequence: u64,
+    turn_id: &str,
+    used: &[TimelineUsedPrinciple],
+) -> TimelineProjectionEvent {
+    let kind = TimelineStepKind::Principles;
+    let display = TimelineDisplayPayload {
+        role: TimelineRole::Step(kind),
+        tone: TimelineTone::Settled,
+        detail: String::new(),
+        markdown: String::new(),
+        can_expand: true,
+        can_retry: false,
+        can_copy: false,
+        can_branch: false,
+        key_node: false,
+        user_turn_index: None,
+        recalled_memories: Vec::new(),
+        used_principles: used.to_vec(),
+        attached_files: Vec::new(),
+    };
+    TimelineProjectionEvent {
+        id: ProjectionEventId::new(format!("principles:{turn_id}")),
+        conversation_id: conversation_id.clone(),
+        agent_session: agent_session.clone(),
+        sequence,
+        turn_id: Some(turn_id.to_owned()),
+        kind: kind.contract_kind().to_owned(),
+        status: normalize_timeline_status("completed"),
+        title: format!("使用了 {} 条设计原则", used.len()),
+        summary: None,
+        payload: sanitize_timeline_payload(display.to_json_value()),
+        projected: true,
     }
 }
 

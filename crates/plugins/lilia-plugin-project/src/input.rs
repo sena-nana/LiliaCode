@@ -8,8 +8,12 @@ use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
+use crate::principle;
 use crate::text::{block, line};
-use crate::tools::{CREATE, SET_PROGRESS, UPDATE, unknown};
+use crate::tools::{
+    CREATE, CREATE_MANY, PRINCIPLE_CREATE, PRINCIPLE_UPDATE, SAVE_MILESTONE_NOTE, SET_PROGRESS,
+    UPDATE, unknown,
+};
 
 pub(crate) const MAX_TITLE: usize = 200;
 /// Also what `task.get` returns at once, so that a description can be read whole before it is
@@ -83,6 +87,14 @@ pub(crate) struct CreateInput {
     pub link_conversation: bool,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NoteInput {
+    pub milestone_id: MilestoneId,
+    pub basis: String,
+    pub text: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct UpdateInput {
     pub task_id: TaskId,
@@ -138,16 +150,25 @@ pub(crate) struct ProgressInput {
 #[derive(Clone)]
 pub(crate) enum WriteInput {
     Create(CreateInput),
+    /// All for the same milestone, or none of them for one.
+    CreateMany(Vec<CreateInput>),
     Update(UpdateInput),
     Progress(ProgressInput),
+    SaveNote(NoteInput),
+    CreatePrinciple(principle::CreateInput),
+    UpdatePrinciple(principle::UpdateInput),
 }
 
 impl WriteInput {
     pub fn parse(tool: &str, input: &Value) -> AgentResult<Self> {
         match tool {
             CREATE => create(input).map(Self::Create),
+            CREATE_MANY => create_many(input).map(Self::CreateMany),
             UPDATE => update(input).map(Self::Update),
             SET_PROGRESS => progress(input).map(Self::Progress),
+            SAVE_MILESTONE_NOTE => note(input).map(Self::SaveNote),
+            PRINCIPLE_CREATE => principle::parse_create(input).map(Self::CreatePrinciple),
+            PRINCIPLE_UPDATE => principle::parse_update(input).map(Self::UpdatePrinciple),
             _ => Err(unknown(tool)),
         }
     }
@@ -190,7 +211,7 @@ fn milestone<'de, D: Deserializer<'de>>(from: D) -> Result<Option<MilestoneId>, 
 }
 
 /// Some models put numbers in quotes.
-fn revision<'de, D: Deserializer<'de>>(from: D) -> Result<ExpectedRevision, D::Error> {
+pub(crate) fn revision<'de, D: Deserializer<'de>>(from: D) -> Result<ExpectedRevision, D::Error> {
     let number = match Value::deserialize(from)? {
         Value::Number(number) => number.as_u64(),
         Value::String(text) => text.trim().parse().ok(),
@@ -204,7 +225,50 @@ fn revision<'de, D: Deserializer<'de>>(from: D) -> Result<ExpectedRevision, D::E
 }
 
 fn create(input: &Value) -> AgentResult<CreateInput> {
-    let mut input: CreateInput = parse(input)?;
+    clean_new_task(parse(input)?)
+}
+
+fn create_many(input: &Value) -> AgentResult<Vec<CreateInput>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Several {
+        milestone_id: Option<MilestoneId>,
+        tasks: Vec<Value>,
+    }
+    let Several {
+        milestone_id,
+        tasks,
+    } = parse(input)?;
+    let one = |task: &Value| {
+        let mut task: CreateInput = parse(task)?;
+        if task.milestone_id.is_some() || task.link_conversation {
+            return Err(AgentError::invalid_input(
+                "a task among several takes neither `milestone_id`, which goes beside `tasks`, \
+                 nor `link_conversation`",
+            ));
+        }
+        task.milestone_id.clone_from(&milestone_id);
+        clean_new_task(task)
+    };
+    tasks
+        .iter()
+        .enumerate()
+        .map(|(index, task)| {
+            one(task).map_err(|error| AgentError {
+                message: format!("task {}: {}", index + 1, error.message),
+                ..error
+            })
+        })
+        .collect()
+}
+
+fn note(input: &Value) -> AgentResult<NoteInput> {
+    let mut input: NoteInput = parse(input)?;
+    input.text = block(&input.text);
+    Ok(input)
+}
+
+fn clean_new_task(mut input: CreateInput) -> AgentResult<CreateInput> {
     clean_line("title", &mut input.title, MAX_TITLE)?;
     if let Some(description) = &mut input.description {
         clean_description(description)?;
@@ -316,7 +380,7 @@ fn without_repetitions(ids: &mut Vec<String>) {
     ids.retain(|id| seen.insert(id.clone()));
 }
 
-fn clean_line(field: &str, text: &mut String, max: usize) -> AgentResult<()> {
+pub(crate) fn clean_line(field: &str, text: &mut String, max: usize) -> AgentResult<()> {
     *text = line(text);
     if text.is_empty() {
         return Err(AgentError::invalid_input(format!(

@@ -4,6 +4,7 @@
 //! what to store. The rules, the change, its event and the stored result share one transaction.
 //! Whoever follows the changes reads the events through a [`Subscription`] and the data itself.
 
+mod asset;
 mod command;
 mod conversation;
 mod milestone;
@@ -16,14 +17,19 @@ mod task;
 mod text;
 pub mod workflow;
 
+pub use asset::{
+    AssetField, AssetFieldChange, AssetVersions, PRINCIPLE_MAX_CHARS, PRINCIPLE_TITLE_MAX_CHARS,
+    asset_changes, principle_chars,
+};
 pub use command::{
-    ConversationChange, MilestoneChange, MilestonePatch, NewMilestone, NewTask, ProductCommand,
-    TaskChange, TaskPatch,
+    AssetChange, AssetPatch, ConversationChange, MilestoneChange, MilestonePatch, NewAsset,
+    NewMilestone, NewMilestoneNote, NewTask, ProductCommand, TaskChange, TaskPatch,
 };
 pub use conversation::{LABEL_MAX_CHARS, clean_label, same_label, sort_labels};
 pub use milestone::{
-    MilestoneOverview, MilestoneProgress, TaskCounts, accepts_tasks, allowed_milestone_statuses,
-    milestone_overview, milestone_progress, milestone_prompt, tasks_to_add,
+    MILESTONE_NOTE_MAX_CHARS, MILESTONE_NOTE_SAVED, MilestoneOverview, MilestoneProgress,
+    NoteState, TaskCounts, accepts_tasks, allowed_milestone_statuses, milestone_note_prompt,
+    milestone_overview, milestone_progress, milestone_prompt, note_basis, note_state, tasks_to_add,
 };
 pub use notify::{News, Subscription};
 pub use outcome::{CommandError, CommandOutcome, CommandResult, CommandValue, TaskName};
@@ -33,5 +39,5 @@ pub use overview::{
 };
 pub use query::{Readiness, readiness, waiting_tasks};
 pub use service::{ProductService, role_agents};
-pub use task::allowed_statuses;
+pub use task::{NEW_TASKS_MAX, NEW_TASKS_MAX_CHARS, allowed_statuses};
 pub use text::{show_hidden_characters, visible_block, visible_excerpt, visible_line};

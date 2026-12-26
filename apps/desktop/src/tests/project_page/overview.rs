@@ -40,7 +40,7 @@ impl Page {
         self.sync_conversations();
     }
 
-    fn sync_conversations(&mut self) {
+    pub(super) fn sync_conversations(&mut self) {
         let rows = self.with_harness(|harness| {
             let all = harness.list_conversations().unwrap();
             let states = harness.run_states();

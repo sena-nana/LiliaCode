@@ -15,6 +15,9 @@ pub(crate) struct SentMessage {
     /// The log does not hold the text as it was sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     is_rewritten: bool,
+    /// Nobody sent it: the agent went on with the work of the turn before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    goes_on: bool,
     #[serde(skip)]
     is_of_run: bool,
 }
@@ -24,6 +27,7 @@ impl SentMessage {
         Self {
             id: id.into(),
             is_rewritten: false,
+            goes_on: false,
             is_of_run: false,
         }
     }
@@ -34,6 +38,17 @@ impl SentMessage {
             is_of_run: true,
             ..Self::new(turn_id)
         }
+    }
+
+    pub(crate) fn going_on(turn_id: &str) -> Self {
+        Self {
+            goes_on: true,
+            ..Self::new(turn_id)
+        }
+    }
+
+    pub(crate) fn goes_on(&self) -> bool {
+        self.goes_on
     }
 
     pub(crate) fn or_rewritten(mut self, is_rewritten: bool) -> Self {

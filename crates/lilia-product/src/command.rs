@@ -1,6 +1,6 @@
 use lilia_contracts::{
-    ConversationId, LocalDate, MilestoneId, ProductMilestoneStatus, ProductRole,
-    ProductTaskPriority, ProductTaskStatus, ProjectId, TaskId,
+    AssetContent, AssetUsage, ConversationId, LocalDate, MilestoneId, ProductMilestoneStatus,
+    ProductRole, ProductTaskPriority, ProductTaskStatus, ProjectAssetId, ProjectId, TaskId,
 };
 use serde::Serialize;
 
@@ -10,6 +10,9 @@ use serde::Serialize;
 pub enum ProductCommand {
     /// Takes no expected revision.
     CreateTask(NewTask),
+    /// All of them in this order or none. Takes no expected revision. See [`crate::NEW_TASKS_MAX`]
+    /// and [`crate::NEW_TASKS_MAX_CHARS`].
+    CreateTasks(Vec<NewTask>),
     ChangeTask {
         id: TaskId,
         change: TaskChange,
@@ -19,6 +22,15 @@ pub enum ProductCommand {
     ChangeMilestone {
         id: MilestoneId,
         change: MilestoneChange,
+    },
+    /// Takes the place of the note the milestone has and leaves the milestone as it is. Takes no
+    /// expected revision, see [`NewMilestoneNote::basis`].
+    SaveMilestoneNote(NewMilestoneNote),
+    /// Takes no expected revision. The new asset is the last one of its project.
+    CreateAsset(NewAsset),
+    ChangeAsset {
+        id: ProjectAssetId,
+        change: AssetChange,
     },
     ChangeConversation {
         id: ConversationId,
@@ -115,6 +127,9 @@ pub enum TaskChange {
     /// Puts the task into a milestone of its project that is still open, in place of the one it has,
     /// or into none.
     SetMilestone(Option<MilestoneId>),
+    /// Replaces the design principles chosen for the task. One that is not chosen yet must be of the
+    /// project of the task and not disabled.
+    SetPrinciples(Vec<ProjectAssetId>),
     /// Whether to tell the user once everything the task depends on is done.
     SetReadyReminder(bool),
     /// The user knows that the task can start. Does nothing while it cannot, and leaves the
@@ -190,6 +205,55 @@ pub enum MilestoneChange {
     Reorder {
         after: Option<MilestoneId>,
     },
+    Delete,
+}
+
+/// Stored without space around the text. See [`crate::MILESTONE_NOTE_MAX_CHARS`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NewMilestoneNote {
+    pub milestone_id: MilestoneId,
+    pub text: String,
+    /// What [`crate::note_basis`] gave when the author read the milestone and its tasks. If it is
+    /// another one by now, the command is refused with [`crate::CommandError::NoteOutdated`].
+    pub basis: String,
+    /// Where it was written, in the project of the milestone.
+    pub conversation: ConversationId,
+}
+
+/// Texts are stored without space around them. See [`crate::PRINCIPLE_MAX_CHARS`] and
+/// [`crate::PRINCIPLE_TITLE_MAX_CHARS`] for how long they may be.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NewAsset {
+    pub project_id: ProjectId,
+    pub content: AssetContent,
+    pub usage: AssetUsage,
+}
+
+/// Fields left at `None` stay as they are.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AssetPatch {
+    /// Becomes a new version, unless the current one says the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<AssetContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AssetUsage>,
+}
+
+/// Every change needs the expected revision of the asset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetChange {
+    Edit(AssetPatch),
+    /// Writes a new version with the content of an earlier one. Does nothing if that is what the
+    /// current one says. The usage stays.
+    Restore {
+        version: u32,
+    },
+    /// Moves the asset behind `after`, which is of the same project, or to the front.
+    Reorder {
+        after: Option<ProjectAssetId>,
+    },
+    /// Also deletes all versions and takes the asset out of the tasks that name it.
     Delete,
 }
 

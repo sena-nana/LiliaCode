@@ -1,5 +1,5 @@
 use lilia_contracts::{LocalDate, MilestoneId, ProductMilestone, ProductMilestoneStatus};
-use lilia_product::{MilestoneChange, MilestonePatch, NewMilestone};
+use lilia_product::{MilestoneChange, MilestonePatch, NewMilestone, NewMilestoneNote, note_basis};
 use nana_ui::runtime::{
     DateChanged, DateCursorMoved, DatePicker, SegmentedOption, SegmentedOptionChosen,
 };
@@ -70,6 +70,42 @@ impl Page {
         self.milestone_command(Actor::Agent { session }, command);
         let changed = vec![(id.as_str().to_owned(), true)];
         self.desk.send(ProjectPageMsg::Changed(changed));
+    }
+
+    /// Writes a note from what is stored, as an agent does in a new conversation. Returns that.
+    pub(super) fn note(&mut self, milestone: &ProductMilestone, text: &str) -> ConversationId {
+        let service = self.service();
+        let conversation = self.with_harness(|harness| {
+            let created = harness.create_conversation(Some(&self.project), "看看进展");
+            created.unwrap().id
+        });
+        let tasks = service.tasks_in_project(&self.project).unwrap();
+        let session = AgentSessionRef::new("another").unwrap();
+        let note = NewMilestoneNote {
+            milestone_id: milestone.id.clone(),
+            text: text.into(),
+            basis: note_basis(&self.milestone(&milestone.id), &tasks),
+            conversation: conversation.clone(),
+        };
+        self.milestone_command(
+            Actor::Agent { session },
+            ProductCommand::SaveMilestoneNote(note),
+        );
+        // The window learns of the conversation when it is opened.
+        self.desk
+            .app
+            .select_conversation(
+                WindowId::PRIMARY,
+                self.desk.document.context_mut(),
+                conversation.as_str(),
+            )
+            .unwrap();
+        self.show();
+        self.show_milestone(milestone);
+        let changed = vec![(milestone.id.as_str().to_owned(), true)];
+        self.desk.send(ProjectPageMsg::Changed(changed));
+        self.handle_program_messages();
+        conversation
     }
 
     pub(super) fn milestones(&self) -> Vec<ProductMilestone> {
@@ -542,6 +578,19 @@ fn deleting_tells_of_text_that_goes_with_the_milestone() {
 }
 
 #[test]
+fn a_change_that_arrives_while_the_deletion_is_asked_for_stays() {
+    let mut page = Page::open();
+    let milestone = page.add_milestone("阶段 2", |_| {});
+    page.show_milestone(&milestone);
+    let id = milestone.id.as_str().to_owned();
+    page.desk.send(MilestoneMsg::Delete(id));
+    page.agent_changes(&milestone.id, describe("代理的说明"));
+    page.click(target_ids::CONFIRM_DIALOG_CONFIRM);
+    let kept = page.milestones();
+    assert_eq!(kept[0].description.as_deref(), Some("代理的说明"));
+}
+
+#[test]
 fn deleting_a_milestone_keeps_its_tasks_and_what_is_typed_for_them() {
     let mut page = Page::open();
     let milestone = page.add_milestone("阶段 2", |_| {});
@@ -576,6 +625,114 @@ fn splitting_opens_a_conversation_and_sends_nothing() {
     let messages =
         page.with_harness(|harness| harness.conversation_messages(&conversation).unwrap());
     assert!(messages.is_empty());
+}
+
+#[test]
+fn a_note_says_what_it_rests_on_and_when_it_no_longer_fits() {
+    let mut page = Page::open();
+    let milestone = page.add_milestone("阶段 2", |_| {});
+    page.show_milestone(&milestone);
+    // There is nothing to explain yet.
+    assert!(!page.is_shown(target_ids::MILESTONE_NOTE_ASK));
+    let task = page.add_to("统一写入入口", &milestone);
+    let gone = page.add_to("旧的调用", &milestone);
+    page.handle_program_messages();
+    assert!(page.is_shown(target_ids::MILESTONE_NOTE_ASK));
+    assert!(!page.is_shown(target_ids::MILESTONE_NOTE_BASIS));
+
+    let source = page.note(&milestone, "还差两项。");
+    assert!(!page.is_shown(target_ids::MILESTONE_NOTE_ASK));
+    page.click(target_ids::MILESTONE_NOTE_BASIS);
+    let noted = |task: &ProductTask| target_ids::milestone_note_task_target_id(task.id.as_str());
+    assert!(page.is_shown(&noted(&task)) && page.is_shown(&noted(&gone)));
+
+    page.agent(&gone.id, TaskChange::Delete);
+    page.handle_program_messages();
+    assert!(page.is_shown(target_ids::MILESTONE_NOTE_ASK));
+    assert_eq!(page.name(&noted(&gone)), "旧的调用，已删除");
+
+    page.click(target_ids::MILESTONE_NOTE_SOURCE);
+    assert_eq!(page.desk.active(), source.as_str());
+    page.show();
+    page.show_milestone(&milestone);
+    page.click(target_ids::MILESTONE_NOTE_BASIS);
+    page.click(&noted(&task));
+    assert_eq!(page.tab(), ProjectPageView::Tasks);
+    let selected = page.desk.store().project_page().selected();
+    assert_eq!(selected.get_untracked(), task.id.as_str());
+}
+
+#[test]
+fn asking_for_a_note_opens_a_conversation_and_sends_nothing() {
+    let mut page = Page::open();
+    let milestone = page.add_milestone("阶段 2", |_| {});
+    page.add_to("统一写入入口", &milestone);
+    page.show_milestone(&milestone);
+    page.click(target_ids::MILESTONE_NOTE_ASK);
+    let composer = page.desk.store().conversation().composer();
+    let prompt = composer.draft_prompt().get_untracked();
+    assert!(prompt.contains("阶段 2") && prompt.contains("进展"));
+    let conversation = ConversationId::new(page.desk.active()).unwrap();
+    let messages =
+        page.with_harness(|harness| harness.conversation_messages(&conversation).unwrap());
+    assert!(messages.is_empty());
+    assert!(
+        page.service()
+            .milestone_notes(&page.project)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Set `LILIA_PROJECT_PAGE_SNAPSHOT_DIR` to keep the images.
+#[test]
+fn notes_fit_in_both_themes() {
+    assert!(gpu_probe().available, "offscreen GPU adapter unavailable");
+    let mut page = Page::open();
+    let milestone = page.add_milestone("统一写入", |new| {
+        new.description = Some("界面、代理和自动化都从同一个入口修改任务。".into());
+    });
+    let long = "让每一个仍在直接写入数据库的旧调用方都改用新的统一写入入口并补上测试";
+    let tasks =
+        ["修复主干测试", "桌面与服务互斥", long].map(|title| page.add_to(title, &milestone));
+    page.show_milestone(&milestone);
+    let mut snapshots = OffscreenSnapshots::new().unwrap();
+    let mut shot = |page: &mut Page, step: &str| {
+        for (theme_name, theme) in [
+            ("dark", ThemeAppearance::Dark),
+            ("light", ThemeAppearance::Light),
+        ] {
+            page.desk
+                .document
+                .context_mut()
+                .set_theme_tokens(builtin_theme_arc(theme))
+                .unwrap();
+            for width in [1280, 560] {
+                page.desk.viewport = Size::new(width, 800);
+                page.handle_program_messages();
+                page.desk.layout();
+                snapshot(
+                    &mut page.desk,
+                    &mut snapshots,
+                    "LILIA_PROJECT_PAGE_SNAPSHOT_DIR",
+                    &format!("note-{step}-{theme_name}-{width}"),
+                );
+            }
+        }
+    };
+    shot(&mut page, "none");
+    page.note(
+        &milestone,
+        "写入入口已经合并，剩下的工作都在等“桌面与服务互斥”。\n\n它解决之后，另外两项可以同时进行。",
+    );
+    page.click(target_ids::MILESTONE_NOTE_BASIS);
+    shot(&mut page, "current");
+    page.agent(&tasks[0].id, TaskChange::Delete);
+    page.handle_program_messages();
+    if !page.is_shown(target_ids::MILESTONE_NOTE_SOURCE) {
+        page.click(target_ids::MILESTONE_NOTE_BASIS);
+    }
+    shot(&mut page, "outdated");
 }
 
 #[test]

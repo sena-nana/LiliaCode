@@ -11,7 +11,9 @@ use nana_ui::runtime::{
     ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone, Text, TextChanged, TextInput,
     TextSubmitted, ToggleChanged, WhiteSpaceSpec,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
+use nana_ui::theme::{
+    HAIRLINE, RadiusTier, SemanticColorMix, SpacingStep, TextWeight, TypeRole, space,
+};
 use nana_ui::{ButtonKind, CardKind};
 
 use crate::messages::{ConversationMsg, DesktopMessage};
@@ -24,6 +26,9 @@ use crate::store::{
 use crate::target_ids::{self, bind_target};
 
 use super::dispatch_markdown_event;
+
+/// How strongly old and new text are tinted, as in a diff.
+const WASH: f32 = 0.14;
 
 pub(super) fn build_approval_section(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
@@ -351,7 +356,7 @@ fn action_button(
     .into_any()
 }
 
-/// An agent wants to change a task. The row is built anew when any of it changes.
+/// An agent wants to change tasks, a design principle or the note of a milestone. The row is built anew when any of it changes.
 fn task_card(row: &ApprovalRow, task: TaskCard) -> impl IntoView {
     let line = |text: &str| {
         let mut line = Text::new(text).role(TypeRole::Body);
@@ -388,6 +393,52 @@ fn task_card(row: &ApprovalRow, task: TaskCard) -> impl IntoView {
                 widget(line(text)).flex_shrink(1.0),
             ))
             .into_any(),
+            ApprovalChange::Rewrite {
+                label,
+                before,
+                after,
+            } => {
+                let wash = |text: &Option<String>, role| {
+                    let block = Stack::column(0.0)
+                        .padding_step(SpacingStep::Md, SpacingStep::Xs)
+                        .width(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0))
+                        .surface_mix(SemanticColorMix::new(
+                            role,
+                            SemanticColorRole::Surface,
+                            WASH,
+                        ))
+                        .radius(RadiusTier::Sm);
+                    text.as_ref()
+                        .map(|text| widget(block).children(widget(line(text))))
+                };
+                widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .width(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget(muted(label)),
+                    wash(before, SemanticColorRole::Danger),
+                    wash(after, SemanticColorRole::Success),
+                ))
+                .into_any()
+            }
+            ApprovalChange::NewTask { title, fields } => {
+                let fields: Vec<_> = fields
+                    .iter()
+                    .map(|field| widget(muted(&field.to_text())))
+                    .collect();
+                widget(
+                    Stack::column(0.0)
+                        .gap_step(SpacingStep::Xs)
+                        .width(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((widget(line(title).weight(TextWeight::Medium)), fields))
+                .into_any()
+            }
             change => widget(line(&change.to_text())).into_any(),
         })
         .collect();

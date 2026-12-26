@@ -17,8 +17,8 @@ use crate::messages::{ConversationMsg, DesktopMessage};
 use crate::panels::build_timeline_row;
 use crate::panels::conversation::timeline_primitives::row_action;
 use crate::store::{
-    ConversationStoreStoreFields, ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields,
+    ConversationStoreStoreFields, OutputsStoreStoreFields, ShellStoreStoreFields,
+    TimelineStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, TargetRegistry, bind_target};
 use crate::timeline::end_of_turn;
@@ -56,6 +56,18 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
             at_bottom.set_if_changed(false);
             scroll_list_ref.scroll_to(&row_key, VirtualAlignment::Center);
         }
+    });
+
+    let step_list_ref = list_ref.clone();
+    let _scroll_to_step = watch_effect(move || {
+        let wanted = store.outputs().step_to_show();
+        let Some(step) = wanted.get() else {
+            return;
+        };
+        wanted.set(None);
+        at_bottom.set_if_changed(false);
+        let row = nana_ui::runtime::view::Item::id(&keyed_timeline.at(&step));
+        step_list_ref.scroll_to(&row, VirtualAlignment::Center);
     });
 
     let fork_end = computed(move || {

@@ -12,8 +12,8 @@ pub mod context_cache;
 pub mod conversation_bridge;
 mod conversation_changes;
 mod conversation_stops;
-mod conversation_turns;
 mod conversation_tools;
+mod conversation_turns;
 mod conversation_workspace;
 mod directory_settings;
 pub mod domain_views;
@@ -51,6 +51,7 @@ pub mod session_store;
 pub mod subagent;
 mod subagent_approval;
 mod taken_answers;
+mod task_outputs;
 pub mod terminal;
 pub mod timeline_projection;
 pub mod todo;
@@ -97,8 +98,7 @@ pub use compact::{
 pub use context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOrder};
 pub use conversation_bridge::{
     ConversationAccessState, ConversationReadOnlyReason, DEFAULT_CONVERSATION_TITLE,
-    LiliaConversationBridge, PreparedConversationTurn, is_default_conversation_title,
-    new_turn_id,
+    LiliaConversationBridge, PreparedConversationTurn, is_default_conversation_title, new_turn_id,
 };
 pub use conversation_changes::{
     ChangeKind, ChangeScope, ConversationChange, ConversationChanges, LineAnchor,
@@ -172,7 +172,7 @@ pub use lilia_plugin_mcp::{
     read_server_auth_token, run_oauth_pkce_login, scoped_oauth_credential_key, sign_in,
     store_oauth_tokens, store_server_auth_token,
 };
-pub use lilia_plugin_project::{ApprovalChange, ApprovalDescription};
+pub use lilia_plugin_project::{ApprovalChange, ApprovalDescription, Outdated};
 pub use lilia_plugin_ptc::{
     PtcCallSpec, PtcExecutionInput, PtcExecutionResult, PtcHookDecision, PtcProgram,
     PtcScriptProgram, PtcStep, PtcToolHook,
@@ -252,9 +252,9 @@ pub use pricing::{
 };
 pub use profile_store::{
     DEFAULT_AGENT_LABEL, MAX_DISPLAY_NAME_LEN, NamedCustomProfile, agent_labels,
-    custom_profile_path, delete_custom_profile, list_custom_profiles,
-    load_all_profile_specs, load_custom_profile, load_profile_spec, profile_override_path,
-    profiles_dir, save_custom_profile, save_profile_spec, validate_custom_profile_name,
+    custom_profile_path, delete_custom_profile, list_custom_profiles, load_all_profile_specs,
+    load_custom_profile, load_profile_spec, profile_override_path, profiles_dir,
+    save_custom_profile, save_profile_spec, validate_custom_profile_name,
 };
 pub use project_commands::ProjectCommandRequest;
 pub use project_overview::{
@@ -295,6 +295,10 @@ pub use subagent::{
     intersect_delegation_policy, project_subagent_tree,
 };
 pub use subagent_approval::{PendingSubagentApproval, SubagentApprovalQueue};
+pub use task_outputs::{
+    OutputFile, OutputOrigin, OutputScreenshot, OutputTest, OutputsOf, TaskOutputs,
+    TaskOutputsReader,
+};
 pub use terminal::{
     DEFAULT_TERMINAL_SCROLLBACK_ROWS, LiliaPtyTerminalService, TerminalEmulator,
     TerminalWakeupEvent, TerminalWakeupSink, TerminalWakeupSubscription, clamp_terminal_dimensions,

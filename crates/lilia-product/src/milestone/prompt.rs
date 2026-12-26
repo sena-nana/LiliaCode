@@ -41,6 +41,15 @@ pub fn milestone_prompt(milestone: &ProductMilestone, tasks: &[ProductTask]) -> 
         .join("\n\n")
 }
 
+/// As [`milestone_prompt`], to have an agent write how `milestone` is going.
+pub fn milestone_note_prompt(milestone: &ProductMilestone) -> String {
+    format!(
+        "看看里程碑“{}”和它的任务，说明现在的进展：完成了什么，还差什么，哪里受阻。\
+         写好后保存为这个里程碑的进展说明。",
+        visible_line(&milestone.title)
+    )
+}
+
 fn status_name(status: ProductTaskStatus) -> &'static str {
     match status {
         ProductTaskStatus::Todo => "待开始",

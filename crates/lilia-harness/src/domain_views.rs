@@ -146,9 +146,9 @@ const fn artifact_status_label(status: ArtifactMaterializationStatus) -> &'stati
 #[cfg(test)]
 mod tests {
     use lilia_contracts::{
-        AgentSessionRef, ArtifactId, ConversationId, MilestoneId, ProductArtifact,
-        ProductMilestone, ProductWorkflow, ProjectAsset, ProjectAssetId, ProjectAssetKind,
-        ProjectId, WorkflowId,
+        Actor, AgentSessionRef, ArtifactId, AssetContent, AssetUsage, AssetVersion, ConversationId,
+        DesignPrinciple, MilestoneId, ProductArtifact, ProductMilestone, ProductRevision,
+        ProductWorkflow, ProjectAsset, ProjectAssetId, ProjectId, WorkflowId,
     };
     use lilia_storage::SqliteProductStore;
 
@@ -164,7 +164,7 @@ mod tests {
         store
             .create_project(lilia_contracts::Project::new(project_id.clone(), "Demo").unwrap())
             .unwrap();
-        // Nothing in the program creates these three yet.
+        // Nothing in the program creates these yet.
         let insert = |entity: ProductEntity| {
             store
                 .db()
@@ -191,16 +191,25 @@ mod tests {
         workflow.publish();
         store.create_workflow(workflow).unwrap();
 
-        insert(ProductEntity::ProjectAsset(
-            ProjectAsset::new(
-                ProjectAssetId::new("asset-1").unwrap(),
-                project_id,
-                ProjectAssetKind::Architecture,
-                "Harness",
-                "docs/design/v2-harness-architecture.md",
-            )
-            .unwrap(),
-        ));
+        let asset = ProjectAsset {
+            id: ProjectAssetId::new("asset-1").unwrap(),
+            project_id,
+            usage: AssetUsage::Always,
+            sort_order: 0,
+            current: AssetVersion {
+                number: 1,
+                content: AssetContent::DesignPrinciple(DesignPrinciple {
+                    title: "Harness".into(),
+                    text: "One way in".into(),
+                    ..Default::default()
+                }),
+                author: Actor::User,
+                created_at: 1,
+                restored_from: None,
+            },
+            revision: ProductRevision::INITIAL,
+        };
+        store.transact(|tx| tx.insert_asset(&asset)).unwrap();
 
         let mut memory_artifact = ProductArtifact::new(
             ArtifactId::new("mem-1").unwrap(),

@@ -1,6 +1,6 @@
 use lilia_contracts::{
     ProductConversation, ProductEntity, ProductEntityKind, ProductError, ProductEvent,
-    ProductMilestone, ProductTask, TaskId,
+    ProductMilestone, ProductTask, ProjectAsset, TaskId,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -10,8 +10,8 @@ pub type CommandResult = Result<CommandOutcome, CommandError>;
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandOutcome {
     pub value: CommandValue,
-    /// One for each entity whose revision rose, that is gone or whose readiness was seen, the one
-    /// the command names first.
+    /// One for each entity whose revision rose, that is gone, whose readiness was seen or that got a
+    /// note, the one the command names first.
     /// Empty if everything already was as the command wants it.
     pub events: Vec<ProductEvent>,
     /// The command ran before under this key. `value` is what it left then, not the current state.
@@ -22,6 +22,7 @@ pub struct CommandOutcome {
 #[serde(rename_all = "snake_case")]
 pub enum CommandValue {
     Entity(Box<ProductEntity>),
+    Entities(Vec<ProductEntity>),
     Deleted { kind: ProductEntityKind, id: String },
 }
 
@@ -39,6 +40,10 @@ pub enum CommandError {
     /// These tasks of the milestone are neither done nor cancelled.
     #[error("the milestone still has {} unfinished tasks", tasks.len())]
     UnfinishedTasks { tasks: Vec<TaskName> },
+    /// The milestone or its tasks changed since the author of the note read them. Nothing was
+    /// written.
+    #[error("the milestone or its tasks were changed since they were read")]
+    NoteOutdated,
     #[error(transparent)]
     Product(#[from] ProductError),
 }
@@ -54,7 +59,15 @@ impl CommandOutcome {
     pub fn task(&self) -> Option<&ProductTask> {
         match &self.value {
             CommandValue::Entity(entity) => as_task(entity),
-            CommandValue::Deleted { .. } => None,
+            _ => None,
+        }
+    }
+
+    /// The tasks that [`crate::ProductCommand::CreateTasks`] made, in the order of the command.
+    pub fn tasks(&self) -> Vec<&ProductTask> {
+        match &self.value {
+            CommandValue::Entities(entities) => entities.iter().filter_map(as_task).collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -62,7 +75,15 @@ impl CommandOutcome {
     pub fn milestone(&self) -> Option<&ProductMilestone> {
         match &self.value {
             CommandValue::Entity(entity) => as_milestone(entity),
-            CommandValue::Deleted { .. } => None,
+            _ => None,
+        }
+    }
+
+    /// The asset as the command left it, if it was about an asset that still exists.
+    pub fn asset(&self) -> Option<&ProjectAsset> {
+        match &self.value {
+            CommandValue::Entity(entity) => as_asset(entity),
+            _ => None,
         }
     }
 
@@ -73,7 +94,7 @@ impl CommandOutcome {
                 ProductEntity::Conversation(conversation) => Some(conversation),
                 _ => None,
             },
-            CommandValue::Deleted { .. } => None,
+            _ => None,
         }
     }
 }
@@ -93,6 +114,21 @@ impl CommandError {
             Self::Stale { current } => as_milestone(current),
             _ => None,
         }
+    }
+
+    /// The asset as it is now, if that is what made the command stale.
+    pub fn current_asset(&self) -> Option<&ProjectAsset> {
+        match self {
+            Self::Stale { current } => as_asset(current),
+            _ => None,
+        }
+    }
+}
+
+fn as_asset(entity: &ProductEntity) -> Option<&ProjectAsset> {
+    match entity {
+        ProductEntity::ProjectAsset(asset) => Some(asset),
+        _ => None,
     }
 }
 

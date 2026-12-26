@@ -17,6 +17,7 @@ use nana_ui::runtime::{
 
 use super::date_field::{DateField, build_date_field};
 use super::dependencies::{RelatedTask, related_task};
+use super::milestone_note::build_note;
 use super::milestones::{
     COMPLETABLE, build_marks, count_text, has_marks, has_only_cancelled, marks, no_tasks_text,
     progress_bar,
@@ -38,13 +39,13 @@ use crate::view::DesktopDispatcher;
 
 /// One mounted detail always shows the same milestone.
 #[derive(Clone)]
-struct Shown {
-    store: Store<WorkbenchStore>,
-    id: Arc<str>,
-    today: Computed<LocalDate>,
-    overview: Computed<Option<MilestoneOverview>>,
+pub(super) struct Shown {
+    pub store: Store<WorkbenchStore>,
+    pub id: Arc<str>,
+    pub today: Computed<LocalDate>,
+    pub overview: Computed<Option<MilestoneOverview>>,
     /// The milestone is in the store and may be edited.
-    editable: Computed<bool>,
+    pub editable: Computed<bool>,
 }
 
 impl Shown {
@@ -95,7 +96,7 @@ pub(super) fn build_milestone(store: Store<WorkbenchStore>, id: &str) -> impl In
     }
     detail_frame(
         "里程碑详情",
-        detail_top((), build_menu(&shown), move || {
+        detail_top((), build_menu(&shown), move |_| {
             store.project_page().selected_milestone().set(String::new())
         }),
         (
@@ -103,6 +104,7 @@ pub(super) fn build_milestone(store: Store<WorkbenchStore>, id: &str) -> impl In
             build_notes(&shown),
             build_progress(&shown),
             build_fields(&shown),
+            build_note(&shown),
             widget(column(4.0)).children((
                 section_heading(|| String::from("说明")),
                 edit_field(

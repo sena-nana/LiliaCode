@@ -1972,6 +1972,7 @@ impl<'a> LiliaConversationBridge<'a> {
             let mut user_message =
                 AgentMessage::user(&effective_prompt).with_parts(effective_parts.clone());
             let mut prefix_injections = base_prefix_injections;
+            prefix_injections.extend(self.engine.principle_injections(&session));
             if let Some(reminder) = self.engine.todos().unfinished_reminder(conversation_id) {
                 prefix_injections.push(AgentMessageContextInjection {
                     source_kind: CONTEXT_SOURCE_PROMPT.to_owned(),
@@ -2031,9 +2032,9 @@ impl<'a> LiliaConversationBridge<'a> {
                     &mut turn_id,
                     |sid, tid| {
                         let mut message = user_message.clone();
-                        if let Some(sent) = &sent {
-                            sent.note_in(tid, &mut message.metadata);
-                        }
+                        let sent = sent.clone();
+                        sent.unwrap_or_else(|| SentMessage::going_on(tid))
+                            .note_in(tid, &mut message.metadata);
                         let mut request = AgentRunRequest::new(profile_id.clone(), vec![message]);
                         request.session_id = Some(sid.to_owned());
                         request.turn_id = Some(tid.to_owned());
@@ -2324,6 +2325,7 @@ impl<'a> LiliaConversationBridge<'a> {
         );
         let profile_instructions: Vec<String> = base_prefix_injections
             .iter()
+            .chain(&self.engine.principle_injections(session))
             .map(|inj| inj.text.clone())
             .collect();
         let dynamic_context_reserve = if profile_instructions.is_empty() {
@@ -4416,7 +4418,8 @@ impl<'a> LiliaConversationBridge<'a> {
         );
         self.unless_turn_over(conversation_id)?;
         let next = self.turn_after(conversation_id, turn_id);
-        self.run_prompt_as_turn(conversation_id, &prompt, Vec::new(), None, next)
+        let sent = SentMessage::going_on(&next);
+        self.run_message_as_turn(conversation_id, &prompt, Vec::new(), None, next, sent)
             .map(Some)
     }
 

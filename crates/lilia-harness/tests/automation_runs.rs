@@ -600,6 +600,11 @@ fn an_answered_run_of_version_11_is_over_and_does_not_make_the_automation_due() 
                ALTER TABLE workflow_steps DROP COLUMN at_most_mode;
                ALTER TABLE workflow_runs DROP COLUMN step_agents_json;
                DROP TABLE workflow_triggers;
+               ALTER TABLE tasks DROP COLUMN principle_ids_json;
+               DROP TABLE milestone_note_tasks;
+               DROP TABLE milestone_notes;
+               DROP TABLE project_asset_versions;
+               DROP TABLE project_assets;
                CREATE TABLE workflow_triggers (
                  workflow_id TEXT NOT NULL, event_sequence INTEGER NOT NULL, task_id TEXT NOT NULL,
                  chain_depth INTEGER NOT NULL, run_id TEXT,

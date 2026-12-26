@@ -5,7 +5,7 @@ use lilia_contracts::{
 };
 pub use lilia_contracts::{
     TimelineRecalledMemory as RecalledMemoryPill, TimelineRole, TimelineStepKind as StepKind,
-    TimelineTone,
+    TimelineTone, TimelineUsedPrinciple,
 };
 pub use lilia_harness::TimelineAttachedFile;
 use lilia_harness::{AgentMessage, LiliaTrajectoryView, project_trajectory_to_timeline_events};
@@ -29,6 +29,7 @@ pub fn timeline_step_icon(kind: StepKind) -> Icon {
         StepKind::Tool => tabler::TOOL,
         StepKind::FileChange => tabler::FILE_DIFF,
         StepKind::Context => tabler::DATABASE,
+        StepKind::Principles => tabler::NOTES,
         StepKind::Usage => tabler::GAUGE,
         StepKind::Status => tabler::CIRCLE_DOT,
         StepKind::Error => tabler::ALERT_TRIANGLE,
@@ -97,6 +98,7 @@ pub struct TimelineEntryRow {
     pub checkpoint_turn_id: Option<String>,
     pub checkpoint_file_count: usize,
     pub recalled_memories: Vec<RecalledMemoryPill>,
+    pub used_principles: Vec<TimelineUsedPrinciple>,
     pub attached_files: Vec<TimelineAttachedFile>,
 }
 
@@ -135,7 +137,8 @@ impl TimelineEntryRow {
     }
 
     pub fn body_visible(&self) -> bool {
-        !self.markdown.trim().is_empty() && (self.expanded || !self.can_expand)
+        let has_body = !self.markdown.trim().is_empty() || !self.used_principles.is_empty();
+        has_body && (self.expanded || !self.can_expand)
     }
 
     pub fn can_retry_error(&self) -> bool {
@@ -187,6 +190,7 @@ impl TimelineEntryRow {
             checkpoint_turn_id: None,
             checkpoint_file_count: 0,
             recalled_memories: Vec::new(),
+            used_principles: Vec::new(),
             attached_files: Vec::new(),
         }
     }
@@ -212,6 +216,7 @@ impl TimelineEntryRow {
             checkpoint_turn_id: None,
             checkpoint_file_count: 0,
             recalled_memories: Vec::new(),
+            used_principles: Vec::new(),
             attached_files: Vec::new(),
         }
     }
@@ -247,6 +252,7 @@ impl TimelineEntryRow {
             checkpoint_turn_id: None,
             checkpoint_file_count: 0,
             recalled_memories: Vec::new(),
+            used_principles: Vec::new(),
             attached_files: Vec::new(),
         }
     }
@@ -344,6 +350,32 @@ pub fn timeline_entries_from_harness(
     )
 }
 
+/// The rows that have to be expanded to see what the row `id` holds, itself included. `None` if the
+/// conversation has no such row.
+pub fn rows_leading_to(
+    messages: &[AgentMessage],
+    trajectory: &LiliaTrajectoryView,
+    id: &str,
+) -> Option<Vec<String>> {
+    let is_group = |row: &&TimelineEntryRow| row.role == TimelineRole::Group;
+    let folded = timeline_entries_from_harness(messages, Some(trajectory), &HashSet::new());
+    let groups: HashSet<String> = folded
+        .iter()
+        .filter(is_group)
+        .map(|row| row.id.clone())
+        .collect();
+    let rows = timeline_entries_from_harness(messages, Some(trajectory), &groups);
+    let at = rows.iter().position(|row| row.id == id)?;
+    let group = rows[..at].iter().rfind(is_group).filter(|group| {
+        rows[at..]
+            .iter()
+            .any(|row| group.id.ends_with(&format!("..{}", row.id)))
+    });
+    let mut leading = vec![id.to_owned()];
+    leading.extend(group.map(|group| group.id.clone()));
+    Some(leading)
+}
+
 fn timeline_entry_from_projection_event(
     event: &TimelineProjectionEvent,
     expanded_ids: &HashSet<String>,
@@ -375,6 +407,7 @@ fn timeline_entry_from_projection_event(
         checkpoint_turn_id: None,
         checkpoint_file_count: 0,
         recalled_memories: display.recalled_memories,
+        used_principles: display.used_principles,
         attached_files: display.attached_files,
     }
 }
@@ -503,6 +536,7 @@ fn build_group_row(steps: &[TimelineEntryRow], expanded_ids: &HashSet<String>) -
         checkpoint_turn_id: None,
         checkpoint_file_count: 0,
         recalled_memories: Vec::new(),
+        used_principles: Vec::new(),
         attached_files: Vec::new(),
     }
 }

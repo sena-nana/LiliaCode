@@ -241,6 +241,8 @@ pub enum TimelineStepKind {
     Tool,
     FileChange,
     Context,
+    /// The design principles a turn worked with.
+    Principles,
     Usage,
     Status,
     Error,
@@ -327,6 +329,7 @@ impl TimelineStepKind {
             Self::Tool => "调用工具",
             Self::FileChange => "修改文件",
             Self::Context => "上下文",
+            Self::Principles => "设计原则",
             Self::Usage => "用量",
             Self::Status => "执行状态",
             Self::Error => "发生错误",
@@ -349,6 +352,7 @@ impl TimelineStepKind {
             Self::Tool => "tool",
             Self::FileChange => "file_change",
             Self::Context => "context",
+            Self::Principles => "principles",
             Self::Usage => "usage",
             Self::Status => "status",
             Self::Error => "error",
@@ -371,6 +375,7 @@ impl TimelineStepKind {
             "tool" => Self::Tool,
             "file_change" => Self::FileChange,
             "context" => Self::Context,
+            "principles" => Self::Principles,
             "usage" => Self::Usage,
             "status" => Self::Status,
             "error" => Self::Error,
@@ -392,7 +397,7 @@ impl TimelineStepKind {
             Self::Todo => "todo_list",
             Self::Ask => "ask_user",
             Self::Tool => "tool",
-            Self::Context => "context",
+            Self::Context | Self::Principles => "context",
             Self::Usage => "usage",
             Self::Status => "status",
             Self::Error => "error",
@@ -400,9 +405,9 @@ impl TimelineStepKind {
         }
     }
 
-    /// Process steps fold into a group when consecutive; `Error` and `Ask` stay standalone.
+    /// Process steps fold into a group when consecutive; the others stay standalone.
     pub fn is_process(self) -> bool {
-        !matches!(self, Self::Error | Self::Ask)
+        !matches!(self, Self::Error | Self::Ask | Self::Principles)
     }
 }
 
@@ -504,6 +509,14 @@ pub struct TimelineRecalledMemory {
     pub title: String,
 }
 
+/// A design principle that a turn worked with, as it was then.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineUsedPrinciple {
+    pub title: String,
+    pub version: u32,
+}
+
 /// A file of the user's editor that was sent along with a message.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -537,6 +550,7 @@ pub struct TimelineDisplayPayload {
     pub key_node: bool,
     pub user_turn_index: Option<usize>,
     pub recalled_memories: Vec<TimelineRecalledMemory>,
+    pub used_principles: Vec<TimelineUsedPrinciple>,
     pub attached_files: Vec<TimelineAttachedFile>,
 }
 
@@ -581,6 +595,12 @@ impl TimelineDisplayPayload {
                 String::from("recalledMemories"),
                 serde_json::to_value(&self.recalled_memories)
                     .unwrap_or(JsonValue::Array(Vec::new())),
+            );
+        }
+        if !self.used_principles.is_empty() {
+            payload.insert(
+                String::from("usedPrinciples"),
+                serde_json::to_value(&self.used_principles).unwrap_or(JsonValue::Array(Vec::new())),
             );
         }
         if !self.attached_files.is_empty() {
@@ -661,6 +681,10 @@ impl TimelineDisplayPayload {
                     .collect()
             })
             .unwrap_or_default();
+        let used_principles = payload
+            .and_then(|map| map.get("usedPrinciples"))
+            .and_then(|val| serde_json::from_value(val.clone()).ok())
+            .unwrap_or_default();
         let attached_files = payload
             .and_then(|map| map.get("attachedFiles"))
             .and_then(|val| serde_json::from_value(val.clone()).ok())
@@ -678,6 +702,7 @@ impl TimelineDisplayPayload {
             key_node,
             user_turn_index,
             recalled_memories,
+            used_principles,
             attached_files,
         }
     }

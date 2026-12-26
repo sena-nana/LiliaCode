@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use lilia_product::ProductService;
+use lilia_product::{MILESTONE_NOTE_MAX_CHARS, NEW_TASKS_MAX, NEW_TASKS_MAX_CHARS, ProductService};
 use mutsuki_agent_contracts::{
     AgentError, AgentKitPluginDescriptor, AgentPermissionMode, AgentResult, AgentToolApproval,
     AgentToolDescriptor, AgentToolExecuteRequest, PermissionDecisionKind, ToolSideEffect,
@@ -23,7 +23,7 @@ use crate::input::{
     WriteInput,
 };
 use crate::scope::{ScopeResolver, resolve};
-use crate::{view, write};
+use crate::{principle, view, write};
 
 pub const PLUGIN_ID: &str = "lilia.plugin.project";
 pub const TOOLS_RUNNER_ID: &str = "lilia.plugin.project.tools.runner";
@@ -34,11 +34,26 @@ const GET: &str = "task.get";
 /// Also under `task.`, because that name decides which sessions get these tools.
 const MILESTONES: &str = "task.milestones";
 pub(crate) const CREATE: &str = "task.create";
+pub const CREATE_MANY: &str = "task.create_many";
 pub(crate) const UPDATE: &str = "task.update";
 pub const SET_PROGRESS: &str = "task.set_progress";
+pub const SAVE_MILESTONE_NOTE: &str = "task.save_milestone_note";
+
+pub(crate) const PRINCIPLE_LIST: &str = "principle.list";
+pub const PRINCIPLE_GET: &str = "principle.get";
+pub const PRINCIPLE_CREATE: &str = "principle.create";
+pub const PRINCIPLE_UPDATE: &str = "principle.update";
 
 /// The tools that change something, for hosts that must keep them from a session.
-pub const WRITE_TOOLS: [&str; 3] = [CREATE, UPDATE, SET_PROGRESS];
+pub const WRITE_TOOLS: [&str; 7] = [
+    CREATE,
+    CREATE_MANY,
+    UPDATE,
+    SET_PROGRESS,
+    SAVE_MILESTONE_NOTE,
+    PRINCIPLE_CREATE,
+    PRINCIPLE_UPDATE,
+];
 
 #[derive(Clone, Debug)]
 pub struct TaskToolProtocol;
@@ -74,7 +89,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         "minimum": 1,
         "description": "The revision of the task as you last read it"
     });
-    vec![
+    let mut tools = vec![
         read(
             LIST,
             "List the tasks of this conversation's project. Shows no descriptions; read one task \
@@ -110,8 +125,9 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         read(
             MILESTONES,
             "List the milestones of this conversation's project with their dates and how far their \
-             tasks are. With milestone_id, read one of them with its description. Continue from \
-             next_offset or next_description_offset. Milestones cannot be changed by tools",
+             tasks are. With milestone_id, read one of them with its description, the last note \
+             about its progress and the basis for a new one. Continue from next_offset or \
+             next_description_offset. Milestones cannot be changed by tools",
             json!({
                 "type": "object",
                 "properties": {
@@ -144,6 +160,50 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                     "link_conversation": {
                         "type": "boolean",
                         "description": "Link this conversation to the new task"
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        write(
+            CREATE_MANY,
+            "Create several tasks in this conversation's project at once (requires one approval \
+             for all of them). All are created or none. Use it when you split a milestone or \
+             another piece of work into tasks; milestone_id puts all of them into that milestone",
+            json!({
+                "type": "object",
+                "required": ["tasks"],
+                "properties": {
+                    "milestone_id": milestone_id,
+                    "tasks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": NEW_TASKS_MAX,
+                        "description": format!(
+                            "All texts together have at most {NEW_TASKS_MAX_CHARS} characters"
+                        ),
+                        "items": {
+                            "type": "object",
+                            "required": ["title"],
+                            "properties": {
+                                "title": title,
+                                "description": { "type": "string", "maxLength": MAX_DESCRIPTION },
+                                "priority": priority,
+                                "tags": tags,
+                                "completion_criteria": {
+                                    "type": "array",
+                                    "maxItems": MAX_IDS,
+                                    "items": criterion
+                                },
+                                "depends_on": {
+                                    "type": "array",
+                                    "maxItems": MAX_IDS,
+                                    "items": { "type": "string" },
+                                    "description": "Ids of tasks that already exist"
+                                }
+                            },
+                            "additionalProperties": false
+                        }
                     }
                 },
                 "additionalProperties": false
@@ -215,14 +275,44 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
                 "additionalProperties": false
             }),
         ),
-    ]
+        write(
+            SAVE_MILESTONE_NOTE,
+            "Save a note about how a milestone is going, in place of its last one (requires \
+             approval). Only when the user asks for it. First read the milestone with \
+             task.milestones and its milestone_id, then its tasks with task.list and task.get, and \
+             pass the basis the milestone came with. Say what is done, what is missing and what is \
+             blocked, and only what the tasks show. It changes neither the milestone nor its \
+             tasks. If the result is stale, nothing was written: read both again before you write \
+             a new one",
+            json!({
+                "type": "object",
+                "required": ["milestone_id", "basis", "text"],
+                "properties": {
+                    "milestone_id": milestone_id,
+                    "basis": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "As task.milestones returned it with the milestone"
+                    },
+                    "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MILESTONE_NOTE_MAX_CHARS
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
+    ];
+    tools.extend(principle::descriptors());
+    tools
 }
 
-fn read(name: &str, description: &str, schema: Value) -> AgentToolDescriptor {
+pub(crate) fn read(name: &str, description: &str, schema: Value) -> AgentToolDescriptor {
     tool(name, description, schema, ToolSideEffect::None)
 }
 
-fn write(name: &str, description: &str, schema: Value) -> AgentToolDescriptor {
+pub(crate) fn write(name: &str, description: &str, schema: Value) -> AgentToolDescriptor {
     tool(name, description, schema, ToolSideEffect::ExternalWrite)
 }
 
@@ -319,6 +409,10 @@ pub fn execute_tool_request(
         LIST => view::list(&tools.service, &scope()?, &input::parse(&request.input)?),
         MILESTONES => view::milestones(&tools.service, &scope()?, &input::parse(&request.input)?),
         GET => view::get(&tools.service, &scope()?, &input::parse(&request.input)?),
+        PRINCIPLE_LIST => {
+            principle::list(&tools.service, &scope()?, &input::parse(&request.input)?)
+        }
+        PRINCIPLE_GET => principle::get(&tools.service, &scope()?, &input::parse(&request.input)?),
         name if WRITE_TOOLS.contains(&name) => {
             let call = write::Call::new(&approved(request)?.request)?;
             let input = WriteInput::parse(name, &request.input)?;

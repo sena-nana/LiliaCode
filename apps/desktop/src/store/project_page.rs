@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lilia_contracts::{
-    ProductMilestone, ProductRole, ProductTask, ProductTaskPriority, ProductTaskStatus, TaskId,
+    MilestoneNote, ProductMilestone, ProductRole, ProductTask, ProductTaskPriority,
+    ProductTaskStatus, TaskId,
 };
 use lilia_harness::{AgentProblem, UsageRange};
 use lilia_product::{TaskChange, TaskPatch, allowed_statuses, readiness, waiting_tasks};
 use nana_ui::runtime::view::{Store, StorePath, untrack};
 
 use super::{
-    AutomationsStore, MilestoneDraft, NewMilestoneDraft, OverviewAnswer, UsageAnswer,
-    WorkbenchStore, WorkbenchStoreStoreFields, has_unsaved_automation,
+    AutomationsStore, MilestoneDraft, NewMilestoneDraft, OverviewAnswer, PrincipleDraft,
+    PrinciplesStore, PrinciplesStoreStoreFields, UsageAnswer, WorkbenchStore,
+    WorkbenchStoreStoreFields, has_unsaved_automation,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,6 +21,7 @@ pub enum ProjectPageView {
     Tasks,
     Milestones,
     Automations,
+    Design,
 }
 
 /// The tasks and milestones of all projects, and what the window shows and edits of them.
@@ -34,13 +37,15 @@ pub struct ProjectPageStore {
     pub tasks: Vec<ProductTask>,
     /// Those of a project in their order.
     pub milestones: Vec<ProductMilestone>,
+    /// The last one of each milestone that has one.
+    pub milestone_notes: Vec<MilestoneNote>,
     /// Projects whose tasks could not be read.
     pub failed_projects: BTreeSet<String>,
     /// How many tasks of a project are damaged.
     pub unreadable: BTreeMap<String, usize>,
     /// The task of each linked conversation.
     pub conversation_tasks: BTreeMap<String, String>,
-    /// Tasks and milestones whose last known change came from an agent.
+    /// Tasks, milestones and principles whose last known change came from an agent.
     pub changed_by_agent: BTreeSet<String>,
     pub search: String,
     pub priority_filter: Option<ProductTaskPriority>,
@@ -69,6 +74,7 @@ pub struct ProjectPageStore {
     pub new_milestone_open: bool,
     pub new_milestone: NewMilestoneDraft,
     pub automations: AutomationsStore,
+    pub principles: PrinciplesStore,
 }
 
 /// The agents of the roles of a task. A role without one has the default agent.
@@ -235,6 +241,11 @@ impl TaskDraft {
         );
         follow(&mut base.depends_on, &before.depends_on, &after.depends_on);
         follow(
+            &mut base.principle_ids,
+            &before.principle_ids,
+            &after.principle_ids,
+        );
+        follow(
             &mut base.completion_criteria,
             &before.completion_criteria,
             &after.completion_criteria,
@@ -339,6 +350,7 @@ impl TaskDraft {
                 TaskChange::SetStatus { .. } => "状态",
                 TaskChange::SetArchived(_) => "归档",
                 TaskChange::SetMilestone(_) => "里程碑",
+                TaskChange::SetPrinciples(_) => "设计原则",
                 TaskChange::SetCriterionChecked { .. } | TaskChange::RemoveCriterion { .. } => {
                     "完成条件"
                 }
@@ -401,6 +413,7 @@ impl TaskDraft {
                 "完成条件",
                 old.completion_criteria != new.completion_criteria,
             ),
+            ("设计原则", old.principle_ids != new.principle_ids),
         ]
         .into_iter()
         .filter_map(|(name, differs)| differs.then_some(name))
@@ -733,6 +746,10 @@ pub fn has_unsaved_text(store: Store<WorkbenchStore>) -> bool {
             || !page.milestone_drafts().with(BTreeMap::is_empty)
             || page.new_task().get().has_text()
             || page.new_milestone().get().has_text()
+            || page
+                .principles()
+                .drafts()
+                .with(|drafts| drafts.values().any(PrincipleDraft::is_edited))
             || has_unsaved_automation(store)
     })
 }

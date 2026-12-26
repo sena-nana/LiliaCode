@@ -8,7 +8,8 @@ use sidebar_search::LabelEdit;
 pub(in crate::app) use sidebar_search::SidebarSearch;
 
 pub(in crate::app) use dock_and_theme::{
-    is_same_or_descendant, parse_right_panel, set_top_horizontal_split_ratio,
+    hide_all_dock_panes_in_store, is_same_or_descendant, parse_right_panel,
+    set_top_horizontal_split_ratio,
 };
 
 use std::collections::BTreeMap;
@@ -57,14 +58,14 @@ use crate::store::{
     ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields,
     ConversationOverlaysStoreStoreFields, ConversationRow, ConversationStoreStoreFields,
     FilesStoreStoreFields, GitStoreStoreFields, InteractionsStoreStoreFields,
-    LiveStreamStoreStoreFields, ModalSurface, ProjectRow, SelectionLoad, SessionStoreStoreFields,
-    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentRow,
-    SubagentsStoreStoreFields, TelemetrySnapshot, TerminalRecordRow, TerminalStoreStoreFields,
-    TimelineStoreStoreFields, ToolsStoreStoreFields, TrajectoryRow, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, activate_dock_tab, active_modal_untracked,
-    approval_rows_from_view, browser_host_request_rows_from_requests, browser_tab_rows_from_states,
-    context_provider_rows_from_introspection, default_dock_hidden, default_dock_root,
-    detected_env_rows_from_harness, diff_file_rows_from_result, dock_id_for_tab,
+    LiveStreamStoreStoreFields, ModalSurface, OutputsStoreStoreFields, ProjectRow, SelectionLoad,
+    SessionStoreStoreFields, SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields,
+    SubagentRow, SubagentsStoreStoreFields, TelemetrySnapshot, TerminalRecordRow,
+    TerminalStoreStoreFields, TimelineStoreStoreFields, ToolsStoreStoreFields, TrajectoryRow,
+    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, activate_dock_tab,
+    active_modal_untracked, approval_rows_from_view, browser_host_request_rows_from_requests,
+    browser_tab_rows_from_states, context_provider_rows_from_introspection, default_dock_hidden,
+    default_dock_root, detected_env_rows_from_harness, diff_file_rows_from_result, dock_id_for_tab,
     git_status_entries_from_snapshot, git_status_summary_text, has_blocking_interaction_untracked,
     is_dock_pane_front_untracked, is_dock_pane_open_untracked, lilia_permission_mode_key,
     normalize_right_panel, provider_rows_from_profiles, remote_device_rows_from_status,
@@ -423,6 +424,7 @@ impl LiliaDesktopApp {
                         self.refresh_workspace_files_with_ctx(window_id, cx, context)?;
                     }
                     self.sync_undos_without_folder(window_id, cx)?;
+                    self.refresh_outputs(window_id, cx, context)?;
                 }
             }
             ShellMsg::SetThemePreference(pref) => {
@@ -508,6 +510,7 @@ impl LiliaDesktopApp {
             ShellMsg::RunStatesChanged => {
                 self.sync_run_states(window_id, cx)?;
                 self.follow_automation_runs(window_id, cx, context)?;
+                self.refresh_outputs(window_id, cx, context)?;
             }
             ShellMsg::GlobalPendingRefreshed(rows) => {
                 if let Some(session) = self.windows.get(&window_id)
@@ -2163,6 +2166,7 @@ impl LiliaDesktopApp {
             shown_copied_turn.set(last_copied_turn);
         }
         self.show_awaited_message(store);
+        self.follow_outputs(store);
         self.search_again_soon();
 
         let approval_rows: Vec<ApprovalRow> = trajectory_view

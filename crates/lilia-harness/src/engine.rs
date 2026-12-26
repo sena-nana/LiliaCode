@@ -24,7 +24,8 @@ use lilia_plugin_extensions::{
 };
 use lilia_plugin_mcp::{MCP_TOOL_PROTOCOL, McpError, McpManagerLookup, McpToolRunner};
 use lilia_plugin_project::{
-    CONTEXT_PROVIDER_ID as TASK_CONTEXT_PROVIDER_ID, TaskScope, TaskTools, WRITE_TOOLS,
+    CONTEXT_PROVIDER_ID as TASK_CONTEXT_PROVIDER_ID, OTHER_PRINCIPLES, PRINCIPLE_GET,
+    PRINCIPLE_SOURCE, TaskScope, TaskTools, WRITE_TOOLS, principles_context,
 };
 use lilia_plugin_ptc::{PtcError, PtcHookDecision, PtcPluginConfig, PtcToolHook};
 use lilia_plugin_terminal::{
@@ -55,9 +56,9 @@ use mutsuki_agent_contracts::{
     AgentSessionAppendRequest, AgentSessionCreateRequest, AgentSessionForkRequest,
     AgentSessionGetRequest, AgentToolDescriptor, AgentToolExecuteRequest, AgentToolExecuteResult,
     AgentToolListRequest, AgentToolResultMetadata, AgentWireError, ApprovalDenialPolicy,
-    CredentialRef, InteractionRequest, InteractionResolution, ModelCapability, ModelStreamEvent,
-    PermissionDecision, PermissionDecisionKind, PermissionRequest, ProviderInstanceDescriptor,
-    ToolSideEffect,
+    ContextInjectionPlacement, CredentialRef, InteractionRequest, InteractionResolution,
+    ModelCapability, ModelStreamEvent, PermissionDecision, PermissionDecisionKind,
+    PermissionRequest, ProviderInstanceDescriptor, ToolSideEffect,
 };
 use mutsuki_agent_ext_api::UNINJECTED_CONTEXT_COLLECT_PLUGIN_ID;
 use mutsuki_agent_sdk::result_event;
@@ -1668,17 +1669,23 @@ impl LiliaAgentEngine {
         let has_memory_context = config.memory_service.is_some() && config.product_store.is_some();
         let task_tools = config.product_service.clone().map(|service| {
             let store = config.product_store.clone();
+            let parents = config.subagent_parent_sessions.clone();
             TaskTools {
                 service,
-                // Not through the parent: a subagent has no task of its own.
                 scopes: Arc::new(move |session_id: &str| {
                     let Some(store) = &store else {
                         return Ok(None);
                     };
-                    let Some(id) = store.find_conversation_by_session(session_id)? else {
+                    let main_session = main_session_of(parents.as_ref(), session_id);
+                    let Some(id) = store.find_conversation_by_session(&main_session)? else {
                         return Ok(None);
                     };
-                    Ok(Some(TaskScope::from(&store.get_conversation(&id)?)))
+                    let mut scope = TaskScope::from(&store.get_conversation(&id)?);
+                    // A subagent only reads the principles of the project.
+                    if main_session != session_id {
+                        scope.task_id = None;
+                    }
+                    Ok(Some(scope))
                 }),
             }
         });
@@ -2041,7 +2048,8 @@ impl LiliaAgentEngine {
             session_workspace_overrides,
         )
         .with_active_session_skills(Arc::clone(&active_session_skills))
-        .with_mcp(Arc::clone(&mcp));
+        .with_mcp(Arc::clone(&mcp))
+        .with_task_tools(task_tools.clone());
         if let Some(parent_map) = config.subagent_parent_sessions.as_ref() {
             subagent_mgr = subagent_mgr.with_parent_sessions(Arc::clone(parent_map));
         }
@@ -2898,6 +2906,27 @@ impl LiliaAgentEngine {
         self.task_tools.as_ref()
     }
 
+    /// The design principles for a turn of the session, at the same place in every turn.
+    pub(crate) fn principle_injections(
+        &self,
+        session: &AgentSession,
+    ) -> Vec<AgentMessageContextInjection> {
+        let Some(tools) = &self.task_tools else {
+            return Vec::new();
+        };
+        let known = self.tools_for_profile(&session.profile_id);
+        let has_tool = |name: &str| known.iter().any(|tool| tool.name == name);
+        principles_context(tools, &session.session_id, has_tool)
+            .into_iter()
+            .map(|principle| AgentMessageContextInjection {
+                source_kind: PRINCIPLE_SOURCE.to_owned(),
+                text: principle.text,
+                source_id: principle.source_id,
+                placement: ContextInjectionPlacement::Prefix,
+            })
+            .collect()
+    }
+
     pub fn subagent_transcript(
         &self,
         subagent_id: &str,
@@ -3570,6 +3599,11 @@ impl LiliaAgentEngine {
             target.protocol_family = proto.to_owned();
         }
         self.prompt_resolver.system_injections_for_target(&target)
+    }
+
+    fn can_read_principles(&self, profile_id: &str) -> bool {
+        let tools = self.tools_for_profile(profile_id);
+        tools.iter().any(|tool| tool.name == PRINCIPLE_GET)
     }
 
     fn session_target_prefix_injections(
@@ -5487,7 +5521,11 @@ impl LiliaAgentEngine {
         let target_injections =
             self.session_target_prefix_injections(source_session_id, new_profile_id);
         let mut messages = rewrite_messages_session_id(&source.messages, &target_session_id);
-        rewrite_messages_context_injections(&mut messages, &target_injections);
+        rewrite_messages_context_injections(
+            &mut messages,
+            &target_injections,
+            self.can_read_principles(new_profile_id),
+        );
         let events = rewrite_events_session_id(&source.events, &target_session_id);
         let appended = self
             .bundle
@@ -5775,7 +5813,11 @@ impl LiliaAgentEngine {
                         self.session_target_prefix_injections(source_session_id, target_profile_id);
                     let mut messages =
                         rewrite_messages_session_id(&source.messages, target_session_id);
-                    rewrite_messages_context_injections(&mut messages, &target_injections);
+                    rewrite_messages_context_injections(
+                        &mut messages,
+                        &target_injections,
+                        self.can_read_principles(target_profile_id),
+                    );
                     let events = rewrite_events_session_id(&source.events, target_session_id);
                     self.bundle
                         .sessions
@@ -5856,7 +5898,11 @@ impl LiliaAgentEngine {
         if needs_profile_rebind {
             let target_injections =
                 self.session_target_prefix_injections(source_session_id, target_profile_id);
-            rewrite_messages_context_injections(&mut messages, &target_injections);
+            rewrite_messages_context_injections(
+                &mut messages,
+                &target_injections,
+                self.can_read_principles(target_profile_id),
+            );
         }
         let created = self
             .bundle
@@ -6000,24 +6046,26 @@ fn rewrite_events_session_id(
 fn rewrite_messages_context_injections(
     messages: &mut [AgentMessage],
     target_injections: &[AgentMessageContextInjection],
+    can_read_principles: bool,
 ) {
-    let encoded_injections = (!target_injections.is_empty())
-        .then(|| serde_json::to_value(target_injections).ok())
-        .flatten();
     for msg in messages {
         if let Some(meta) = msg.metadata.as_mut().and_then(|v| v.as_object_mut())
-            && meta.contains_key(AGENT_MESSAGE_CONTEXT_INJECTIONS_META)
+            && let Some(before) = meta.remove(AGENT_MESSAGE_CONTEXT_INJECTIONS_META)
         {
-            match &encoded_injections {
-                Some(encoded) => {
-                    meta.insert(
-                        AGENT_MESSAGE_CONTEXT_INJECTIONS_META.to_owned(),
-                        encoded.clone(),
-                    );
-                }
-                None => {
-                    meta.remove(AGENT_MESSAGE_CONTEXT_INJECTIONS_META);
-                }
+            // The principles belong to the project, not to the profile. A turn that waits for an
+            // approval goes on with those it began with, but without a list that names a tool it
+            // no longer has.
+            let mut kept: Vec<AgentMessageContextInjection> =
+                serde_json::from_value(before).unwrap_or_default();
+            kept.retain(|injection| {
+                injection.source_kind == PRINCIPLE_SOURCE
+                    && (can_read_principles || injection.source_id != OTHER_PRINCIPLES)
+            });
+            let injections: Vec<_> = target_injections.iter().chain(&kept).collect();
+            if !injections.is_empty()
+                && let Ok(encoded) = serde_json::to_value(injections)
+            {
+                meta.insert(AGENT_MESSAGE_CONTEXT_INJECTIONS_META.to_owned(), encoded);
             }
         }
     }
@@ -7068,6 +7116,9 @@ impl HarnessPtcHookBridge {
         self.recorder
             .checkpoint_store
             .record_command_end(&sid, &tid, &call, tool_name, output);
+        self.recorder
+            .checkpoint_store
+            .record_screenshot(&sid, &tid, (tool_name, input), output);
     }
 
     fn before_tool_call_scoped(
@@ -8265,16 +8316,18 @@ impl HookInterceptingToolRunner {
                             serde_json::from_value::<AgentToolExecuteResult>(output_val.clone())
                     {
                         if let Some((sid, tid)) = &hook_ctx.checkpoint_owner {
-                            self.recorder.checkpoint_store.record_command_end(
+                            let store = &self.recorder.checkpoint_store;
+                            let output = exec_res.output.as_ref();
+                            let output = output.filter(|_| exec_res.error.is_none());
+                            store.record_command_end(
                                 sid,
                                 tid,
                                 entry_completion.task_id.as_str(),
                                 &hook_ctx.tool_name,
-                                exec_res
-                                    .output
-                                    .as_ref()
-                                    .filter(|_| exec_res.error.is_none()),
+                                output,
                             );
+                            let call = (&*hook_ctx.tool_name, &hook_ctx.effective_input);
+                            store.record_screenshot(sid, tid, call, output);
                         }
                         if let Some(ref mut tool_err) = exec_res.error {
                             if let Some(ref engine) = hook_engine

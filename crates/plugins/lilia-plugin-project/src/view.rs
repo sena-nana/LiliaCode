@@ -1,7 +1,10 @@
 //! Tasks as the model reads them. Everything is bounded, and what was left out is said.
 
 use lilia_contracts::{ProductConversation, ProductMilestone, ProductTask};
-use lilia_product::{MilestoneProgress, ProductService, milestone_progress, readiness};
+use lilia_product::{
+    MilestoneProgress, NoteState, ProductService, milestone_progress, note_basis, note_state,
+    readiness,
+};
 use mutsuki_agent_contracts::{AgentError, AgentResult};
 use serde_json::{Map, Value, json};
 
@@ -11,7 +14,7 @@ use crate::input::{
     MilestonesInput,
 };
 use crate::scope::{milestone, milestones_in_scope, product_error, task_in_scope};
-use crate::text::line;
+use crate::text::{block, line};
 
 const DEFAULT_PAGE: usize = 20;
 const MAX_PAGE: usize = 50;
@@ -160,6 +163,19 @@ pub(crate) fn milestones(
             milestone.description.as_deref().unwrap_or_default(),
             input.description_offset,
         );
+        set("basis", json!(note_basis(milestone, &tasks)));
+        let notes = service
+            .milestone_notes(&scope.project_id)
+            .map_err(product_error)?;
+        if let Some(note) = notes.iter().find(|note| &note.milestone_id == id) {
+            set(
+                "last_note",
+                json!({
+                    "text": block(&note.text),
+                    "still_fits": note_state(note, milestone, &tasks) == NoteState::Current,
+                }),
+            );
+        }
         return Ok(json!({ "milestone": fields }));
     }
     let shown: Vec<_> = milestones
@@ -214,6 +230,13 @@ pub(crate) fn receipt(task: &ProductTask) -> Value {
         "completion_criteria": criteria,
         "criteria_total": task.completion_criteria.len(),
     })
+}
+
+/// As [`receipt`], for one of several tasks.
+pub(crate) fn named_receipt(task: &ProductTask) -> Value {
+    let mut shown = receipt(task);
+    shown["title"] = json!(cut(&line(&task.title), MAX_NAME));
+    shown
 }
 
 /// The task without what depends on other records. It must have passed [`crate::text::shown`].

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use lilia_contracts::{ConversationId, ProductTask, ProductTaskStatus};
+use lilia_harness::{OutputsOf, TaskOutputs};
 use lilia_product::{TaskChange, TaskPatch, accepts_tasks, allowed_statuses};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
@@ -20,18 +21,19 @@ use nana_ui::{ButtonKind, Icon};
 use super::dependencies::build_dependencies;
 use super::parts::{
     EditableText, TEXT_LINE_PX, TextKind, conflict_note, deleted_note, detail_frame, detail_top,
-    editable_text, field_row, hint, row, section_heading, select_chip, unsaved_note,
+    editable_text, field_row, hint, link_row, row, section_heading, select_chip, unsaved_note,
 };
 use super::picker::{ChoiceList, build_picker, picker_popover};
 use super::run_detail::glyph;
+use super::task_principles::build_task_principles;
 use super::task_team::{build_roles, build_runs, build_start};
 use super::{
     attention_of, conversations_of, flag_glyph, relative_time, send, status_glyph, status_icon,
 };
-use crate::messages::{ProjectPageMsg, ShellMsg};
+use crate::messages::{OutputsMsg, ProjectPageMsg, ShellMsg};
 use crate::panels::truncating_text;
 use crate::store::{
-    ConversationAttention, ConversationRow, MilestoneChoice, PRIORITIES,
+    ConversationAttention, ConversationRow, MilestoneChoice, OutputsStoreStoreFields, PRIORITIES,
     ProjectPageStoreStoreFields, TaskField, WorkbenchStore, WorkbenchStoreStoreFields,
     can_offer_completion, checked_criteria, edit_draft, milestone_choices, priority_label,
     runs_of_task, saved_text, shown_task, status_label,
@@ -41,6 +43,7 @@ use crate::view::DesktopDispatcher;
 
 const TAG_INPUT_WIDTH_PX: f32 = 112.0;
 const NOTE_ICON_PX: f32 = 16.0;
+const LINK_HEIGHT_PX: f32 = 32.0;
 const CHECK_PX: f32 = 15.0;
 /// The box of a small checkbox; the first line of the text beside it is centered on it.
 const CRITERION_HEIGHT_PX: f32 = 28.0;
@@ -114,11 +117,13 @@ pub(super) fn build_task(store: Store<WorkbenchStore>, id: &str) -> impl IntoVie
             ),
             build_notes(&shown),
             build_conversations(&shown),
+            build_outputs_link(&shown),
             build_fields(&shown),
             build_roles(&shown),
             build_description(&shown),
             build_dependencies(&shown),
             build_criteria(&shown),
+            build_task_principles(&shown),
         ),
     )
 }
@@ -182,13 +187,13 @@ fn build_top(shown: &Shown) -> impl IntoView + use<> {
             },
         )
     };
-    detail_top(widget(hint()).value(updated), menu, move || {
+    detail_top(widget(hint()).value(updated), menu, move |_| {
         page.selected().set(String::new())
     })
 }
 
 /// "刚刚" and "昨天" already say when; amounts of time need the "前".
-fn with_ago(time: String) -> String {
+pub(super) fn with_ago(time: String) -> String {
     if time.starts_with(|first: char| first.is_ascii_digit()) {
         format!("{time}前")
     } else {
@@ -407,6 +412,51 @@ fn build_conversations(shown: &Shown) -> impl IntoView + use<> {
             move |row| build_conversation(&shown, row),
         ),
     ))
+}
+
+fn build_outputs_link(shown: &Shown) -> impl IntoView + use<> {
+    let store = shown.store;
+    let (id, own) = (Arc::clone(&shown.id), Arc::clone(&shown.id));
+    let count = computed(move || {
+        store.outputs().answer().with(|answer| {
+            let answer = answer.as_ref()?;
+            let is_own = matches!(&answer.of, OutputsOf::Task(task) if task.as_str() == &*own);
+            answer
+                .found
+                .as_ref()
+                .filter(|_| is_own)
+                .map(TaskOutputs::count)
+        })
+    });
+    let has_worked = {
+        let id = Arc::clone(&id);
+        move || !conversations_of(store, &id).is_empty()
+    };
+    when(has_worked, move || {
+        let id = Arc::clone(&id);
+        let label = move || match count.get() {
+            None | Some(0) => String::from("产物"),
+            Some(count) => format!("产物 {count}"),
+        };
+        bind_target(
+            widget(link_row(String::from("产物"), LINK_HEIGHT_PX, 0.0))
+                .leading(glyph(
+                    tabler::PACKAGE,
+                    NOTE_ICON_PX,
+                    SemanticColorRole::Muted,
+                ))
+                .content(widget(Text::new("").nowrap(true)).value(label))
+                .trailing(glyph(
+                    tabler::CHEVRON_RIGHT,
+                    NOTE_ICON_PX,
+                    SemanticColorRole::Muted,
+                ))
+                .on_cx(move |_, _: &Activate, cx| {
+                    send(cx, OutputsMsg::OpenInTask(id.to_string()));
+                }),
+            target_ids::TASK_OUTPUTS,
+        )
+    })
 }
 
 fn build_conversation(shown: &Shown, row: ConversationRow) -> impl IntoView + use<> {

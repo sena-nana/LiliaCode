@@ -34,11 +34,11 @@ mod tests {
     use serde_json::Value;
 
     use crate::{
-        AgentSessionBinding, AgentSessionRef, ArtifactId, AssignmentId, BindingId, ConversationId,
-        MilestoneId, ProductArtifact, ProductAssignment, ProductConversation, ProductEntity,
-        ProductEntityKind, ProductMilestone, ProductRevision, ProductTask, ProductWorkflow,
-        Project, ProjectAsset, ProjectAssetId, ProjectAssetKind, ProjectId, TaskId, WorkflowId,
-        WorkflowRunId,
+        Actor, AgentSessionBinding, AgentSessionRef, ArtifactId, AssetContent, AssetUsage,
+        AssetVersion, AssignmentId, BindingId, ConversationId, DesignPrinciple, MilestoneId,
+        ProductArtifact, ProductAssignment, ProductConversation, ProductEntity, ProductEntityKind,
+        ProductMilestone, ProductRevision, ProductTask, ProductWorkflow, Project, ProjectAsset,
+        ProjectAssetId, ProjectId, TaskId, WorkflowId, WorkflowRunId,
     };
 
     use super::PRODUCT_CORE_FRONTEND_CONTRACT_JSON;
@@ -132,16 +132,20 @@ mod tests {
                 )
                 .unwrap(),
             ),
-            ProductEntity::ProjectAsset(
-                ProjectAsset::new(
-                    ProjectAssetId::new("asset-1").unwrap(),
-                    project_id,
-                    ProjectAssetKind::Architecture,
-                    "Architecture",
-                    "resource://architecture",
-                )
-                .unwrap(),
-            ),
+            ProductEntity::ProjectAsset(ProjectAsset {
+                id: ProjectAssetId::new("asset-1").unwrap(),
+                project_id,
+                usage: AssetUsage::Always,
+                sort_order: 0,
+                current: AssetVersion {
+                    number: 1,
+                    content: AssetContent::DesignPrinciple(DesignPrinciple::default()),
+                    author: Actor::User,
+                    created_at: 1,
+                    restored_from: None,
+                },
+                revision: ProductRevision::INITIAL,
+            }),
         ]
     }
 }

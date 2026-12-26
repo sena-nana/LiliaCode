@@ -63,7 +63,7 @@ impl Page {
         automations.shown_first_at().set(None);
     }
 
-    fn set_theme(&mut self, theme: ThemeAppearance) {
+    pub(super) fn set_theme(&mut self, theme: ThemeAppearance) {
         let cx = self.desk.document.context_mut();
         cx.set_theme_tokens(builtin_theme_arc(theme)).unwrap();
     }
@@ -2178,11 +2178,6 @@ fn a_new_automation_that_could_not_be_saved_is_still_called_so() {
 #[test]
 fn a_held_enter_does_not_save_what_was_just_merged() {
     let mut window = Conversation::open(Vec::new());
-    let send = |window: &mut Conversation, message: DesktopMessage| {
-        let host = &window.running.host;
-        host.context_for(WindowId::PRIMARY).dispatch(message);
-        window.running.turn_for(Duration::from_millis(100));
-    };
     let harness = window.running.host.program().state.inner.harness_arc();
     let project = harness.read().unwrap().list_projects().unwrap()[0]
         .id
@@ -2198,17 +2193,27 @@ fn a_held_enter_does_not_save_what_was_just_merged() {
     let page = window.running.store(WindowId::PRIMARY).project_page();
     let automations = page.automations();
     let project_id = project.as_str().to_owned();
-    send(&mut window, ProjectPageMsg::Open(project_id).into());
-    send(&mut window, AutomationMsg::Select(saved.id.clone()).into());
-    send(&mut window, AutomationMsg::Reload.into());
-    send(&mut window, AutomationMsg::Edit(saved.id.clone()).into());
+    let main = WindowId::PRIMARY;
+    let running = &mut window.running;
+    let is_read = |cents| {
+        let all = automations.all().get_untracked();
+        all.iter().any(|one| one.cost_limit_cents == Some(cents))
+    };
+    let id = saved.id.clone();
+    running.send(main, ProjectPageMsg::Open(project_id));
+    running.send(main, AutomationMsg::Select(id.clone()));
+    running.send(main, AutomationMsg::Reload);
+    running.turn_until("the automation is read", |_| is_read(100));
+    running.send(main, AutomationMsg::Edit(id.clone()));
     automations.draft().name().set("每日巡检".into());
-    save(Some(saved.id.clone()), 200);
-    send(&mut window, AutomationMsg::Reload.into());
+    save(Some(id), 200);
+    running.send(main, AutomationMsg::Reload);
+    running.turn_until("the change is read", |_| is_read(200));
+    running.turn_until("the button is there", |running| {
+        running.is_mounted(main, target_ids::AUTOMATION_SAVE)
+    });
     automations.shown_first_at().set(None);
-    let button = window
-        .running
-        .node(WindowId::PRIMARY, target_ids::AUTOMATION_SAVE);
+    let button = running.node(main, target_ids::AUTOMATION_SAVE);
     let host = &mut window.running.host;
     let focused = host.with_document_mut(WindowId::PRIMARY, |document| {
         let id = document.document();
@@ -2216,14 +2221,16 @@ fn a_held_enter_does_not_save_what_was_just_merged() {
     });
     focused.unwrap().unwrap().unwrap();
     window.press("Enter", false);
-    window.running.turn_for(Duration::from_millis(100));
-    assert_eq!(automations.draft().cost_limit().get_untracked(), "2.00");
+    window.running.turn_until("the change is merged", |_| {
+        automations.draft().cost_limit().get_untracked() == "2.00"
+    });
     automations.shown_first_at().set(None);
     for _ in 0..5 {
         window.press("Enter", true);
     }
     window.running.turn_for(Duration::from_millis(100));
     assert!(automations.editor_open().get_untracked());
+    assert!(automations.draft().saving().get_untracked().is_none());
     window.press("Enter", false);
     window.running.turn_until("it is saved", |running| {
         let automations = running

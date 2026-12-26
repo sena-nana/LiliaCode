@@ -5,7 +5,9 @@ pub mod automation_steps;
 pub mod automations;
 pub mod conversation;
 pub mod milestones;
+pub mod outputs;
 pub mod overlay;
+pub mod principles;
 pub mod project_overview;
 pub mod project_page;
 pub mod schedule;
@@ -30,7 +32,9 @@ pub use automation_steps::*;
 pub use automations::*;
 pub use conversation::*;
 pub use milestones::*;
+pub use outputs::*;
 pub use overlay::*;
+pub use principles::*;
 pub use project_overview::*;
 pub use project_page::*;
 pub use schedule::*;
@@ -146,6 +150,7 @@ pub struct WorkbenchStore {
     pub tools: ToolsStore,
     pub settings: SettingsStore,
     pub project_page: ProjectPageStore,
+    pub outputs: OutputsStore,
 }
 
 impl WorkbenchStore {
@@ -156,6 +161,7 @@ impl WorkbenchStore {
             tools: ToolsStore::initial(String::from("未检查 Git 仓库")),
             settings: SettingsStore::initial(mode),
             project_page: ProjectPageStore::default(),
+            outputs: OutputsStore::initial(),
         }
     }
 
@@ -220,6 +226,7 @@ impl WorkbenchStore {
             tools,
             settings,
             project_page: ProjectPageStore::default(),
+            outputs: OutputsStore::initial(),
         }
     }
 }

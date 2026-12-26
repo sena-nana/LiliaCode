@@ -17,7 +17,7 @@ use nana_ui::{ButtonKind, Icon};
 
 use super::date_field::moment_label;
 use super::parts::{
-    column, detail_frame, detail_top, hint, link_row, opened_field, row, with_footer,
+    column, detail_frame, detail_top, footer, hint, link_row, opened_field, row, with_footer,
 };
 use super::send;
 use crate::messages::{AutomationMsg, DesktopMessage, ProjectPageMsg};
@@ -33,7 +33,6 @@ use crate::target_ids::{self, bind_target};
 const STEP_ICON_PX: f32 = 16.0;
 const LINK_ICON_PX: f32 = 14.0;
 const LINK_HEIGHT_PX: f32 = 28.0;
-const FOOTER_INSET_PX: f32 = 18.0;
 const NOTE_LINES: u16 = 6;
 const LIMIT_WIDTH_PX: f32 = 96.0;
 const MICRO_USD_PER_CENT: f64 = 1e4;
@@ -124,7 +123,7 @@ pub(super) fn build_run(store: Store<WorkbenchStore>, id: &str) -> impl IntoView
         detail_top(
             widget(hint()).value(started),
             build_menu(store, run),
-            move || show_run(store, String::new()),
+            move |_| show_run(store, String::new()),
         ),
         (title, build_steps(store, run)),
     );
@@ -666,16 +665,8 @@ pub(super) fn build_footer(store: Store<WorkbenchStore>, run: Run) -> impl IntoV
         let Some((id, can_end, is_limiting)) = shown.clone() else {
             return ().into_any();
         };
-        let bar = |stack: Stack| {
-            stack
-                .width(LengthSpec::Fill)
-                .shrink(0.0)
-                .border(SemanticColorRole::BorderSoft, 0.0)
-                .padding_xy(FOOTER_INSET_PX, 10.0)
-                .with_layout(|layout| layout.border_sides.top_width = Some(HAIRLINE))
-        };
         if is_limiting {
-            return build_limit(store, run, id, bar(Stack::column(8.0))).into_any();
+            return build_limit(store, run, id, footer(Stack::column(8.0))).into_any();
         }
         let text = move || run.with(|run| run.as_ref().map(cost_text).unwrap_or_default());
         let end = can_end.then(|| {
@@ -690,7 +681,7 @@ pub(super) fn build_footer(store: Store<WorkbenchStore>, run: Run) -> impl IntoV
                 target_ids::AUTOMATION_STOP,
             )
         });
-        widget(bar(Stack::row(8.0).align(AlignSpec::Center)))
+        widget(footer(Stack::row(8.0).align(AlignSpec::Center)))
             .children((widget(hint()).value(text), widget(Stack::spacer()), end))
             .into_any()
     })

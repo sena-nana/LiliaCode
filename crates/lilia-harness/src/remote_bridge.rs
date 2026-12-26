@@ -1227,6 +1227,7 @@ impl HarnessRemoteCommandHandler {
         // Only context shown to the model has a provenance.
         view.groups.retain(|group| group.provenance.is_none());
         view.recalled_memories_by_turn.clear();
+        view.principles_by_turn.clear();
 
         Ok(json!({
             "type": "harness.trajectory.read",

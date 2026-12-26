@@ -69,7 +69,7 @@ pub(super) fn build_automation(store: Store<WorkbenchStore>, id: &str) -> impl I
     };
     let detail = detail_frame(
         "自动化详情",
-        detail_top(build_run_now(shown, id), build_menu(shown, id), move || {
+        detail_top(build_run_now(shown, id), build_menu(shown, id), move |_| {
             show_automation(store, String::new())
         }),
         (

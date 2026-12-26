@@ -11,7 +11,7 @@ use lilia_contracts::{
 
 use crate::{DbError, HomeWriter, open_owned_for_reading};
 
-pub const PRODUCT_SCHEMA_VERSION: i64 = 12;
+pub const PRODUCT_SCHEMA_VERSION: i64 = 13;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -461,6 +461,44 @@ UPDATE workflow_event_cursor
 SET sequence = MAX(sequence, (SELECT COALESCE(MAX(sequence), 0) FROM product_events));
 "#;
 
+/// The rows of the kind `project_asset` in `product_entities` stay and are no longer read: only a
+/// reference was kept there, and no program was found that wrote any.
+const MIGRATION_V13: &str = r#"
+CREATE TABLE project_assets (
+  id TEXT PRIMARY KEY NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  usage TEXT NOT NULL,
+  sort_order INTEGER NOT NULL,
+  revision INTEGER NOT NULL
+);
+CREATE INDEX project_assets_of_project ON project_assets(project_id, sort_order);
+CREATE TABLE project_asset_versions (
+  asset_id TEXT NOT NULL REFERENCES project_assets(id) ON DELETE CASCADE,
+  number INTEGER NOT NULL,
+  content_json TEXT NOT NULL,
+  author_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  restored_from INTEGER,
+  PRIMARY KEY (asset_id, number)
+);
+ALTER TABLE tasks ADD COLUMN principle_ids_json TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE milestone_notes (
+  milestone_id TEXT PRIMARY KEY NOT NULL,
+  text TEXT NOT NULL,
+  milestone_state TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE milestone_note_tasks (
+  milestone_id TEXT NOT NULL REFERENCES milestone_notes(milestone_id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  task_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  state TEXT NOT NULL,
+  PRIMARY KEY (milestone_id, position)
+);
+"#;
+
 /// Fails when the product database of the home `writer` owns was written by a newer LiliaCode,
 /// without changing what it contains. A missing file is supported.
 pub fn ensure_product_schema_supported(writer: &HomeWriter) -> Result<(), DbError> {
@@ -554,6 +592,10 @@ fn upgrade_in_transaction(
         if current < 12 {
             transaction.execute_batch(MIGRATION_V12)?;
             record_version(&transaction, 12)?;
+        }
+        if current < 13 {
+            transaction.execute_batch(MIGRATION_V13)?;
+            record_version(&transaction, 13)?;
         }
         Ok(transaction)
     };
@@ -1770,6 +1812,84 @@ mod tests {
         store.transact(|tx| tx.insert_trigger(&trigger)).unwrap();
         assert_eq!(store.list_open_triggers().unwrap(), [trigger]);
         assert!(backups(&paths)[0].to_string_lossy().contains(".v11-"));
+    }
+
+    #[test]
+    fn a_home_of_version_12_keeps_its_tasks_and_its_old_assets_untouched() {
+        let (_home, paths) = home();
+        let conn = create(&paths, 7, "");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        separate_conversations_from_tasks(&conn).unwrap();
+        record_version(&conn, 8).unwrap();
+        complete_automation_log(&conn).unwrap();
+        for (version, sql) in [
+            (9, MIGRATION_V9),
+            (10, MIGRATION_V10),
+            (11, MIGRATION_V11),
+            (12, MIGRATION_V12),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            record_version(&conn, version).unwrap();
+        }
+        // As that version wrote them. No program is known to have written the assets.
+        conn.execute_batch(
+            r#"INSERT INTO projects(id, name, asset_ids_json) VALUES ('p1', 'Demo', '["old"]');
+               INSERT INTO tasks(id, project_id, title, status, tags_json, revision, ready_notice)
+               VALUES ('t1', 'p1', 'Kept', 'in_progress', '["ui"]', 4, 1);
+               INSERT INTO product_entities(kind, id, payload_json, revision) VALUES
+                 ('project_asset', 'old',
+                  '{"kind":"project_asset","value":{"id":"old","projectId":"p1",
+                    "kind":"architecture","title":"Old","contentRef":"docs/old.md","version":1,
+                    "proposalStatus":"applied","rollbackOf":null,"revision":2}}', 2),
+                 ('project_asset', 'broken', 'not json', 1);
+               INSERT INTO product_events(command_id, entity, entity_id, action, occurred_at)
+               VALUES ('c', 'task', 't1', 'created', 1);"#,
+        )
+        .unwrap();
+        let old_assets = |path: &Path| {
+            let rows = contents(path).into_iter();
+            rows.filter(|row| row.starts_with("product_entities: ["))
+                .collect::<Vec<_>>()
+        };
+        let before = old_assets(&paths.product_db());
+        assert_eq!(before.len(), 2);
+        drop(conn);
+
+        let store = open(&paths).unwrap();
+
+        let task = store
+            .get_task(&lilia_contracts::TaskId::new("t1").unwrap())
+            .unwrap();
+        assert_eq!((task.title.as_str(), task.revision.get()), ("Kept", 4));
+        assert_eq!(
+            (task.tags.as_slice(), task.ready_notice),
+            (&["ui".into()][..], true)
+        );
+        assert!(task.principle_ids.is_empty());
+        assert_eq!(
+            store
+                .list_milestone_notes(&ProjectId::new("p1").unwrap())
+                .unwrap(),
+            []
+        );
+        // Projects are written without the list of assets they once had.
+        let project = store.get_project(&ProjectId::new("p1").unwrap()).unwrap();
+        store.upsert_project(&project).unwrap();
+        assert!(
+            store
+                .list_entities(ProductEntityKind::ProjectAsset)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.last_event_sequence().unwrap().get(), 1);
+        drop(store);
+        assert_eq!(old_assets(&paths.product_db()), before);
+
+        let upgraded = contents(&paths.product_db());
+        drop(open(&paths).unwrap());
+        assert_eq!(contents(&paths.product_db()), upgraded);
+        assert_eq!(backups(&paths).len(), 1);
+        assert!(backups(&paths)[0].to_string_lossy().contains(".v12-"));
     }
 
     #[test]

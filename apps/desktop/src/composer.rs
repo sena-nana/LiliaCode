@@ -510,14 +510,18 @@ pub fn match_workspace_mentions(
 }
 
 pub fn apply_mention_selection(draft: &str, rel_path: &str) -> String {
+    match active_mention_query(draft) {
+        Some(mention) => {
+            let token = format_mention_token(rel_path);
+            format!("{}{token} ", &draft[..mention.start_byte])
+        }
+        None => append_mention(draft, rel_path),
+    }
+}
+
+pub fn append_mention(draft: &str, rel_path: &str) -> String {
     let token = format_mention_token(rel_path);
-    if let Some(mention) = active_mention_query(draft) {
-        let mut out = String::with_capacity(mention.start_byte + token.len() + 1);
-        out.push_str(&draft[..mention.start_byte]);
-        out.push_str(&token);
-        out.push(' ');
-        out
-    } else if draft.trim().is_empty() {
+    if draft.trim().is_empty() {
         format!("{token} ")
     } else if draft.ends_with(char::is_whitespace) {
         format!("{draft}{token} ")
