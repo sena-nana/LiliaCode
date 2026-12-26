@@ -37,6 +37,7 @@ fn sample_store(sidebar_visible: bool, sidebar_width_px: u32, tab: WorkbenchTab)
         updated_at_ms: 1_700_000_000_000,
         labels: Vec::new(),
         forked_from: None,
+        of_workflow_run: false,
     }];
     store.shell.active_project_id = String::from("proj-1");
     store.shell.active_conversation_id = String::from("task-1");

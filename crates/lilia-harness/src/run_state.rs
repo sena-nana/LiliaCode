@@ -76,7 +76,7 @@ type Settled = Arc<dyn Fn(&ConversationId) + Send + Sync>;
 pub struct ConversationRunStates {
     entries: Mutex<HashMap<ConversationId, Entry>>,
     listener: Mutex<Option<Listener>>,
-    settled: Mutex<Option<Settled>>,
+    settled: Mutex<Vec<Settled>>,
 }
 
 impl std::fmt::Debug for ConversationRunStates {
@@ -109,8 +109,8 @@ impl ConversationRunStates {
     }
 
     /// Called like the listener when a conversation neither runs nor waits for the user any more.
-    pub(crate) fn set_settled(&self, settled: Settled) {
-        *lock(&self.settled) = Some(settled);
+    pub(crate) fn on_settled(&self, settled: Settled) {
+        lock(&self.settled).push(settled);
     }
 
     /// Whether the conversation runs or waits for the user.
@@ -235,7 +235,7 @@ impl ConversationRunStates {
 
     fn report_settled(&self, conversation_id: &ConversationId) {
         let settled = lock(&self.settled).clone();
-        if let Some(settled) = settled {
+        for settled in settled {
             settled(conversation_id);
         }
     }

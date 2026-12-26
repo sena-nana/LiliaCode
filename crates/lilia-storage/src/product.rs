@@ -20,7 +20,7 @@ use lilia_contracts::{
     default_workspace_project_id, is_default_workspace_project_id,
 };
 
-use crate::{Db, DbError, HomeWriter, LiliaDataPaths, open_owned_for_reading};
+use crate::{Db, DbError, HomeWriter, LiliaDataPaths, ProductTx, open_owned_for_reading};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -288,6 +288,8 @@ impl SqliteProductStore {
                     .map_err(db_err)?;
             }
             move_milestones_on(&transaction, project_id, &default_project.id)?;
+            let tx = ProductTx { conn: &transaction };
+            tx.move_workflows(project_id, &default_project.id)?;
             transaction
                 .execute(
                     "DELETE FROM projects WHERE id = ?1",
@@ -1123,6 +1125,7 @@ mod tests {
                 base_commit: "abc".into(),
             }),
             interrupted_at: Some(42),
+            workflow_run_id: Some(lilia_contracts::WorkflowRunId::new("run-1").unwrap()),
             legacy_source: Some("codex".into()),
             created_at: 1,
             updated_at: 2,

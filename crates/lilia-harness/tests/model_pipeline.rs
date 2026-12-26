@@ -2,6 +2,7 @@ mod support;
 
 use std::path::Path;
 
+use lilia_contracts::WorkflowRunId;
 use lilia_harness::{
     AgentRunStatus, ContextCompactionOptions, HookRule, HookScope, LiliaHarnessOptions,
     LiliaHarnessRuntime, LiliaMode, LiliaProviderConfig, PermissionDecision,
@@ -722,8 +723,10 @@ fn automation_cost_limit_applies_to_each_run_separately() {
 
     for run in 1..=2 {
         let record = runtime.run_automation_now(&automation.id).expect("run");
-        assert_eq!(record.status, ProductWorkflowRunStatus::Failed);
+        assert_eq!(record.status, ProductWorkflowRunStatus::Waiting);
         // Every request costs $3, so the second one crosses the $5 limit.
         assert_eq!(adapter.requests().len(), run * 2);
+        let run = WorkflowRunId::new(record.run_id).expect("run id");
+        runtime.turn_executor().cancel_run(&run).expect("end");
     }
 }

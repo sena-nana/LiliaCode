@@ -15,8 +15,8 @@ use nana_ui::theme::ThemeAppearance;
 use nana_ui_platform::WindowId;
 
 use crate::store::{
-    AwaitedMessage, ChangeView, MessageHits, MilestoneField, OverviewAnswer, ReviewComment,
-    SettingsSection, TaskField, UsageAnswer, WorkbenchTab,
+    AwaitedMessage, ChangeView, ConversationRow, MessageHits, MilestoneField, OverviewAnswer,
+    ReviewComment, SettingsSection, TaskAgents, TaskField, UsageAnswer, WorkbenchTab,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +55,11 @@ pub enum PendingConfirmAction {
     },
     DeleteGlobalSkill(String),
     DeleteMemory(String),
-    DeleteAutomation(String),
+    DeleteAutomation {
+        id: String,
+        is_running: bool,
+    },
+    EndRun(String),
     DeleteCustomProfile(String),
     DeletePermissionRule(String),
     UninstallPlugin(String),
@@ -218,8 +222,6 @@ pub struct ConversationSelectionPayload {
 #[derive(Debug)]
 pub struct M10SettingsPayload {
     pub memories: Vec<crate::store::MemoryItemRow>,
-    pub automations: Vec<crate::store::AutomationItemRow>,
-    pub automation_runs: Vec<crate::store::AutomationRunRow>,
     pub migration_runs: Vec<crate::store::MigrationRunRow>,
     pub custom_profiles: Vec<crate::store::CustomProfileRow>,
 }
@@ -1351,7 +1353,6 @@ pub enum SettingsMsg {
     OpenEditor(crate::store::SettingsEditor),
     CloseEditor,
     SetCapabilitiesSubtab(&'static str),
-    SetMemoryAutoSubtab(&'static str),
     SetAdvancedSubtab(&'static str),
     ToggleProviderAdvanced,
     ApplyProviderPreset(String),
@@ -1423,23 +1424,6 @@ pub enum SettingsMsg {
     SaveMemory,
     EditMemory(String),
     CancelEditMemory,
-    SaveAutomation,
-    EditAutomation(String),
-    CancelEditAutomation,
-    ToggleAutomation {
-        id: String,
-        enabled: bool,
-    },
-    RunAutomationNow(String),
-    ManualAutomationRunCompleted {
-        id: String,
-        name: String,
-        result: Result<lilia_harness::AutomationRunRecord, String>,
-    },
-    AutomationTickCompleted {
-        runs: Vec<lilia_harness::AutomationRunRecord>,
-        error: Option<String>,
-    },
     SetDraftProfileBaseMode(&'static str),
     SaveCustomProfile,
     EditCustomProfile(String),
@@ -1484,8 +1468,6 @@ pub enum SettingsMsg {
         payload: Box<M10SettingsPayload>,
         toast: Option<(&'static str, String)>,
         clear_memory_draft: bool,
-        clear_automation_draft: bool,
-        refresh_scheduler: bool,
         error: Option<String>,
     },
     RemoteSynced {
@@ -1519,11 +1501,6 @@ pub enum SettingsMsg {
     DeletePlugin(String),
     SetMemoryFilterScope(&'static str),
     SetMemorySearchQuery(String),
-    SetDraftAutomationScheduleKind(&'static str),
-    ClearDraftAutomationTimezone,
-    SetDraftAutomationPermissionMode(&'static str),
-    SetDraftAutomationProject(String),
-    OpenAutomationRunConversation(String),
     // Wave 2 desktop-settings additions
     EditPermissionRule(String),
     CancelEditPermissionRule,
@@ -1594,6 +1571,7 @@ pub enum SettingsMsg {
     ToggleCommandIsolation(bool),
     ToggleCommandIsolationNetwork(bool),
     SaveCommandIsolationPaths,
+    SaveFlowCostLimit,
     ImportClaudeSettingsHooks,
     SaveRemotePcName,
     SaveRemotePort,
@@ -1644,6 +1622,7 @@ pub enum ProjectPageMsg {
         milestone: MilestoneId,
     },
     Milestone(MilestoneMsg),
+    Automation(AutomationMsg),
     /// The detail of the task came into view.
     Opened(String),
     /// Shows the task in its project.
@@ -1651,6 +1630,8 @@ pub enum ProjectPageMsg {
     /// Shows the tasks of the project from this status on.
     OpenStatus(ProductTaskStatus),
     RefreshOverview,
+    /// Runs of workflows went on, or what starts them was changed.
+    RunsChanged,
     OpenRun(String),
     OverviewRead(Box<OverviewAnswer>),
     SetUsageRange(UsageRange),
@@ -1686,7 +1667,16 @@ pub enum ProjectPageMsg {
     },
     /// Asks first while the task waits for others.
     StartConversation(String),
-    StartConversationAnyway(String),
+    /// Starts 实现、审查、测试 for a task.
+    StartFlow(String),
+    /// Starts what the user wanted although the task waits for others.
+    StartAnyway(String),
+    FlowStarted {
+        task_id: String,
+        /// `None` if it was not started, which was already said.
+        run_id: Option<String>,
+    },
+    AgentsRead(Box<TaskAgents>),
     ConversationStarted {
         project_id: String,
         conversation_id: String,
@@ -1699,6 +1689,109 @@ pub enum ProjectPageMsg {
         task_id: String,
     },
     Refused(String),
+}
+
+#[derive(Debug)]
+pub enum AutomationMsg {
+    Reload,
+    /// `None` if they could not be read.
+    Loaded(Option<AutomationsLoaded>),
+    /// Shows the automations, with this one open.
+    Select(String),
+    OpenNew,
+    Edit(String),
+    /// Keeps what was typed for the next time.
+    HideEditor,
+    /// The user changed what the automation in the editor does, or for which project.
+    StepsChanged,
+    CancelEditor,
+    Save,
+    /// `saved` is `None` if saving failed, which was already said.
+    Saved {
+        /// That of the draft that was sent.
+        number: u64,
+        saved: Option<Box<lilia_harness::AutomationSpec>>,
+    },
+    SetEnabled {
+        id: String,
+        enabled: bool,
+    },
+    Delete(String),
+    /// Automations were changed, by whichever window.
+    Changed,
+    Run(String),
+    RunFinished {
+        id: String,
+        name: String,
+        /// `None` if the user deleted the automation meanwhile.
+        result: Result<Option<Box<lilia_harness::AutomationRunRecord>>, String>,
+    },
+    /// Shows a run in the tab.
+    ShowRun(String),
+    /// Ends a run. Asks first if it has more steps to do.
+    Stop(String),
+    /// What the user decided about the attempt they saw.
+    Decide {
+        run: String,
+        step: String,
+        attempt: u32,
+        decision: lilia_product::workflow::RunDecision,
+    },
+    /// Stores the limit the user entered. `resume` is the attempt that waits because of it.
+    SetLimit {
+        run: String,
+        resume: Option<(String, u32)>,
+    },
+    RunChanged {
+        run: String,
+        change: RunChange,
+    },
+    /// A run ended or waits.
+    RunPaused(String),
+    /// Says how runs ended, or that they wait.
+    Tell(RunNotice),
+    /// The user knows how a run ended.
+    RunSeen,
+    OpenConversation(String),
+    TickCompleted {
+        runs: Vec<lilia_harness::AutomationRunRecord>,
+        error: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct RunNotice {
+    pub title: &'static str,
+    pub body: String,
+    pub needs_user: bool,
+}
+
+/// What became of something the user decided about a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunChange {
+    /// That was already said.
+    Refused,
+    /// The run may cost something else. Nothing was decided about its step.
+    LimitSet,
+    /// The run is over.
+    Ended,
+    /// Somebody has to do the work of the run now.
+    GoesOn,
+}
+
+#[derive(Debug, Default)]
+pub struct AutomationsLoaded {
+    pub automations: Vec<lilia_harness::AutomationSpec>,
+    pub default_permission: lilia_harness::LiliaPermissionMode,
+    /// The agents that cannot work, by name.
+    pub agent_problems: std::collections::BTreeMap<String, lilia_harness::AgentProblem>,
+    /// The most recent first.
+    pub runs: Vec<lilia_harness::RunView>,
+    /// The project whose open runs these are.
+    pub project: String,
+    pub active: Vec<String>,
+    /// The conversations of the runs. Those of new runs are not in the sidebar yet.
+    pub conversations: Vec<ConversationRow>,
 }
 
 #[derive(Debug)]
@@ -1853,14 +1946,11 @@ impl DesktopMessage {
     /// changes more than that window.
     pub(crate) fn after_its_window(mut self) -> Option<Self> {
         if let Self::Settings(SettingsMsg::M10OperationCompleted {
-            clear_memory_draft,
-            clear_automation_draft,
-            ..
+            clear_memory_draft, ..
         }) = &mut self
         {
             // The drafts of the other window are not what was saved.
             *clear_memory_draft = false;
-            *clear_automation_draft = false;
         }
         matches!(
             self,
@@ -1880,10 +1970,13 @@ impl DesktopMessage {
                     }
             ) | Self::Workplace(WorkplaceMsg::PlaceSettled(_))
                 | Self::Settings(
-                    SettingsMsg::AutomationTickCompleted { .. }
-                        | SettingsMsg::M10OperationCompleted { .. }
-                        | SettingsMsg::RemoteSynced { .. }
+                    SettingsMsg::M10OperationCompleted { .. } | SettingsMsg::RemoteSynced { .. }
                 )
+                | Self::ProjectPage(ProjectPageMsg::Automation(
+                    AutomationMsg::Changed
+                        | AutomationMsg::Tell(_)
+                        | AutomationMsg::TickCompleted { .. }
+                ))
                 | Self::TerminalBrowser(
                     TerminalBrowserMsg::BrowserScreencastFrameDecoded { .. }
                         | TerminalBrowserMsg::BrowserSnapshotDecoded { .. }
@@ -1916,6 +2009,12 @@ impl From<WorkplaceMsg> for DesktopMessage {
 impl From<ProjectPageMsg> for DesktopMessage {
     fn from(msg: ProjectPageMsg) -> Self {
         Self::ProjectPage(msg)
+    }
+}
+
+impl From<AutomationMsg> for DesktopMessage {
+    fn from(msg: AutomationMsg) -> Self {
+        ProjectPageMsg::Automation(msg).into()
     }
 }
 

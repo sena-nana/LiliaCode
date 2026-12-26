@@ -86,7 +86,8 @@ fn collect_subagent_approvals(
 /// The turn that watches the processes of a conversation, by what says that it has ended.
 pub(in crate::app) type ProcessWatches = std::sync::Mutex<HashMap<ConversationId, Arc<AtomicBool>>>;
 
-/// Reports what a session's agent is doing until its turn and all its processes have ended.
+/// Reports what a session's agent is doing until its turn, its processes and its subagents have
+/// ended.
 pub(in crate::app) fn watch_session_activity(
     harness: &Arc<RwLock<LiliaHarnessRuntime>>,
     queue: &SubagentApprovalQueue,
@@ -95,7 +96,7 @@ pub(in crate::app) fn watch_session_activity(
     conversation_id: &ConversationId,
     turn_ended: &Arc<AtomicBool>,
 ) {
-    // Only the process watch outlives the turn. The one of a later turn takes over from it.
+    // What outlives the turn is watched until a later turn does so.
     let watch = || {
         watches
             .lock()
@@ -109,7 +110,8 @@ pub(in crate::app) fn watch_session_activity(
     };
     let harness = Arc::downgrade(harness);
     let mut last_activity = None;
-    let mut last_approvals = Vec::new();
+    // What another watch showed may be over.
+    let mut last_approvals = None;
     loop {
         let ended = turn_ended.load(Ordering::Acquire);
         let Some(shared) = harness.upgrade() else {
@@ -119,13 +121,14 @@ pub(in crate::app) fn watch_session_activity(
             (
                 collect_session_activity(&guard, conversation_id),
                 collect_subagent_approvals(&guard, queue),
+                guard.has_working_subagent(conversation_id),
             )
         });
         drop(shared);
-        if let Some((activity, approvals)) = snapshot {
-            let running = activity.processes.iter().any(|row| row.running);
-            if last_approvals != approvals {
-                last_approvals.clone_from(&approvals);
+        if let Some((activity, approvals, has_subagent)) = snapshot {
+            let running = has_subagent || activity.processes.iter().any(|row| row.running);
+            if last_approvals.as_ref() != Some(&approvals) {
+                last_approvals = Some(approvals.clone());
                 context.dispatch(ConversationMsg::SubagentApprovalsSynced(approvals).into());
             }
             if last_activity.as_ref() != Some(&activity) {

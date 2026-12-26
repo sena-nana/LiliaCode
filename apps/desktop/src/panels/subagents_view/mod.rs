@@ -662,6 +662,11 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 pub(super) fn subagent_display_label(store: Store<WorkbenchStore>, subagent_id: &str) -> String {
+    let labels = store.tools().subagents().subagent_labels();
+    let label_of = |role: String| {
+        let label = labels.with(|labels| labels.get(&role.to_ascii_lowercase()).cloned());
+        label.unwrap_or(role)
+    };
     if let Some(role) = store
         .tools()
         .subagents()
@@ -669,13 +674,14 @@ pub(super) fn subagent_display_label(store: Store<WorkbenchStore>, subagent_id: 
         .with(|roles| roles.get(subagent_id).cloned())
         && !role.trim().is_empty()
     {
-        return role;
+        return label_of(role);
     }
     let found = store.tools().subagents().subagents().with(|rows| {
         rows.iter()
             .position(|r| r.subagent_id == subagent_id)
             .map(|i| {
                 extract_subagent_role_from_summary(&rows[i].summary)
+                    .map(label_of)
                     .unwrap_or_else(|| format!("子代理 #{}", i + 1))
             })
     });

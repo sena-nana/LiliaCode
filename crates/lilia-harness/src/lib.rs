@@ -22,6 +22,7 @@ mod editor_context;
 pub mod engine;
 pub mod eval;
 mod extension_sources;
+mod flow_settings;
 mod fork_source;
 mod gemini;
 mod home_editor;
@@ -59,6 +60,7 @@ mod undos;
 mod unsaved_files;
 pub mod usage_stats;
 mod waiting_approval;
+mod workflow_runs;
 
 pub use ask_user::{
     ASK_USER_TOOL_NAME, AskUserAnswer, AskUserForm, AskUserOption, AskUserQuestion,
@@ -72,10 +74,10 @@ pub use attachments::{
     format_prompt_with_attachments, prepare_clipboard_image_attachment, prepare_file_attachment,
     read_header_magic_bytes,
 };
+pub use automation_agent::AgentProblem;
 pub use automation_service::{
-    AutomationAgent, AutomationExecutionOutcome, AutomationRunRecord, AutomationRunStatus,
-    AutomationService, AutomationSpec, CronSchedule, SaveAutomationInput, next_cron_run_after_ms,
-    validate_cron_expr,
+    AutomationRunRecord, AutomationRunStatus, AutomationService, AutomationSpec, CronSchedule,
+    SaveAutomationInput, StepAgent, StepWork, next_cron_run_after_ms, validate_cron_expr,
 };
 pub use checkpoint::{
     CHECKPOINTS_DIR_NAME, CallOwner, CheckpointFileAction, CheckpointFilePreview,
@@ -249,7 +251,8 @@ pub use pricing::{
     estimate_usage_cost_usd, lookup_model_spec, resolve_model_limits,
 };
 pub use profile_store::{
-    NamedCustomProfile, custom_profile_path, delete_custom_profile, list_custom_profiles,
+    DEFAULT_AGENT_LABEL, MAX_DISPLAY_NAME_LEN, NamedCustomProfile, agent_labels,
+    custom_profile_path, delete_custom_profile, list_custom_profiles,
     load_all_profile_specs, load_custom_profile, load_profile_spec, profile_override_path,
     profiles_dir, save_custom_profile, save_profile_spec, validate_custom_profile_name,
 };
@@ -310,6 +313,9 @@ pub use usage_stats::{
 };
 pub use waiting_approval::{
     ApprovalAnswer, CriteriaOnly, PendingApproval, TaskApproval, describe_tool_input, shown_digest,
+};
+pub use workflow_runs::{
+    AttemptView, AutomationView, ProjectAutomations, RunView, StepKind, StepView,
 };
 
 #[cfg(test)]

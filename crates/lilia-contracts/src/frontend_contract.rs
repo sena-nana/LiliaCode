@@ -38,6 +38,7 @@ mod tests {
         MilestoneId, ProductArtifact, ProductAssignment, ProductConversation, ProductEntity,
         ProductEntityKind, ProductMilestone, ProductRevision, ProductTask, ProductWorkflow,
         Project, ProjectAsset, ProjectAssetId, ProjectAssetKind, ProjectId, TaskId, WorkflowId,
+        WorkflowRunId,
     };
 
     use super::PRODUCT_CORE_FRONTEND_CONTRACT_JSON;
@@ -89,6 +90,7 @@ mod tests {
             ProductConversation::new(conversation_id.clone(), project_id.clone(), "Conversation")
                 .unwrap();
         conversation.interrupted_at = Some(1);
+        conversation.workflow_run_id = Some(WorkflowRunId::new("run-1").unwrap());
         vec![
             ProductEntity::Project(Project::new(project_id.clone(), "Project").unwrap()),
             ProductEntity::Task(

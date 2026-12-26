@@ -4,11 +4,13 @@ use std::sync::Arc;
 
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
-use nana_ui::runtime::view::{IntoProp, IntoView, Signal, button, node_ref, on_mount, widget};
+use nana_ui::runtime::view::{
+    IntoProp, IntoView, NodeRef, Signal, button, dynamic, node_ref, on_mount, signal, widget,
+};
 use nana_ui::runtime::{
-    Activate, AlignSpec, Entity, FocusWithinChanged, IconButton, IconGlyph, LengthSpec,
-    LineHeightSpec, ScrollAxes, ScrollView, SemanticColorRole, Stack, Text, TextArea, TextChanged,
-    TextSubmitted,
+    Activate, AlignSpec, AppContext, Entity, FocusWithinChanged, IconButton, IconGlyph, LengthSpec,
+    LineHeightSpec, ListItem, ListItemRole, ScrollAxes, ScrollView, SemanticColorRole, SizeChanged,
+    StableNodeId, Stack, Text, TextArea, TextChanged, TextSubmitted,
 };
 use nana_ui::theme::{RadiusTier, TextWeight, ThemeToken, TypeRole};
 
@@ -27,6 +29,7 @@ pub(super) const CHIP_HEIGHT_PX: f32 = 28.0;
 const CHEVRON_PX: f32 = 12.0;
 const DONE_OPACITY: f32 = 0.6;
 pub(super) const TEXT_LINE_PX: f32 = 21.0;
+const REVEAL_MARGIN_PX: f32 = 8.0;
 const NOTE_ICON_PX: f32 = 16.0;
 
 pub(super) fn column(gap: f32) -> Stack {
@@ -88,6 +91,38 @@ pub(super) fn detail_frame(
             .children(sections),
         ),
     ))
+}
+
+/// `footer` stays in view below the detail.
+pub(super) fn with_footer(detail: impl IntoView, footer: impl IntoView) -> impl IntoView {
+    let part = |height| {
+        Stack::column(0.0).with_layout(move |layout| {
+            layout.width = Some(LengthSpec::Fill);
+            layout.height = Some(height);
+            layout.min_width = Some(LengthSpec::Px(0.0));
+            layout.min_height = Some(LengthSpec::Px(0.0));
+        })
+    };
+    widget(part(LengthSpec::Fill)).children((
+        widget(part(LengthSpec::Px(0.0)).grow(1.0).shrink(1.0)).children(detail),
+        footer,
+    ))
+}
+
+/// A line that opens something, high enough to press.
+pub(super) fn link_row(label: String, height: f32, inset: f32) -> ListItem {
+    let mut item = ListItem::new(label).role(ListItemRole::Button);
+    item.auto_height = false;
+    item.style.control_padding_x = None;
+    item.style = item.style.clone().radius(RadiusTier::Md);
+    let layout = item.style.layout_mut();
+    layout.width = Some(LengthSpec::Fill);
+    layout.min_width = Some(LengthSpec::Px(0.0));
+    layout.height = Some(LengthSpec::Px(height));
+    layout.min_height = Some(LengthSpec::Px(height));
+    layout.padding_left = Some(LengthSpec::Px(inset));
+    layout.padding_right = Some(LengthSpec::Px(inset));
+    item
 }
 
 pub(super) fn detail_top(
@@ -222,6 +257,56 @@ fn note_box(title: &'static str, text: String, actions: impl IntoView) -> impl I
         )
         .children(actions),
     ))
+}
+
+/// A `field` that opened with what belongs to it in `container`. It gets the focus, and all of it
+/// comes into view.
+pub(super) fn opened_field(
+    container: Stack,
+    field: NodeRef,
+    content: impl IntoView,
+) -> impl IntoView {
+    let whole = node_ref();
+    // Before that there is no place to scroll to.
+    let placed = signal(false);
+    let show = dynamic(
+        move || placed.get(),
+        move |placed| {
+            if *placed {
+                on_mount(move |cx| show_whole(cx, field, whole));
+            }
+        },
+    );
+    widget(container)
+        .node_ref(whole)
+        .on(move |_: &SizeChanged| {
+            if !placed.get_untracked() {
+                placed.set(true);
+            }
+        })
+        .children((content, show))
+}
+
+fn show_whole(cx: &mut AppContext, field: NodeRef, whole: NodeRef) {
+    let (Some(field), Some(whole)) = (field.get_untracked(), whole.get_untracked()) else {
+        return;
+    };
+    if let Some(document) = cx.world().document_of(field) {
+        let _ = cx.focus_node(document, field);
+    }
+    bring_into_view(cx, whole);
+}
+
+pub(crate) fn bring_into_view(cx: &mut AppContext, whole: StableNodeId) {
+    let mut parent = cx.world().parent_id(whole);
+    while let Some(node) = parent {
+        let scroll = Entity::<ScrollView>::from_stable_id(node);
+        if cx.read(scroll, |_| ()).is_ok() {
+            let _ = cx.scroll_into_view(scroll, whole, REVEAL_MARGIN_PX);
+            return;
+        }
+        parent = cx.world().parent_id(node);
+    }
 }
 
 pub(super) fn field_row(label: &'static str, content: impl IntoView) -> impl IntoView {

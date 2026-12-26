@@ -840,6 +840,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             updated_at_ms: 0,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
         ConversationRow {
             id: String::from("task-diff"),
@@ -849,6 +850,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             updated_at_ms: 0,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
         ConversationRow {
             id: String::from("task-tree"),
@@ -858,6 +860,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             updated_at_ms: 0,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
     ];
     overview_base.settings.providers = vec![
@@ -1190,6 +1193,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
         updated_at_ms: now - minutes * 60_000,
         labels: Vec::new(),
         forked_from: None,
+        of_workflow_run: false,
     };
     home_base.shell.conversations = vec![
         row(
@@ -1282,10 +1286,6 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     hook_editor_dark.settings.advanced_subtab = String::from("hooks");
     hook_editor_dark.settings.active_editor = crate::store::SettingsEditor::Hook;
     hook_editor_dark.settings.draft_hook_kind = String::from("prompt");
-    let mut automation_editor_dark = settings_providers_dark.clone();
-    automation_editor_dark.settings.active_settings_section = SettingsSection::MemoryAutomations;
-    automation_editor_dark.settings.active_editor = crate::store::SettingsEditor::Automation;
-    automation_editor_dark.settings.draft_automation_cost_limit = String::from("2.50");
 
     let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
     let showcase_dir =
@@ -1369,11 +1369,6 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             "redesign-settings-hook-editor-dark.png",
             ThemeAppearance::Dark,
             hook_editor_dark,
-        ),
-        (
-            "redesign-settings-automation-editor-dark.png",
-            ThemeAppearance::Dark,
-            automation_editor_dark,
         ),
     ];
 
@@ -2003,8 +1998,7 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     // Case 6: M10 Settings -> Memories
     let mut mem_store = populated_sample_store();
     mem_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    mem_store.settings.active_settings_section = crate::store::SettingsSection::MemoryAutomations;
-    mem_store.settings.memory_auto_subtab = String::from("memories");
+    mem_store.settings.active_settings_section = crate::store::SettingsSection::Memory;
     mem_store.settings.memories = vec![crate::store::MemoryItemRow {
         id: String::from("mem-1"),
         scope: String::from("project"),
@@ -2016,28 +2010,6 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         source: String::from("auto_extracted"),
     }];
 
-    let mut auto_store = populated_sample_store();
-    auto_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    auto_store.settings.active_settings_section = crate::store::SettingsSection::MemoryAutomations;
-    auto_store.settings.memory_auto_subtab = String::from("automations");
-    auto_store.settings.automations = vec![crate::store::AutomationItemRow {
-        id: String::from("auto-1"),
-        name: String::from("每日依赖安全巡检"),
-        prompt: String::from("检查 Cargo.lock 中过期或存在漏洞的依赖并输出摘要"),
-        interval_secs: 3600,
-        enabled: true,
-        timezone: String::new(),
-        last_run_label: String::from("最近执行：2026-12-02 09:00 · 成功"),
-    }];
-    auto_store.settings.automation_runs = vec![crate::store::AutomationRunRow {
-        run_id: String::from("run-1"),
-        automation_id: String::from("auto-1"),
-        status: String::from("succeeded"),
-        started_at_label: String::from("2026-12-02 09:00"),
-        summary: String::from("未发现高危安全通告"),
-        error: String::new(),
-    }];
-
     let mut profiles_store = populated_sample_store();
     profiles_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
     profiles_store.settings.active_settings_section = crate::store::SettingsSection::Advanced;
@@ -2046,15 +2018,19 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
     profiles_store.conversation.composer.custom_profiles = vec![
         crate::store::CustomProfileRow {
             name: String::from("rust-reviewer"),
+            label: String::from("Rust 审查"),
             base_mode: String::from("code"),
             model_id: String::from("gpt-4o-mini"),
+            permission_mode: None,
             instruction_preview: String::from("优先审查所有权、并发安全与性能回归"),
             is_active: true,
         },
         crate::store::CustomProfileRow {
             name: String::from("docs-writer"),
+            label: String::from("docs-writer"),
             base_mode: String::from("standard"),
             model_id: String::new(),
+            permission_mode: None,
             instruction_preview: String::from("保持技术文档简洁准确，输出中英双语要点"),
             is_active: false,
         },
@@ -2067,7 +2043,6 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         ("m9-browser-controls", browser_store),
         ("m10-settings-legacy-import", import_store),
         ("m10-settings-memories", mem_store),
-        ("m10-settings-automations", auto_store),
         ("m10-settings-custom-profiles", profiles_store),
     ];
 
@@ -4088,25 +4063,7 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
     web_search_store.settings.capabilities_subtab = String::from("web_search");
     web_search_store.settings.web_search_provider = String::from("tavily");
 
-    // Case 2: Settings Automations (NumberInput unit, TextArea, Switch a11y, footer)
-    let mut auto_store = populated_sample_store();
-    auto_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    auto_store.settings.active_settings_section = crate::store::SettingsSection::MemoryAutomations;
-    auto_store.settings.memory_auto_subtab = String::from("automations");
-    auto_store
-        .settings
-        .automations
-        .push(crate::store::AutomationItemRow {
-            id: String::from("auto-stage2"),
-            name: String::from("每日质量巡检"),
-            prompt: String::from("运行 cargo xtask verify 并汇报结果"),
-            interval_secs: 3600,
-            enabled: true,
-            timezone: String::new(),
-            last_run_label: String::from("上次执行：今天 09:00"),
-        });
-
-    // Case 3: Active Conversation in Sidebar (parent project stays Idle) + Flat Composer TextArea + InteractionRequestCard
+    // Case 2: Active Conversation in Sidebar (parent project stays Idle) + Flat Composer TextArea + InteractionRequestCard
     let mut conv_stage2 = populated_sample_store();
     conv_stage2.shell.sidebar_visible = true;
     conv_stage2.shell.projects = vec![crate::store::ProjectRow {
@@ -4122,13 +4079,14 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
         updated_at_ms: 0,
         labels: Vec::new(),
         forked_from: None,
+        of_workflow_run: false,
     }];
     conv_stage2.shell.active_project_id = String::from("proj-demo");
     conv_stage2.shell.active_conversation_id = String::from("task-demo");
     conv_stage2.conversation.composer.draft_prompt =
         String::from("检查扁平化输入框与无重复标题卡片");
 
-    // Case 4: ConfirmDialog + Toast visible
+    // Case 3: ConfirmDialog + Toast visible
     let mut modal_store = populated_sample_store();
     modal_store.shell.confirm_open = true;
     modal_store.shell.confirm_title = String::from("确认删除会话");
@@ -4141,7 +4099,6 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
 
     let cases = [
         ("stage2-settings-websearch", web_search_store),
-        ("stage2-settings-automations", auto_store),
         ("stage2-sidebar-composer-card", conv_stage2),
         ("stage2-confirm-and-toast", modal_store),
     ];
@@ -5059,6 +5016,7 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
         updated_at_ms: 0,
         labels: Vec::new(),
         forked_from: None,
+        of_workflow_run: false,
     };
     base_store.shell.conversations = vec![
         session("c1", "p1", "修复登录回调"),

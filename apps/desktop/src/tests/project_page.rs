@@ -27,6 +27,7 @@ use crate::store::{
 };
 use crate::target_ids;
 
+mod automations;
 mod milestones;
 pub(super) mod overview;
 
@@ -161,6 +162,15 @@ impl Page {
     fn select(&mut self, task: &ProductTask) {
         self.desk
             .send(ProjectPageMsg::Select(task.id.as_str().to_owned()));
+        self.handle_program_messages();
+    }
+
+    /// Chooses how to begin the task that is shown.
+    fn start(&mut self, how: &str) {
+        self.handle_program_messages();
+        self.desk.click(target_ids::TASK_START);
+        self.handle_program_messages();
+        self.desk.click(how);
         self.handle_program_messages();
     }
 
@@ -913,7 +923,7 @@ fn a_new_task_starts_an_agent_conversation_only_when_asked() {
     let shell = page.desk.store().shell();
     assert_eq!(shell.active_tab().get_untracked(), WorkbenchTab::Tasks);
 
-    page.desk.click(target_ids::TASK_START_CONVERSATION);
+    page.start(target_ids::TASK_START_CONVERSATION);
     let started = service.conversations_of_task(&tasks[0].id).unwrap();
     assert_eq!(started.len(), 1);
     assert_eq!(page.desk.active(), started[0].id.as_str());
@@ -1151,11 +1161,11 @@ fn starting_before_the_dependencies_are_done_is_asked_about_and_stays_possible()
 
     // A cancelled dependency is not done.
     page.change(&first.id, status(ProductTaskStatus::Cancelled));
-    page.desk.click(target_ids::TASK_START_CONVERSATION);
+    page.start(target_ids::TASK_START_CONVERSATION);
     page.handle_program_messages();
     page.desk.click(target_ids::START_EARLY_CANCEL);
     assert_eq!(conversations(&page), 0);
-    page.desk.click(target_ids::TASK_START_CONVERSATION);
+    page.start(target_ids::TASK_START_CONVERSATION);
     page.handle_program_messages();
     page.desk.click(target_ids::START_EARLY_CONFIRM);
     page.handle_program_messages();
@@ -1164,7 +1174,7 @@ fn starting_before_the_dependencies_are_done_is_asked_about_and_stays_possible()
     // The user already works on it when the wait ends.
     page.agent(&first.id, status(ProductTaskStatus::Todo));
     page.show();
-    page.desk.click(target_ids::TASK_START_CONVERSATION);
+    page.start(target_ids::TASK_START_CONVERSATION);
     page.handle_program_messages();
     page.desk.click(target_ids::START_EARLY_CONFIRM);
     page.handle_program_messages();
@@ -1649,7 +1659,7 @@ fn dependencies_fit_in_both_themes() {
         page.desk.click(target_ids::TASK_ADD_DEPENDENCY);
         shot(&mut page, "add-dependency");
         page.desk.click(target_ids::TASK_ADD_DEPENDENCY);
-        page.desk.click(target_ids::TASK_START_CONVERSATION);
+        page.start(target_ids::TASK_START_CONVERSATION);
         shot(&mut page, "start-early");
         page.desk.click(target_ids::START_EARLY_CANCEL);
         page.change(&blocked.id, status(ProductTaskStatus::Cancelled));

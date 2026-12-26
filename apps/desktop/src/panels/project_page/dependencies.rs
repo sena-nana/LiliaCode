@@ -410,10 +410,10 @@ pub fn build_start_early_dialog(
                         target_ids::START_EARLY_CANCEL,
                     ),
                     bind_target(
-                        button("仍要开始会话").kind(ButtonKind::Primary).on_cx(
+                        button("仍要开始").kind(ButtonKind::Primary).on_cx(
                             move |_, _: &Activate, cx| {
                                 if let Some(id) = page.start_early().get_untracked() {
-                                    send(cx, ProjectPageMsg::StartConversationAnyway(id));
+                                    send(cx, ProjectPageMsg::StartAnyway(id));
                                 }
                             },
                         ),

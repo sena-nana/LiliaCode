@@ -222,12 +222,14 @@ fn delete(tx: &ProductTx<'_>, id: &MilestoneId) -> Result<Applied, CommandError>
         entity_id: id.as_str().into(),
         action: "deleted",
         revision: None,
+        signals: Vec::new(),
     };
     let unlinked = tasks.map(|(entity_id, revision)| AppliedEvent {
         entity: ProductEntityKind::Task,
         entity_id,
         action: MILESTONE_CHANGED,
         revision: Some(revision),
+        signals: Vec::new(),
     });
     Ok(Applied {
         value: CommandValue::Deleted {
@@ -244,6 +246,7 @@ fn event(milestone: &ProductMilestone, action: &'static str) -> AppliedEvent {
         entity_id: milestone.id.as_str().into(),
         action,
         revision: Some(milestone.revision),
+        signals: Vec::new(),
     }
 }
 

@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use lilia_product::visible_line;
 use lilia_storage::LiliaDataPaths;
 
 use crate::HarnessError;
@@ -18,7 +20,62 @@ pub fn profile_override_path(paths: &LiliaDataPaths, mode: LiliaMode) -> PathBuf
     profiles_dir(paths).join(format!("{}.json", mode.as_str()))
 }
 
+/// What the user sees instead of the name of an agent if none was chosen.
+pub const DEFAULT_AGENT_LABEL: &str = "默认代理";
+/// In characters.
+pub const MAX_DISPLAY_NAME_LEN: usize = 40;
+
+/// A display name as one line of a sensible length. `None` if nothing is left of it.
+pub(crate) fn shortened_display_name(raw: &str) -> Option<String> {
+    let short: String = visible_line(raw)
+        .chars()
+        .take(MAX_DISPLAY_NAME_LEN)
+        .collect();
+    let short = short.trim_end();
+    (!short.is_empty()).then(|| short.to_owned())
+}
+
+/// What to call each agent, by its name. `agents` have a name and perhaps a display name. Where
+/// two would be called the same, or one like something that is `taken`, the names say which is
+/// which, more than once if one is already called like that.
+pub fn agent_labels<'a>(
+    agents: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    taken: &[&str],
+) -> BTreeMap<String, String> {
+    let label = |(name, called): (&'a str, Option<&str>)| (name, called.unwrap_or(name).to_owned());
+    let mut labels: BTreeMap<&str, String> = agents.into_iter().map(label).collect();
+    loop {
+        let is_taken = |name: &str, called: &str| {
+            taken.contains(&called)
+                || labels.iter().any(|(other, as_well)| {
+                    *other != name && (as_well == called || *other == called)
+                })
+        };
+        let unclear: Vec<&str> = labels
+            .iter()
+            .filter(|(name, called)| *name != called && is_taken(name, called))
+            .map(|(name, _)| *name)
+            .collect();
+        if unclear.is_empty() {
+            break;
+        }
+        for name in unclear {
+            if let Some(called) = labels.get_mut(name) {
+                called.push_str(&format!("（{name}）"));
+            }
+        }
+    }
+    labels
+        .into_iter()
+        .map(|(name, label)| (name.to_owned(), label))
+        .collect()
+}
+
 fn migrate_loaded_profile_spec(mut spec: LiliaProfileSpec) -> LiliaProfileSpec {
+    spec.display_name = spec
+        .display_name
+        .as_deref()
+        .and_then(shortened_display_name);
     spec.enabled_context_providers = migrate_context_providers(
         spec.mode,
         spec.schema_version,
@@ -206,6 +263,14 @@ pub fn save_custom_profile(
 ) -> Result<PathBuf, HarnessError> {
     let safe_name = validate_custom_profile_name(name)?;
     let mut normalized = spec.clone();
+    normalized.display_name = match spec.display_name.as_deref().map(visible_line) {
+        Some(line) if line.chars().count() > MAX_DISPLAY_NAME_LEN => {
+            return Err(HarnessError::Profile(format!(
+                "显示名称最多 {MAX_DISPLAY_NAME_LEN} 个字"
+            )));
+        }
+        line => line.filter(|line| !line.is_empty()),
+    };
     normalized.schema_version = CURRENT_PROFILE_SCHEMA_VERSION;
     normalized.enabled_context_providers =
         dedup_context_providers(&normalized.enabled_context_providers);
@@ -243,6 +308,66 @@ pub fn delete_custom_profile(paths: &LiliaDataPaths, name: &str) -> Result<bool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_name_is_one_short_line_and_no_part_of_the_identity() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = LiliaDataPaths::from_home(temp.path());
+        let mut spec = LiliaProfileSpec::default_for_mode(LiliaMode::Code);
+        let mut saved = |display_name: &str| {
+            spec.display_name = Some(display_name.into());
+            save_custom_profile(&paths, "reviewer", &spec)?;
+            load_custom_profile(&paths, "reviewer")
+        };
+
+        let named = saved("  代码\n审查 ").expect("saved");
+        assert_eq!(named.display_name.as_deref(), Some("代码 审查"));
+        assert_eq!(named.profile_id, "lilia.profile.custom.reviewer");
+        assert!(saved(&"审".repeat(MAX_DISPLAY_NAME_LEN)).is_ok());
+        assert!(saved(&"审".repeat(MAX_DISPLAY_NAME_LEN + 1)).is_err());
+        assert_eq!(saved(" \n ").expect("saved").display_name, None);
+
+        // Files of older versions do not have it.
+        let path = custom_profile_path(&paths, "reviewer").expect("path");
+        let stored = std::fs::read_to_string(path).expect("file");
+        assert!(!stored.contains("display_name"));
+    }
+
+    #[test]
+    fn agents_that_are_called_the_same_can_be_told_apart() {
+        let agents = [
+            ("a", Some("审查")),
+            ("b", Some("审查")),
+            ("c", Some("d")),
+            ("d", None),
+            ("e", Some(DEFAULT_AGENT_LABEL)),
+            ("f", Some("测试")),
+        ];
+        let labels = agent_labels(agents, &[DEFAULT_AGENT_LABEL]);
+        let labels: Vec<_> = labels.values().map(String::as_str).collect();
+        assert_eq!(
+            labels,
+            [
+                "审查（a）",
+                "审查（b）",
+                "d（c）",
+                "d",
+                "默认代理（e）",
+                "测试"
+            ]
+        );
+
+        let agents = [
+            ("a", Some("审查（b）")),
+            ("b", Some("审查")),
+            ("c", Some("审查")),
+            ("d", Some("默认代理（e）")),
+            ("e", Some(DEFAULT_AGENT_LABEL)),
+        ];
+        let labels = agent_labels(agents, &[DEFAULT_AGENT_LABEL]);
+        let different: std::collections::BTreeSet<_> = labels.values().collect();
+        assert_eq!(different.len(), agents.len(), "{labels:?}");
+    }
 
     #[test]
     fn custom_profile_crud_and_safe_name_validation_work() {

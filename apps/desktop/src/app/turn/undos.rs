@@ -7,10 +7,8 @@ use lilia_harness::{CheckpointRestoreResult, StoredUndo, reason_in_words, visibl
 use nana_ui::runtime::view::Store;
 
 use super::*;
+use crate::app::DOUBLE_CLICK;
 use crate::store::{ConversationUndos, WorkbenchStore};
-
-/// The second click of a double click comes within this time.
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct Conversations {

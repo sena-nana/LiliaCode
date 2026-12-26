@@ -13,6 +13,7 @@ use nana_ui_core::CivilDate;
 
 use super::parts::{CHIP_HEIGHT_PX, column};
 use super::picker::Opened;
+use crate::store::{local_date, local_time};
 use crate::target_ids::{self, bind_target};
 
 const PICKER_WIDTH_PX: f32 = 236.0;
@@ -32,6 +33,26 @@ pub(super) fn date_label(date: LocalDate, today: LocalDate) -> String {
     } else {
         format!("{} 年 {short}", day.year())
     }
+}
+
+/// The day and the time of day.
+pub(super) fn moment_label(at_ms: i64, today: LocalDate) -> String {
+    let day = day_label(local_date(at_ms), today);
+    format!("{day} {}", clock_label(at_ms))
+}
+
+pub(super) fn day_label(date: LocalDate, today: LocalDate) -> String {
+    match today.days_until(date) {
+        0 => String::from("今天"),
+        1 => String::from("明天"),
+        -1 => String::from("昨天"),
+        _ => date_label(date, today),
+    }
+}
+
+pub(super) fn clock_label(at_ms: i64) -> String {
+    let (hour, minute) = local_time(at_ms);
+    format!("{hour}:{minute:02}")
 }
 
 #[derive(Clone)]

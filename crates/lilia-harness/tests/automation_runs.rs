@@ -11,7 +11,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lilia_contracts::{
-    ConversationId, LocalDate, ProductWorkflowRunStatus, ProjectId, WorkflowRunId,
+    AgentStep, ConversationId, LocalDate, ProductWorkflowRun, ProductWorkflowRunStatus, ProjectId,
+    WorkflowAction, WorkflowDefinition, WorkflowId, WorkflowRunId, WorkflowStep, WorkflowStepRun,
 };
 use lilia_harness::{
     AutomationRunRecord, AutomationService, ConversationRunState, HookEvent, HookRule, HookScope,
@@ -134,7 +135,7 @@ fn run_one_automation() {
             .unwrap();
     }
     runtime.save_automation(automation("go")).unwrap();
-    runtime.tick_due_automations().unwrap();
+    support::run_due(&runtime);
 }
 
 fn start(home: &Path, dies: &str) -> Child {
@@ -162,7 +163,7 @@ fn only_run(runtime: &LiliaHarnessRuntime) -> AutomationRunRecord {
     let mut runs = runtime.list_automation_runs(Some(AUTOMATION)).unwrap();
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert!(
-        runtime.tick_due_automations().unwrap().is_empty(),
+        support::run_due(runtime).is_empty(),
         "the automation runs again by itself"
     );
     assert_eq!(runtime.list_automation_runs(None).unwrap(), runs);
@@ -180,29 +181,53 @@ fn now_ms() -> i64 {
 
 /// Leaves the automation as if it was about to send its prompt.
 fn record_start(runtime: &LiliaHarnessRuntime, id: &str, chat: &ConversationId, at: i64) {
-    runtime
-        .product_store()
-        .start_workflow_run(id, |_, _| {
-            Some(lilia_storage::NewWorkflowRun {
-                id: lilia_contracts::WorkflowRunId::new(format!("run-{id}")).unwrap(),
-                definition: lilia_contracts::WorkflowDefinition {
-                    steps: vec![lilia_contracts::WorkflowStep {
-                        id: "agent".into(),
-                        action: lilia_contracts::WorkflowAction::Agent(
-                            lilia_contracts::AgentStep {
-                                prompt: "go".into(),
-                                permission_mode: None,
-                                cost_limit_cents: None,
-                                project_id: None,
-                            },
-                        ),
-                    }],
-                },
-                conversation_id: Some(chat.clone()),
-                turn_id: "turn-wanted".into(),
-                started_at: at,
-            })
-        })
+    let step = WorkflowStep {
+        id: "agent".into(),
+        name: String::new(),
+        action: WorkflowAction::Agent(AgentStep {
+            prompt: "go".into(),
+            ..AgentStep::default()
+        }),
+    };
+    let attempt = WorkflowStepRun {
+        step_id: "agent".into(),
+        attempt: 1,
+        status: ProductWorkflowRunStatus::Running,
+        waits_for: None,
+        due_at: None,
+        conversation_id: Some(chat.clone()),
+        agent_session: None,
+        turn_id: Some("turn-wanted".into()),
+        at_most_mode: None,
+        started_at: at,
+        finished_at: None,
+        summary: String::new(),
+        error: None,
+        problems: None,
+        comment: None,
+        goes_to: None,
+        cost_before: None,
+        cost: None,
+    };
+    let run = ProductWorkflowRun {
+        id: WorkflowRunId::new(format!("run-{id}")).unwrap(),
+        workflow_id: WorkflowId::new(id).unwrap(),
+        workflow_version: 1,
+        name: "Nightly".into(),
+        status: ProductWorkflowRunStatus::Running,
+        project_id: None,
+        task_id: None,
+        permission_mode: None,
+        cost_limit_cents: None,
+        agents: Default::default(),
+        step_agents: Default::default(),
+        chain_depth: 0,
+        steps: vec![attempt],
+    };
+    let definition = WorkflowDefinition { steps: vec![step] };
+    let store = runtime.product_store();
+    store
+        .transact(|tx| tx.insert_workflow_run(&run, &definition))
         .unwrap();
 }
 
@@ -296,11 +321,9 @@ fn a_run_killed_during_its_turn_is_interrupted_and_the_user_can_run_it_again() {
     assert_eq!(self::interrupted(&runtime), [subject]);
     let planned = runtime.get_automation(AUTOMATION).unwrap().unwrap();
     assert_eq!(planned.last_run_at_ms, Some(run.started_at_ms));
-    assert_eq!(
-        planned.next_run_at_ms,
-        Some(run.started_at_ms + 3_600_000),
-        "the next run is the one that was due anyway"
-    );
+    // Planned when the run started, a moment before its turn.
+    let next = planned.next_run_at_ms.unwrap();
+    assert!((run.started_at_ms + 3_600_000).abs_diff(next) < 1_000);
 
     drop(runtime);
     let runtime = open(home.path(), || text("second try"));
@@ -389,7 +412,7 @@ fn a_turn_of_the_user_is_not_taken_for_the_result() {
     assert_eq!(cut_off.status, ProductWorkflowRunStatus::Interrupted);
 
     let sabotage = "CREATE TRIGGER full_disk BEFORE UPDATE OF status ON workflow_steps
-                    BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+                    WHEN old.status = 'running' BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
     sql(home.path(), sabotage);
     runtime.run_automation_now(AUTOMATION).unwrap();
     runtime
@@ -479,7 +502,7 @@ fn a_run_of_an_older_version_that_started_before_the_due_time_does_not_replace_i
     assert_eq!(runs[0].started_at_ms, 0);
     assert!(interrupted(&runtime).is_empty(), "that was long ago");
 
-    let made_up = runtime.tick_due_automations().unwrap();
+    let made_up = support::run_due(&runtime);
     assert_eq!(made_up[0].summary, "made up for");
 }
 
@@ -513,6 +536,101 @@ fn a_first_run_of_an_older_version_that_may_have_done_its_work_is_not_repeated()
     let run = only_run(&runtime);
     assert_eq!(run.status, ProductWorkflowRunStatus::Interrupted);
     assert_ne!(run.started_at_ms, 0);
+}
+
+#[test]
+fn looking_at_one_run_leaves_the_others_of_its_conversation() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = open(home.path(), || text("answer"));
+    let chat = runtime.create_conversation(None, "chat").unwrap().id;
+    let ids = [AUTOMATION, "second", "third"];
+    for id in ids {
+        let input = SaveAutomationInput {
+            id: Some(id.into()),
+            ..automation("go")
+        };
+        runtime.save_automation(input).unwrap();
+        record_start(&runtime, id, &chat, now_ms());
+    }
+    drop(runtime);
+    let runtime = open(home.path(), || panic!("nothing may run"));
+    let run = |id: &str| WorkflowRunId::new(format!("run-{id}")).unwrap();
+    assert_eq!(interrupted(&runtime).len(), 3);
+
+    assert!(runtime.mark_run_seen(&run(ids[0])).unwrap());
+
+    let left = interrupted(&runtime);
+    assert_eq!(left.len(), 2);
+    assert!(!left.contains(&AttentionSubject::Run(run(ids[0]))));
+    assert!(runtime.mark_failure_seen(&chat).unwrap());
+    assert!(interrupted(&runtime).is_empty());
+}
+
+#[test]
+fn an_answered_run_of_version_11_is_over_and_does_not_make_the_automation_due() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = open(home.path(), || text("answer"));
+    runtime.save_automation(automation("go")).unwrap();
+    let answered = runtime.run_automation_now(AUTOMATION).unwrap();
+    let last = runtime.run_automation_now(AUTOMATION).unwrap();
+    let planned = runtime.get_automation(AUTOMATION).unwrap().unwrap();
+    let cut_off = SaveAutomationInput {
+        id: Some("cut-off".into()),
+        ..automation("go")
+    };
+    runtime.save_automation(cut_off).unwrap();
+    record_start(&runtime, "cut-off", &conversation(&last), now_ms());
+    let chat = conversation(&last);
+    // Those versions left the mode of a run in its conversation.
+    let mode = LiliaPermissionMode::Bypass;
+    let set = runtime.set_conversation_lilia_permission_mode(&chat, mode);
+    set.unwrap();
+    drop(runtime);
+    // That version did not follow what became of a run after it had asked, and recorded no costs.
+    sql(
+        home.path(),
+        &format!(
+            r#"UPDATE workflow_steps SET cost = NULL, cost_before = NULL;
+               UPDATE workflow_steps SET status = 'waiting', waits_for = 'answer', summary = ''
+                 WHERE run_id = '{0}';
+               UPDATE workflow_runs SET status = 'waiting' WHERE id = '{0}';
+               UPDATE workflow_versions SET definition_json = '{{"steps":[{{"id":"agent",
+                 "kind":"agent","prompt":"go","permissionMode":"ask","costLimitCents":null,
+                 "projectId":null}}]}}';
+               ALTER TABLE workflow_steps DROP COLUMN at_most_mode;
+               ALTER TABLE workflow_runs DROP COLUMN step_agents_json;
+               DROP TABLE workflow_triggers;
+               CREATE TABLE workflow_triggers (
+                 workflow_id TEXT NOT NULL, event_sequence INTEGER NOT NULL, task_id TEXT NOT NULL,
+                 chain_depth INTEGER NOT NULL, run_id TEXT,
+                 PRIMARY KEY (workflow_id, event_sequence, task_id)
+               );
+               DELETE FROM schema_migrations WHERE version > 11;"#,
+            answered.run_id
+        ),
+    );
+
+    let runtime = open(home.path(), || panic!("nothing may run"));
+
+    let runs = runtime.list_automation_runs(Some(AUTOMATION)).unwrap();
+    let ended: Vec<_> = runs
+        .iter()
+        .map(|run| (run.run_id.as_str(), run.status, run.summary.as_str()))
+        .collect();
+    let completed = ProductWorkflowRunStatus::Completed;
+    assert_eq!(
+        ended,
+        [
+            (last.run_id.as_str(), completed, "answer"),
+            (answered.run_id.as_str(), completed, "answer")
+        ]
+    );
+    assert_eq!(runtime.conversation_lilia_permission_mode(&chat), mode);
+    let subject = AttentionSubject::Run(WorkflowRunId::new("run-cut-off").unwrap());
+    assert_eq!(interrupted(&runtime), [subject]);
+    let after = runtime.get_automation(AUTOMATION).unwrap().unwrap();
+    assert_eq!(after.next_run_at_ms, planned.next_run_at_ms);
+    assert!(support::run_due(&runtime).is_empty());
 }
 
 #[test]

@@ -14,10 +14,9 @@ use nana_ui::{ButtonKind, DialogClosePolicy, DialogSize};
 
 use super::path_lists::{
     LATER_CHANGES, WIDTH_PX, code_style, column, kept_row, list, moved_row, muted, path_row, row,
-    scrolled,
 };
 use crate::messages::{ConversationMsg, DesktopMessage};
-use crate::panels::truncating_text;
+use crate::panels::{dialog_body, truncating_text};
 use crate::store::{
     AnswerReplacement, ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields,
     FilesLeft, ReplacementWish, WorkbenchStore, WorkbenchStoreStoreFields,
@@ -292,7 +291,7 @@ pub(super) fn build_replace_answers_dialog(
                     _ => ModalInitialFocus::Surface,
                 };
             })
-            .body(scrolled("会受影响的内容", content, ()))
+            .body(dialog_body("会受影响的内容", content, ()))
             .footer(footer)
             .on_cx(move |_, toggled: &DialogToggled, cx| {
                 let still_asked = replacement.get_untracked();

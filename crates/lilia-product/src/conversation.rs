@@ -53,6 +53,7 @@ pub(crate) fn change(
             entity_id: id.as_str().into(),
             action: "labels_changed",
             revision: Some(conversation.revision),
+            signals: Vec::new(),
         });
     }
     Ok(Applied {

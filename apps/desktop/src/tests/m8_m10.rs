@@ -1,4 +1,4 @@
-use lilia_harness::{AgentMessage, LiliaMode};
+use lilia_harness::{AgentMessage, LiliaMode, LiliaPermissionMode, LiliaProfileSpec};
 use nana_ui::NanaTextShaper;
 use nana_ui::runtime::DocumentId;
 use nana_ui::runtime::LayoutViewport;
@@ -1689,7 +1689,7 @@ fn m9_dual_track_terminal_pty_spawn_echo_resize_close_and_agent_cancel() {
 }
 
 #[test]
-fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
+fn m10_memories_legacy_import_wizard_and_system_tray() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
@@ -1701,16 +1701,10 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
         .expect("mount");
 
     // 1. Memories CRUD
-    app.window_session(WindowId::PRIMARY)
-        .expect("session")
-        .store
-        .settings()
-        .memory_auto_subtab()
-        .set(String::from("memories"));
     app.select_settings_section(
         WindowId::PRIMARY,
         document.context_mut(),
-        crate::store::SettingsSection::MemoryAutomations,
+        crate::store::SettingsSection::Memory,
     )
     .expect("memories section");
     {
@@ -1753,69 +1747,7 @@ fn m10_memories_automations_legacy_import_wizard_and_system_tray() {
             .is_empty()
     );
 
-    // 2. Automations CRUD + toggle + delete
-    app.window_session(WindowId::PRIMARY)
-        .expect("session")
-        .store
-        .settings()
-        .memory_auto_subtab()
-        .set(String::from("automations"));
-    app.select_settings_section(
-        WindowId::PRIMARY,
-        document.context_mut(),
-        crate::store::SettingsSection::MemoryAutomations,
-    )
-    .expect("automations section");
-    {
-        let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session
-            .store
-            .settings()
-            .draft_automation_name()
-            .set(String::from("每日巡检"));
-        session
-            .store
-            .settings()
-            .draft_automation_prompt()
-            .set(String::from("检查工作区测试状态"));
-        session
-            .store
-            .settings()
-            .draft_automation_interval_secs()
-            .set(String::from("1800"));
-    }
-    app.save_automation_action(WindowId::PRIMARY, document.context_mut())
-        .expect("save automation");
-    let auto_id = {
-        let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let list = session.store.settings().automations().get_untracked();
-        assert_eq!(list.len(), 1);
-        assert!(list[0].enabled);
-        list[0].id.clone()
-    };
-    app.toggle_automation_action(WindowId::PRIMARY, document.context_mut(), &auto_id, false)
-        .expect("pause automation");
-    assert!(
-        !app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .settings()
-            .automations()
-            .get_untracked()[0]
-            .enabled
-    );
-    app.delete_automation_action(WindowId::PRIMARY, document.context_mut(), &auto_id)
-        .expect("delete automation");
-    assert!(
-        app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .settings()
-            .automations()
-            .is_empty()
-    );
-
-    // 3. Explicit read-only Legacy DB Import Wizard (preview -> confirm -> migration_runs)
+    // 2. Explicit read-only Legacy DB Import Wizard (preview -> confirm -> migration_runs)
     let legacy_dir = tempfile::tempdir().expect("legacy dir");
     let legacy_db = legacy_dir.path().join("lilia.db");
     {
@@ -2060,7 +1992,7 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
 }
 
 #[test]
-fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_scheduler() {
+fn consolidation_custom_profiles_and_live_terminal_stream() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
@@ -2070,51 +2002,6 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
     let viewport = LayoutViewport::new(1280.0, 820.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
-
-    // 1. Periodic automation scheduler arms only when at least one automation is enabled
-    assert!(
-        app.automation_tick_deadline().is_none(),
-        "idle app with zero automations must not schedule periodic wakeups"
-    );
-    {
-        let store = app
-            .window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store;
-        store
-            .settings()
-            .draft_automation_name()
-            .set(String::from("hourly-check"));
-        store
-            .settings()
-            .draft_automation_prompt()
-            .set(String::from("Check build health"));
-        store
-            .settings()
-            .draft_automation_interval_secs()
-            .set(String::from("300"));
-    }
-    app.save_automation_action(WindowId::PRIMARY, document.context_mut())
-        .expect("save automation");
-    assert!(
-        app.automation_tick_deadline().is_some(),
-        "enabled automation must arm periodic next_wakeup deadline"
-    );
-    let auto_id = app
-        .window_session(WindowId::PRIMARY)
-        .expect("session")
-        .store
-        .settings()
-        .automations()
-        .get_untracked()[0]
-        .id
-        .clone();
-    app.toggle_automation_action(WindowId::PRIMARY, document.context_mut(), &auto_id, false)
-        .expect("disable automation");
-    assert!(
-        app.automation_tick_deadline().is_none(),
-        "disabling all automations must disarm periodic wakeups"
-    );
 
     // 2. Live terminal.exec stream output feeds directly into Agent Records store + renders cleanly
     app.handle_live_terminal_chunk(
@@ -2210,6 +2097,10 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
             .set(String::from("rust-reviewer"));
         store
             .settings()
+            .draft_profile_display_name()
+            .set(String::from(" Rust 审查 "));
+        store
+            .settings()
             .draft_profile_base_mode()
             .set(String::from("code"));
         store
@@ -2237,6 +2128,7 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
             .get_untracked();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "rust-reviewer");
+        assert_eq!(rows[0].label, "Rust 审查");
         assert_eq!(rows[0].base_mode, "code");
         assert!(!rows[0].is_active);
     }
@@ -2282,6 +2174,15 @@ fn consolidation_custom_profiles_live_terminal_stream_and_periodic_automation_sc
             .draft_profile_name()
             .get_untracked(),
         "rust-reviewer"
+    );
+    assert_eq!(
+        app.window_session(WindowId::PRIMARY)
+            .expect("session")
+            .store
+            .settings()
+            .draft_profile_display_name()
+            .get_untracked(),
+        "Rust 审查"
     );
     document
         .flush(viewport, &mut shaper)
@@ -2444,6 +2345,53 @@ fn settings_wave2_permissions_and_custom_profile_extended_fields() {
         assert_eq!(extra.max_steps_label, "最多 18 步");
         assert!(extra.tool_allowlist_summary.contains("fs.read"));
     }
+}
+
+#[test]
+fn editing_a_custom_profile_keeps_what_the_form_does_not_show() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).unwrap();
+    let mut stored = LiliaProfileSpec::default_for_mode(LiliaMode::Code);
+    stored.provider_instance_id = "other".into();
+    stored.adapter_id = "mutsuki.adapter.anthropic".into();
+    stored.protocol_family = "anthropic.messages".into();
+    stored.model_id = "other-model".into();
+    stored.tool_allowlist = Some(Vec::new());
+    stored.default_permission_mode = Some(LiliaPermissionMode::ReadOnly);
+    runtime.save_custom_profile("careful", &stored).unwrap();
+    let stored = runtime.load_custom_profile("careful").unwrap();
+    let mut app = LiliaDesktopApp::from_harness(runtime).unwrap();
+    let id = DocumentId::new(1392).unwrap();
+    let mut document = RuntimeDocument::new(id);
+    let window = WindowId::PRIMARY;
+    app.mount_window(window, document.context_mut(), id)
+        .unwrap();
+    let settings = app.window_session(window).unwrap().store.settings();
+
+    app.edit_custom_profile_action(window, document.context_mut(), "careful")
+        .unwrap();
+    settings.draft_profile_max_steps().set("7".into());
+    app.save_custom_profile_action(window, document.context_mut())
+        .unwrap();
+    let load = |app: &LiliaDesktopApp, name: &str| {
+        let harness = app.harness_arc();
+        let harness = harness.read().unwrap();
+        harness.load_custom_profile(name).unwrap()
+    };
+    let expected = LiliaProfileSpec {
+        max_steps: Some(7),
+        ..stored
+    };
+    assert_eq!(load(&app, "careful"), expected);
+
+    app.edit_custom_profile_action(window, document.context_mut(), "careful")
+        .unwrap();
+    settings.draft_profile_name().set("renamed".into());
+    app.save_custom_profile_action(window, document.context_mut())
+        .unwrap();
+    let renamed = load(&app, "renamed");
+    assert_ne!(renamed.profile_id, expected.profile_id);
+    assert_eq!(renamed.provider_instance_id, "other");
 }
 
 #[test]

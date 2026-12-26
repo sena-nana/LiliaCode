@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use lilia_harness::LiliaProviderConfig;
+use lilia_harness::{AutomationRunRecord, LiliaHarnessRuntime, LiliaProviderConfig};
 use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
 use mutsuki_agent_adapter_api::{
     ModelAdapterFuture, ModelProtocolAdapter, ModelStreamFuture, ModelStreamSink,
@@ -26,6 +26,15 @@ pub fn use_in_memory_credentials() {
 }
 
 pub type Reply = Result<AgentModelGenerateResult, ProtocolError>;
+
+/// Does what is due and waits until that ended or waits.
+pub fn run_due(runtime: &LiliaHarnessRuntime) -> Vec<AutomationRunRecord> {
+    let (report, reports) = std::sync::mpsc::channel();
+    runtime.turn_executor().start_due_automations(move |ended| {
+        let _ = report.send(ended);
+    });
+    reports.iter().filter_map(Result::unwrap).collect()
+}
 
 type Script = dyn FnMut(&ModelGenerateRequest) -> Reply + Send;
 

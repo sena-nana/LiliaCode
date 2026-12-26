@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lilia_contracts::{
-    ProductMilestone, ProductTask, ProductTaskPriority, ProductTaskStatus, TaskId,
+    ProductMilestone, ProductRole, ProductTask, ProductTaskPriority, ProductTaskStatus, TaskId,
 };
-use lilia_harness::UsageRange;
+use lilia_harness::{AgentProblem, UsageRange};
 use lilia_product::{TaskChange, TaskPatch, allowed_statuses, readiness, waiting_tasks};
 use nana_ui::runtime::view::{Store, StorePath, untrack};
 
 use super::{
-    MilestoneDraft, NewMilestoneDraft, OverviewAnswer, UsageAnswer, WorkbenchStore,
-    WorkbenchStoreStoreFields,
+    AutomationsStore, MilestoneDraft, NewMilestoneDraft, OverviewAnswer, UsageAnswer,
+    WorkbenchStore, WorkbenchStoreStoreFields, has_unsaved_automation,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,6 +18,7 @@ pub enum ProjectPageView {
     Overview,
     Tasks,
     Milestones,
+    Automations,
 }
 
 /// The tasks and milestones of all projects, and what the window shows and edits of them.
@@ -55,6 +56,10 @@ pub struct ProjectPageStore {
     pub starting: BTreeSet<String>,
     /// The task whose open dependencies the user is asked about before starting it.
     pub start_early: Option<String>,
+    /// It is to be done by the built-in workflow.
+    pub start_early_flow: bool,
+    /// Who has which role in the task that is shown.
+    pub agents: TaskAgents,
     /// The milestone the user wants to complete although tasks are unfinished.
     pub complete_early: Option<String>,
     /// Counts the changes that did not go through, after which controls show the task again.
@@ -63,6 +68,15 @@ pub struct ProjectPageStore {
     pub new_task: NewTaskDraft,
     pub new_milestone_open: bool,
     pub new_milestone: NewMilestoneDraft,
+    pub automations: AutomationsStore,
+}
+
+/// The agents of the roles of a task. A role without one has the default agent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskAgents {
+    pub task: String,
+    /// The name of each agent and why it cannot work, if so.
+    pub agents: BTreeMap<ProductRole, (String, Option<AgentProblem>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Store)]
@@ -719,6 +733,7 @@ pub fn has_unsaved_text(store: Store<WorkbenchStore>) -> bool {
             || !page.milestone_drafts().with(BTreeMap::is_empty)
             || page.new_task().get().has_text()
             || page.new_milestone().get().has_text()
+            || has_unsaved_automation(store)
     })
 }
 

@@ -1701,7 +1701,8 @@ impl LiliaDesktopApp {
             .conversations()
             .get_untracked()
             .into_iter()
-            .filter(|t| t.project_id == project_id && !archived.iter().any(|aid| aid == &t.id))
+            .filter(|t| t.project_id == project_id && !t.of_workflow_run)
+            .filter(|t| !archived.iter().any(|aid| aid == &t.id))
             .map(|t| t.id)
             .collect();
         let undo_items = self.persist_archive_conversations(store, &target_ids)?;

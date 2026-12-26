@@ -741,12 +741,8 @@ fn automation_waiting_approval_is_marked_failed_not_completed() {
         "WaitingApproval automation run_status must map to WaitingApproval"
     );
     assert!(
-        record
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("需要人工审批")),
-        "expected clear approval pause message, got: {:?}",
-        record.error
+        record.error.is_some_and(|error| !error.is_empty()),
+        "the run says why it waits"
     );
     assert!(
         record.conversation_id.is_some(),

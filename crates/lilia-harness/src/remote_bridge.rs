@@ -418,7 +418,13 @@ impl HarnessRemoteCommandHandler {
             .map_err(product_to_remote_error)?;
         let encoded_conversations: Vec<Value> = conversations
             .iter()
-            .filter(|conversation| !conversation.archived)
+            .filter(|conversation| {
+                let is_waiting = || {
+                    self.engine.run_states().state(&conversation.id)
+                        == crate::ConversationRunState::WaitingUser
+                };
+                !conversation.archived && (conversation.workflow_run_id.is_none() || is_waiting())
+            })
             .take(limit)
             .map(|conversation| self.serialize_conversation_summary(conversation, &project_names))
             .collect();

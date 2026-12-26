@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ConversationId, ProductRevision, ProjectId, TaskId};
+use crate::{ConversationId, ProductRevision, ProjectId, TaskId, WorkflowRunId};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +85,10 @@ pub struct ProductConversation {
     /// milliseconds. Cleared by the next turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_at: Option<i64>,
+    /// The run it was made for. Such a conversation is reached through its run and not listed among
+    /// those of the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<WorkflowRunId>,
     /// Provenance only — never a Claude/Codex brand field on the core model.
     pub legacy_source: Option<String>,
     /// Unix epoch milliseconds. Hosts set this through their clock port.
@@ -120,6 +124,7 @@ impl ProductConversation {
             forked_from: None,
             workspace: ConversationWorkspace::ProjectDirectory,
             interrupted_at: None,
+            workflow_run_id: None,
             legacy_source: None,
             created_at: 0,
             updated_at: 0,

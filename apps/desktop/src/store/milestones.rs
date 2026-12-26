@@ -300,6 +300,14 @@ pub fn local_date(at_ms: i64) -> LocalDate {
     LocalDate::from_unix_days(day).expect("the calendar has this day")
 }
 
+/// The hour and minute on the clock of the user.
+pub fn local_time(at_ms: i64) -> (u8, u8) {
+    let seconds = at_ms.div_euclid(1000);
+    let local = seconds + i64::from(local_timezone_offset_secs(seconds));
+    let minutes = local.rem_euclid(86_400) / 60;
+    ((minutes / 60) as u8, (minutes % 60) as u8)
+}
+
 fn find_milestone(store: Store<WorkbenchStore>, id: &str) -> Option<ProductMilestone> {
     let milestones = store.project_page().milestones();
     milestones.with(|all| all.iter().find(|one| one.id.as_str() == id).cloned())

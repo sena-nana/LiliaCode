@@ -1,7 +1,7 @@
 mod appearance;
 pub(crate) mod capabilities;
 mod editor_drawer;
-mod memory_auto;
+mod memory;
 mod providers;
 mod system;
 
@@ -38,7 +38,7 @@ const SETTINGS_SECTION_SPECS: &[(SettingsSection, &str)] = &[
     (SettingsSection::Providers, "模型服务"),
     (SettingsSection::Permissions, "权限与安全"),
     (SettingsSection::Capabilities, "能力与扩展"),
-    (SettingsSection::MemoryAutomations, "记忆与定时任务"),
+    (SettingsSection::Memory, "记忆"),
     (SettingsSection::Remote, "远程控制"),
     (SettingsSection::Advanced, "高级与开发者"),
 ];
@@ -52,7 +52,7 @@ pub(crate) fn settings_model() -> SettingsModel {
                 SettingsSection::Providers => (tabler::CPU, "模型与能力"),
                 SettingsSection::Permissions => (tabler::SHIELD_CHECK, "模型与能力"),
                 SettingsSection::Capabilities => (tabler::PLUG, "模型与能力"),
-                SettingsSection::MemoryAutomations => (tabler::BRAIN, "模型与能力"),
+                SettingsSection::Memory => (tabler::BRAIN, "模型与能力"),
                 SettingsSection::Remote => (tabler::DEVICE_MOBILE, "系统与开发者"),
                 SettingsSection::Advanced => (tabler::ADJUSTMENTS, "系统与开发者"),
             };
@@ -310,6 +310,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 SettingsSection::Permissions => widget(settings_section_column())
                     .children((
                         providers::build_command_isolation_section(store),
+                        providers::build_flow_cost_limit_section(store),
                         providers::build_permission_rules_section(store),
                     ))
                     .into_any(),
@@ -373,45 +374,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .children((header_row, sub_body))
                         .into_any()
                 }
-                SettingsSection::MemoryAutomations => {
-                    let subtab_bar = single_line_segmented("记忆与定时任务子页面").children((
-                        bind_target(
-                            segmented_option("长期记忆")
-                                .selected(move || {
-                                    let s = settings.memory_auto_subtab().get();
-                                    s.is_empty() || s == "memories"
-                                })
-                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        SettingsMsg::SetMemoryAutoSubtab("memories"),
-                                    ));
-                                }),
-                            target_ids::SETTINGS_MEMORY_AUTO_SUBTAB_MEMORIES,
-                        ),
-                        bind_target(
-                            segmented_option("定时任务")
-                                .selected(move || {
-                                    settings.memory_auto_subtab().get() == "automations"
-                                })
-                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        SettingsMsg::SetMemoryAutoSubtab("automations"),
-                                    ));
-                                }),
-                            target_ids::SETTINGS_MEMORY_AUTO_SUBTAB_AUTOMATIONS,
-                        ),
-                    ));
-                    let sub_body = dynamic(
-                        move || settings.memory_auto_subtab().get(),
-                        move |subtab| match subtab.as_str() {
-                            "automations" => memory_auto::build_automations_card(store).into_any(),
-                            _ => memory_auto::build_memories_card(store).into_any(),
-                        },
-                    );
-                    widget(settings_section_column())
-                        .children((subtab_bar, sub_body))
-                        .into_any()
-                }
+                SettingsSection::Memory => memory::build_memories_card(store).into_any(),
                 SettingsSection::Remote => system::build_remote_card(store).into_any(),
                 SettingsSection::Advanced => {
                     let subtab_bar = single_line_segmented("高级与开发者子页面").children((

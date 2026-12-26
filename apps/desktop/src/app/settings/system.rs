@@ -863,7 +863,7 @@ impl LiliaDesktopApp {
                     .preview_legacy_import(&path_owned)
                     .map(|preview| {
                         let summary = format!(
-                            "检测到：{} 个项目 · {} 个任务 · {} 个会话 · {} 条消息 · {} 条记忆 · {} 个定时任务",
+                            "检测到：{} 个项目 · {} 个任务 · {} 个会话 · {} 条消息 · {} 条记忆 · {} 个自动化",
                             preview.counts.projects,
                             preview.counts.tasks,
                             preview.counts.conversations,
@@ -881,7 +881,7 @@ impl LiliaDesktopApp {
         }
         let preview = self.harness_read().preview_legacy_import(trimmed)?;
         let summary = format!(
-            "检测到：{} 个项目 · {} 个任务 · {} 个会话 · {} 条消息 · {} 条记忆 · {} 个定时任务",
+            "检测到：{} 个项目 · {} 个任务 · {} 个会话 · {} 条消息 · {} 条记忆 · {} 个自动化",
             preview.counts.projects,
             preview.counts.tasks,
             preview.counts.conversations,
@@ -922,7 +922,7 @@ impl LiliaDesktopApp {
                     .execute_legacy_import(&path_owned)
                     .map(|report| {
                         let msg = format!(
-                            "导入完成：新增 {} 个项目、{} 个任务、{} 条记忆、{} 个定时任务",
+                            "导入完成：新增 {} 个项目、{} 个任务、{} 条记忆、{} 个自动化",
                             report.imported.projects,
                             report.imported.tasks,
                             report.imported.memories,
@@ -940,7 +940,7 @@ impl LiliaDesktopApp {
         let report = self.harness_read().execute_legacy_import(trimmed)?;
         settings.legacy_preview_ready().set(false);
         let msg = format!(
-            "导入完成：新增 {} 个项目、{} 个任务、{} 条记忆、{} 个定时任务",
+            "导入完成：新增 {} 个项目、{} 个任务、{} 条记忆、{} 个自动化",
             report.imported.projects,
             report.imported.tasks,
             report.imported.memories,
@@ -948,6 +948,7 @@ impl LiliaDesktopApp {
         );
         self.sync_store_from_harness(window_id, None, None, Some(msg.clone()))?;
         self.sync_m10_settings_data(store);
+        self.automations_changed(window_id, cx, None)?;
         self.show_toast(store, "success", msg);
         self.sync_breadcrumb(window_id, cx)?;
         cx.flush_reactive()?;
@@ -957,7 +958,7 @@ impl LiliaDesktopApp {
 
 pub(in crate::app) fn migration_run_row_from_record(run: &MigrationRunRecord) -> MigrationRunRow {
     let summary = format!(
-        "导入 {} 项目 / {} 任务 / {} 记忆 / {} 定时任务",
+        "导入 {} 项目 / {} 任务 / {} 记忆 / {} 自动化",
         run.counts.projects, run.counts.tasks, run.counts.memories, run.counts.automations
     );
     let status = match run.status.as_str() {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use lilia_contracts::{
     BrowserHostDecision, BrowserHostRequest, BrowserScope, BrowserState, ConversationId,
-    ConversationWorkspace, ExpectedRevision, ProductConversation, Project, ProjectId,
+    ConversationWorkspace, ExpectedRevision, ProductConversation, Project, ProjectId, StepWait,
     TimelineProjectionEvent,
 };
 use lilia_plugin_browser::{
@@ -215,6 +215,30 @@ pub enum HarnessError {
 impl HarnessError {
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled { .. })
+    }
+
+    /// Without what only says where it comes from.
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Agent(message)
+            | Self::Storage(
+                lilia_contracts::ProductError::InvalidState { message }
+                | lilia_contracts::ProductError::InvalidInput { message, .. },
+            ) => message.clone(),
+            Self::Storage(lilia_contracts::ProductError::NotFound { entity, .. }) => {
+                let words = match entity.as_str() {
+                    "workflow_run" => "这次运行已删除。",
+                    "workflow" => "定时任务已删除。",
+                    "project" => "项目已删除。",
+                    "task" => "任务已删除。",
+                    "conversation" => "会话已删除。",
+                    _ => return self.to_string(),
+                };
+                words.to_owned()
+            }
+            Self::Storage(error) => error.to_string(),
+            error => error.to_string(),
+        }
     }
 }
 
@@ -673,7 +697,58 @@ impl LiliaHarnessRuntime {
         }
         let _ = runtime.sync_mcp_tools_into_profiles();
         runtime.conversation_recovery_diagnostics = runtime.recover_conversations();
+        runtime.continue_runs_after_answers();
         Ok(runtime)
+    }
+
+    /// Lets a run go on, on a thread of its own, once the user answered what its step waited for.
+    fn continue_runs_after_answers(&self) {
+        let engine = Arc::downgrade(&self.engine);
+        let product_store = Arc::clone(&self.product_store);
+        let product_service = Arc::clone(&self.product_service);
+        let shared_mode = Arc::clone(&self.shared_mode);
+        let automation_service = Arc::clone(&self.automation_service);
+        let home = self.paths.home().to_path_buf();
+        self.automation_service
+            .watch_conversations(self.engine.run_states());
+        let on_settled = move |conversation: &ConversationId| {
+            let _ = automation_service.conversation_is_free(conversation);
+            let waits = product_store
+                .active_run_in_conversation(conversation)
+                .is_ok_and(|run| {
+                    let last = run.as_ref().and_then(|run| run.steps.last());
+                    last.is_some_and(|step| step.waits_for == Some(StepWait::Answer))
+                });
+            let Some(engine) = engine.upgrade().filter(|_| waits) else {
+                return;
+            };
+            let since = engine.conversation_stops().mark();
+            let executor = LiliaTurnExecutor {
+                product_store: Arc::clone(&product_store),
+                product_service: Arc::clone(&product_service),
+                engine,
+                shared_mode: Arc::clone(&shared_mode),
+                automation_service: Arc::clone(&automation_service),
+                home: home.clone(),
+                since,
+            };
+            let conversation = conversation.clone();
+            // What fails here is found again when the program starts.
+            let _ = std::thread::Builder::new()
+                .name("lilia-workflow-run".into())
+                .spawn(move || {
+                    let service = &executor.automation_service;
+                    let _ = service.go_on_after_answer(&conversation, &executor);
+                });
+        };
+        self.engine.run_states().on_settled(Arc::new(on_settled));
+        let service = Arc::clone(&self.automation_service);
+        self.engine.on_spent(Arc::new(move |conversation, usd| {
+            if let Ok(conversation) = ConversationId::new(conversation) {
+                // It is recorded again when the step ends.
+                let _ = service.note_spent(&conversation, (usd * 1e6).round() as u64);
+            }
+        }));
     }
 
     /// Returns diagnostics collected while discovering, validating, or loading user plugins on boot.
@@ -755,10 +830,7 @@ impl LiliaHarnessRuntime {
             }
             Err(err) => report(None, err.to_string()),
         }
-        for err in self
-            .automation_service
-            .settle_unfinished_runs(&self.conversation_bridge())
-        {
+        for err in self.automation_service.recover(&self.turn_executor()) {
             report(None, err.to_string());
         }
         diagnostics
@@ -1366,6 +1438,7 @@ impl LiliaHarnessRuntime {
     pub fn turn_executor(&self) -> LiliaTurnExecutor {
         LiliaTurnExecutor {
             product_store: Arc::clone(&self.product_store),
+            product_service: Arc::clone(&self.product_service),
             engine: Arc::clone(&self.engine),
             shared_mode: Arc::clone(&self.shared_mode),
             automation_service: Arc::clone(&self.automation_service),
@@ -2715,6 +2788,24 @@ impl LiliaHarnessRuntime {
         self.engine.agent_processes()
     }
 
+    /// What to call the agents that a conversation can send off, by their names in lower case.
+    pub fn subagent_labels(&self, conversation: &ConversationId) -> BTreeMap<String, String> {
+        let bridge = self.conversation_bridge();
+        let Some(session) = bridge.bound_session(conversation) else {
+            return Default::default();
+        };
+        let agents = self.engine.discover_custom_agents(&session);
+        let named = agents
+            .iter()
+            .map(|agent| (agent.name.as_str(), agent.display_name.as_deref()));
+        let mut taken = lilia_contracts::harness_subagent_role_names();
+        taken.push(crate::subagent::DEFAULT_ROLE);
+        crate::agent_labels(named, &taken)
+            .into_iter()
+            .map(|(name, label)| (name.to_ascii_lowercase(), label))
+            .collect()
+    }
+
     pub fn command_isolation(&self) -> crate::CommandIsolationPrefs {
         self.engine.command_isolation()
     }
@@ -2752,6 +2843,10 @@ impl LiliaHarnessRuntime {
 
     pub fn terminal_service(&self) -> Arc<LiliaPtyTerminalService> {
         self.engine.terminal_service()
+    }
+
+    pub fn has_working_subagent(&self, conversation_id: &ConversationId) -> bool {
+        self.engine().subagent_manager().has_active(conversation_id)
     }
 
     pub fn conversation_subagents(
@@ -2887,7 +2982,8 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn delete_automation(&self, id: &str) -> Result<bool, HarnessError> {
-        self.automation_service.delete_automation(id)
+        self.automation_service
+            .delete_automation(id, &self.turn_executor())
     }
 
     pub fn list_automation_runs(
@@ -2898,16 +2994,7 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn run_automation_now(&self, id: &str) -> Result<AutomationRunRecord, HarnessError> {
-        self.automation_service.run_automation_now(
-            id,
-            automation_now_unix_ms(),
-            &self.conversation_bridge(),
-        )
-    }
-
-    pub fn tick_due_automations(&self) -> Result<Vec<AutomationRunRecord>, HarnessError> {
-        self.automation_service
-            .tick_due_automations(automation_now_unix_ms(), &self.conversation_bridge())
+        self.turn_executor().run_automation_now(id)
     }
 
     // --- Legacy Import (Explicit Read-Only) ---
@@ -3553,15 +3640,20 @@ pub fn upgrade_home(writer: &HomeWriter) -> Result<(), HarnessError> {
 /// the user wants something.
 #[derive(Clone)]
 pub struct LiliaTurnExecutor {
-    product_store: Arc<SqliteProductStore>,
-    engine: Arc<LiliaAgentEngine>,
+    pub(crate) product_store: Arc<SqliteProductStore>,
+    pub(crate) product_service: Arc<ProductService>,
+    pub(crate) engine: Arc<LiliaAgentEngine>,
     shared_mode: Arc<Mutex<SharedHarnessMode>>,
     automation_service: Arc<AutomationService>,
-    home: PathBuf,
+    pub(crate) home: PathBuf,
     since: StopMark,
 }
 
 impl LiliaTurnExecutor {
+    pub(crate) fn automations(&self) -> &AutomationService {
+        &self.automation_service
+    }
+
     /// See [`LiliaHarnessRuntime::prepare_conversation_workspace`]. Sending a message does this as
     /// well; call it first when the directory is needed before that.
     pub fn prepare_conversation_workspace(
@@ -3572,7 +3664,7 @@ impl LiliaTurnExecutor {
         prepare_workspace(&self.product_store, &self.home, conversation, prompt)
     }
 
-    fn conversation_bridge(&self) -> LiliaConversationBridge<'_> {
+    pub(crate) fn conversation_bridge(&self) -> LiliaConversationBridge<'_> {
         let (profile_id, permission_mode) = self
             .shared_mode
             .lock()
@@ -4271,16 +4363,22 @@ impl LiliaTurnExecutor {
     }
 
     pub fn run_automation_now(&self, id: &str) -> Result<AutomationRunRecord, HarnessError> {
-        self.automation_service.run_automation_now(
-            id,
-            automation_now_unix_ms(),
-            &self.conversation_bridge(),
-        )
+        self.automation_service
+            .run_automation_now(id, automation_now_unix_ms(), self)
     }
 
-    pub fn tick_due_automations(&self) -> Result<Vec<AutomationRunRecord>, HarnessError> {
+    /// See [`AutomationService::start_due_automations`].
+    pub fn start_due_automations(
+        &self,
+        report: impl Fn(Result<Option<AutomationRunRecord>, HarnessError>) + Clone + Send + 'static,
+    ) {
         self.automation_service
-            .tick_due_automations(automation_now_unix_ms(), &self.conversation_bridge())
+            .start_due_automations(automation_now_unix_ms(), self, report);
+    }
+
+    /// See [`AutomationService::close_and_interrupt`].
+    pub fn close_automations(&self, patience: Duration) {
+        self.automation_service.close_and_interrupt(patience, self);
     }
 
     pub fn list_automation_runs(

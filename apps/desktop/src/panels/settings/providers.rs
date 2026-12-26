@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use lilia_harness::{IsolationSupport, IsolationUnavailableReason};
+use lilia_harness::{IsolationSupport, IsolationUnavailableReason, MAX_DISPLAY_NAME_LEN};
+use lilia_product::visible_line;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
@@ -12,9 +13,9 @@ use nana_ui::runtime::{
     Activate, AlignSpec, Button, Checkbox, ControlSize, LengthSpec, ListItem, ListItemRole,
     NumberChanged, NumberInput, PointerEventsSpec, ScrollAxes, ScrollView, SegmentedOptionChosen,
     SelectChanged, SelectOption, SemanticColorRole, Stack, StatusTone, Text, TextArea, TextInput,
-    ToggleChanged,
+    TextSubmitted, ToggleChanged, ViewContext,
 };
-use nana_ui::theme::{SpacingStep, TextWeight, TypeRole};
+use nana_ui::theme::{SpacingRole, SpacingStep, TextWeight, TypeRole};
 
 use crate::messages::{PendingConfirmAction, SettingsMsg, ShellMsg};
 use crate::panels::{single_line_segmented, surface_item_card, truncating_text};
@@ -23,7 +24,7 @@ use crate::store::{
     DetectedEnvProviderRowStoreFields, DraftProviderModelRowStoreFields,
     PermissionRuleRowStoreFields, ProviderProfileRowStoreFields, ProviderTestStatus,
     SettingsEditor, SettingsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    mode_label_zh, parse_token_limit, provider_draft_snapshot,
+    agent_label, mode_label_zh, parse_cost_limit_cents, parse_token_limit, provider_draft_snapshot,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -1397,7 +1398,10 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
                                 status_badge(move || {
                                     Arc::<str>::from(format!(
                                         "已启用配置：{}",
-                                        conv.composer().active_profile_name().get()
+                                        agent_label(
+                                            store,
+                                            &conv.composer().active_profile_name().get()
+                                        )
                                     ))
                                 })
                                 .tone(StatusTone::Success)
@@ -1459,7 +1463,14 @@ pub(super) fn build_custom_profiles_card(store: Store<WorkbenchStore>) -> impl I
 
                 widget(surface_item_card(SpacingStep::Xs)).children((
                     widget(settings_item_header()).children((
-                        truncating_text(row.name()).foreground(Some(SemanticColorRole::Text)),
+                        truncating_text(row.label()).foreground(Some(SemanticColorRole::Text)),
+                        when(
+                            move || !row.label().get().contains(&row.name().get()),
+                            move || {
+                                truncating_text(row.name())
+                                    .foreground(Some(SemanticColorRole::Muted))
+                            },
+                        ),
                         widget(Stack::spacer()),
                         reactive_tag(move || mode_label_zh(&row.base_mode().get()).to_owned()),
                         when(
@@ -1588,8 +1599,15 @@ const KNOWN_CONTEXT_PROVIDERS: &[(&str, &str)] = &[
     ("lilia.context.plugins", "扩展插件"),
 ];
 
+/// Tracked.
+fn is_display_name_too_long(store: Store<WorkbenchStore>) -> bool {
+    let typed = store.settings().draft_profile_display_name().get();
+    visible_line(&typed).chars().count() > MAX_DISPLAY_NAME_LEN
+}
+
 pub(super) fn build_profile_editor_body(store: Store<WorkbenchStore>) -> AnyView {
     let settings = store.settings();
+    let is_too_long = move || is_display_name_too_long(store);
     let base_mode_pills = bind_target(
         single_line_segmented("基础模式").children((
             segmented_option("标准")
@@ -1692,6 +1710,17 @@ pub(super) fn build_profile_editor_body(store: Store<WorkbenchStore>) -> AnyView
                                 && (trimmed.contains('/') || trimmed.contains('\\'));
                         }),
                     target_ids::SETTINGS_PROFILE_NAME,
+                ))
+                .into_any(),
+            settings_row("显示名称（可选）")
+                .stacked(true)
+                .error(move || is_too_long().then(|| Arc::from("显示名称最多 40 个字")))
+                .control(bind_target(
+                    text_input()
+                        .placeholder("如 代码审查（留空显示配置名称）")
+                        .model(settings.draft_profile_display_name())
+                        .bind(move |input| input.invalid = is_too_long()),
+                    target_ids::SETTINGS_PROFILE_DISPLAY_NAME,
                 ))
                 .into_any(),
             settings_row("基础模式").control(base_mode_pills).into_any(),
@@ -1802,6 +1831,7 @@ pub(super) fn build_profile_editor_footer(store: Store<WorkbenchStore>) -> AnyVi
                     || trimmed.contains('/')
                     || trimmed.contains('\\')
                     || steps_invalid
+                    || is_display_name_too_long(store)
             })
             .on_cx(|_, _: &Activate, cx| {
                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -2068,6 +2098,57 @@ pub(super) fn build_permission_rules_section(store: Store<WorkbenchStore>) -> im
     ));
 
     widget(settings_section_column()).children(list)
+}
+
+fn save_flow_cost_limit<V: nana_ui::runtime::View>(cx: &mut ViewContext<'_, V>) {
+    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+        SettingsMsg::SaveFlowCostLimit,
+    ));
+}
+
+/// What each run of the built-in workflow may cost.
+pub(super) fn build_flow_cost_limit_section(store: Store<WorkbenchStore>) -> impl IntoView {
+    let limit = store.settings().draft_flow_cost_limit();
+    let is_wrong = move || parse_cost_limit_cents(&limit.get()).is_err();
+    widget(list_section_column()).children((
+        section_heading("费用上限"),
+        settings_row("“实现、审查、测试”单次运行（美元）")
+            .hint("达到后暂停，由你决定继续或终止。只影响之后开始的运行")
+            .stacked(true)
+            .error(move || is_wrong().then(|| Arc::from("请输入金额，例如 5 或 0.50")))
+            .control(
+                widget(
+                    Stack::bar(0.0)
+                        .gap_step(SpacingRole::Buttons)
+                        .align(AlignSpec::Center)
+                        .min_width(LengthSpec::Px(0.0)),
+                )
+                .children((
+                    widget(
+                        Stack::row(0.0)
+                            .width(LengthSpec::Px(0.0))
+                            .grow(1.0)
+                            .shrink(1.0)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .children(bind_target(
+                        text_input()
+                            .label("“实现、审查、测试”单次运行费用上限（美元）")
+                            .placeholder("不限制")
+                            .model(limit)
+                            .bind(move |input| input.invalid = is_wrong())
+                            .on_cx(move |_, _: &TextSubmitted, cx| save_flow_cost_limit(cx)),
+                        target_ids::SETTINGS_FLOW_COST_LIMIT,
+                    )),
+                    bind_target(
+                        subtle_small_button("保存上限"),
+                        target_ids::SETTINGS_FLOW_COST_LIMIT_SAVE,
+                    )
+                    .disabled(is_wrong)
+                    .on_cx(move |_, _: &Activate, cx| save_flow_cost_limit(cx)),
+                )),
+            ),
+    ))
 }
 
 pub(super) fn build_command_isolation_section(store: Store<WorkbenchStore>) -> impl IntoView {

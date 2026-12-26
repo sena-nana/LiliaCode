@@ -17,7 +17,7 @@ struct Stops {
 
 /// A point in the order of all stops.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct StopMark(u64);
+pub struct StopMark(u64);
 
 impl StopMark {
     pub(crate) const BEFORE_ALL: Self = Self(0);

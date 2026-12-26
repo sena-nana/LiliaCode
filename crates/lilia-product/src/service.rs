@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
-    Actor, ConflictKind, ConversationId, LocalDate, Page, PageRequest, ProductCommandMeta,
-    ProductConversation, ProductEntityKind, ProductError, ProductEvent, ProductEventSequence,
-    ProductMilestone, ProductResult, ProductRevision, ProductTask, Project, ProjectId, TaskId,
+    Actor, ConflictKind, ConversationId, LocalDate, Page, PageRequest, ProductAssignment,
+    ProductCommandMeta, ProductConversation, ProductEntityKind, ProductError, ProductEvent,
+    ProductEventSequence, ProductMilestone, ProductResult, ProductRevision, ProductRole,
+    ProductTask, Project, ProjectId, TaskId, TaskSignal,
 };
 use lilia_storage::{NewProductEvent, ProductTx, SqliteProductStore, UnreadableTask};
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,7 @@ pub(crate) struct AppliedEvent {
     pub entity_id: String,
     pub action: &'static str,
     pub revision: Option<ProductRevision>,
+    pub signals: Vec<TaskSignal>,
 }
 
 /// Kept under the idempotency key. `request` tells whether a repeated key is a repeated command.
@@ -147,6 +150,12 @@ impl ProductService {
         self.store.list_unreadable_project_tasks(project_id)
     }
 
+    /// The roles of a task that have an agent of their own, see
+    /// [`crate::TaskChange::SetRoleAgent`].
+    pub fn task_agents(&self, id: &TaskId) -> ProductResult<BTreeMap<ProductRole, String>> {
+        Ok(role_agents(&self.store.list_task_assignments(id)?))
+    }
+
     /// In their order, completed and cancelled ones included.
     pub fn milestones_in_project(
         &self,
@@ -180,6 +189,15 @@ impl ProductService {
         conversations.retain(|conversation| conversation.task_id.as_ref() == Some(id));
         Ok(conversations)
     }
+}
+
+pub fn role_agents(assignments: &[ProductAssignment]) -> BTreeMap<ProductRole, String> {
+    let agent_of = |role: ProductRole| {
+        let of_role = |one: &&ProductAssignment| one.role == role.as_str();
+        let agent = assignments.iter().find(of_role)?.agent_profile_id.clone()?;
+        Some((role, agent))
+    };
+    ProductRole::ALL.into_iter().filter_map(agent_of).collect()
 }
 
 struct Undone(CommandResult);
@@ -238,6 +256,11 @@ fn run(tx: &ProductTx<'_>, meta: &ProductCommandMeta, command: &ProductCommand) 
         }
     };
 
+    let caused_by_run = match context.actor {
+        Actor::Workflow { run } => Some(run.clone()),
+        Actor::Agent { session } => tx.run_at_work_in(session)?,
+        Actor::User | Actor::Remote { .. } => None,
+    };
     let events = applied
         .events
         .iter()
@@ -250,10 +273,8 @@ fn run(tx: &ProductTx<'_>, meta: &ProductCommandMeta, command: &ProductCommand) 
                 revision: event.revision,
                 actor: context.actor,
                 occurred_at: context.now,
-                caused_by_run: match context.actor {
-                    Actor::Workflow { run } => Some(run),
-                    _ => None,
-                },
+                caused_by_run: caused_by_run.as_ref(),
+                signals: &event.signals,
             })
         })
         .collect::<ProductResult<_>>()?;

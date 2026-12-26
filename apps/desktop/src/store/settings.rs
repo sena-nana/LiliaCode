@@ -163,27 +163,6 @@ pub struct MemoryItemRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
-pub struct AutomationItemRow {
-    pub id: String,
-    pub name: String,
-    pub prompt: String,
-    pub interval_secs: u64,
-    pub timezone: String,
-    pub enabled: bool,
-    pub last_run_label: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Store)]
-pub struct AutomationRunRow {
-    pub run_id: String,
-    pub automation_id: String,
-    pub status: String,
-    pub started_at_label: String,
-    pub summary: String,
-    pub error: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct MigrationRunRow {
     pub run_id: String,
     pub source_path: String,
@@ -525,7 +504,6 @@ pub enum SettingsEditor {
     Profile,
     PermissionRule,
     Memory,
-    Automation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -533,7 +511,6 @@ pub struct SettingsStore {
     pub active_settings_section: SettingsSection,
     pub active_editor: SettingsEditor,
     pub capabilities_subtab: String,
-    pub memory_auto_subtab: String,
     pub advanced_subtab: String,
     /// `None` until the list was opened.
     pub worktrees: Option<Vec<WorktreeRow>>,
@@ -570,6 +547,7 @@ pub struct SettingsStore {
     pub draft_permission_enabled: bool,
     pub draft_editing_profile_name: String,
     pub draft_profile_name: String,
+    pub draft_profile_display_name: String,
     pub draft_profile_base_mode: String,
     pub draft_profile_model_id: String,
     pub draft_profile_instructions: String,
@@ -672,21 +650,8 @@ pub struct SettingsStore {
     pub isolation_enabled: bool,
     pub isolation_network_allowed: bool,
     pub draft_isolation_writable_paths: String,
-    pub automations: Vec<AutomationItemRow>,
-    pub automation_runs: Vec<AutomationRunRow>,
-    pub automation_schedules: BTreeMap<String, String>,
-    pub automation_run_conversations: BTreeMap<String, String>,
-    pub running_automation_id: String,
-    pub draft_editing_automation_id: String,
-    pub draft_automation_name: String,
-    pub draft_automation_prompt: String,
-    pub draft_automation_schedule_kind: String,
-    pub draft_automation_interval_secs: String,
-    pub draft_automation_cron_expr: String,
-    pub draft_automation_timezone: String,
-    pub draft_automation_permission_mode: String,
-    pub draft_automation_project_id: String,
-    pub draft_automation_cost_limit: String,
+    /// What a run of the built-in workflow may cost, in US dollars.
+    pub draft_flow_cost_limit: String,
     pub draft_legacy_db_path: String,
     pub legacy_preview_ready: bool,
     pub legacy_preview_summary: String,
@@ -736,7 +701,6 @@ impl SettingsStore {
             active_settings_section: SettingsSection::Appearance,
             active_editor: SettingsEditor::None,
             capabilities_subtab: String::from("mcp"),
-            memory_auto_subtab: String::from("memories"),
             advanced_subtab: String::from("profiles"),
             worktrees: None,
             global_usage: super::GlobalUsageOverview::empty_grid_now(),
@@ -772,6 +736,7 @@ impl SettingsStore {
             draft_permission_enabled: true,
             draft_editing_profile_name: String::new(),
             draft_profile_name: String::new(),
+            draft_profile_display_name: String::new(),
             draft_profile_base_mode: String::from("standard"),
             draft_profile_model_id: String::new(),
             draft_profile_instructions: String::new(),
@@ -874,21 +839,7 @@ impl SettingsStore {
             isolation_enabled: false,
             isolation_network_allowed: false,
             draft_isolation_writable_paths: String::new(),
-            automations: Vec::new(),
-            automation_runs: Vec::new(),
-            automation_schedules: BTreeMap::new(),
-            automation_run_conversations: BTreeMap::new(),
-            running_automation_id: String::new(),
-            draft_editing_automation_id: String::new(),
-            draft_automation_name: String::new(),
-            draft_automation_prompt: String::new(),
-            draft_automation_schedule_kind: String::from("interval"),
-            draft_automation_interval_secs: String::from("3600"),
-            draft_automation_cron_expr: String::new(),
-            draft_automation_timezone: String::new(),
-            draft_automation_permission_mode: String::from("ask"),
-            draft_automation_project_id: String::new(),
-            draft_automation_cost_limit: String::new(),
+            draft_flow_cost_limit: String::new(),
             draft_legacy_db_path: String::new(),
             legacy_preview_ready: false,
             legacy_preview_summary: String::new(),

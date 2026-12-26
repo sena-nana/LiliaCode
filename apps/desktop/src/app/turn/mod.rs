@@ -1501,6 +1501,9 @@ impl LiliaDesktopApp {
             .is_conversation_plan_mode(&parsed_conversation);
         self.harness_read()
             .set_conversation_plan_mode(&parsed_conversation, next)?;
+        for session in self.windows.values() {
+            self.read_permission_of_conversations(session.store);
+        }
         store
             .conversation()
             .composer()

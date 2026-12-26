@@ -14,6 +14,7 @@ mod query;
 mod service;
 mod task;
 mod text;
+pub mod workflow;
 
 pub use command::{
     ConversationChange, MilestoneChange, MilestonePatch, NewMilestone, NewTask, ProductCommand,
@@ -31,6 +32,6 @@ pub use overview::{
     project_overview,
 };
 pub use query::{Readiness, readiness, waiting_tasks};
-pub use service::ProductService;
+pub use service::{ProductService, role_agents};
 pub use task::allowed_statuses;
 pub use text::{show_hidden_characters, visible_block, visible_excerpt, visible_line};

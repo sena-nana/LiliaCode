@@ -17,8 +17,8 @@ pub use diff_view::build_diff_view;
 pub use files_view::build_files_view;
 pub use left_rail::{build_left_rail, build_settings_sidebar};
 pub use project_page::{
-    build_complete_early_dialog, build_new_milestone_dialog, build_new_task_dialog,
-    build_project_page, build_start_early_dialog,
+    build_automation_editor, build_complete_early_dialog, build_new_milestone_dialog,
+    build_new_task_dialog, build_project_page, build_start_early_dialog,
 };
 pub use right_rail::build_dock_tool_pane;
 pub use settings::build_settings_view;
@@ -153,6 +153,35 @@ pub(crate) fn truncating_text(value: impl IntoProp<String>) -> El<Text> {
         .flex_shrink(1.0)
         .min_width(LengthSpec::Px(0.0))
         .value(value)
+}
+
+/// The body of a dialog: `content` scrolls if it is too high, and `below` stays in view.
+pub(crate) fn dialog_body(
+    label: &'static str,
+    content: impl IntoView,
+    below: impl IntoView,
+) -> impl IntoView {
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Lg)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            ScrollView::new(ScrollAxes::Vertical)
+                .label(label)
+                .with_layout(|layout| {
+                    layout.width = Some(LengthSpec::Fill);
+                    layout.min_width = Some(LengthSpec::Px(0.0));
+                    layout.min_height = Some(LengthSpec::Px(0.0));
+                    layout.flex_shrink = Some(1.0);
+                    layout.allow_shrink = true;
+                }),
+        )
+        .children(content),
+        below,
+    ))
 }
 
 pub(crate) fn nowrap_text(value: impl IntoProp<String>) -> El<Text> {

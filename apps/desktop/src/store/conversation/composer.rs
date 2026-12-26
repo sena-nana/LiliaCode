@@ -1,15 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lilia_contracts::{ChatAttachment, ChatAttachmentKind};
-use lilia_harness::{EditorContext, LiliaMode, PreparedChatAttachment};
+use lilia_harness::{EditorContext, LiliaMode, LiliaPermissionMode, PreparedChatAttachment};
 use nana_ui::runtime::view::Store;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct CustomProfileRow {
     pub name: String,
+    /// What the user sees instead of the name. No two rows have the same.
+    pub label: String,
     pub base_mode: String,
     pub model_id: String,
+    /// The most it may do by itself in a step of a workflow that has no permission of its own.
+    pub permission_mode: Option<LiliaPermissionMode>,
     pub instruction_preview: String,
     pub is_active: bool,
 }

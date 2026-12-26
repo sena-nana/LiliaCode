@@ -67,6 +67,7 @@
       "forkedFrom",
       "workspace",
       "interruptedAt",
+      "workflowRunId",
       "legacySource",
       "createdAt",
       "updatedAt",

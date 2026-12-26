@@ -1,5 +1,5 @@
 mod capabilities;
-mod memory_auto;
+mod memory;
 mod providers;
 mod system;
 
@@ -24,12 +24,11 @@ use super::{DesktopError, LiliaDesktopApp};
 pub(in crate::app) use capabilities::{
     collect_mcp_elicitation_rows, collect_mcp_extras_and_elicitations, collect_mcp_server_rows,
 };
-pub(in crate::app) use memory_auto::{
-    apply_m10_settings_payload, automation_row_from_spec, automation_run_row_from_record,
-    collect_m10_settings_payload, memory_row_from_record,
+pub(in crate::app) use memory::{
+    apply_m10_settings_payload, collect_m10_settings_payload, memory_row_from_record,
 };
 pub(in crate::app) use providers::{
-    apply_providers_sync_payload, collect_providers_sync_payload, custom_profile_row_from_named,
+    apply_providers_sync_payload, collect_providers_sync_payload, custom_profile_rows,
 };
 pub(in crate::app) use system::migration_run_row_from_record;
 
@@ -82,13 +81,6 @@ impl LiliaDesktopApp {
                             Self::clear_memory_draft(store);
                             store.settings().active_editor().set(SettingsEditor::Memory);
                         }
-                        SettingsEditor::Automation => {
-                            Self::clear_automation_draft(store);
-                            store
-                                .settings()
-                                .active_editor()
-                                .set(SettingsEditor::Automation);
-                        }
                     }
                     let _ = cx.flush_reactive();
                 }
@@ -105,7 +97,6 @@ impl LiliaDesktopApp {
                         SettingsEditor::Profile => Self::reset_custom_profile_form(store),
                         SettingsEditor::PermissionRule => Self::reset_permission_rule_form(store),
                         SettingsEditor::Memory => Self::clear_memory_draft(store),
-                        SettingsEditor::Automation => Self::clear_automation_draft(store),
                     }
                     store.settings().active_editor().set(SettingsEditor::None);
                     let _ = cx.flush_reactive();
@@ -119,20 +110,6 @@ impl LiliaDesktopApp {
                         .settings()
                         .capabilities_subtab()
                         .set(subtab.to_owned());
-                    let _ = cx.flush_reactive();
-                }
-                Ok(())
-            }
-            SettingsMsg::SetMemoryAutoSubtab(subtab) => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .settings()
-                        .memory_auto_subtab()
-                        .set(subtab.to_owned());
-                    if subtab == "memories" {
-                        self.sync_active_project_memory_ids(session.store);
-                    }
                     let _ = cx.flush_reactive();
                 }
                 Ok(())
@@ -300,21 +277,6 @@ impl LiliaDesktopApp {
             SettingsMsg::SaveMemory => self.save_memory_action(window_id, cx),
             SettingsMsg::EditMemory(id) => self.edit_memory_action(window_id, cx, &id),
             SettingsMsg::CancelEditMemory => self.cancel_edit_memory_action(window_id, cx),
-            SettingsMsg::SaveAutomation => self.save_automation_action(window_id, cx),
-            SettingsMsg::EditAutomation(id) => self.edit_automation_action(window_id, cx, &id),
-            SettingsMsg::CancelEditAutomation => self.cancel_edit_automation_action(window_id, cx),
-            SettingsMsg::ToggleAutomation { id, enabled } => {
-                self.toggle_automation_action(window_id, cx, &id, enabled)
-            }
-            SettingsMsg::RunAutomationNow(id) => {
-                self.run_automation_now_action(window_id, cx, context, &id)
-            }
-            SettingsMsg::ManualAutomationRunCompleted { id, name, result } => {
-                self.handle_manual_automation_run_completed(window_id, cx, &id, &name, result)
-            }
-            SettingsMsg::AutomationTickCompleted { runs, error } => {
-                self.handle_automation_tick_completed(window_id, cx, runs, error)
-            }
             SettingsMsg::SetDraftProfileBaseMode(mode) => {
                 self.set_draft_profile_base_mode_action(window_id, cx, mode)
             }
@@ -456,6 +418,7 @@ impl LiliaDesktopApp {
                             store.settings().legacy_preview_ready().set(false);
                             self.sync_store_from_harness(window_id, None, None, Some(msg.clone()))?;
                             apply_m10_settings_payload(store, *m10);
+                            self.automations_changed(window_id, cx, context)?;
                             self.show_toast(store, "success", msg);
                             self.sync_breadcrumb(window_id, cx)?;
                         }
@@ -471,7 +434,6 @@ impl LiliaDesktopApp {
                 if let Some(session) = self.windows.get(&window_id) {
                     apply_m10_settings_payload(session.store, *payload);
                     self.sync_active_project_memory_ids(session.store);
-                    self.sync_automation_extra_maps(session.store);
                     let _ = cx.flush_reactive();
                 }
                 Ok(())
@@ -506,23 +468,14 @@ impl LiliaDesktopApp {
                 payload,
                 toast,
                 clear_memory_draft,
-                clear_automation_draft,
-                refresh_scheduler,
                 error,
             } => {
-                if refresh_scheduler {
-                    self.refresh_automation_scheduler();
-                }
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;
                     apply_m10_settings_payload(store, *payload);
                     self.sync_active_project_memory_ids(store);
-                    self.sync_automation_extra_maps(store);
                     if clear_memory_draft {
                         Self::clear_memory_draft(store);
-                    }
-                    if clear_automation_draft {
-                        Self::clear_automation_draft(store);
                     }
                     if let Some(err) = error {
                         self.show_toast(store, "error", err);
@@ -659,53 +612,6 @@ impl LiliaDesktopApp {
                     let _ = cx.flush_reactive();
                 }
                 Ok(())
-            }
-            SettingsMsg::SetDraftAutomationScheduleKind(kind) => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .settings()
-                        .draft_automation_schedule_kind()
-                        .set(kind.to_owned());
-                    let _ = cx.flush_reactive();
-                }
-                Ok(())
-            }
-            SettingsMsg::ClearDraftAutomationTimezone => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .settings()
-                        .draft_automation_timezone()
-                        .set(String::new());
-                    let _ = cx.flush_reactive();
-                }
-                Ok(())
-            }
-            SettingsMsg::SetDraftAutomationPermissionMode(mode) => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .settings()
-                        .draft_automation_permission_mode()
-                        .set(mode.to_owned());
-                    let _ = cx.flush_reactive();
-                }
-                Ok(())
-            }
-            SettingsMsg::SetDraftAutomationProject(project_id) => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .settings()
-                        .draft_automation_project_id()
-                        .set(project_id);
-                    let _ = cx.flush_reactive();
-                }
-                Ok(())
-            }
-            SettingsMsg::OpenAutomationRunConversation(conversation_id) => {
-                self.open_automation_run_conversation_action(window_id, cx, &conversation_id)
             }
             SettingsMsg::EditPermissionRule(rule_id) => {
                 self.edit_permission_rule_action(window_id, cx, &rule_id)
@@ -972,6 +878,7 @@ impl LiliaDesktopApp {
                     prefs.network_allowed = allowed
                 })
             }
+            SettingsMsg::SaveFlowCostLimit => self.save_flow_cost_limit(window_id, cx),
             SettingsMsg::SaveCommandIsolationPaths => {
                 let Some(session) = self.windows.get(&window_id) else {
                     return Ok(());
@@ -1156,7 +1063,7 @@ impl LiliaDesktopApp {
         {
             let _ = self.reload_provider_selection(store);
         }
-        if section == SettingsSection::MemoryAutomations {
+        if section == SettingsSection::Memory {
             self.sync_active_project_memory_ids(store);
         }
         if section == SettingsSection::Advanced {

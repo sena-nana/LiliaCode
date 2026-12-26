@@ -1,5 +1,6 @@
 //! The tasks and milestones of the projects: loading, live updates and the user's changes.
 
+mod automations;
 mod milestones;
 mod overview;
 
@@ -33,8 +34,8 @@ use crate::messages::{
 use crate::store::{
     Answer, ComposerStoreStoreFields, ConversationStoreStoreFields, MilestoneField, NewTaskDraft,
     NewTaskDraftStoreFields, ProjectPageStoreStoreFields, ProjectPageView, ShellStoreStoreFields,
-    TaskField, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, archive_message,
-    delete_message, edit_draft, show_project_view, task_untracked,
+    TaskAgents, TaskField, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    archive_message, delete_message, edit_draft, show_project_view, show_run, task_untracked,
 };
 
 const GONE: &str = "任务已不存在";
@@ -143,7 +144,9 @@ impl OwnLog {
     ) -> Result<CommandOutcome, CommandError> {
         let needs_revision = !matches!(
             change,
-            TaskChange::LinkConversation(_) | TaskChange::UnlinkConversation(_)
+            TaskChange::LinkConversation(_)
+                | TaskChange::UnlinkConversation(_)
+                | TaskChange::SetRoleAgent { .. }
         );
         let command = ProductCommand::ChangeTask {
             id: id.clone(),
@@ -331,13 +334,17 @@ fn start_conversation(
     let conversation = create_conversation(harness, &task.project_id, &task.title, |id| {
         link(service, id, &task.id)
     })?;
+    forgo_ready_notice(service, &task.id);
+    Ok(conversation)
+}
+
+fn forgo_ready_notice(service: &ProductService, task: &TaskId) {
     if let Ok(meta) = user_command() {
-        let (id, change) = (task.id.clone(), TaskChange::ForgoReadyNotice);
+        let (id, change) = (task.clone(), TaskChange::ForgoReadyNotice);
         let command = ProductCommand::ChangeTask { id, change };
         // If that fails they are told about a task they already started.
         let _ = service.execute(&meta, &command);
     }
-    Ok(conversation)
 }
 
 /// Nothing stays behind if the creation or `prepare` fails.
@@ -417,6 +424,12 @@ impl LiliaDesktopApp {
         }
         let service = Arc::clone(self.harness_read().product_service());
         let tell = self.tasks.all_windows();
+        self.harness_read()
+            .automation_service()
+            .set_listener(Some(Arc::new(move || {
+                tell(&|| ProjectPageMsg::RunsChanged.into());
+            })));
+        let tell = self.tasks.all_windows();
         std::thread::spawn(move || {
             // Without a cursor the whole log is read, which only means more reloads.
             let cursor = service.cursor().unwrap_or(ProductEventSequence::ORIGIN);
@@ -429,6 +442,7 @@ impl LiliaDesktopApp {
                         entity == ProductEntityKind::Task.as_str()
                             || entity == ProductEntityKind::Milestone.as_str()
                             || entity == ProductEntityKind::Conversation.as_str()
+                            || entity == ProductEntityKind::Assignment.as_str()
                     };
                     let events = news.events.into_iter();
                     let changed: Vec<_> = events
@@ -463,8 +477,12 @@ impl LiliaDesktopApp {
                 self.show_project_page(window_id, store, project_id, None);
                 self.sync_breadcrumb(window_id, cx)?;
                 self.load_tasks(window_id, cx, context)?;
+                self.load_automations(window_id, cx, context)?;
             }
-            ProjectPageMsg::Reload => self.load_tasks(window_id, cx, context)?,
+            ProjectPageMsg::Reload => {
+                self.load_tasks(window_id, cx, context)?;
+                self.load_automations(window_id, cx, context)?;
+            }
             ProjectPageMsg::Loaded(loaded) => {
                 self.show_loaded_tasks(window_id, cx, store, *loaded)?;
                 self.refresh_overview(window_id, cx, context, store)?;
@@ -485,7 +503,10 @@ impl LiliaDesktopApp {
                         }
                     }
                 });
+                self.refresh_automation_scheduler();
                 self.load_tasks(window_id, cx, context)?;
+                let selected = page.selected().get_untracked();
+                self.read_agents(window_id, cx, context, store, &selected)?;
             }
             ProjectPageMsg::Select(id) => page.selected().set(id),
             ProjectPageMsg::Change { task_id, change } => {
@@ -531,8 +552,17 @@ impl LiliaDesktopApp {
             ProjectPageMsg::Milestone(message) => {
                 self.handle_milestone_message(window_id, cx, context, store, message)?
             }
+            ProjectPageMsg::Automation(message) => {
+                self.handle_automation_message(window_id, cx, context, store, message)?
+            }
             ProjectPageMsg::Opened(task_id) => {
-                self.see_ready(window_id, cx, context, store, &task_id)?
+                self.see_ready(window_id, cx, context, store, &task_id)?;
+                self.read_agents(window_id, cx, context, store, &task_id)?;
+            }
+            ProjectPageMsg::AgentsRead(agents) => {
+                if agents.task == page.selected().get_untracked() {
+                    page.agents().set(*agents);
+                }
             }
             ProjectPageMsg::OpenTask(task_id) => {
                 let Some(task) = task_untracked(store, &task_id) else {
@@ -559,6 +589,7 @@ impl LiliaDesktopApp {
                 self.save_field(window_id, cx, context, store, &task_id, field)?
             }
             ProjectPageMsg::ChangeDone(done) => {
+                self.read_agents(window_id, cx, context, store, &done.task_id)?;
                 self.show_task_change(store, *done);
                 self.load_tasks(window_id, cx, context)?;
             }
@@ -670,14 +701,40 @@ impl LiliaDesktopApp {
             }
             ProjectPageMsg::StartConversation(task_id) => {
                 if waits_for_others(store, &task_id) {
+                    page.start_early_flow().set(false);
                     page.start_early().set(Some(task_id));
                 } else {
                     self.start_task_conversation(window_id, cx, context, store, &task_id)?
                 }
             }
-            ProjectPageMsg::StartConversationAnyway(task_id) => {
+            ProjectPageMsg::StartFlow(task_id) => {
+                if waits_for_others(store, &task_id) {
+                    page.start_early_flow().set(true);
+                    page.start_early().set(Some(task_id));
+                } else {
+                    self.start_task_flow(window_id, cx, context, store, &task_id)?
+                }
+            }
+            ProjectPageMsg::StartAnyway(task_id) => {
                 page.start_early().set(None);
-                self.start_task_conversation(window_id, cx, context, store, &task_id)?
+                if page.start_early_flow().get_untracked() {
+                    self.start_task_flow(window_id, cx, context, store, &task_id)?
+                } else {
+                    self.start_task_conversation(window_id, cx, context, store, &task_id)?
+                }
+            }
+            ProjectPageMsg::FlowStarted { task_id, run_id } => {
+                page.starting().update(|tasks| {
+                    tasks.remove(&task_id);
+                });
+                if let Some(run) = run_id {
+                    if page.selected().get_untracked() == task_id {
+                        show_project_view(store, ProjectPageView::Automations);
+                        show_run(store, run.clone());
+                    }
+                    self.go_on_with_run(window_id, cx, context, store, run)?;
+                    self.load_automations(window_id, cx, context)?;
+                }
             }
             ProjectPageMsg::ConversationStarted {
                 project_id,
@@ -727,6 +784,11 @@ impl LiliaDesktopApp {
             ProjectPageMsg::RefreshOverview => {
                 self.refresh_overview(window_id, cx, context, store)?
             }
+            ProjectPageMsg::RunsChanged => {
+                self.refresh_automation_scheduler();
+                self.load_automations(window_id, cx, context)?;
+                self.refresh_overview(window_id, cx, context, store)?;
+            }
             ProjectPageMsg::OpenRun(id) => self.open_run(window_id, cx, store, &id)?,
             ProjectPageMsg::OverviewRead(answer) => page
                 .overview()
@@ -761,6 +823,7 @@ impl LiliaDesktopApp {
         if another {
             clear_filters(store);
             page.selected_milestone().set(String::new());
+            show_run(store, String::new());
             page.new_task().tags().set(Vec::new());
         }
         if another || selected.is_some() {
@@ -1270,6 +1333,80 @@ impl LiliaDesktopApp {
             let conversation = start_conversation(harness, &task)?;
             Ok((task.project_id.clone(), conversation, task_prompt(&task)))
         })
+    }
+
+    /// Starts the built-in workflow for a task.
+    fn start_task_flow(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        store: Store<WorkbenchStore>,
+        task_id: &str,
+    ) -> Result<(), DesktopError> {
+        let Some(task) = task_untracked(store, task_id) else {
+            return Ok(());
+        };
+        let starting = store.project_page().starting();
+        let task_id = task_id.to_owned();
+        if starting.with(|tasks| tasks.contains(&task_id)) {
+            return Ok(());
+        }
+        starting.update(|tasks| {
+            tasks.insert(task_id.clone());
+        });
+        let executor = self.harness_read().turn_executor();
+        let limit = self.harness_read().flow_cost_limit_cents();
+        let service = Arc::clone(self.harness_read().product_service());
+        let key = TaskKey::window(window_id, "tasks.start_flow");
+        let work = Task::new(window_id, key, Policy::Queue, move |_| {
+            match executor.start_task_flow(&task.id, limit) {
+                Ok(run) => {
+                    forgo_ready_notice(&service, &task.id);
+                    let run_id = Some(run.id.as_str().to_owned());
+                    TaskOutcome::done(ProjectPageMsg::FlowStarted { task_id, run_id })
+                }
+                Err(error) => {
+                    let failed = "没有开始成功，请重试";
+                    let message = automations::refusal(&error, failed);
+                    let run_id = None;
+                    TaskOutcome::done(ProjectPageMsg::Refused(message))
+                        .with(ProjectPageMsg::FlowStarted { task_id, run_id })
+                }
+            }
+        });
+        self.run_task(cx, context, work)
+    }
+
+    /// Reads who has which role in a task, if it is the one that is shown.
+    fn read_agents(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        store: Store<WorkbenchStore>,
+        task_id: &str,
+    ) -> Result<(), DesktopError> {
+        if task_id.is_empty() || store.project_page().selected().get_untracked() != task_id {
+            return Ok(());
+        }
+        let id = TaskId::new(task_id).map_err(HarnessError::from)?;
+        let executor = self.harness_read().turn_executor();
+        let key = TaskKey::window(window_id, "tasks.agents");
+        let work = Task::new(
+            window_id,
+            key,
+            Policy::ReplacePrevious,
+            move |_| match executor.task_agents(&id) {
+                Ok(agents) => {
+                    let task = id.as_str().to_owned();
+                    let agents = Box::new(TaskAgents { task, agents });
+                    TaskOutcome::done(ProjectPageMsg::AgentsRead(agents))
+                }
+                Err(_) => TaskOutcome::default(),
+            },
+        );
+        self.run_task(cx, context, work)
     }
 
     /// Opens the conversation that `create` makes for a task or milestone, one at a time for each.

@@ -1,6 +1,6 @@
 use lilia_contracts::{
-    ConversationId, LocalDate, MilestoneId, ProductMilestoneStatus, ProductTaskPriority,
-    ProductTaskStatus, ProjectId, TaskId,
+    ConversationId, LocalDate, MilestoneId, ProductMilestoneStatus, ProductRole,
+    ProductTaskPriority, ProductTaskStatus, ProjectId, TaskId,
 };
 use serde::Serialize;
 
@@ -72,8 +72,9 @@ pub struct TaskPatch {
     pub tags: Option<Vec<String>>,
 }
 
-/// Every change needs the expected revision of the task, except for the two that change only the
-/// link of a conversation and the two about the notice that it can start.
+/// Every change needs the expected revision of the task, except for those that leave it as it is:
+/// the two about the link of a conversation, the two about the notice that the task can start and
+/// the one about the agent of a role.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskChange {
@@ -130,6 +131,12 @@ pub enum TaskChange {
     Delete,
     LinkConversation(ConversationId),
     UnlinkConversation(ConversationId),
+    /// Which agent has a role in the task, by the name of its configuration. `None` is the default
+    /// one. Runs that started keep the agents they have.
+    SetRoleAgent {
+        role: ProductRole,
+        agent: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

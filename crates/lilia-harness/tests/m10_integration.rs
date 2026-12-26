@@ -636,18 +636,13 @@ fn m10_automation_crud_toggle_run_now_and_tick_due_persists_workflow_runs() {
     assert!(saved.enabled);
 
     // Tick immediately executes due automation and persists a Completed run.
-    let ticked = runtime.tick_due_automations().expect("tick due");
+    let ticked = support::run_due(&runtime);
     assert_eq!(ticked.len(), 1);
     assert_eq!(ticked[0].status, ProductWorkflowRunStatus::Completed);
     assert_eq!(ticked[0].summary, "AUTOMATION_SUMMARY_0");
 
     // Immediate second tick does NOT re-fire because interval is 3600s.
-    assert!(
-        runtime
-            .tick_due_automations()
-            .expect("second tick")
-            .is_empty()
-    );
+    assert!(support::run_due(&runtime).is_empty());
 
     // Explicit `run_automation_now` runs immediately on demand.
     let manual_run = runtime.run_automation_now("auto-check").expect("run now");

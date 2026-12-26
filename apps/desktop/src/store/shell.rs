@@ -368,6 +368,8 @@ pub struct ConversationRow {
     pub updated_at_ms: i64,
     pub labels: Vec<String>,
     pub forked_from: Option<String>,
+    /// Belongs to a step of a workflow run, from where it is opened.
+    pub of_workflow_run: bool,
 }
 
 impl ConversationRow {
@@ -386,6 +388,7 @@ impl ConversationRow {
                 .forked_from
                 .as_ref()
                 .map(|id| id.as_str().to_owned()),
+            of_workflow_run: conversation.workflow_run_id.is_some(),
         }
     }
 }

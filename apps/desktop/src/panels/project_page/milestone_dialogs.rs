@@ -24,7 +24,7 @@ use crate::store::{
 };
 use crate::target_ids::{self, bind_target};
 
-fn buttons(actions: impl IntoView) -> impl IntoView {
+pub(super) fn buttons(actions: impl IntoView) -> impl IntoView {
     widget(
         Stack::row(0.0)
             .gap_step(SpacingRole::Buttons)

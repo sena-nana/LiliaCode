@@ -71,7 +71,7 @@ pub use browser::{
 };
 pub use command::{
     Actor, IdempotencyKey, Page, PageRequest, ProductCommandMeta, ProductCommandResult,
-    ProductEvent, ProductEventSequence, SortDirection,
+    ProductEvent, ProductEventSequence, SortDirection, TaskSignal,
 };
 pub use context::ChatContextUsage;
 pub use conversation::{
@@ -130,7 +130,8 @@ pub use terminal::{
     TerminalGridSnapshot,
 };
 pub use workflow::{
-    AgentStep, AssignmentStatus, LiliaAgentWorkflow, LiliaReviewTarget, ProductAssignment,
-    ProductWorkflow, ProductWorkflowRun, ProductWorkflowRunStatus, ProductWorkflowStatus,
-    WorkflowAction, WorkflowDefinition, WorkflowStep, WorkflowStepRun,
+    AgentStep, AssignmentStatus, ConditionOutcome, ConditionStep, ConfirmStep, LiliaAgentWorkflow,
+    LiliaReviewTarget, ProductAssignment, ProductRole, ProductWorkflow, ProductWorkflowRun,
+    ProductWorkflowRunStatus, ProductWorkflowStatus, StepCondition, StepRetry, StepWait, TaskEvent,
+    WaitStep, WorkflowAction, WorkflowDefinition, WorkflowStep, WorkflowStepRun,
 };

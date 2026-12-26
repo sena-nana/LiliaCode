@@ -12,6 +12,7 @@ mod review;
 mod session;
 mod snapshots;
 mod stop_generation;
+mod subagents;
 #[path = "../../../../crates/lilia-harness/tests/support/mod.rs"]
 mod support;
 mod turn_result;

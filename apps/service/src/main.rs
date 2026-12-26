@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -332,13 +332,10 @@ fn automation_run_notification_content(
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| {
-                        format!(
-                            "Automation `{}` is waiting for approval.",
-                            run.automation_id
-                        )
+                        format!("Automation `{}` is waiting for you.", run.automation_id)
                     })
             };
-            Some(("LiliaCode Approval Required".to_owned(), body, tag))
+            Some(("LiliaCode Automation Needs You".to_owned(), body, tag))
         }
         "failed" => {
             let body = run
@@ -374,6 +371,7 @@ fn publish_automation_run_event(
             ProductWorkflowRunStatus::Queued => "queued",
             ProductWorkflowRunStatus::Running => "running",
             ProductWorkflowRunStatus::Interrupted => "interrupted",
+            ProductWorkflowRunStatus::Skipped => "skipped",
         }
     };
     bridge.publish_event(
@@ -427,6 +425,9 @@ impl Drop for PublishedServiceAddress {
     }
 }
 
+/// How long an exit waits for the runs it interrupts.
+const PATIENCE_WITH_RUNS: Duration = Duration::from_secs(10);
+
 fn start_service_daemon(
     paths: LiliaDataPaths,
     mode: LiliaMode,
@@ -479,24 +480,47 @@ fn start_service_daemon(
             let _keep_awake = keep_awake_guard;
             let _published_address = published_address;
 
-            let publish = |runs: Result<Vec<_>, _>| match runs {
+            let publish = |runs: Result<Vec<_>, lilia_harness::HarnessError>| match runs {
                 Ok(runs) => {
                     for run in &runs {
                         publish_automation_run_event(&bridge, run);
                     }
                 }
-                Err(error) => eprintln!("warning: automations: {error}"),
+                Err(error) => eprintln!("warning: automations: {}", error.user_message()),
             };
             publish(runtime.automation_service().interrupted_runs());
+            let executor = runtime.turn_executor();
+            let (report, reports) = std::sync::mpsc::channel();
+            let answered = Mutex::new(report.clone());
+            runtime
+                .automation_service()
+                .set_reporter(Some(Arc::new(move |run| {
+                    let answered = answered.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = answered.send(Ok(Some(run)));
+                })));
             while !worker_shutdown.load(Ordering::Acquire) {
-                publish(runtime.tick_due_automations());
+                let report = report.clone();
+                executor.start_due_automations(move |ended| {
+                    let _ = report.send(ended);
+                });
                 let mut slept = Duration::ZERO;
                 let step = Duration::from_millis(25);
                 while slept < tick_interval && !worker_shutdown.load(Ordering::Acquire) {
                     let wait = (tick_interval - slept).min(step);
                     std::thread::sleep(wait);
                     slept += wait;
+                    for ended in reports.try_iter() {
+                        if ended.is_ok() {
+                            // Others may wait for its place.
+                            slept = tick_interval;
+                        }
+                        publish(ended.map(|run| run.into_iter().collect()));
+                    }
                 }
+            }
+            executor.close_automations(PATIENCE_WITH_RUNS);
+            for ended in reports.try_iter() {
+                publish(ended.map(|run| run.into_iter().collect()));
             }
             bridge.shutdown();
         })?;
@@ -1418,7 +1442,7 @@ mod tests {
             assert_eq!(parsed["status"]["hostEnabled"], json!(true));
         }
 
-        // 2. Wait for the background automation tick loop (`runtime.tick_due_automations()`)
+        // 2. Wait for the background automation tick loop (`start_due_automations`)
         // to persist at least one Completed AutomationRunRecord.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut completed_runs = 0usize;
@@ -1798,7 +1822,7 @@ mod tests {
         let (app_title, app_body, _) =
             automation_run_notification_content(&approval_run, "waiting_approval")
                 .expect("approval notification");
-        assert!(app_title.contains("Approval"));
+        assert!(app_title.contains("Needs You"));
         assert_eq!(app_body, "Waiting for bash permission");
     }
 }

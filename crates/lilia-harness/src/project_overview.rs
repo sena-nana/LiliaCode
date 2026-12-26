@@ -4,9 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use lilia_contracts::{
-    ConversationId, LocalDate, ProductConversation, ProductWorkflowRun, ProjectId, WorkflowRunId,
-};
+use lilia_contracts::{ConversationId, LocalDate, ProductConversation, ProjectId, WorkflowRunId};
 use lilia_product::{
     Attention, AttentionReason, AttentionSubject, ProjectOverview, RunFailure, project_overview,
     visible_excerpt, visible_line,
@@ -15,6 +13,7 @@ use lilia_storage::SqliteProductStore;
 use mutsuki_agent_contracts::AgentUsage;
 
 use crate::answered_by::PricedModel;
+use crate::automation_agent::failure_words;
 use crate::conversation_bridge::now_unix_ms;
 use crate::engine::LiliaAgentEngine;
 use crate::runtime::LiliaHarnessRuntime;
@@ -159,17 +158,7 @@ pub(crate) fn spent_usd(
     engine: &LiliaAgentEngine,
     conversation_id: &ConversationId,
 ) -> Result<f64, HarnessError> {
-    let Some(store) = engine.product_store() else {
-        return Ok(0.0);
-    };
-    let conversation = store.get_conversation(conversation_id)?;
-    let sessions = store
-        .sessions_in_project(&conversation.project_id)?
-        .into_iter()
-        .filter(|(owner, _)| owner == conversation_id.as_str())
-        .map(|(_, session)| session)
-        .collect();
-    let used = usage_by_model(engine, &conversation, sessions, true, |_| true);
+    let used = usage_of(engine, conversation_id, |_| true)?;
     if let Some(error) = used.unreadable {
         return Err(error);
     }
@@ -182,6 +171,44 @@ pub(crate) fn spent_usd(
     Ok(costs.sum())
 }
 
+/// Whether a model without a known price was used in the conversation at one of these times.
+pub(crate) fn has_unpriced_usage(
+    engine: &LiliaAgentEngine,
+    conversation_id: &ConversationId,
+    is_in_range: impl Fn(i64) -> bool,
+) -> Result<bool, HarnessError> {
+    let used = usage_of(engine, conversation_id, is_in_range)?;
+    Ok(used.by_model.iter().any(|((model, protocol), usage)| {
+        usage_tokens(usage) > 0
+            && usage_cost_usd(protocol.as_deref(), model.as_deref(), usage).is_none()
+    }))
+}
+
+fn usage_of(
+    engine: &LiliaAgentEngine,
+    conversation_id: &ConversationId,
+    is_in_range: impl Fn(i64) -> bool,
+) -> Result<UsageByModel, HarnessError> {
+    let Some(store) = engine.product_store() else {
+        return Ok(UsageByModel::default());
+    };
+    let conversation = store.get_conversation(conversation_id)?;
+    let sessions = store
+        .sessions_in_project(&conversation.project_id)?
+        .into_iter()
+        .filter(|(owner, _)| owner == conversation_id.as_str())
+        .map(|(_, session)| session)
+        .collect();
+    Ok(usage_by_model(
+        engine,
+        &conversation,
+        sessions,
+        true,
+        is_in_range,
+    ))
+}
+
+#[derive(Default)]
 struct UsageByModel {
     by_model: HashMap<PricedModel, AgentUsage>,
     incomplete: bool,
@@ -300,7 +327,7 @@ impl LiliaHarnessRuntime {
     ) -> Result<ProjectOverview, HarnessError> {
         let store = self.product_store();
         let seen = store.conversations_with_seen_failure(project_id)?;
-        let (runs, said) = self.interrupted_runs(project_id)?;
+        let (runs, said) = self.runs_needing_user(project_id)?;
         let mut conversations = asked_elsewhere;
         conversations.extend(runs);
         for conversation in store.list_conversations()? {
@@ -341,32 +368,6 @@ impl LiliaHarnessRuntime {
         ))
     }
 
-    /// The runs of automations that the exit before this start cut off and nothing followed, with
-    /// the conversations they say it for.
-    fn interrupted_runs(
-        &self,
-        project_id: &ProjectId,
-    ) -> Result<(Vec<Attention>, HashSet<ConversationId>), HarnessError> {
-        let store = self.product_store();
-        let (mut attention, mut said) = (Vec::new(), HashSet::new());
-        for run in self.automation_service().cut_off_runs()? {
-            let is_shown = project_of(store, &run).is_none_or(|id| id == *project_id);
-            let latest = store.list_workflow_runs(Some(run.workflow_id.as_str()))?;
-            let is_latest = latest.first().is_some_and(|latest| latest.id == run.id);
-            let Some(step) = run.steps.last().filter(|_| is_shown && is_latest) else {
-                continue;
-            };
-            said.extend(step.conversation_id.clone());
-            attention.push(Attention {
-                subject: AttentionSubject::Run(run.id),
-                title: visible_line(&run.name),
-                reason: AttentionReason::Interrupted,
-                since: Some(step.started_at),
-            });
-        }
-        Ok((attention, said))
-    }
-
     /// Takes the failure of the last run, or that it was cut off, from the overview. The next run
     /// that fails is news again.
     /// Returns whether the user had not seen it before.
@@ -380,13 +381,17 @@ impl LiliaHarnessRuntime {
         Ok(self.automation_service().forget_cut_off_in(conversation_id) || is_news)
     }
 
-    /// Takes a run that was cut off from the overview, like looking at its conversation does.
-    /// Returns whether the user had not seen it before.
+    /// Takes a run of one step that was cut off from the overview, like looking at its conversation
+    /// does. Returns whether the user had not seen it before. The others stay until the user
+    /// decides about them.
     pub fn mark_run_seen(&self, run: &WorkflowRunId) -> Result<bool, HarnessError> {
         let Some(conversation) = self.automation_service().forget_cut_off(run) else {
             return Ok(false);
         };
-        if let Some(conversation) = conversation {
+        // Another run that was cut off there is still news.
+        if let Some(conversation) = conversation
+            && !self.automation_service().is_cut_off_in(&conversation)
+        {
             self.mark_failure_seen(&conversation)?;
         }
         Ok(true)
@@ -423,12 +428,13 @@ impl LiliaHarnessRuntime {
             .map(|it| it.end.clone())
         {
             Some(TurnEnd::LimitReached) => AttentionReason::LimitReached,
-            Some(TurnEnd::Failed(error)) => {
-                AttentionReason::Failed(error.map(|error| RunFailure {
-                    message: attention_line(&error.message),
+            Some(TurnEnd::Failed(error)) => AttentionReason::Failed(error.map(|error| {
+                RunFailure {
+                    message: failure_words(&error.code)
+                        .map_or_else(|| attention_line(&error.message), str::to_owned),
                     ..error
-                }))
-            }
+                }
+            })),
             Some(TurnEnd::Other) | None => AttentionReason::Failed(None),
         }
     }
@@ -448,14 +454,6 @@ impl LiliaHarnessRuntime {
         let started_at = self.run_states().new_turn_started_at(conversation_id);
         (digest.last_turn_at >= started_at).then_some(digest)
     }
-}
-
-/// The project of a run, or else that of the conversation it took place in.
-fn project_of(store: &SqliteProductStore, run: &ProductWorkflowRun) -> Option<ProjectId> {
-    run.project_id.clone().or_else(|| {
-        let conversation = run.steps.last()?.conversation_id.as_ref()?;
-        Some(store.get_conversation(conversation).ok()?.project_id)
-    })
 }
 
 /// The words of an approval, a question or an error in the overview.

@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 
 use lilia_contracts::ConversationId;
 use lilia_harness::{
-    DiscoveredProviderModel, HarnessError, LiliaHarnessRuntime, LiliaMode, LiliaModelLimits,
-    LiliaPermissionMode, LiliaProfileSpec, LiliaProviderProfile, NamedCustomProfile,
-    PermissionRule, PermissionRuleAction, ProviderConnectionTestResult, WebSearchConfig,
-    WebSearchProviderKind, default_credential_key_for_provider, delete_search_api_key,
-    list_provider_models_with_metadata, test_provider_connection,
+    DEFAULT_AGENT_LABEL, DiscoveredProviderModel, HarnessError, LiliaHarnessRuntime, LiliaMode,
+    LiliaModelLimits, LiliaPermissionMode, LiliaProfileSpec, LiliaProviderProfile,
+    NamedCustomProfile, PermissionRule, PermissionRuleAction, ProviderConnectionTestResult,
+    WebSearchConfig, WebSearchProviderKind, agent_labels, default_credential_key_for_provider,
+    delete_search_api_key, list_provider_models_with_metadata, test_provider_connection,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -19,7 +19,8 @@ use crate::store::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, CustomProfileExtra, CustomProfileRow,
     DraftProviderModelRow, PermissionRuleRow, ProviderDraftSnapshot, ProviderTestStatus,
     SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, WebSearchSettingsState,
-    WorkbenchStore, WorkbenchStoreStoreFields, detected_env_rows_from_harness,
+    WorkbenchStore, WorkbenchStoreStoreFields, agent_label, cents_text,
+    detected_env_rows_from_harness, mode_label_zh, parse_cost_limit_cents,
     permission_mode_label_zh, provider_draft_snapshot, provider_rows_from_profiles,
 };
 
@@ -1092,7 +1093,26 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    pub(in crate::app) fn sync_custom_profiles(&self, store: Store<WorkbenchStore>) {
+    /// The agents are the same in all windows, and automations may have steps for them.
+    fn custom_profiles_changed(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        store: Store<WorkbenchStore>,
+    ) -> Result<(), DesktopError> {
+        for session in self.windows.values() {
+            self.show_custom_profiles(session.store);
+        }
+        self.sync_permission_rules(store);
+        self.automations_changed(window_id, cx, None)
+    }
+
+    pub(crate) fn sync_custom_profiles(&self, store: Store<WorkbenchStore>) {
+        self.show_custom_profiles(store);
+        self.sync_permission_rules(store);
+    }
+
+    fn show_custom_profiles(&self, store: Store<WorkbenchStore>) {
         let conv = store.conversation();
         let settings = store.settings();
         let guard = self.harness_read();
@@ -1105,10 +1125,7 @@ impl LiliaDesktopApp {
             conv.composer().active_profile_name().set(active_name);
         }
         let custom_list = guard.list_custom_profiles().unwrap_or_default();
-        let rows: Vec<CustomProfileRow> = custom_list
-            .iter()
-            .map(|p| custom_profile_row_from_named(p, &active_profile_id))
-            .collect();
+        let rows = custom_profile_rows(&custom_list, &active_profile_id);
         let extras: BTreeMap<String, CustomProfileExtra> = custom_list
             .iter()
             .map(|p| (p.name.clone(), custom_profile_extra_from_spec(&p.spec)))
@@ -1119,8 +1136,6 @@ impl LiliaDesktopApp {
         if settings.custom_profile_extras().get_untracked() != extras {
             settings.custom_profile_extras().set(extras);
         }
-        drop(guard);
-        self.sync_permission_rules(store);
     }
 
     fn sync_command_isolation(&self, store: Store<WorkbenchStore>) {
@@ -1163,8 +1178,45 @@ impl LiliaDesktopApp {
         Ok(saved?)
     }
 
+    fn sync_flow_cost_limit(&self, store: Store<WorkbenchStore>) {
+        let limit = self.harness_read().flow_cost_limit_cents();
+        let limit = limit.map(cents_text).unwrap_or_default();
+        store.settings().draft_flow_cost_limit().set(limit);
+    }
+
+    pub(in crate::app) fn save_flow_cost_limit(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let typed = store.settings().draft_flow_cost_limit().get_untracked();
+        let Ok(limit) = parse_cost_limit_cents(&typed) else {
+            return Ok(());
+        };
+        let before = self.harness_read().flow_cost_limit_cents();
+        let before = before.map(cents_text).unwrap_or_default();
+        self.harness_read().set_flow_cost_limit_cents(limit)?;
+        self.sync_flow_cost_limit(store);
+        for session in self.windows.values() {
+            // What the user types in another window stays.
+            let shown = session.store.settings().draft_flow_cost_limit();
+            if shown.get_untracked() == before {
+                self.sync_flow_cost_limit(session.store);
+            }
+        }
+        self.show_toast(store, "success", "已保存费用上限");
+        self.sync_window_toast(window_id, cx)?;
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
     pub(in crate::app) fn sync_permission_rules(&self, store: Store<WorkbenchStore>) {
         self.sync_command_isolation(store);
+        self.sync_flow_cost_limit(store);
         let rows: Vec<PermissionRuleRow> = self
             .harness_read()
             .list_permission_rules()
@@ -1494,6 +1546,7 @@ impl LiliaDesktopApp {
         let settings = store.settings();
         settings.draft_editing_profile_name().set(String::new());
         settings.draft_profile_name().set(String::new());
+        settings.draft_profile_display_name().set(String::new());
         settings
             .draft_profile_base_mode()
             .set(String::from("standard"));
@@ -1615,9 +1668,28 @@ impl LiliaDesktopApp {
         let parsed_allowlist = parse_csv_or_lines(&tool_allowlist_raw);
         let parsed_providers = parse_csv_or_lines(&context_providers_raw);
 
-        let mut spec = LiliaProfileSpec::default_for_mode(base_mode);
-        if !model_override.trim().is_empty() {
-            spec.model_id = model_override.trim().to_owned();
+        let defaults = LiliaProfileSpec::default_for_mode(base_mode);
+        let mut spec = if editing_trimmed.is_empty() {
+            defaults.clone()
+        } else {
+            let stored = self.harness_read().load_custom_profile(&editing_trimmed);
+            stored.map_err(|_| {
+                let gone = "这个自定义配置已被删除或无法读取，不能继续修改";
+                HarnessError::Profile(gone.into())
+            })?
+        };
+        spec.mode = base_mode;
+        if editing_trimmed != trimmed_name {
+            spec.profile_id = defaults.profile_id;
+        }
+        let model = model_override.trim();
+        if model.is_empty() {
+            spec.model_id = defaults.model_id;
+            spec.provider_instance_id = defaults.provider_instance_id;
+            spec.protocol_family = defaults.protocol_family;
+            spec.adapter_id = defaults.adapter_id;
+        } else {
+            spec.model_id = model.to_owned();
         }
         let custom_lines: Vec<String> = instructions_raw
             .lines()
@@ -1625,12 +1697,19 @@ impl LiliaDesktopApp {
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect();
-        if !custom_lines.is_empty() {
+        let known = lilia_harness::filter_user_custom_instructions(&spec.system_instructions);
+        let known = known.join("\n");
+        let known = known.lines().map(str::trim).filter(|line| !line.is_empty());
+        if !known.eq(custom_lines.iter().map(String::as_str)) {
             spec.system_instructions = custom_lines;
         }
-        spec.tool_allowlist = (!parsed_allowlist.is_empty()).then_some(parsed_allowlist);
+        // An empty list allows no tools, no list allows all.
+        if parsed_allowlist != *spec.tool_allowlist.as_deref().unwrap_or_default() {
+            spec.tool_allowlist = (!parsed_allowlist.is_empty()).then_some(parsed_allowlist);
+        }
         spec.enabled_context_providers = parsed_providers;
         spec.max_steps = max_steps;
+        spec.display_name = Some(settings.draft_profile_display_name().get_untracked());
         spec.default_permission_mode = default_permission_mode;
 
         self.harness_read()
@@ -1649,11 +1728,11 @@ impl LiliaDesktopApp {
         }
 
         Self::reset_custom_profile_form(store);
-        self.sync_custom_profiles(store);
+        self.custom_profiles_changed(window_id, cx, store)?;
         self.show_toast(
             store,
             "success",
-            format!("已保存自定义配置 `{trimmed_name}`"),
+            format!("已保存自定义配置 `{}`", agent_label(store, &trimmed_name)),
         );
         cx.flush_reactive()?;
         Ok(())
@@ -1672,6 +1751,9 @@ impl LiliaDesktopApp {
         let spec = self.harness_read().load_custom_profile(name)?;
         settings.draft_editing_profile_name().set(name.to_owned());
         settings.draft_profile_name().set(name.to_owned());
+        settings
+            .draft_profile_display_name()
+            .set(spec.display_name.unwrap_or_default());
         settings
             .draft_profile_base_mode()
             .set(spec.mode.as_str().to_owned());
@@ -1737,7 +1819,8 @@ impl LiliaDesktopApp {
             .set(spec.mode.as_str().to_owned());
         self.sync_custom_profiles(store);
         let _ = self.sync_runtime_introspection(store);
-        self.show_toast(store, "success", format!("已启用自定义配置 `{name}`"));
+        let label = agent_label(store, name);
+        self.show_toast(store, "success", format!("已启用自定义配置 `{label}`"));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1778,6 +1861,7 @@ impl LiliaDesktopApp {
         let conv = store.conversation();
         let settings = store.settings();
         let was_active = conv.composer().active_profile_name().get_untracked() == name;
+        let label = agent_label(store, name);
         self.harness_write().delete_custom_profile(name)?;
         if was_active {
             self.harness_write().switch_mode(LiliaMode::Standard)?;
@@ -1788,9 +1872,9 @@ impl LiliaDesktopApp {
         {
             Self::reset_custom_profile_form(store);
         }
-        self.sync_custom_profiles(store);
+        self.custom_profiles_changed(window_id, cx, store)?;
         let _ = self.sync_runtime_introspection(store);
-        self.show_toast(store, "info", format!("已删除自定义配置 `{name}`"));
+        self.show_toast(store, "info", format!("已删除自定义配置 `{label}`"));
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1871,8 +1955,26 @@ fn parse_optional_profile_permission_mode(raw: &str) -> Option<LiliaPermissionMo
     LiliaPermissionMode::from_str_lossy(trimmed)
 }
 
-pub(in crate::app) fn custom_profile_row_from_named(
+pub(in crate::app) fn custom_profile_rows(
+    profiles: &[NamedCustomProfile],
+    active_profile_id: &str,
+) -> Vec<CustomProfileRow> {
+    let named = profiles
+        .iter()
+        .map(|one| (one.name.as_str(), one.spec.display_name.as_deref()));
+    let taken = LiliaMode::ALL.map(|mode| mode_label_zh(mode.as_str()));
+    let taken = [&taken[..], &["代码模式", DEFAULT_AGENT_LABEL]].concat();
+    let mut labels = agent_labels(named, &taken);
+    let rows = profiles.iter().map(|profile| {
+        let label = labels.remove(&profile.name);
+        custom_profile_row(profile, label, active_profile_id)
+    });
+    rows.collect()
+}
+
+fn custom_profile_row(
     profile: &NamedCustomProfile,
+    label: Option<String>,
     active_profile_id: &str,
 ) -> CustomProfileRow {
     let instruction_preview =
@@ -1882,8 +1984,10 @@ pub(in crate::app) fn custom_profile_row_from_named(
             .unwrap_or_default();
     CustomProfileRow {
         name: profile.name.clone(),
+        label: label.unwrap_or_else(|| profile.name.clone()),
         base_mode: profile.spec.mode.as_str().to_owned(),
         model_id: profile.spec.model_id.clone(),
+        permission_mode: profile.spec.default_permission_mode,
         instruction_preview,
         is_active: profile.spec.profile_id == active_profile_id,
     }

@@ -304,9 +304,11 @@ fn open_message(subject: &AttentionSubject) -> DesktopMessage {
 
 fn attention_icon(item: &Attention) -> (Icon, SemanticColorRole) {
     match item.reason {
-        AttentionReason::Approval { .. } | AttentionReason::Question(_) => {
-            (tabler::MESSAGE, SemanticColorRole::Warning)
-        }
+        AttentionReason::Approval { .. }
+        | AttentionReason::Question(_)
+        | AttentionReason::Confirmation(_)
+        | AttentionReason::UnclearResult
+        | AttentionReason::TooManyRounds(_) => (tabler::MESSAGE, SemanticColorRole::Warning),
         AttentionReason::Failed(_)
         | AttentionReason::LimitReached
         | AttentionReason::Interrupted => (tabler::ALERT_TRIANGLE, SemanticColorRole::Danger),
@@ -317,6 +319,10 @@ fn attention_icon(item: &Attention) -> (Icon, SemanticColorRole) {
 }
 
 fn reason_text(item: &Attention) -> String {
+    let of = match item.subject {
+        AttentionSubject::Run(_) => "流程",
+        _ => "会话",
+    };
     let with = |what: String, detail: &str| match detail.trim() {
         "" => what,
         detail => format!("{what}：{detail}"),
@@ -331,15 +337,18 @@ fn reason_text(item: &Attention) -> String {
             with(what, &format!("{step} {text}"))
         }
         AttentionReason::Question(text) => with(String::from("会话等你回答"), text),
+        AttentionReason::Confirmation(question) => with(String::from("流程等你确认"), question),
+        AttentionReason::UnclearResult => String::from("流程等你处理：这一步没有给出明确的结论"),
+        AttentionReason::TooManyRounds(found) => with(
+            String::from("流程等你处理：多次修改后仍发现问题"),
+            found.as_deref().unwrap_or_default(),
+        ),
         AttentionReason::Failed(failure) => with(
-            String::from("会话运行失败"),
+            format!("{of}运行失败"),
             failure.as_ref().map_or("", failure_text),
         ),
-        AttentionReason::LimitReached => String::from("会话已达到预算上限"),
-        AttentionReason::Interrupted => match item.subject {
-            AttentionSubject::Run(_) => String::from("自动化运行时被中断"),
-            _ => String::from("会话运行时被中断"),
-        },
+        AttentionReason::LimitReached => format!("{of}已达到预算上限"),
+        AttentionReason::Interrupted => format!("{of}运行时被中断"),
         AttentionReason::Blocked(why) => {
             with(String::from("任务受阻"), why.as_deref().unwrap_or_default())
         }

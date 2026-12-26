@@ -2,7 +2,9 @@ use lilia_harness::ApprovalAnswer;
 use nana_ui::runtime::view::Store;
 
 use super::*;
-use crate::store::{ApprovalRow, WorkbenchStore};
+use crate::store::{
+    ApprovalRow, AutomationsStoreStoreFields, ProjectPageStoreStoreFields, WorkbenchStore,
+};
 
 impl LiliaDesktopApp {
     pub fn toggle_ask_user_option(
@@ -76,6 +78,11 @@ impl LiliaDesktopApp {
                 }
                 guard.set_conversation_lilia_permission_mode(&parsed_conversation, mode)?;
             }
+        }
+        for session in self.windows.values() {
+            let automations = session.store.project_page().automations();
+            automations.default_permission().set(mode);
+            self.read_permission_of_conversations(session.store);
         }
         if was_plan {
             store

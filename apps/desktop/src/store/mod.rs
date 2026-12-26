@@ -1,9 +1,14 @@
 pub mod attention;
+mod automation_merge;
+pub mod automation_runs;
+pub mod automation_steps;
+pub mod automations;
 pub mod conversation;
 pub mod milestones;
 pub mod overlay;
 pub mod project_overview;
 pub mod project_page;
+pub mod schedule;
 pub mod settings;
 pub mod shell;
 pub mod tools;
@@ -19,11 +24,16 @@ use nana_ui::runtime::view::{Store, StorePath};
 use crate::timeline::timeline_entries_from_harness;
 
 pub use attention::*;
+pub use automation_merge::{DraftField, FirstChange, merge_changes};
+pub use automation_runs::*;
+pub use automation_steps::*;
+pub use automations::*;
 pub use conversation::*;
 pub use milestones::*;
 pub use overlay::*;
 pub use project_overview::*;
 pub use project_page::*;
+pub use schedule::*;
 pub use settings::*;
 pub use shell::*;
 pub use tools::*;
@@ -98,7 +108,7 @@ pub enum SettingsSection {
     Providers,
     Permissions,
     Capabilities,
-    MemoryAutomations,
+    Memory,
     Remote,
     Advanced,
 }
@@ -110,7 +120,7 @@ impl SettingsSection {
             Self::Providers => "providers",
             Self::Permissions => "permissions",
             Self::Capabilities => "capabilities",
-            Self::MemoryAutomations => "memory_automations",
+            Self::Memory => "memory",
             Self::Remote => "remote",
             Self::Advanced => "advanced",
         }
@@ -122,7 +132,7 @@ impl SettingsSection {
             Self::Providers => "模型服务",
             Self::Permissions => "权限与安全",
             Self::Capabilities => "能力与扩展",
-            Self::MemoryAutomations => "记忆与定时任务",
+            Self::Memory => "记忆",
             Self::Remote => "远程控制",
             Self::Advanced => "高级与开发者",
         }

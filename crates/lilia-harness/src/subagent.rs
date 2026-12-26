@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -53,6 +53,7 @@ use crate::permission_mode::{
     is_safe_bypass_command, runs_shell_command,
 };
 use crate::plan_mode::PLAN_PROFILE_SUFFIX;
+use crate::profile_store::shortened_display_name;
 use lilia_storage::SqliteProductStore;
 
 pub const SUBAGENT_PLUGIN_ID: &str = "lilia.plugin.subagent";
@@ -246,6 +247,8 @@ pub trait SubagentApprovalBroker: Send + Sync {
 pub struct CustomAgentDefinition {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub system_prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -313,6 +316,7 @@ fn parse_custom_agent_markdown(path: &Path, raw: &str) -> Option<CustomAgentDefi
     }
 
     let mut name: Option<String> = None;
+    let mut display_name: Option<String> = None;
     let mut description: Option<String> = None;
     let mut allowed_tools: Vec<String> = Vec::new();
     let mut model: Option<String> = None;
@@ -350,6 +354,9 @@ fn parse_custom_agent_markdown(path: &Path, raw: &str) -> Option<CustomAgentDefi
                     if !parsed.is_empty() {
                         name = Some(parsed);
                     }
+                }
+                "display-name" | "display_name" | "displayname" => {
+                    display_name = shortened_display_name(&unquote_yaml(val));
                 }
                 "description" => {
                     let parsed = unquote_yaml(val);
@@ -412,6 +419,7 @@ fn parse_custom_agent_markdown(path: &Path, raw: &str) -> Option<CustomAgentDefi
 
     Some(CustomAgentDefinition {
         name: final_name,
+        display_name,
         description,
         system_prompt,
         allowed_tools,
@@ -630,16 +638,60 @@ struct ActiveSubagentEntry {
     active_tool_handle: Option<TaskHandle>,
     /// Conversation (or unbound session) that spawned the run; outlives session forks and compaction.
     owner: String,
+    automation: Option<String>,
     spec: SubagentTaskSpec,
     awaiting_approval: bool,
     inbox: Vec<String>,
 }
 
-/// Background runs by subagent id, and results their owner has not received yet.
+impl ActiveSubagentEntry {
+    fn is_active(&self) -> bool {
+        matches!(
+            self.record.status,
+            SubAgentRunStatus::Queued | SubAgentRunStatus::Running
+        )
+    }
+}
+
+/// The turns that hear about a subagent, all in one conversation.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TurnsOf {
+    owner: String,
+    /// Whose runs they belong to, `None` for the turns of the user.
+    automation: Option<String>,
+}
+
+impl TurnsOf {
+    fn hear_of(&self, entry: &ActiveSubagentEntry) -> bool {
+        self.owner == entry.owner && self.automation == entry.automation
+    }
+
+    /// The subagents that others started may be allowed more than a run.
+    fn may_reach(&self, id: &str, entry: &ActiveSubagentEntry) -> Result<(), HarnessError> {
+        if self.automation.is_none() || self.hear_of(entry) {
+            return Ok(());
+        }
+        Err(HarnessError::Agent(format!(
+            "subagent `{id}` was not started by this workflow"
+        )))
+    }
+}
+
+/// Which subagents of a conversation are meant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartedBy {
+    Anyone,
+    /// Turns of workflow runs.
+    Runs,
+    /// The turn at work, or an earlier one of the same kind.
+    ThisTurn,
+}
+
+/// Background runs by subagent id, and results that were not received yet.
 #[derive(Default)]
 struct BackgroundRuns {
-    running: BTreeMap<String, String>,
-    finished: BTreeMap<String, Vec<SubagentRunOutcome>>,
+    running: BTreeMap<String, TurnsOf>,
+    finished: BTreeMap<TurnsOf, Vec<SubagentRunOutcome>>,
 }
 
 /// A running turn numbers the events of its session itself, so nothing else may write any. Statuses
@@ -685,7 +737,7 @@ fn event_meta(event_id: String, at_ms: i64) -> AgentEventMeta {
 }
 
 const SUBAGENT_MODEL_META: &str = "subagent_model";
-const DEFAULT_ROLE: &str = "worker";
+pub(crate) const DEFAULT_ROLE: &str = "worker";
 
 fn session_title(role: &str) -> String {
     format!("Subagent ({role})")
@@ -863,6 +915,10 @@ pub struct SubagentManager {
     live_tx: broadcast::Sender<SubagentLiveUpdate>,
     approval_broker: RwLock<Option<Arc<dyn SubagentApprovalBroker>>>,
     unattended_owners: Mutex<BTreeMap<String, usize>>,
+    /// Sessions of subagents that were started while nobody watched.
+    unattended_children: Mutex<HashSet<String>>,
+    /// By conversation, the automation whose run was there last.
+    automations: Mutex<BTreeMap<String, String>>,
     background: Mutex<BackgroundRuns>,
     background_changed: Condvar,
 }
@@ -1012,6 +1068,8 @@ impl SubagentManager {
             live_tx,
             approval_broker: RwLock::new(None),
             unattended_owners: Mutex::default(),
+            unattended_children: Mutex::default(),
+            automations: Mutex::default(),
             background: Mutex::default(),
             background_changed: Condvar::new(),
         }
@@ -1139,16 +1197,45 @@ impl SubagentManager {
         let _ = save_worktree_index(home, &guard);
     }
 
-    fn parent_is_bypass(&self, parent_session_id: &str) -> bool {
-        self.permission_modes.as_ref().is_some_and(|pm| {
-            let conversation_mode = resolve_conversation_id_for_session(
-                self.product_store.as_deref(),
-                Some(&self.parent_sessions),
-                parent_session_id,
-            )
-            .and_then(|tid| pm.lilia_mode_for(&tid));
-            conversation_mode.or_else(|| pm.global_default()) == Some(LiliaPermissionMode::Bypass)
-        })
+    /// The mode in which a subagent works now. `None` if the user chose none.
+    fn child_mode(
+        &self,
+        parent_session_id: &str,
+        child_session_id: &str,
+    ) -> Option<LiliaPermissionMode> {
+        let conversation = self.conversation_of(parent_session_id);
+        let resolver = self.prompt_resolver.as_ref();
+        if let (Some(resolver), Some(conversation)) = (resolver, &conversation)
+            && resolver.is_plan_mode_enabled(conversation)
+        {
+            return Some(LiliaPermissionMode::ReadOnly);
+        }
+        self.permission_modes
+            .as_ref()?
+            .mode_of_session(conversation.as_ref(), Some(child_session_id))
+    }
+
+    fn conversation_of(&self, session_id: &str) -> Option<lilia_contracts::ConversationId> {
+        resolve_conversation_id_for_session(
+            self.product_store.as_deref(),
+            Some(&self.parent_sessions),
+            session_id,
+        )
+    }
+
+    /// What the turn that starts a subagent now allows, and whether somebody watches it, holds for
+    /// the subagent whatever comes after that turn.
+    fn note_limits_of_child(&self, parent_session_id: &str, child_session_id: &str) {
+        if let Some(modes) = &self.permission_modes
+            && let Some(conversation) = self.conversation_of(parent_session_id)
+        {
+            modes.note_subagent(child_session_id, &conversation);
+        }
+        if self.is_unattended(parent_session_id)
+            && let Ok(mut children) = self.unattended_children.lock()
+        {
+            children.insert(child_session_id.to_owned());
+        }
     }
 
     /// Whether the user allowed `tool` for the rest of the parent's session, for this input too.
@@ -1204,6 +1291,41 @@ impl SubagentManager {
         .map_or_else(|| session_id.to_owned(), |id| id.as_str().to_owned())
     }
 
+    /// From now on the runs in the conversation are those of `automation`.
+    pub(crate) fn note_automation(&self, conversation_id: &str, automation: &str) {
+        if let Ok(mut automations) = self.automations.lock() {
+            automations.insert(conversation_id.to_owned(), automation.to_owned());
+        }
+    }
+
+    fn turns_in(&self, owner: String, is_of_run: bool) -> TurnsOf {
+        let automations = self.automations.lock();
+        let last = || automations.ok()?.get(&owner).cloned();
+        TurnsOf {
+            automation: is_of_run.then(|| last().unwrap_or_default()),
+            owner,
+        }
+    }
+
+    /// The turns that hear about a subagent that is started now.
+    fn turns_of_child(&self, parent_session_id: &str, child_session_id: &str) -> TurnsOf {
+        let modes = self.permission_modes.as_ref();
+        let is_of_run = modes.is_some_and(|modes| modes.is_subagent_of_run(child_session_id));
+        self.turns_in(self.owner_of(parent_session_id), is_of_run)
+    }
+
+    /// Whether the turn at work in `session_id` is one of a workflow run.
+    fn is_turn_of_run(&self, session_id: &str) -> bool {
+        self.permission_modes
+            .as_ref()
+            .zip(self.conversation_of(session_id))
+            .is_some_and(|(modes, conversation)| modes.mode_of_run(&conversation).is_some())
+    }
+
+    pub(crate) fn turns_of(&self, session_id: &str) -> TurnsOf {
+        self.turns_in(self.owner_of(session_id), self.is_turn_of_run(session_id))
+    }
+
     /// Until the guard drops, nobody is there to answer approval requests for `conversation_id`.
     pub(crate) fn mark_unattended(self: &Arc<Self>, conversation_id: &str) -> UnattendedGuard {
         if let Ok(mut guard) = self.unattended_owners.lock() {
@@ -1215,34 +1337,42 @@ impl SubagentManager {
         }
     }
 
+    /// The same as when it started holds for the session of a subagent.
     pub(crate) fn is_unattended(&self, session_id: &str) -> bool {
+        if session_id.starts_with(CHILD_SESSION_PREFIX) {
+            let children = self.unattended_children.lock();
+            return children.is_ok_and(|children| children.contains(session_id));
+        }
         let owner = self.owner_of(session_id);
         self.unattended_owners
             .lock()
             .is_ok_and(|guard| guard.contains_key(&owner))
     }
 
-    /// Whether any run of `parent_session_id` is active, and whether one waits for approval.
+    /// Whether a subagent is active that the turn of `parent_session_id` hears about, and whether
+    /// one waits for approval.
     pub(crate) fn activity(&self, parent_session_id: &str) -> (bool, bool) {
-        let owner = self.owner_of(parent_session_id);
+        let turns = self.turns_of(parent_session_id);
         let Ok(guard) = self.entries.lock() else {
             return (false, false);
         };
         guard
             .values()
-            .filter(|entry| {
-                entry.owner == owner
-                    && matches!(
-                        entry.record.status,
-                        SubAgentRunStatus::Queued | SubAgentRunStatus::Running
-                    )
-            })
+            .filter(|entry| turns.hear_of(entry) && entry.is_active())
             .fold((false, false), |(_, waiting), entry| {
                 (true, waiting || entry.awaiting_approval)
             })
     }
 
-    /// Takes finished background results, waiting up to `timeout` until nothing (of `ids`) runs.
+    pub(crate) fn has_active(&self, conversation: &lilia_contracts::ConversationId) -> bool {
+        self.entries.lock().is_ok_and(|entries| {
+            let mut entries = entries.values();
+            entries.any(|entry| entry.owner == conversation.as_str() && entry.is_active())
+        })
+    }
+
+    /// Takes the finished background results that are for the turn of `parent_session_id`, waiting
+    /// up to `timeout` until nothing (of `ids`) runs.
     pub(crate) fn wait_background(
         &self,
         parent_session_id: &str,
@@ -1250,7 +1380,7 @@ impl SubagentManager {
         timeout: Option<Duration>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> (Vec<SubagentRunOutcome>, Vec<String>) {
-        let owner = self.owner_of(parent_session_id);
+        let turns = self.turns_of(parent_session_id);
         let deadline = timeout.map(|limit| Instant::now() + limit);
         let wanted = |id: &str| ids.is_empty() || ids.iter().any(|item| item.trim() == id);
         let Ok(mut guard) = self.background.lock() else {
@@ -1260,17 +1390,20 @@ impl SubagentManager {
             let running: Vec<String> = guard
                 .running
                 .iter()
-                .filter(|(id, run_owner)| **run_owner == owner && wanted(id))
+                .filter(|(id, told)| **told == turns && wanted(id))
                 .map(|(id, _)| id.clone())
                 .collect();
+            if is_cancelled() {
+                return (Vec::new(), running);
+            }
             let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-            if running.is_empty() || expired || is_cancelled() {
-                let mut finished = guard.finished.remove(&owner).unwrap_or_default();
+            if running.is_empty() || expired {
+                let mut finished = guard.finished.remove(&turns).unwrap_or_default();
                 let kept: Vec<SubagentRunOutcome> = finished
                     .extract_if(.., |run| !wanted(&run.subagent_id))
                     .collect();
                 if !kept.is_empty() {
-                    guard.finished.insert(owner, kept);
+                    guard.finished.insert(turns, kept);
                 }
                 return (finished, running);
             }
@@ -1281,6 +1414,16 @@ impl SubagentManager {
                 return (Vec::new(), Vec::new());
             };
             guard = next;
+        }
+    }
+
+    /// Returns results that `turns` took and could not use.
+    pub(crate) fn put_back(&self, turns: TurnsOf, results: Vec<SubagentRunOutcome>) {
+        if !results.is_empty()
+            && let Ok(mut guard) = self.background.lock()
+        {
+            let finished = guard.finished.entry(turns).or_default();
+            finished.splice(0..0, results);
         }
     }
 
@@ -1334,7 +1477,7 @@ impl SubagentManager {
             return Err(HarnessError::Agent("message must not be empty".into()));
         }
         let target = subagent_id.trim();
-        let owner = self.owner_of(parent_session_id);
+        let turns = self.turns_of(parent_session_id);
         let (spec, child_session_id) = {
             let mut guard = self
                 .entries
@@ -1342,12 +1485,10 @@ impl SubagentManager {
                 .map_err(|_| HarnessError::Runtime("subagent registry mutex poisoned".into()))?;
             let entry = guard
                 .get_mut(target)
-                .filter(|entry| entry.owner == owner)
+                .filter(|entry| entry.owner == turns.owner)
                 .ok_or_else(|| HarnessError::Agent(format!("unknown subagent `{target}`")))?;
-            if matches!(
-                entry.record.status,
-                SubAgentRunStatus::Queued | SubAgentRunStatus::Running
-            ) {
+            if entry.is_active() {
+                turns.may_reach(target, entry)?;
                 entry.inbox.push(message.to_owned());
                 return Ok(target.to_owned());
             }
@@ -1387,8 +1528,9 @@ impl SubagentManager {
         request: SubagentSpawnRequest,
         prior_messages: &[AgentMessage],
     ) -> Result<Vec<String>, HarnessError> {
-        let plan = Arc::new(self.plan_spawn(parent_session_id, parent_permission_mode, &request)?);
-        let owner = self.owner_of(parent_session_id);
+        let plan =
+            Arc::new(self.plan_spawn(parent_session_id, parent_permission_mode, &request)?);
+        let turns = self.turns_of(parent_session_id);
         let is_parallel = plan.task_specs.len() > 1;
         let ids: Vec<String> = plan
             .task_specs
@@ -1400,21 +1542,28 @@ impl SubagentManager {
                 .background
                 .lock()
                 .map_err(|_| HarnessError::Runtime("background subagent lock poisoned".into()))?;
-            let active = guard.running.values().filter(|id| **id == owner).count();
+            let running = guard.running.values();
+            let active: Vec<_> = running.filter(|told| told.owner == turns.owner).collect();
+            let of_others = active.iter().filter(|told| **told != &turns).count();
+            let active = active.len();
             if active + ids.len() > MAX_PARALLEL_SUBAGENTS {
                 ids.iter().for_each(|id| self.forget_turn(id));
+                let others = match of_others {
+                    0 => String::new(),
+                    n => format!(", {n} of them started by others in this conversation"),
+                };
                 return Err(HarnessError::Agent(format!(
-                    "at most {MAX_PARALLEL_SUBAGENTS} background subagents may run at once ({active} running)"
+                    "at most {MAX_PARALLEL_SUBAGENTS} background subagents may run at once ({active} running{others})"
                 )));
             }
             for id in &ids {
-                guard.running.insert(id.clone(), owner.clone());
+                guard.running.insert(id.clone(), turns.clone());
             }
         }
         for (index, id) in ids.iter().enumerate() {
             let manager = Arc::clone(self);
             let plan = Arc::clone(&plan);
-            let (id, owner) = (id.clone(), owner.clone());
+            let id = id.clone();
             let parent_session_id = parent_session_id.to_owned();
             let parent_call_id = parent_call_id.map(str::to_owned);
             let prior_messages = prior_messages.to_vec();
@@ -1440,9 +1589,12 @@ impl SubagentManager {
                 let outcome = result.unwrap_or_else(|err| {
                     failed_outcome(id.clone(), spec, &plan.budget, &err.to_string())
                 });
-                if let Ok(mut guard) = manager.background.lock() {
-                    guard.running.remove(&id);
-                    guard.finished.entry(owner).or_default().push(outcome);
+                let is_stopped = manager.is_stopped(&id);
+                if let Ok(mut guard) = manager.background.lock()
+                    && let Some(told) = guard.running.remove(&id)
+                    && !is_stopped
+                {
+                    guard.finished.entry(told).or_default().push(outcome);
                 }
                 manager.background_changed.notify_all();
             });
@@ -1453,15 +1605,24 @@ impl SubagentManager {
     fn next_subagent_id(&self, parent_session_id: &str) -> String {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let id = format!("sub-{seq}-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let child = child_session_id(&id);
         if let Some(hook) = &self.tool_hook {
-            hook.on_spawn(&child_session_id(&id), parent_session_id);
+            hook.on_spawn(&child, parent_session_id);
         }
+        self.note_limits_of_child(parent_session_id, &child);
         id
     }
 
     fn forget_turn(&self, subagent_id: &str) {
+        let child = child_session_id(subagent_id);
         if let Some(hook) = &self.tool_hook {
-            hook.on_end(&child_session_id(subagent_id));
+            hook.on_end(&child);
+        }
+        if let Some(modes) = &self.permission_modes {
+            modes.forget_subagent(&child);
+        }
+        if let Ok(mut children) = self.unattended_children.lock() {
+            children.remove(&child);
         }
     }
 
@@ -1472,14 +1633,15 @@ impl SubagentManager {
         Some(Arc::clone(&guard.get(id)?.cancel_flag))
     }
 
+    /// Those that the turn at work in `parent_session_id` hears of.
     pub fn list_for_parent(&self, parent_session_id: &str) -> Vec<SubagentRecord> {
-        let owner = self.owner_of(parent_session_id);
+        let turns = self.turns_of(parent_session_id);
         let Ok(guard) = self.entries.lock() else {
             return Vec::new();
         };
         guard
             .values()
-            .filter(|entry| entry.owner == owner)
+            .filter(|entry| turns.hear_of(entry))
             .map(|entry| entry.record.clone())
             .collect()
     }
@@ -1868,20 +2030,47 @@ impl SubagentManager {
         Ok(!stopped.is_empty())
     }
 
-    /// Aborts all active subagents belonging to `parent_session_id`.
-    pub fn abort_all_for_parent(&self, parent_session_id: &str) -> usize {
-        let stopped = self.stop_calls_for_parent(parent_session_id);
+    /// Like [`Self::abort_subagent`], on behalf of the turn at work in `parent_session_id`.
+    fn cancel_by_turn(
+        &self,
+        parent_session_id: &str,
+        subagent_id: &str,
+    ) -> Result<bool, HarnessError> {
+        let turns = self.turns_of(parent_session_id);
+        if let Ok(entries) = self.entries.lock()
+            && let Some(entry) = entries.get(subagent_id)
+            && entry.owner == turns.owner
+        {
+            turns.may_reach(subagent_id, entry)?;
+        }
+        self.abort_subagent(parent_session_id, subagent_id)
+    }
+
+    /// Aborts the active subagents belonging to `parent_session_id` and returns how many.
+    pub(crate) fn abort_for_parent(
+        &self,
+        parent_session_id: &str,
+        by: StartedBy,
+    ) -> Result<usize, HarnessError> {
+        let stopped = self.stop_calls_for_parent(parent_session_id, by)?;
         self.cancel_stopped(&stopped);
         self.end_stopped(parent_session_id, &stopped);
-        stopped.len()
+        Ok(stopped.len())
     }
 
     /// No call of the subagents starts from now on. [`Self::cancel_stopped`] and then
     /// [`Self::end_stopped`] end what they are doing.
-    pub(crate) fn stop_calls_for_parent(&self, parent_session_id: &str) -> Vec<StoppedSubagent> {
-        let owner = self.owner_of(parent_session_id);
-        self.mark_stopped(|_, entry| entry.owner == owner)
-            .unwrap_or_default()
+    pub(crate) fn stop_calls_for_parent(
+        &self,
+        parent_session_id: &str,
+        by: StartedBy,
+    ) -> Result<Vec<StoppedSubagent>, HarnessError> {
+        let turns = self.turns_of(parent_session_id);
+        self.mark_stopped(|_, entry| match by {
+            StartedBy::Anyone => entry.owner == turns.owner,
+            StartedBy::Runs => entry.owner == turns.owner && entry.automation.is_some(),
+            StartedBy::ThisTurn => turns.hear_of(entry),
+        })
     }
 
     fn mark_stopped(
@@ -1894,11 +2083,7 @@ impl SubagentManager {
             .map_err(|_| HarnessError::Runtime("subagent registry mutex poisoned".into()))?;
         let mut stopped = Vec::new();
         for (id, entry) in guard.iter_mut() {
-            let is_active = matches!(
-                entry.record.status,
-                SubAgentRunStatus::Queued | SubAgentRunStatus::Running
-            );
-            if !is_active || !is_meant(id, entry) {
+            if !entry.is_active() || !is_meant(id, entry) {
                 continue;
             }
             entry.cancel_flag.store(true, Ordering::SeqCst);
@@ -2248,6 +2433,11 @@ impl SubagentManager {
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
+        // The turn may have ended since it started one in the background.
+        let told = self.background.lock().ok();
+        let told = told.and_then(|runs| runs.running.get(&subagent_id).cloned());
+        let TurnsOf { owner, automation } =
+            told.unwrap_or_else(|| self.turns_of_child(parent_session_id, &child_session_id));
         if let Ok(mut guard) = self.entries.lock() {
             guard.insert(
                 subagent_id.clone(),
@@ -2265,7 +2455,8 @@ impl SubagentManager {
                     cancel_flag: Arc::clone(&cancel_flag),
                     cancel_notify: Arc::clone(&cancel_notify),
                     active_tool_handle: None,
-                    owner: self.owner_of(parent_session_id),
+                    owner,
+                    automation,
                     spec: spec.clone(),
                     awaiting_approval: false,
                     inbox: Vec::new(),
@@ -3106,7 +3297,9 @@ impl SubagentManager {
                 );
             }
 
-            if generated.tool_calls.is_empty() && step + 1 < max_steps && self.has_inbox(subagent_id)
+            if generated.tool_calls.is_empty()
+                && step + 1 < max_steps
+                && self.has_inbox(subagent_id)
             {
                 continue;
             }
@@ -3169,6 +3362,12 @@ impl SubagentManager {
                     },
                 });
 
+                // The user may have lowered it since the subagent started.
+                let mode_now = self.child_mode(parent_session_id, child_session_id);
+                let child_permission_mode = mode_now.map_or(child_permission_mode, |now| {
+                    let own = LiliaPermissionMode::from_agent_mode(child_permission_mode);
+                    own.at_most(now).as_agent_mode()
+                });
                 let (tool_content, is_error, err_opt) = match child_tool_map.get(&tool_call.name) {
                     None => {
                         let err = AgentError::new(
@@ -3242,7 +3441,7 @@ impl SubagentManager {
                         } else {
                             Ok(tool_call.input.clone())
                         };
-                        let parent_is_bypass = self.parent_is_bypass(parent_session_id);
+                        let parent_is_bypass = mode_now == Some(LiliaPermissionMode::Bypass);
                         let broker_approval = if let Ok(ref eff_in) = effective_input
                             && descriptor.requires_approval
                             && !subagent_tool_auto_approved(
@@ -3276,7 +3475,7 @@ impl SubagentManager {
                                 self.set_awaiting_approval(subagent_id, true);
                                 self.emit_live_update(parent_session_id, subagent_id);
                                 let broker =
-                                    broker.filter(|_| !self.is_unattended(parent_session_id));
+                                    broker.filter(|_| !self.is_unattended(child_session_id));
                                 let decision = broker.and_then(|broker| {
                                     broker.request_approval(
                                         parent_session_id,
@@ -3863,7 +4062,7 @@ impl SubagentToolRunner {
                     })?;
                 let cancelled = self
                     .manager
-                    .abort_subagent(parent_session_id, subagent_id)
+                    .cancel_by_turn(parent_session_id, subagent_id)
                     .map_err(|err| AgentError::new("subagent.cancel_failed", err.to_string()))?;
                 Ok(json!({ "subagent_id": subagent_id, "cancelled": cancelled }))
             }
@@ -4645,7 +4844,7 @@ mod tests {
         .expect("write home reviewer");
         std::fs::write(
             ws.join(".claude").join("agents").join("reviewer.md"),
-            "---\nname: reviewer\ndescription: Security auditor\ntools: workspace.read_file, coding.git_diff\nmodel: claude-sonnet-4-6\nmax_steps: 4\npermissionMode: readOnly\n---\nFocus on security and edge cases.",
+            "---\nname: reviewer\ndescription: Security auditor\ntools: workspace.read_file, coding.git_diff\ndisplay-name: \"代码审查\"\nmodel: claude-sonnet-4-6\nmax_steps: 4\npermissionMode: readOnly\n---\nFocus on security and edge cases.",
         )
         .expect("write claude reviewer");
         std::fs::write(
@@ -4667,6 +4866,7 @@ mod tests {
         );
         assert_eq!(reviewer.model.as_deref(), Some("claude-sonnet-4-6"));
         assert_eq!(reviewer.max_steps, Some(4));
+        assert_eq!(reviewer.display_name.as_deref(), Some("代码审查"));
         assert_eq!(reviewer.permission_mode.as_deref(), Some("readOnly"));
         assert_eq!(reviewer.system_prompt, "Focus on security and edge cases.");
 

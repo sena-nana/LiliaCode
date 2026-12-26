@@ -740,7 +740,7 @@ async fn handle_sse_events<S: AsyncRead + AsyncWrite + Unpin>(
         .get("taskId")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let last_event_id = req.last_event_id();
+    let last_event_id = req.last_event_id().map(|id| manager.known_event_id(id));
 
     let auth_mgr = Arc::clone(&manager);
     let auth_result = tokio::task::spawn_blocking(move || {
@@ -1291,6 +1291,73 @@ mod tests {
             "expected replayed turn.completed frame after Last-Event-ID, got: {parsed:?}"
         );
         drop(stream);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_client_ahead_of_the_clock_gets_the_events_there_are_and_new_ones() {
+        use serde_json::Value;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(RemoteControlManager::open_in_dir(dir.path()).unwrap());
+        manager.set_host_enabled(true).unwrap();
+        let handler = |_: &str, request: Value| -> Result<Value, RemoteError> { Ok(request) };
+        let handle = start_bridge(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::clone(&manager),
+            Arc::new(handler),
+        )
+        .await
+        .unwrap();
+        let addr = handle.local_addr();
+        let ticket = manager.start_pairing(&handle.bridge_url()).unwrap();
+        let paired: Value = reqwest::Client::new()
+            .post(format!("{}/pair", handle.bridge_url()))
+            .json(&serde_json::json!({
+                "ticketId": ticket.ticket_id,
+                "challenge": ticket.challenge,
+                "deviceName": "Probe",
+                "protocolVersion": 1,
+                "androidEndpoint": { "endpointId": "probe" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bearer = paired["authToken"].as_str().unwrap();
+        let publish = |kind| manager.publish_event(kind, None, None, Value::Null).id;
+        let next = publish("test.before") + 1;
+
+        for ahead in [next, next + 3_600_000] {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let timestamp = unix_ms();
+            let signature = crate::sign_remote_request(bearer, timestamp, b"");
+            let request = format!(
+                "GET /events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\n\
+                 X-Lilia-Timestamp: {timestamp}\r\nX-Lilia-Signature: {signature}\r\n\
+                 Last-Event-ID: {ahead}\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut received = String::new();
+            for wanted in ["test.before", "test.live"] {
+                let read = async {
+                    let mut buffer = [0u8; 4096];
+                    while !received.contains(wanted) {
+                        let count = stream.read(&mut buffer).await.unwrap();
+                        assert_ne!(count, 0, "{received}");
+                        received.push_str(&String::from_utf8_lossy(&buffer[..count]));
+                    }
+                };
+                let in_time = tokio::time::timeout(Duration::from_secs(20), read).await;
+                assert!(in_time.is_ok(), "no {wanted}");
+                if wanted == "test.before" {
+                    // The next connection is ahead of this one too.
+                    publish("test.live");
+                }
+            }
+        }
         handle.shutdown().await;
     }
 }

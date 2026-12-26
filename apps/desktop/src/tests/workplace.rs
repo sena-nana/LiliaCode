@@ -66,7 +66,7 @@ impl Desk {
         self.send(ConversationMsg::SubmitPrompt);
     }
 
-    fn try_click(&mut self, target: &str) -> Value {
+    pub(super) fn try_click(&mut self, target: &str) -> Value {
         let answer = crate::agent_debug::handle_sync_request(
             &mut self.app,
             WindowId::PRIMARY,

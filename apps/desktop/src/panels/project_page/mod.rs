@@ -1,6 +1,9 @@
-//! The overview of a project and its tasks and milestones: a list by status and, beside it, the
-//! one being looked at.
+//! The overview of a project and its tasks, milestones and automations: a list by status and,
+//! beside it, the one being looked at.
 
+mod automation_detail;
+mod automation_editor;
+mod automations;
 mod date_field;
 mod dependencies;
 mod detail;
@@ -12,10 +15,15 @@ mod new_task;
 mod overview;
 mod parts;
 pub(super) mod picker;
+mod run_detail;
+mod steps;
+mod task_team;
 
+pub use automation_editor::build_automation_editor;
 pub use dependencies::build_start_early_dialog;
 pub use milestone_dialogs::{build_complete_early_dialog, build_new_milestone_dialog};
 pub use new_task::build_new_task_dialog;
+pub(crate) use parts::bring_into_view;
 
 use std::sync::Arc;
 
@@ -27,25 +35,28 @@ use nana_ui::runtime::view::{
     signal, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, ControlSize, IconGlyph, LengthSpec, SegmentedControl,
+    Activate, AlignSpec, ControlSize, IconButton, IconGlyph, LengthSpec, SegmentedControl,
     SegmentedOptionChosen, SelectionChrome, SemanticColorRole, SizeChanged, Stack, View,
     ViewContext,
 };
 use nana_ui::theme::HAIRLINE;
 use nana_ui::{ButtonKind, Icon};
 
-use crate::messages::{DesktopMessage, MilestoneMsg, ProjectPageMsg};
+use crate::messages::{AutomationMsg, DesktopMessage, MilestoneMsg, ProjectPageMsg};
 use crate::panels::left_rail::format_relative_time_compact;
 use crate::store::{
-    ConversationAttention, ConversationRow, ProjectPageStoreStoreFields, ProjectPageView,
-    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, conversation_attention,
-    project_view, show_project_view,
+    AutomationsStoreStoreFields, ConversationAttention, ConversationRow,
+    ProjectPageStoreStoreFields, ProjectPageView, ShellStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, conversation_attention, count_automations, project_view,
+    show_project_view,
 };
 use crate::target_ids::{self, bind_target};
 
 const DETAIL_WIDTH_PX: f32 = 372.0;
 /// Below this the detail takes the place of the list.
 const SIDE_BY_SIDE_MIN_WIDTH_PX: f32 = 760.0;
+/// Below this there is no room for the tabs and the label of the button beside them.
+const LABELLED_MIN_WIDTH_PX: f32 = 480.0;
 const TABS_INSET_PX: f32 = 12.0;
 const STATUS_ICON_PX: f32 = 14.0;
 
@@ -58,12 +69,23 @@ pub fn build_project_page(store: Store<WorkbenchStore>) -> impl IntoView {
     let narrow = signal(false);
     let shown = move || {
         let view = project_view(store);
+        let mut is_run = false;
         let id = match view {
             ProjectPageView::Overview => String::new(),
             ProjectPageView::Tasks => page.selected().get(),
             ProjectPageView::Milestones => page.selected_milestone().get(),
+            ProjectPageView::Automations => {
+                let automations = page.automations();
+                let run = automations.shown_run().get();
+                is_run = !run.is_empty();
+                if is_run {
+                    run
+                } else {
+                    automations.selected().get()
+                }
+            }
         };
-        (view, id)
+        (view, id, is_run)
     };
     let has_detail = move || !shown().1.is_empty();
     bind_target(
@@ -92,11 +114,17 @@ pub fn build_project_page(store: Store<WorkbenchStore>) -> impl IntoView {
             move || build_side(store),
         ),
         when(has_detail, move || {
-            let detail = dynamic(shown, move |(view, id)| match view {
+            let detail = dynamic(shown, move |(view, id, is_run)| match view {
                 ProjectPageView::Overview => ().into_any(),
                 ProjectPageView::Tasks => detail::build_task(store, id).into_any(),
                 ProjectPageView::Milestones => {
                     milestone_detail::build_milestone(store, id).into_any()
+                }
+                ProjectPageView::Automations if *is_run => {
+                    run_detail::build_run(store, id).into_any()
+                }
+                ProjectPageView::Automations => {
+                    automation_detail::build_automation(store, id).into_any()
                 }
             });
             build_aside(narrow, detail)
@@ -122,6 +150,7 @@ fn build_side(store: Store<WorkbenchStore>) -> impl IntoView {
                 ProjectPageView::Overview => overview::build_overview(store).into_any(),
                 ProjectPageView::Tasks => list::build_list(store).into_any(),
                 ProjectPageView::Milestones => milestones::build_milestones(store).into_any(),
+                ProjectPageView::Automations => automations::build_automations(store).into_any(),
             },
         ),
     ))
@@ -160,9 +189,11 @@ fn build_header(store: Store<WorkbenchStore>) -> impl IntoView {
             open.count()
         })
     });
+    let automations = computed(move || count_automations(store));
+    let compact = signal(false);
     let create = dynamic(
-        move || project_view(store),
-        |&view| {
+        move || (project_view(store), compact.get()),
+        |&(view, compact)| {
             let (label, target, message): (_, _, fn() -> ProjectPageMsg) = match view {
                 ProjectPageView::Overview => return ().into_any(),
                 ProjectPageView::Tasks => ("新建任务", target_ids::TASKS_NEW, || {
@@ -173,7 +204,20 @@ fn build_header(store: Store<WorkbenchStore>) -> impl IntoView {
                         ProjectPageMsg::Milestone(MilestoneMsg::OpenNew)
                     })
                 }
+                ProjectPageView::Automations => {
+                    ("新建自动化", target_ids::AUTOMATIONS_NEW, || {
+                        ProjectPageMsg::Automation(AutomationMsg::OpenNew)
+                    })
+                }
             };
+            if compact {
+                let create = IconButton::tool(tabler::PLUS, label).with_tooltip(label);
+                return bind_target(
+                    widget(create).on_cx(move |_, _: &Activate, cx| send(cx, message())),
+                    target,
+                )
+                .into_any();
+            }
             bind_target(
                 button(label)
                     .kind(ButtonKind::Primary)
@@ -194,8 +238,15 @@ fn build_header(store: Store<WorkbenchStore>) -> impl IntoView {
                 layout.padding_right = Some(LengthSpec::Px(list::EDGE_RIGHT_PX));
                 layout.padding_bottom = Some(LengthSpec::Px(10.0));
                 layout.padding_left = Some(LengthSpec::Px(TABS_INSET_PX));
+                layout.min_width = Some(LengthSpec::Px(0.0));
             }),
     )
+    .on(move |size: &SizeChanged| {
+        let is_compact = size.width < LABELLED_MIN_WIDTH_PX;
+        if compact.get_untracked() != is_compact {
+            compact.set(is_compact);
+        }
+    })
     .children((
         widget(
             SegmentedControl::new()
@@ -216,6 +267,12 @@ fn build_header(store: Store<WorkbenchStore>) -> impl IntoView {
                 "里程碑",
                 milestones,
                 target_ids::MILESTONES_TAB,
+            ),
+            tab(
+                ProjectPageView::Automations,
+                "自动化",
+                automations,
+                target_ids::AUTOMATIONS_TAB,
             ),
         )),
         widget(Stack::spacer()),

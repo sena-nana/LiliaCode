@@ -82,10 +82,7 @@ use crate::view::{
 
 use super::coding::{collect_workspace_files, project_workspace_root, workspace_root};
 use super::file_dialog::FileDialogPurpose;
-use super::settings::{
-    automation_row_from_spec, automation_run_row_from_record, custom_profile_row_from_named,
-    memory_row_from_record, migration_run_row_from_record,
-};
+use super::settings::{custom_profile_rows, memory_row_from_record, migration_run_row_from_record};
 use super::terminal_browser::pty_tab_rows_from_sessions;
 use super::{
     DesktopError, LiliaDesktopApp, PendingToastAction, ResolvedSelection, ThemePreference,
@@ -510,6 +507,7 @@ impl LiliaDesktopApp {
             }
             ShellMsg::RunStatesChanged => {
                 self.sync_run_states(window_id, cx)?;
+                self.follow_automation_runs(window_id, cx, context)?;
             }
             ShellMsg::GlobalPendingRefreshed(rows) => {
                 if let Some(session) = self.windows.get(&window_id)
@@ -903,6 +901,7 @@ impl LiliaDesktopApp {
                     && guard.run_states().is_unused(&conversation.id)
                     && !conversation.archived
                     && !conversation.pinned
+                    && conversation.workflow_run_id.is_none()
                     && lilia_harness::is_default_conversation_title(&conversation.title)
                     && self
                         .persistence
@@ -1120,6 +1119,8 @@ impl LiliaDesktopApp {
         {
             initial.shell.interrupted_conversations = interrupted
                 .into_iter()
+                // Its run says so and can try the step again.
+                .filter(|t| t.workflow_run_id.is_none())
                 .map(|t| crate::store::InterruptedConversationRow {
                     conversation_id: t.id.as_str().to_owned(),
                     title: t.title,
@@ -1292,14 +1293,6 @@ impl LiliaDesktopApp {
                 .list_memories(None, None)
                 .map(|rows| rows.iter().map(memory_row_from_record).collect())
                 .unwrap_or_default();
-            initial.settings.automations = guard
-                .list_automations()
-                .map(|rows| rows.iter().map(automation_row_from_spec).collect())
-                .unwrap_or_default();
-            initial.settings.automation_runs = guard
-                .list_automation_runs(None)
-                .map(|rows| rows.iter().map(automation_run_row_from_record).collect())
-                .unwrap_or_default();
             initial.settings.migration_runs = guard
                 .list_migration_runs()
                 .map(|rows| rows.iter().map(migration_run_row_from_record).collect())
@@ -1367,11 +1360,7 @@ impl LiliaDesktopApp {
                 .to_owned();
             initial.conversation.composer.custom_profiles = guard
                 .list_custom_profiles()
-                .map(|rows| {
-                    rows.iter()
-                        .map(|p| custom_profile_row_from_named(p, &active_profile_id))
-                        .collect()
-                })
+                .map(|rows| custom_profile_rows(&rows, &active_profile_id))
                 .unwrap_or_default();
 
             if let Ok(workspace) = WorkspaceRef::parse(&workspace_id)
@@ -2679,7 +2668,7 @@ impl LiliaDesktopApp {
         Ok(WorkspaceRef::parse(&id)?)
     }
 
-    // === M10 Subagent Abort, Memories, Automations, Legacy Import, System Tray ===
+    // === M10 Subagent Abort, Memories, Legacy Import, System Tray ===
 
     fn sync_run_states(
         &mut self,
@@ -2805,6 +2794,7 @@ pub(super) fn select_default_active_conversation_id(
         .iter()
         .filter(|conversation| {
             preferred_project_id.is_none_or(|id| conversation.project_id.as_str() == id)
+                && conversation.workflow_run_id.is_none()
                 && is_conversation_actively_selectable(conversation, projects)
         })
         .max_by_key(|conversation| conversation.updated_at)

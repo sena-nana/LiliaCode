@@ -614,14 +614,14 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                 .label(move || {
                     Arc::<str>::from(format!(
                         "{} · {}",
-                        effective_mode(store).label(),
+                        effective_mode(store).label(store),
                         effective_permission_label(store)
                     ))
                 })
                 .accessible_name(move || {
                     Arc::<str>::from(format!(
                         "模式：{}，权限：{}",
-                        effective_mode(store).label(),
+                        effective_mode(store).label(store),
                         effective_permission_label(store)
                     ))
                 })
@@ -655,7 +655,7 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                                 target_ids::composer_profile_target_id(&profile_name);
                             menu.add(bind_target(
                                 widget(
-                                    ActionMenuItem::new(profile_name.clone())
+                                    ActionMenuItem::new(profile.label.clone())
                                         .leading(tabler::ADJUSTMENTS),
                                 )
                                 .bind(move |item| {

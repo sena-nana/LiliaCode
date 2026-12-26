@@ -4,9 +4,10 @@ mod dependencies;
 mod rules;
 
 use lilia_contracts::{
-    Actor, CompletionCriterion, ConversationId, ExpectedRevision, ProductEntity, ProductEntityKind,
-    ProductError, ProductResult, ProductRevision, ProductTask, ProductTaskStatus,
-    ProjectArchiveState, TaskId,
+    Actor, AssignmentId, AssignmentStatus, CompletionCriterion, ConversationId, ExpectedRevision,
+    ProductAssignment, ProductEntity, ProductEntityKind, ProductError, ProductResult,
+    ProductRevision, ProductRole, ProductTask, ProductTaskStatus, ProjectArchiveState, TaskEvent,
+    TaskId, TaskSignal,
 };
 use lilia_storage::{ProductTx, ensure_expected_revision};
 
@@ -20,6 +21,7 @@ const DEPENDENCIES_CHANGED: &str = "dependencies_changed";
 pub(crate) const MILESTONE_CHANGED: &str = "milestone_changed";
 const STATUS_CHANGED: &str = "status_changed";
 const LINKED: &str = "linked_to_task";
+const AGENT_ASSIGNEE: &str = "agent";
 const UNLINKED: &str = "unlinked_from_task";
 
 pub(crate) fn create(
@@ -89,6 +91,7 @@ pub(crate) fn change(
             | TaskChange::UnlinkConversation(_)
             | TaskChange::SeeReady
             | TaskChange::ForgoReadyNotice
+            | TaskChange::SetRoleAgent { .. }
     );
     match expected {
         Some(expected) if !expected.matches(stored.revision) => {
@@ -219,6 +222,10 @@ pub(crate) fn change(
             let events = unlink(tx, id, conversation)?.into_iter().collect();
             return Ok(applied(stored, events));
         }
+        TaskChange::SetRoleAgent { role, agent } => {
+            let events = set_role_agent(tx, id, *role, agent.as_deref())?;
+            return Ok(applied(stored, events.into_iter().collect()));
+        }
     };
     if task.status != stored.status {
         task.sort_order = tx.next_sort_order(&task.project_id, task.status)?;
@@ -237,8 +244,93 @@ pub(crate) fn change(
     }
     task.updated_at = stored.updated_at.max(context.now);
     let task = tx.update_task(task, stored.revision)?;
-    let events = vec![event(&task, action)];
-    Ok(applied(task, events))
+    let mut event = event(&task, action);
+    event.signals = signals(&stored, &task, &tx.project_tasks(&task.project_id)?);
+    Ok(applied(task, vec![event]))
+}
+
+/// What workflows can wait for in the change of `task`, which was `before`. `tasks` are those of
+/// its project after the change.
+fn signals(before: &ProductTask, task: &ProductTask, tasks: &[ProductTask]) -> Vec<TaskSignal> {
+    let mut signals = Vec::new();
+    if task.status == ProductTaskStatus::Done && before.status != ProductTaskStatus::Done {
+        signals.push(TaskSignal {
+            task_id: task.id.clone(),
+            event: TaskEvent::Done,
+        });
+        signals.extend(ready_without(&task.id, tasks));
+    }
+    if before.depends_on != task.depends_on
+        && readiness(task, tasks).can_start
+        && !readiness(before, tasks).waiting_for.is_empty()
+    {
+        signals.push(ready(&task.id));
+    }
+    signals
+}
+
+/// The tasks that depend on `id` and wait for nothing else.
+fn ready_without(id: &TaskId, tasks: &[ProductTask]) -> Vec<TaskSignal> {
+    let waited = |task: &&ProductTask| task.depends_on.contains(id);
+    let ready_now = |task: &&ProductTask| readiness(task, tasks).can_start;
+    let tasks = tasks.iter().filter(waited).filter(ready_now);
+    tasks.map(|task| ready(&task.id)).collect()
+}
+
+fn ready(id: &TaskId) -> TaskSignal {
+    TaskSignal {
+        task_id: id.clone(),
+        event: TaskEvent::Ready,
+    }
+}
+
+/// Returns nothing if the role has this agent already.
+fn set_role_agent(
+    tx: &ProductTx<'_>,
+    task: &TaskId,
+    role: ProductRole,
+    agent: Option<&str>,
+) -> Result<Option<AppliedEvent>, CommandError> {
+    let agent = optional_text(agent);
+    let assigned = tx.task_assignments(task)?;
+    let assigned = assigned.into_iter().find(|one| one.role == role.as_str());
+    if assigned
+        .as_ref()
+        .and_then(|one| one.agent_profile_id.as_ref())
+        == agent.as_ref()
+    {
+        return Ok(None);
+    }
+    let (assignment, revision) = match (assigned, agent) {
+        (None, None) => return Ok(None),
+        (Some(assignment), None) => {
+            tx.delete_assignment(&assignment.id)?;
+            (assignment, None)
+        }
+        (Some(mut assignment), Some(agent)) => {
+            assignment.agent_profile_id = Some(agent);
+            let assignment = tx.update_assignment(assignment)?;
+            let revision = assignment.revision;
+            (assignment, Some(revision))
+        }
+        (None, Some(agent)) => {
+            let id = AssignmentId::new(format!("{task}:{}", role.as_str()))?;
+            let mut assignment =
+                ProductAssignment::new(id, task.clone(), role.as_str(), AGENT_ASSIGNEE)?;
+            assignment.agent_profile_id = Some(agent);
+            assignment.status = AssignmentStatus::Active;
+            tx.insert_assignment(&assignment)?;
+            let revision = assignment.revision;
+            (assignment, Some(revision))
+        }
+    };
+    Ok(Some(AppliedEvent {
+        entity: ProductEntityKind::Assignment,
+        entity_id: assignment.id.as_str().into(),
+        action: "agent_changed",
+        revision,
+        signals: Vec::new(),
+    }))
 }
 
 /// Whether the user is still to be told once `task`, which was `before`, can start.
@@ -297,12 +389,21 @@ fn delete(
             }
         }
     }
+    let mut signals = Vec::new();
+    for (dependent, _) in unreferenced.tasks.iter().filter(|_| open) {
+        if let Ok(Some(task)) = tx.task(&TaskId::new(dependent.as_str())?)
+            && readiness(&task, &tx.project_tasks(&task.project_id)?).can_start
+        {
+            signals.push(ready(&task.id));
+        }
+    }
     let raised = |entity, action| {
         move |(entity_id, revision)| AppliedEvent {
             entity,
             entity_id,
             action,
             revision: Some(revision),
+            signals: Vec::new(),
         }
     };
     let conversations = unreferenced
@@ -318,6 +419,7 @@ fn delete(
         entity_id: id.as_str().into(),
         action: "deleted",
         revision: None,
+        signals,
     };
     Ok(Applied {
         value: CommandValue::Deleted {
@@ -432,6 +534,7 @@ fn conversation_event(
         entity_id: id.as_str().into(),
         action,
         revision: Some(revision),
+        signals: Vec::new(),
     }
 }
 
@@ -450,6 +553,7 @@ fn event(task: &ProductTask, action: &'static str) -> AppliedEvent {
         entity_id: task.id.as_str().into(),
         action,
         revision: Some(task.revision),
+        signals: Vec::new(),
     }
 }
 

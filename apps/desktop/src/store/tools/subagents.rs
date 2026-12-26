@@ -282,6 +282,8 @@ pub fn subagent_rows_from_nodes(nodes: &[SubagentNode]) -> Vec<SubagentRow> {
 pub struct SubagentsStore {
     pub subagents: Vec<SubagentRow>,
     pub subagent_roles: BTreeMap<String, String>,
+    /// What to call the agents behind the roles, by role in lower case.
+    pub subagent_labels: BTreeMap<String, String>,
     pub subagent_worktree_ids: Vec<String>,
     pub subagent_worktree_diff_open: bool,
     pub subagent_worktree_diff_title: String,
@@ -300,6 +302,7 @@ impl SubagentsStore {
         Self {
             subagents: Vec::new(),
             subagent_roles: BTreeMap::new(),
+            subagent_labels: BTreeMap::new(),
             subagent_worktree_ids: Vec::new(),
             subagent_worktree_diff_open: false,
             subagent_worktree_diff_title: String::new(),

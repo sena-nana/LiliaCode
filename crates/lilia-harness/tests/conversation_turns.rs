@@ -111,22 +111,24 @@ fn an_automation_that_waits_changes_nothing_for_the_turn_before_it() {
         ..Default::default()
     };
     runtime.save_automation(automation).unwrap();
+    fixture.say("one");
+    let edit = runtime.prepare_edit_session(conversation, 0, "touch it");
+    let of_user = edit.unwrap();
     let input = json!({ "program": "touch", "args": ["made"] });
-    let (is_asked, go_on) = fixture.hold_answer(tool_call("call", "terminal.exec", input));
+    let mut call = Some(tool_call("call", "terminal.exec", input));
+    let script = move |_: &_| call.take().unwrap_or_else(|| text("done"));
+    fixture.adapter.set_script(script);
     std::thread::scope(|scope| {
         let executor = runtime.turn_executor();
-        let of_user =
-            scope.spawn(move || executor.run_conversation_prompt(conversation, "touch it"));
-        is_asked.recv().unwrap();
-        let executor = runtime.turn_executor();
-        let automation = scope.spawn(move || executor.tick_due_automations());
+        let automation = scope.spawn(move || executor.run_automation_now("nightly"));
         std::thread::sleep(A_WHILE);
         assert!(!automation.is_finished());
-        go_on.send(()).unwrap();
-        let of_user = of_user.join().unwrap().unwrap();
+        let of_user = runtime.run_prepared_turn(of_user).unwrap();
         assert_eq!(of_user.status, AgentRunStatus::WaitingApproval);
         let _ = automation.join().unwrap();
     });
+    let mode = runtime.conversation_lilia_permission_mode(conversation);
+    assert_eq!(mode, ask);
     let pending = runtime.conversation_pending_approvals(conversation);
     assert_eq!(pending.unwrap().len(), 1);
 }
@@ -474,6 +476,39 @@ fn a_message_keeps_its_name_whatever_turn_answers_it() {
         assert!(!is_named());
         send_again();
     }
+}
+
+#[test]
+fn the_prompt_of_a_run_is_known_by_its_own_turn_only() {
+    let fixture = Fixture::new();
+    let mut failures = 1;
+    fixture.adapter.set_script(move |_| {
+        if failures > 0 {
+            failures -= 1;
+            return unavailable();
+        }
+        text("done")
+    });
+    let input = SaveAutomationInput {
+        id: Some("nightly".into()),
+        name: "nightly".into(),
+        prompt: "nightly".into(),
+        conversation_id: Some(fixture.conversation.as_str().to_owned()),
+        interval_secs: 60,
+        enabled: true,
+        ..Default::default()
+    };
+    let runtime = &fixture.runtime;
+    runtime.save_automation(input).unwrap();
+    runtime.run_automation_now("nightly").unwrap();
+    assert_eq!(fixture.adapter.requests().len(), 2);
+    let workspaces = runtime.workspaces();
+    let turns = workspaces.user_turns(&fixture.conversation).unwrap();
+    let snapshot = json!({ "type": "timeline.snapshot", "direction": "latest" });
+    let timeline = fixture.phone(snapshot).unwrap();
+    let events = timeline["events"].as_array().unwrap().iter();
+    let names = events.filter_map(|event| event["payload"]["messageId"].as_str());
+    assert_eq!(names.collect::<Vec<_>>(), turns);
 }
 
 #[test]

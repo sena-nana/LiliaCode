@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
     AgentSessionBinding, AgentSessionRef, AgentStep, BindingId, ConversationId,
-    ConversationWorkspace, ExpectedRevision, ProductConversation, ProductRevision, Project,
-    ProjectArchiveState, ProjectId,
+    ConversationWorkspace, ExpectedRevision, ProductConversation, ProductRevision,
+    ProductWorkflowRun, Project, ProjectArchiveState, ProjectId, WorkflowAction,
 };
 use lilia_plugin_extensions::HookDecisionKind;
 use lilia_plugin_project::{WRITE_TOOLS, check_call};
@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::HarnessError;
+use crate::automation_agent::{AGENT_IS_GONE, mode_of_step, profile_of};
 use crate::checkpoint::{
     CheckpointRestorePreview, CheckpointRestoreResult, RestoreChoice, WorkspaceCheckpointSummary,
 };
@@ -50,8 +51,10 @@ use crate::engine::{
     has_message_of,
 };
 use crate::mode::{LiliaMode, builtin_profile_id};
-use crate::model_middleware::is_cost_refusal;
-use crate::permission_mode::{AutomaticDecision, LiliaPermissionMode};
+use crate::model_middleware::{RunCostLimit, RunLimitGuard, is_cost_refusal};
+use crate::permission_mode::{
+    AutomaticDecision, LiliaPermissionMode, ModeOfRun, RunPermissionGuard,
+};
 use crate::plan_mode::{
     plan_mode_active_reminder, plan_mode_approved_reminder, plan_mode_exited_reminder,
     resolution_approves_plan,
@@ -61,7 +64,7 @@ use crate::prompt_engine::ResolvedPromptTarget;
 use crate::run_state::{ActiveRun, ConversationRunState};
 use crate::sent_message::{self, SentMessage};
 use crate::subagent::{
-    SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
+    StartedBy, SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
     SubagentWorktreeMergeResult,
 };
 use crate::timeline_projection::approval_lines;
@@ -70,6 +73,8 @@ use crate::waiting_approval::{
     ApprovalAnswer, CriteriaOnly, JudgedCall, PendingApproval, TaskApproval, decision_for,
     is_answer, waiting_calls,
 };
+
+const MICRO_USD_PER_CENT: u64 = 10_000;
 
 /// Result of phase 1 of a two-phase regenerate or edit-and-resend turn.
 ///
@@ -140,6 +145,22 @@ fn require_readable_workspace(conversation: &ProductConversation) -> Result<(), 
         return Err(HarnessError::WorkspaceUnreadable);
     }
     Ok(())
+}
+
+/// The turns that did not end, those that wait for the user included.
+fn open_and_waiting_turns(session: &AgentSession) -> Vec<String> {
+    let mut turns = crate::session_store::detect_interrupted_turns(session);
+    let approvals = waiting_calls(session).into_iter();
+    let questions = crate::ask_user::pending_interactions_from_events(&session.events);
+    let waiting = approvals
+        .map(|(request, _)| request.turn_id)
+        .chain(questions.into_iter().map(|request| request.turn_id));
+    for turn_id in waiting {
+        if !turns.contains(&turn_id) {
+            turns.push(turn_id);
+        }
+    }
+    turns
 }
 
 pub(crate) fn create_project_in(
@@ -227,14 +248,24 @@ impl<'a> LiliaConversationBridge<'a> {
         stops.is_stopped_since(conversation_id, self.since)
     }
 
+    /// Whether the turn at work in the conversation is not to go on. Only its own run asks.
+    fn is_turn_over(&self, conversation_id: &ConversationId) -> bool {
+        self.is_stopped(conversation_id)
+            || self.engine.conversation_turns().is_ended(conversation_id)
+    }
+
     fn unless_stopped(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
-        if self.is_stopped(conversation_id) {
-            return Err(HarnessError::Cancelled {
-                reason: "stopped by the user".into(),
-                partial_output: None,
-            });
+        match self.is_stopped(conversation_id) {
+            true => Err(stopped()),
+            false => Ok(()),
         }
-        Ok(())
+    }
+
+    fn unless_turn_over(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
+        match self.is_turn_over(conversation_id) {
+            true => Err(stopped()),
+            false => Ok(()),
+        }
     }
 
     /// Waits until the runs of the conversation that came before are over.
@@ -265,7 +296,7 @@ impl<'a> LiliaConversationBridge<'a> {
             result.status,
             AgentRunStatus::WaitingApproval | AgentRunStatus::WaitingInteraction
         );
-        if is_waiting && let Err(stopped) = self.unless_stopped(conversation_id) {
+        if is_waiting && let Err(stopped) = self.unless_turn_over(conversation_id) {
             let turns = [turn_id.to_owned()];
             let reason = "Tool execution was cancelled before completion.";
             self.engine.close_turns(session_id, &turns, reason);
@@ -277,7 +308,13 @@ impl<'a> LiliaConversationBridge<'a> {
     fn effective_profile_id_for_conversation(&self, conversation_id: &ConversationId) -> String {
         match self.conversation_mode_override(conversation_id) {
             Some(mode) => builtin_profile_id(mode),
-            None => self.default_profile_id.as_ref().to_owned(),
+            None => self
+                .engine
+                .conversation_overrides()
+                .profile_override(conversation_id.as_str())
+                // One that was deleted leaves its conversations usable.
+                .filter(|profile| self.engine.is_profile_configured(profile))
+                .unwrap_or_else(|| self.default_profile_id.as_ref().to_owned()),
         }
     }
 
@@ -331,11 +368,8 @@ impl<'a> LiliaConversationBridge<'a> {
         &self,
         conversation_id: &ConversationId,
     ) -> AgentPermissionMode {
-        if self.is_conversation_plan_mode(conversation_id) {
-            AgentPermissionMode::ReadOnly
-        } else {
-            self.conversation_permission_mode(conversation_id)
-        }
+        self.effective_lilia_permission_mode_for_conversation(conversation_id)
+            .as_agent_mode()
     }
 
     /// Permission mode passed into Mutsuki's `AgentLoop`: routes `AutoEdit`/`Bypass`
@@ -351,6 +385,7 @@ impl<'a> LiliaConversationBridge<'a> {
         }
     }
 
+    /// The mode the turn at work in the conversation, or else its next one, works in.
     pub fn effective_lilia_permission_mode_for_conversation(
         &self,
         conversation_id: &ConversationId,
@@ -358,7 +393,11 @@ impl<'a> LiliaConversationBridge<'a> {
         if self.is_conversation_plan_mode(conversation_id) {
             LiliaPermissionMode::ReadOnly
         } else {
-            self.conversation_lilia_permission_mode(conversation_id)
+            self.engine.effective_lilia_permission_mode(
+                Some(conversation_id),
+                Some(&self.effective_profile_id_for_conversation(conversation_id)),
+                self.default_permission_mode,
+            )
         }
     }
 
@@ -370,15 +409,22 @@ impl<'a> LiliaConversationBridge<'a> {
             .as_agent_mode()
     }
 
+    /// The mode the user chose for the conversation, also while a workflow run works there in
+    /// another one.
     pub fn conversation_lilia_permission_mode(
         &self,
         conversation_id: &ConversationId,
     ) -> LiliaPermissionMode {
-        self.engine.effective_lilia_permission_mode(
-            Some(conversation_id),
-            Some(&self.effective_profile_id_for_conversation(conversation_id)),
-            self.default_permission_mode,
-        )
+        let own = self
+            .engine
+            .permission_modes()
+            .own_lilia_mode(conversation_id);
+        own.unwrap_or_else(|| {
+            self.engine.default_lilia_permission_mode(
+                Some(&self.effective_profile_id_for_conversation(conversation_id)),
+                self.default_permission_mode,
+            )
+        })
     }
 
     pub fn set_conversation_permission_mode(
@@ -386,10 +432,8 @@ impl<'a> LiliaConversationBridge<'a> {
         conversation_id: &ConversationId,
         mode: AgentPermissionMode,
     ) -> Result<(), HarnessError> {
-        let _ = self.product_store.get_conversation(conversation_id)?;
-        self.engine
-            .permission_modes()
-            .set_mode(conversation_id, mode)
+        let mode = LiliaPermissionMode::from_agent_mode(mode);
+        self.set_conversation_lilia_permission_mode(conversation_id, mode)
     }
 
     pub fn set_conversation_lilia_permission_mode(
@@ -398,6 +442,13 @@ impl<'a> LiliaConversationBridge<'a> {
         mode: LiliaPermissionMode,
     ) -> Result<(), HarnessError> {
         let _ = self.product_store.get_conversation(conversation_id)?;
+        // Before the mode of a run that begins meanwhile is known to the registry.
+        if let Some(store) = self.engine.product_store() {
+            store.limit_workflow_mode(conversation_id, |limit| {
+                let limit = limit.and_then(LiliaPermissionMode::from_str_lossy);
+                limit.map_or(mode, |limit| limit.at_most(mode)).as_str()
+            })?;
+        }
         self.engine
             .permission_modes()
             .set_lilia_mode(conversation_id, mode)
@@ -1113,14 +1164,20 @@ impl<'a> LiliaConversationBridge<'a> {
         Ok(())
     }
 
-    /// Waits for background subagents once the agent has nothing else to do, and turns their
-    /// results into the prompt that continues its turn.
+    /// Waits for the background subagents of such turns once the agent has nothing else to do, and
+    /// turns their results into the prompt that continues its turn.
     fn background_results_prompt(
         &self,
         conversation_id: &ConversationId,
         session_id: &str,
     ) -> Option<String> {
         let manager = self.engine.subagent_manager();
+        let turns = manager.turns_of(session_id);
+        let cancel_generation = self.engine.session_cancel_generation(session_id);
+        let is_cancelled = || {
+            self.is_turn_over(conversation_id)
+                || self.engine.session_cancel_generation(session_id) != cancel_generation
+        };
         let (mut finished, running) =
             manager.wait_background(session_id, &[], Some(Duration::ZERO), &|| false);
         if finished.is_empty() && running.is_empty() {
@@ -1129,17 +1186,16 @@ impl<'a> LiliaConversationBridge<'a> {
         if finished.is_empty() {
             self.engine
                 .push_conversation_status_note(conversation_id, "正在等待后台子代理完成...");
-            let cancel_generation = self.engine.session_cancel_generation(session_id);
-            let is_cancelled = || {
-                self.is_stopped(conversation_id)
-                    || self.engine.session_cancel_generation(session_id) != cancel_generation
-            };
             finished = manager
                 .wait_background(session_id, &[], None, &is_cancelled)
                 .0;
-            if is_cancelled() {
-                return None;
-            }
+        }
+        if is_cancelled() {
+            manager.put_back(turns, finished);
+            return None;
+        }
+        if finished.is_empty() {
+            return None;
         }
         manager.flush_pending_parent_events(session_id);
         let reports: Vec<String> = finished
@@ -1177,7 +1233,7 @@ impl<'a> LiliaConversationBridge<'a> {
         }
         let (notices, stop_feedback) =
             self.fire_turn_end_hooks_with_stop_feedback(session_id, turn_id, &result.status)?;
-        if self.is_stopped(conversation_id) {
+        if self.is_turn_over(conversation_id) {
             result
                 .messages
                 .extend(notices.into_iter().map(AgentMessage::system));
@@ -1224,30 +1280,43 @@ impl<'a> LiliaConversationBridge<'a> {
         self.run_conversation_prompt_with_parts(conversation_id, prompt, Vec::new())
     }
 
-    /// Runs the prompt of `step`, which nobody is watching, as the turn `turn_id`.
-    pub(crate) fn run_unattended_step(
+    /// Runs a prompt nobody is watching as the turn `turn_id`, in the mode and with the cost its
+    /// run allows.
+    pub(crate) fn run_unattended_prompt(
         &self,
         conversation_id: &ConversationId,
-        step: &AgentStep,
+        prompt: &str,
         turn_id: String,
+        mode: ModeOfRun,
+        cost_limit: Option<RunCostLimit>,
     ) -> Result<AgentRunResult, HarnessError> {
         // What follows is kept per conversation, so it must not reach the turn before.
         let _place = self.enter(conversation_id, &turn_id);
+        self.unless_turn_over(conversation_id)?;
+        let run = self.run_of_turn(conversation_id, &turn_id)?;
+        let run = run.ok_or_else(stopped)?;
         let _unattended = self
             .engine
             .subagent_manager()
             .mark_unattended(conversation_id.as_str());
-        self.unless_stopped(conversation_id)?;
         self.unless_waiting(conversation_id)?;
-        if let Some(mode) = &step.permission_mode {
-            let mode = LiliaPermissionMode::from_str_lossy(mode)
-                .ok_or_else(|| HarnessError::Agent(format!("unknown permission mode `{mode}`")))?;
-            self.set_conversation_lilia_permission_mode(conversation_id, mode)?;
-        }
+        let mode = self.take_mode_of_run(conversation_id, &turn_id, &run, mode, false)?;
         self.seed_conversation_cost(conversation_id);
-        let limit = step.cost_limit_cents.map(|cents| cents as f64 / 100.0);
-        let _limit = limit.map(|limit| self.engine.limit_run_cost(conversation_id.as_str(), limit));
-        self.run_prompt_as_turn(conversation_id, &step.prompt, Vec::new(), None, turn_id)
+        let _limit =
+            cost_limit.map(|limit| self.engine.limit_run_cost(conversation_id.as_str(), limit));
+        let sent = SentMessage::of_run(&turn_id);
+        let result =
+            self.run_message_as_turn(conversation_id, prompt, Vec::new(), None, turn_id, sent);
+        let has_failed = match &result {
+            Ok(result) => result.status == AgentRunStatus::Failed,
+            Err(error) => !is_cost_refusal(&error.to_string()),
+        };
+        // Being stopped can make it fail in many ways.
+        if has_failed && self.is_turn_over(conversation_id) {
+            return Err(stopped());
+        }
+        mode.keep_while_waiting(&result);
+        result
     }
 
     pub fn run_conversation_prompt_with_parts(
@@ -1287,7 +1356,7 @@ impl<'a> LiliaConversationBridge<'a> {
         turn_id: String,
     ) -> Result<AgentRunResult, HarnessError> {
         let _place = self.enter(conversation_id, &turn_id);
-        self.unless_waiting(conversation_id)?;
+        self.admit_message(conversation_id)?;
         self.run_prompt_as_turn(conversation_id, prompt, parts, editor, turn_id)
     }
 
@@ -1306,7 +1375,7 @@ impl<'a> LiliaConversationBridge<'a> {
         if self.is_taken(conversation_id, &turn_id, prompt)? {
             return Ok(None);
         }
-        self.unless_waiting(conversation_id)?;
+        self.admit_message(conversation_id)?;
         let run =
             self.run_prompt_as_turn(conversation_id, prompt, Vec::new(), None, turn_id.clone());
         match run {
@@ -1340,6 +1409,13 @@ impl<'a> LiliaConversationBridge<'a> {
     fn current_session(&self, conversation_id: &ConversationId) -> Option<AgentSession> {
         let session_id = self.bound_session(conversation_id)?;
         self.engine.get_session(&session_id).ok()
+    }
+
+    /// A message of the user begins a turn, which works in the mode of the user again.
+    fn admit_message(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
+        self.unless_waiting(conversation_id)?;
+        self.end_mode_of_run(conversation_id);
+        Ok(())
     }
 
     /// The agent takes nothing but an answer then.
@@ -1464,7 +1540,7 @@ impl<'a> LiliaConversationBridge<'a> {
         if !effective_prompt.trim().is_empty() {
             let _ = self.auto_title_conversation_if_default(conversation_id, &effective_prompt);
         }
-        self.track_run(conversation_id, false, |servers| {
+        self.track_run(conversation_id, None, |servers| {
             if let Err(err) = servers {
                 self.record_unanswered_prompt(
                     conversation_id,
@@ -1507,22 +1583,28 @@ impl<'a> LiliaConversationBridge<'a> {
         })
     }
 
-    /// Keeps the run state current while `run` works. `resuming` runs answer a request of a turn
-    /// that already exists; when such an answer is refused, the turn is still what the log says.
+    /// Keeps the run state current while `run` works. One that is `resuming` a turn answers a request
+    /// of it; when such an answer is refused, the turn is still what the log says.
     /// `run` gets an error if it was cancelled before it began.
     fn track_run(
         &self,
         conversation_id: &ConversationId,
-        resuming: bool,
+        resuming: Option<&str>,
         run: impl FnOnce(Result<(), HarnessError>) -> Result<AgentRunResult, HarnessError>,
     ) -> Result<AgentRunResult, HarnessError> {
+        let limits = match resuming {
+            Some(turn_id) => self.limits_of_run(conversation_id, turn_id)?,
+            None => None,
+        };
+        let (mode, _limit) = limits.unzip();
+        let resuming = resuming.is_some();
         self.clear_interruption(conversation_id);
         let _ = self.product_store.set_failure_seen(conversation_id, false);
         let _ = self
             .product_store
             .touch_conversation(conversation_id, now_unix_ms());
         let active = self.engine.run_states().start(conversation_id, resuming);
-        let is_stopped = || self.is_stopped(conversation_id);
+        let is_stopped = || self.is_turn_over(conversation_id);
         let mcp = self.engine.mcp();
         let cancelled = is_stopped()
             || self
@@ -1545,6 +1627,9 @@ impl<'a> LiliaConversationBridge<'a> {
         let _ = self
             .product_store
             .touch_conversation(conversation_id, now_unix_ms());
+        if let Some(mode) = mode {
+            mode.keep_while_waiting(&result);
+        }
         let state = match logged {
             Some(ConversationRunState::WaitingUser) => ConversationRunState::WaitingUser,
             Some(state) if resuming && state != ConversationRunState::Running => state,
@@ -1555,6 +1640,192 @@ impl<'a> LiliaConversationBridge<'a> {
         }
         active.finish(state);
         result
+    }
+
+    /// The run that wanted the turn, if it goes on.
+    fn run_of_turn(
+        &self,
+        conversation_id: &ConversationId,
+        turn_id: &str,
+    ) -> Result<Option<ProductWorkflowRun>, HarnessError> {
+        let Some(store) = self.engine.product_store() else {
+            return Ok(None);
+        };
+        let run = store.active_run_in_conversation(conversation_id)?;
+        Ok(run.filter(|run| {
+            // Older versions did not record the turn, but only one could wait there.
+            let step = run.steps.last();
+            step.is_some_and(|step| step.turn_id.as_deref().is_none_or(|turn| turn == turn_id))
+        }))
+    }
+
+    /// Ends the turn of a run that is to go on if its agent cannot work any more: another one with
+    /// other tools would take its place.
+    fn unless_agent_is_gone(
+        &self,
+        conversation_id: &ConversationId,
+        turn_id: &str,
+    ) -> Result<(), HarnessError> {
+        let Some(run) = self.run_of_turn(conversation_id, turn_id)? else {
+            return Ok(());
+        };
+        let step = self.agent_step_of(&run)?;
+        let id = run.steps.last().map_or("", |step| &step.step_id);
+        let Err(problem) = profile_of(self.engine, run.agent_of(id, &step)) else {
+            return Ok(());
+        };
+        let message = problem.user_message();
+        if let Some(session_id) = self.bound_session(conversation_id) {
+            let subagents = self.engine.subagent_manager();
+            subagents.abort_for_parent(&session_id, StartedBy::Runs)?;
+            self.engine
+                .fail_waiting_turn(&session_id, turn_id, (AGENT_IS_GONE, message));
+        }
+        Err(HarnessError::Agent(message.into()))
+    }
+
+    /// The step that is last in the run, an empty one if it is not known.
+    fn agent_step_of(&self, run: &ProductWorkflowRun) -> Result<AgentStep, HarnessError> {
+        let store = self.engine.product_store();
+        let definition = store.map(|store| store.get_workflow_definition(run));
+        let definition = definition.transpose()?.flatten();
+        let step = run.steps.last().zip(definition.as_ref());
+        let step = step.and_then(|(last, definition)| definition.step(&last.step_id));
+        Ok(match step.map(|step| &step.action) {
+            Some(WorkflowAction::Agent(action)) => action.clone(),
+            _ => AgentStep::default(),
+        })
+    }
+
+    /// The mode of the conversation counts unless the user chose another for the step.
+    fn at_most_that_of_conversation(
+        &self,
+        conversation_id: &ConversationId,
+        mut mode: ModeOfRun,
+    ) -> ModeOfRun {
+        if mode.wanted.is_none() {
+            let own = self.conversation_lilia_permission_mode(conversation_id);
+            mode.at_most = Some(mode.at_most.map_or(own, |at_most| own.at_most(at_most)));
+        }
+        mode
+    }
+
+    /// Until the guard is dropped, the conversation is in the mode of the run that wants the turn.
+    /// What the user lowered for the step before counts, also after a restart.
+    fn take_mode_of_run(
+        &self,
+        conversation_id: &ConversationId,
+        turn_id: &str,
+        run: &ProductWorkflowRun,
+        mode: ModeOfRun,
+        goes_on: bool,
+    ) -> Result<RunPermissionGuard, HarnessError> {
+        let subagents = self.engine.subagent_manager();
+        subagents.note_automation(conversation_id.as_str(), run.workflow_id.as_str());
+        let mode = self.at_most_that_of_conversation(conversation_id, mode);
+        let modes = self.engine.permission_modes();
+        let guard = if goes_on {
+            modes.go_on_in_mode_of_run(conversation_id, mode)
+        } else {
+            modes.take_mode_of_run(conversation_id, mode)
+        };
+        let store = self.engine.product_store();
+        let lowered = store.map(|store| store.workflow_mode_limit(conversation_id, turn_id));
+        if let Some(lowered) = lowered.transpose()?.flatten() {
+            let lowered = LiliaPermissionMode::from_str_lossy(&lowered).unwrap_or_default();
+            modes.limit_mode_of_run(conversation_id, lowered);
+        }
+        Ok(guard)
+    }
+
+    /// A turn that no run wants is to begin, which it cannot while another one waits.
+    fn end_mode_of_run(&self, conversation_id: &ConversationId) {
+        if self.logged_run_state(conversation_id) != Some(ConversationRunState::WaitingUser) {
+            let modes = self.engine.permission_modes();
+            modes.end_mode_of_run(conversation_id);
+        }
+    }
+
+    /// If a workflow wanted the turn that goes on: how it may work, and what it may still cost.
+    fn limits_of_run(
+        &self,
+        conversation_id: &ConversationId,
+        turn_id: &str,
+    ) -> Result<Option<(RunPermissionGuard, Option<RunLimitGuard>)>, HarnessError> {
+        let run = self.run_of_turn(conversation_id, turn_id)?;
+        let last = run.as_ref().and_then(|run| run.steps.last());
+        let Some((run, last)) = run.as_ref().zip(last) else {
+            return Ok(None);
+        };
+        let step = self.agent_step_of(run)?;
+        let agent = run.agent_of(&last.step_id, &step);
+        let mode = mode_of_step(self.engine, run, &step, agent);
+        let mode = self.take_mode_of_run(conversation_id, turn_id, run, mode, true)?;
+        let cost = run.cost_limit_cents.map(|cents| {
+            self.seed_conversation_cost(conversation_id);
+            let earlier = run.steps.iter().rev().skip(1);
+            let earlier: u64 = earlier.filter_map(|step| step.cost).sum();
+            let own = self.spent_micro_usd(conversation_id).unwrap_or(0);
+            let before = earlier + own.saturating_sub(last.cost_before.unwrap_or(own));
+            let left = cents
+                .saturating_mul(MICRO_USD_PER_CENT)
+                .saturating_sub(before);
+            let limit = RunCostLimit {
+                left_usd: left as f64 / 1e6,
+                of_run_usd: cents as f64 / 100.0,
+            };
+            let id = conversation_id.as_str();
+            self.engine.limit_run_cost(id, limit)
+        });
+        Ok(Some((mode, cost)))
+    }
+
+    /// What the conversation cost until now. `None` if that cannot be read.
+    pub(crate) fn spent_micro_usd(&self, conversation_id: &ConversationId) -> Option<u64> {
+        let spent = spent_usd(self.engine, conversation_id).ok()?;
+        Some((spent * 1e6).round() as u64)
+    }
+
+    /// Stops a turn of a conversation, also one that waits for the user or did not begin yet, but
+    /// no other one. Versions that did not record `turn_id` had only one there.
+    pub(crate) fn end_turn(
+        &self,
+        conversation_id: &ConversationId,
+        turn_id: Option<&str>,
+    ) -> Result<(), HarnessError> {
+        let turns = self.engine.conversation_turns();
+        if let Some(turn_id) = turn_id
+            && let Some(_others_wait) = turns.end(conversation_id, turn_id)
+        {
+            if let Some(session_id) = self.bound_session(conversation_id) {
+                self.engine.interrupt_turn_of_run(&session_id)?;
+            }
+            return Ok(());
+        }
+        let place = turn_id.map_or_else(new_turn_id, str::to_owned);
+        let Some(_turn) = turns.try_enter(conversation_id, &place) else {
+            return Ok(());
+        };
+        let states = self.engine.run_states();
+        let session_id = self.bound_session(conversation_id);
+        let Some(session_id) = session_id
+            .filter(|_| states.state(conversation_id) == ConversationRunState::WaitingUser)
+        else {
+            return Ok(());
+        };
+        let mut waiting = open_and_waiting_turns(&self.engine.get_session(&session_id)?);
+        if turn_id.is_none_or(|turn| waiting.iter().any(|one| one == turn)) {
+            waiting.retain(|one| turn_id.is_none_or(|turn| one == turn));
+            let subagents = self.engine.subagent_manager();
+            subagents.abort_for_parent(&session_id, StartedBy::Runs)?;
+            self.engine
+                .close_turns(&session_id, &waiting, "The user ended the workflow run.");
+            self.engine
+                .permission_modes()
+                .end_mode_of_run(conversation_id);
+            states.settle(conversation_id, Some(ConversationRunState::Idle));
+        }
+        Ok(())
     }
 
     pub(crate) fn bound_session(&self, conversation_id: &ConversationId) -> Option<String> {
@@ -1637,6 +1908,9 @@ impl<'a> LiliaConversationBridge<'a> {
         let _ = self
             .product_store
             .follow_workflow_turn(conversation_id, turn_id, &next);
+        self.engine
+            .conversation_turns()
+            .follow(conversation_id, turn_id, &next);
         next
     }
 
@@ -1819,7 +2093,7 @@ impl<'a> LiliaConversationBridge<'a> {
                         for notice in notices {
                             result.messages.push(AgentMessage::system(notice));
                         }
-                        if self.is_stopped(conversation_id) {
+                        if self.is_turn_over(conversation_id) {
                             return Ok(result);
                         }
                         if let Some(feedback) = stop_feedback {
@@ -1959,7 +2233,9 @@ impl<'a> LiliaConversationBridge<'a> {
                                 }
                                 return Err(cancel_err);
                             }
-                            Err(refusal) if is_cost_refusal(&refusal) => return Err(refusal),
+                            Err(refusal) if is_cost_refusal(&refusal.to_string()) => {
+                                return Err(refusal);
+                            }
                             _ => {}
                         }
                     }
@@ -2162,7 +2438,7 @@ impl<'a> LiliaConversationBridge<'a> {
         loop {
             let initial_cancel_gen = self.engine.session_cancel_generation(active_session_id);
             let request = build_request(active_session_id, turn_id);
-            let is_stopped = || self.is_stopped(conversation_id);
+            let is_stopped = || self.is_turn_over(conversation_id);
             match self.engine.run_turn_unless(request, &is_stopped) {
                 Ok(result) => return Ok(result),
                 Err(err @ HarnessError::Cancelled { .. }) => return Err(err),
@@ -2596,7 +2872,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 self.conversation_model_override(conversation_id).as_deref(),
                 self.conversation_reasoning_effort(conversation_id),
                 denials,
-                &|| self.is_stopped(conversation_id),
+                &|| self.is_turn_over(conversation_id),
             )?;
             if result.pending_approvals == requests {
                 break;
@@ -2848,6 +3124,7 @@ impl<'a> LiliaConversationBridge<'a> {
         let place = prepared
             .place
             .unwrap_or_else(|| self.enter(conversation_id, &new_turn_id()));
+        self.end_mode_of_run(conversation_id);
         let turn_id = place.turn.id();
         let sent = prepared.sent.unwrap_or_else(|| SentMessage::new(&turn_id));
         self.run_message_as_turn(
@@ -3388,7 +3665,7 @@ impl<'a> LiliaConversationBridge<'a> {
         if let Some(lilia_perm) = self
             .engine
             .permission_modes()
-            .lilia_mode_for(conversation_id)
+            .own_lilia_mode(conversation_id)
         {
             let _ = self
                 .engine
@@ -3415,6 +3692,10 @@ impl<'a> LiliaConversationBridge<'a> {
         if let Some(mode) = self.conversation_mode_override(conversation_id) {
             let _ = self.set_conversation_mode_override(&new_conversation.id, Some(mode));
         }
+        let overrides = self.engine.conversation_overrides();
+        if let Some(profile) = overrides.profile_override(conversation_id.as_str()) {
+            let _ = overrides.set_profile_override(new_conversation.id.as_str(), Some(&profile));
+        }
         if let Some(temp) = self.conversation_temperature_override(conversation_id) {
             let _ = self.set_conversation_temperature_override(&new_conversation.id, Some(temp));
         }
@@ -3428,17 +3709,7 @@ impl<'a> LiliaConversationBridge<'a> {
         }
         if let Some(mut session) = forked_session {
             // The turn goes on in the source only.
-            let mut open_turns = crate::session_store::detect_interrupted_turns(&session);
-            let approvals = waiting_calls(&session).into_iter();
-            let questions = crate::ask_user::pending_interactions_from_events(&session.events);
-            let waiting = approvals
-                .map(|(request, _)| request.turn_id)
-                .chain(questions.into_iter().map(|request| request.turn_id));
-            for turn_id in waiting {
-                if !open_turns.contains(&turn_id) {
-                    open_turns.push(turn_id);
-                }
-            }
+            let open_turns = open_and_waiting_turns(&session);
             if !open_turns.is_empty() {
                 self.engine.close_turns(
                     &session.session_id,
@@ -3629,7 +3900,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 Ok(text) if !text.trim().is_empty() => Ok(Some(text)),
                 Err(err @ HarnessError::Cancelled { .. }) => Err(err),
                 // A poorer summary would stay when the limit is raised.
-                Err(err) if is_cost_refusal(&err) => Err(err),
+                Err(err) if is_cost_refusal(&err.to_string()) => Err(err),
                 _ => Ok(None),
             }
         } else {
@@ -3798,8 +4069,9 @@ impl<'a> LiliaConversationBridge<'a> {
     ) -> Result<AgentRunResult, HarnessError> {
         let _ = self.require_mutable_conversation(conversation_id)?;
         let _place = self.enter(conversation_id, turn_id);
-        self.track_run(conversation_id, true, |servers| {
+        self.track_run(conversation_id, Some(turn_id), |servers| {
             servers?;
+            self.unless_agent_is_gone(conversation_id, turn_id)?;
             self.seed_conversation_cost(conversation_id);
             let bindings = self
                 .product_store
@@ -3847,7 +4119,7 @@ impl<'a> LiliaConversationBridge<'a> {
                     model_override.as_deref(),
                     reasoning_effort,
                     reasons,
-                    &|| self.is_stopped(conversation_id),
+                    &|| self.is_turn_over(conversation_id),
                 )
             } else {
                 if waiting[0].0.turn_id != turn_id
@@ -3907,7 +4179,7 @@ impl<'a> LiliaConversationBridge<'a> {
                     if let Some(recovered) = self.recover_resume_overflow(
                         conversation_id,
                         &session,
-                        pre_resolve_seq,
+                        (turn_id, pre_resolve_seq),
                         &err,
                     )? {
                         return Ok(recovered);
@@ -3967,8 +4239,9 @@ impl<'a> LiliaConversationBridge<'a> {
             return Err(HarnessError::AlreadyAnswered);
         }
         let _place = self.enter(conversation_id, turn_id);
-        self.track_run(conversation_id, true, |servers| {
+        self.track_run(conversation_id, Some(turn_id), |servers| {
             servers?;
+            self.unless_agent_is_gone(conversation_id, turn_id)?;
             self.seed_conversation_cost(conversation_id);
             let bindings = self
                 .product_store
@@ -4026,7 +4299,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 permission_mode,
                 model_override.as_deref(),
                 reasoning_effort,
-                &|| self.is_stopped(conversation_id),
+                &|| self.is_turn_over(conversation_id),
             );
             if let Some(exit) = plan_mode_exit
                 && self.has_answer_since(&session.session_id, pre_resolve_seq)
@@ -4071,7 +4344,7 @@ impl<'a> LiliaConversationBridge<'a> {
                     if let Some(recovered) = self.recover_resume_overflow(
                         conversation_id,
                         &session,
-                        pre_resolve_seq,
+                        (turn_id, pre_resolve_seq),
                         &err,
                     )? {
                         return Ok(recovered);
@@ -4106,7 +4379,7 @@ impl<'a> LiliaConversationBridge<'a> {
         &self,
         conversation_id: &ConversationId,
         session: &AgentSession,
-        pre_resolve_seq: u64,
+        (turn_id, pre_resolve_seq): (&str, u64),
         err: &HarnessError,
     ) -> Result<Option<AgentRunResult>, HarnessError> {
         if !is_context_overflow_error(err) {
@@ -4141,8 +4414,9 @@ impl<'a> LiliaConversationBridge<'a> {
             &completed_tools,
             "without repeating already-finished actions.",
         );
-        self.unless_stopped(conversation_id)?;
-        self.run_prompt_as_turn(conversation_id, &prompt, Vec::new(), None, new_turn_id())
+        self.unless_turn_over(conversation_id)?;
+        let next = self.turn_after(conversation_id, turn_id);
+        self.run_prompt_as_turn(conversation_id, &prompt, Vec::new(), None, next)
             .map(Some)
     }
 
@@ -4552,6 +4826,13 @@ fn is_terminal_run_status(status: &AgentRunStatus) -> bool {
     )
 }
 
+fn stopped() -> HarnessError {
+    HarnessError::Cancelled {
+        reason: "stopped by the user".into(),
+        partial_output: None,
+    }
+}
+
 /// A name for a message that is sent, and for the turn that it begins.
 pub fn new_turn_id() -> String {
     format!("turn-{}", Uuid::new_v4())
@@ -4665,7 +4946,7 @@ impl HarnessError {
                 matches!(status, Some(401 | 403 | 408 | 429 | 502..=504 | 529))
                     && !(status == Some(403) && message.contains("<html"))
             }
-            _ => code.starts_with("agent.credential.") || is_cost_refusal(self),
+            _ => code.starts_with("agent.credential.") || is_cost_refusal(&self.to_string()),
         }
     }
 }

@@ -49,11 +49,19 @@ const COST_LIMIT_ERROR_CODE: &str = "agent.budget.cost_limit_reached";
 const COST_UNKNOWN_ERROR_CODE: &str = "agent.budget.cost_unknown";
 
 /// Whether a limit of the user kept a request from being sent.
-pub(crate) fn is_cost_refusal(error: &crate::HarnessError) -> bool {
-    let error = error.to_string();
+pub(crate) fn is_cost_refusal(error: &str) -> bool {
     [COST_LIMIT_ERROR_CODE, COST_UNKNOWN_ERROR_CODE]
         .iter()
         .any(|code| error.contains(code))
+}
+
+/// What such a refusal says to the user.
+pub(crate) fn cost_refusal(error: &str) -> Option<&str> {
+    let codes = [COST_LIMIT_ERROR_CODE, COST_UNKNOWN_ERROR_CODE].into_iter();
+    let mut said = codes.filter_map(|code| error.split_once(code));
+    let (_, said) = said.next()?;
+    let said = said.trim_start_matches([':', ' ']);
+    (!said.is_empty()).then_some(said)
 }
 
 /// By session, the refused calls of the run in progress.
@@ -80,11 +88,23 @@ struct ProviderRoutes {
 pub(crate) struct CostLedger {
     spent_usd: Mutex<HashMap<String, f64>>,
     run_limits: Mutex<HashMap<String, RunLimit>>,
+    listener: Mutex<Option<SpendListener>>,
+}
+
+/// Gets the conversation and what it cost until now.
+pub(crate) type SpendListener = Arc<dyn Fn(&str, f64) + Send + Sync>;
+
+/// What a turn of a run may cost.
+#[derive(Clone, Copy)]
+pub(crate) struct RunCostLimit {
+    pub(crate) left_usd: f64,
+    /// What the user allowed for the whole run.
+    pub(crate) of_run_usd: f64,
 }
 
 #[derive(Clone, Copy)]
 struct RunLimit {
-    limit_usd: f64,
+    of_run_usd: f64,
     /// `None` if it was not known what was spent before.
     ceiling_usd: Option<f64>,
 }
@@ -126,14 +146,15 @@ impl CostLedger {
     pub(crate) fn limit_run(
         self: &Arc<Self>,
         conversation_id: &str,
-        limit_usd: f64,
+        limit: RunCostLimit,
     ) -> RunLimitGuard {
-        let ceiling_usd = self.spent(conversation_id).map(|spent| spent + limit_usd);
+        let spent = self.spent(conversation_id);
+        let ceiling_usd = spent.map(|spent| spent + limit.left_usd);
         if let Ok(mut guard) = self.run_limits.lock() {
             guard.insert(
                 conversation_id.to_owned(),
                 RunLimit {
-                    limit_usd,
+                    of_run_usd: limit.of_run_usd,
                     ceiling_usd,
                 },
             );
@@ -149,10 +170,22 @@ impl CostLedger {
     }
 
     fn add(&self, conversation_id: &str, usd: f64) {
+        let mut total = None;
         if let Ok(mut guard) = self.spent_usd.lock()
             && let Some(spent) = guard.get_mut(conversation_id)
         {
             *spent += usd;
+            total = Some(*spent);
+        }
+        let listener = self.listener.lock().ok().and_then(|guard| guard.clone());
+        if let (Some(total), Some(listener)) = (total, listener) {
+            listener(conversation_id, total);
+        }
+    }
+
+    pub(crate) fn set_listener(&self, listener: SpendListener) {
+        if let Ok(mut guard) = self.listener.lock() {
+            *guard = Some(listener);
         }
     }
 }
@@ -503,7 +536,7 @@ impl AdapterMiddlewareContext {
             (COST_UNKNOWN_ERROR_CODE, message.to_owned())
         } else if let Some(run) = run.filter(|run| run.ceiling_usd.as_ref().is_some_and(is_reached))
         {
-            let limit = run.limit_usd;
+            let limit = run.of_run_usd;
             (
                 COST_LIMIT_ERROR_CODE,
                 format!("已达到本次运行的费用上限 ${limit:.2}"),

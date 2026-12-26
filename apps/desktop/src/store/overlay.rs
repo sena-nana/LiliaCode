@@ -1,10 +1,10 @@
 use nana_ui::runtime::view::{Store, StorePath};
 
 use super::{
-    BrowserStoreStoreFields, ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields,
-    MergeStoreStoreFields, ProjectPageStoreStoreFields, SettingsEditor, SettingsStoreStoreFields,
-    ShellStoreStoreFields, SubagentsStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkplaceStoreStoreFields,
+    AutomationsStoreStoreFields, BrowserStoreStoreFields, ConversationOverlaysStoreStoreFields,
+    ConversationStoreStoreFields, MergeStoreStoreFields, ProjectPageStoreStoreFields,
+    SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkplaceStoreStoreFields,
 };
 
 /// Every surface that takes the workbench out of keyboard and pointer reach while open.
@@ -23,13 +23,14 @@ pub enum ModalSurface {
     SubagentWorktreeDiff,
     MergeConversation,
     NewTask,
+    AutomationEditor,
     Confirm,
     SettingsEditor,
 }
 
 impl ModalSurface {
     /// Front-most first: `Escape` closes the first open entry.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::ProjectCommands,
         Self::CommandPalette,
         Self::WorkspaceSettings,
@@ -41,6 +42,7 @@ impl ModalSurface {
         Self::SubagentWorktreeDiff,
         Self::MergeConversation,
         Self::NewTask,
+        Self::AutomationEditor,
         Self::Confirm,
         Self::SettingsEditor,
     ];
@@ -74,6 +76,11 @@ impl ModalSurface {
                 .open()
                 .get_untracked(),
             Self::NewTask => store.project_page().new_task_open().get_untracked(),
+            Self::AutomationEditor => store
+                .project_page()
+                .automations()
+                .editor_open()
+                .get_untracked(),
             Self::Confirm => shell.confirm_open().get_untracked(),
             Self::SettingsEditor => {
                 store.settings().active_editor().get_untracked() != SettingsEditor::None

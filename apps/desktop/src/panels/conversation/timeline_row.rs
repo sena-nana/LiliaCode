@@ -360,12 +360,8 @@ where
                     )
                     .on_cx(move |_, _: &Activate, _cx| {
                         if let Some(d) = &dispatcher {
-                            d.dispatch(SettingsMsg::SetMemoryAutoSubtab("memories").into());
                             d.dispatch(
-                                SettingsMsg::SelectSettingsSection(
-                                    SettingsSection::MemoryAutomations,
-                                )
-                                .into(),
+                                SettingsMsg::SelectSettingsSection(SettingsSection::Memory).into(),
                             );
                         }
                     })

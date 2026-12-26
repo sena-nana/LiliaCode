@@ -2810,7 +2810,7 @@ fn whole_app_settings_sections_and_provider_presets() {
         (SettingsSection::Providers, "模型服务"),
         (SettingsSection::Permissions, "权限与安全"),
         (SettingsSection::Capabilities, "能力与扩展"),
-        (SettingsSection::MemoryAutomations, "记忆与定时任务"),
+        (SettingsSection::Memory, "记忆"),
         (SettingsSection::Remote, "远程控制"),
         (SettingsSection::Advanced, "高级与开发者"),
     ] {
@@ -4004,6 +4004,7 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
         updated_at_ms: 0,
         labels: Vec::new(),
         forked_from: None,
+        of_workflow_run: false,
     }];
     initial.shell.active_project_id = String::from("proj-1");
     initial.shell.active_conversation_id = String::from("task-1");
@@ -4189,6 +4190,7 @@ fn stage1_streaming_autocomplete_timeline_and_sidebar_preserve_stable_nodes() {
             updated_at_ms: 0,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         }]);
     document.context_mut().flush_reactive().expect("flush");
     document.flush(viewport, &mut shaper).expect("layout");
@@ -4396,6 +4398,7 @@ fn stage2_sidebar_parent_project_stays_idle_when_conversation_selected() {
         updated_at_ms: 0,
         labels: Vec::new(),
         forked_from: None,
+        of_workflow_run: false,
     }];
     initial.shell.active_project_id = String::from("proj-1");
     initial.shell.active_conversation_id = String::from("task-1");
@@ -4444,9 +4447,7 @@ fn stage2_sidebar_parent_project_stays_idle_when_conversation_selected() {
 
 #[test]
 fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
-    use nana_ui::runtime::{
-        NumberInput, Select, SelectChanged, Switch, TextArea, TextChanged, TextSelection,
-    };
+    use nana_ui::runtime::{NumberInput, Select, SelectChanged, Switch, TextArea};
 
     let doc_id = DocumentId::new(1088).expect("valid document id");
     let mut document = RuntimeDocument::new(doc_id);
@@ -4457,18 +4458,6 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
     initial.shell.active_tab = crate::store::WorkbenchTab::Settings;
     initial.settings.active_settings_section = crate::store::SettingsSection::Capabilities;
     initial.settings.capabilities_subtab = String::from("web_search");
-    initial
-        .settings
-        .automations
-        .push(crate::store::AutomationItemRow {
-            id: String::from("auto-1"),
-            name: String::from("Nightly Check"),
-            prompt: String::from("Run cargo check"),
-            interval_secs: 3600,
-            timezone: String::new(),
-            enabled: true,
-            last_run_label: String::new(),
-        });
     initial
         .settings
         .mcp_servers
@@ -4576,121 +4565,7 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
         })
         .expect("read WebSearch NumberInput");
 
-    // 2. Automations: stacked TextInput for interval, TextArea for prompt, accessible Switch name
-    store
-        .settings()
-        .memory_auto_subtab()
-        .set(String::from("automations"));
-    store
-        .settings()
-        .active_settings_section()
-        .set(crate::store::SettingsSection::MemoryAutomations);
-    store
-        .settings()
-        .active_editor()
-        .set(crate::store::SettingsEditor::Automation);
-    document.context_mut().flush_reactive().expect("flush");
-    document.flush(viewport, &mut shaper).expect("layout");
-
-    let interval_inputs: Vec<String> =
-        find_entities::<nana_ui::runtime::TextInput>(document.context(), mounted.roots())
-            .into_iter()
-            .filter_map(|(_, e)| {
-                document
-                    .context()
-                    .read(e, |ti| ti.placeholder.to_string())
-                    .ok()
-            })
-            .collect();
-    assert!(
-        interval_inputs.iter().any(|p| p.contains("3600")),
-        "Automations interval TextInput must be present, got {interval_inputs:?}"
-    );
-
-    let prompt_area = find_entities::<TextArea>(document.context(), mounted.roots())
-        .into_iter()
-        .next()
-        .expect("Automations prompt TextArea")
-        .1;
-    document
-        .context()
-        .read(prompt_area, |ta| {
-            assert_eq!(ta.auto_grow, Some((3, 8)));
-        })
-        .expect("read TextArea auto_grow");
-    document
-        .context_mut()
-        .update_component(prompt_area, |_, cx| {
-            cx.emit(TextChanged {
-                value: "Line 1\nLine 2".into(),
-                selection: TextSelection::caret(0),
-            })
-        })
-        .expect("emit TextChanged");
-    assert_eq!(
-        store.settings().draft_automation_prompt().get_untracked(),
-        "Line 1\nLine 2"
-    );
-
-    let auto_toggle_labels: Vec<String> =
-        find_entities::<nana_ui::runtime::Button>(document.context(), mounted.roots())
-            .into_iter()
-            .filter_map(|(_, e)| document.context().read(e, |b| b.label.to_string()).ok())
-            .collect();
-    assert!(
-        auto_toggle_labels.iter().any(|label| label == "暂停"),
-        "automation row should render pause/enable toggle button, got {auto_toggle_labels:?}"
-    );
-
-    // Every TextInput / TextArea / NumberInput SettingsRow is stacked so control never squeezes label/hint
-    let mut checked_stacked_rows = 0usize;
-    for (row_id, row_entity) in
-        find_entities::<nana_ui::runtime::SettingsRow>(document.context(), mounted.roots())
-    {
-        let (label, stacked, control) = document
-            .context()
-            .read(row_entity, |r| (r.label.to_string(), r.stacked, r.control))
-            .expect("read SettingsRow");
-        if !matches!(
-            label.as_str(),
-            "任务名称" | "执行指令" | "执行间隔（秒）" | "Cron 表达式"
-        ) {
-            continue;
-        }
-        checked_stacked_rows += 1;
-        assert!(stacked, "Automations SettingsRow `{label}` must be stacked");
-        if let Some(ctrl_id) = control {
-            let row_box = document
-                .context()
-                .world()
-                .layout_box(row_id)
-                .expect("row box");
-            let ctrl_box = document
-                .context()
-                .world()
-                .layout_box(ctrl_id)
-                .expect("ctrl box");
-            if row_box.height <= 0.0 || ctrl_box.height <= 0.0 {
-                continue;
-            }
-            assert!(
-                ctrl_box.y > row_box.y,
-                "stacked SettingsRow `{label}` control should sit below label ({} > {})",
-                ctrl_box.y,
-                row_box.y
-            );
-        }
-    }
-    assert!(
-        checked_stacked_rows >= 3,
-        "expected stacked TextInput/TextArea rows in Automations, got {checked_stacked_rows}"
-    );
-    store
-        .settings()
-        .active_editor()
-        .set(crate::store::SettingsEditor::None);
-
-    // 3. MCP & Hooks cards render enable/disable toggle buttons, and MCP form mounts Switch
+    // 2. MCP & Hooks cards render enable/disable toggle buttons, and MCP form mounts Switch
     for (section, cap_sub, adv_sub) in [
         (
             crate::store::SettingsSection::Capabilities,
@@ -6302,47 +6177,26 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
     assert_eq!(resp.protocol.as_deref(), Some(AGENT_DEBUG_PROTOCOL_V2));
     assert!(resp.observation.is_some());
 
-    // 3) Exact min(next_run_at_ms) automation wakeup scheduling
-    let disabled_only = vec![lilia_harness::AutomationSpec {
-        id: String::from("a-disabled"),
-        name: String::from("Disabled"),
-        prompt: String::from("noop"),
-        interval_secs: 60,
-        cron_expr: None,
-        timezone: None,
-        permission_mode: None,
-        cost_limit_cents: None,
-        project_id: None,
-        conversation_id: None,
-        enabled: false,
-        version: 1,
-        last_run_at_ms: None,
-        next_run_at_ms: Some(u64::MAX),
-    }];
-    assert!(crate::app::compute_next_automation_wakeup_from_specs(&disabled_only).is_none());
-
-    let future_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("time")
-        .as_millis() as u64
-        + 5_000;
-    let enabled = vec![lilia_harness::AutomationSpec {
-        id: String::from("a-enabled"),
-        name: String::from("Enabled"),
-        prompt: String::from("check"),
-        interval_secs: 60,
-        cron_expr: None,
-        timezone: None,
-        permission_mode: None,
-        cost_limit_cents: None,
-        project_id: None,
-        conversation_id: None,
-        enabled: true,
-        version: 1,
-        last_run_at_ms: None,
-        next_run_at_ms: Some(future_ms),
-    }];
-    assert!(crate::app::compute_next_automation_wakeup_from_specs(&enabled).is_some());
+    // 3) The next wakeup is when an enabled automation is due.
+    let harness = app.harness_arc();
+    let save = |name: &str, enabled| {
+        let input = lilia_harness::SaveAutomationInput {
+            name: name.into(),
+            prompt: "check".into(),
+            cron_expr: Some("0 0 1 1 *".into()),
+            enabled,
+            ..Default::default()
+        };
+        let harness = harness.read().expect("harness");
+        harness.save_automation(input).expect("automation");
+    };
+    save("disabled", false);
+    app.refresh_automation_scheduler();
+    assert_eq!(app.automation_tick_deadline(), None);
+    save("enabled", true);
+    app.refresh_automation_scheduler();
+    let due = app.automation_tick_deadline();
+    assert!(due.is_some_and(|due| due > std::time::Instant::now()));
 }
 
 #[test]
@@ -7858,6 +7712,7 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
             updated_at_ms: 1_000,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
         ConversationRow {
             id: String::from("t-a"),
@@ -7867,6 +7722,7 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
             updated_at_ms: 5_000,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
         ConversationRow {
             id: String::from("t-c"),
@@ -7876,6 +7732,7 @@ fn p2_sidebar_pin_archive_sort_and_close_to_tray_persist_across_restart() {
             updated_at_ms: 2_000,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
     ];
     sort_sidebar_conversations(&mut rows, &[String::from("t-b")], "recent");
@@ -11497,88 +11354,6 @@ fn p1_8_unicode_sidebar_search_and_prompt_history_cursor_reset() {
 }
 
 #[test]
-fn p1_15_automation_edit_loads_and_clears_timezone() {
-    let home = tempfile::tempdir().expect("temp home");
-    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
-    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
-    let doc_id = DocumentId::new(9115).expect("doc id");
-    let mut document = RuntimeDocument::new(doc_id);
-    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
-        .expect("mount");
-
-    {
-        let store = app
-            .window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store;
-        store
-            .settings()
-            .draft_automation_name()
-            .set(String::from("tz-job"));
-        store
-            .settings()
-            .draft_automation_prompt()
-            .set(String::from("check tz"));
-        store
-            .settings()
-            .draft_automation_schedule_kind()
-            .set(String::from("cron"));
-        store
-            .settings()
-            .draft_automation_cron_expr()
-            .set(String::from("0 9 * * *"));
-        store
-            .settings()
-            .draft_automation_timezone()
-            .set(String::from("Asia/Shanghai"));
-    }
-    app.save_automation_action(WindowId::PRIMARY, document.context_mut())
-        .expect("save automation with tz");
-
-    let store = app
-        .window_session(WindowId::PRIMARY)
-        .expect("session")
-        .store;
-    let saved_id = store.settings().automations().get_untracked()[0].id.clone();
-    assert_eq!(
-        store.settings().automations().get_untracked()[0].timezone,
-        "Asia/Shanghai"
-    );
-
-    app.edit_automation_action(WindowId::PRIMARY, document.context_mut(), &saved_id)
-        .expect("edit automation");
-    assert_eq!(
-        store.settings().draft_automation_timezone().get_untracked(),
-        "Asia/Shanghai"
-    );
-
-    app.process_desktop_message(
-        WindowId::PRIMARY,
-        document.context_mut(),
-        None,
-        crate::messages::SettingsMsg::ClearDraftAutomationTimezone.into(),
-    )
-    .expect("clear timezone");
-    assert!(
-        store
-            .settings()
-            .draft_automation_timezone()
-            .get_untracked()
-            .is_empty()
-    );
-
-    app.save_automation_action(WindowId::PRIMARY, document.context_mut())
-        .expect("save cleared tz");
-    assert!(
-        store.settings().automations().get_untracked()[0]
-            .timezone
-            .is_empty()
-    );
-    let specs = app.harness_read().list_automations().expect("list");
-    assert_eq!(specs[0].timezone, None);
-}
-
-#[test]
 fn p2_select_conversation_exits_settings() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
@@ -13167,6 +12942,7 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
             updated_at_ms: 0,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
         crate::store::ConversationRow {
             id: String::from("task-short"),
@@ -13176,6 +12952,7 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
             updated_at_ms: 0,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
         crate::store::ConversationRow {
             id: String::from("task-temp"),
@@ -13185,6 +12962,7 @@ fn sidebar_rows_single_line_indented_session_background_and_single_line_status_b
             updated_at_ms: 0,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
     ];
     initial.shell.active_project_id = String::from("proj-long");
@@ -14346,6 +14124,7 @@ fn sidebar_hides_archived_header_folder_buttons_and_conversation_leading_icons()
             updated_at_ms: 2_000,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
         crate::store::ConversationRow {
             id: String::from("task-proj-archived"),
@@ -14355,6 +14134,7 @@ fn sidebar_hides_archived_header_folder_buttons_and_conversation_leading_icons()
             updated_at_ms: 1_900,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
         crate::store::ConversationRow {
             id: String::from("task-temp-active"),
@@ -14364,6 +14144,7 @@ fn sidebar_hides_archived_header_folder_buttons_and_conversation_leading_icons()
             updated_at_ms: 1_800,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
         crate::store::ConversationRow {
             id: String::from("task-temp-archived"),
@@ -14373,6 +14154,7 @@ fn sidebar_hides_archived_header_folder_buttons_and_conversation_leading_icons()
             updated_at_ms: 1_700,
             labels: Vec::new(),
             forked_from: None,
+            of_workflow_run: false,
         },
     ];
     initial.shell.archived_project_ids = vec![String::from("proj-archived")];
@@ -15487,6 +15269,7 @@ fn live_stream_renders_user_before_interleaved_thinking_tool_thinking_and_reply_
         updated_at_ms: 0,
         labels: Vec::new(),
         forked_from: None,
+        of_workflow_run: false,
     }];
     initial.shell.active_project_id = String::from("proj-1");
     initial.shell.active_conversation_id = String::from("task-1");
@@ -16430,7 +16213,7 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
     for message in [
-        SettingsMsg::SelectSettingsSection(SettingsSection::MemoryAutomations),
+        SettingsMsg::SelectSettingsSection(SettingsSection::Memory),
         SettingsMsg::OpenEditor(SettingsEditor::Memory),
     ] {
         app.process_desktop_message(
@@ -16503,6 +16286,7 @@ fn session_row(id: &str, project: &str, title: &str, age: i64) -> crate::store::
         updated_at_ms: 1_000_000 - age,
         labels: Vec::new(),
         forked_from: None,
+        of_workflow_run: false,
     }
 }
 

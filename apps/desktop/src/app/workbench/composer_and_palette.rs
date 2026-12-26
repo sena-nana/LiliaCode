@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::messages::ProjectPageMsg;
+use crate::messages::{AutomationMsg, ProjectPageMsg};
 
 impl LiliaDesktopApp {
     pub fn attach_composer_files(
@@ -851,7 +851,7 @@ impl LiliaDesktopApp {
                 || archived_project_ids
                     .iter()
                     .any(|id| id == &conversation.project_id);
-            if tokens.is_empty() && is_archived {
+            if tokens.is_empty() && (is_archived || conversation.of_workflow_run) {
                 continue;
             }
             let project_name = projects
@@ -919,13 +919,13 @@ impl LiliaDesktopApp {
         for profile in &profiles {
             let base_label = crate::store::mode_label_zh(&profile.base_mode);
             let haystack = format!(
-                "配置 profile {} {} {} {}",
-                profile.name, profile.base_mode, base_label, profile.model_id
+                "配置 profile {} {} {} {} {}",
+                profile.label, profile.name, profile.base_mode, base_label, profile.model_id
             );
             if !matches_query(&haystack) {
                 continue;
             }
-            let mut label = format!("{}（{}）", profile.name, base_label);
+            let mut label = format!("{}（{}）", profile.label, base_label);
             if profile.is_active {
                 label.push_str("（当前）");
             }
@@ -1662,6 +1662,14 @@ impl LiliaDesktopApp {
                     cx,
                     context,
                     ProjectPageMsg::HideNewTask,
+                )?;
+            }
+            ModalSurface::AutomationEditor => {
+                self.handle_project_page_message(
+                    window_id,
+                    cx,
+                    context,
+                    ProjectPageMsg::Automation(AutomationMsg::HideEditor),
                 )?;
             }
             ModalSurface::Confirm => return Ok(false),

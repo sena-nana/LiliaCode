@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use lilia_contracts::{
     AgentSessionBinding, AgentSessionRef, BindingId, ConflictKind, ConversationId,
     ConversationWorkspace, ExpectedRevision, ProductConversation, ProductError, ProductResult,
-    ProductRevision, ProjectArchiveState, ProjectId, TaskId,
+    ProductRevision, ProjectArchiveState, ProjectId, TaskId, WorkflowRunId,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -15,7 +15,8 @@ use crate::product::{
 use crate::{SqliteProductStore, ensure_expected_revision};
 
 const COLUMNS: &str = "id, project_id, task_id, title, pinned, sort_order, archived, labels_json, \
-     forked_from, workspace_json, interrupted_at, legacy_source, created_at, updated_at, revision";
+     forked_from, workspace_json, interrupted_at, legacy_source, created_at, updated_at, revision, \
+     workflow_run_id";
 const BINDING_COLUMNS: &str = "binding_id, conversation_id, agent_session, profile_id, revision";
 
 /// A stored conversation that cannot be read at all.
@@ -54,7 +55,7 @@ impl SqliteProductStore {
                 &conversation,
                 &format!(
                     "INSERT INTO conversations({COLUMNS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
                 ),
             )
         })?;
@@ -128,6 +129,7 @@ impl SqliteProductStore {
             let before = std::mem::replace(stored, conversation);
             stored.project_id = before.project_id;
             stored.task_id = before.task_id;
+            stored.workflow_run_id = before.workflow_run_id;
             if before.workspace == ConversationWorkspace::Unreadable {
                 stored.workspace = before.workspace;
             }
@@ -316,7 +318,8 @@ impl SqliteProductStore {
                        project_id = ?2, task_id = ?3, title = ?4, pinned = ?5, sort_order = ?6,
                        archived = ?7, labels_json = ?8, forked_from = ?9,
                        workspace_json = COALESCE(?10, workspace_json), interrupted_at = ?11,
-                       legacy_source = ?12, created_at = ?13, updated_at = ?14, revision = ?15
+                       legacy_source = ?12, created_at = ?13, updated_at = ?14, revision = ?15,
+                       workflow_run_id = ?16
                      WHERE id = ?1",
                 )?;
             }
@@ -543,6 +546,10 @@ fn store_on(conn: &Connection, conversation: &ProductConversation, sql: &str) ->
             conversation.created_at,
             conversation.updated_at,
             conversation.revision.get() as i64,
+            conversation
+                .workflow_run_id
+                .as_ref()
+                .map(WorkflowRunId::as_str),
         ],
     )
     .map_err(db_err)?;
@@ -594,6 +601,9 @@ fn map_row(row: &Row<'_>) -> rusqlite::Result<ProductConversation> {
             .map_err(invalid_id)?,
         workspace: serde_json::from_str(workspace).unwrap_or(ConversationWorkspace::Unreadable),
         interrupted_at: row.get(10)?,
+        workflow_run_id: row
+            .get::<_, Option<String>>(15)?
+            .and_then(|run| WorkflowRunId::new(run).ok()),
         legacy_source: row.get(11)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,

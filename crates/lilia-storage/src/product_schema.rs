@@ -11,7 +11,7 @@ use lilia_contracts::{
 
 use crate::{DbError, HomeWriter, open_owned_for_reading};
 
-pub const PRODUCT_SCHEMA_VERSION: i64 = 11;
+pub const PRODUCT_SCHEMA_VERSION: i64 = 12;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -440,6 +440,27 @@ DROP TABLE IF EXISTS automation_leases;
 DELETE FROM product_entities WHERE kind = 'workflow_run';
 "#;
 
+/// Version 11 had no use for triggers yet and did not say in its events what they are to start.
+const MIGRATION_V12: &str = r#"
+ALTER TABLE workflow_steps ADD COLUMN at_most_mode TEXT;
+ALTER TABLE workflow_runs ADD COLUMN step_agents_json TEXT NOT NULL DEFAULT '{}';
+DROP TABLE workflow_triggers;
+CREATE TABLE workflow_triggers (
+  workflow_id TEXT NOT NULL,
+  event_sequence INTEGER NOT NULL,
+  task_id TEXT NOT NULL,
+  chain_depth INTEGER NOT NULL,
+  origin TEXT NOT NULL,
+  is_refused INTEGER NOT NULL,
+  run_id TEXT,
+  PRIMARY KEY (workflow_id, event_sequence, task_id)
+);
+CREATE INDEX workflow_triggers_of_origin ON workflow_triggers(origin);
+CREATE INDEX workflow_triggers_of_run ON workflow_triggers(run_id);
+UPDATE workflow_event_cursor
+SET sequence = MAX(sequence, (SELECT COALESCE(MAX(sequence), 0) FROM product_events));
+"#;
+
 /// Fails when the product database of the home `writer` owns was written by a newer LiliaCode,
 /// without changing what it contains. A missing file is supported.
 pub fn ensure_product_schema_supported(writer: &HomeWriter) -> Result<(), DbError> {
@@ -529,6 +550,10 @@ fn upgrade_in_transaction(
             complete_automation_log(&transaction)?;
             transaction.execute_batch(MIGRATION_V11)?;
             record_version(&transaction, 11)?;
+        }
+        if current < 12 {
+            transaction.execute_batch(MIGRATION_V12)?;
+            record_version(&transaction, 12)?;
         }
         Ok(transaction)
     };
@@ -1600,13 +1625,17 @@ mod tests {
                automation_id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL,
                leased_until_ms INTEGER NOT NULL
              );
-             INSERT INTO automation_leases VALUES ('due', 'dead process', 99999999999999);",
+             INSERT INTO automation_leases VALUES ('due', 'dead process', 99999999999999);
+             INSERT INTO product_events(command_id, entity, entity_id, action, occurred_at)
+               VALUES ('c', 'task', 't', 'changed', 1);",
         )
         .unwrap();
         drop(conn);
 
         let store = open(&paths).unwrap();
 
+        use ProductWorkflowRunStatus::{Completed, Interrupted, Running, Waiting};
+        assert!(!store.has_unread_trigger_events().unwrap());
         let runs = store.list_workflow_runs(None).unwrap();
         let mut found: Vec<_> = runs
             .iter()
@@ -1617,12 +1646,13 @@ mod tests {
                 assert_eq!((run.workflow_version, step.attempt), (3, 1));
                 assert_eq!((run.status, &step.turn_id), (step.status, &None));
                 assert_eq!(run.name, run.workflow_id.as_str());
+                let waits = (step.status == Waiting).then_some(lilia_contracts::StepWait::Answer);
+                assert_eq!(step.waits_for, waits);
                 (run.id.as_str(), step.status, step.started_at)
             })
             .collect();
         assert_eq!(found[0].0, "killed-last");
         found.sort_by_key(|(id, ..)| *id);
-        use ProductWorkflowRunStatus::{Completed, Interrupted, Running, Waiting};
         assert_eq!(
             found,
             [
@@ -1649,6 +1679,97 @@ mod tests {
             3
         );
         assert!(backups(&paths)[0].to_string_lossy().contains(".v10-"));
+    }
+
+    #[test]
+    fn a_home_of_version_11_keeps_its_runs_and_its_events_start_nothing() {
+        let (_home, paths) = home();
+        let conn = create(&paths, 7, "");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        separate_conversations_from_tasks(&conn).unwrap();
+        record_version(&conn, 8).unwrap();
+        for (version, sql) in [(9, MIGRATION_V9), (10, MIGRATION_V10)] {
+            conn.execute_batch(sql).unwrap();
+            record_version(&conn, version).unwrap();
+        }
+        complete_automation_log(&conn).unwrap();
+        conn.execute_batch(MIGRATION_V11).unwrap();
+        record_version(&conn, 11).unwrap();
+        // As that version wrote them.
+        conn.execute_batch(
+            r#"INSERT INTO workflow_versions VALUES ('nightly', 2, '{"steps":[{"id":"agent",
+                 "kind":"agent","prompt":"go","permissionMode":"auto_edit","costLimitCents":150,
+                 "projectId":"p1"}]}');
+               INSERT INTO workflow_runs(
+                 id, workflow_id, workflow_version, name, status, project_id, permission_mode,
+                 cost_limit_cents
+               ) VALUES
+                 ('done', 'nightly', 2, 'Nightly', 'completed', 'p1', 'auto_edit', 150),
+                 ('asks', 'nightly', 2, 'Nightly', 'waiting', 'p1', 'auto_edit', 150),
+                 ('cut', 'nightly', 2, 'Nightly', 'interrupted', 'p1', 'auto_edit', 150),
+                 ('at-work', 'nightly', 2, 'Nightly', 'running', 'p1', 'auto_edit', 150);
+               INSERT INTO workflow_steps(
+                 run_id, step_id, attempt, status, conversation_id, turn_id, started_at,
+                 finished_at, summary, waits_for
+               ) VALUES
+                 ('done', 'agent', 1, 'completed', 'chat', 't1', 100, 150, 'all good', NULL),
+                 ('asks', 'agent', 1, 'waiting', 'chat', 't2', 200, 250, '', 'answer'),
+                 ('cut', 'agent', 1, 'interrupted', NULL, 't3', 300, NULL, '', NULL),
+                 ('at-work', 'agent', 1, 'running', 'chat', 't4', 400, NULL, '', NULL);
+               INSERT INTO product_events(command_id, entity, entity_id, action, occurred_at)
+               VALUES ('c', 'task', 't', 'changed', 1);"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = open(&paths).unwrap();
+
+        use ProductWorkflowRunStatus::{Completed, Interrupted, Running, Waiting};
+        let runs = store.list_workflow_runs(None).unwrap();
+        let found: Vec<_> = runs
+            .iter()
+            .map(|run| {
+                assert_eq!(run.cost_limit_cents, Some(150));
+                assert_eq!(run.project_id.as_ref().unwrap().as_str(), "p1");
+                let step = &run.steps[0];
+                assert_eq!(run.status, step.status);
+                (run.id.as_str(), step.status, step.turn_id.as_deref())
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("at-work", Running, Some("t4")),
+                ("cut", Interrupted, Some("t3")),
+                ("asks", Waiting, Some("t2")),
+                ("done", Completed, Some("t1")),
+            ]
+        );
+        assert_eq!(
+            runs[2].steps[0].waits_for,
+            Some(lilia_contracts::StepWait::Answer)
+        );
+        assert_eq!(runs[3].steps[0].summary, "all good");
+        let definition = store.get_workflow_definition(&runs[0]).unwrap().unwrap();
+        let lilia_contracts::WorkflowAction::Agent(agent) = &definition.steps[0].action else {
+            panic!("{definition:?}");
+        };
+        assert_eq!(
+            (agent.prompt.as_str(), agent.permission_mode.as_deref()),
+            ("go", Some("auto_edit"))
+        );
+        assert!(!store.has_unread_trigger_events().unwrap());
+        let trigger = crate::WorkflowTrigger {
+            workflow_id: runs[0].workflow_id.clone(),
+            event: lilia_contracts::ProductEventSequence::new(2),
+            task_id: lilia_contracts::TaskId::new("t").unwrap(),
+            chain_depth: 0,
+            origin: "2".into(),
+            is_refused: true,
+        };
+        store.transact(|tx| tx.insert_trigger(&trigger)).unwrap();
+        assert_eq!(store.list_open_triggers().unwrap(), [trigger]);
+        assert!(backups(&paths)[0].to_string_lossy().contains(".v11-"));
     }
 
     #[test]

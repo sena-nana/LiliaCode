@@ -118,25 +118,6 @@ pub(super) fn shown_names<'a>(
     }
 }
 
-/// The body of a dialog: `content` scrolls if it is too high, and `below` stays in view.
-pub(super) fn scrolled(label: &str, content: impl IntoView, below: impl IntoView) -> impl IntoView {
-    widget(column(SpacingStep::Lg)).children((
-        widget(
-            ScrollView::new(ScrollAxes::Vertical)
-                .label(label)
-                .with_layout(|layout| {
-                    layout.width = Some(LengthSpec::Fill);
-                    layout.min_width = Some(LengthSpec::Px(0.0));
-                    layout.min_height = Some(LengthSpec::Px(0.0));
-                    layout.flex_shrink = Some(1.0);
-                    layout.allow_shrink = true;
-                }),
-        )
-        .children(content),
-        below,
-    ))
-}
-
 /// What stays unless `choice` says otherwise, and what else that would change.
 pub(super) fn kept_row(kept: &KeptPath, choice: Option<AnyView>) -> AnyView {
     let path = visible(&kept.path);

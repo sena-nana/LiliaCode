@@ -6,7 +6,7 @@ use crate::store::{
     SettingsEditor, SettingsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
 };
 
-use super::{capabilities, memory_auto, providers};
+use super::{capabilities, memory, providers};
 
 pub(crate) fn editor_drawer_title(store: Store<WorkbenchStore>) -> String {
     let settings = store.settings();
@@ -64,18 +64,6 @@ pub(crate) fn editor_drawer_title(store: Store<WorkbenchStore>) -> String {
                 String::from("编辑长期记忆")
             }
         }
-        SettingsEditor::Automation => {
-            if settings
-                .draft_editing_automation_id()
-                .get()
-                .trim()
-                .is_empty()
-            {
-                String::from("新增定时任务")
-            } else {
-                String::from("编辑定时任务")
-            }
-        }
     }
 }
 
@@ -90,8 +78,7 @@ pub(crate) fn build_settings_editor_body(store: Store<WorkbenchStore>) -> impl I
             SettingsEditor::Hook => capabilities::build_hook_editor_body(store),
             SettingsEditor::Profile => providers::build_profile_editor_body(store),
             SettingsEditor::PermissionRule => providers::build_permission_rule_editor_body(store),
-            SettingsEditor::Memory => memory_auto::build_memory_editor_body(store),
-            SettingsEditor::Automation => memory_auto::build_automation_editor_body(store),
+            SettingsEditor::Memory => memory::build_memory_editor_body(store),
         },
     );
     widget(ScrollView::fill(ScrollAxes::Vertical).label("配置编辑表单")).children(
@@ -116,8 +103,7 @@ pub(crate) fn build_settings_editor_footer(store: Store<WorkbenchStore>) -> impl
             SettingsEditor::Hook => capabilities::build_hook_editor_footer(store),
             SettingsEditor::Profile => providers::build_profile_editor_footer(store),
             SettingsEditor::PermissionRule => providers::build_permission_rule_editor_footer(store),
-            SettingsEditor::Memory => memory_auto::build_memory_editor_footer(store),
-            SettingsEditor::Automation => memory_auto::build_automation_editor_footer(store),
+            SettingsEditor::Memory => memory::build_memory_editor_footer(store),
         },
     )
 }

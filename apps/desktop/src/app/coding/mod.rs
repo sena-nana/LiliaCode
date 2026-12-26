@@ -1999,6 +1999,11 @@ impl LiliaDesktopApp {
         }
 
         let harness = self.harness_read();
+        let conversation = store.shell().active_conversation_id().get_untracked();
+        if roles_changed && let Ok(conversation) = ConversationId::new(conversation) {
+            let labels = harness.subagent_labels(&conversation);
+            store.tools().subagents().subagent_labels().set(labels);
+        }
         let mut worktree_ids = Vec::new();
         for node in subagents {
             if harness

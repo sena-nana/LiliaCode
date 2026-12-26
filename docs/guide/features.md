@@ -29,7 +29,7 @@
 - [x] 独立工作树：会话可在单独的工作树和分支中工作，完成后合入来源分支，或推送并通过 `gh` 创建 PR。
 - [x] 本机浏览器：代理可操作 Edge、Chrome 或 Chromium，用户可随时接管；上传、下载和新窗口由用户决定。
 - [x] 斜杠命令：支持 `/` 命令面板、内置命令和 `.lilia/commands` 项目命令；结果回写任务 timeline。
-- [x] 费用上限：可为会话和定时任务的单次运行设置上限（需模型价格已知）。
+- [x] 费用上限：可为会话和自动化的单次运行设置上限（需模型价格已知）；「实现、审查、测试」默认每次最多 $10.00，可在设置中修改。
 - [x] 备用服务：模型服务不可用时改用指定的备用服务。
 - [x] Native 凭据：OpenAI-compatible / Anthropic Messages / Gemini 等 LLM API Key 登录、导入与诊断。
 - [x] 模型协议适配：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini（**不是**官方 Agent CLI）。

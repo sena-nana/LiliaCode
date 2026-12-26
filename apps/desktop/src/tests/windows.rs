@@ -25,15 +25,16 @@ use super::found_messages::Running;
 use super::support::{Reply, ScriptedAdapter, text, tool_call};
 use crate::actions::ACTION_TOGGLE_THEME;
 use crate::messages::{
-    CodingMsg, ConversationMsg, DesktopMessage, M10SettingsPayload, ParallelChoice, SettingsMsg,
+    AutomationMsg, CodingMsg, ConversationMsg, DesktopMessage, ParallelChoice, SettingsMsg,
     ShellMsg, SubagentApprovalChoice, TerminalBrowserMsg, WorkplaceMsg,
 };
 use crate::store::{
-    BrowserStoreStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
-    FilesStoreStoreFields, GitStoreStoreFields, LiveStreamStoreStoreFields,
-    SessionStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
-    TerminalStoreStoreFields, TimelineStoreStoreFields, ToolsStoreStoreFields,
-    WorkbenchStoreStoreFields, WorkbenchTab, WorkplaceStoreStoreFields,
+    AutomationsStoreStoreFields, BrowserStoreStoreFields, ComposerStoreStoreFields,
+    ConversationStoreStoreFields, FilesStoreStoreFields, GitStoreStoreFields,
+    LiveStreamStoreStoreFields, ProjectPageStoreStoreFields, SessionStoreStoreFields,
+    SettingsStoreStoreFields, ShellStoreStoreFields, TerminalStoreStoreFields,
+    TimelineStoreStoreFields, ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab,
+    WorkplaceStoreStoreFields, cents_text,
 };
 use crate::target_ids;
 
@@ -205,6 +206,29 @@ fn opening_a_conversation_in_one_window_leaves_the_other_alone() {
         shell.active_conversation_id().get_untracked() == other
     });
     assert_eq!(windows.active(MAIN), main);
+}
+
+#[test]
+fn the_settings_of_one_window_show_agents_and_the_limit_saved_in_the_other() {
+    let mut windows = TwoWindows::open();
+    let stores = [MAIN, windows.other].map(|window| windows.running.store(window));
+    let [here, there] = stores.map(|store| store.settings());
+    for settings in [here, there] {
+        settings.draft_flow_cost_limit().set(cents_text(1_000));
+    }
+    here.draft_flow_cost_limit().set("2.50".into());
+    windows.dispatch(MAIN, SettingsMsg::SaveFlowCostLimit);
+    windows.running.turn_until("both show the limit", |_| {
+        there.draft_flow_cost_limit().get_untracked() == "2.50"
+    });
+    there.draft_flow_cost_limit().set("3".into());
+    here.draft_profile_name().set("reviewer".into());
+    windows.dispatch(MAIN, SettingsMsg::SaveCustomProfile);
+    let agents = stores[1].conversation().composer().custom_profiles();
+    windows.running.turn_until("both list the agent", |_| {
+        agents.with(|agents| agents.iter().any(|one| one.name == "reviewer"))
+    });
+    assert_eq!(there.draft_flow_cost_limit().get_untracked(), "3");
 }
 
 #[test]
@@ -901,46 +925,34 @@ fn an_automation_saved_by_a_window_that_closed_is_scheduled() {
             .automation_tick_deadline()
     };
     assert_eq!(app(&windows.running), None);
-    let draft = windows.running.store(MAIN).settings();
-    draft.draft_automation_name().set("另一个草稿".into());
     let harness = windows.running.host.program().state.inner.harness_arc();
     let saved = harness
         .read()
         .unwrap()
         .save_automation(SaveAutomationInput {
             id: None,
-            name: "每小时检查".into(),
+            name: "每年检查".into(),
             prompt: "检查".into(),
             interval_secs: 3600,
-            cron_expr: None,
+            cron_expr: Some("0 0 1 1 *".into()),
             permission_mode: None,
             cost_limit_cents: None,
             project_id: None,
             conversation_id: None,
             enabled: true,
+            ..Default::default()
         });
     saved.unwrap();
     let sender = windows.running.host.context_for(windows.other).clone();
     windows.close(windows.other);
-    let saved = SettingsMsg::M10OperationCompleted {
-        payload: Box::new(M10SettingsPayload {
-            memories: Vec::new(),
-            automations: Vec::new(),
-            automation_runs: Vec::new(),
-            migration_runs: Vec::new(),
-            custom_profiles: Vec::new(),
-        }),
-        toast: None,
-        clear_memory_draft: false,
-        clear_automation_draft: true,
-        refresh_scheduler: true,
-        error: None,
-    };
-    sender.dispatch(saved.into());
-    windows.running.turn();
+    sender.dispatch(AutomationMsg::Changed.into());
+    windows
+        .running
+        .turn_until("the automation is shown", |running| {
+            let shown = running.store(MAIN).project_page().automations();
+            shown.all().get_untracked().len() == 1
+        });
     assert!(app(&windows.running).is_some());
-    let draft = draft.draft_automation_name().get_untracked();
-    assert_eq!(draft, "另一个草稿");
 }
 
 #[test]

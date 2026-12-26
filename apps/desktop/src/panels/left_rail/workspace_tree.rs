@@ -56,7 +56,8 @@ fn listed(store: Store<WorkbenchStore>) -> Listed {
                     || matches_search(&row.title, &query)
                     || hits.found.contains_key(&row.id)
             };
-            if !archived.contains(&row.id) && has_tags() && is_found() {
+            let is_listed = is_filtered || !row.of_workflow_run;
+            if is_listed && !archived.contains(&row.id) && has_tags() && is_found() {
                 let listed = conversations.entry(row.project_id.clone()).or_default();
                 listed.push(row.clone());
             }

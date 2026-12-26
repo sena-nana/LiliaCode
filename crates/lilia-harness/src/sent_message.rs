@@ -15,6 +15,8 @@ pub(crate) struct SentMessage {
     /// The log does not hold the text as it was sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     is_rewritten: bool,
+    #[serde(skip)]
+    is_of_run: bool,
 }
 
 impl SentMessage {
@@ -22,6 +24,15 @@ impl SentMessage {
         Self {
             id: id.into(),
             is_rewritten: false,
+            is_of_run: false,
+        }
+    }
+
+    /// The prompt of a run. Nobody sends it again, so its name is not kept.
+    pub(crate) fn of_run(turn_id: &str) -> Self {
+        Self {
+            is_of_run: true,
+            ..Self::new(turn_id)
         }
     }
 
@@ -32,7 +43,8 @@ impl SentMessage {
 
     /// Adds to the message what its turn does not tell.
     pub(crate) fn note_in(&self, turn_id: &str, metadata: &mut Option<Value>) {
-        if *self != Self::new(turn_id)
+        if !self.is_of_run
+            && *self != Self::new(turn_id)
             && let Some(metadata) = metadata.get_or_insert_with(|| json!({})).as_object_mut()
         {
             metadata.insert(SENT_META.into(), json!(self));

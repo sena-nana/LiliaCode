@@ -1,15 +1,17 @@
 use lilia_contracts::{
-    AgentStep, LocalDate, WorkflowAction, WorkflowDefinition, WorkflowRunId, WorkflowStep,
+    AgentStep, ConfirmStep, LocalDate, ProductWorkflowRun, ProductWorkflowRunStatus,
+    WorkflowAction, WorkflowDefinition, WorkflowId, WorkflowRunId, WorkflowStep,
 };
 use lilia_harness::{ConversationUsage, ProjectUsage, SaveAutomationInput, UsageRange};
+use lilia_product::workflow::{self, WorkflowClock};
 use lilia_product::{AttentionReason, NewMilestone, readiness};
-use lilia_storage::NewWorkflowRun;
 use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
 use nana_ui::runtime::{SegmentedOption, SegmentedOptionChosen};
 use serde_json::json;
 
 use super::super::support::tool_call;
 use super::*;
+use crate::app::tray::TrayEvent;
 use crate::store::{Answer, ConversationRow, SessionStoreStoreFields, SubagentApprovalRow, today};
 
 impl Page {
@@ -49,6 +51,12 @@ impl Page {
         self.desk.store().shell().conversations().set(rows);
         self.desk.send(ShellMsg::RunStatesChanged);
         self.handle_program_messages();
+    }
+
+    fn tray(&mut self, event: TrayEvent) {
+        let cx = self.desk.document.context_mut();
+        let app = &mut self.desk.app;
+        app.handle_tray_event(WindowId::PRIMARY, cx, event).unwrap();
     }
 
     fn overview_tab(&mut self) {
@@ -222,8 +230,14 @@ fn a_failure_leaves_the_overview_once_it_was_seen() {
     page.show();
     page.handle_program_messages();
     assert!(page.is_shown(&row));
-    page.click(&row);
     page.desk.app.note_window_focus(WindowId::PRIMARY, true);
+    page.tray(TrayEvent::HideWindow);
+    page.click(&row);
+    page.show();
+    page.handle_program_messages();
+    assert!(page.is_shown(&row));
+    page.tray(TrayEvent::ShowWindow);
+    page.click(&row);
     page.desk.send(ProjectPageMsg::WindowFocused);
     page.show();
     page.handle_program_messages();
@@ -267,29 +281,36 @@ fn record_start(
     conversation: ConversationId,
 ) -> WorkflowRunId {
     let id = WorkflowRunId::new("run-cut-off").unwrap();
-    let step = AgentStep {
-        prompt: "整理".into(),
+    let run = ProductWorkflowRun {
+        id: id.clone(),
+        workflow_id: WorkflowId::new(automation).unwrap(),
+        workflow_version: 1,
+        name: "每日整理".into(),
+        status: ProductWorkflowRunStatus::Running,
+        project_id: None,
+        task_id: None,
         permission_mode: None,
         cost_limit_cents: None,
-        project_id: None,
+        agents: Default::default(),
+        step_agents: Default::default(),
+        chain_depth: 0,
+        steps: Vec::new(),
     };
-    let plan = harness
-        .product_store()
-        .start_workflow_run(automation, |_, _| {
-            Some(NewWorkflowRun {
-                id: id.clone(),
-                definition: WorkflowDefinition {
-                    steps: vec![WorkflowStep {
-                        id: "agent".into(),
-                        action: WorkflowAction::Agent(step),
-                    }],
-                },
-                conversation_id: Some(conversation),
-                turn_id: "turn-wanted".into(),
-                started_at: 1,
-            })
-        });
-    plan.unwrap();
+    let agent = WorkflowStep {
+        id: "agent".into(),
+        name: String::new(),
+        action: WorkflowAction::Agent(AgentStep::default()),
+    };
+    let definition = WorkflowDefinition { steps: vec![agent] };
+    let clock = WorkflowClock {
+        now: 1,
+        next_minute_of_day: &|_, _| None,
+    };
+    let begun = harness.product_store().transact(|tx| {
+        let run = workflow::start_run(tx, &clock, run, &definition, Some(conversation))?;
+        workflow::begin_step(tx, &clock, (&run.id, &run.steps[0]), None)
+    });
+    assert!(begun.unwrap().is_some());
     id
 }
 
@@ -619,4 +640,69 @@ fn overview_snapshots() {
         .focus_node(document, node)
         .unwrap();
     shoot(&mut page, "many-usage");
+}
+
+#[test]
+fn a_run_that_waits_for_the_user_is_the_way_to_its_conversations() {
+    let mut page = Page::open_first(&ScriptedAdapter::new(vec![text("完成")]));
+    let agent = WorkflowAction::Agent(AgentStep {
+        prompt: "检查".into(),
+        ..AgentStep::default()
+    });
+    let confirm = WorkflowAction::Confirm(ConfirmStep {
+        question: "可以吗？".into(),
+        send_back_to: None,
+    });
+    let steps = [("one", agent), ("two", confirm)].map(|(id, action)| WorkflowStep {
+        id: id.into(),
+        name: "检查".into(),
+        action,
+    });
+    page.with_harness(|harness| {
+        let automation = harness.save_automation(SaveAutomationInput {
+            name: "每晚".into(),
+            steps: steps.into(),
+            interval_secs: 86_400,
+            project_id: Some(page.project.as_str().into()),
+            enabled: true,
+            ..Default::default()
+        });
+        harness.run_automation_now(&automation.unwrap().id).unwrap();
+    });
+    let run = page.with_harness(|harness| {
+        let runs = harness.product_store().list_workflow_runs(None).unwrap();
+        runs[0].clone()
+    });
+    let project = crate::store::ProjectRow {
+        id: page.project.as_str().to_owned(),
+        name: "LiliaCode".into(),
+        workspace_path: String::new(),
+    };
+    page.desk.store().shell().projects().set(vec![project]);
+    page.sync_conversations();
+    page.desk.send(ProjectPageMsg::RunsChanged);
+    page.handle_program_messages();
+
+    let confirmation = AttentionReason::Confirmation("可以吗？".into());
+    assert_eq!(page.attention(), [("每晚".to_owned(), confirmation)]);
+    let conversation = run.steps[0].conversation_id.clone().unwrap();
+    let in_sidebar = target_ids::conversation_target_id(conversation.as_str());
+    assert!(!page.is_shown(&in_sidebar));
+    let search = page.desk.store().shell().sidebar_search();
+    page.desk.send(ShellMsg::ToggleSidebarSearch);
+    search.set("检查".into());
+    page.desk.send(ShellMsg::SidebarSearchTyped);
+    page.desk.layout();
+    assert!(page.is_shown(&in_sidebar));
+    search.set(String::new());
+    page.click(&target_ids::overview_attention_target_id(
+        "run",
+        run.id.as_str(),
+    ));
+    page.click(&target_ids::run_conversation_target_id(
+        run.id.as_str(),
+        "one",
+    ));
+    let active = page.desk.store().shell().active_conversation_id();
+    assert_eq!(active.get_untracked(), conversation.as_str());
 }

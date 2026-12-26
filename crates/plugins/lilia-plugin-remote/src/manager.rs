@@ -337,6 +337,15 @@ impl RemoteControlManager {
         self.revocation_tx.subscribe()
     }
 
+    /// An id that no event has yet is from before the clock was set back, and says nothing about
+    /// what the client has.
+    pub(crate) fn known_event_id(&self, id: u64) -> u64 {
+        match id < self.next_event_id.load(Ordering::Relaxed) {
+            true => id,
+            false => 0,
+        }
+    }
+
     /// Returns buffered events with `id > after_event_id` for `Last-Event-ID` SSE resume.
     pub fn events_since(&self, after_event_id: u64) -> Vec<RemoteBridgeEvent> {
         self.state

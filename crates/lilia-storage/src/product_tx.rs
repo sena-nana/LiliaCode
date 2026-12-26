@@ -2,23 +2,24 @@
 //! they write. This module stores what it is given; the rules are in `lilia-product`.
 
 use lilia_contracts::{
-    Actor, ConversationId, IdempotencyKey, MilestoneId, Page, PageRequest, ProductConversation,
-    ProductEntity, ProductEntityKind, ProductError, ProductEvent, ProductEventSequence,
-    ProductMilestone, ProductResult, ProductRevision, ProductTask, ProductTaskPriority,
-    ProductTaskStatus, Project, ProjectId, TaskId, WorkflowRunId,
+    Actor, AssignmentId, ConversationId, IdempotencyKey, MilestoneId, Page, PageRequest,
+    ProductAssignment, ProductConversation, ProductEntity, ProductEntityKind, ProductError,
+    ProductEvent, ProductEventSequence, ProductMilestone, ProductResult, ProductRevision,
+    ProductTask, ProductTaskPriority, ProductTaskStatus, Project, ProjectId, TaskId, TaskSignal,
+    WorkflowRunId,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::conversation::{labels_in_use_on, load_on};
 use crate::product::{
-    TASK_COLUMNS, db_err, encode_json, entity_on, insert_entity_on, invalid_id, load_deps,
-    load_project_on, map_task_row, milestones_on, update_entity_on,
+    TASK_COLUMNS, db_err, decode_json, encode_json, entity_on, insert_entity_on, invalid_id,
+    load_deps, load_project_on, map_task_row, milestones_on, update_entity_on,
 };
 use crate::{SqliteProductStore, ensure_expected_revision};
 
 /// Reads and writes of one running transaction, see [`SqliteProductStore::transact`].
 pub struct ProductTx<'a> {
-    conn: &'a Connection,
+    pub(crate) conn: &'a Connection,
 }
 
 /// The project and the task a conversation belongs to.
@@ -67,11 +68,12 @@ pub struct NewProductEvent<'a> {
     pub actor: &'a Actor,
     pub occurred_at: i64,
     pub caused_by_run: Option<&'a WorkflowRunId>,
+    pub signals: &'a [TaskSignal],
 }
 
 impl SqliteProductStore {
-    /// For the commands of `lilia-product` only. Anything else that changes product data here goes
-    /// around its rules and leaves no event.
+    /// For `lilia-product` and the schedule of workflows only. Anything else that changes product
+    /// data here goes around the rules and leaves no event.
     ///
     /// Runs `work` in one transaction: everything it wrote is stored if it succeeds, nothing if it
     /// fails or panics. `work` must use only what it is given; calling the store again deadlocks.
@@ -115,28 +117,12 @@ impl SqliteProductStore {
 
     /// The events after `page.after`, oldest first. `next` is set while more follow.
     pub fn events_after(&self, page: &PageRequest) -> ProductResult<Page<ProductEvent>> {
-        let limit = page.normalized_limit();
-        let after = page.after.unwrap_or(ProductEventSequence::ORIGIN);
-        let mut items = self.with_conn(|conn| {
-            conn.prepare(
-                "SELECT sequence, command_id, entity, entity_id, action, revision, actor_json,
-                        occurred_at, caused_by_run
-                 FROM product_events WHERE sequence > ?1 ORDER BY sequence LIMIT ?2",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_map(params![after.get() as i64, limit as i64 + 1], map_event_row)
-                    .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            })
-            .map_err(db_err)
-        })?;
-        let more = items.len() > limit;
-        items.truncate(limit);
-        let next = items
-            .last()
-            .filter(|_| more)
-            .map(|event: &ProductEvent| event.sequence);
-        Ok(Page { items, next })
+        self.with_conn(|conn| events_on(conn, page))
+    }
+
+    /// See [`ProductTx::task_assignments`].
+    pub fn list_task_assignments(&self, task: &TaskId) -> ProductResult<Vec<ProductAssignment>> {
+        self.with_conn(|conn| assignments_on(conn, task))
     }
 
     /// Where the event log ends now.
@@ -333,6 +319,9 @@ impl ProductTx<'_> {
         self.conn
             .execute("DELETE FROM tasks WHERE id = ?1", params![id.as_str()])
             .map_err(db_err)?;
+        for assignment in assignments_on(self.conn, id)? {
+            self.delete_assignment(&assignment.id)?;
+        }
         Ok(unreferenced)
     }
 
@@ -420,6 +409,37 @@ impl ProductTx<'_> {
         Ok(tasks)
     }
 
+    /// The roles of a task that have an agent of their own.
+    pub fn task_assignments(&self, task: &TaskId) -> ProductResult<Vec<ProductAssignment>> {
+        assignments_on(self.conn, task)
+    }
+
+    pub fn insert_assignment(&self, assignment: &ProductAssignment) -> ProductResult<()> {
+        insert_entity_on(self.conn, &ProductEntity::Assignment(assignment.clone()))
+    }
+
+    /// Gives `assignment` the next revision.
+    pub fn update_assignment(
+        &self,
+        mut assignment: ProductAssignment,
+    ) -> ProductResult<ProductAssignment> {
+        let expected = assignment.revision.into();
+        assignment.revision = assignment.revision.next();
+        let entity = ProductEntity::Assignment(assignment.clone());
+        update_entity_on(self.conn, &entity, expected)?;
+        Ok(assignment)
+    }
+
+    pub fn delete_assignment(&self, id: &AssignmentId) -> ProductResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM product_entities WHERE kind = 'assignment' AND id = ?1",
+                params![id.as_str()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     /// Also answers for a conversation whose other fields cannot be read.
     pub fn conversation_link(
         &self,
@@ -487,8 +507,8 @@ impl ProductTx<'_> {
             .execute(
                 "INSERT INTO product_events(
                    command_id, entity, entity_id, action, revision, actor_json, occurred_at,
-                   caused_by_run
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                   caused_by_run, signals_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     event.command_id,
                     event.entity.as_str(),
@@ -498,6 +518,9 @@ impl ProductTx<'_> {
                     encode_json(event.actor)?,
                     event.occurred_at,
                     event.caused_by_run.map(WorkflowRunId::as_str),
+                    (!event.signals.is_empty())
+                        .then(|| encode_json(&event.signals))
+                        .transpose()?,
                 ],
             )
             .map_err(db_err)?;
@@ -511,7 +534,13 @@ impl ProductTx<'_> {
             actor: Some(event.actor.clone()),
             occurred_at: Some(event.occurred_at),
             caused_by_run: event.caused_by_run.cloned(),
+            signals: event.signals.to_vec(),
         })
+    }
+
+    /// As [`SqliteProductStore::events_after`].
+    pub fn events_after(&self, page: &PageRequest) -> ProductResult<Page<ProductEvent>> {
+        events_on(self.conn, page)
     }
 
     /// What [`Self::store_command_result`] stored under `key`.
@@ -642,10 +671,63 @@ fn with_dependencies(conn: &Connection, mut task: ProductTask) -> ProductResult<
     Ok(task)
 }
 
+fn events_on(conn: &Connection, page: &PageRequest) -> ProductResult<Page<ProductEvent>> {
+    let limit = page.normalized_limit();
+    let after = page.after.unwrap_or(ProductEventSequence::ORIGIN);
+    let mut items = conn
+        .prepare(
+            "SELECT sequence, command_id, entity, entity_id, action, revision, actor_json,
+                    occurred_at, caused_by_run, signals_json
+             FROM product_events WHERE sequence > ?1 ORDER BY sequence LIMIT ?2",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![after.get() as i64, limit as i64 + 1], map_event_row)
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        })
+        .map_err(db_err)?;
+    let more = items.len() > limit;
+    items.truncate(limit);
+    let next = items
+        .last()
+        .filter(|_| more)
+        .map(|event: &ProductEvent| event.sequence);
+    Ok(Page { items, next })
+}
+
+fn assignments_on(conn: &Connection, task: &TaskId) -> ProductResult<Vec<ProductAssignment>> {
+    conn.prepare(
+        "SELECT payload_json FROM product_entities
+         WHERE kind = 'assignment'
+           AND CASE WHEN json_valid(payload_json)
+                 THEN json_extract(payload_json, '$.value.taskId')
+               END = ?1
+         ORDER BY id",
+    )
+    .and_then(|mut statement| {
+        statement
+            .query_map(params![task.as_str()], |row| {
+                decode_json(&row.get::<_, String>(0)?)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    })
+    .map(|entities| {
+        entities
+            .into_iter()
+            .filter_map(|entity| match entity {
+                ProductEntity::Assignment(assignment) => Some(assignment),
+                _ => None,
+            })
+            .collect()
+    })
+    .map_err(db_err)
+}
+
 /// An actor that cannot be read is left out: one such event must not stop everyone reading the log.
 fn map_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductEvent> {
     let actor: Option<String> = row.get(6)?;
     let caused_by_run: Option<String> = row.get(8)?;
+    let signals: Option<String> = row.get(9)?;
     Ok(ProductEvent {
         sequence: ProductEventSequence::new(row.get::<_, i64>(0)? as u64),
         command_id: row.get(1)?,
@@ -658,6 +740,9 @@ fn map_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProductEvent> {
         actor: actor.and_then(|actor| serde_json::from_str(&actor).ok()),
         occurred_at: row.get(7)?,
         caused_by_run: caused_by_run.and_then(|run| WorkflowRunId::new(run).ok()),
+        signals: signals
+            .and_then(|signals| serde_json::from_str(&signals).ok())
+            .unwrap_or_default(),
     })
 }
 

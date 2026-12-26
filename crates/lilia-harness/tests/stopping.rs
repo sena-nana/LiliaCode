@@ -190,6 +190,42 @@ fn a_message_sent_right_after_a_stop_follows_the_stopped_one() {
 }
 
 #[test]
+fn a_stop_reaches_a_message_that_waits_behind_a_run() {
+    let fixture = Fixture::new();
+    let (runtime, conversation) = (&fixture.runtime, &fixture.conversation);
+    let input = SaveAutomationInput {
+        id: Some("nightly".into()),
+        name: "nightly".into(),
+        prompt: "go".into(),
+        conversation_id: Some(conversation.as_str().to_owned()),
+        ..Default::default()
+    };
+    runtime.save_automation(input).unwrap();
+    let (begun, begins) = std::sync::mpsc::channel();
+    let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+    fixture.adapter.set_script(move |_| {
+        begun.send(()).unwrap();
+        may_go_on.recv().unwrap();
+        text("done")
+    });
+    std::thread::scope(|scope| {
+        let executor = runtime.turn_executor();
+        let run = scope.spawn(move || executor.run_automation_now("nightly"));
+        begins.recv().unwrap();
+        let executor = runtime.turn_executor();
+        let waits = scope.spawn(move || executor.run_conversation_prompt(conversation, "waits"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waits.is_finished());
+        runtime.interrupt_conversation(conversation).unwrap();
+        go_on.send(()).unwrap();
+        assert!(waits.join().unwrap().unwrap_err().is_cancelled());
+        let _ = run.join().unwrap();
+    });
+    assert_eq!(fixture.adapter.requests().len(), 1);
+    assert_eq!(fixture.times_said("waits"), 1);
+}
+
+#[test]
 fn a_stop_does_not_reach_an_automation_that_starts_later() {
     let fixture = Fixture::new();
     let (runtime, stopped) = (&fixture.runtime, &fixture.conversation);
@@ -209,24 +245,36 @@ fn a_stop_does_not_reach_an_automation_that_starts_later() {
     let (begun, begins) = std::sync::mpsc::channel();
     let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
     let mut first = true;
-    fixture.adapter.set_script(move |request| {
+    fixture.adapter.set_script(move |_| {
         if std::mem::take(&mut first) {
-            let asked = serde_json::to_string(&request.request.messages).unwrap();
-            begun.send(asked.contains("automation a")).unwrap();
+            begun.send(()).unwrap();
             may_go_on.recv().unwrap();
         }
         text("done")
     });
-    let runs = std::thread::scope(|scope| {
-        let executor = runtime.turn_executor();
-        let runs = scope.spawn(move || executor.tick_due_automations());
-        assert!(begins.recv().unwrap(), "it runs in the other conversation");
+    let executor = runtime.turn_executor();
+    let (report, reports) = std::sync::mpsc::channel();
+    let start_due = || {
+        let report = report.clone();
+        executor.start_due_automations(move |ended| report.send(ended).unwrap());
+    };
+    std::thread::scope(|scope| {
+        let user = runtime.turn_executor();
+        let user = scope.spawn(move || user.run_conversation_prompt(stopped, "question"));
+        begins.recv().unwrap();
+        // Only one of them finds a place.
+        start_due();
         runtime.interrupt_conversation(stopped).unwrap();
         go_on.send(()).unwrap();
-        runs.join().unwrap().unwrap()
+        assert!(user.join().unwrap().unwrap_err().is_cancelled());
+        start_due();
     });
-    let ends: Vec<_> = runs.iter().map(|run| run.status).collect();
-    assert_eq!(ends, [ProductWorkflowRunStatus::Completed; 2]);
+    drop(report);
+    let runs = reports.iter().filter_map(Result::unwrap);
+    let mut ends: Vec<_> = runs.map(|run| (run.automation_id, run.status)).collect();
+    ends.sort_by(|one, other| one.0.cmp(&other.0));
+    let completed = |id: &str| (id.to_owned(), ProductWorkflowRunStatus::Completed);
+    assert_eq!(ends, [completed("a"), completed("b")]);
 }
 
 #[test]

@@ -44,15 +44,15 @@ use thiserror::Error;
 use self::project_page::Closing;
 use crate::actions::{build_action_keymap, build_action_registry};
 use crate::messages::{
-    CodingMsg, DesktopMessage, PendingConfirmAction, ProjectPageMsg, SettingsMsg, ShellMsg,
-    TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
+    AutomationMsg, CodingMsg, DesktopMessage, PendingConfirmAction, ProjectPageMsg, SettingsMsg,
+    ShellMsg, TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
 };
 use crate::store::{
     BrowserStoreStoreFields, ComposerAttachmentRow, ComposerStoreStoreFields,
     ConversationStoreStoreFields, LiveStreamStoreStoreFields, QueuedPromptItem,
     ShellStoreStoreFields, TerminalStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceLayoutPrefs, active_workspace_id,
-    current_unix_ms, is_dock_pane_open_untracked,
+    agent_label, current_unix_ms, is_dock_pane_open_untracked,
 };
 use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_tone_from_str};
 
@@ -157,6 +157,8 @@ pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
 pub(super) const NEW_CONVERSATION_DRAFT_KEY: &str = "__new__";
 const MIN_VALID_WINDOW_EXTENT: f32 = 100.0;
+/// The second click of a double click comes within this time.
+pub(super) const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 pub(super) const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_PROMPT_HISTORY_ITEMS: usize = 100;
 
@@ -257,35 +259,12 @@ pub(crate) struct PersistedDraftsState {
     pub review_comments: HashMap<String, Vec<crate::store::ReviewComment>>,
 }
 
-pub(super) fn compute_next_automation_wakeup_from_specs(
-    specs: &[lilia_harness::AutomationSpec],
-) -> Option<Instant> {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let mut min_due: Option<u64> = None;
-    let mut has_enabled = false;
-    for spec in specs {
-        if !spec.enabled {
-            continue;
-        }
-        has_enabled = true;
-        let due = spec.next_run_at_ms.unwrap_or(now_ms);
-        min_due = Some(min_due.map_or(due, |prev| prev.min(due)));
-    }
-    if !has_enabled {
-        return None;
-    }
-    let due_ms = min_due.unwrap_or(now_ms);
-    if due_ms <= now_ms {
-        Some(Instant::now())
-    } else {
-        let delta_ms = due_ms - now_ms;
-        let secs = delta_ms / 1000;
-        let nanos = ((delta_ms % 1000) * 1_000_000) as u32;
-        Some(Instant::now() + Duration::new(secs, nanos))
-    }
+/// When the workflows have something to do next.
+pub(super) fn next_automation_wakeup(harness: &LiliaHarnessRuntime) -> Option<Instant> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.map_or(0, |since| since.as_millis() as u64);
+    let due = harness.automation_service().next_due_at(now).ok()??;
+    Some(Instant::now() + Duration::from_millis(due.saturating_sub(now)))
 }
 
 pub(in crate::app) enum PendingToastAction {
@@ -494,10 +473,7 @@ impl LiliaDesktopApp {
                 let _ = harness.switch_mode(mode);
             }
         }
-        let automation_tick_at = harness
-            .list_automations()
-            .ok()
-            .and_then(|list| compute_next_automation_wakeup_from_specs(&list));
+        let automation_tick_at = next_automation_wakeup(&harness);
         let remote_bridge = if harness
             .remote_status()
             .is_ok_and(|status| status.host_enabled)
@@ -1325,7 +1301,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let shell = session.store.shell();
-        let (title, mut message, action_label) = confirm_copy_for_action(&action);
+        let (title, mut message, action_label) = confirm_copy_for_action(session.store, &action);
         if deletes_undone {
             message.push_str("\n还原时移走的内容也会一起删除。");
         }
@@ -1454,8 +1430,11 @@ impl LiliaDesktopApp {
             PendingConfirmAction::DeleteMemory(id) => {
                 self.delete_memory_action(window_id, cx, &id)?;
             }
-            PendingConfirmAction::DeleteAutomation(id) => {
-                self.delete_automation_action(window_id, cx, &id)?;
+            PendingConfirmAction::DeleteAutomation { id, .. } => {
+                self.delete_automation(window_id, cx, id)?;
+            }
+            PendingConfirmAction::EndRun(id) => {
+                self.end_run(window_id, cx, None, id)?;
             }
             PendingConfirmAction::DeleteCustomProfile(name) => {
                 self.delete_custom_profile_action(window_id, cx, &name)?;
@@ -2158,6 +2137,9 @@ impl ApplicationState for LiliaDesktopApp {
             let terminal_service = self.harness_read().terminal_service();
             terminal_service.set_wakeup_sink(None);
             self.harness_read().run_states().set_listener(None);
+            let automations = self.harness_read().automation_service().clone();
+            automations.set_reporter(None);
+            automations.close();
             terminal_service.close_all();
             self.harness_read().agent_processes().stop_all();
             self.harness_read().shutdown_browser();
@@ -2243,6 +2225,13 @@ impl ApplicationState for LiliaDesktopApp {
                 .run_states()
                 .set_listener(Some(Arc::new(move || {
                     run_ctx.dispatch(ShellMsg::RunStatesChanged.into());
+                })));
+            let run_ctx = context.clone();
+            self.harness_read()
+                .automation_service()
+                .set_reporter(Some(Arc::new(move |run| {
+                    let (runs, error) = (vec![run], None);
+                    run_ctx.dispatch(AutomationMsg::TickCompleted { runs, error }.into());
                 })));
             self.start_system_tray(window_id, Some(context), cfg!(test));
             self.sync_browser_poll_schedule();
@@ -2339,7 +2328,7 @@ impl ApplicationState for LiliaDesktopApp {
         &mut self,
         id: WindowId,
         probe: InputProbe<'_>,
-        _windows: &mut HashMap<WindowId, ApplicationWindow>,
+        windows: &mut HashMap<WindowId, ApplicationWindow>,
         _context: &RuntimeProgramContext<Self::Message>,
     ) -> InputClaim {
         let InputPayload::Key(key) = &probe.event.payload else {
@@ -2351,8 +2340,18 @@ impl ApplicationState for LiliaDesktopApp {
             modal.and_then(crate::store::active_modal_untracked)
                 == Some(crate::store::ModalSurface::ReplaceAnswers)
         };
+        // What the button saves may have changed since the key went down.
+        let is_on_save = || {
+            let window = windows.get(&id).zip(self.windows.get(&id));
+            window.is_some_and(|(window, session)| {
+                let world = window.document.context().world();
+                let save = crate::target_ids::AUTOMATION_SAVE;
+                let save = session.targets.mounted_node_id(world, save);
+                save.is_some() && probe.focused == save
+            })
+        };
         // The key that opened the dialog may still be down, and must not answer it.
-        if key.repeat && answers && is_asked() {
+        if key.repeat && answers && (is_asked() || is_on_save()) {
             InputClaim::Claim
         } else {
             InputClaim::Pass
@@ -2648,7 +2647,7 @@ impl ApplicationState for LiliaDesktopApp {
             .automation_tick_at
             .is_some_and(|deadline| now >= deadline)
         {
-            self.trigger_periodic_automation_tick(now, Some(context));
+            self.run_due_automations(context);
         }
         if self
             .timers
@@ -2854,6 +2853,7 @@ impl LiliaDesktopApp {
             self.sync_unsaved_files();
         }
         self.see_failure_on_screen(window_id, cx, context)?;
+        self.see_run_on_screen(window_id, cx, context)?;
         self.sync_browser_poll_schedule();
         self.sync_window_toast(window_id, cx)?;
         self.sync_dock_targets(window_id, cx);
@@ -2990,7 +2990,10 @@ fn with_unsaved_files<'a>(
     format!("{message}\n\n未保存的文件：\n{files}\n\n{last}")
 }
 
-fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, String) {
+fn confirm_copy_for_action(
+    store: Store<WorkbenchStore>,
+    action: &PendingConfirmAction,
+) -> (String, String, String) {
     match action {
         PendingConfirmAction::DeleteProject(_) => (
             String::from("删除工作区"),
@@ -3086,14 +3089,23 @@ fn confirm_copy_for_action(action: &PendingConfirmAction) -> (String, String, St
             String::from("确定删除该条长期记忆吗？删除后无法恢复。"),
             String::from("删除记忆"),
         ),
-        PendingConfirmAction::DeleteAutomation(_) => (
-            String::from("删除定时任务"),
-            String::from("确定删除该定时自动化任务吗？"),
-            String::from("删除任务"),
+        PendingConfirmAction::DeleteAutomation { is_running, .. } => (
+            String::from("删除自动化"),
+            String::from(if *is_running {
+                "这个自动化正在运行，删除会终止这次运行。运行记录也会删除，会话会保留。此操作不可撤销。"
+            } else {
+                "确定删除这个自动化和它的运行记录吗？会话会保留。此操作不可撤销。"
+            }),
+            String::from("删除自动化"),
+        ),
+        PendingConfirmAction::EndRun(_) => (
+            String::from("终止运行"),
+            String::from("终止后这次运行不能继续。已经做的改动和会话会保留。"),
+            String::from("终止运行"),
         ),
         PendingConfirmAction::DeleteCustomProfile(name) => (
             String::from("删除自定义配置"),
-            format!("确定删除自定义配置 `{name}` 吗？"),
+            format!("确定删除自定义配置 `{}` 吗？", agent_label(store, name)),
             String::from("删除配置"),
         ),
         PendingConfirmAction::DeletePermissionRule(id) => (

@@ -21,17 +21,18 @@ use nana_ui::theme::space;
 use nana_ui::{RegionId, RegionRole, RegionState, WorkspaceLayout};
 
 pub use crate::messages::{
-    CodingMsg, ConversationMsg, DesktopMessage, MilestoneMsg, PendingConfirmAction, ProjectPageMsg,
-    SettingsMsg, ShellMsg, TerminalBrowserMsg, WorkplaceMsg,
+    AutomationMsg, CodingMsg, ConversationMsg, DesktopMessage, MilestoneMsg, PendingConfirmAction,
+    ProjectPageMsg, SettingsMsg, ShellMsg, TerminalBrowserMsg, WorkplaceMsg,
 };
 use crate::panels::{
-    build_center_stage, build_complete_early_dialog, build_left_rail, build_new_milestone_dialog,
-    build_new_task_dialog, build_start_early_dialog, left_rail::build_sidebar_context_menu,
+    build_automation_editor, build_center_stage, build_complete_early_dialog, build_left_rail,
+    build_new_milestone_dialog, build_new_task_dialog, build_start_early_dialog,
+    left_rail::build_sidebar_context_menu,
 };
 use crate::store::{
-    BrowserStoreStoreFields, ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields,
-    MergeStoreStoreFields, ModalSurface, ProjectPageStoreStoreFields, SettingsEditor,
-    SettingsStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
+    AutomationsStoreStoreFields, BrowserStoreStoreFields, ConversationOverlaysStoreStoreFields,
+    ConversationStoreStoreFields, MergeStoreStoreFields, ModalSurface, ProjectPageStoreStoreFields,
+    SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
     ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
     WorkplaceStoreStoreFields, activate_dock_tab, dock_id_for_tab, normalize_right_panel,
 };
@@ -119,6 +120,7 @@ pub struct MountedWorkbenchHandles {
     pub new_task_dialog: Entity<Dialog>,
     pub start_early_dialog: Entity<Dialog>,
     pub new_milestone_dialog: Entity<Dialog>,
+    pub automation_editor: Entity<Dialog>,
     pub complete_early_dialog: Entity<Dialog>,
     pub sidebar_context_menu: Entity<AnchoredActionMenu>,
     pub targets: crate::target_ids::TargetRegistry,
@@ -313,6 +315,7 @@ pub fn mount_workbench_view_with_handles(
                         start_early_dialog,
                         (
                             new_milestone_dialog,
+                            automation_editor,
                             complete_early_dialog,
                             project_commands_dialog,
                             replace_answers_dialog,
@@ -349,6 +352,7 @@ pub fn mount_workbench_view_with_handles(
         let new_task_dialog_ref = entity_ref::<Dialog>();
         let start_early_dialog_ref = entity_ref::<Dialog>();
         let new_milestone_dialog_ref = entity_ref::<Dialog>();
+        let automation_editor_ref = entity_ref::<Dialog>();
         let complete_early_dialog_ref = entity_ref::<Dialog>();
         let sidebar_context_menu_ref = entity_ref::<AnchoredActionMenu>();
 
@@ -389,6 +393,7 @@ pub fn mount_workbench_view_with_handles(
         let new_task_dialog = build_new_task_dialog(store, new_task_dialog_ref);
         let start_early_dialog = build_start_early_dialog(store, start_early_dialog_ref);
         let new_milestone_dialog = build_new_milestone_dialog(store, new_milestone_dialog_ref);
+        let automation_editor = build_automation_editor(store, automation_editor_ref);
         let complete_early_dialog = build_complete_early_dialog(store, complete_early_dialog_ref);
         let sidebar_context_menu = build_sidebar_context_menu(store, sidebar_context_menu_ref);
 
@@ -445,6 +450,7 @@ pub fn mount_workbench_view_with_handles(
         .overlay(new_task_dialog)
         .overlay(start_early_dialog)
         .overlay(new_milestone_dialog)
+        .overlay(automation_editor)
         .overlay(complete_early_dialog)
         .overlay(sidebar_context_menu)
         .overlay(replace_answers_dialog)
@@ -481,6 +487,7 @@ pub fn mount_workbench_view_with_handles(
                             start_early_dialog_ref,
                             (
                                 new_milestone_dialog_ref,
+                                automation_editor_ref,
                                 complete_early_dialog_ref,
                                 project_commands_dialog_ref,
                                 replace_answers_dialog_ref,
@@ -512,6 +519,7 @@ pub fn mount_workbench_view_with_handles(
         let new_task_dialog_id = new_task_dialog.stable_id();
         let start_early_dialog_id = start_early_dialog.stable_id();
         let new_milestone_dialog_id = new_milestone_dialog.stable_id();
+        let automation_editor_id = automation_editor.stable_id();
         let complete_early_dialog_id = complete_early_dialog.stable_id();
         let sidebar_context_menu_id = sidebar_context_menu.stable_id();
         cx.on(overlay_host, move |_, closing: &OverlayClosing, view_cx| {
@@ -537,6 +545,15 @@ pub fn mount_workbench_view_with_handles(
                 && store.project_page().new_milestone_open().get_untracked()
             {
                 view_cx.dispatch_program_all(DesktopMessage::from(MilestoneMsg::HideNew));
+            }
+            if closing.root == automation_editor_id
+                && store
+                    .project_page()
+                    .automations()
+                    .editor_open()
+                    .get_untracked()
+            {
+                view_cx.dispatch_program_all(DesktopMessage::from(AutomationMsg::HideEditor));
             }
             if closing.root == complete_early_dialog_id
                 && store
@@ -727,6 +744,7 @@ pub fn mount_workbench_view_with_handles(
         new_task_dialog,
         start_early_dialog,
         new_milestone_dialog,
+        automation_editor,
         complete_early_dialog,
         sidebar_context_menu,
         targets,

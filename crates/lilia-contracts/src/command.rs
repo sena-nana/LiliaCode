@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentSessionRef, ExpectedRevision, ProductError, WorkflowRunId};
+use crate::{AgentSessionRef, ExpectedRevision, ProductError, TaskEvent, TaskId, WorkflowRunId};
 
 /// Who caused a change. The host fills it in; no input from a model or a client may choose it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +126,17 @@ pub struct ProductEvent {
     /// The workflow run whose step led to this event.
     #[serde(default)]
     pub caused_by_run: Option<WorkflowRunId>,
+    /// What the change means for tasks beyond the entity it is about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<TaskSignal>,
+}
+
+/// Something workflows can wait for happened to a task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSignal {
+    pub task_id: TaskId,
+    pub event: TaskEvent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

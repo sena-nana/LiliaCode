@@ -8,7 +8,7 @@ use lilia_contracts::LocalDate;
 use lilia_harness::{
     ConversationId, ConversationUsage, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
     LiliaProviderConfig, PermissionDecisionKind, ProductConversation, ProjectUsage,
-    SubagentSpawnRequest, UsageRange, estimate_usage_cost_usd,
+    SaveAutomationInput, SubagentSpawnRequest, UsageRange, estimate_usage_cost_usd,
 };
 use lilia_product::{Attention, AttentionReason, AttentionSubject};
 use mutsuki_agent_contracts::{AgentEvent, AgentUsage, ProtocolError, ProtocolErrorClass};
@@ -235,6 +235,32 @@ fn conversations_say_what_they_wait_for() {
     assert_eq!((tool.as_str(), *more), ("workspace.write_file", 0));
     assert!(text.contains("note.txt") && !text.contains('\n'), "{text}");
     assert!((now_ms() - found[1].since.unwrap()).abs() < 60_000);
+}
+
+#[test]
+fn a_failed_request_reads_the_same_for_a_conversation_as_for_a_run() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| refused_for_now());
+    let runtime = open_with(home.path(), &adapter);
+    let id = chat(&runtime, "chat").id;
+    runtime.run_conversation_prompt(&id, "go").unwrap_err();
+    let automation = SaveAutomationInput {
+        id: Some("nightly".into()),
+        name: "nightly".into(),
+        prompt: "go".into(),
+        ..Default::default()
+    };
+    runtime.save_automation(automation).unwrap();
+    let run = runtime.run_automation_now("nightly").unwrap();
+
+    let found = attention(&runtime);
+    let of_chat = found
+        .iter()
+        .find(|item| item.subject == AttentionSubject::Conversation(id.clone()));
+    let AttentionReason::Failed(Some(reason)) = &of_chat.unwrap().reason else {
+        panic!("{found:?}");
+    };
+    assert_eq!(Some(&reason.message), run.error.as_ref());
 }
 
 #[test]

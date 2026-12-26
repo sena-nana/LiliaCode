@@ -11,11 +11,11 @@ use nana_ui::theme::{SpacingRole, SpacingStep, TypeRole, type_scale};
 use nana_ui::{ButtonKind, DialogSize};
 
 use super::path_lists::{
-    LATER_CHANGES, WIDTH_PX, column, kept_row, list, moved_row, muted, path_row, scrolled,
-    shown_names,
+    LATER_CHANGES, WIDTH_PX, column, kept_row, list, moved_row, muted, path_row, shown_names,
 };
 use crate::app::turn::OUTDATED;
 use crate::messages::{ConversationMsg, DesktopMessage};
+use crate::panels::dialog_body;
 use crate::store::{
     CheckpointPreview, ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields,
     WorkbenchStore, WorkbenchStoreStoreFields,
@@ -309,7 +309,7 @@ pub(super) fn build_checkpoint_restore_dialog(
         widget(Dialog::new("还原这条回答的改动？").size(DialogSize::capped(WIDTH_PX, 92.0)))
             .entity_ref(dialog_ref)
             .open(move || overlays.checkpoint_restore_open().get())
-            .body(scrolled(
+            .body(dialog_body(
                 "会还原和保留的内容",
                 widget(column(SpacingStep::Lg)).children((loading, error, outdated, changes)),
                 (rewind, lost_text(store)),

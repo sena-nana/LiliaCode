@@ -2,7 +2,7 @@ use lilia_harness::{LiliaMode, TodoItem, TodoStatus};
 use nana_ui::runtime::view::{Store, StorePath};
 
 use super::{ComposerStoreStoreFields, ConversationStoreStoreFields};
-use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields, mode_label_zh};
+use crate::store::{WorkbenchStore, WorkbenchStoreStoreFields, agent_label, mode_label_zh};
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct AgentProcessRow {
@@ -62,10 +62,11 @@ pub enum EffectiveMode {
 }
 
 impl EffectiveMode {
-    pub fn label(&self) -> String {
+    /// Tracked.
+    pub fn label(&self, store: Store<WorkbenchStore>) -> String {
         match self {
             Self::Builtin(mode) => mode_label_zh(mode).to_owned(),
-            Self::Profile(name) => name.clone(),
+            Self::Profile(name) => agent_label(store, name),
         }
     }
 

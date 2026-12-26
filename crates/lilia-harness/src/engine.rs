@@ -123,9 +123,9 @@ use crate::proxy_bridge::{LocalProxyBridge, is_non_loopback_http_endpoint};
 use crate::session_digest::UsageIncreases;
 use crate::session_store::SqliteSessionPersistence;
 use crate::subagent::{
-    SessionWorkspaceOverrides, SubagentExecutionResult, SubagentHookDecision, SubagentManager,
-    SubagentModel, SubagentNode, SubagentSpawnRequest, SubagentToolHook, SubagentToolRunner,
-    SubagentTranscriptEntry, SubagentWorktreeDiff, SubagentWorktreeMergeResult,
+    SessionWorkspaceOverrides, StartedBy, SubagentExecutionResult, SubagentHookDecision,
+    SubagentManager, SubagentModel, SubagentNode, SubagentSpawnRequest, SubagentToolHook,
+    SubagentToolRunner, SubagentTranscriptEntry, SubagentWorktreeDiff, SubagentWorktreeMergeResult,
     project_subagent_tree, tool_descriptors as subagent_tool_descriptors,
     tools_plugin as subagent_tools_plugin,
 };
@@ -264,6 +264,9 @@ pub struct ConversationModelOverridesState {
     pub thinking_budget_overrides: BTreeMap<String, u64>,
     #[serde(default)]
     pub mode_overrides: BTreeMap<String, LiliaMode>,
+    /// By the id of the profile.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_overrides: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cost_limits_usd: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -567,6 +570,40 @@ impl ConversationModelSettingsRegistry {
         self.persist(&cloned)
     }
 
+    /// The agent the conversation has instead of the one new conversations get. A mode the user
+    /// chose for the conversation comes first.
+    pub(crate) fn profile_override(&self, conversation_id: &str) -> Option<String> {
+        let state = self.state.read().ok()?;
+        state.profile_overrides.get(conversation_id.trim()).cloned()
+    }
+
+    pub(crate) fn set_profile_override(
+        &self,
+        conversation_id: &str,
+        profile_id: Option<&str>,
+    ) -> Result<(), HarnessError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| HarnessError::Runtime("task overrides lock poisoned".into()))?;
+        let key = conversation_id.trim();
+        if guard.profile_overrides.get(key).map(String::as_str) == profile_id {
+            return Ok(());
+        }
+        match profile_id {
+            Some(profile) => {
+                let profile = profile.to_owned();
+                guard.profile_overrides.insert(key.to_owned(), profile);
+            }
+            None => {
+                guard.profile_overrides.remove(key);
+            }
+        }
+        let cloned = guard.clone();
+        drop(guard);
+        self.persist(&cloned)
+    }
+
     pub fn cost_limit_usd(&self, conversation_id: &str) -> Option<f64> {
         self.state
             .read()
@@ -622,6 +659,7 @@ impl ConversationModelSettingsRegistry {
         let removed_budget = guard.thinking_budget_overrides.remove(key).is_some();
         let removed_mode = guard.mode_overrides.remove(key).is_some();
         let removed_cost = guard.cost_limits_usd.remove(key).is_some();
+        let removed_profile = guard.profile_overrides.remove(key).is_some();
         if !removed_provider
             && !removed_model
             && !removed_effort
@@ -630,6 +668,7 @@ impl ConversationModelSettingsRegistry {
             && !removed_budget
             && !removed_mode
             && !removed_cost
+            && !removed_profile
         {
             return Ok(());
         }
@@ -2569,10 +2608,7 @@ impl LiliaAgentEngine {
                     )
                 {
                     allowed.extend(ptc_permission_modes.session_allowed_tools(&conversation_id));
-                    match ptc_permission_modes
-                        .lilia_mode_for(&conversation_id)
-                        .or_else(|| ptc_permission_modes.global_default())
-                    {
+                    match ptc_permission_modes.mode_of_session(Some(&conversation_id), Some(sid)) {
                         Some(LiliaPermissionMode::AutoEdit) => {
                             for tool in ptc_allowed_tools
                                 .list(AgentToolListRequest {
@@ -2700,7 +2736,7 @@ impl LiliaAgentEngine {
             .map_err(|err| HarnessError::Runtime(err.to_string()))?;
 
         let run_states = Arc::<crate::ConversationRunStates>::default();
-        run_states.set_settled({
+        run_states.on_settled({
             let mcp = Arc::downgrade(&mcp);
             let run_states = Arc::downgrade(&run_states);
             Arc::new(move |conversation_id| {
@@ -3199,6 +3235,15 @@ impl LiliaAgentEngine {
         {
             return explicit;
         }
+        self.default_lilia_permission_mode(profile_id, fallback)
+    }
+
+    /// The mode of a conversation without one of its own.
+    pub(crate) fn default_lilia_permission_mode(
+        &self,
+        profile_id: Option<&str>,
+        fallback: LiliaPermissionMode,
+    ) -> LiliaPermissionMode {
         if let Some(global) = self.permission_modes.global_default() {
             return global;
         }
@@ -3354,6 +3399,21 @@ impl LiliaAgentEngine {
 
     pub fn session_store(&self) -> &SessionStore {
         &self.bundle.sessions
+    }
+
+    pub(crate) fn is_provider_registered(&self, provider_id: &str) -> bool {
+        let registered = self.bundle.model.list_provider_ids();
+        registered.iter().any(|id| id == provider_id.trim())
+    }
+
+    pub(crate) fn lilia_home(&self) -> &Path {
+        &self.extensions.lilia_home
+    }
+
+    pub(crate) fn is_profile_configured(&self, profile_id: &str) -> bool {
+        self.profile_models
+            .lock()
+            .is_ok_and(|models| models.contains_key(profile_id))
     }
 
     pub fn has_registered_provider(&self) -> bool {
@@ -3661,11 +3721,21 @@ impl LiliaAgentEngine {
     pub(crate) fn limit_run_cost(
         &self,
         conversation_id: &str,
-        limit_usd: f64,
+        limit: crate::model_middleware::RunCostLimit,
     ) -> crate::model_middleware::RunLimitGuard {
         self.adapter_middleware
             .cost_ledger
-            .limit_run(conversation_id, limit_usd)
+            .limit_run(conversation_id, limit)
+    }
+
+    pub(crate) fn on_spent(&self, listener: crate::model_middleware::SpendListener) {
+        self.adapter_middleware.cost_ledger.set_listener(listener);
+    }
+
+    /// What the conversation cost until now, also in the turn at work. `None` if no turn was
+    /// started since the program was.
+    pub(crate) fn conversation_cost_usd(&self, conversation_id: &str) -> Option<f64> {
+        self.adapter_middleware.cost_ledger.spent(conversation_id)
     }
 
     pub(crate) fn seed_conversation_cost(
@@ -4116,7 +4186,7 @@ impl LiliaAgentEngine {
 
         let Some(outcome) = waited_outcome else {
             if let Some(sid) = session_id_for_cancel.as_deref() {
-                self.stop_work_of(sid, std::slice::from_ref(&handle));
+                self.stop_work_of(sid, std::slice::from_ref(&handle), StartedBy::ThisTurn);
             } else {
                 let _ = self.runtime.cancel_task(&handle);
             }
@@ -4707,6 +4777,18 @@ impl LiliaAgentEngine {
         }
     }
 
+    /// Ends a turn that waits for the user, because it cannot go on.
+    pub(crate) fn fail_waiting_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        (code, message): (&str, &str),
+    ) {
+        let session_id = Some(session_id);
+        self.record_failed_turn_event(session_id, turn_id, code, message, false);
+        self.finalize_interrupted_turn(session_id, turn_id, "failed", message, None, None);
+    }
+
     pub fn resolve_approval(
         &self,
         session_id: &str,
@@ -5002,6 +5084,15 @@ impl LiliaAgentEngine {
     }
 
     pub fn interrupt_session(&self, session_id: &str) -> Result<bool, HarnessError> {
+        self.interrupt(session_id, StartedBy::Anyone)
+    }
+
+    /// Leaves alone what subagents do that others started.
+    pub(crate) fn interrupt_turn_of_run(&self, session_id: &str) -> Result<bool, HarnessError> {
+        self.interrupt(session_id, StartedBy::Runs)
+    }
+
+    fn interrupt(&self, session_id: &str, by: StartedBy) -> Result<bool, HarnessError> {
         if let Ok(mut gens) = self.cancel_generations.lock() {
             let entry = gens.entry(session_id.to_owned()).or_insert(0);
             *entry = entry.saturating_add(1);
@@ -5014,22 +5105,27 @@ impl LiliaAgentEngine {
                 .map_err(|_| HarnessError::Runtime("active_tasks lock poisoned".into()))?;
             guard.remove(session_id).unwrap_or_default()
         };
-        Ok(self.stop_work_of(session_id, &handles))
+        Ok(self.stop_work_of(session_id, &handles, by))
     }
 
     /// Whether there was something to stop. Ending a command lets the next call of the
     /// conversation start, so everything that may make calls is stopped before.
-    fn stop_work_of(&self, session_id: &str, tasks: &[TaskHandle]) -> bool {
-        let subagents = self.subagent_manager.stop_calls_for_parent(session_id);
+    fn stop_work_of(&self, session_id: &str, tasks: &[TaskHandle], by: StartedBy) -> bool {
+        let manager = &self.subagent_manager;
+        let subagents = manager.stop_calls_for_parent(session_id, by);
+        let subagents = subagents.unwrap_or_default();
         let mut stopped = !subagents.is_empty();
         for task in tasks {
             stopped |= self.runtime.cancel_task(task).is_ok();
         }
-        self.subagent_manager.cancel_stopped(&subagents);
+        manager.cancel_stopped(&subagents);
         stopped |= self.terminal_execution_tracker.cancel_session(session_id) > 0;
-        self.subagent_manager.end_stopped(session_id, &subagents);
+        manager.end_stopped(session_id, &subagents);
         // One may have been spawned in between.
-        stopped | (self.subagent_manager.abort_all_for_parent(session_id) > 0)
+        stopped
+            | manager
+                .abort_for_parent(session_id, by)
+                .is_ok_and(|n| n > 0)
     }
 
     pub fn abort_subagent(
@@ -6764,10 +6860,8 @@ fn automatic_decision_for_session(
     let conversation_id = session_id.and_then(|sid| {
         resolve_conversation_id_for_session(product_store, subagent_parent_sessions, sid)
     });
-    let mode = conversation_id
-        .as_ref()
-        .and_then(|id| permission_modes.lilia_mode_for(id))
-        .or_else(|| permission_modes.global_default())
+    let mode = permission_modes
+        .mode_of_session(conversation_id.as_ref(), session_id)
         .unwrap_or_default();
     permission_modes.automatic_decision(
         conversation_id.as_ref(),
@@ -7042,10 +7136,9 @@ impl HarnessPtcHookBridge {
                 sid,
             )
         });
-        let is_bypassed = conversation_id
-            .as_ref()
-            .and_then(|id| self.permission_modes.lilia_mode_for(id))
-            .or_else(|| self.permission_modes.global_default())
+        let is_bypassed = self
+            .permission_modes
+            .mode_of_session(conversation_id.as_ref(), session_id)
             == Some(LiliaPermissionMode::Bypass);
         if runs_shell_command(tool_name)
             && (is_bypassed || scope == PTC_HOOK_SCOPE)
@@ -7128,16 +7221,9 @@ impl HarnessPtcHookBridge {
                         Some(PermissionRuleAction::Allow) | None => {}
                     }
                     if runs_shell_command(tool_name)
-                        && session_id
-                            .and_then(|sid| {
-                                resolve_conversation_id_for_session(
-                                    self.product_store.as_deref(),
-                                    self.subagent_parent_sessions.as_ref(),
-                                    sid,
-                                )
-                            })
-                            .and_then(|tid| self.permission_modes.lilia_mode_for(&tid))
-                            .or_else(|| self.permission_modes.global_default())
+                        && self
+                            .permission_modes
+                            .mode_of_session(conversation_id.as_ref(), session_id)
                             == Some(LiliaPermissionMode::Bypass)
                     {
                         let rule_allowed = mod_rule == Some(PermissionRuleAction::Allow);
@@ -7768,6 +7854,18 @@ impl HookInterceptingToolRunner {
         }
     }
 
+    fn mode_of(&self, session_id: Option<&str>) -> Option<LiliaPermissionMode> {
+        let conversation = session_id.and_then(|id| {
+            resolve_conversation_id_for_session(
+                self.product_store.as_deref(),
+                self.subagent_parent_sessions.as_ref(),
+                id,
+            )
+        });
+        self.permission_modes
+            .mode_of_session(conversation.as_ref(), session_id)
+    }
+
     fn check_input_policy(
         &self,
         req: &AgentToolExecuteRequest,
@@ -7801,19 +7899,7 @@ impl HookInterceptingToolRunner {
         if check_bypass_safety
             && !already_approved
             && runs_shell_command(&req.name)
-            && req
-                .session_id
-                .as_deref()
-                .and_then(|sid| {
-                    resolve_conversation_id_for_session(
-                        self.product_store.as_deref(),
-                        self.subagent_parent_sessions.as_ref(),
-                        sid,
-                    )
-                })
-                .and_then(|tid| self.permission_modes.lilia_mode_for(&tid))
-                .or_else(|| self.permission_modes.global_default())
-                == Some(LiliaPermissionMode::Bypass)
+            && self.mode_of(req.session_id.as_deref()) == Some(LiliaPermissionMode::Bypass)
         {
             let rule_allowed = rule_action == Some(PermissionRuleAction::Allow);
             if !rule_allowed && !cmd_arg.as_deref().is_some_and(is_safe_bypass_command) {
@@ -8348,7 +8434,13 @@ fn attach_hook_messages_to_output(output: Option<Value>, messages: Vec<String>) 
 mod wave1_tests {
     use super::*;
     use crate::conversation_bridge::LiliaConversationBridge;
+    use crate::permission_mode::ModeOfRun;
     use lilia_storage::{ProductRepository, WriterRole};
+    use mutsuki_agent_adapter_api::{ModelAdapterFuture, ModelStreamFuture, ModelStreamSink};
+    use mutsuki_agent_contracts::{
+        AgentModelGenerateResult, AgentModelStopReason, AgentToolCall, AgentUsage, CredentialRef,
+        ModelCapability, ModelGenerateRequest, ModelProtocolAdapterDescriptor, SubAgentRunStatus,
+    };
 
     #[test]
     fn finalize_interrupted_turn_emits_call_id_and_restores_attachment_parts() {
@@ -8723,5 +8815,142 @@ mod wave1_tests {
             matches!(decision, PtcHookDecision::Deny { .. }),
             "session_allowed terminal.exec must still deny destructive commands in Bypass mode, got {decision:?}"
         );
+    }
+
+    /// A turn gets no answer, and its subagents look around for ever.
+    struct NoAnswer(ModelProtocolAdapterDescriptor);
+
+    impl ModelProtocolAdapter for NoAnswer {
+        fn descriptor(&self) -> &ModelProtocolAdapterDescriptor {
+            &self.0
+        }
+
+        fn generate(
+            &self,
+            _: ProviderInstanceDescriptor,
+            request: ModelGenerateRequest,
+        ) -> ModelAdapterFuture {
+            let messages = serde_json::to_string(&request.request.messages).unwrap();
+            let is_child = messages.contains("child subagent");
+            Box::pin(async move {
+                let pause = if is_child { 50 } else { 60_000 };
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+                Ok(AgentModelGenerateResult {
+                    message: AgentMessage::assistant(""),
+                    reasoning: None,
+                    stop_reason: AgentModelStopReason::ToolCalls,
+                    tool_calls: vec![AgentToolCall {
+                        call_id: "look".into(),
+                        name: "workspace.list_dir".into(),
+                        input: json!({ "path": "." }),
+                    }],
+                    usage: AgentUsage::new(1, 1),
+                    cost_microunits: 0,
+                    raw: None,
+                    output_resource: None,
+                })
+            })
+        }
+
+        fn stream(
+            &self,
+            _: ProviderInstanceDescriptor,
+            _: ModelGenerateRequest,
+        ) -> ModelStreamFuture {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn stream_with_sink(
+            &self,
+            provider: ProviderInstanceDescriptor,
+            request: ModelGenerateRequest,
+            _: ModelStreamSink,
+        ) -> ModelAdapterFuture {
+            self.generate(provider, request)
+        }
+    }
+
+    #[test]
+    fn a_turn_that_times_out_stops_its_own_subagents_only() {
+        let home = tempfile::tempdir().expect("temp home");
+        let paths = lilia_storage::LiliaDataPaths::from_home(home.path());
+        let writer = HomeWriter::acquire(&paths, WriterRole::Command).expect("writer");
+        let store = Arc::new(SqliteProductStore::open(&writer).expect("open store"));
+        let adapter = NoAnswer(ModelProtocolAdapterDescriptor {
+            adapter_id: "no-answer".into(),
+            protocol: "no.answer".into(),
+            version: "1".into(),
+            runner_id: "no.answer.runner".into(),
+            capability: ModelCapability::default(),
+        });
+        let mut config = LiliaAgentEngineConfig::new(&writer);
+        config.lilia_home = Some(home.path().to_path_buf());
+        config.workspace_root = Some(home.path().to_path_buf());
+        config.product_store = Some(Arc::clone(&store));
+        config.turn_timeout = Duration::from_secs(1);
+        config.default_provider_id = Some("silent".into());
+        config.providers = vec![LiliaProviderConfig::Adapter {
+            descriptor: ProviderInstanceDescriptor {
+                provider_id: "silent".into(),
+                adapter_id: "no-answer".into(),
+                endpoint: "http://127.0.0.1:0".into(),
+                credential: CredentialRef {
+                    credential_id: "k".into(),
+                    revision: 1,
+                },
+                models: BTreeMap::from([("silent".into(), ModelCapability::default())]),
+                headers: BTreeMap::new(),
+                compatibility: BTreeMap::new(),
+                remote_execution_allowed: false,
+            },
+            adapter: Arc::new(adapter),
+            set_as_default: true,
+        }];
+        let engine = LiliaAgentEngine::boot(config).expect("boot engine");
+        let project = store.ensure_default_workspace_project(None).unwrap();
+        let id = lilia_contracts::ConversationId::new("shared").unwrap();
+        let conversation = lilia_contracts::ProductConversation::new(id, project.id, "shared");
+        let id = store.create_conversation(conversation.unwrap()).unwrap().id;
+        let mode = AgentPermissionMode::Ask;
+        let bridge =
+            LiliaConversationBridge::new(store.as_ref(), &engine, "lilia.profile.standard", mode);
+        let session = bridge.ensure_conversation_session(&id).unwrap().session_id;
+        let manager = engine.subagent_manager();
+        let spawn = || {
+            let task = json!({ "prompt": "work", "background": true, "max_steps": 100 });
+            let request = serde_json::from_value(task).unwrap();
+            let started = manager.spawn_background(&session, None, mode, request, &[]);
+            started.unwrap().remove(0)
+        };
+        let status = |child: &String| {
+            let nodes = manager.live_nodes(&session);
+            let node = nodes.into_iter().find(|node| node.subagent_id == *child);
+            node.map(|node| node.status)
+        };
+        let works = |child| {
+            (0..200).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                status(child) == Some(SubAgentRunStatus::Running)
+            })
+        };
+        let of_run = {
+            manager.note_automation(id.as_str(), "nightly");
+            let modes = engine.permission_modes();
+            let _run = modes.take_mode_of_run(&id, ModeOfRun::default());
+            spawn()
+        };
+        assert!(works(&of_run));
+
+        let turn = bridge.run_conversation_prompt(&id, "mine");
+        assert!(turn.is_err() || turn.unwrap().status == AgentRunStatus::Failed);
+        assert_eq!(status(&of_run), Some(SubAgentRunStatus::Running));
+
+        let of_user = spawn();
+        assert!(works(&of_user));
+        engine.stop_work_of(&session, &[], StartedBy::ThisTurn);
+        assert_eq!(status(&of_user), Some(SubAgentRunStatus::Cancelled));
+        assert_eq!(status(&of_run), Some(SubAgentRunStatus::Running));
+        engine.interrupt_session(&session).unwrap();
+        assert_eq!(status(&of_run), Some(SubAgentRunStatus::Cancelled));
     }
 }

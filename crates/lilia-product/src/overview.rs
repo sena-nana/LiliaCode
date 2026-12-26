@@ -43,6 +43,12 @@ pub enum AttentionReason {
     },
     /// What the agent asks, on one line.
     Question(String),
+    /// What the user is to confirm, on one line.
+    Confirmation(String),
+    /// A step did not say clearly whether it found problems.
+    UnclearResult,
+    /// A step still finds problems after the most rounds. What it found, on one line.
+    TooManyRounds(Option<String>),
     /// The error of the last run, if one was recorded.
     Failed(Option<RunFailure>),
     /// The last run used up its limit.
@@ -69,7 +75,11 @@ pub struct RunFailure {
 impl AttentionReason {
     fn rank(&self) -> u8 {
         match self {
-            Self::Approval { .. } | Self::Question(_) => 0,
+            Self::Approval { .. }
+            | Self::Question(_)
+            | Self::Confirmation(_)
+            | Self::UnclearResult
+            | Self::TooManyRounds(_) => 0,
             Self::Failed(_) | Self::LimitReached | Self::Interrupted => 1,
             Self::Blocked(_) => 2,
             Self::WaitsFor(_) => 3,

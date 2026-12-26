@@ -15,8 +15,15 @@ impl LiliaDesktopApp {
 
     /// Changes of the tasks of `project` wait until the answer is used or dropped.
     pub(crate) fn hold_task_changes(&self, project: &str) -> mpsc::Sender<()> {
+        self.hold_changes(TaskKey::project(project, "tasks.change"))
+    }
+
+    pub(crate) fn hold_automation_changes(&self) -> mpsc::Sender<()> {
+        self.hold_changes(super::automations::change_key())
+    }
+
+    fn hold_changes(&self, key: TaskKey) -> mpsc::Sender<()> {
         let (release, gate) = mpsc::channel();
-        let key = TaskKey::project(project, "tasks.change");
         self.tasks.hold(Task::new(
             WindowId::PRIMARY,
             key,

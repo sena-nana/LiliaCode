@@ -150,6 +150,9 @@ pub struct LiliaProfileSpec {
     #[serde(default)]
     pub schema_version: u32,
     pub profile_id: String,
+    /// What the user calls the agent. Its name stays that of its file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub mode: LiliaMode,
     pub runtime_mode: AgentRuntimeMode,
     pub protocol_family: String,
@@ -212,6 +215,7 @@ impl LiliaProfileSpec {
         Self {
             schema_version: CURRENT_PROFILE_SCHEMA_VERSION,
             profile_id: builtin_profile_id(mode),
+            display_name: None,
             mode,
             runtime_mode: AgentRuntimeMode::Production,
             protocol_family: "openai.chat-completions".to_owned(),

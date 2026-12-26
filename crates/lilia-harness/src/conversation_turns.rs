@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use lilia_contracts::ConversationId;
@@ -16,6 +16,8 @@ struct Turns {
     /// For each conversation the turn at work and those that wait.
     queues: HashMap<ConversationId, VecDeque<Place>>,
     next_ticket: u64,
+    /// Turns that are not to go on, although the user did not stop their conversation.
+    ended: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -78,6 +80,53 @@ impl ConversationTurns {
         Some(self.place(conversation, ticket))
     }
 
+    /// The run of `turn` goes on with the turn `next`.
+    pub(crate) fn follow(&self, conversation: &ConversationId, turn: &str, next: &str) {
+        let mut turns = self.lock();
+        let queue = turns.queues.get_mut(conversation);
+        if let Some(first) = queue.and_then(|queue| queue.front_mut())
+            && first.turn == turn
+        {
+            next.clone_into(&mut first.turn);
+        }
+        if turns.ended.remove(turn) {
+            turns.ended.insert(next.to_owned());
+        }
+    }
+
+    /// Ends `turn` if it is at work or waits here. If it is at work, no other one begins until the
+    /// returned value is dropped, so that the caller can interrupt it.
+    pub(crate) fn end(
+        self: &Arc<Self>,
+        conversation: &ConversationId,
+        turn: &str,
+    ) -> Option<ConversationTurn> {
+        let mut guard = self.lock();
+        let turns = &mut *guard;
+        let queue = turns.queues.get_mut(conversation)?;
+        let at = queue.iter().position(|place| place.turn == turn)?;
+        turns.ended.insert(turn.to_owned());
+        if at > 0 {
+            return None;
+        }
+        turns.next_ticket += 1;
+        let ticket = turns.next_ticket;
+        let place = Place {
+            ticket,
+            turn: String::new(),
+        };
+        queue.insert(1, place);
+        drop(guard);
+        Some(self.place(conversation, ticket))
+    }
+
+    /// Whether the turn at work was ended.
+    pub(crate) fn is_ended(&self, conversation: &ConversationId) -> bool {
+        let turns = self.lock();
+        let first = turns.at_work(conversation);
+        first.is_some_and(|first| turns.ended.contains(&first.turn))
+    }
+
     /// Whether no run of the conversation is at work.
     pub(crate) fn is_free(&self, conversation: &ConversationId) -> bool {
         self.lock().at_work(conversation).is_none()
@@ -119,9 +168,13 @@ impl Drop for ConversationTurn {
         let Some(queue) = turns.queues.get_mut(&self.conversation) else {
             return;
         };
-        queue.retain(|one| one.ticket != self.ticket);
+        let at = queue.iter().position(|one| one.ticket == self.ticket);
+        let left = at.and_then(|at| queue.remove(at));
         if queue.is_empty() {
             turns.queues.remove(&self.conversation);
+        }
+        if let Some(left) = left {
+            turns.ended.remove(&left.turn);
         }
         drop(turns);
         self.turns.moved.notify_all();
@@ -175,5 +228,34 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), (0..20).collect::<Vec<_>>());
         assert_eq!(waiting(&turns, "a"), 0);
         assert!(turns.try_enter(&conversation("a"), "late").is_some());
+    }
+
+    #[test]
+    fn ending_a_turn_leaves_the_others_alone() {
+        let turns = Arc::new(ConversationTurns::default());
+        let id = conversation("a");
+        assert!(turns.end(&id, "of-the-run").is_none());
+        let own = turns.enter(&id, "own");
+        thread::scope(|scope| {
+            let of_the_run = scope.spawn(|| {
+                let _turn = turns.enter(&id, "of-the-run");
+                turns.is_ended(&id)
+            });
+            wait_until(|| waiting(&turns, "a") == 2);
+            // It is over when it begins.
+            assert!(turns.end(&id, "of-the-run").is_none());
+            assert!(!turns.is_ended(&id));
+            drop(own);
+            assert!(of_the_run.join().unwrap());
+        });
+
+        let retried = turns.enter(&id, "one");
+        assert!(turns.end(&id, "one").is_some());
+        turns.follow(&id, "one", "two");
+        assert!(turns.is_ended(&id));
+        drop(retried);
+        let _next = turns.enter(&id, "next");
+        assert!(!turns.is_ended(&id));
+        assert_eq!(turns.lock().ended.len(), 0);
     }
 }

@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use lilia_contracts::ConversationId;
+use lilia_contracts::{AgentStep, ConversationId, ProductWorkflowRun};
 use lilia_plugin_terminal::{
     TERMINAL_EXEC_TOOL_NAME, TERMINAL_START_TOOL_NAME, TERMINAL_WRITE_TOOL_NAME,
 };
-use mutsuki_agent_contracts::{AgentPermissionMode, ToolSideEffect};
+use mutsuki_agent_contracts::{
+    AgentPermissionMode, AgentRunResult, AgentRunStatus, ToolSideEffect,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -46,6 +48,21 @@ impl LiliaPermissionMode {
             "bypass" | "bypass_permissions" | "bypasspermissions" => Some(Self::Bypass),
             "read_only" | "readonly" => Some(Self::ReadOnly),
             _ => None,
+        }
+    }
+
+    /// The one of both that lets the agent do less without asking.
+    pub fn at_most(self, limit: Self) -> Self {
+        let rank = |mode| match mode {
+            Self::ReadOnly => 0,
+            Self::Ask => 1,
+            Self::AutoEdit => 2,
+            Self::Bypass => 3,
+        };
+        if rank(self) <= rank(limit) {
+            self
+        } else {
+            limit
         }
     }
 
@@ -115,6 +132,60 @@ pub struct PermissionModeRegistry {
     state: Mutex<PersistedPermissionModes>,
     rules: Mutex<Vec<PermissionRule>>,
     session_allowed_tools: Mutex<HashMap<String, BTreeSet<String>>>,
+    /// How the turns of workflow runs that are at work do it. That is never stored.
+    run_modes: Mutex<HashMap<String, ModeOfRun>>,
+    /// By session of a subagent, the most it may do if such a turn started it, `None` if a turn of
+    /// the user did.
+    subagent_limits: Mutex<HashMap<String, Option<LiliaPermissionMode>>>,
+}
+
+/// How a turn of a workflow run works. The mode of its conversation stays as it is.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ModeOfRun {
+    /// What the user allowed for the step, `None` for the mode of the conversation.
+    pub(crate) wanted: Option<LiliaPermissionMode>,
+    pub(crate) at_most: Option<LiliaPermissionMode>,
+}
+
+impl ModeOfRun {
+    pub(crate) fn of(step: &AgentStep, run: &ProductWorkflowRun) -> Self {
+        let mode = |mode: &Option<String>| LiliaPermissionMode::from_str_lossy(mode.as_deref()?);
+        let wanted = mode(&step.permission_mode);
+        Self {
+            wanted,
+            at_most: match wanted {
+                Some(_) => None,
+                None => mode(&run.permission_mode),
+            },
+        }
+    }
+}
+
+/// The conversation is in its own mode again when this is dropped.
+pub(crate) struct RunPermissionGuard {
+    modes: Arc<PermissionModeRegistry>,
+    conversation: ConversationId,
+    stays: bool,
+}
+
+impl RunPermissionGuard {
+    /// What the turn started in the background works on in this mode while it waits for the user.
+    pub(crate) fn keep_while_waiting(mut self, result: &Result<AgentRunResult, HarnessError>) {
+        self.stays = result.as_ref().is_ok_and(|result| {
+            matches!(
+                result.status,
+                AgentRunStatus::WaitingApproval | AgentRunStatus::WaitingInteraction
+            )
+        });
+    }
+}
+
+impl Drop for RunPermissionGuard {
+    fn drop(&mut self) {
+        if !self.stays {
+            self.modes.end_mode_of_run(&self.conversation);
+        }
+    }
 }
 
 impl Default for PermissionModeRegistry {
@@ -131,6 +202,8 @@ impl PermissionModeRegistry {
             state: Mutex::new(PersistedPermissionModes::default()),
             rules: Mutex::new(Vec::new()),
             session_allowed_tools: Mutex::new(HashMap::new()),
+            run_modes: Mutex::default(),
+            subagent_limits: Mutex::default(),
         }
     }
 
@@ -167,6 +240,8 @@ impl PermissionModeRegistry {
             state: Mutex::new(initial),
             rules: Mutex::new(initial_rules),
             session_allowed_tools: Mutex::new(HashMap::new()),
+            run_modes: Mutex::default(),
+            subagent_limits: Mutex::default(),
         })
     }
 
@@ -190,11 +265,129 @@ impl PermissionModeRegistry {
             .map(LiliaPermissionMode::as_agent_mode)
     }
 
+    /// The mode a turn of the conversation works in now, if that is not the default one.
     pub fn lilia_mode_for(&self, conversation_id: &ConversationId) -> Option<LiliaPermissionMode> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|guard| guard.conversations.get(conversation_id.as_str()).copied())
+        let own = self.own_lilia_mode(conversation_id);
+        let modes = self.run_modes.lock().ok();
+        let Some(run) = modes.and_then(|modes| modes.get(conversation_id.as_str()).copied()) else {
+            return own;
+        };
+        let wanted = run.wanted.or(own);
+        let Some(at_most) = run.at_most else {
+            return wanted;
+        };
+        let wanted = wanted.or_else(|| self.global_default());
+        Some(wanted.map_or(at_most, |wanted| wanted.at_most(at_most)))
+    }
+
+    /// The mode the user chose for the conversation.
+    pub(crate) fn own_lilia_mode(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Option<LiliaPermissionMode> {
+        let state = self.state.lock().ok()?;
+        let own = state.conversations.get(conversation_id.as_str());
+        own.copied()
+    }
+
+    /// Until the guard is dropped, the conversation is in the mode of a run.
+    pub(crate) fn take_mode_of_run(
+        self: &Arc<Self>,
+        conversation: &ConversationId,
+        mode: ModeOfRun,
+    ) -> RunPermissionGuard {
+        if let Ok(mut modes) = self.run_modes.lock() {
+            modes.insert(conversation.as_str().to_owned(), mode);
+        }
+        RunPermissionGuard {
+            modes: Arc::clone(self),
+            conversation: conversation.clone(),
+            stays: false,
+        }
+    }
+
+    /// Like [`Self::take_mode_of_run`] for a turn that waited. What limited it before still does.
+    pub(crate) fn go_on_in_mode_of_run(
+        self: &Arc<Self>,
+        conversation: &ConversationId,
+        mut mode: ModeOfRun,
+    ) -> RunPermissionGuard {
+        let before = self.run_modes.lock().ok();
+        let before = before.and_then(|modes| modes.get(conversation.as_str())?.at_most);
+        mode.at_most = match (mode.at_most, before) {
+            (Some(at_most), Some(before)) => Some(at_most.at_most(before)),
+            (at_most, before) => at_most.or(before),
+        };
+        self.take_mode_of_run(conversation, mode)
+    }
+
+    /// The run whose turn is at work or waits in the conversation may do no more than this.
+    pub(crate) fn limit_mode_of_run(
+        &self,
+        conversation: &ConversationId,
+        at_most: LiliaPermissionMode,
+    ) {
+        if let Ok(mut modes) = self.run_modes.lock()
+            && let Some(run) = modes.get_mut(conversation.as_str())
+        {
+            run.at_most = Some(run.at_most.map_or(at_most, |other| other.at_most(at_most)));
+        }
+    }
+
+    /// The mode that a run gives its conversation now.
+    pub(crate) fn mode_of_run(&self, conversation: &ConversationId) -> Option<LiliaPermissionMode> {
+        let modes = self.run_modes.lock();
+        let is_of_run = modes.is_ok_and(|modes| modes.contains_key(conversation.as_str()));
+        let mode = || self.lilia_mode_for(conversation).or(self.global_default());
+        is_of_run.then(|| mode().unwrap_or_default())
+    }
+
+    /// Until [`Self::forget_subagent`], the subagent belongs to the turn that starts it now in the
+    /// conversation, whatever becomes of that: it may do no more than a run allows, and a run that
+    /// comes later does not change what one of the user may do.
+    pub(crate) fn note_subagent(&self, session: &str, conversation: &ConversationId) {
+        let limit = self.mode_of_run(conversation);
+        if let Ok(mut limits) = self.subagent_limits.lock() {
+            limits.insert(session.to_owned(), limit);
+        }
+    }
+
+    /// Whether a turn of a workflow run started the subagent.
+    pub(crate) fn is_subagent_of_run(&self, session: &str) -> bool {
+        let limits = self.subagent_limits.lock();
+        limits.is_ok_and(|limits| matches!(limits.get(session), Some(Some(_))))
+    }
+
+    pub(crate) fn forget_subagent(&self, session: &str) {
+        if let Ok(mut limits) = self.subagent_limits.lock() {
+            limits.remove(session);
+        }
+    }
+
+    /// The mode in which a session of the conversation works now, also that of a subagent. `None` if
+    /// the user chose none.
+    pub(crate) fn mode_of_session(
+        &self,
+        conversation: Option<&ConversationId>,
+        session: Option<&str>,
+    ) -> Option<LiliaPermissionMode> {
+        let limits = self.subagent_limits.lock().ok();
+        let subagent = limits.and_then(|limits| limits.get(session?).copied());
+        let mode = conversation.and_then(|conversation| match subagent {
+            Some(None) => self.own_lilia_mode(conversation),
+            _ => self.lilia_mode_for(conversation),
+        });
+        match (mode.or_else(|| self.global_default()), subagent.flatten()) {
+            (Some(mode), Some(limit)) => Some(mode.at_most(limit)),
+            (mode, limit) => mode.or(limit),
+        }
+    }
+
+    /// A turn that no run wanted is to begin.
+    pub(crate) fn end_mode_of_run(&self, conversation: &ConversationId) {
+        if let Ok(mut modes) = self.run_modes.lock() {
+            modes.remove(conversation.as_str());
+        }
     }
 
     pub fn set_mode(
@@ -219,6 +412,7 @@ impl PermissionModeRegistry {
                 .insert(conversation_id.as_str().to_owned(), mode);
             guard.clone()
         };
+        self.limit_mode_of_run(conversation_id, mode);
         self.persist(&snapshot)
     }
 

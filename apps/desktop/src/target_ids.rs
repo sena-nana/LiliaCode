@@ -145,6 +145,9 @@ pub const TASK_ADD_TAG: &str = "lilia.tasks.detail.tag.add";
 pub const TASK_NEW_TAG: &str = "lilia.tasks.detail.tag.new";
 pub const TASK_ADD_CRITERION: &str = "lilia.tasks.detail.criterion.add";
 pub const TASK_NEW_CRITERION: &str = "lilia.tasks.detail.criterion.new";
+pub const TASK_START: &str = "lilia.tasks.detail.start";
+pub const TASK_START_FLOW: &str = "lilia.tasks.detail.start-flow";
+pub const TASK_MANAGE_AUTOMATIONS: &str = "lilia.tasks.detail.manage-automations";
 pub const TASK_START_CONVERSATION: &str = "lilia.tasks.detail.start-conversation";
 pub const TASK_COMPLETE: &str = "lilia.tasks.detail.complete";
 pub const TASK_SAVE_EDITS: &str = "lilia.tasks.detail.save-edits";
@@ -174,6 +177,65 @@ pub const NEW_MILESTONE_START: &str = "lilia.milestones.new-dialog.start";
 pub const NEW_MILESTONE_DUE: &str = "lilia.milestones.new-dialog.due";
 pub const NEW_MILESTONE_CANCEL: &str = "lilia.milestones.new-dialog.cancel";
 pub const NEW_MILESTONE_CREATE: &str = "lilia.milestones.new-dialog.create";
+pub const AUTOMATIONS_TAB: &str = "lilia.tasks.tab.automations";
+pub const AUTOMATIONS_NEW: &str = "lilia.automations.new";
+pub const AUTOMATIONS_RETRY: &str = "lilia.automations.retry";
+pub const AUTOMATION_RUN_NOW: &str = "lilia.automations.detail.run";
+pub const AUTOMATION_MENU: &str = "lilia.automations.detail.menu";
+pub const AUTOMATION_EDIT: &str = "lilia.automations.detail.edit";
+pub const AUTOMATION_TOGGLE: &str = "lilia.automations.detail.toggle";
+pub const AUTOMATION_DELETE: &str = "lilia.automations.detail.delete";
+pub const AUTOMATION_STOP: &str = "lilia.automations.detail.stop";
+pub const RUN_TASK: &str = "lilia.automations.run-detail.task";
+pub const RUN_MENU: &str = "lilia.automations.run-detail.menu";
+pub const RUN_CHANGE_LIMIT: &str = "lilia.automations.run-detail.menu.limit";
+pub const RUN_AUTOMATION: &str = "lilia.automations.run-detail.menu.automation";
+pub const RUN_APPROVE: &str = "lilia.automations.run-detail.approve";
+pub const RUN_SEND_BACK: &str = "lilia.automations.run-detail.send-back";
+pub const RUN_COMMENT: &str = "lilia.automations.run-detail.comment";
+pub const RUN_SEND_COMMENT: &str = "lilia.automations.run-detail.comment.send";
+pub const RUN_CANCEL_COMMENT: &str = "lilia.automations.run-detail.comment.cancel";
+pub const RUN_RETRY: &str = "lilia.automations.run-detail.retry";
+pub const RUN_SKIP: &str = "lilia.automations.run-detail.skip";
+pub const RUN_RAISE_LIMIT: &str = "lilia.automations.run-detail.raise-limit";
+pub const RUN_LIMIT: &str = "lilia.automations.run-detail.limit";
+pub const RUN_SAVE_LIMIT: &str = "lilia.automations.run-detail.limit.save";
+pub const RUN_CANCEL_LIMIT: &str = "lilia.automations.run-detail.limit.cancel";
+pub const AUTOMATION_EARLIER_RUNS: &str = "lilia.automations.detail.runs.earlier";
+pub const AUTOMATION_EDITOR: &str = "lilia.automations.editor";
+pub const AUTOMATION_NAME: &str = "lilia.automations.editor.name";
+pub const AUTOMATION_RHYTHM: &str = "lilia.automations.editor.rhythm";
+pub const AUTOMATION_TIME: &str = "lilia.automations.editor.time";
+pub const AUTOMATION_WEEKDAYS: &str = "lilia.automations.editor.weekdays";
+pub const AUTOMATION_MONTH_DAY: &str = "lilia.automations.editor.month-day";
+pub const AUTOMATION_EVERY: &str = "lilia.automations.editor.every";
+pub const AUTOMATION_UNIT: &str = "lilia.automations.editor.unit";
+pub const AUTOMATION_RULE: &str = "lilia.automations.editor.rule";
+pub const AUTOMATION_TIMEZONE: &str = "lilia.automations.editor.timezone";
+pub const AUTOMATION_DATE: &str = "lilia.automations.editor.date";
+pub const AUTOMATION_MISSED: &str = "lilia.automations.editor.missed";
+pub const AUTOMATION_ADD_STEP: &str = "lilia.automations.editor.add-step";
+pub const AUTOMATION_ROLE: &str = "lilia.automations.editor.role";
+pub const AUTOMATION_AGENT: &str = "lilia.automations.editor.agent";
+pub const AUTOMATION_AGENT_NOTE: &str = "lilia.automations.editor.agent-note";
+pub const AUTOMATION_QUESTION: &str = "lilia.automations.editor.question";
+pub const AUTOMATION_SEND_BACK_TO: &str = "lilia.automations.editor.send-back-to";
+pub const AUTOMATION_ASKED: &str = "lilia.automations.editor.condition.step";
+pub const AUTOMATION_DECIDING: &str = "lilia.automations.editor.condition.when";
+pub const AUTOMATION_OUTCOME: &str = "lilia.automations.editor.condition.then";
+pub const AUTOMATION_ROUNDS: &str = "lilia.automations.editor.condition.times";
+pub const AUTOMATION_WAIT_FOR: &str = "lilia.automations.editor.wait.for";
+pub const AUTOMATION_WAIT_TIME: &str = "lilia.automations.editor.wait.time";
+pub const AUTOMATION_PERMISSION: &str = "lilia.automations.editor.permission";
+pub const AUTOMATION_PROMPT: &str = "lilia.automations.editor.prompt";
+pub const AUTOMATION_COST_LIMIT: &str = "lilia.automations.editor.cost-limit";
+pub const AUTOMATION_PROJECT: &str = "lilia.automations.editor.project";
+pub const AUTOMATION_CANCEL: &str = "lilia.automations.editor.cancel";
+pub const AUTOMATION_NEW_CONVERSATION: &str = "lilia.automations.editor.new-conversation";
+pub const AUTOMATION_GONE: &str = "lilia.automations.editor.gone";
+pub const AUTOMATION_CONFLICT: &str = "lilia.automations.editor.conflict";
+pub const AUTOMATION_RELOAD: &str = "lilia.automations.editor.reload";
+pub const AUTOMATION_SAVE: &str = "lilia.automations.editor.save";
 pub const COMPLETE_EARLY_DIALOG: &str = "lilia.milestones.complete-early";
 pub const COMPLETE_EARLY_CANCEL: &str = "lilia.milestones.complete-early.cancel";
 pub const COMPLETE_EARLY_CONFIRM: &str = "lilia.milestones.complete-early.confirm";
@@ -445,6 +507,7 @@ pub const SETTINGS_WEB_SEARCH_ENDPOINT: &str = "lilia.settings.web-search.endpoi
 pub const SETTINGS_WEB_SEARCH_MAX_RESULTS: &str = "lilia.settings.web-search.max-results";
 pub const SETTINGS_WEB_SEARCH_SAVE: &str = "lilia.settings.web-search.save";
 pub const SETTINGS_PROFILE_NAME: &str = "lilia.settings.profile.name";
+pub const SETTINGS_PROFILE_DISPLAY_NAME: &str = "lilia.settings.profile.display-name";
 pub const SETTINGS_PROFILE_BASE_MODE: &str = "lilia.settings.profile.base-mode";
 pub const SETTINGS_PROFILE_MODEL: &str = "lilia.settings.profile.model";
 pub const SETTINGS_PROFILE_INSTRUCTIONS: &str = "lilia.settings.profile.instructions";
@@ -513,22 +576,6 @@ pub const SETTINGS_MEMORY_CANCEL_EDIT: &str = "lilia.settings.memory.cancel-edit
 pub const SETTINGS_MEMORY_SAVE: &str = "lilia.settings.memory.save";
 pub const SETTINGS_MEMORY_EDIT_PREFIX: &str = "lilia.settings.memory.edit.";
 pub const SETTINGS_MEMORY_DELETE_PREFIX: &str = "lilia.settings.memory.delete.";
-pub const SETTINGS_AUTOMATION_NAME: &str = "lilia.settings.automation.name";
-pub const SETTINGS_AUTOMATION_PROMPT: &str = "lilia.settings.automation.prompt";
-pub const SETTINGS_AUTOMATION_INTERVAL: &str = "lilia.settings.automation.interval";
-pub const SETTINGS_AUTOMATION_SCHEDULE_KIND: &str = "lilia.settings.automation.schedule-kind";
-pub const SETTINGS_AUTOMATION_COST_LIMIT: &str = "lilia.settings.automation.cost-limit";
-pub const SETTINGS_AUTOMATION_CRON: &str = "lilia.settings.automation.cron";
-pub const SETTINGS_AUTOMATION_PERMISSION: &str = "lilia.settings.automation.permission";
-pub const SETTINGS_AUTOMATION_PROJECT: &str = "lilia.settings.automation.project";
-pub const SETTINGS_AUTOMATION_CANCEL_EDIT: &str = "lilia.settings.automation.cancel-edit";
-pub const SETTINGS_AUTOMATION_SAVE: &str = "lilia.settings.automation.save";
-pub const SETTINGS_AUTOMATION_TOGGLE_PREFIX: &str = "lilia.settings.automation.toggle.";
-pub const SETTINGS_AUTOMATION_RUN_PREFIX: &str = "lilia.settings.automation.run.";
-pub const SETTINGS_AUTOMATION_EDIT_PREFIX: &str = "lilia.settings.automation.edit.";
-pub const SETTINGS_AUTOMATION_DELETE_PREFIX: &str = "lilia.settings.automation.delete.";
-pub const SETTINGS_AUTOMATION_RUN_OPEN_CONVERSATION_PREFIX: &str =
-    "lilia.settings.automation.run-open-task.";
 pub const SETTINGS_REMOTE_TOGGLE: &str = "lilia.settings.remote.toggle";
 pub const SETTINGS_REMOTE_KEEP_AWAKE: &str = "lilia.settings.remote.keep-awake";
 pub const SETTINGS_REMOTE_START_PAIRING: &str = "lilia.settings.remote.start-pairing";
@@ -567,8 +614,6 @@ pub const SETTINGS_HOOK_TEST_EXECUTE: &str = "lilia.settings.hook.test-execute";
 pub const SETTINGS_HOOK_DRY_RUN: &str = "lilia.settings.hook.dry-run";
 pub const SETTINGS_HOOK_IMPORT_PATH: &str = "lilia.settings.hook.import-path";
 pub const SETTINGS_HOOK_IMPORT_CLAUDE: &str = "lilia.settings.hook.import-claude";
-pub const SETTINGS_AUTOMATION_TIMEZONE: &str = "lilia.settings.automation.timezone";
-pub const SETTINGS_AUTOMATION_TIMEZONE_CLEAR: &str = "lilia.settings.automation.timezone-clear";
 pub const SETTINGS_REMOTE_PC_NAME_INPUT: &str = "lilia.settings.remote.pc-name.input";
 pub const SETTINGS_REMOTE_PC_NAME_SAVE: &str = "lilia.settings.remote.pc-name.save";
 pub const SETTINGS_REMOTE_PORT_INPUT: &str = "lilia.settings.remote.port.input";
@@ -582,8 +627,6 @@ pub const SETTINGS_TELEMETRY_PROMPT_PREVIEW_TOGGLE: &str =
 pub const SETTINGS_CAPABILITIES_SUBTAB_MCP: &str = "lilia.settings.capabilities.mcp";
 pub const SETTINGS_CAPABILITIES_SUBTAB_SKILLS: &str = "lilia.settings.capabilities.skills";
 pub const SETTINGS_CAPABILITIES_SUBTAB_WEB_SEARCH: &str = "lilia.settings.capabilities.web-search";
-pub const SETTINGS_MEMORY_AUTO_SUBTAB_MEMORIES: &str = "lilia.settings.memory-auto.memories";
-pub const SETTINGS_MEMORY_AUTO_SUBTAB_AUTOMATIONS: &str = "lilia.settings.memory-auto.automations";
 pub const SETTINGS_ADVANCED_SUBTAB_PROFILES: &str = "lilia.settings.advanced.profiles";
 pub const SETTINGS_ADVANCED_SUBTAB_HOOKS: &str = "lilia.settings.advanced.hooks";
 pub const SETTINGS_ADVANCED_SUBTAB_EXTENSIONS: &str = "lilia.settings.advanced.extensions";
@@ -608,13 +651,14 @@ pub const SETTINGS_ISOLATION_ENABLED: &str = "lilia.settings.isolation.enabled";
 pub const SETTINGS_ISOLATION_NETWORK: &str = "lilia.settings.isolation.network";
 pub const SETTINGS_ISOLATION_PATHS: &str = "lilia.settings.isolation.paths";
 pub const SETTINGS_ISOLATION_PATHS_SAVE: &str = "lilia.settings.isolation.paths-save";
+pub const SETTINGS_FLOW_COST_LIMIT: &str = "lilia.settings.flow.cost-limit";
+pub const SETTINGS_FLOW_COST_LIMIT_SAVE: &str = "lilia.settings.flow.cost-limit-save";
 pub const SETTINGS_PERMISSION_RULE_NEW: &str = "lilia.settings.permission-rule.new";
 pub const SETTINGS_MCP_NEW: &str = "lilia.settings.mcp.new";
 pub const SETTINGS_SKILL_NEW: &str = "lilia.settings.skill.new";
 pub const SETTINGS_HOOK_NEW: &str = "lilia.settings.hook.new";
 pub const SETTINGS_PROFILE_NEW: &str = "lilia.settings.profile.new";
 pub const SETTINGS_MEMORY_NEW: &str = "lilia.settings.memory.new";
-pub const SETTINGS_AUTOMATION_NEW: &str = "lilia.settings.automation.new";
 
 pub const BROWSER_BACK: &str = "lilia.browser.nav.back";
 pub const BROWSER_FORWARD: &str = "lilia.browser.nav.forward";
@@ -1306,6 +1350,56 @@ pub fn overview_milestone_target_id(id: &str) -> String {
 
 pub fn overview_usage_target_id(conversation_id: &str) -> String {
     format!("lilia.overview.usage.{conversation_id}")
+}
+
+pub fn automation_row_target_id(automation_id: &str) -> String {
+    format!("lilia.automations.row.{automation_id}")
+}
+
+pub fn automation_run_target_id(run_id: &str) -> String {
+    format!("lilia.automations.run.{run_id}")
+}
+
+pub fn run_conversation_target_id(run_id: &str, step_id: &str) -> String {
+    format!("lilia.automations.run.{run_id}.step.{step_id}.conversation")
+}
+
+pub fn run_row_target_id(run_id: &str) -> String {
+    format!("lilia.automations.active.{run_id}")
+}
+
+pub fn task_run_target_id(run_id: &str) -> String {
+    format!("lilia.tasks.detail.run.{run_id}")
+}
+
+pub fn task_role_target_id(role: &str) -> String {
+    format!("lilia.tasks.detail.role.{role}")
+}
+
+/// The choices of a button that opens a few of them, by their place.
+pub fn choice_target_id(button: &str, choice: usize) -> String {
+    format!("{button}.choice.{choice}")
+}
+
+/// The first choice is the default agent.
+pub fn task_role_choice_target_id(role: &str, choice: usize) -> String {
+    format!("lilia.tasks.detail.role.{role}.choice.{choice}")
+}
+
+pub fn automation_step_target_id(step_id: &str) -> String {
+    format!("lilia.automations.editor.step.{step_id}")
+}
+
+pub fn automation_step_menu_target_id(step_id: &str) -> String {
+    format!("lilia.automations.editor.step.{step_id}.menu")
+}
+
+pub fn automation_step_action_target_id(step_id: &str, action: &str) -> String {
+    format!("lilia.automations.editor.step.{step_id}.{action}")
+}
+
+pub fn automation_new_step_target_id(kind: &str) -> String {
+    format!("lilia.automations.editor.add-step.{kind}")
 }
 
 pub fn milestone_row_target_id(id: &str) -> String {

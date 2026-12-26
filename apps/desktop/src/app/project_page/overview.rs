@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;
 
 use lilia_contracts::{ConversationId, ProjectId, WorkflowRunId};
-use lilia_harness::{ConversationRunState, HarnessError};
+use lilia_harness::{ConversationRunState, HarnessError, ProductWorkflowRunStatus};
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath, untrack};
@@ -12,10 +12,12 @@ use nana_ui_platform::WindowId;
 
 use crate::app::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use crate::app::{DesktopError, LiliaDesktopApp};
-use crate::messages::{DesktopMessage, ProjectPageMsg, SettingsMsg};
+use crate::messages::{AutomationMsg, DesktopMessage, ProjectPageMsg};
 use crate::store::{
-    Answer, ProjectPageStoreStoreFields, SettingsSection, ShellStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, asked_elsewhere, overview_on_screen, today,
+    Answer, AutomationsStoreStoreFields, ProjectPageStoreStoreFields, ProjectPageView,
+    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    asked_elsewhere, find_run, last_run, overview_on_screen, project_view, show_project_view,
+    show_run, today,
 };
 
 /// What the user looks at.
@@ -24,12 +26,15 @@ pub(super) struct Looks {
     unfocused: HashSet<WindowId>,
     /// The failure each window shows: its conversation and when that changed last.
     failures: HashMap<WindowId, (String, i64)>,
+    /// The run each window shows that was cut off.
+    runs: HashMap<WindowId, String>,
 }
 
 impl Looks {
     pub(super) fn forget(&mut self, window_id: WindowId) {
         self.unfocused.remove(&window_id);
         self.failures.remove(&window_id);
+        self.runs.remove(&window_id);
     }
 }
 
@@ -53,6 +58,26 @@ fn failure_on_screen(
     })
 }
 
+/// A run of one step that was cut off and that nobody looked at before.
+fn cut_off_run_on_screen(store: Store<WorkbenchStore>) -> Option<String> {
+    untrack(|| {
+        let is_tab = store.shell().active_tab().get() == WorkbenchTab::Tasks
+            && project_view(store) == ProjectPageView::Automations;
+        if !is_tab {
+            return None;
+        }
+        let automations = store.project_page().automations();
+        let run = find_run(store, &automations.shown_run().get())
+            .or_else(|| last_run(store, &automations.selected().get()))?;
+        let is_news = run.status == ProductWorkflowRunStatus::Interrupted
+            && run.steps.len() <= 1
+            && automations
+                .active()
+                .with(|active| active.iter().any(|id| id == run.id.as_str()));
+        is_news.then(|| run.id.as_str().to_owned())
+    })
+}
+
 impl LiliaDesktopApp {
     pub(crate) fn note_window_focus(&mut self, window_id: WindowId, focused: bool) {
         let unfocused = &mut self.project_page.looks.unfocused;
@@ -61,6 +86,11 @@ impl LiliaDesktopApp {
         } else {
             unfocused.insert(window_id);
         }
+    }
+
+    fn is_looked_at(&self, window_id: WindowId) -> bool {
+        !self.project_page.looks.unfocused.contains(&window_id)
+            && !self.ui.hidden_windows.contains(&window_id)
     }
 
     /// Remembers that the user saw how the last run of the conversation on screen failed.
@@ -81,9 +111,9 @@ impl LiliaDesktopApp {
             let automations = harness.automation_service();
             ConversationId::new(id).is_ok_and(|id| automations.is_cut_off_in(&id))
         };
+        let is_looked_at = self.is_looked_at(window_id);
         let looks = &mut self.project_page.looks;
-        let failure =
-            failure_on_screen(store, is_cut_off).filter(|_| !looks.unfocused.contains(&window_id));
+        let failure = failure_on_screen(store, is_cut_off).filter(|_| is_looked_at);
         let Some(failure) = failure else {
             looks.failures.remove(&window_id);
             return Ok(());
@@ -100,6 +130,42 @@ impl LiliaDesktopApp {
             match harness.mark_failure_seen(&id) {
                 Ok(true) => TaskOutcome::done(ProjectPageMsg::FailureSeen),
                 // If it could not be stored the user is told of the failure again.
+                Ok(false) | Err(_) => TaskOutcome::default(),
+            }
+        });
+        self.run_task(cx, context, work)
+    }
+
+    /// Remembers that the user saw that the run on screen was cut off.
+    pub(in crate::app) fn see_run_on_screen(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let is_looked_at = self.is_looked_at(window_id);
+        let looks = &mut self.project_page.looks;
+        let run = cut_off_run_on_screen(store).filter(|_| is_looked_at);
+        let Some(run) = run else {
+            looks.runs.remove(&window_id);
+            return Ok(());
+        };
+        if looks.runs.get(&window_id) == Some(&run) {
+            return Ok(());
+        }
+        let id = WorkflowRunId::new(&run).map_err(HarnessError::from)?;
+        looks.runs.insert(window_id, run);
+        let harness = self.harness_arc();
+        let key = TaskKey::window(window_id, "overview.see_run");
+        let work = Task::new(window_id, key, Policy::Queue, move |_| {
+            let harness = harness.read().unwrap_or_else(PoisonError::into_inner);
+            match harness.mark_run_seen(&id) {
+                Ok(true) => TaskOutcome::done(AutomationMsg::RunSeen),
+                // If it could not be stored the user is told of it again.
                 Ok(false) | Err(_) => TaskOutcome::default(),
             }
         });
@@ -132,8 +198,7 @@ impl LiliaDesktopApp {
         self.read_usage(window_id, cx, context, store)
     }
 
-    /// Shows where the run is: the conversation of its last step that has one, or else its
-    /// automation.
+    /// Shows the run in the tab.
     pub(super) fn open_run(
         &mut self,
         window_id: WindowId,
@@ -148,22 +213,9 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         };
-        let mut steps = run.steps.into_iter().rev();
-        match steps.find_map(|step| step.conversation_id) {
-            Some(conversation) => {
-                self.open_automation_run_conversation_action(window_id, cx, conversation.as_str())
-            }
-            None => {
-                let section = SettingsSection::MemoryAutomations;
-                for message in [
-                    SettingsMsg::SetMemoryAutoSubtab("automations"),
-                    SettingsMsg::SelectSettingsSection(section),
-                ] {
-                    self.tasks.dispatch(window_id, message);
-                }
-                Ok(())
-            }
-        }
+        show_project_view(store, ProjectPageView::Automations);
+        show_run(store, run.id.as_str().to_owned());
+        self.load_automations(window_id, cx, None)
     }
 
     pub(super) fn read_usage(

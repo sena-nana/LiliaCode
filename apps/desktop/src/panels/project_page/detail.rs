@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use lilia_contracts::{ConversationId, ProductTask, ProductTaskStatus};
-use lilia_product::{TaskChange, TaskPatch, accepts_tasks, allowed_statuses, readiness};
-use nana_ui::ButtonKind;
+use lilia_product::{TaskChange, TaskPatch, accepts_tasks, allowed_statuses};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     Computed, El, IntoView, Signal, Store, StorePath, button, callout, chip, computed, dynamic,
@@ -16,6 +15,7 @@ use nana_ui::runtime::{
     Stack, StatusTone, Text, ToggleChanged, TrailingAlign,
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier};
+use nana_ui::{ButtonKind, Icon};
 
 use super::dependencies::build_dependencies;
 use super::parts::{
@@ -23,6 +23,8 @@ use super::parts::{
     editable_text, field_row, hint, row, section_heading, select_chip, unsaved_note,
 };
 use super::picker::{ChoiceList, build_picker, picker_popover};
+use super::run_detail::glyph;
+use super::task_team::{build_roles, build_runs, build_start};
 use super::{
     attention_of, conversations_of, flag_glyph, relative_time, send, status_glyph, status_icon,
 };
@@ -32,7 +34,7 @@ use crate::store::{
     ConversationAttention, ConversationRow, MilestoneChoice, PRIORITIES,
     ProjectPageStoreStoreFields, TaskField, WorkbenchStore, WorkbenchStoreStoreFields,
     can_offer_completion, checked_criteria, edit_draft, milestone_choices, priority_label,
-    saved_text, shown_task, status_label,
+    runs_of_task, saved_text, shown_task, status_label,
 };
 use crate::target_ids::{self, bind_target};
 use crate::view::DesktopDispatcher;
@@ -113,6 +115,7 @@ pub(super) fn build_task(store: Store<WorkbenchStore>, id: &str) -> impl IntoVie
             build_notes(&shown),
             build_conversations(&shown),
             build_fields(&shown),
+            build_roles(&shown),
             build_description(&shown),
             build_dependencies(&shown),
             build_criteria(&shown),
@@ -369,45 +372,17 @@ fn build_notes(shown: &Shown) -> impl IntoView + use<> {
 fn build_conversations(shown: &Shown) -> impl IntoView + use<> {
     let store = shown.store;
     let id = Arc::clone(&shown.id);
-    let rows = computed(move || conversations_of(store, &id));
-    let starting = store.project_page().starting();
-    let start = {
-        let (id, editable, task) = (Arc::clone(&shown.id), shown.editable, shown.task);
-        let became_ready = move || {
-            let tasks = store.project_page().tasks();
-            task.with(|task| {
-                let task = task.as_ref().filter(|task| !task.depends_on.is_empty());
-                task.is_some_and(|task| tasks.with(|tasks| readiness(task, tasks).can_start))
-            })
-        };
-        dynamic(
-            move || (editable.get(), became_ready()),
-            move |&(editable, became_ready)| {
-                if !editable {
-                    return ().into_any();
-                }
-                let id = id.to_string();
-                bind_target(
-                    button("开始会话")
-                        .disabled({
-                            let id = id.clone();
-                            move || starting.with(|tasks| tasks.contains(&id))
-                        })
-                        .kind(if became_ready {
-                            ButtonKind::Primary
-                        } else {
-                            ButtonKind::Subtle
-                        })
-                        .icon(tabler::PLUS)
-                        .on_cx(move |_, _: &Activate, cx| {
-                            send(cx, ProjectPageMsg::StartConversation(id.clone()));
-                        }),
-                    target_ids::TASK_START_CONVERSATION,
-                )
-                .into_any()
-            },
-        )
+    let rows = computed(move || {
+        let mut rows = conversations_of(store, &id);
+        rows.retain(|row| !row.of_workflow_run);
+        rows
+    });
+    let has_begun = {
+        let id = Arc::clone(&shown.id);
+        computed(move || !rows.with(Vec::is_empty) || !runs_of_task(store, &id).is_empty())
     };
+    let start = build_start(shown, has_begun);
+    let runs = build_runs(shown);
     let shown = shown.clone();
     widget(
         Stack::column(8.0)
@@ -421,13 +396,11 @@ fn build_conversations(shown: &Shown) -> impl IntoView + use<> {
                 .width(LengthSpec::Fill),
         )
         .children((
-            section_heading(move || match rows.with(Vec::len) {
-                0 => String::from("会话"),
-                count => format!("会话 · {count}"),
-            }),
+            section_heading(move || format!("会话 · {}", rows.with(Vec::len))),
             widget(Stack::spacer()),
             start,
         )),
+        runs,
         each(
             rows,
             |row| (row.id.clone(), row.title.clone(), row.updated_at_ms),
@@ -469,6 +442,22 @@ fn build_conversation(shown: &Shown, row: ConversationRow) -> impl IntoView + us
         ),
         target_ids::task_unlink_target_id(&open_id),
     );
+    bind_target(
+        conversation_card(tabler::MESSAGE, title, time, badge)
+            .tools(unlink)
+            .on_cx(move |_, _: &Activate, cx| {
+                send(cx, ShellMsg::SelectConversation(open_id.clone()));
+            }),
+        target,
+    )
+}
+
+pub(super) fn conversation_card(
+    icon: Icon,
+    title: String,
+    time: String,
+    badge: impl IntoView,
+) -> El<ListItem> {
     let mut item = ListItem::new(title.clone()).role(ListItemRole::Button);
     item.style = item
         .style
@@ -487,39 +476,27 @@ fn build_conversation(shown: &Shown, row: ConversationRow) -> impl IntoView + us
     layout.padding_bottom = Some(LengthSpec::Px(10.0));
     layout.padding_left = Some(LengthSpec::Px(12.0));
     layout.padding_right = Some(LengthSpec::Px(12.0));
-    bind_target(
-        widget(item)
-            .leading(widget(
-                IconGlyph::new(tabler::MESSAGE)
-                    .size(NOTE_ICON_PX)
-                    .role(SemanticColorRole::Text)
-                    .decorative(),
-            ))
-            .content(
+    widget(item)
+        .leading(glyph(icon, NOTE_ICON_PX, SemanticColorRole::Text))
+        .content(
+            widget(
+                Stack::row(8.0)
+                    .align(AlignSpec::Center)
+                    .width(LengthSpec::Fill)
+                    .min_width(LengthSpec::Px(0.0)),
+            )
+            .children((
                 widget(
-                    Stack::row(8.0)
-                        .align(AlignSpec::Center)
-                        .width(LengthSpec::Fill)
+                    Stack::column(0.0)
+                        .grow(1.0)
+                        .shrink(1.0)
+                        .width(LengthSpec::Px(0.0))
                         .min_width(LengthSpec::Px(0.0)),
                 )
-                .children((
-                    widget(
-                        Stack::column(0.0)
-                            .grow(1.0)
-                            .shrink(1.0)
-                            .width(LengthSpec::Px(0.0))
-                            .min_width(LengthSpec::Px(0.0)),
-                    )
-                    .children((truncating_text(title), widget(hint()).value(time))),
-                    badge,
-                )),
-            )
-            .tools(unlink)
-            .on_cx(move |_, _: &Activate, cx| {
-                send(cx, ShellMsg::SelectConversation(open_id.clone()));
-            }),
-        target,
-    )
+                .children((truncating_text(title), widget(hint()).value(time))),
+                badge,
+            )),
+        )
 }
 
 fn build_fields(shown: &Shown) -> impl IntoView + use<> {
