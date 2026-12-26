@@ -310,3 +310,32 @@ fn automation_cost_limit_applies_to_each_run_separately() {
         assert_eq!(adapter.requests().len(), run * 2);
     }
 }
+
+#[test]
+fn a_context_that_no_summary_makes_smaller_loses_no_message() {
+    let home = tempfile::tempdir().expect("home");
+    let large = reply("done", Vec::new(), AgentUsage::new(1_000_000, 5));
+    let adapter = ScriptedAdapter::new(vec![large]);
+    let runtime = open(
+        home.path(),
+        None,
+        vec![adapter.config("primary", "scripted-model")],
+    );
+    let conversation = runtime.create_conversation(None, "Large").expect("task").id;
+    let say = |prompt: &str| {
+        let run = runtime.run_conversation_prompt(&conversation, prompt);
+        assert_eq!(run.expect("run").status, AgentRunStatus::Completed);
+        let messages = runtime.conversation_messages(&conversation);
+        let messages = messages.expect("messages").into_iter();
+        messages
+            .filter(|message| matches!(message.role, AgentRole::User | AgentRole::Assistant))
+            .map(|message| message.content)
+            .collect::<Vec<_>>()
+    };
+    let mut expected = Vec::new();
+    for number in 0..5 {
+        let prompt = format!("question {number}");
+        expected.extend([prompt.clone(), "done".to_owned()]);
+        assert_eq!(say(&prompt), expected);
+    }
+}

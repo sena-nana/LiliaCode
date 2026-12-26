@@ -1645,28 +1645,26 @@ impl<'a> LiliaConversationBridge<'a> {
             max_summary_chars: plan.max_summary_chars(),
             use_model_summary: true,
         };
-        match self.compact_conversation_session_internal(
+        let report = match self.compact_conversation_session_internal(
             conversation_id,
             options,
             Some(plan.tail_token_budget),
             Some(plan),
             true,
+            true,
         ) {
-            Ok(report)
-                if report.compacted
-                    && report.compacted_estimated_tokens < report.original_estimated_tokens =>
-            {
-                *session = self.ensure_conversation_session(conversation_id)?;
-                self.engine.push_conversation_status_note(
-                    conversation_id,
-                    "上下文已自动压缩，正在继续...",
-                );
-                Ok(Some(report))
-            }
-            Ok(_) => Ok(None),
-            Err(err @ HarnessError::Cancelled { .. }) => Err(err),
-            Err(_) => Ok(None),
-        }
+            Ok(report) => Some(report),
+            Err(err @ HarnessError::Cancelled { .. }) => return Err(err),
+            Err(_) => None,
+        };
+        // Another session may be bound now.
+        *session = self.ensure_conversation_session(conversation_id)?;
+        let Some(report) = report.filter(|report| report.compacted) else {
+            return Ok(None);
+        };
+        self.engine
+            .push_conversation_status_note(conversation_id, "上下文已自动压缩，正在继续...");
+        Ok(Some(report))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2307,6 +2305,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 tail_budget,
                 Some(*plan),
                 true,
+                false,
             )?;
             if report.compacted {
                 return Ok(report);
@@ -2322,6 +2321,7 @@ impl<'a> LiliaConversationBridge<'a> {
             None,
             Some(*plan),
             true,
+            false,
         )
     }
 
@@ -2919,9 +2919,12 @@ impl<'a> LiliaConversationBridge<'a> {
             None,
             None,
             force_intra_turn,
+            false,
         )
     }
 
+    /// With `must_shrink`, the conversation keeps its session if the new one were no smaller.
+    #[allow(clippy::too_many_arguments)]
     fn compact_conversation_session_internal(
         &self,
         conversation_id: &ConversationId,
@@ -2929,6 +2932,7 @@ impl<'a> LiliaConversationBridge<'a> {
         tail_token_budget: Option<u64>,
         budget_plan: Option<ContextBudgetPlan>,
         force_intra_turn: bool,
+        must_shrink: bool,
     ) -> Result<ContextCompactionReport, HarnessError> {
         let conversation = self.require_mutable_conversation(conversation_id)?;
         let bindings = self
@@ -3068,6 +3072,21 @@ impl<'a> LiliaConversationBridge<'a> {
         );
         let compacted_estimated_tokens = estimate_messages_tokens(&compacted_messages);
         let compacted_message_count = compacted_messages.len();
+        if must_shrink && compacted_estimated_tokens >= original_estimated_tokens {
+            return Ok(ContextCompactionReport {
+                conversation_id: conversation.id,
+                source_session_id: source.session_id.clone(),
+                compacted_session_id: source.session_id,
+                compacted: false,
+                summarized_turns: 0,
+                preserved_turns: split.summarized_turns + split.preserved_turns,
+                original_message_count,
+                compacted_message_count: original_message_count,
+                original_estimated_tokens,
+                compacted_estimated_tokens: original_estimated_tokens,
+                summary,
+            });
+        }
 
         let compacted_session = self.engine.create_compacted_session(
             &target_profile_id,
