@@ -1,4 +1,4 @@
-//! What the details of a task, a milestone and a principle are made of.
+//! What the details of a task, a milestone, a principle and a diagram are made of.
 
 use std::sync::Arc;
 
@@ -58,7 +58,7 @@ pub(super) fn section_heading(text: impl Fn() -> String + Send + 'static) -> imp
 
 /// The top of a detail stays in view, `sections` scroll below it.
 pub(super) fn detail_frame(
-    label: &'static str,
+    label: impl Into<Arc<str>>,
     top: impl IntoView,
     sections: impl IntoView,
 ) -> impl IntoView {
@@ -185,7 +185,7 @@ fn drop_edits(
 }
 
 pub(super) fn conflict_note(
-    title: &'static str,
+    title: &str,
     text: String,
     keep: impl Fn() -> ProjectPageMsg + Send + 'static,
     drop: impl Fn() -> ProjectPageMsg + Send + 'static,
@@ -213,8 +213,19 @@ pub(super) fn unsaved_note(
     )
 }
 
+pub(super) fn lost_note(
+    text: String,
+    seen: impl Fn() -> ProjectPageMsg + Send + 'static,
+    drop: impl Fn() -> ProjectPageMsg + Send + 'static,
+) -> impl IntoView {
+    let kind = ButtonKind::Subtle;
+    let seen = note_action("知道了", kind, target_ids::DIAGRAM_LOST_SEEN, seen);
+    let actions = (seen, drop_edits(ButtonKind::Ghost, drop));
+    note_box("别处的一部分修改没有保留", text, actions)
+}
+
 pub(super) fn deleted_note(
-    title: &'static str,
+    title: &str,
     drop: impl Fn() -> ProjectPageMsg + Send + 'static,
 ) -> impl IntoView {
     note_box(
@@ -224,7 +235,7 @@ pub(super) fn deleted_note(
     )
 }
 
-fn note_box(title: &'static str, text: String, actions: impl IntoView) -> impl IntoView {
+fn note_box(title: &str, text: String, actions: impl IntoView) -> impl IntoView {
     widget(
         Stack::column(10.0)
             .surface(SemanticColorRole::WarningSoft)
@@ -255,7 +266,7 @@ fn note_box(title: &'static str, text: String, actions: impl IntoView) -> impl I
                     .min_width(LengthSpec::Px(0.0)),
             )
             .children((
-                widget(Text::new(title).weight(TextWeight::Medium)),
+                widget(Text::new(title.to_owned()).weight(TextWeight::Medium)),
                 widget(Text::new(text).color(SemanticColorRole::Muted)),
             )),
         )),

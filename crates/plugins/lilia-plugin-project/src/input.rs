@@ -8,12 +8,12 @@ use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
-use crate::principle;
 use crate::text::{block, line};
 use crate::tools::{
-    CREATE, CREATE_MANY, PRINCIPLE_CREATE, PRINCIPLE_UPDATE, SAVE_MILESTONE_NOTE, SET_PROGRESS,
-    UPDATE, unknown,
+    CREATE, CREATE_MANY, DIAGRAM_CREATE, DIAGRAM_UPDATE, PRINCIPLE_CREATE, PRINCIPLE_UPDATE,
+    SAVE_MILESTONE_NOTE, SET_PROGRESS, UPDATE, unknown,
 };
+use crate::{diagram, principle};
 
 pub(crate) const MAX_TITLE: usize = 200;
 /// Also what `task.get` returns at once, so that a description can be read whole before it is
@@ -157,6 +157,8 @@ pub(crate) enum WriteInput {
     SaveNote(NoteInput),
     CreatePrinciple(principle::CreateInput),
     UpdatePrinciple(principle::UpdateInput),
+    CreateDiagram(diagram::CreateInput),
+    UpdateDiagram(diagram::UpdateInput),
 }
 
 impl WriteInput {
@@ -169,6 +171,8 @@ impl WriteInput {
             SAVE_MILESTONE_NOTE => note(input).map(Self::SaveNote),
             PRINCIPLE_CREATE => principle::parse_create(input).map(Self::CreatePrinciple),
             PRINCIPLE_UPDATE => principle::parse_update(input).map(Self::UpdatePrinciple),
+            DIAGRAM_CREATE => diagram::parse_create(input).map(Self::CreateDiagram),
+            DIAGRAM_UPDATE => diagram::parse_update(input).map(Self::UpdateDiagram),
             _ => Err(unknown(tool)),
         }
     }

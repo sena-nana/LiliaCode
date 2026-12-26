@@ -7,6 +7,7 @@
 mod asset;
 mod command;
 mod conversation;
+mod diagram;
 mod milestone;
 mod notify;
 mod outcome;
@@ -18,7 +19,7 @@ mod text;
 pub mod workflow;
 
 pub use asset::{
-    AssetField, AssetFieldChange, AssetVersions, PRINCIPLE_MAX_CHARS, PRINCIPLE_TITLE_MAX_CHARS,
+    ASSET_TITLE_MAX_CHARS, AssetField, AssetFieldChange, AssetVersions, PRINCIPLE_MAX_CHARS,
     asset_changes, principle_chars,
 };
 pub use command::{
@@ -26,6 +27,10 @@ pub use command::{
     NewMilestone, NewMilestoneNote, NewTask, ProductCommand, TaskChange, TaskPatch,
 };
 pub use conversation::{LABEL_MAX_CHARS, clean_label, same_label, sort_labels};
+pub use diagram::{
+    DIAGRAM_MAX_CHARS, DIAGRAM_MAX_EDGES, DIAGRAM_MAX_NODES, DIAGRAM_NODE_ID_MAX_CHARS,
+    DIAGRAM_NODE_NAME_MAX_CHARS, diagram_chars, diagram_prompt, edge_name,
+};
 pub use milestone::{
     MILESTONE_NOTE_MAX_CHARS, MILESTONE_NOTE_SAVED, MilestoneOverview, MilestoneProgress,
     NoteState, TaskCounts, accepts_tasks, allowed_milestone_statuses, milestone_note_prompt,

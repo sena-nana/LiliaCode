@@ -445,21 +445,7 @@ impl LiliaDesktopApp {
         if settings.remote_require_hmac().get_untracked() != require_hmac {
             settings.remote_require_hmac().set(require_hmac);
         }
-        if settings.remote_configured_port().get_untracked() != configured_port {
-            settings.remote_configured_port().set(configured_port);
-            settings
-                .draft_remote_port()
-                .set(configured_port.to_string());
-        } else if settings
-            .draft_remote_port()
-            .get_untracked()
-            .trim()
-            .is_empty()
-        {
-            settings
-                .draft_remote_port()
-                .set(configured_port.to_string());
-        }
+        show_configured_port(store, configured_port);
         if settings.lilia_home_path().get_untracked() != home_path {
             settings.lilia_home_path().set(home_path);
         }
@@ -482,19 +468,11 @@ impl LiliaDesktopApp {
         if prev_pc_name != status.pc_name {
             shell.remote_pc_name().set(status.pc_name.clone());
         }
-        let draft_pc = settings.draft_remote_pc_name().get_untracked();
-        if draft_pc.trim().is_empty() || draft_pc == prev_pc_name {
+        if settings.draft_remote_pc_name().get_untracked() == prev_pc_name {
             settings.draft_remote_pc_name().set(status.pc_name.clone());
         }
-        if settings.remote_configured_port().get_untracked() != status.configured_port
-            && status.configured_port > 0
-        {
-            settings
-                .remote_configured_port()
-                .set(status.configured_port);
-            settings
-                .draft_remote_port()
-                .set(status.configured_port.to_string());
+        if status.configured_port > 0 {
+            show_configured_port(store, status.configured_port);
         }
         let pairing_uri = status
             .active_pairing
@@ -974,4 +952,17 @@ pub(in crate::app) fn migration_run_row_from_record(run: &MigrationRunRecord) ->
         summary,
         error: run.error_summary.clone().unwrap_or_default(),
     }
+}
+
+/// What the user typed and did not save yet stays.
+fn show_configured_port(store: Store<WorkbenchStore>, port: u16) {
+    let settings = store.settings();
+    let before = settings.remote_configured_port().get_untracked();
+    if before == port {
+        return;
+    }
+    if settings.draft_remote_port().get_untracked().trim() == before.to_string() {
+        settings.draft_remote_port().set(port.to_string());
+    }
+    settings.remote_configured_port().set(port);
 }

@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use lilia_contracts::{
-    Actor, AssetContent, AssetUsage, DesignPrinciple, IdempotencyKey, ProductCommandMeta,
-    ProductRevision, ProductTask, ProductTaskStatus,
+    Actor, AssetContent, AssetUsage, DesignPrinciple, Diagram, DiagramEdge, DiagramNode,
+    IdempotencyKey, ProductCommandMeta, ProductRevision, ProductTask, ProductTaskStatus,
+    ProjectAsset,
 };
 use lilia_harness::LiliaPermissionMode;
 use lilia_product::{
@@ -54,16 +55,7 @@ impl Card {
                 scope: scope.into(),
                 ..DesignPrinciple::default()
             });
-            let command = ProductCommand::CreateAsset(NewAsset {
-                project_id: task.project_id.clone(),
-                content,
-                usage: AssetUsage::Always,
-            });
-            let mut meta =
-                ProductCommandMeta::create("asset", IdempotencyKey::new("asset").unwrap()).unwrap();
-            meta.actor = Some(Actor::User);
-            let outcome = service.execute(&meta, &command).unwrap();
-            let asset = outcome.asset().unwrap();
+            let asset = add_asset(service, task, content, AssetUsage::Always);
             let input = json!({
                 "principle_id": asset.id, "revision": asset.revision, "scope": new_scope
             });
@@ -112,6 +104,58 @@ impl Card {
                 "text": "写入入口已经合并，还差移除旧的调用。\n没有受阻的任务。",
             });
             vec![("task.save_milestone_note", input)]
+        })
+    }
+
+    /// The agent wants to change some parts of a diagram, take some away and add some.
+    fn diagram() -> Self {
+        Self::prepared(|service, task| {
+            let node = |id: &str, name: &str, note: &str| DiagramNode {
+                id: id.into(),
+                name: name.into(),
+                note: note.into(),
+                path: String::new(),
+            };
+            let edge = |from: &str, to: &str, note: &str| DiagramEdge {
+                from: from.into(),
+                to: to.into(),
+                note: note.into(),
+            };
+            let content = AssetContent::Diagram(Diagram {
+                title: "写入流程".into(),
+                nodes: vec![
+                    node("in", "写入入口", "检查版本"),
+                    node("ui", "界面", ""),
+                    node("old", "旧的直接写入", ""),
+                    node("db", "数据库", ""),
+                ],
+                edges: vec![
+                    edge("ui", "in", "修改任务"),
+                    edge("ui", "old", ""),
+                    edge("old", "db", ""),
+                    edge("in", "db", ""),
+                ],
+                ..Diagram::default()
+            });
+            let asset = add_asset(service, task, content, AssetUsage::Disabled);
+            let input = json!({
+                "diagram_id": asset.id, "revision": asset.revision,
+                "nodes": [
+                    { "id": "in", "name": "写入入口", "note": "检查版本和权限" },
+                    { "id": "ui", "name": "界面" },
+                    { "id": "ai", "name": "代理", "note": "修改前需要批准" },
+                    { "id": "auto", "name": "自动化", "path": "crates/lilia-harness" },
+                    { "id": "db", "name": "数据库" }
+                ],
+                "edges": [
+                    { "from": "ui", "to": "in", "note": "修改任务" },
+                    { "from": "ai", "to": "in" },
+                    { "from": "auto", "to": "in" },
+                    { "from": "in", "to": "db" }
+                ],
+                "note": "所有修改都经过同一个入口。"
+            });
+            vec![("diagram.update", input)]
         })
     }
 
@@ -254,6 +298,24 @@ impl Card {
         let checked = checked.filter(|c| c.checked_at.is_some()).count();
         (task.status, checked)
     }
+}
+
+fn add_asset(
+    service: &ProductService,
+    task: &ProductTask,
+    content: AssetContent,
+    usage: AssetUsage,
+) -> ProjectAsset {
+    let command = ProductCommand::CreateAsset(NewAsset {
+        project_id: task.project_id.clone(),
+        content,
+        usage,
+    });
+    let mut meta =
+        ProductCommandMeta::create("asset", IdempotencyKey::new("asset").unwrap()).unwrap();
+    meta.actor = Some(Actor::User);
+    let outcome = service.execute(&meta, &command).unwrap();
+    outcome.asset().unwrap().clone()
 }
 
 fn finish_input(task: &ProductTask) -> Value {
@@ -481,6 +543,7 @@ fn the_card_fits_wide_and_narrow_windows_in_both_themes() {
         ("principle", principle),
         ("tasks", Card::several_tasks()),
         ("note", Card::milestone_note()),
+        ("diagram", Card::diagram()),
     ];
     for (name, mut card) in cards {
         assert!(card.row().unwrap().task.is_some());
@@ -527,7 +590,7 @@ fn a_conversation_shows_its_principles_and_the_user_decides_about_a_change() {
         .product_service()
         .assets_in_project(&project)
         .unwrap();
-    let AssetContent::DesignPrinciple(now) = &assets[0].current.content;
+    let now = assets[0].current.content.as_principle().unwrap();
     assert_eq!(
         (assets[0].current.number, now.scope.as_str()),
         (2, "访问网络")

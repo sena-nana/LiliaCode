@@ -5,7 +5,7 @@ mod support;
 use std::sync::Arc;
 
 use lilia_contracts::{
-    Actor, AssetContent, AssetUsage, ConversationId, DesignPrinciple, ExpectedRevision,
+    Actor, AssetContent, AssetKind, AssetUsage, ConversationId, DesignPrinciple, ExpectedRevision,
     IdempotencyKey, ProductCommandMeta, ProductTask, ProductTaskStatus, ProjectAsset,
     TimelineDisplayPayload,
 };
@@ -1000,7 +1000,10 @@ fn a_waiting_card_and_the_model_hear_that_the_principle_is_gone() {
         if restart {
             fixture.restart();
         }
-        assert_eq!(fixture.shown().outdated, Some(Outdated::PrincipleDeleted));
+        assert_eq!(
+            fixture.shown().outdated,
+            Some(Outdated::AssetDeleted(AssetKind::Principle))
+        );
         let card = fixture.pending().remove(0);
         let seen = Some(card.digest());
         fixture.submit(&card, PermissionDecisionKind::Rejected, seen);
@@ -1267,4 +1270,57 @@ fn the_steps_of_an_automation_get_the_principles_as_well() {
         .unwrap();
     runtime.run_automation_now("nightly").unwrap();
     assert_eq!(fixture.last_given("都走命令"), 1);
+}
+
+#[test]
+fn a_diagram_keeps_the_commit_its_agent_worked_at() {
+    let fixture = Fixture::new(LiliaPermissionMode::Bypass, |_| vec![text("unused")]);
+    let runtime = &fixture.runtime;
+    let draw = |title: &str| {
+        let input = json!({
+            "title": title,
+            "nodes": [{ "id": "a", "name": "入口" }],
+            "edges": []
+        });
+        let mut replies = vec![tool_call("draw", "diagram.create", input), text("done")];
+        fixture.adapter.set_script(move |_| match replies.len() {
+            1 => replies[0].clone(),
+            _ => replies.remove(0),
+        });
+        assert_eq!(fixture.prompt().status, AgentRunStatus::Completed);
+        let assets = runtime
+            .product_service()
+            .assets_in_project(&fixture.task.project_id)
+            .unwrap();
+        let drawn = assets.iter().find(|asset| asset.title() == title).unwrap();
+        drawn.current.content.as_diagram().unwrap().commit.clone()
+    };
+    assert_eq!(draw("没有仓库"), None);
+
+    let git = |args: &[&str]| {
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let output = std::process::Command::new("git")
+            .args(identity)
+            .args(args)
+            .current_dir(fixture.workspace.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    assert_eq!(draw("还没有提交"), None);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    assert_eq!(draw("有提交"), Some(git(&["rev-parse", "HEAD"])));
+    for tool in ["diagram.create", "diagram.update"] {
+        let conversation = &fixture.conversation;
+        runtime
+            .allow_tool_for_session(conversation, tool)
+            .unwrap_err();
+    }
+    fixture.adapter.set_script(|_| text("done"));
+    let other = runtime.create_conversation(None, "other").unwrap();
+    assert_eq!(other.project_id, fixture.task.project_id);
+    runtime.run_conversation_prompt(&other.id, "go").unwrap();
+    assert_eq!(fixture.last_given("入口"), 0, "nothing is given by itself");
 }

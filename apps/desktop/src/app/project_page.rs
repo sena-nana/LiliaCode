@@ -1,9 +1,9 @@
 //! The tasks, milestones and design principles of the projects: loading, live updates and the user's changes.
 
+mod assets;
 mod automations;
 mod milestones;
 mod overview;
-mod principles;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,8 +24,8 @@ use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
+use self::assets::show_loaded_assets;
 use self::milestones::{settle_milestones, show_loaded_milestones};
-use self::principles::show_loaded_principles;
 use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use super::workbench::apply_project_defaults;
 use super::{DesktopError, LiliaDesktopApp};
@@ -34,11 +34,11 @@ use crate::messages::{
     TaskChangeResult, TasksLoaded,
 };
 use crate::store::{
-    Answer, ComposerStoreStoreFields, ConversationStoreStoreFields, MilestoneField, NewTaskDraft,
-    NewTaskDraftStoreFields, PrinciplesStoreStoreFields, ProjectPageStoreStoreFields,
+    Answer, AssetsStoreStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
+    MilestoneField, NewTaskDraft, NewTaskDraftStoreFields, ProjectPageStoreStoreFields,
     ProjectPageView, ShellStoreStoreFields, TaskAgents, TaskField, WorkbenchStore,
     WorkbenchStoreStoreFields, WorkbenchTab, archive_message, delete_message, edit_draft,
-    show_principle, show_project_view, show_run, task_untracked,
+    show_asset, show_project_view, show_run, task_untracked,
 };
 
 const GONE: &str = "任务已不存在";
@@ -266,7 +266,7 @@ impl OwnLog {
                             milestones::joining_refusal(error, before.archived)
                         }
                         (CommandError::Product(error), TaskChange::SetPrinciples(_)) => {
-                            principles::choosing_refusal(error, before.archived)
+                            assets::choosing_refusal(error, before.archived)
                         }
                         (CommandError::Product(error), _) => refusal(error, before.archived),
                         _ => SAVE_FAILED.into(),
@@ -355,9 +355,9 @@ fn load(service: &ProductService, harness: &LiliaHarnessRuntime) -> ProductResul
             }
         }
         match service.assets_in_project(&project.id) {
-            Ok(principles) => loaded.principles.extend(principles),
+            Ok(principles) => loaded.assets.extend(principles),
             Err(_) => {
-                loaded.failed_principles.insert(id.clone());
+                loaded.failed_assets.insert(id.clone());
             }
         }
         if let Ok(unreadable) = service.unreadable_tasks_in_project(&project.id)
@@ -521,12 +521,13 @@ impl LiliaDesktopApp {
             ProjectPageMsg::Loaded(loaded) => {
                 self.show_loaded_tasks(window_id, cx, store, *loaded)?;
                 self.follow_history(window_id, cx, context, store)?;
+                self.look_for_newer_code(window_id, cx, context, store)?;
                 self.refresh_overview(window_id, cx, context, store)?;
                 self.refresh_outputs(window_id, cx, context)?;
             }
             ProjectPageMsg::LoadFailed => {
                 let project = page.project_id().get_untracked();
-                page.principles().failed_projects().update(|failed| {
+                page.assets().failed_projects().update(|failed| {
                     failed.insert(project.clone());
                 });
                 page.failed_projects().update(|failed| {
@@ -603,8 +604,8 @@ impl LiliaDesktopApp {
                     self.change_task(window_id, cx, context, seen, edit, None)?;
                 }
             }
-            ProjectPageMsg::Principle(message) => {
-                self.handle_principle_message(window_id, cx, context, store, message)?
+            ProjectPageMsg::Asset(message) => {
+                self.handle_asset_message(window_id, cx, context, store, message)?
             }
             ProjectPageMsg::Milestone(message) => {
                 self.handle_milestone_message(window_id, cx, context, store, message)?
@@ -882,7 +883,7 @@ impl LiliaDesktopApp {
             clear_filters(store);
             page.selected_milestone().set(String::new());
             show_run(store, String::new());
-            show_principle(store, String::new());
+            show_asset(store, String::new());
             page.new_task().tags().set(Vec::new());
         }
         if another || selected.is_some() {
@@ -945,7 +946,7 @@ impl LiliaDesktopApp {
             .filter(|task| loaded.failed_projects.contains(task.project_id.as_str()));
         loaded.tasks.extend(kept);
         show_loaded_milestones(store, &mut loaded);
-        show_loaded_principles(store, &mut loaded);
+        show_loaded_assets(store, &mut loaded);
         let ids: Vec<String> = page
             .drafts()
             .with(|drafts| drafts.keys().cloned().collect());

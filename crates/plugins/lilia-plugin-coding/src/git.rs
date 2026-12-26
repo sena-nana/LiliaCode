@@ -1484,6 +1484,24 @@ pub fn git_publish_branch(
     Ok(())
 }
 
+/// The commit that is checked out, or `None` without a repository or before its first commit.
+pub fn git_head_commit(sandbox: &WorkspaceSandbox) -> Option<String> {
+    resolve_commit(sandbox, "HEAD").ok().flatten()
+}
+
+/// Whether the current branch has commits that `commit` does not have. `None` if nobody can tell,
+/// for example because the repository does not have `commit`.
+pub fn git_moved_on_since(sandbox: &WorkspaceSandbox, commit: &str) -> Option<bool> {
+    if commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let range = format!("{commit}..HEAD");
+    let args = ["rev-list", "--max-count=1", &range, "--"];
+    let output = run_git_bounded(sandbox, &args, 1024).ok()?;
+    let is_known = output.status.success();
+    is_known.then(|| !output.stdout.trim_ascii().is_empty())
+}
+
 /// The commit a local branch points to, or `None` without such a branch.
 pub fn git_branch_commit(
     sandbox: &WorkspaceSandbox,

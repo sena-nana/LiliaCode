@@ -11,9 +11,10 @@ use serde::Serialize;
 
 use crate::service::{Applied, AppliedEvent, Context};
 use crate::task::{invalid, not_found, refused};
-use crate::{AssetChange, AssetPatch, CommandError, CommandValue, NewAsset, visible_line};
+use crate::{AssetChange, AssetPatch, CommandError, CommandValue, NewAsset, diagram, visible_line};
 
-pub const PRINCIPLE_TITLE_MAX_CHARS: usize = 200;
+/// Of every kind of asset.
+pub const ASSET_TITLE_MAX_CHARS: usize = 200;
 /// Of all fields but the title together.
 pub const PRINCIPLE_MAX_CHARS: usize = 6_000;
 pub(crate) const PRINCIPLES_CHANGED: &str = "principles_changed";
@@ -34,6 +35,11 @@ pub enum AssetField {
     Scope,
     Examples,
     Counterexamples,
+    /// One node or edge of a diagram. Without text before it is new, without text after it is gone.
+    Node,
+    Edge,
+    /// What is said about a diagram as a whole.
+    Note,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,10 +49,20 @@ pub struct AssetFieldChange {
     pub after: String,
 }
 
-/// The fields in which two contents differ, in the order in which they are read.
+/// How two contents of the same kind differ, in the order in which they are read.
 pub fn asset_changes(before: &AssetContent, after: &AssetContent) -> Vec<AssetFieldChange> {
-    let (AssetContent::DesignPrinciple(before), AssetContent::DesignPrinciple(after)) =
-        (before, after);
+    match (before, after) {
+        (AssetContent::DesignPrinciple(before), AssetContent::DesignPrinciple(after)) => {
+            principle_changes(before, after)
+        }
+        (AssetContent::Diagram(before), AssetContent::Diagram(after)) => {
+            diagram::changes(before, after)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn principle_changes(before: &DesignPrinciple, after: &DesignPrinciple) -> Vec<AssetFieldChange> {
     [
         (AssetField::Title, &before.title, &after.title),
         (AssetField::Text, &before.text, &after.text),
@@ -94,6 +110,7 @@ pub(crate) fn create(
     if project.archive == ProjectArchiveState::Archived {
         return Err(refused("an archived project takes no new assets"));
     }
+    check_usage(&new.content, new.usage)?;
     let asset = ProjectAsset {
         id: ProjectAssetId::new(format!("asset-{}", uuid::Uuid::new_v4()))?,
         project_id: new.project_id.clone(),
@@ -143,10 +160,15 @@ pub(crate) fn change(
     let mut moved = false;
     let action = match change {
         AssetChange::Edit(AssetPatch { content, usage }) => {
+            asset.usage = usage.unwrap_or(asset.usage);
             if let Some(content) = content {
+                let kind = std::mem::discriminant::<AssetContent>;
+                if kind(content) != kind(&stored.current.content) {
+                    return Err(invalid("content", "an asset keeps its kind"));
+                }
                 write(context, &mut asset, checked(content)?, None);
             }
-            asset.usage = usage.unwrap_or(asset.usage);
+            check_usage(&asset.current.content, asset.usage)?;
             if asset.current == stored.current {
                 "usage_changed"
             } else {
@@ -192,8 +214,11 @@ pub(crate) fn validate_choice(
             let asset = tx
                 .asset(id)?
                 .ok_or_else(|| not_found("project_asset", id.as_str()))?;
-            match asset.current.content {
-                AssetContent::DesignPrinciple(_) => {}
+            if asset.current.content.as_principle().is_none() {
+                return Err(invalid(
+                    "principle_ids",
+                    "only design principles apply to a task",
+                ));
             }
             if &asset.project_id != project {
                 return Err(invalid(
@@ -217,7 +242,7 @@ fn write(
     content: AssetContent,
     restored_from: Option<u32>,
 ) {
-    if content != asset.current.content {
+    if !content.says_the_same(&asset.current.content) {
         asset.current = version(context, asset.current.number + 1, content, restored_from);
     }
 }
@@ -239,24 +264,33 @@ fn version(
 
 /// `content` as it is stored, if it keeps to the limits.
 fn checked(content: &AssetContent) -> Result<AssetContent, CommandError> {
-    let AssetContent::DesignPrinciple(principle) = content;
+    match content {
+        AssetContent::DesignPrinciple(principle) => {
+            checked_principle(principle).map(AssetContent::DesignPrinciple)
+        }
+        AssetContent::Diagram(diagram) => diagram::checked(diagram).map(AssetContent::Diagram),
+    }
+}
+
+fn check_usage(content: &AssetContent, usage: AssetUsage) -> Result<(), CommandError> {
+    if content.as_diagram().is_some() && usage != AssetUsage::Disabled {
+        return Err(invalid(
+            "usage",
+            "a diagram is never given to the agent by itself",
+        ));
+    }
+    Ok(())
+}
+
+fn checked_principle(principle: &DesignPrinciple) -> Result<DesignPrinciple, CommandError> {
     let trimmed = |text: &str| text.trim().to_owned();
     let principle = DesignPrinciple {
-        title: visible_line(&principle.title),
+        title: checked_title(&principle.title)?,
         text: trimmed(&principle.text),
         scope: trimmed(&principle.scope),
         examples: trimmed(&principle.examples),
         counterexamples: trimmed(&principle.counterexamples),
     };
-    if principle.title.is_empty() {
-        return Err(invalid("title", "a design principle needs a title"));
-    }
-    if principle.title.chars().count() > PRINCIPLE_TITLE_MAX_CHARS {
-        return Err(invalid(
-            "title",
-            &format!("a title has at most {PRINCIPLE_TITLE_MAX_CHARS} characters"),
-        ));
-    }
     if principle.text.is_empty() {
         return Err(invalid("text", "a design principle must say something"));
     }
@@ -266,7 +300,19 @@ fn checked(content: &AssetContent) -> Result<AssetContent, CommandError> {
             &format!("a design principle has at most {PRINCIPLE_MAX_CHARS} characters"),
         ));
     }
-    Ok(AssetContent::DesignPrinciple(principle))
+    Ok(principle)
+}
+
+pub(crate) fn checked_title(title: &str) -> Result<String, CommandError> {
+    let title = visible_line(title);
+    match title.chars().count() {
+        0 => Err(invalid("title", "a title is needed")),
+        1..=ASSET_TITLE_MAX_CHARS => Ok(title),
+        _ => Err(invalid(
+            "title",
+            &format!("a title has at most {ASSET_TITLE_MAX_CHARS} characters"),
+        )),
+    }
 }
 
 /// As with tasks, the others keep their revisions. Returns whether the asset moved.

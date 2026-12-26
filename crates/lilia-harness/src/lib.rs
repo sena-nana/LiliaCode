@@ -145,7 +145,8 @@ pub use lilia_plugin_coding::{
     LspCompletionItem, LspDiagnostic, LspFileDiagnostics, LspHoverResult, LspLocation, LspManager,
     LspPosition, LspRange, LspServerConfig, MergePreflight, PullRequest, PullRequestOutcome,
     PullRequestSupport, ShownHunk, SymbolEntry, SymbolKind, WorktreeInfo, WorktreeUnfinished,
-    extract_file_outline, file_uri_to_path, git_show_commit,
+    extract_file_outline, file_uri_to_path, git_head_commit, git_moved_on_since,
+    git_show_commit,
 };
 pub use lilia_plugin_creator::{
     CreatorPluginRuntime, LoadedPluginSnapshot, PluginDeleteReceipt, PluginReloadReceipt,

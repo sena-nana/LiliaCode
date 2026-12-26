@@ -280,7 +280,7 @@ fn run(tx: &ProductTx<'_>, meta: &ProductCommandMeta, command: &ProductCommand) 
         actor,
         now: unix_ms(),
     };
-    let request = serde_json::to_value((actor, command)).map_err(unusable)?;
+    let request = serde_json::to_value((actor, command.without_commit())).map_err(unusable)?;
     if let Some(stored) = tx.command_result(&meta.idempotency_key)? {
         let stored: StoredResult = serde_json::from_str(&stored).map_err(unusable)?;
         if stored.request != request {

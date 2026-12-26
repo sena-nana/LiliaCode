@@ -1,8 +1,8 @@
-//! The versions of a design principle, and what changed since the chosen one.
+//! The versions of a design principle or diagram, and what changed since the chosen one.
 
 use std::sync::Arc;
 
-use lilia_contracts::{AssetVersion, LocalDate};
+use lilia_contracts::{AssetKind, AssetVersion, LocalDate};
 use lilia_product::{AssetFieldChange, asset_changes};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
@@ -16,16 +16,16 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::RadiusTier;
 
+use super::asset_detail::{Shown, build_top, focus_on_mount, name, written};
 use super::date_field::{day_label, moment_label};
 use super::parts::{
     bring_into_view, column, detail_frame, footer, hint, row, section_heading, with_footer,
 };
-use super::principle_detail::{Shown, build_top, focus_on_mount, name, written};
 use super::send;
-use crate::messages::PrincipleMsg;
+use crate::messages::AssetMsg;
 use crate::store::{
-    PrincipleHistory, PrinciplesStoreStoreFields, ProjectPageStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, asset_field_name, local_date, today,
+    AssetHistory, AssetsStoreStoreFields, ProjectPageStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, asset_field_name, local_date, this_asset, today,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -36,18 +36,19 @@ const BOX_TINT: f32 = 0.14;
 #[derive(Clone, Copy)]
 struct History {
     store: Store<WorkbenchStore>,
+    kind: AssetKind,
     /// The version that holds now.
     current: Computed<Option<AssetVersion>>,
 }
 
 impl History {
-    fn read<T: Default>(self, read: impl FnOnce(&PrincipleHistory) -> T) -> T {
-        let history = self.store.project_page().principles().history();
+    fn read<T: Default>(self, read: impl FnOnce(&AssetHistory) -> T) -> T {
+        let history = self.store.project_page().assets().history();
         history.with(|history| history.as_ref().map(read).unwrap_or_default())
     }
 
-    fn update(self, change: impl FnOnce(&mut PrincipleHistory)) {
-        let history = self.store.project_page().principles().history();
+    fn update(self, change: impl FnOnce(&mut AssetHistory)) {
+        let history = self.store.project_page().assets().history();
         history.update(|history| {
             if let Some(history) = history {
                 change(history);
@@ -69,7 +70,12 @@ pub(super) fn build_history(shown: &Shown) -> impl IntoView + use<> {
     let store = shown.store;
     let asset = shown.asset;
     let current = computed(move || asset.with(|asset| Some(asset.as_ref()?.current.clone())));
-    let history = History { store, current };
+    let kind = shown.kind;
+    let history = History {
+        store,
+        kind,
+        current,
+    };
     let title = move || {
         let title = asset.with(|asset| asset.as_ref().map(|asset| asset.title().to_owned()));
         title.unwrap_or_default()
@@ -122,8 +128,8 @@ fn build_versions(history: History) -> impl IntoView {
                 bind_target(
                     button("再试一次")
                         .kind(ButtonKind::Subtle)
-                        .on_cx(|_, _: &Activate, cx| send(cx, PrincipleMsg::ReadVersions)),
-                    target_ids::PRINCIPLE_HISTORY_RETRY,
+                        .on_cx(|_, _: &Activate, cx| send(cx, AssetMsg::ReadVersions)),
+                    target_ids::ASSET_HISTORY_RETRY,
                 ),
             ))
             .into_any(),
@@ -132,8 +138,8 @@ fn build_versions(history: History) -> impl IntoView {
                 button("更早的版本")
                     .kind(ButtonKind::Ghost)
                     .disabled(move || history.read(|history| history.reading))
-                    .on_cx(|_, _: &Activate, cx| send(cx, PrincipleMsg::ReadVersions)),
-                target_ids::PRINCIPLE_HISTORY_OLDER,
+                    .on_cx(|_, _: &Activate, cx| send(cx, AssetMsg::ReadVersions)),
+                target_ids::ASSET_HISTORY_OLDER,
             ))
             .into_any(),
     });
@@ -238,7 +244,7 @@ fn build_version(
                     }
                 });
             }),
-        target_ids::principle_version_target_id(number),
+        target_ids::asset_version_target_id(number),
     )
     .node_ref(node)
 }
@@ -264,11 +270,11 @@ fn build_changes(history: History) -> impl IntoView {
             .then(|| widget(Text::new("没有不同").color(SemanticColorRole::Muted)));
         let moved_on = when(
             move || history.read(|history| history.moved_on.is_some()),
-            || {
+            move || {
                 callout(
                     tabler::ALERT_TRIANGLE,
                     StatusTone::Warning,
-                    "这条原则刚有新的修改，请再看一次",
+                    format!("{}刚有新的修改，请再看一次", this_asset(history.kind)),
                 )
             },
         );
@@ -366,17 +372,17 @@ fn build_footer(history: History, id: Arc<str>) -> impl IntoView {
         bind_target(
             button("返回")
                 .kind(ButtonKind::Ghost)
-                .on_cx(|_, _: &Activate, cx| send(cx, PrincipleMsg::CloseHistory)),
-            target_ids::PRINCIPLE_HISTORY_BACK,
+                .on_cx(|_, _: &Activate, cx| send(cx, AssetMsg::CloseHistory)),
+            target_ids::ASSET_HISTORY_BACK,
         ),
         bind_target(
             button(restore)
                 .kind(ButtonKind::Primary)
                 .disabled(move || !can_restore.get() || history.read(|history| history.restoring))
                 .on_cx(move |_, _: &Activate, cx| {
-                    send(cx, PrincipleMsg::Restore(id.to_string()));
+                    send(cx, AssetMsg::Restore(id.to_string()));
                 }),
-            target_ids::PRINCIPLE_RESTORE,
+            target_ids::ASSET_RESTORE,
         ),
     ))
 }

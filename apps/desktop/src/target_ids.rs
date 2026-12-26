@@ -176,24 +176,44 @@ pub const MILESTONE_NOTE_BASIS: &str = "lilia.milestones.detail.note.basis";
 pub const MILESTONE_NOTE_SOURCE: &str = "lilia.milestones.detail.note.source";
 pub const MILESTONE_MENU: &str = "lilia.milestones.detail.menu";
 pub const MILESTONE_DELETE: &str = "lilia.milestones.detail.delete";
-pub const PRINCIPLES_TAB: &str = "lilia.tasks.tab.principles";
-pub const PRINCIPLES_NEW: &str = "lilia.principles.new";
-pub const PRINCIPLES_RETRY: &str = "lilia.principles.retry";
-pub const PRINCIPLE_TITLE: &str = "lilia.principles.detail.title";
+pub const DESIGN_TAB: &str = "lilia.tasks.tab.design";
+pub const DESIGN_NEW: &str = "lilia.assets.new";
+pub const PRINCIPLES_NEW: &str = "lilia.assets.new.principle";
+pub const DIAGRAMS_NEW: &str = "lilia.assets.new.diagram";
+pub const DIAGRAMS_LET_AGENT: &str = "lilia.assets.new.agent";
+pub const DIAGRAMS_EMPTY_NEW: &str = "lilia.assets.empty.new";
+pub const DIAGRAMS_EMPTY_LET_AGENT: &str = "lilia.assets.empty.agent";
+pub const ASSETS_RETRY: &str = "lilia.assets.retry";
+pub const ASSET_TITLE: &str = "lilia.assets.detail.title";
 pub const PRINCIPLE_TEXT: &str = "lilia.principles.detail.text";
 pub const PRINCIPLE_SCOPE: &str = "lilia.principles.detail.scope";
 pub const PRINCIPLE_EXAMPLES: &str = "lilia.principles.detail.examples";
 pub const PRINCIPLE_COUNTEREXAMPLES: &str = "lilia.principles.detail.counterexamples";
 pub const PRINCIPLE_USAGE: &str = "lilia.principles.detail.usage";
-pub const PRINCIPLE_MENU: &str = "lilia.principles.detail.menu";
-pub const PRINCIPLE_DELETE: &str = "lilia.principles.detail.delete";
-pub const PRINCIPLE_CANCEL: &str = "lilia.principles.detail.cancel";
-pub const PRINCIPLE_SAVE: &str = "lilia.principles.detail.save";
-pub const PRINCIPLE_HISTORY: &str = "lilia.principles.detail.history";
-pub const PRINCIPLE_HISTORY_BACK: &str = "lilia.principles.history.back";
-pub const PRINCIPLE_HISTORY_OLDER: &str = "lilia.principles.history.older";
-pub const PRINCIPLE_HISTORY_RETRY: &str = "lilia.principles.history.retry";
-pub const PRINCIPLE_RESTORE: &str = "lilia.principles.history.restore";
+pub const ASSET_MENU: &str = "lilia.assets.detail.menu";
+pub const ASSET_DELETE: &str = "lilia.assets.detail.delete";
+pub const ASSET_CANCEL: &str = "lilia.assets.detail.cancel";
+pub const ASSET_SAVE: &str = "lilia.assets.detail.save";
+pub const ASSET_HISTORY: &str = "lilia.assets.detail.history";
+pub const ASSET_HISTORY_BACK: &str = "lilia.assets.history.back";
+pub const ASSET_HISTORY_OLDER: &str = "lilia.assets.history.older";
+pub const ASSET_HISTORY_RETRY: &str = "lilia.assets.history.retry";
+pub const ASSET_RESTORE: &str = "lilia.assets.history.restore";
+pub const DIAGRAM_ENLARGE: &str = "lilia.diagrams.detail.enlarge";
+pub const DIAGRAM_LOST_SEEN: &str = "lilia.diagrams.lost.seen";
+pub const DIAGRAM_NOTE: &str = "lilia.diagrams.detail.note";
+pub const DIAGRAM_ADD_NODE: &str = "lilia.diagrams.detail.add-node";
+pub const DIAGRAM_ADD_EDGE: &str = "lilia.diagrams.detail.add-edge";
+pub const DIAGRAM_NODE_NAME: &str = "lilia.diagrams.node.name";
+pub const DIAGRAM_NODE_NOTE: &str = "lilia.diagrams.node.note";
+pub const DIAGRAM_NODE_PATH: &str = "lilia.diagrams.node.path";
+pub const DIAGRAM_EDGE_FROM: &str = "lilia.diagrams.edge.from";
+pub const DIAGRAM_EDGE_TO: &str = "lilia.diagrams.edge.to";
+pub const DIAGRAM_EDGE_NOTE: &str = "lilia.diagrams.edge.note";
+pub const DIAGRAM_NODE_SEARCH: &str = "lilia.diagrams.edge.search";
+pub const DIAGRAM_PART_DONE: &str = "lilia.diagrams.part.done";
+pub const DIAGRAM_LET_AGENT: &str = "lilia.diagrams.detail.agent";
+pub const DIAGRAM_DIALOG: &str = "lilia.diagrams.enlarged";
 pub const TASK_PRINCIPLES: &str = "lilia.tasks.detail.principles";
 pub const NEW_MILESTONE_DIALOG: &str = "lilia.milestones.new-dialog";
 pub const NEW_MILESTONE_TITLE: &str = "lilia.milestones.new-dialog.title";
@@ -1575,16 +1595,40 @@ pub fn files_tab_close_target_id(path: &str) -> String {
     format!("{FILES_TAB_CLOSE_PREFIX}{path}")
 }
 
-pub fn principle_row_target_id(key: &str) -> String {
-    format!("lilia.principles.row.{key}")
+pub fn asset_row_target_id(key: &str) -> String {
+    format!("lilia.assets.row.{key}")
+}
+
+pub fn diagram_part_menu_target_id(part: &crate::store::DiagramPart) -> String {
+    diagram_part_target_id("menu", part)
+}
+
+pub fn diagram_part_edit_target_id(part: &crate::store::DiagramPart) -> String {
+    diagram_part_target_id("edit", part)
+}
+
+pub fn diagram_part_remove_target_id(part: &crate::store::DiagramPart) -> String {
+    diagram_part_target_id("remove", part)
+}
+
+fn diagram_part_target_id(action: &str, part: &crate::store::DiagramPart) -> String {
+    use crate::store::DiagramPart;
+    match part {
+        DiagramPart::Node(id) => format!("lilia.diagrams.node.{action}.{id}"),
+        DiagramPart::Edge { from, to } => format!("lilia.diagrams.edge.{action}.{from}>{to}"),
+    }
+}
+
+pub fn diagram_edge_choice_target_id(node: &str) -> String {
+    format!("lilia.diagrams.edge.choice.{node}")
 }
 
 pub fn principle_usage_choice_target_id(usage: &str) -> String {
     format!("lilia.principles.detail.usage.{usage}")
 }
 
-pub fn principle_version_target_id(number: u32) -> String {
-    format!("lilia.principles.history.version.{number}")
+pub fn asset_version_target_id(number: u32) -> String {
+    format!("lilia.assets.history.version.{number}")
 }
 
 pub fn task_principle_choice_target_id(id: &str) -> String {
@@ -1599,13 +1643,21 @@ pub fn takes_single_presses(id: &str) -> bool {
         AUTOMATION_SAVE
             | CONFIRM_DIALOG_CANCEL
             | CONFIRM_DIALOG_CONFIRM
-            | PRINCIPLES_NEW
-            | PRINCIPLE_CANCEL
-            | PRINCIPLE_HISTORY
-            | PRINCIPLE_HISTORY_BACK
-            | PRINCIPLE_RESTORE
+            | DESIGN_NEW
+            | DIAGRAMS_EMPTY_NEW
+            | DIAGRAM_EDGE_FROM
+            | DIAGRAM_EDGE_TO
+            | DIAGRAM_PART_DONE
+            | ASSET_CANCEL
+            | ASSET_HISTORY
+            | ASSET_HISTORY_BACK
+            | ASSET_RESTORE
             | TASK_PRINCIPLES
-    ) || id.starts_with(&principle_row_target_id(""))
+    ) || id.starts_with(&asset_row_target_id(""))
+        || ["menu", "edit", "remove"].iter().any(|action| {
+            let prefixes = ["node", "edge"].map(|part| format!("lilia.diagrams.{part}.{action}."));
+            prefixes.iter().any(|prefix| id.starts_with(prefix))
+        })
         || id.starts_with(&task_principle_choice_target_id(""))
 }
 

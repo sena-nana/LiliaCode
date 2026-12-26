@@ -39,7 +39,10 @@ pub use agent_debug::{
     AgentDebugTargetKind, AgentDebugTheme, AgentDebugUiSnapshot,
 };
 pub use artifact::{ArtifactMaterializationStatus, ArtifactRetention, ProductArtifact};
-pub use asset::{AssetContent, AssetUsage, AssetVersion, DesignPrinciple, ProjectAsset};
+pub use asset::{
+    AssetContent, AssetKind, AssetUsage, AssetVersion, DesignPrinciple, Diagram, DiagramEdge,
+    DiagramNode, ProjectAsset,
+};
 pub use assistant::{
     AutoTurnDecisionTierPolicy, ModelSelectionContextThresholds, auto_context_thresholds_for_scale,
     auto_model_for_provider_family_tier, auto_preset_for_context_scale,

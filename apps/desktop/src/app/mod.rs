@@ -50,10 +50,10 @@ use crate::messages::{
 };
 use crate::store::{
     BrowserStoreStoreFields, ComposerAttachmentRow, ComposerStoreStoreFields,
-    ConversationStoreStoreFields, LiveStreamStoreStoreFields, QueuedPromptItem,
+    ConversationStoreStoreFields, DiagramPart, LiveStreamStoreStoreFields, QueuedPromptItem,
     ShellStoreStoreFields, TerminalStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceLayoutPrefs, active_workspace_id,
-    agent_label, current_unix_ms, is_dock_pane_open_untracked,
+    agent_label, current_unix_ms, is_dock_pane_open_untracked, this_asset,
 };
 use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_tone_from_str};
 
@@ -1406,11 +1406,14 @@ impl LiliaDesktopApp {
                 let change = MilestoneChange::Delete;
                 self.run_milestone_change(window_id, cx, None, *seen, change, None)?;
             }
-            PendingConfirmAction::DeletePrinciple { seen, .. } => {
-                self.run_principle_change(window_id, cx, None, *seen, AssetChange::Delete)?;
+            PendingConfirmAction::DeleteAsset { seen, .. } => {
+                self.run_asset_change(window_id, cx, None, *seen, AssetChange::Delete)?;
             }
-            PendingConfirmAction::DropNewPrinciple(key) => {
-                self.drop_principle_draft(window_id, cx, &key)?;
+            PendingConfirmAction::DropNewAsset { key, .. } => {
+                self.drop_asset_draft(window_id, cx, &key)?;
+            }
+            PendingConfirmAction::RemoveNode { key, id, .. } => {
+                self.remove_diagram_part(window_id, cx, &key, &DiagramPart::Node(id))?;
             }
             PendingConfirmAction::ArchiveTask { task_id, .. } => {
                 self.change_task_by_id(window_id, cx, &task_id, TaskChange::SetArchived(true))?;
@@ -3052,15 +3055,20 @@ fn confirm_copy_for_action(
             message.clone(),
             String::from("删除里程碑"),
         ),
-        PendingConfirmAction::DeletePrinciple { message, .. } => (
-            String::from("删除这条原则？"),
+        PendingConfirmAction::DeleteAsset { seen, message } => (
+            format!("删除{}？", this_asset(seen.current.content.kind())),
             message.clone(),
             String::from("删除"),
         ),
-        PendingConfirmAction::DropNewPrinciple(_) => (
-            String::from("放弃这条原则？"),
+        PendingConfirmAction::DropNewAsset { kind, .. } => (
+            format!("放弃{}？", this_asset(*kind)),
             String::from("你写的内容还没保存，放弃后不能恢复。"),
             String::from("放弃"),
+        ),
+        PendingConfirmAction::RemoveNode { name, edges, .. } => (
+            format!("删除节点“{name}”？"),
+            format!("相关的 {edges} 条连线也会删除。"),
+            String::from("删除"),
         ),
         PendingConfirmAction::ArchiveTask { message, .. } => (
             String::from("归档任务"),

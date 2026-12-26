@@ -741,11 +741,12 @@ fn parse_persisted_permission_modes(raw: &str) -> PersistedPermissionModes {
 }
 
 /// Whether the approval of one call may cover later calls of the tool. A person decides each time
-/// whether a task is finished, what a design principle or the note of a milestone says and which
-/// tasks a plan becomes; a rule they write themselves still counts.
+/// whether a task is finished, what a design principle, a diagram or the note of a milestone says
+/// and which tasks a plan becomes; a rule they write themselves still counts.
 pub fn grant_can_last(tool_name: &str) -> bool {
     use lilia_plugin_project::{
-        CREATE_MANY, PRINCIPLE_CREATE, PRINCIPLE_UPDATE, SAVE_MILESTONE_NOTE, SET_PROGRESS,
+        CREATE_MANY, DIAGRAM_CREATE, DIAGRAM_UPDATE, PRINCIPLE_CREATE, PRINCIPLE_UPDATE,
+        SAVE_MILESTONE_NOTE, SET_PROGRESS,
     };
     ![
         CREATE_MANY,
@@ -753,6 +754,8 @@ pub fn grant_can_last(tool_name: &str) -> bool {
         SET_PROGRESS,
         PRINCIPLE_CREATE,
         PRINCIPLE_UPDATE,
+        DIAGRAM_CREATE,
+        DIAGRAM_UPDATE,
     ]
     .contains(&tool_name)
 }

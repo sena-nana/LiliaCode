@@ -1,19 +1,20 @@
 use lilia_contracts::{
-    AssetContent, AssetUsage, DesignPrinciple, ProjectArchiveState, ProjectAsset, ProjectAssetId,
+    AssetContent, AssetKind, AssetUsage, DesignPrinciple, ProjectArchiveState, ProjectAsset,
+    ProjectAssetId,
 };
 use lilia_product::{AssetChange, AssetPatch, NewAsset};
 use nana_ui::runtime::{SegmentedOption, SegmentedOptionChosen};
 use nana_ui_platform::WindowEvent;
 
 use super::*;
-use crate::messages::{PrincipleMsg, TasksLoaded};
-use crate::store::{PrincipleDraft, PrinciplesStoreStoreFields, new_principle_key, task_untracked};
+use crate::messages::{AssetMsg, TasksLoaded};
+use crate::store::{AssetDraft, AssetsStoreStoreFields, new_asset_key, task_untracked};
 use crate::tests::replace_answers::Conversation;
 use target_ids::{
-    PRINCIPLE_CANCEL, PRINCIPLE_DELETE, PRINCIPLE_EXAMPLES, PRINCIPLE_HISTORY,
-    PRINCIPLE_HISTORY_BACK, PRINCIPLE_HISTORY_OLDER, PRINCIPLE_MENU, PRINCIPLE_RESTORE,
-    PRINCIPLE_SAVE, PRINCIPLE_SCOPE, PRINCIPLE_TEXT, PRINCIPLE_TITLE, PRINCIPLE_USAGE,
-    PRINCIPLES_NEW, TASK_DROP_EDITS, TASK_KEEP_EDITS, TASK_PRINCIPLES, TASK_SAVE_EDITS,
+    ASSET_CANCEL, ASSET_DELETE, ASSET_HISTORY, ASSET_HISTORY_BACK, ASSET_HISTORY_OLDER, ASSET_MENU,
+    ASSET_RESTORE, ASSET_SAVE, ASSET_TITLE, PRINCIPLE_EXAMPLES, PRINCIPLE_SCOPE, PRINCIPLE_TEXT,
+    PRINCIPLE_USAGE, PRINCIPLES_NEW, TASK_DROP_EDITS, TASK_KEEP_EDITS, TASK_PRINCIPLES,
+    TASK_SAVE_EDITS,
 };
 
 pub(super) fn content(title: &str, text: &str, scope: &str) -> DesignPrinciple {
@@ -40,31 +41,35 @@ fn used(usage: AssetUsage) -> AssetChange {
 }
 
 fn text_of(asset: &ProjectAsset) -> &DesignPrinciple {
-    crate::store::principle(asset)
+    asset.current.content.as_principle().unwrap()
 }
 
-fn row(asset: &ProjectAsset) -> String {
-    target_ids::principle_row_target_id(asset.id.as_str())
+pub(super) fn row(asset: &ProjectAsset) -> String {
+    target_ids::asset_row_target_id(asset.id.as_str())
 }
 
-fn version(number: u32) -> String {
-    target_ids::principle_version_target_id(number)
+pub(super) fn version(number: u32) -> String {
+    target_ids::asset_version_target_id(number)
 }
 
 impl Page {
-    fn open_design() -> Self {
+    pub(super) fn open_design() -> Self {
         let mut page = Self::open();
         page.show_tab(ProjectPageView::Design);
         page
     }
 
-    fn run_on_asset(&self, actor: Actor, command: ProductCommand) -> Option<ProjectAsset> {
+    pub(super) fn run_on_asset(
+        &self,
+        actor: Actor,
+        command: ProductCommand,
+    ) -> Option<ProjectAsset> {
         let key = uuid::Uuid::new_v4().to_string();
         let mut meta =
             ProductCommandMeta::create(key.clone(), IdempotencyKey::new(key).unwrap()).unwrap();
         meta.actor = Some(actor);
         if let ProductCommand::ChangeAsset { id, .. } = &command {
-            meta.expected_revision = Some(self.principle(id).revision.into());
+            meta.expected_revision = Some(self.asset(id).revision.into());
         }
         let outcome = self.service().execute(&meta, &command).unwrap();
         outcome.asset().cloned()
@@ -87,7 +92,7 @@ impl Page {
     }
 
     /// A change of an agent the window has not heard of.
-    fn agent_writes(&self, asset: &ProjectAsset, change: AssetChange) {
+    pub(super) fn agent_writes(&self, asset: &ProjectAsset, change: AssetChange) {
         let session = AgentSessionRef::new("another").unwrap();
         let id = asset.id.clone();
         let command = ProductCommand::ChangeAsset { id, change };
@@ -95,21 +100,21 @@ impl Page {
     }
 
     /// The event log tells the window of a change of an agent.
-    fn hear_of(&mut self, asset: &ProjectAsset) {
+    pub(super) fn hear_of(&mut self, asset: &ProjectAsset) {
         let changed = vec![(asset.id.as_str().to_owned(), true)];
         self.desk.send(ProjectPageMsg::Changed(changed));
         self.handle_program_messages();
     }
 
-    fn principles(&self) -> Vec<ProjectAsset> {
+    pub(super) fn assets(&self) -> Vec<ProjectAsset> {
         self.service().assets_in_project(&self.project).unwrap()
     }
 
-    fn principle(&self, id: &ProjectAssetId) -> ProjectAsset {
+    pub(super) fn asset(&self, id: &ProjectAssetId) -> ProjectAsset {
         self.service().asset(id).unwrap()
     }
 
-    fn versions(&self, asset: &ProjectAsset) -> usize {
+    pub(super) fn versions(&self, asset: &ProjectAsset) -> usize {
         let versions = self.service().asset_versions(&asset.id, None, 100);
         versions.unwrap().items.len()
     }
@@ -129,17 +134,17 @@ impl Page {
         self.show_tab(ProjectPageView::Design);
     }
 
-    fn draft_of(&self, key: &str) -> Option<PrincipleDraft> {
-        let drafts = self.desk.store().project_page().principles().drafts();
+    pub(super) fn draft_of(&self, key: &str) -> Option<AssetDraft> {
+        let drafts = self.desk.store().project_page().assets().drafts();
         drafts.with(|drafts| drafts.get(key).cloned())
     }
 
-    fn selected_principle(&self) -> String {
-        let principles = self.desk.store().project_page().principles();
+    pub(super) fn selected_asset(&self) -> String {
+        let principles = self.desk.store().project_page().assets();
         principles.selected().get_untracked()
     }
 
-    fn press_enter_at(&mut self, target: &str) {
+    pub(super) fn press_enter_at(&mut self, target: &str) {
         self.desk.layout();
         let session = self.desk.app.window_session(WindowId::PRIMARY).unwrap();
         let world = self.desk.document.context().world();
@@ -150,12 +155,17 @@ impl Page {
         self.route("Enter", false);
     }
 
-    fn is_disabled(&self, target: &str) -> bool {
+    pub(super) fn is_disabled(&self, target: &str) -> bool {
         let session = self.desk.app.window_session(WindowId::PRIMARY).unwrap();
         let context = self.desk.document.context();
         let node = session.targets.mounted_node_id(context.world(), target);
         let button = Entity::<nana_ui::runtime::Button>::from_stable_id(node.unwrap());
         context.read(button, |button| button.disabled).unwrap()
+    }
+
+    pub(super) fn open_new(&mut self, kind: &str) {
+        self.click(target_ids::DESIGN_NEW);
+        self.click(kind);
     }
 
     /// The tabs and the button beside them stand side by side in view.
@@ -168,7 +178,7 @@ impl Page {
             let place = world.layout_box(node).unwrap();
             (place.x, place.x + place.width)
         };
-        let (tab, create) = (place(target_ids::PRINCIPLES_TAB), place(PRINCIPLES_NEW));
+        let (tab, create) = (place(target_ids::DESIGN_TAB), place(target_ids::DESIGN_NEW));
         let end = if self.is_shown(target_ids::TASK_DETAIL) {
             place(target_ids::TASK_DETAIL).0
         } else {
@@ -178,8 +188,8 @@ impl Page {
     }
 
     fn write_new(&mut self, title: &str, text: &str) {
-        self.click(PRINCIPLES_NEW);
-        self.type_into(PRINCIPLE_TITLE, title);
+        self.open_new(PRINCIPLES_NEW);
+        self.type_into(ASSET_TITLE, title);
         self.type_into(PRINCIPLE_TEXT, text);
     }
 
@@ -202,30 +212,30 @@ impl Page {
 fn a_principle_is_written_and_created_once() {
     let mut page = Page::open();
     page.desk
-        .emit::<SegmentedOption, _>(target_ids::PRINCIPLES_TAB, SegmentedOptionChosen);
+        .emit::<SegmentedOption, _>(target_ids::DESIGN_TAB, SegmentedOptionChosen);
     page.handle_program_messages();
-    page.click(PRINCIPLES_NEW);
-    assert!(page.is_focused(PRINCIPLE_TITLE));
+    page.open_new(PRINCIPLES_NEW);
+    assert!(page.is_focused(ASSET_TITLE));
     page.type_text("修改只经过一个入口");
-    assert!(page.is_disabled(PRINCIPLE_SAVE));
+    assert!(page.is_disabled(ASSET_SAVE));
     page.type_into(PRINCIPLE_TEXT, "都使用同一个写入入口。");
     page.click(PRINCIPLE_USAGE);
     page.click(&target_ids::principle_usage_choice_target_id("WithTask"));
 
     let inbox = page.desk.app.run_in_background();
     let release = page.hold();
-    page.click(PRINCIPLE_SAVE);
-    let key = new_principle_key(page.project.as_str());
-    page.desk.send(PrincipleMsg::Save(key.clone()));
+    page.click(ASSET_SAVE);
+    let key = new_asset_key(AssetKind::Principle, page.project.as_str());
+    page.desk.send(AssetMsg::Save(key.clone()));
     drop(release);
     page.settle(&inbox);
-    let created = page.principles();
+    let created = page.assets();
     assert_eq!(created.len(), 1);
     assert_eq!(text_of(&created[0]).text, "都使用同一个写入入口。");
     assert_eq!(created[0].usage, AssetUsage::WithTask);
-    assert_eq!(page.selected_principle(), created[0].id.as_str());
+    assert_eq!(page.selected_asset(), created[0].id.as_str());
     assert_eq!(page.draft_of(&key), None);
-    assert_eq!(page.name(PRINCIPLE_TITLE), "标题");
+    assert_eq!(page.name(ASSET_TITLE), "标题");
     assert_eq!(
         page.name(&row(&created[0])),
         "修改只经过一个入口，任务选中时提供"
@@ -241,18 +251,18 @@ fn what_is_being_written_belongs_to_its_project() {
     page.project = other;
     page.show();
     page.show_tab(ProjectPageView::Design);
-    assert!(!page.is_shown(PRINCIPLE_TITLE));
+    assert!(!page.is_shown(ASSET_TITLE));
     page.write_new("第二条", "写在另一个项目");
-    page.click(PRINCIPLE_SAVE);
-    assert_eq!(page.principles().len(), 1);
+    page.click(ASSET_SAVE);
+    assert_eq!(page.assets().len(), 1);
 
     page.project = first;
     page.show();
     page.show_tab(ProjectPageView::Tasks);
     page.show_tab(ProjectPageView::Design);
-    page.click(PRINCIPLES_NEW);
-    page.click(PRINCIPLE_SAVE);
-    let created = page.principles();
+    page.open_new(PRINCIPLES_NEW);
+    page.click(ASSET_SAVE);
+    let created = page.assets();
     assert_eq!(text_of(&created[0]).title, "第一条");
     assert_eq!(text_of(&created[0]).text, "先写在这里");
 }
@@ -264,12 +274,12 @@ fn a_principle_that_is_created_while_the_user_is_elsewhere_does_not_open() {
     page.write_new("新的", "内容");
     let inbox = page.desk.app.run_in_background();
     let release = page.hold();
-    page.click(PRINCIPLE_SAVE);
+    page.click(ASSET_SAVE);
     page.click(&row(&old));
     drop(release);
     page.settle(&inbox);
-    assert_eq!(page.principles().len(), 2);
-    assert_eq!(page.selected_principle(), old.id.as_str());
+    assert_eq!(page.assets().len(), 2);
+    assert_eq!(page.selected_asset(), old.id.as_str());
     assert!(page.toast().contains("新的"));
 }
 
@@ -278,11 +288,11 @@ fn a_refused_creation_can_be_tried_again() {
     let mut page = Page::open_design();
     page.write_new("第一条", "内容");
     page.set_archived(true);
-    page.click(PRINCIPLE_SAVE);
-    assert!(page.principles().is_empty());
+    page.click(ASSET_SAVE);
+    assert!(page.assets().is_empty());
     page.set_archived(false);
     page.click(TASK_SAVE_EDITS);
-    assert_eq!(page.principles().len(), 1);
+    assert_eq!(page.assets().len(), 1);
     assert!(!page.is_shown(TASK_SAVE_EDITS));
 }
 
@@ -296,7 +306,7 @@ fn edits_wait_for_the_user_and_are_saved_once() {
     page.click(&row(&other));
     page.show_tab(ProjectPageView::Tasks);
     page.show_tab(ProjectPageView::Design);
-    assert_eq!(page.principle(&asset.id), asset);
+    assert_eq!(page.asset(&asset.id), asset);
     assert_eq!(page.request_close(), []);
     assert!(page.asks());
     page.click(target_ids::CONFIRM_DIALOG_CANCEL);
@@ -304,24 +314,23 @@ fn edits_wait_for_the_user_and_are_saved_once() {
     page.click(&row(&asset));
     let inbox = page.desk.app.run_in_background();
     let release = page.hold();
-    page.click(PRINCIPLE_SAVE);
-    page.desk
-        .send(PrincipleMsg::Save(asset.id.as_str().to_owned()));
+    page.click(ASSET_SAVE);
+    page.desk.send(AssetMsg::Save(asset.id.as_str().to_owned()));
     // The user goes on while it is being saved.
     page.type_into(PRINCIPLE_SCOPE, "所有代码");
     drop(release);
     page.settle(&inbox);
     assert_eq!(page.versions(&asset), 2);
-    let saved = page.principle(&asset.id);
+    let saved = page.asset(&asset.id);
     assert_eq!(text_of(&saved).text, "新的");
     assert_eq!(text_of(&saved).scope, "");
-    page.click(PRINCIPLE_SAVE);
+    page.click(ASSET_SAVE);
     page.settle(&inbox);
-    let saved = page.principle(&asset.id);
+    let saved = page.asset(&asset.id);
     assert_eq!(text_of(&saved).scope, "所有代码");
     assert_eq!(text_of(&saved).text, "新的");
     assert_eq!(page.draft_of(asset.id.as_str()), None);
-    assert_eq!(page.principle(&other.id), other);
+    assert_eq!(page.asset(&other.id), other);
 }
 
 #[test]
@@ -331,9 +340,9 @@ fn text_that_is_too_long_is_not_sent() {
     page.click(&row(&asset));
     let long = "长".repeat(lilia_product::PRINCIPLE_MAX_CHARS + 1);
     page.type_into(PRINCIPLE_EXAMPLES, &long);
-    assert!(page.is_disabled(PRINCIPLE_SAVE));
+    assert!(page.is_disabled(ASSET_SAVE));
     page.type_into(PRINCIPLE_EXAMPLES, "短");
-    assert!(!page.is_disabled(PRINCIPLE_SAVE));
+    assert!(!page.is_disabled(ASSET_SAVE));
 }
 
 #[test]
@@ -344,12 +353,12 @@ fn a_change_by_an_agent_is_decided_on_before_saving() {
     page.type_into(PRINCIPLE_TEXT, "我的内容");
     page.agent_writes(&asset, becomes(content("标题", "内容", "代理的范围")));
     page.hear_of(&asset);
-    assert!(page.is_disabled(PRINCIPLE_SAVE));
+    assert!(page.is_disabled(ASSET_SAVE));
     page.click(TASK_KEEP_EDITS);
     // Keeping saves nothing yet, and what the agent wrote elsewhere stays.
-    assert_eq!(text_of(&page.principle(&asset.id)).text, "内容");
-    page.click(PRINCIPLE_SAVE);
-    let saved = page.principle(&asset.id);
+    assert_eq!(text_of(&page.asset(&asset.id)).text, "内容");
+    page.click(ASSET_SAVE);
+    let saved = page.asset(&asset.id);
     let expected = content("标题", "我的内容", "代理的范围");
     assert_eq!(text_of(&saved), &expected);
 
@@ -358,7 +367,7 @@ fn a_change_by_an_agent_is_decided_on_before_saving() {
     page.hear_of(&asset);
     page.click(TASK_DROP_EDITS);
     assert_eq!(page.draft_of(asset.id.as_str()), None);
-    assert_eq!(text_of(&page.principle(&asset.id)), &expected);
+    assert_eq!(text_of(&page.asset(&asset.id)), &expected);
 }
 
 #[test]
@@ -382,11 +391,12 @@ fn a_save_that_comes_too_late_overwrites_nothing() {
     page.click(&row(&asset));
     page.type_into(PRINCIPLE_TEXT, "我的内容");
     page.agent_writes(&asset, becomes(content("标题", "代理的内容", "")));
-    page.click(PRINCIPLE_SAVE);
-    assert_eq!(text_of(&page.principle(&asset.id)).text, "代理的内容");
+    page.click(ASSET_SAVE);
+    assert_eq!(text_of(&page.asset(&asset.id)).text, "代理的内容");
     assert!(page.is_shown(TASK_KEEP_EDITS));
     let draft = page.draft_of(asset.id.as_str()).unwrap();
-    assert_eq!(draft.content.text, "我的内容");
+    let kept = draft.content.as_principle().unwrap();
+    assert_eq!(kept.text, "我的内容");
 }
 
 #[test]
@@ -405,10 +415,10 @@ fn a_new_place_in_the_list_does_not_stand_against_an_edit() {
     assert!(!page.is_shown(TASK_KEEP_EDITS));
     // The window does not know of this one.
     page.agent_writes(&asset, below(&last));
-    page.click(PRINCIPLE_SAVE);
-    let saved = page.principle(&asset.id);
+    page.click(ASSET_SAVE);
+    let saved = page.asset(&asset.id);
     assert_eq!(text_of(&saved).text, "我的内容");
-    assert_eq!(page.principles().last(), Some(&saved));
+    assert_eq!(page.assets().last(), Some(&saved));
 }
 
 #[test]
@@ -421,10 +431,10 @@ fn text_for_a_deleted_principle_can_still_be_found() {
     page.hear_of(&asset);
     page.click(target_ids::TASK_CLOSE);
     page.click(&row(&asset));
-    assert!(!page.is_shown(PRINCIPLE_SAVE));
+    assert!(!page.is_shown(ASSET_SAVE));
     page.click(TASK_DROP_EDITS);
     assert!(!page.is_shown(&row(&asset)));
-    assert_eq!(page.selected_principle(), "");
+    assert_eq!(page.selected_asset(), "");
 }
 
 #[test]
@@ -432,12 +442,12 @@ fn a_change_that_arrives_while_the_deletion_is_asked_for_is_not_deleted() {
     let mut page = Page::open_design();
     let asset = page.add_principle(AssetUsage::Always, content("标题", "内容", ""));
     page.click(&row(&asset));
-    page.click(PRINCIPLE_MENU);
-    page.click(PRINCIPLE_DELETE);
+    page.click(ASSET_MENU);
+    page.click(ASSET_DELETE);
     page.agent_writes(&asset, becomes(content("标题", "代理的内容", "")));
     page.hear_of(&asset);
     page.click(target_ids::CONFIRM_DIALOG_CONFIRM);
-    assert_eq!(text_of(&page.principle(&asset.id)).text, "代理的内容");
+    assert_eq!(text_of(&page.asset(&asset.id)).text, "代理的内容");
     assert_eq!(page.toast(), "这条原则刚有新的修改，请再看一次");
 }
 
@@ -447,19 +457,19 @@ fn deleting_asks_first_and_takes_nothing_the_user_has_not_seen() {
     let asset = page.add_principle(AssetUsage::Always, content("标题", "内容", ""));
     page.click(&row(&asset));
     let delete = |page: &mut Page| {
-        page.click(PRINCIPLE_MENU);
-        page.click(PRINCIPLE_DELETE);
+        page.click(ASSET_MENU);
+        page.click(ASSET_DELETE);
         assert!(page.asks());
     };
     delete(&mut page);
     page.agent_writes(&asset, becomes(content("标题", "代理的内容", "")));
     page.click(target_ids::CONFIRM_DIALOG_CONFIRM);
-    assert_eq!(page.principles().len(), 1);
+    assert_eq!(page.assets().len(), 1);
     assert_eq!(page.toast(), "这条原则刚有新的修改，请再看一次");
     delete(&mut page);
     page.click(target_ids::CONFIRM_DIALOG_CONFIRM);
-    assert!(page.principles().is_empty());
-    assert!(!page.is_shown(PRINCIPLE_TITLE));
+    assert!(page.assets().is_empty());
+    assert!(!page.is_shown(ASSET_TITLE));
 }
 
 #[test]
@@ -469,28 +479,28 @@ fn an_old_version_is_compared_and_restored_as_a_new_one() {
     page.agent_writes(&asset, becomes(content("标题", "第二版", "")));
     page.hear_of(&asset);
     page.click(&row(&asset));
-    page.press_enter_at(PRINCIPLE_HISTORY);
+    page.press_enter_at(ASSET_HISTORY);
     assert!(page.is_focused(&version(2)));
     assert!(page.name(&version(2)).ends_with("，当前"));
     page.click(&version(2));
-    assert!(page.is_disabled(PRINCIPLE_RESTORE));
+    assert!(page.is_disabled(ASSET_RESTORE));
     page.click(&version(1));
 
     let inbox = page.desk.app.run_in_background();
     let release = page.hold();
-    page.press_enter_at(PRINCIPLE_RESTORE);
+    page.press_enter_at(ASSET_RESTORE);
     let id = asset.id.as_str().to_owned();
-    page.desk.send(PrincipleMsg::Restore(id));
+    page.desk.send(AssetMsg::Restore(id));
     drop(release);
     page.settle(&inbox);
-    let restored = page.principle(&asset.id);
+    let restored = page.asset(&asset.id);
     assert_eq!(text_of(&restored).text, "第一版");
     assert_eq!(restored.current.number, 3);
     assert_eq!(restored.current.restored_from, Some(1));
     assert!(page.is_focused(&version(3)));
     assert!(page.name(&version(3)).contains("恢复自版本 1"));
-    page.press_enter_at(PRINCIPLE_HISTORY_BACK);
-    assert!(page.is_focused(PRINCIPLE_HISTORY));
+    page.press_enter_at(ASSET_HISTORY_BACK);
+    assert!(page.is_focused(ASSET_HISTORY));
 }
 
 #[test]
@@ -500,17 +510,17 @@ fn a_version_is_not_restored_over_a_change_the_user_has_not_seen() {
     page.agent_writes(&asset, becomes(content("标题", "第二版", "")));
     page.hear_of(&asset);
     page.click(&row(&asset));
-    page.click(PRINCIPLE_HISTORY);
+    page.click(ASSET_HISTORY);
     page.click(&version(1));
     page.agent_writes(&asset, becomes(content("标题", "第三版", "")));
-    page.click(PRINCIPLE_RESTORE);
+    page.click(ASSET_RESTORE);
     // The second press of a double click.
-    page.click(PRINCIPLE_RESTORE);
-    assert_eq!(page.principle(&asset.id).current.number, 3);
+    page.click(ASSET_RESTORE);
+    assert_eq!(page.asset(&asset.id).current.number, 3);
     assert!(page.is_shown(&version(3)));
     page.click(&version(1));
-    page.click(PRINCIPLE_RESTORE);
-    assert_eq!(text_of(&page.principle(&asset.id)).text, "第一版");
+    page.click(ASSET_RESTORE);
+    assert_eq!(text_of(&page.asset(&asset.id)).text, "第一版");
 }
 
 #[test]
@@ -521,12 +531,12 @@ fn edits_stay_when_an_old_version_is_restored() {
     page.hear_of(&asset);
     page.click(&row(&asset));
     page.type_into(PRINCIPLE_SCOPE, "我的范围");
-    page.click(PRINCIPLE_HISTORY);
+    page.click(ASSET_HISTORY);
     page.click(&version(1));
-    page.click(PRINCIPLE_RESTORE);
-    page.click(PRINCIPLE_HISTORY_BACK);
-    page.click(PRINCIPLE_SAVE);
-    let saved = page.principle(&asset.id);
+    page.click(ASSET_RESTORE);
+    page.click(ASSET_HISTORY_BACK);
+    page.click(ASSET_SAVE);
+    let saved = page.asset(&asset.id);
     assert_eq!(text_of(&saved), &content("标题", "第一版", "我的范围"));
 }
 
@@ -539,11 +549,11 @@ fn old_versions_are_read_in_parts_and_only_for_their_principle() {
     }
     let other = page.add_principle(AssetUsage::Always, content("另一条", "内容", ""));
     page.click(&row(&asset));
-    page.click(PRINCIPLE_HISTORY);
+    page.click(ASSET_HISTORY);
     assert!(page.is_shown(&version(6)) && !page.is_shown(&version(5)));
-    page.click(PRINCIPLE_HISTORY_OLDER);
+    page.click(ASSET_HISTORY_OLDER);
     assert!(page.is_shown(&version(1)));
-    assert!(!page.is_shown(PRINCIPLE_HISTORY_OLDER));
+    assert!(!page.is_shown(ASSET_HISTORY_OLDER));
     // What was read stays when a new version comes.
     page.agent_writes(&asset, becomes(content("标题", "26", "")));
     page.hear_of(&asset);
@@ -551,8 +561,8 @@ fn old_versions_are_read_in_parts_and_only_for_their_principle() {
 
     let read = page.service().asset_versions(&asset.id, None, 20).unwrap();
     page.click(&row(&other));
-    page.click(PRINCIPLE_HISTORY);
-    page.desk.send(PrincipleMsg::VersionsRead {
+    page.click(ASSET_HISTORY);
+    page.desk.send(AssetMsg::VersionsRead {
         id: asset.id.as_str().to_owned(),
         before: None,
         read: Some(read),
@@ -566,16 +576,16 @@ fn versions_that_could_not_be_read_are_read_again() {
     let asset = page.add_principle(AssetUsage::Always, content("标题", "内容", ""));
     page.click(&row(&asset));
     let inbox = page.desk.app.run_in_background();
-    page.click(PRINCIPLE_HISTORY);
+    page.click(ASSET_HISTORY);
     page.settle(&inbox);
-    page.desk.send(PrincipleMsg::VersionsRead {
+    page.desk.send(AssetMsg::VersionsRead {
         id: asset.id.as_str().to_owned(),
         before: None,
         read: None,
     });
-    page.click(target_ids::PRINCIPLE_HISTORY_RETRY);
+    page.click(target_ids::ASSET_HISTORY_RETRY);
     page.settle(&inbox);
-    assert!(!page.is_shown(target_ids::PRINCIPLE_HISTORY_RETRY));
+    assert!(!page.is_shown(target_ids::ASSET_HISTORY_RETRY));
     assert!(page.is_shown(&version(1)));
 }
 
@@ -591,11 +601,11 @@ fn principles_that_could_not_be_read_are_read_again() {
     let project = page.project.as_str().to_owned();
     page.desk.send(ProjectPageMsg::Loaded(Box::new(TasksLoaded {
         projects: [project.clone()].into(),
-        failed_principles: [project].into(),
+        failed_assets: [project].into(),
         ..TasksLoaded::default()
     })));
     page.handle_program_messages();
-    page.click(target_ids::PRINCIPLES_RETRY);
+    page.click(target_ids::ASSETS_RETRY);
     assert!(page.is_shown(&row(&asset)));
 }
 
@@ -616,13 +626,13 @@ fn an_open_principle_outlives_a_failed_read_of_the_tasks() {
         page.desk.send(ProjectPageMsg::Reload);
         page.handle_program_messages();
         rename("away", table);
-        let principles = page.desk.store().project_page().principles();
+        let principles = page.desk.store().project_page().assets();
         let failed = principles.failed_projects().get_untracked();
         assert_eq!(failed.is_empty(), table == "product_entities");
-        assert!(page.is_shown(PRINCIPLE_SAVE) && !page.is_shown(TASK_DROP_EDITS));
+        assert!(page.is_shown(ASSET_SAVE) && !page.is_shown(TASK_DROP_EDITS));
     }
-    page.click(PRINCIPLE_SAVE);
-    assert_eq!(text_of(&page.principle(&asset.id)).text, "没存的内容");
+    page.click(ASSET_SAVE);
+    assert_eq!(text_of(&page.asset(&asset.id)).text, "没存的内容");
 }
 
 #[test]
@@ -704,19 +714,19 @@ fn what_is_written_for_a_deleted_project_goes_where_its_principles_go() {
     let mut page = Page::open_design();
     let asset = page.add_principle(AssetUsage::Always, content("标题", "内容", ""));
     page.write_new("还没创建", "内容");
-    let key = new_principle_key(page.project.as_str());
+    let key = new_asset_key(AssetKind::Principle, page.project.as_str());
     page.delete_project();
-    let moved = page.principle(&asset.id);
-    let shown = page.desk.store().project_page().principles().all();
+    let moved = page.asset(&asset.id);
+    let shown = page.desk.store().project_page().assets().all();
     assert_eq!(shown.get_untracked(), [moved]);
     page.show_default_workspace();
     page.write_new("另一条", "内容");
-    let other = new_principle_key(page.project.as_str());
+    let other = new_asset_key(AssetKind::Principle, page.project.as_str());
     for key in [&key, &other] {
-        page.click(&target_ids::principle_row_target_id(key));
-        page.click(PRINCIPLE_SAVE);
+        page.click(&target_ids::asset_row_target_id(key));
+        page.click(ASSET_SAVE);
     }
-    let principles = page.principles();
+    let principles = page.assets();
     let titles: Vec<_> = principles.iter().map(|one| one.title()).collect();
     assert_eq!(titles, ["标题", "还没创建", "另一条"]);
     let usages = principles.iter().map(|one| one.usage);
@@ -734,17 +744,17 @@ fn what_is_written_for_a_deleted_project_goes_where_its_principles_go() {
 fn a_new_principle_whose_project_was_deleted_can_still_be_provided() {
     let mut page = Page::open_design();
     page.write_new("新的", "内容");
-    let key = new_principle_key(page.project.as_str());
+    let key = new_asset_key(AssetKind::Principle, page.project.as_str());
     page.delete_project();
     page.show_default_workspace();
-    page.click(&target_ids::principle_row_target_id(&key));
+    page.click(&target_ids::asset_row_target_id(&key));
     assert_eq!(page.name(PRINCIPLE_USAGE), "使用方式：已停用");
     page.click(PRINCIPLE_USAGE);
     page.click(&target_ids::principle_usage_choice_target_id("Always"));
     page.desk.send(ProjectPageMsg::Reload);
     page.handle_program_messages();
-    page.click(PRINCIPLE_SAVE);
-    assert_eq!(page.principles()[0].usage, AssetUsage::Always);
+    page.click(ASSET_SAVE);
+    assert_eq!(page.assets()[0].usage, AssetUsage::Always);
 }
 
 #[test]
@@ -754,8 +764,8 @@ fn an_edit_stored_before_its_project_was_deleted_is_not_reported_as_failed() {
     page.click(&row(&asset));
     page.type_into(PRINCIPLE_TEXT, "第二版");
     let inbox = page.desk.app.run_in_background();
-    page.click(PRINCIPLE_SAVE);
-    while page.principle(&asset.id).current.number == 1 {
+    page.click(ASSET_SAVE);
+    while page.asset(&asset.id).current.number == 1 {
         std::thread::sleep(Duration::from_millis(5));
     }
     page.delete_project();
@@ -765,7 +775,7 @@ fn an_edit_stored_before_its_project_was_deleted_is_not_reported_as_failed() {
     page.settle(&inbox);
     page.click(&row(&asset));
     assert!(!page.is_shown(TASK_KEEP_EDITS));
-    assert_eq!(text_of(&page.principle(&asset.id)).text, "第二版");
+    assert_eq!(text_of(&page.asset(&asset.id)).text, "第二版");
 }
 
 #[test]
@@ -776,33 +786,33 @@ fn an_edit_that_its_deleted_project_dropped_stays_with_the_user() {
     page.type_into(PRINCIPLE_TEXT, "第二版");
     let inbox = page.desk.app.run_in_background();
     let release = page.hold();
-    page.click(PRINCIPLE_SAVE);
+    page.click(ASSET_SAVE);
     page.delete_project();
     drop(release);
     page.settle(&inbox);
     let draft = page.draft_of(asset.id.as_str()).unwrap();
     assert!(draft.sent.is_none() && draft.failed.is_some());
-    assert_eq!(draft.content.text, "第二版");
-    assert_eq!(text_of(&page.principle(&asset.id)).text, "第一版");
+    assert_eq!(draft.content.as_principle().unwrap().text, "第二版");
+    assert_eq!(text_of(&page.asset(&asset.id)).text, "第一版");
 }
 
 #[test]
 fn a_creation_that_waits_when_its_project_is_deleted_can_be_tried_again() {
     let mut page = Page::open_design();
     page.write_new("新的", "内容");
-    let key = new_principle_key(page.project.as_str());
+    let key = new_asset_key(AssetKind::Principle, page.project.as_str());
     let inbox = page.desk.app.run_in_background();
     let release = page.hold();
-    page.click(PRINCIPLE_SAVE);
+    page.click(ASSET_SAVE);
     page.delete_project();
     drop(release);
     page.settle(&inbox);
     page.show_default_workspace();
     page.settle(&inbox);
-    page.click(&target_ids::principle_row_target_id(&key));
+    page.click(&target_ids::asset_row_target_id(&key));
     page.click(TASK_SAVE_EDITS);
     page.settle(&inbox);
-    assert_eq!(page.principles().len(), 1);
+    assert_eq!(page.assets().len(), 1);
     assert_eq!(page.draft_of(&key), None);
 }
 
@@ -810,10 +820,10 @@ fn a_creation_that_waits_when_its_project_is_deleted_can_be_tried_again() {
 fn a_principle_stored_before_its_project_was_deleted_is_not_written_twice() {
     let mut page = Page::open_design();
     page.write_new("新的", "内容");
-    let key = new_principle_key(page.project.as_str());
+    let key = new_asset_key(AssetKind::Principle, page.project.as_str());
     let inbox = page.desk.app.run_in_background();
-    page.click(PRINCIPLE_SAVE);
-    while page.principles().is_empty() {
+    page.click(ASSET_SAVE);
+    while page.assets().is_empty() {
         std::thread::sleep(Duration::from_millis(5));
     }
     page.delete_project();
@@ -821,55 +831,56 @@ fn a_principle_stored_before_its_project_was_deleted_is_not_written_twice() {
     assert_eq!(page.draft_of(&key), None);
     page.show_default_workspace();
     page.settle(&inbox);
-    assert_eq!(page.principles().len(), 1);
-    let created = page.principles().remove(0);
+    assert_eq!(page.assets().len(), 1);
+    let created = page.assets().remove(0);
     assert!(page.is_shown(&row(&created)));
 }
 
 #[test]
 fn a_new_principle_with_text_is_given_up_only_after_asking() {
     let mut page = Page::open_design();
-    page.click(PRINCIPLES_NEW);
-    page.click(PRINCIPLE_CANCEL);
-    assert!(!page.asks() && !page.is_shown(PRINCIPLE_TITLE));
+    page.open_new(PRINCIPLES_NEW);
+    page.click(ASSET_CANCEL);
+    assert!(!page.asks() && !page.is_shown(ASSET_TITLE));
     page.write_new("新的", "内容");
-    let key = new_principle_key(page.project.as_str());
-    page.click(PRINCIPLE_CANCEL);
+    let key = new_asset_key(AssetKind::Principle, page.project.as_str());
+    page.click(ASSET_CANCEL);
     page.click(target_ids::CONFIRM_DIALOG_CANCEL);
-    assert_eq!(page.draft_of(&key).unwrap().content.text, "内容");
-    page.click(PRINCIPLE_CANCEL);
+    let kept = page.draft_of(&key).unwrap().content;
+    assert_eq!(kept.as_principle().unwrap().text, "内容");
+    page.click(ASSET_CANCEL);
     page.click(target_ids::CONFIRM_DIALOG_CONFIRM);
     assert_eq!(page.draft_of(&key), None);
-    assert!(!page.is_shown(PRINCIPLE_TITLE));
+    assert!(!page.is_shown(ASSET_TITLE));
 }
 
 #[test]
 fn the_focus_goes_on_from_what_is_gone() {
     let mut page = Page::open_design();
     page.write_new("新的", "内容");
-    page.press_enter_at(PRINCIPLE_CANCEL);
+    page.press_enter_at(ASSET_CANCEL);
     page.press_enter_at(target_ids::CONFIRM_DIALOG_CONFIRM);
     page.desk.layout();
-    assert!(page.is_focused(PRINCIPLES_NEW));
+    assert!(page.is_focused(target_ids::DESIGN_NEW));
 
     page.write_new("新的", "内容");
-    page.press_enter_at(PRINCIPLE_SAVE);
+    page.press_enter_at(ASSET_SAVE);
     page.desk.layout();
-    let asset = page.principles().remove(0);
-    assert_eq!(page.selected_principle(), asset.id.as_str());
-    assert!(page.is_focused(PRINCIPLE_TITLE));
+    let asset = page.assets().remove(0);
+    assert_eq!(page.selected_asset(), asset.id.as_str());
+    assert!(page.is_focused(ASSET_TITLE));
 
     page.type_into(PRINCIPLE_TEXT, "我的内容");
-    page.press_enter_at(PRINCIPLE_SAVE);
+    page.press_enter_at(ASSET_SAVE);
     page.desk.layout();
-    assert!(page.is_focused(PRINCIPLE_TITLE));
+    assert!(page.is_focused(ASSET_TITLE));
 
     page.type_into(PRINCIPLE_TEXT, "又一次修改");
     page.agent_writes(&asset, becomes(content("新的", "代理的内容", "")));
     page.hear_of(&asset);
     page.press_enter_at(TASK_KEEP_EDITS);
     page.desk.layout();
-    assert!(page.is_focused(PRINCIPLE_TITLE));
+    assert!(page.is_focused(ASSET_TITLE));
 
     page.press_enter_at(target_ids::TASK_CLOSE);
     page.desk.layout();
@@ -883,14 +894,14 @@ fn the_focus_stays_where_the_user_went_while_a_principle_is_created() {
     page.write_new("新的", "内容");
     let inbox = page.desk.app.run_in_background();
     let release = page.hold();
-    page.press_enter_at(PRINCIPLE_SAVE);
+    page.press_enter_at(ASSET_SAVE);
     let session = page.desk.app.window_session(WindowId::PRIMARY).unwrap();
     let cx = page.desk.document.context_mut();
     let node = session.targets.mounted_node_id(cx.world(), &row(&old));
     cx.focus_node(session.document, node.unwrap()).unwrap();
     drop(release);
     page.settle(&inbox);
-    assert_eq!(page.principles().len(), 2);
+    assert_eq!(page.assets().len(), 2);
     assert!(page.is_focused(&row(&old)));
 }
 
@@ -901,16 +912,16 @@ fn a_restore_that_failed_is_told_after_the_versions_were_left() {
     page.agent_writes(&asset, becomes(content("标题", "第二版", "")));
     page.hear_of(&asset);
     page.click(&row(&asset));
-    page.click(PRINCIPLE_HISTORY);
+    page.click(ASSET_HISTORY);
     page.click(&version(1));
     let inbox = page.desk.app.run_in_background();
     let release = page.hold();
-    page.click(PRINCIPLE_RESTORE);
-    page.click(PRINCIPLE_HISTORY_BACK);
+    page.click(ASSET_RESTORE);
+    page.click(ASSET_HISTORY_BACK);
     page.agent_writes(&asset, becomes(content("标题", "第三版", "")));
     drop(release);
     page.settle(&inbox);
-    assert_eq!(text_of(&page.principle(&asset.id)).text, "第三版");
+    assert_eq!(text_of(&page.asset(&asset.id)).text, "第三版");
     assert!(page.toast().contains("没有恢复"));
 }
 
@@ -922,18 +933,18 @@ fn a_restore_that_its_deleted_project_dropped_is_told() {
         page.agent_writes(&asset, becomes(content("标题", "第二版", "")));
         page.hear_of(&asset);
         page.click(&row(&asset));
-        page.click(PRINCIPLE_HISTORY);
+        page.click(ASSET_HISTORY);
         page.click(&version(1));
         let inbox = page.desk.app.run_in_background();
         let release = page.hold();
-        page.click(PRINCIPLE_RESTORE);
+        page.click(ASSET_RESTORE);
         if leaves {
-            page.click(PRINCIPLE_HISTORY_BACK);
+            page.click(ASSET_HISTORY_BACK);
         }
         page.delete_project();
         drop(release);
         page.settle(&inbox);
-        assert_eq!(text_of(&page.principle(&asset.id)).text, "第二版");
+        assert_eq!(text_of(&page.asset(&asset.id)).text, "第二版");
         assert!(page.toast().contains("没有恢复成功"));
     }
 }
@@ -985,7 +996,7 @@ fn a_held_enter_presses_only_once() {
     let task = run(None, ProductCommand::CreateTask(new));
     let task = task.task().unwrap().id.clone();
     let store = window.running.store(WindowId::PRIMARY);
-    let principles = store.project_page().principles();
+    let principles = store.project_page().assets();
     let host = &window.running.host;
     host.context_for(WindowId::PRIMARY)
         .dispatch(ProjectPageMsg::Open(project.as_str().to_owned()).into());
@@ -994,7 +1005,7 @@ fn a_held_enter_presses_only_once() {
     principles.selected().set(first.id.as_str().to_owned());
     window.running.turn_for(Duration::from_millis(100));
 
-    focus(&mut window, PRINCIPLE_HISTORY);
+    focus(&mut window, ASSET_HISTORY);
     window.press("Enter", false);
     window
         .running
@@ -1004,10 +1015,10 @@ fn a_held_enter_presses_only_once() {
     focus(&mut window, &version(1));
     window.press("Enter", false);
     window.running.turn_for(Duration::from_millis(50));
-    focus(&mut window, PRINCIPLE_RESTORE);
+    focus(&mut window, ASSET_RESTORE);
     hold_enter(&mut window);
     assert_eq!(service.asset(&first.id).unwrap().current.number, 2);
-    focus(&mut window, PRINCIPLE_HISTORY_BACK);
+    focus(&mut window, ASSET_HISTORY_BACK);
     window.press("Enter", false);
     hold_enter(&mut window);
     assert!(principles.history().with(Option::is_none));
@@ -1058,7 +1069,7 @@ fn open_principles() -> (Conversation, ProjectId) {
     window
         .running
         .turn_until("the principles are shown", |running| {
-            running.is_mounted(WindowId::PRIMARY, PRINCIPLES_NEW)
+            running.is_mounted(WindowId::PRIMARY, target_ids::DESIGN_NEW)
         });
     (window, project.id)
 }
@@ -1070,24 +1081,31 @@ fn a_held_key_does_not_act_where_the_focus_went() {
         let harness = window.running.host.program().state.inner.harness_arc();
         let service = Arc::clone(harness.read().unwrap().product_service());
         let store = window.running.store(WindowId::PRIMARY);
-        let key = new_principle_key(project.as_str());
+        let key = new_asset_key(AssetKind::Principle, project.as_str());
         let draft_of = |key: &str| {
-            let drafts = store.project_page().principles().drafts();
+            let drafts = store.project_page().assets().drafts();
             drafts.with(|drafts| drafts.get(key).cloned())
         };
 
+        focus(&mut window, target_ids::DESIGN_NEW);
+        hold(&mut window, name, false);
+        assert_eq!(draft_of(&key), None);
         focus(&mut window, PRINCIPLES_NEW);
         hold(&mut window, name, false);
-        assert_eq!(draft_of(&key), Some(PrincipleDraft::blank()));
+        assert_eq!(
+            draft_of(&key),
+            Some(AssetDraft::blank(AssetKind::Principle))
+        );
         focus(&mut window, PRINCIPLE_TEXT);
         hold(&mut window, " ", false);
-        assert_eq!(draft_of(&key).unwrap().content.text, " ".repeat(6));
+        let typed = draft_of(&key).unwrap().content;
+        assert_eq!(typed.as_principle().unwrap().text, " ".repeat(6));
 
-        crate::store::edit_principle(store, &key, |draft| {
-            draft.content = content("标题", "内容", "");
+        crate::store::edit_asset(store, &key, |draft| {
+            draft.content = AssetContent::DesignPrinciple(content("标题", "内容", ""));
         });
         window.running.turn_for(Duration::from_millis(50));
-        focus(&mut window, PRINCIPLE_SAVE);
+        focus(&mut window, ASSET_SAVE);
         hold(&mut window, name, false);
         window.running.turn_until("it is created", |_| {
             !service.assets_in_project(&project).unwrap().is_empty()
@@ -1098,11 +1116,11 @@ fn a_held_key_does_not_act_where_the_focus_went() {
         let created = service.assets_in_project(&project).unwrap().remove(0);
         assert_eq!(draft_of(created.id.as_str()), None);
 
-        crate::store::edit_principle(store, created.id.as_str(), |draft| {
-            draft.content.text = "新的内容".into();
+        crate::store::edit_asset(store, created.id.as_str(), |draft| {
+            draft.content = AssetContent::DesignPrinciple(content("标题", "新的内容", ""));
         });
         window.running.turn_for(Duration::from_millis(50));
-        focus(&mut window, PRINCIPLE_SAVE);
+        focus(&mut window, ASSET_SAVE);
         hold(&mut window, name, false);
         window
             .running
@@ -1117,13 +1135,13 @@ fn a_key_that_was_pressed_elsewhere_does_not_act_in_the_window() {
     let (mut window, project) = open_principles();
     let store = window.running.store(WindowId::PRIMARY);
     let typed = || {
-        let key = new_principle_key(project.as_str());
-        let drafts = store.project_page().principles().drafts();
-        drafts.with(|drafts| drafts[&key].content.text.len())
+        let key = new_asset_key(AssetKind::Principle, project.as_str());
+        let drafts = store.project_page().assets().drafts();
+        drafts.with(|drafts| drafts[&key].content.as_principle().unwrap().text.len())
     };
     window
         .running
-        .send(WindowId::PRIMARY, PrincipleMsg::OpenNew);
+        .send(WindowId::PRIMARY, AssetMsg::OpenNew(AssetKind::Principle));
     window.running.turn_until("it can be written", |running| {
         running.is_mounted(WindowId::PRIMARY, PRINCIPLE_TEXT)
     });
@@ -1235,24 +1253,24 @@ fn principles_fit_in_both_themes() {
             page.click(PRINCIPLE_USAGE);
             shot(&mut page, "usage");
             page.click(PRINCIPLE_USAGE);
-            page.click(PRINCIPLE_HISTORY);
+            page.click(ASSET_HISTORY);
             shot(&mut page, "versions");
             page.click(&version(1));
             shot(&mut page, "changes");
-            page.click(PRINCIPLE_HISTORY_BACK);
+            page.click(ASSET_HISTORY_BACK);
             page.type_into(PRINCIPLE_SCOPE, "我的范围");
             shot(&mut page, "unsaved");
             let scope = format!("代理在 {width} 写的 {name}");
-            let mut changed = text_of(&page.principle(&main.id)).clone();
+            let mut changed = text_of(&page.asset(&main.id)).clone();
             changed.scope = scope;
             page.agent_writes(&main, becomes(changed));
             page.hear_of(&main);
             shot(&mut page, "conflict");
             page.click(TASK_DROP_EDITS);
             page.click(target_ids::TASK_CLOSE);
-            page.click(PRINCIPLES_NEW);
+            page.open_new(PRINCIPLES_NEW);
             shot(&mut page, "new");
-            page.click(PRINCIPLE_CANCEL);
+            page.click(ASSET_CANCEL);
             page.show_tab(ProjectPageView::Tasks);
             page.select(&task);
             shot(&mut page, "task");

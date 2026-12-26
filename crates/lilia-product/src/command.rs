@@ -38,6 +38,25 @@ pub enum ProductCommand {
     },
 }
 
+impl ProductCommand {
+    /// Tells whether it is the same command. It is that too when it runs again after a commit.
+    pub(crate) fn without_commit(&self) -> Self {
+        let mut command = self.clone();
+        let content = match &mut command {
+            Self::CreateAsset(new) => Some(&mut new.content),
+            Self::ChangeAsset {
+                change: AssetChange::Edit(patch),
+                ..
+            } => patch.content.as_mut(),
+            _ => None,
+        };
+        if let Some(AssetContent::Diagram(diagram)) = content {
+            diagram.commit = None;
+        }
+        command
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NewTask {
     pub project_id: ProjectId,
@@ -220,19 +239,20 @@ pub struct NewMilestoneNote {
     pub conversation: ConversationId,
 }
 
-/// Texts are stored without space around them. See [`crate::PRINCIPLE_MAX_CHARS`] and
-/// [`crate::PRINCIPLE_TITLE_MAX_CHARS`] for how long they may be.
+/// Texts are stored without space around them. See [`crate::ASSET_TITLE_MAX_CHARS`],
+/// [`crate::PRINCIPLE_MAX_CHARS`] and [`crate::DIAGRAM_MAX_CHARS`] for how long they may be.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NewAsset {
     pub project_id: ProjectId,
     pub content: AssetContent,
+    /// [`AssetUsage::Disabled`] for a diagram.
     pub usage: AssetUsage,
 }
 
 /// Fields left at `None` stay as they are.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct AssetPatch {
-    /// Becomes a new version, unless the current one says the same.
+    /// Of the same kind. Becomes a new version, unless the current one says the same.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<AssetContent>,
     #[serde(skip_serializing_if = "Option::is_none")]

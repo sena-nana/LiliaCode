@@ -9,13 +9,14 @@ use lilia_product::{
 use mutsuki_agent_contracts::{AgentError, AgentResult, PermissionRequest};
 use serde_json::{Value, json};
 
+use crate::asset;
 use crate::input::{CreateInput, UpdateAction, WriteInput};
 use crate::scope::{
     command_error, milestone, milestones_in_scope, open_milestone, product_error, task_in_scope,
 };
 use crate::text::shown;
 use crate::view;
-use crate::{Outdated, TaskScope, principle};
+use crate::{Outdated, TaskScope, TaskTools, diagram, principle};
 
 /// A call to be approved. The same call always yields the same key, however often it runs.
 pub(crate) struct Call {
@@ -51,12 +52,17 @@ impl Call {
 }
 
 pub(crate) fn run(
-    service: &ProductService,
+    tools: &TaskTools,
     scope: &TaskScope,
     call: &Call,
     input: WriteInput,
 ) -> AgentResult<Value> {
-    let (command, revision) = command(service, scope, input)?;
+    let service = &tools.service;
+    let commit = || match &call.actor {
+        Actor::Agent { session } => (tools.commits)(session.as_str()),
+        _ => None,
+    };
+    let (command, revision) = command(service, scope, input, commit)?;
     let done = match &command {
         ProductCommand::ChangeTask { id, .. } => {
             task_in_scope(service, scope, id)?;
@@ -76,7 +82,8 @@ pub(crate) fn run(
             if let Some(current) = error.current_task() {
                 Ok(stale("task", view::task(&shown(current.clone()))))
             } else if let Some(current) = error.current_asset() {
-                Ok(stale("principle", principle::full(current)))
+                let kind = current.current.content.kind();
+                Ok(stale(asset::field(kind), asset::full(current)))
             } else {
                 Err(refusal(service, scope, &command, error))
             }
@@ -104,7 +111,7 @@ pub(crate) fn would_apply(
     call: &Call,
     input: WriteInput,
 ) -> AgentResult<()> {
-    let (command, revision) = command(service, scope, input)?;
+    let (command, revision) = command(service, scope, input, || None)?;
     let error = match service.check(&call.meta(revision)?, &command) {
         Ok(()) | Err(CommandError::NoteOutdated) => return Ok(()),
         Err(error) => error,
@@ -114,7 +121,7 @@ pub(crate) fn would_apply(
             Err(unknown_revision(given, task))
         }
         (Some(given), _, Some(asset)) if given.get() > asset.revision.get() => {
-            Err(principle::unknown_revision(given, asset))
+            Err(asset::unknown_revision(given, asset))
         }
         (_, None, None) => Err(refusal(service, scope, &command, error)),
         _ => Ok(()),
@@ -160,6 +167,7 @@ fn command(
     service: &ProductService,
     scope: &TaskScope,
     input: WriteInput,
+    commit: impl FnOnce() -> Option<String>,
 ) -> AgentResult<(ProductCommand, Option<ExpectedRevision>)> {
     let (id, revision, change) = match input {
         WriteInput::Create(input) => {
@@ -186,6 +194,13 @@ fn command(
             let revision = input.revision;
             let command = principle::update_command(service, scope, input)?;
             return Ok((command, Some(revision)));
+        }
+        WriteInput::CreateDiagram(input) => {
+            return Ok((diagram::create_command(scope, &input, commit()), None));
+        }
+        WriteInput::UpdateDiagram(input) => {
+            let command = diagram::update_command(service, scope, &input, commit())?;
+            return Ok((command, Some(input.revision)));
         }
         WriteInput::Update(input) => (
             input.task_id,
@@ -234,7 +249,9 @@ fn written(outcome: &CommandOutcome, done: &str) -> Value {
     };
     let tasks = outcome.tasks();
     if let Some(asset) = outcome.asset() {
-        json!({ "result": result, "principle": principle::receipt(asset) })
+        let mut written = json!({ "result": result });
+        written[asset::field(asset.current.content.kind())] = asset::receipt(asset);
+        written
     } else if let Some(milestone) = outcome.milestone() {
         json!({ "result": result, "milestone_id": milestone.id })
     } else if !tasks.is_empty() {

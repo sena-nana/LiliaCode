@@ -9,9 +9,9 @@ use lilia_product::{TaskChange, TaskPatch, allowed_statuses, readiness, waiting_
 use nana_ui::runtime::view::{Store, StorePath, untrack};
 
 use super::{
-    AutomationsStore, MilestoneDraft, NewMilestoneDraft, OverviewAnswer, PrincipleDraft,
-    PrinciplesStore, PrinciplesStoreStoreFields, UsageAnswer, WorkbenchStore,
-    WorkbenchStoreStoreFields, has_unsaved_automation,
+    AssetDraft, AssetsStore, AssetsStoreStoreFields, AutomationsStore, MilestoneDraft,
+    NewMilestoneDraft, OverviewAnswer, UsageAnswer, WorkbenchStore, WorkbenchStoreStoreFields,
+    has_unsaved_automation,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,7 +74,7 @@ pub struct ProjectPageStore {
     pub new_milestone_open: bool,
     pub new_milestone: NewMilestoneDraft,
     pub automations: AutomationsStore,
-    pub principles: PrinciplesStore,
+    pub assets: AssetsStore,
 }
 
 /// The agents of the roles of a task. A role without one has the default agent.
@@ -747,9 +747,9 @@ pub fn has_unsaved_text(store: Store<WorkbenchStore>) -> bool {
             || page.new_task().get().has_text()
             || page.new_milestone().get().has_text()
             || page
-                .principles()
+                .assets()
                 .drafts()
-                .with(|drafts| drafts.values().any(PrincipleDraft::is_edited))
+                .with(|drafts| drafts.values().any(AssetDraft::is_edited))
             || has_unsaved_automation(store)
     })
 }

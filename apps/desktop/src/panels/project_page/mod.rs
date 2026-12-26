@@ -1,12 +1,17 @@
-//! The overview of a project and its tasks, milestones, automations and design principles: a list and,
+//! The overview of a project and its tasks, milestones, automations, design principles and diagrams: a list and,
 //! beside it, the one being looked at.
 
+mod asset_detail;
+mod asset_history;
 mod automation_detail;
 mod automation_editor;
 mod automations;
 mod date_field;
 mod dependencies;
+mod design;
 mod detail;
+mod diagram_detail;
+mod diagram_picture;
 mod list;
 mod milestone_detail;
 mod milestone_dialogs;
@@ -17,9 +22,6 @@ mod outputs;
 mod overview;
 mod parts;
 pub(super) mod picker;
-mod principle_detail;
-mod principle_history;
-mod principles;
 mod run_detail;
 mod steps;
 mod task_principles;
@@ -27,6 +29,7 @@ mod task_team;
 
 pub use automation_editor::build_automation_editor;
 pub use dependencies::build_start_early_dialog;
+pub use diagram_picture::build_enlarged_diagram;
 pub use milestone_dialogs::{build_complete_early_dialog, build_new_milestone_dialog};
 pub use new_task::build_new_task_dialog;
 pub(super) use outputs::beside_outputs;
@@ -49,13 +52,13 @@ use nana_ui::runtime::{
 use nana_ui::theme::HAIRLINE;
 use nana_ui::{ButtonKind, Icon};
 
-use crate::messages::{AutomationMsg, DesktopMessage, MilestoneMsg, PrincipleMsg, ProjectPageMsg};
+use crate::messages::{AutomationMsg, DesktopMessage, MilestoneMsg, ProjectPageMsg};
 use crate::panels::left_rail::format_relative_time_compact;
 use crate::store::{
-    AutomationsStoreStoreFields, ConversationAttention, ConversationRow, OutputsStoreStoreFields,
-    PrinciplesStoreStoreFields, ProjectPageStoreStoreFields, ProjectPageView,
-    ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, conversation_attention,
-    count_automations, count_principles, project_view, show_project_view,
+    AssetsStoreStoreFields, AutomationsStoreStoreFields, ConversationAttention, ConversationRow,
+    OutputsStoreStoreFields, ProjectPageStoreStoreFields, ProjectPageView, ShellStoreStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields, conversation_attention, count_assets,
+    count_automations, project_view, show_project_view,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -95,7 +98,7 @@ pub fn build_project_page(store: Store<WorkbenchStore>) -> impl IntoView {
                     automations.selected().get()
                 }
             }
-            ProjectPageView::Design => page.principles().selected().get(),
+            ProjectPageView::Design => page.assets().selected().get(),
         };
         (view, id, is_run)
     };
@@ -148,7 +151,7 @@ pub fn build_project_page(store: Store<WorkbenchStore>) -> impl IntoView {
                 ProjectPageView::Automations => {
                     automation_detail::build_automation(store, id).into_any()
                 }
-                ProjectPageView::Design => principle_detail::build_principle(store, id).into_any(),
+                ProjectPageView::Design => asset_detail::build_asset(store, id).into_any(),
             });
             build_aside(narrow, detail)
         }),
@@ -174,7 +177,7 @@ fn build_side(store: Store<WorkbenchStore>) -> impl IntoView {
                 ProjectPageView::Tasks => list::build_list(store).into_any(),
                 ProjectPageView::Milestones => milestones::build_milestones(store).into_any(),
                 ProjectPageView::Automations => automations::build_automations(store).into_any(),
-                ProjectPageView::Design => principles::build_principles(store).into_any(),
+                ProjectPageView::Design => design::build_design(store).into_any(),
             },
         ),
     ))
@@ -216,7 +219,7 @@ fn build_header(store: Store<WorkbenchStore>) -> impl IntoView {
         })
     });
     let automations = computed(move || count_automations(store));
-    let principles = computed(move || count_principles(store));
+    let assets = computed(move || count_assets(store));
     let compact = signal(false);
     let tabs = dynamic(
         move || counted.get(),
@@ -255,15 +258,15 @@ fn build_header(store: Store<WorkbenchStore>) -> impl IntoView {
                 tab(
                     ProjectPageView::Design,
                     "设计",
-                    principles,
-                    target_ids::PRINCIPLES_TAB,
+                    assets,
+                    target_ids::DESIGN_TAB,
                 ),
             ))
         },
     );
     let create = dynamic(
         move || (project_view(store), compact.get()),
-        |&(view, compact)| {
+        move |&(view, compact)| {
             let (label, target, message): (_, _, fn() -> ProjectPageMsg) = match view {
                 ProjectPageView::Overview => return ().into_any(),
                 ProjectPageView::Tasks => ("新建任务", target_ids::TASKS_NEW, || {
@@ -279,9 +282,9 @@ fn build_header(store: Store<WorkbenchStore>) -> impl IntoView {
                         ProjectPageMsg::Automation(AutomationMsg::OpenNew)
                     })
                 }
-                ProjectPageView::Design => ("新建原则", target_ids::PRINCIPLES_NEW, || {
-                    ProjectPageMsg::Principle(PrincipleMsg::OpenNew)
-                }),
+                ProjectPageView::Design => {
+                    return design::build_create(store, compact).into_any();
+                }
             };
             if compact {
                 let create = IconButton::tool(tabler::PLUS, label).with_tooltip(label);

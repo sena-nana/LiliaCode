@@ -1,13 +1,14 @@
+pub mod assets;
 pub mod attention;
 mod automation_merge;
 pub mod automation_runs;
 pub mod automation_steps;
 pub mod automations;
 pub mod conversation;
+pub mod diagrams;
 pub mod milestones;
 pub mod outputs;
 pub mod overlay;
-pub mod principles;
 pub mod project_overview;
 pub mod project_page;
 pub mod schedule;
@@ -25,16 +26,17 @@ use nana_ui::runtime::view::{Store, StorePath};
 
 use crate::timeline::timeline_entries_from_harness;
 
+pub use assets::*;
 pub use attention::*;
 pub use automation_merge::{DraftField, FirstChange, merge_changes};
 pub use automation_runs::*;
 pub use automation_steps::*;
 pub use automations::*;
 pub use conversation::*;
+pub use diagrams::*;
 pub use milestones::*;
 pub use outputs::*;
 pub use overlay::*;
-pub use principles::*;
 pub use project_overview::*;
 pub use project_page::*;
 pub use schedule::*;

@@ -30,6 +30,7 @@ use crate::store::{
 use crate::target_ids;
 
 mod automations;
+mod diagrams;
 mod milestones;
 mod outputs;
 pub(super) mod overview;

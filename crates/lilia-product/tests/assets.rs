@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
 use lilia_contracts::{
-    Actor, AgentSessionRef, AssetContent, AssetUsage, DesignPrinciple, ExpectedRevision,
-    IdempotencyKey, ProductCommandMeta, ProductEntityKind, ProductError, ProductEvent, ProductTask,
-    Project, ProjectArchiveState, ProjectAsset, ProjectAssetId, ProjectId,
-    default_workspace_project_id,
+    Actor, AgentSessionRef, AssetContent, AssetUsage, DesignPrinciple, Diagram, DiagramEdge,
+    DiagramNode, ExpectedRevision, IdempotencyKey, ProductCommandMeta, ProductEntityKind,
+    ProductError, ProductEvent, ProductTask, Project, ProjectArchiveState, ProjectAsset,
+    ProjectAssetId, ProjectId, default_workspace_project_id,
 };
 use lilia_product::{
-    AssetChange, AssetField, AssetPatch, CommandError, CommandResult, CommandValue, NewAsset,
-    NewTask, PRINCIPLE_MAX_CHARS, PRINCIPLE_TITLE_MAX_CHARS, ProductCommand, ProductService,
-    TaskChange, asset_changes,
+    ASSET_TITLE_MAX_CHARS, AssetChange, AssetField, AssetPatch, CommandError, CommandResult,
+    CommandValue, DIAGRAM_MAX_CHARS, DIAGRAM_MAX_EDGES, DIAGRAM_MAX_NODES, NewAsset, NewTask,
+    PRINCIPLE_MAX_CHARS, ProductCommand, ProductService, TaskChange, asset_changes,
 };
 use lilia_storage::{HomeWriter, LiliaDataPaths, SqliteProductStore, WriterRole};
 
@@ -57,8 +57,7 @@ fn after(asset: Option<&ProjectAsset>) -> AssetChange {
 }
 
 fn text(asset: &ProjectAsset) -> &str {
-    let AssetContent::DesignPrinciple(principle) = &asset.current.content;
-    &principle.text
+    &asset.current.content.as_principle().unwrap().text
 }
 
 fn refused_field(result: CommandResult) -> String {
@@ -370,8 +369,7 @@ fn what_cannot_be_read_hides_no_other_version_and_can_be_deleted() {
 fn a_title_is_one_line_without_hidden_characters() {
     let bench = Bench::new();
     let asset = bench.asset(" 一个\n入口\u{202e} ");
-    let AssetContent::DesignPrinciple(stored) = &asset.current.content;
-    assert_eq!(stored.title, "一个 入口");
+    assert_eq!(asset.title(), "一个 入口");
     bench
         .try_create("p-1", principle("\u{202e}", "text"))
         .unwrap_err();
@@ -383,15 +381,12 @@ fn a_principle_keeps_to_the_limits() {
     let long = |count| "原".repeat(count);
     let title = refused_field(bench.try_create("p-1", principle(" ", "text")));
     assert_eq!(title, "title");
-    let title = principle(&long(PRINCIPLE_TITLE_MAX_CHARS + 1), "text");
+    let title = principle(&long(ASSET_TITLE_MAX_CHARS + 1), "text");
     assert_eq!(refused_field(bench.try_create("p-1", title)), "title");
     let empty = refused_field(bench.try_create("p-1", principle("A", "\n")));
     assert_eq!(empty, "text");
 
-    let mut full = principle(
-        &long(PRINCIPLE_TITLE_MAX_CHARS),
-        &long(PRINCIPLE_MAX_CHARS - 1),
-    );
+    let mut full = principle(&long(ASSET_TITLE_MAX_CHARS), &long(PRINCIPLE_MAX_CHARS - 1));
     full.examples = format!(" {} ", long(1));
     let asset = bench.try_create("p-1", full.clone()).unwrap();
     let asset = asset.asset().unwrap().clone();
@@ -578,4 +573,241 @@ fn assets_survive_a_restart() {
     let versions = bench.service.asset_versions(&asset.id, None, 10).unwrap();
     assert_eq!(versions.items.len(), 3);
     bench.change(&asset, use_it(AssetUsage::Always));
+}
+
+fn node(id: &str, name: &str) -> DiagramNode {
+    DiagramNode {
+        id: id.into(),
+        name: name.into(),
+        ..Default::default()
+    }
+}
+
+fn edge(from: &str, to: &str) -> DiagramEdge {
+    DiagramEdge {
+        from: from.into(),
+        to: to.into(),
+        note: String::new(),
+    }
+}
+
+/// An interface that writes through an entry into a database.
+fn diagram() -> Diagram {
+    Diagram {
+        title: "Writes".into(),
+        nodes: vec![
+            node("ui", "Interface"),
+            node("in", "Entry"),
+            node("db", "Data"),
+        ],
+        edges: vec![edge("ui", "in"), edge("in", "db")],
+        commit: Some("5a393f8a".into()),
+        ..Default::default()
+    }
+}
+
+fn redraw(diagram: Diagram) -> AssetChange {
+    AssetChange::Edit(AssetPatch {
+        content: Some(AssetContent::Diagram(diagram)),
+        usage: None,
+    })
+}
+
+impl Bench {
+    fn try_draw(&self, diagram: Diagram) -> CommandResult {
+        let new = NewAsset {
+            project_id: project_id("p-1"),
+            content: AssetContent::Diagram(diagram),
+            usage: AssetUsage::Disabled,
+        };
+        self.execute(ProductCommand::CreateAsset(new), None)
+    }
+
+    fn draw(&self, diagram: Diagram) -> ProjectAsset {
+        self.try_draw(diagram).unwrap().asset().unwrap().clone()
+    }
+}
+
+#[test]
+fn a_diagram_keeps_the_commit_it_was_written_at() {
+    let bench = Bench::new();
+    let asset = bench.draw(diagram());
+    let mut later = diagram();
+    later.commit = Some("bf52470".into());
+    let same = bench.try_change(&asset, redraw(later.clone())).unwrap();
+    assert!(same.events.is_empty());
+
+    later.nodes[1].note = "Checks the revision".into();
+    let asset = bench.change(&asset, redraw(later.clone()));
+    assert_eq!(asset.current.content, AssetContent::Diagram(later.clone()));
+    let restored = bench.change(&asset, AssetChange::Restore { version: 1 });
+    assert_eq!(restored.current.number, 3);
+    assert_eq!(restored.current.content, AssetContent::Diagram(diagram()));
+
+    later.commit = Some("--output=x".into());
+    let asset = bench.change(&restored, redraw(later));
+    let stored = asset.current.content.as_diagram().unwrap();
+    assert_eq!(stored.commit, None);
+}
+
+#[test]
+fn a_diagram_command_that_runs_again_after_a_commit_is_the_same_one() {
+    let bench = Bench::new();
+    let create = |commit: &str| {
+        let mut content = diagram();
+        content.commit = Some(commit.into());
+        ProductCommand::CreateAsset(NewAsset {
+            project_id: project_id("p-1"),
+            content: AssetContent::Diagram(content),
+            usage: AssetUsage::Disabled,
+        })
+    };
+    let first = bench.execute_as(agent(), "k", &create("5a393f8"), None);
+    let again = bench.execute_as(agent(), "k", &create("bf52470"), None);
+    let again = again.unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.asset(), first.unwrap().asset());
+}
+
+#[test]
+fn a_diagram_names_what_was_added_changed_and_removed() {
+    let before = diagram();
+    let mut after = diagram();
+    after.nodes[1] = DiagramNode {
+        path: "crates/product".into(),
+        ..node("in", "Service")
+    };
+    after.nodes.remove(0);
+    after.nodes.push(node("ai", "Agent"));
+    after.edges = vec![
+        DiagramEdge {
+            note: "in one transaction".into(),
+            ..edge("in", "db")
+        },
+        edge("ai", "in"),
+    ];
+    let content = AssetContent::Diagram;
+    let changes = asset_changes(&content(before.clone()), &content(after));
+    let found: Vec<_> = changes
+        .iter()
+        .map(|change| (change.field, change.before.as_str(), change.after.as_str()))
+        .collect();
+    use AssetField::{Edge, Node};
+    assert_eq!(
+        found,
+        [
+            (Node, "Interface", ""),
+            (Node, "Entry", "Service · crates/product"),
+            (Node, "", "Agent"),
+            (Edge, "Interface → Entry", ""),
+            (Edge, "Entry → Data", "Service → Data\nin one transaction"),
+            (Edge, "", "Agent → Service"),
+        ]
+    );
+    let mut renamed = before.clone();
+    renamed.nodes[1].name = "Service".into();
+    let changes = asset_changes(&content(before), &content(renamed));
+    assert_eq!(changes.len(), 1, "its edges are still the same");
+}
+
+#[test]
+fn a_diagram_that_makes_no_sense_or_is_too_large_is_refused() {
+    let bench = Bench::new();
+    let refused = |change: &dyn Fn(&mut Diagram)| {
+        let mut wrong = diagram();
+        change(&mut wrong);
+        refused_field(bench.try_draw(wrong))
+    };
+    assert_eq!(refused(&|one| one.title = " ".into()), "title");
+    assert_eq!(
+        refused(&|one| one.nodes[0].name = "\u{202e}".into()),
+        "nodes"
+    );
+    assert_eq!(refused(&|one| one.nodes[0].name = " Entry".into()), "nodes");
+    assert_eq!(refused(&|one| one.nodes[0].id = "in".into()), "nodes");
+    assert_eq!(refused(&|one| one.edges[0].to = "gone".into()), "edges");
+    assert_eq!(refused(&|one| one.edges.push(edge("ui", "in"))), "edges");
+    assert_eq!(
+        refused(&|one| one.note = "x".repeat(DIAGRAM_MAX_CHARS)),
+        "content"
+    );
+    assert_eq!(refused(&|one| *one = Diagram::default()), "title");
+    assert_eq!(refused(&|one| one.nodes.clear()), "nodes");
+    let mut full = Diagram {
+        title: "Full".into(),
+        nodes: (0..DIAGRAM_MAX_NODES)
+            .map(|at| node(&at.to_string(), &format!("n{at}")))
+            .collect(),
+        ..Default::default()
+    };
+    // There and back, and to itself.
+    full.edges = (0..DIAGRAM_MAX_EDGES)
+        .map(|at| (at / DIAGRAM_MAX_NODES, at % DIAGRAM_MAX_NODES))
+        .map(|(from, to)| edge(&from.to_string(), &to.to_string()))
+        .collect();
+    bench.draw(full.clone());
+    full.edges.push(edge("5", "5"));
+    assert_eq!(refused_field(bench.try_draw(full.clone())), "edges");
+    full.nodes.push(node("one more", "one more"));
+    assert_eq!(refused_field(bench.try_draw(full)), "nodes");
+}
+
+#[test]
+fn a_diagram_is_no_principle() {
+    let bench = Bench::new();
+    let drawn = bench.draw(diagram());
+    let written = bench.asset("A");
+    for (asset, change, field) in [
+        (&drawn, use_it(AssetUsage::Always), "usage"),
+        (&drawn, edit(principle("A", "text")), "content"),
+        (&written, redraw(diagram()), "content"),
+    ] {
+        assert_eq!(refused_field(bench.try_change(asset, change)), field);
+    }
+    let chosen = bench.choose(&bench.task(), &[&drawn]);
+    assert_eq!(refused_field(chosen), "principle_ids");
+}
+
+/// A program from before diagrams meets them as content of a kind it does not know.
+#[test]
+fn an_asset_of_an_unknown_kind_is_left_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = LiliaDataPaths::from_home(home.path());
+    let writer = HomeWriter::acquire(&paths, WriterRole::Desktop).unwrap();
+    let bench = Bench::on(Arc::new(SqliteProductStore::open(&writer).unwrap()));
+    let [first, unknown, last] = ["A", "B", "C"].map(|title| bench.asset(title));
+    let stored = || {
+        let path = LiliaDataPaths::from_home(home.path()).product_db();
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let read = "SELECT content_json FROM project_asset_versions WHERE asset_id = ?1";
+        conn.query_row(read, [unknown.id.as_str()], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    let kind = r#"{"kind":"map","value":{"places":[]}}"#;
+    let path = LiliaDataPaths::from_home(home.path()).product_db();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE project_asset_versions SET content_json = ?1 WHERE asset_id = ?2",
+            [kind, unknown.id.as_str()],
+        )
+        .unwrap();
+    assert_eq!(bench.titles("p-1"), ["A", "C"]);
+    assert_eq!(
+        bench
+            .service
+            .assets_in_project(&project_id("p-1"))
+            .unwrap()
+            .len(),
+        2
+    );
+    bench.change(&last, after(None));
+    bench.change(&first, edit(principle("A", "newer")));
+    let task = bench.choose(&bench.task(), &[&first]).unwrap();
+    assert_eq!(task.task().unwrap().principle_ids, [first.id]);
+    bench
+        .try_change(&unknown, use_it(AssetUsage::Always))
+        .unwrap_err();
+    bench.store.delete_project(&project_id("p-1")).unwrap();
+    assert_eq!(stored(), kind);
 }

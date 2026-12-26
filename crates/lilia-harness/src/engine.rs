@@ -11,7 +11,7 @@ use lilia_plugin_browser::{
 };
 use lilia_plugin_coding::{
     CONTEXT_PROVIDER_ID as CODING_CONTEXT_PROVIDER_ID, CodingContextRunner, CodingPluginConfig,
-    CodingToolRunner, LspManager,
+    CodingToolRunner, LspManager, git_head_commit,
 };
 use lilia_plugin_creator::{
     CONTEXT_PROVIDER_ID as CREATOR_CONTEXT_PROVIDER_ID, CreatorPluginConfig, CreatorPluginRunner,
@@ -1670,8 +1670,13 @@ impl LiliaAgentEngine {
         let task_tools = config.product_service.clone().map(|service| {
             let store = config.product_store.clone();
             let parents = config.subagent_parent_sessions.clone();
+            let workspaces = config.workspace_resolver.clone();
             TaskTools {
                 service,
+                commits: Arc::new(move |session_id: &str| {
+                    let workspace = workspaces.as_ref()?.resolve_workspace(Some(session_id));
+                    git_head_commit(&workspace.ok()?)
+                }),
                 scopes: Arc::new(move |session_id: &str| {
                     let Some(store) = &store else {
                         return Ok(None);
@@ -1681,7 +1686,7 @@ impl LiliaAgentEngine {
                         return Ok(None);
                     };
                     let mut scope = TaskScope::from(&store.get_conversation(&id)?);
-                    // A subagent only reads the principles of the project.
+                    // A subagent only reads the principles and diagrams of the project.
                     if main_session != session_id {
                         scope.task_id = None;
                     }

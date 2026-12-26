@@ -25,16 +25,17 @@ pub use crate::messages::{
     ProjectPageMsg, SettingsMsg, ShellMsg, TerminalBrowserMsg, WorkplaceMsg,
 };
 use crate::panels::{
-    build_automation_editor, build_center_stage, build_complete_early_dialog, build_left_rail,
-    build_new_milestone_dialog, build_new_task_dialog, build_start_early_dialog,
-    left_rail::build_sidebar_context_menu,
+    build_automation_editor, build_center_stage, build_complete_early_dialog,
+    build_enlarged_diagram, build_left_rail, build_new_milestone_dialog, build_new_task_dialog,
+    build_start_early_dialog, left_rail::build_sidebar_context_menu,
 };
 use crate::store::{
-    AutomationsStoreStoreFields, BrowserStoreStoreFields, ConversationOverlaysStoreStoreFields,
-    ConversationStoreStoreFields, MergeStoreStoreFields, ModalSurface, ProjectPageStoreStoreFields,
-    SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
-    WorkplaceStoreStoreFields, activate_dock_tab, dock_id_for_tab, normalize_right_panel,
+    AssetsStoreStoreFields, AutomationsStoreStoreFields, BrowserStoreStoreFields,
+    ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, MergeStoreStoreFields,
+    ModalSurface, ProjectPageStoreStoreFields, SettingsEditor, SettingsStoreStoreFields,
+    ShellStoreStoreFields, SubagentsStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkbenchTab, WorkplaceStoreStoreFields, activate_dock_tab,
+    dock_id_for_tab, normalize_right_panel,
 };
 
 const TOAST_MAX_WIDTH: f32 = 460.0;
@@ -122,6 +123,7 @@ pub struct MountedWorkbenchHandles {
     pub new_milestone_dialog: Entity<Dialog>,
     pub automation_editor: Entity<Dialog>,
     pub complete_early_dialog: Entity<Dialog>,
+    pub enlarged_diagram_dialog: Entity<Dialog>,
     pub sidebar_context_menu: Entity<AnchoredActionMenu>,
     pub targets: crate::target_ids::TargetRegistry,
     pub dispatcher: DesktopDispatcher,
@@ -316,7 +318,7 @@ pub fn mount_workbench_view_with_handles(
                         (
                             new_milestone_dialog,
                             automation_editor,
-                            complete_early_dialog,
+                            (complete_early_dialog, enlarged_diagram_dialog),
                             project_commands_dialog,
                             replace_answers_dialog,
                         ),
@@ -354,6 +356,7 @@ pub fn mount_workbench_view_with_handles(
         let new_milestone_dialog_ref = entity_ref::<Dialog>();
         let automation_editor_ref = entity_ref::<Dialog>();
         let complete_early_dialog_ref = entity_ref::<Dialog>();
+        let enlarged_diagram_dialog_ref = entity_ref::<Dialog>();
         let sidebar_context_menu_ref = entity_ref::<AnchoredActionMenu>();
 
         let title_leading = titlebar::build_title_leading(store, breadcrumb_ref);
@@ -395,6 +398,7 @@ pub fn mount_workbench_view_with_handles(
         let new_milestone_dialog = build_new_milestone_dialog(store, new_milestone_dialog_ref);
         let automation_editor = build_automation_editor(store, automation_editor_ref);
         let complete_early_dialog = build_complete_early_dialog(store, complete_early_dialog_ref);
+        let enlarged_diagram_dialog = build_enlarged_diagram(store, enlarged_diagram_dialog_ref);
         let sidebar_context_menu = build_sidebar_context_menu(store, sidebar_context_menu_ref);
 
         let mut shell_style = NodeStyle::default();
@@ -452,6 +456,7 @@ pub fn mount_workbench_view_with_handles(
         .overlay(new_milestone_dialog)
         .overlay(automation_editor)
         .overlay(complete_early_dialog)
+        .overlay(enlarged_diagram_dialog)
         .overlay(sidebar_context_menu)
         .overlay(replace_answers_dialog)
         .overlay(project_commands_dialog);
@@ -488,7 +493,7 @@ pub fn mount_workbench_view_with_handles(
                             (
                                 new_milestone_dialog_ref,
                                 automation_editor_ref,
-                                complete_early_dialog_ref,
+                                (complete_early_dialog_ref, enlarged_diagram_dialog_ref),
                                 project_commands_dialog_ref,
                                 replace_answers_dialog_ref,
                             ),
@@ -521,6 +526,7 @@ pub fn mount_workbench_view_with_handles(
         let new_milestone_dialog_id = new_milestone_dialog.stable_id();
         let automation_editor_id = automation_editor.stable_id();
         let complete_early_dialog_id = complete_early_dialog.stable_id();
+        let enlarged_diagram_dialog_id = enlarged_diagram_dialog.stable_id();
         let sidebar_context_menu_id = sidebar_context_menu.stable_id();
         cx.on(overlay_host, move |_, closing: &OverlayClosing, view_cx| {
             if closing.root == sidebar_context_menu_id
@@ -563,6 +569,16 @@ pub fn mount_workbench_view_with_handles(
                     .is_some()
             {
                 store.project_page().complete_early().set(None);
+            }
+            if closing.root == enlarged_diagram_dialog_id
+                && store
+                    .project_page()
+                    .assets()
+                    .enlarged()
+                    .get_untracked()
+                    .is_some()
+            {
+                store.project_page().assets().enlarged().set(None);
             }
             if closing.root == project_commands_dialog_id
                 && store.shell().project_commands().get_untracked().is_some()
@@ -746,6 +762,7 @@ pub fn mount_workbench_view_with_handles(
         new_milestone_dialog,
         automation_editor,
         complete_early_dialog,
+        enlarged_diagram_dialog,
         sidebar_context_menu,
         targets,
         dispatcher,

@@ -1145,13 +1145,15 @@ impl LiliaDesktopApp {
         settings
             .isolation_network_allowed()
             .set(prefs.network_allowed);
-        settings.draft_isolation_writable_paths().set(
-            prefs
-                .writable_paths
-                .iter()
-                .map(|path| path.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("\n"),
+        let paths: Vec<_> = prefs
+            .writable_paths
+            .iter()
+            .map(|path| path.to_string_lossy())
+            .collect();
+        show_saved(
+            settings.draft_isolation_writable_paths(),
+            settings.saved_isolation_writable_paths(),
+            paths.join("\n"),
         );
         settings
             .isolation_support()
@@ -1181,7 +1183,12 @@ impl LiliaDesktopApp {
     fn sync_flow_cost_limit(&self, store: Store<WorkbenchStore>) {
         let limit = self.harness_read().flow_cost_limit_cents();
         let limit = limit.map(cents_text).unwrap_or_default();
-        store.settings().draft_flow_cost_limit().set(limit);
+        let settings = store.settings();
+        show_saved(
+            settings.draft_flow_cost_limit(),
+            settings.saved_flow_cost_limit(),
+            limit,
+        );
     }
 
     pub(in crate::app) fn save_flow_cost_limit(
@@ -1197,17 +1204,13 @@ impl LiliaDesktopApp {
         let Ok(limit) = parse_cost_limit_cents(&typed) else {
             return Ok(());
         };
-        let before = self.harness_read().flow_cost_limit_cents();
-        let before = before.map(cents_text).unwrap_or_default();
         self.harness_read().set_flow_cost_limit_cents(limit)?;
-        self.sync_flow_cost_limit(store);
         for session in self.windows.values() {
-            // What the user types in another window stays.
-            let shown = session.store.settings().draft_flow_cost_limit();
-            if shown.get_untracked() == before {
-                self.sync_flow_cost_limit(session.store);
-            }
+            self.sync_flow_cost_limit(session.store);
         }
+        let settings = store.settings();
+        let saved = settings.saved_flow_cost_limit().get_untracked();
+        settings.draft_flow_cost_limit().set(saved);
         self.show_toast(store, "success", "已保存费用上限");
         self.sync_window_toast(window_id, cx)?;
         cx.flush_reactive()?;
@@ -1991,6 +1994,18 @@ fn custom_profile_row(
         instruction_preview,
         is_active: profile.spec.profile_id == active_profile_id,
     }
+}
+
+/// What the user typed and did not save yet stays.
+fn show_saved(
+    draft: impl StorePath<Value = String>,
+    saved: impl StorePath<Value = String>,
+    now: String,
+) {
+    if draft.get_untracked() == saved.get_untracked() {
+        draft.set(now.clone());
+    }
+    saved.set(now);
 }
 
 pub(in crate::app) fn collect_providers_sync_payload(

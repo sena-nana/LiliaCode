@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use lilia_contracts::{
-    Actor, AgentSessionBinding, AgentSessionRef, AssetContent, AssetUsage, BindingId,
+    Actor, AgentSessionBinding, AgentSessionRef, AssetContent, AssetKind, AssetUsage, BindingId,
     ConversationId, DesignPrinciple, IdempotencyKey, ProductCommandMeta, ProductConversation,
     ProductMilestone, ProductMilestoneStatus, ProductRevision, ProductTask, ProductTaskStatus,
     Project, ProjectArchiveState, ProjectAsset, ProjectId, TaskId,
@@ -99,6 +99,7 @@ impl Bench {
             tools: TaskTools {
                 service: Arc::new(ProductService::new(store.clone())),
                 scopes,
+                commits: Arc::new(|_| Some("5a393f8a".into())),
             },
             store,
         }
@@ -1201,7 +1202,7 @@ fn an_agent_changes_the_text_of_a_principle_with_approval() {
 
     // Whoever read the first version hears what the second one says.
     let card = bench.describe("principle.update", update.clone());
-    assert_eq!(card.outdated, Some(Outdated::Principle));
+    assert_eq!(card.outdated, Some(Outdated::Asset(AssetKind::Principle)));
     let stale = bench.call("principle.update", "late", update).unwrap();
     assert_eq!(stale["result"], "stale");
     assert_eq!(stale["principle"]["scope"], "访问网络的操作");
@@ -1441,4 +1442,172 @@ fn a_note_is_saved_for_the_milestone_the_model_read_and_changes_nothing_else() {
     let asked = asked.approval.unwrap().request;
     let card = describe_approval(&bench.tools, &asked, &last);
     assert_eq!(card.unwrap().unwrap().outdated, Some(Outdated::Milestone));
+}
+
+fn diagram() -> Value {
+    json!({
+        "title": "写入",
+        "note": "只有一条路",
+        "nodes": [
+            { "id": "ui", "name": "界面" },
+            { "id": "in", "name": "入口", "note": "检查修订号", "path": "crates/lilia-product" },
+            { "id": "db", "name": "数据" }
+        ],
+        "edges": [
+            { "from": "ui", "to": "in" },
+            { "from": "in", "to": "db", "note": "一次提交" }
+        ]
+    })
+}
+
+fn rewrite(label: &'static str, before: Option<&str>, after: Option<&str>) -> ApprovalChange {
+    ApprovalChange::Rewrite {
+        label,
+        before: before.map(str::to_owned),
+        after: after.map(str::to_owned),
+    }
+}
+
+#[test]
+fn an_agent_draws_and_changes_a_diagram_with_approval() {
+    let bench = Bench::new();
+    let card = bench.describe("diagram.create", diagram());
+    assert_eq!(card.title, "在项目“p-1”中新建架构图：写入");
+    assert_eq!(
+        card.changes,
+        [
+            rewrite(
+                "增加节点",
+                None,
+                Some("界面\n\n入口 · crates/lilia-product\n　　检查修订号\n\n数据")
+            ),
+            rewrite(
+                "增加连线",
+                None,
+                Some("界面 → 入口\n\n入口 → 数据\n　　一次提交")
+            ),
+            rewrite("说明", None, Some("只有一条路")),
+        ]
+    );
+    let made = bench.call("diagram.create", "c", diagram()).unwrap();
+    let again = bench.call("diagram.create", "c", diagram()).unwrap();
+    assert_eq!(again["result"], "already_applied");
+    let id = made["diagram"]["id"].clone();
+    let get = || {
+        bench
+            .call("diagram.get", "g", json!({ "diagram_id": id }))
+            .unwrap()
+    };
+    assert_eq!(get()["commit"], "5a393f8a");
+    assert_eq!(get()["edges"][1]["note"], "一次提交");
+    let listed = bench.call("diagram.get", "l", json!({})).unwrap();
+    assert_eq!(
+        listed,
+        json!({ "diagrams": [made["diagram"].clone()], "total": 1 })
+    );
+
+    let mut nodes = diagram()["nodes"].clone();
+    nodes[0] = json!({ "id": "ai", "name": "代理" });
+    nodes[1]["name"] = json!("服务");
+    let update = json!({
+        "diagram_id": id,
+        "revision": get()["revision"],
+        "nodes": nodes,
+        "edges": [{ "from": "ai", "to": "in" }, { "from": "in", "to": "db", "note": "一次提交" }]
+    });
+    let card = bench.describe("diagram.update", update.clone());
+    assert_eq!(card.title, "修改架构图：写入");
+    let node = |name: &str| format!("{name} · crates/lilia-product\n　　检查修订号");
+    assert_eq!(
+        card.changes,
+        [
+            rewrite("修改节点", Some(&node("入口")), Some(&node("服务"))),
+            rewrite("删除节点", Some("界面"), None),
+            rewrite("增加节点", None, Some("代理")),
+            rewrite("删除连线", Some("界面 → 入口"), None),
+            rewrite("增加连线", None, Some("代理 → 服务")),
+        ]
+    );
+    bench.call("diagram.update", "u", update.clone()).unwrap();
+    assert_eq!(
+        (&get()["version"], &get()["note"]),
+        (&json!(2), &json!("只有一条路"))
+    );
+
+    let card = bench.describe("diagram.update", update.clone());
+    assert_eq!(card.outdated, Some(Outdated::Asset(AssetKind::Diagram)));
+    let stale = bench.call("diagram.update", "late", update).unwrap();
+    assert_eq!(stale["result"], "stale");
+    assert_eq!(stale["diagram"]["nodes"][0]["name"], "代理");
+}
+
+#[test]
+fn a_card_shows_every_part_of_a_large_diagram() {
+    let bench = Bench::new();
+    let nodes: Vec<Value> = (0..100)
+        .map(|at| json!({ "id": at.to_string(), "name": format!("第{at}个部分"), "note": "长".repeat(50) }))
+        .collect();
+    let mut input = diagram();
+    input["nodes"] = json!(nodes);
+    input["edges"] = json!([]);
+    input["note"] = json!("");
+    let card = bench.describe("diagram.create", input);
+    let text = card.to_text();
+    assert!((0..100).all(|at| text.contains(&format!("第{at}个部分"))));
+    assert_eq!(text.matches('长').count(), 5_000);
+}
+
+#[test]
+fn diagrams_are_not_offered_as_principles_and_make_sense() {
+    let bench = Bench::new();
+    let made = bench.call("diagram.create", "c", diagram()).unwrap();
+    let id = made["diagram"]["id"].clone();
+    let principle = bench.principle("p-1", "Own", "here", AssetUsage::Always);
+    let foreign = {
+        let task = bench.principle("p-2", "Foreign", "elsewhere", AssetUsage::Always);
+        task.id
+    };
+
+    let parts = principles_context(&bench.tools, SESSION, |_| true);
+    assert!(parts.iter().all(|part| !part.text.contains("写入")));
+    let listed = bench.call("principle.list", "l", json!({})).unwrap();
+    assert_eq!(listed["total"], 1);
+    let none = "agent.not_found";
+    assert_eq!(
+        bench.refusal("principle.get", json!({ "principle_id": id })),
+        none
+    );
+    let as_principle = json!({ "principle_id": id, "revision": 1, "text": "x" });
+    assert_eq!(bench.refusal("principle.update", as_principle), none);
+    for id in [&principle.id, &foreign] {
+        assert_eq!(
+            bench.refusal("diagram.get", json!({ "diagram_id": id })),
+            none
+        );
+        let update = json!({ "diagram_id": id, "revision": 1, "title": "x" });
+        assert_eq!(bench.refusal("diagram.update", update), none);
+    }
+
+    let refused = |change: &dyn Fn(&mut Value)| {
+        let mut input = diagram();
+        change(&mut input);
+        let asked = request("diagram.create", "call", input.clone());
+        let asked = asked.approval.unwrap().request;
+        check_call(&bench.tools, &asked, &input).unwrap_err();
+        bench.refusal("diagram.create", input)
+    };
+    refused(&|input| input["edges"][0]["to"] = json!("gone"));
+    refused(&|input| input["nodes"][0]["name"] = json!("入口"));
+    refused(&|input| input["nodes"] = json!([]));
+    refused(&|input| input["commit"] = json!("5a393f8"));
+    let revision = made["diagram"]["revision"].clone();
+    for fields in [json!({}), json!({ "title": "写入" })] {
+        let mut input = json!({ "diagram_id": id, "revision": revision });
+        let fields = fields.as_object().unwrap().clone();
+        input.as_object_mut().unwrap().extend(fields);
+        assert_eq!(
+            bench.refusal("diagram.update", input),
+            "agent.invalid_input"
+        );
+    }
 }

@@ -63,6 +63,7 @@ fn tools_and_context_answer_through_their_runners() {
     let tools = TaskTools {
         service: Arc::new(ProductService::new(store)),
         scopes: Arc::new(move |_: &str| Ok(Some(scope.clone()))),
+        commits: Arc::new(|_| None),
     };
 
     let request = AgentToolExecuteRequest {

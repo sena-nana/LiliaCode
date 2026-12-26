@@ -23,7 +23,7 @@ use crate::input::{
     WriteInput,
 };
 use crate::scope::{ScopeResolver, resolve};
-use crate::{principle, view, write};
+use crate::{diagram, principle, view, write};
 
 pub const PLUGIN_ID: &str = "lilia.plugin.project";
 pub const TOOLS_RUNNER_ID: &str = "lilia.plugin.project.tools.runner";
@@ -44,8 +44,12 @@ pub const PRINCIPLE_GET: &str = "principle.get";
 pub const PRINCIPLE_CREATE: &str = "principle.create";
 pub const PRINCIPLE_UPDATE: &str = "principle.update";
 
+pub(crate) const DIAGRAM_GET: &str = "diagram.get";
+pub const DIAGRAM_CREATE: &str = "diagram.create";
+pub const DIAGRAM_UPDATE: &str = "diagram.update";
+
 /// The tools that change something, for hosts that must keep them from a session.
-pub const WRITE_TOOLS: [&str; 7] = [
+pub const WRITE_TOOLS: [&str; 9] = [
     CREATE,
     CREATE_MANY,
     UPDATE,
@@ -53,6 +57,8 @@ pub const WRITE_TOOLS: [&str; 7] = [
     SAVE_MILESTONE_NOTE,
     PRINCIPLE_CREATE,
     PRINCIPLE_UPDATE,
+    DIAGRAM_CREATE,
+    DIAGRAM_UPDATE,
 ];
 
 #[derive(Clone, Debug)]
@@ -305,6 +311,7 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
     ];
     tools.extend(principle::descriptors());
+    tools.extend(diagram::descriptors());
     tools
 }
 
@@ -353,7 +360,12 @@ pub fn tools_plugin_descriptor() -> AgentKitPluginDescriptor {
 pub struct TaskTools {
     pub service: Arc<ProductService>,
     pub scopes: ScopeResolver,
+    pub commits: CommitResolver,
 }
+
+/// The current Git commit where an agent session works, for what is written about the code. `None`
+/// without a repository.
+pub type CommitResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 pub fn tools_plugin(tools: TaskTools) -> PluginBuilder {
     PluginBuilder::new(PLUGIN_ID)
@@ -413,10 +425,11 @@ pub fn execute_tool_request(
             principle::list(&tools.service, &scope()?, &input::parse(&request.input)?)
         }
         PRINCIPLE_GET => principle::get(&tools.service, &scope()?, &input::parse(&request.input)?),
+        DIAGRAM_GET => diagram::get(&tools.service, &scope()?, &input::parse(&request.input)?),
         name if WRITE_TOOLS.contains(&name) => {
             let call = write::Call::new(&approved(request)?.request)?;
             let input = WriteInput::parse(name, &request.input)?;
-            write::run(&tools.service, &scope()?, &call, input)
+            write::run(tools, &scope()?, &call, input)
         }
         name => Err(unknown(name)),
     }

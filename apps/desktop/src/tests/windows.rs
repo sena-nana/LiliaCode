@@ -215,9 +215,12 @@ fn the_settings_of_one_window_show_agents_and_the_limit_saved_in_the_other() {
     let mut windows = TwoWindows::open();
     let stores = [MAIN, windows.other].map(|window| windows.running.store(window));
     let [here, there] = stores.map(|store| store.settings());
-    for settings in [here, there] {
-        settings.draft_flow_cost_limit().set(cents_text(1_000));
-    }
+    windows
+        .running
+        .turn_until("both show the limit of a new home", |_| {
+            let limits = [here, there].map(|one| one.draft_flow_cost_limit().get_untracked());
+            limits.iter().all(|limit| *limit == cents_text(1_000))
+        });
     here.draft_flow_cost_limit().set("2.50".into());
     windows.dispatch(MAIN, SettingsMsg::SaveFlowCostLimit);
     windows.running.turn_until("both show the limit", |_| {
@@ -231,6 +234,59 @@ fn the_settings_of_one_window_show_agents_and_the_limit_saved_in_the_other() {
         agents.with(|agents| agents.iter().any(|one| one.name == "reviewer"))
     });
     assert_eq!(there.draft_flow_cost_limit().get_untracked(), "3");
+}
+
+#[test]
+fn what_the_user_types_in_the_settings_stays_until_it_is_saved() {
+    let mut windows = TwoWindows::open();
+    let settings = windows.running.store(MAIN).settings();
+    let typed = || {
+        [
+            settings.draft_flow_cost_limit().get_untracked(),
+            settings.draft_isolation_writable_paths().get_untracked(),
+            settings.draft_remote_pc_name().get_untracked(),
+            settings.draft_remote_port().get_untracked(),
+        ]
+    };
+    let own = ["3", "/srv/cache ", "", ""].map(String::from);
+    settings.draft_flow_cost_limit().set(own[0].clone());
+    settings
+        .draft_isolation_writable_paths()
+        .set(own[1].clone());
+    settings.draft_remote_pc_name().set(own[2].clone());
+    settings.draft_remote_port().set(own[3].clone());
+
+    let shown = windows.main_conversation.clone();
+    windows.dispatch(MAIN, ShellMsg::ForkConversation(shown.clone()));
+    windows.running.turn_until("the copy is shown", |running| {
+        let active = running.store(MAIN).shell().active_conversation_id();
+        active.get_untracked() != shown
+    });
+    assert_eq!(typed(), own);
+    let is_allowed = settings.isolation_network_allowed().get_untracked();
+    windows.dispatch(
+        MAIN,
+        SettingsMsg::ToggleCommandIsolationNetwork(!is_allowed),
+    );
+    windows.running.turn_until("the switch is changed", |_| {
+        settings.isolation_network_allowed().get_untracked() != is_allowed
+    });
+    assert_eq!(typed(), own);
+
+    windows.dispatch(MAIN, SettingsMsg::SaveFlowCostLimit);
+    windows.dispatch(MAIN, SettingsMsg::SaveCommandIsolationPaths);
+    windows
+        .running
+        .turn_until("the fields show what is saved", |_| {
+            let [limit, paths, ..] = typed();
+            limit == "3.00" && paths == "/srv/cache"
+        });
+    let there = windows.running.store(windows.other).settings();
+    windows
+        .running
+        .turn_until("the other window shows it", |_| {
+            there.draft_flow_cost_limit().get_untracked() == "3.00"
+        });
 }
 
 #[test]

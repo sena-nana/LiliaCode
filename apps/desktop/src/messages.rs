@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use lilia_contracts::{
-    MilestoneId, MilestoneNote, ProductMilestone, ProductRevision, ProductTask, ProductTaskStatus,
-    ProjectAsset, ProjectAssetId, TaskId,
+    AssetKind, MilestoneId, MilestoneNote, ProductMilestone, ProductRevision, ProductTask,
+    ProductTaskStatus, ProjectAsset, ProjectAssetId, TaskId,
 };
 use lilia_harness::{
     BrowserScope, CheckpointRestoreResult, ConversationChanges, DiscoveredProviderModel,
@@ -16,9 +16,9 @@ use nana_ui::theme::ThemeAppearance;
 use nana_ui_platform::WindowId;
 
 use crate::store::{
-    AwaitedMessage, ChangeView, ConversationRow, MessageHits, MilestoneField, OutputAct,
-    OutputGroup, OutputsAnswer, OverviewAnswer, ReviewComment, SettingsSection, TaskAgents,
-    TaskField, UsageAnswer, WorkbenchTab,
+    AwaitedMessage, ChangeView, ConversationRow, DiagramPart, MessageHits, MilestoneField,
+    OutputAct, OutputGroup, OutputsAnswer, OverviewAnswer, ReviewComment, SettingsSection,
+    TaskAgents, TaskField, UsageAnswer, WorkbenchTab,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,13 +36,23 @@ pub enum PendingConfirmAction {
         seen: Box<ProductMilestone>,
         message: String,
     },
-    DeletePrinciple {
+    DeleteAsset {
         /// As the user saw it when asked.
         seen: Box<ProjectAsset>,
         message: String,
     },
     /// The key of one that is being written.
-    DropNewPrinciple(String),
+    DropNewAsset {
+        kind: AssetKind,
+        key: String,
+    },
+    /// A node of a diagram the user edits, with its edges.
+    RemoveNode {
+        key: String,
+        id: String,
+        name: String,
+        edges: usize,
+    },
     ArchiveTask {
         task_id: String,
         message: String,
@@ -1664,7 +1674,7 @@ pub enum ProjectPageMsg {
     },
     Milestone(MilestoneMsg),
     Automation(AutomationMsg),
-    Principle(PrincipleMsg),
+    Asset(AssetMsg),
     /// The detail of the task came into view.
     Opened(String),
     /// Shows the task in its project.
@@ -1901,11 +1911,12 @@ pub enum MilestoneChangeResult {
     Refused(String),
 }
 
-/// `String`s without a name are the keys of [`crate::store::PrinciplesStore`].
+/// `String`s without a name are the keys of [`crate::store::AssetsStore`].
 #[derive(Debug)]
-pub enum PrincipleMsg {
-    /// Goes on with the principle that is being written for the project, or begins one.
-    OpenNew,
+pub enum AssetMsg {
+    Open(String),
+    /// Goes on with the asset that is being written for the project, or begins one.
+    OpenNew(AssetKind),
     /// Asks first if there is something to lose.
     CancelNew(String),
     Close,
@@ -1917,10 +1928,12 @@ pub enum PrincipleMsg {
         result: Result<Box<ProjectAsset>, String>,
     },
     KeepEdits(String),
+    /// The user knows what of others their draft leaves out.
+    LostSeen(String),
     DropEdits(String),
     /// Asks first.
     Delete(String),
-    ChangeDone(Box<PrincipleChangeDone>),
+    ChangeDone(Box<AssetChangeDone>),
     OpenHistory(String),
     CloseHistory,
     /// Reads the versions below those that are shown, or again what could not be read.
@@ -1933,21 +1946,34 @@ pub enum PrincipleMsg {
     },
     /// Writes the content of the chosen version as a new one.
     Restore(String),
+    /// Takes a part out of what the user edits. Asks first if edges go with it.
+    RemovePart {
+        key: String,
+        part: DiagramPart,
+    },
+    /// Whether the code of the project has commits after this one.
+    CodeLookedAt {
+        commit: String,
+        has_newer: bool,
+    },
+    /// Opens a conversation with the request in the composer, for a new diagram or for this one.
+    LetAgentDraw(Option<String>),
 }
 
 #[derive(Debug)]
-pub struct PrincipleChangeDone {
+pub struct AssetChangeDone {
     pub id: String,
+    pub kind: AssetKind,
     pub change: AssetChange,
-    pub result: PrincipleChangeResult,
+    pub result: AssetChangeResult,
 }
 
 #[derive(Clone, Debug)]
-pub enum PrincipleChangeResult {
+pub enum AssetChangeResult {
     Saved(Box<ProjectAsset>),
     /// By this change or before it.
     Deleted,
-    /// Somebody else changed the principle first. This is how it is now.
+    /// Somebody else changed it first. This is how it is now.
     Late(Box<ProjectAsset>),
     Refused(String),
 }
@@ -1967,10 +1993,10 @@ pub struct TasksLoaded {
     pub tasks: Vec<ProductTask>,
     pub milestones: Vec<ProductMilestone>,
     pub milestone_notes: Vec<MilestoneNote>,
-    pub principles: Vec<ProjectAsset>,
+    pub assets: Vec<ProjectAsset>,
     pub failed_projects: BTreeSet<String>,
-    /// Projects whose principles could not be read.
-    pub failed_principles: BTreeSet<String>,
+    /// Projects whose assets could not be read.
+    pub failed_assets: BTreeSet<String>,
     pub unreadable: BTreeMap<String, usize>,
     pub conversation_tasks: BTreeMap<String, String>,
     pub own: OwnChanges,
@@ -2124,9 +2150,9 @@ impl From<AutomationMsg> for DesktopMessage {
     }
 }
 
-impl From<PrincipleMsg> for DesktopMessage {
-    fn from(msg: PrincipleMsg) -> Self {
-        ProjectPageMsg::Principle(msg).into()
+impl From<AssetMsg> for DesktopMessage {
+    fn from(msg: AssetMsg) -> Self {
+        ProjectPageMsg::Asset(msg).into()
     }
 }
 

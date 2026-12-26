@@ -104,7 +104,7 @@ impl Choice for TagChoice {
     }
 }
 
-fn choice_mark(chosen: bool) -> AnyView {
+pub(super) fn choice_mark(chosen: bool) -> AnyView {
     let mark = chosen.then(|| {
         widget(
             IconGlyph::new(tabler::CHECK)
@@ -351,6 +351,8 @@ where
                 match key.logical.0.as_ref() {
                     "ArrowDown" => highlighted.set((at + 1).min(count.saturating_sub(1))),
                     "ArrowUp" => highlighted.set(at.saturating_sub(1)),
+                    // Holding it must not take the choice back.
+                    "Enter" if key.repeat => {}
                     "Enter" => {
                         let choice = choices.with(|choices| choices.get(at).cloned());
                         if let Some(choice) = choice.filter(I::can_choose) {

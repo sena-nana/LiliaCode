@@ -1,7 +1,7 @@
 //! What a person reads before deciding about a write.
 
 use lilia_contracts::{
-    CompletionCriterion, ExpectedRevision, MilestoneId, ProductMilestone, ProductTask,
+    AssetKind, CompletionCriterion, ExpectedRevision, MilestoneId, ProductMilestone, ProductTask,
     ProductTaskPriority, ProductTaskStatus, TaskId,
 };
 use lilia_product::note_basis;
@@ -9,7 +9,6 @@ use mutsuki_agent_contracts::{AgentError, AgentResult, PermissionRequest};
 use serde_json::Value;
 
 use crate::input::{CreateInput, NoteInput, ProgressInput, UpdateAction, WriteInput};
-use crate::principle;
 use crate::scope::{
     milestone, milestones_in_scope, open_milestone, product_error, resolve, task_in_scope,
 };
@@ -17,9 +16,10 @@ use crate::text::line;
 use crate::tools::{TaskTools, WRITE_TOOLS};
 use crate::view::checked;
 use crate::write::{Call, criterion, unknown_revision, would_apply};
+use crate::{diagram, principle};
 
 /// Longer than anything the tools accept, so only an old value is ever cut.
-const MAX_SHOWN: usize = 8_000;
+pub(crate) const MAX_SHOWN: usize = 8_000;
 const MILESTONE: &str = "里程碑";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,9 +38,9 @@ pub enum Outdated {
     Task,
     /// The milestone it is for is gone or takes no more tasks.
     Milestone,
-    /// The design principle was changed after the model read it.
-    Principle,
-    PrincipleDeleted,
+    /// It was changed after the model read it.
+    Asset(AssetKind),
+    AssetDeleted(AssetKind),
     /// The milestone or its tasks were changed after the model read them for its note.
     Note,
     /// The conversation left the project of what the call is for.
@@ -53,8 +53,10 @@ impl Outdated {
             Self::Task => "任务刚刚有了新的修改，批准后也不会写入。",
             Self::Milestone => "里程碑已删除或已结束，批准后也不会写入。",
             Self::Note => "里程碑或它的任务刚刚有了新的修改，批准后也不会写入。",
-            Self::Principle => "这条原则刚刚有了新的修改，批准后也不会写入。",
-            Self::PrincipleDeleted => "这条原则已删除，批准后也不会写入。",
+            Self::Asset(AssetKind::Principle) => "这条原则刚刚有了新的修改，批准后也不会写入。",
+            Self::Asset(AssetKind::Diagram) => "这张架构图刚刚有了新的修改，批准后也不会写入。",
+            Self::AssetDeleted(AssetKind::Principle) => "这条原则已删除，批准后也不会写入。",
+            Self::AssetDeleted(AssetKind::Diagram) => "这张架构图已删除，批准后也不会写入。",
             Self::Elsewhere => "会话已移到另一个项目，批准后也不会写入。",
         }
     }
@@ -75,13 +77,20 @@ impl Outdated {
                  written; read the milestone with task.milestones and its tasks again, then write \
                  the note anew with the new basis"
             }
-            Self::Principle => {
+            Self::Asset(AssetKind::Principle) => {
                 "the design principle was changed since you read it, so nothing was written; read \
                  it with principle.get and check whether the change still makes sense"
             }
-            Self::PrincipleDeleted => {
+            Self::Asset(AssetKind::Diagram) => {
+                "the diagram was changed since you read it, so nothing was written; read it with \
+                 diagram.get and check whether the change still makes sense"
+            }
+            Self::AssetDeleted(AssetKind::Principle) => {
                 "the user deleted this design principle, so nothing was written and it does not \
                  apply any more"
+            }
+            Self::AssetDeleted(AssetKind::Diagram) => {
+                "the user deleted this diagram, so nothing was written"
             }
             Self::Elsewhere => {
                 "this conversation was moved to another project and what the change is for stayed \
@@ -338,6 +347,10 @@ pub fn describe_approval(
         WriteInput::CreatePrinciple(input) => principle::describe_create(&project_name()?, input),
         WriteInput::UpdatePrinciple(input) => {
             principle::describe_update(&tools.service, &scope, input)?
+        }
+        WriteInput::CreateDiagram(input) => diagram::describe_create(&project_name()?, input),
+        WriteInput::UpdateDiagram(input) => {
+            diagram::describe_update(&tools.service, &scope, input)?
         }
     };
     Ok(Some(description))

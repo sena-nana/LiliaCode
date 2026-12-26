@@ -1317,6 +1317,12 @@ fn status_of_subagent(
     subagents.into_iter().next().map(|subagent| subagent.status)
 }
 
+/// A subagent is queued until its thread takes it up.
+fn until_subagent_runs(runtime: &LiliaHarnessRuntime, chat: &ConversationId) {
+    let runs = Some(SubAgentRunStatus::Running);
+    eventually(|| (status_of_subagent(runtime, chat) == runs).then_some(()));
+}
+
 #[test]
 fn a_run_changes_nothing_for_a_subagent_of_the_user() {
     use LiliaPermissionMode::{Ask, Bypass, ReadOnly};
@@ -1417,7 +1423,7 @@ fn runs_and_the_user_hear_of_their_own_subagents_only() {
 
         others_turns();
         let state = || status_of_subagent(&runtime, &chat);
-        assert_eq!(state(), Some(SubAgentRunStatus::Running));
+        until_subagent_runs(&runtime, &chat);
         may_end.store(true, Ordering::SeqCst);
         eventually(|| (state() == Some(SubAgentRunStatus::Completed)).then_some(()));
         others_turns();
@@ -1576,7 +1582,7 @@ fn a_run_neither_sees_nor_stops_a_subagent_of_the_user() {
     let listed: serde_json::Value = serde_json::from_str(&results[0]).unwrap();
     assert_eq!(listed, json!({ "subagents": [] }));
     let state = || status_of_subagent(&runtime, &chat);
-    assert_eq!(state(), Some(SubAgentRunStatus::Running));
+    until_subagent_runs(&runtime, &chat);
     assert!(runtime.abort_subagent(&chat, &child.subagent_id).unwrap());
     assert_eq!(state(), Some(SubAgentRunStatus::Cancelled));
 }
@@ -1618,7 +1624,7 @@ fn ending_a_run_at_work_leaves_a_subagent_of_the_user_alone() {
             assert!(ended.is_err() || ended.unwrap().status == Status::Cancelled);
         });
         let state = || status_of_subagent(&runtime, &chat);
-        assert_eq!(state(), Some(SubAgentRunStatus::Running));
+        until_subagent_runs(&runtime, &chat);
         runtime.interrupt_conversation(&chat).unwrap();
         assert_eq!(state(), Some(SubAgentRunStatus::Cancelled));
     }
@@ -1670,8 +1676,7 @@ fn ending_a_waiting_run_ends_its_subagent() {
         runtime.save_automation(automation).unwrap();
         let run = runtime.run_automation_now(FLOW).unwrap();
         assert_eq!(run.status, Status::Waiting);
-        let works = SubAgentRunStatus::Running;
-        assert_eq!(status_of_subagent(&runtime, &chat), Some(works));
+        until_subagent_runs(&runtime, &chat);
 
         if deletes {
             runtime.delete_automation(FLOW).unwrap();

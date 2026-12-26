@@ -2,18 +2,18 @@
 //! and change them.
 
 use lilia_contracts::{
-    AssetContent, AssetUsage, DesignPrinciple, ExpectedRevision, ProductError, ProjectAsset,
+    AssetContent, AssetKind, AssetUsage, DesignPrinciple, ExpectedRevision, ProjectAsset,
     ProjectAssetId,
 };
 use lilia_product::{
-    AssetChange, AssetField, AssetPatch, NewAsset, PRINCIPLE_MAX_CHARS, PRINCIPLE_TITLE_MAX_CHARS,
-    ProductCommand, ProductService, asset_changes,
+    ASSET_TITLE_MAX_CHARS, NewAsset, PRINCIPLE_MAX_CHARS, ProductCommand, ProductService,
 };
 use mutsuki_agent_contracts::{AgentError, AgentResult, AgentToolDescriptor};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::approval::{ApprovalChange, ApprovalDescription, Outdated};
+use crate::approval::ApprovalDescription;
+use crate::asset::{self, changes, in_scope, receipt};
 use crate::input::{clean_line, parse, revision};
 use crate::scope::product_error;
 use crate::text::{block, line};
@@ -170,7 +170,8 @@ fn list_of(others: &[(ProjectAsset, bool)], can_read: bool, can_list: bool) -> S
 
 /// With text that is safe to show, since others may have stored it.
 fn principle(asset: &ProjectAsset) -> DesignPrinciple {
-    let AssetContent::DesignPrinciple(stored) = &asset.current.content;
+    let content = &asset.current.content;
+    let stored = content.as_principle().cloned().unwrap_or_default();
     DesignPrinciple {
         title: line(&stored.title),
         text: block(&stored.text),
@@ -184,32 +185,15 @@ fn enabled(service: &ProductService, scope: &TaskScope) -> AgentResult<Vec<Proje
     let mut assets = service
         .assets_in_project(&scope.project_id)
         .map_err(product_error)?;
-    assets.retain(|asset| asset.usage != AssetUsage::Disabled);
+    assets.retain(|asset| {
+        asset.current.content.kind() == AssetKind::Principle && asset.usage != AssetUsage::Disabled
+    });
     Ok(assets)
-}
-
-fn in_scope(
-    service: &ProductService,
-    scope: &TaskScope,
-    id: &ProjectAssetId,
-) -> AgentResult<ProjectAsset> {
-    let asset = service.asset(id).map_err(product_error)?;
-    if asset.project_id != scope.project_id {
-        return Err(AgentError::new(
-            "task.scope.other_project",
-            format!(
-                "principle `{id}` belongs to another project; only those of this conversation's \
-                 project can be read or changed",
-                id = id.as_str()
-            ),
-        ));
-    }
-    Ok(asset)
 }
 
 pub(crate) fn descriptors() -> Vec<AgentToolDescriptor> {
     let id = json!({ "type": "string", "minLength": 1 });
-    let title = json!({ "type": "string", "minLength": 1, "maxLength": PRINCIPLE_TITLE_MAX_CHARS });
+    let title = json!({ "type": "string", "minLength": 1, "maxLength": ASSET_TITLE_MAX_CHARS });
     let text = json!({ "type": "string", "minLength": 1, "maxLength": PRINCIPLE_MAX_CHARS });
     let part = json!({ "type": "string", "maxLength": PRINCIPLE_MAX_CHARS });
     vec![
@@ -345,7 +329,7 @@ pub(crate) struct UpdateInput {
 
 pub(crate) fn parse_create(input: &Value) -> AgentResult<CreateInput> {
     let mut input: CreateInput = parse(input)?;
-    clean_line("title", &mut input.title, PRINCIPLE_TITLE_MAX_CHARS)?;
+    clean_line("title", &mut input.title, ASSET_TITLE_MAX_CHARS)?;
     for text in [
         &mut input.text,
         &mut input.scope,
@@ -360,7 +344,7 @@ pub(crate) fn parse_create(input: &Value) -> AgentResult<CreateInput> {
 pub(crate) fn parse_update(input: &Value) -> AgentResult<UpdateInput> {
     let mut input: UpdateInput = parse(input)?;
     if let Some(title) = &mut input.title {
-        clean_line("title", title, PRINCIPLE_TITLE_MAX_CHARS)?;
+        clean_line("title", title, ASSET_TITLE_MAX_CHARS)?;
     }
     let mut changes = input.title.is_some();
     for text in [
@@ -403,36 +387,22 @@ pub(crate) fn update_command(
     scope: &TaskScope,
     input: UpdateInput,
 ) -> AgentResult<ProductCommand> {
-    let asset = in_scope(service, scope, &input.principle_id)?;
-    let content = updated(&asset, &input);
-    // An older revision gets the current text instead.
-    if input.revision.matches(asset.revision) {
-        if asset.usage == AssetUsage::Disabled {
-            return Err(AgentError::new(
-                "task.principle_disabled",
-                "the user disabled this design principle, so it does not apply; only the user can \
-                 enable it again",
-            ));
-        }
-        if changes(&asset.current.content, &content).is_empty() {
-            return Err(AgentError::invalid_input(
-                "the design principle already says this, so there is nothing to change",
-            ));
-        }
+    let asset = in_scope(service, scope, &input.principle_id, AssetKind::Principle)?;
+    if asset.usage == AssetUsage::Disabled && input.revision.matches(asset.revision) {
+        return Err(AgentError::new(
+            "task.principle_disabled",
+            "the user disabled this design principle, so it does not apply; only the user can \
+             enable it again",
+        ));
     }
-    let change = AssetChange::Edit(AssetPatch {
-        content: Some(content),
-        usage: None,
-    });
-    Ok(ProductCommand::ChangeAsset {
-        id: input.principle_id,
-        change,
-    })
+    let content = updated(&asset, &input);
+    asset::update_command(&asset, input.revision, content)
 }
 
 /// The principle as it is now with the fields that were passed.
 fn updated(asset: &ProjectAsset, input: &UpdateInput) -> AssetContent {
-    let AssetContent::DesignPrinciple(mut principle) = asset.current.content.clone();
+    let content = &asset.current.content;
+    let mut principle = content.as_principle().cloned().unwrap_or_default();
     for (field, given) in [
         (&mut principle.title, &input.title),
         (&mut principle.text, &input.text),
@@ -458,15 +428,9 @@ pub(crate) fn list(
         .skip(input.offset)
         .take(MAX_PAGE)
         .map(|asset| {
-            let DesignPrinciple { title, scope, .. } = principle(asset);
-            json!({
-                "id": asset.id,
-                "title": title,
-                "scope": cut(&line(&scope), MAX_LISTED_SCOPE),
-                "usage": asset.usage,
-                "revision": asset.revision,
-                "version": asset.current.number,
-            })
+            let mut shown = receipt(asset);
+            shown["scope"] = json!(cut(&line(&principle(asset).scope), MAX_LISTED_SCOPE));
+            shown
         })
         .collect();
     let end = input.offset.saturating_add(listed.len());
@@ -482,7 +446,12 @@ pub(crate) fn get(
     scope: &TaskScope,
     input: &GetInput,
 ) -> AgentResult<Value> {
-    Ok(full(&in_scope(service, scope, &input.principle_id)?))
+    Ok(full(&in_scope(
+        service,
+        scope,
+        &input.principle_id,
+        AssetKind::Principle,
+    )?))
 }
 
 pub(crate) fn full(asset: &ProjectAsset) -> Value {
@@ -497,28 +466,6 @@ pub(crate) fn full(asset: &ProjectAsset) -> Value {
         shown[field] = json!(text);
     }
     shown
-}
-
-pub(crate) fn receipt(asset: &ProjectAsset) -> Value {
-    json!({
-        "id": asset.id,
-        "title": principle(asset).title,
-        "usage": asset.usage,
-        "revision": asset.revision,
-        "version": asset.current.number,
-    })
-}
-
-pub(crate) fn unknown_revision(given: ExpectedRevision, asset: &ProjectAsset) -> AgentError {
-    AgentError::new(
-        "task.revision_unknown",
-        format!(
-            "revision {} of the principle does not exist yet, it is at {}; read it with \
-             {PRINCIPLE_GET}",
-            given.get(),
-            asset.revision.get()
-        ),
-    )
 }
 
 pub(crate) fn describe_create(project: &str, input: &CreateInput) -> ApprovalDescription {
@@ -539,44 +486,13 @@ pub(crate) fn describe_update(
     scope: &TaskScope,
     input: &UpdateInput,
 ) -> AgentResult<ApprovalDescription> {
-    let asset = match service.asset(&input.principle_id) {
-        Ok(asset) => asset,
-        Err(ProductError::NotFound { .. }) => {
-            let description = ApprovalDescription::new("修改设计原则".into());
-            return Ok(description.outdated(Outdated::PrincipleDeleted));
-        }
-        Err(error) => return Err(product_error(error)),
-    };
-    let mut description =
-        ApprovalDescription::new(format!("修改设计原则：{}", principle(&asset).title));
-    if asset.project_id != scope.project_id {
-        return Ok(description.outdated(Outdated::Elsewhere));
-    }
-    if input.revision.get() > asset.revision.get() {
-        return Err(unknown_revision(input.revision, &asset));
-    }
-    if !input.revision.matches(asset.revision) {
-        return Ok(description.outdated(Outdated::Principle));
-    }
-    description.changes = changes(&asset.current.content, &updated(&asset, input));
-    Ok(description)
-}
-
-/// What a person would see change.
-fn changes(before: &AssetContent, after: &AssetContent) -> Vec<ApprovalChange> {
-    let mut description = ApprovalDescription::new(String::new());
-    for change in asset_changes(before, after) {
-        let label = match change.field {
-            AssetField::Title => "标题",
-            AssetField::Text => "原则",
-            AssetField::Scope => "适用范围",
-            AssetField::Examples => "示例",
-            AssetField::Counterexamples => "反例",
-        };
-        let shown = |text: &str| Some(block(text));
-        description.rewrite(label, shown(&change.before), shown(&change.after));
-    }
-    description.changes
+    asset::describe_update(
+        service,
+        scope,
+        (&input.principle_id, input.revision),
+        AssetKind::Principle,
+        |asset| updated(asset, input),
+    )
 }
 
 fn usage_name(usage: GivenUsage) -> &'static str {

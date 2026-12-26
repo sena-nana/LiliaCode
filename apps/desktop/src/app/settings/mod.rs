@@ -896,6 +896,9 @@ impl LiliaDesktopApp {
                         .map(std::path::PathBuf::from)
                         .collect();
                 })?;
+                let settings = store.settings();
+                let saved = settings.saved_isolation_writable_paths().get_untracked();
+                settings.draft_isolation_writable_paths().set(saved);
                 self.show_toast(store, "success", "已保存可写目录");
                 self.sync_window_toast(window_id, cx)?;
                 cx.flush_reactive()?;
