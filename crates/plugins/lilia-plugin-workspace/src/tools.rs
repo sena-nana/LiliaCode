@@ -19,7 +19,7 @@ use std::sync::Arc;
 use crate::WorkspacePluginConfig;
 use crate::sandbox::{
     StaticWorkspaceResolver, WorkspaceCreateDirResult, WorkspaceError, WorkspaceRenameResult,
-    WorkspaceResolver, WorkspaceSandbox, WorkspaceSearchOptions,
+    WorkspaceResolver, WorkspaceSandbox, WorkspaceSearchOptions, hold_file_changes,
 };
 
 /// Mutsuki plugin ID for LiliaCode workspace tools.
@@ -216,6 +216,7 @@ pub fn tools_plugin(config: WorkspacePluginConfig) -> PluginBuilder {
 }
 
 /// Mutsuki [`Runner`] executing `workspace.*` tool requests inside a [`WorkspaceSandbox`].
+#[derive(Clone)]
 pub struct WorkspaceToolRunner {
     descriptor: RunnerDescriptor,
     config: WorkspacePluginConfig,
@@ -388,6 +389,7 @@ pub fn execute_tool_request(
             validate_write_approval(request)?;
             let path = required_non_empty_string(input, "path")?;
             let content = required_string_allow_empty(input, "content")?;
+            let _changes = hold_file_changes();
             let written = sandbox
                 .write_atomic(&path, content.as_bytes())
                 .map_err(workspace_to_agent_error)?;
@@ -416,6 +418,7 @@ pub fn execute_tool_request(
         "workspace.delete_file" => {
             validate_write_approval(request)?;
             let path = required_non_empty_string(input, "path")?;
+            let _changes = hold_file_changes();
             let deleted = sandbox
                 .delete_file(&path)
                 .map_err(workspace_to_agent_error)?;
@@ -425,6 +428,7 @@ pub fn execute_tool_request(
             validate_write_approval(request)?;
             let from = required_non_empty_string(input, "from")?;
             let to = required_non_empty_string(input, "to")?;
+            let _changes = hold_file_changes();
             let renamed = sandbox
                 .rename_path(&from, &to)
                 .map_err(workspace_to_agent_error)?;
@@ -436,6 +440,7 @@ pub fn execute_tool_request(
         "workspace.create_dir" => {
             validate_write_approval(request)?;
             let path = required_non_empty_string(input, "path")?;
+            let _changes = hold_file_changes();
             let existed = sandbox.resolve_existing(&path).is_ok();
             let created = sandbox
                 .create_dir(&path)

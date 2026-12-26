@@ -466,11 +466,16 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
                     session_strip::build_subagent_approvals(store),
                     build_plan_review_section(store),
                     build_ask_user_section(store),
-                    crate::panels::settings::capabilities::build_mcp_elicitation_section(
-                        store,
-                        target_ids::CENTER_MCP_ELICITATION_ACCEPT_PREFIX,
-                        target_ids::CENTER_MCP_ELICITATION_DECLINE_PREFIX,
-                        true,
+                    dynamic(
+                        move || store.shell().active_conversation_id().get(),
+                        move |_| {
+                            crate::panels::settings::capabilities::build_mcp_elicitation_section(
+                                store,
+                                target_ids::CENTER_MCP_ELICITATION_ACCEPT_PREFIX,
+                                target_ids::CENTER_MCP_ELICITATION_DECLINE_PREFIX,
+                                true,
+                            )
+                        },
                     ),
                 )),
             )

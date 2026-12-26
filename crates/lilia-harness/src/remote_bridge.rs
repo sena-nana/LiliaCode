@@ -925,7 +925,7 @@ impl HarnessRemoteCommandHandler {
             &conversation_id,
             &session.session_id,
             &content,
-            || bridge.run_conversation_prompt(&conversation_id, &content),
+            || bridge.run_wanted_prompt(&conversation_id, &content, Vec::new(), None),
         )?;
 
         Ok(json!({
@@ -944,18 +944,19 @@ impl HarnessRemoteCommandHandler {
         let prepared = bridge
             .prepare_regenerate_session(&conversation_id, None)
             .map_err(harness_to_remote_error)?;
+        let session_id = prepared.session_id.clone();
         let result = self.execute_conversation_turn(
             &conversation_id,
-            &prepared.session_id,
-            &prepared.prompt,
-            || bridge.run_prepared_turn(&prepared),
+            &session_id,
+            &prepared.prompt.clone(),
+            || bridge.run_prepared_turn(prepared),
         )?;
 
         Ok(json!({
             "type": "chat.retry",
             "accepted": true,
             "taskId": conversation_id.as_str(),
-            "sessionId": prepared.session_id,
+            "sessionId": session_id,
             "status": run_status_str(&result.status),
         }))
     }
@@ -1033,7 +1034,7 @@ impl HarnessRemoteCommandHandler {
                 let mode = self.current_mode()?;
                 let bridge = self.conversation_bridge(&mode);
                 self.execute_conversation_turn(&conversation_id, &session_id, &content, || {
-                    bridge.run_conversation_prompt(&conversation_id, &content)
+                    bridge.run_wanted_prompt(&conversation_id, &content, Vec::new(), None)
                 })?;
                 Ok(json!({
                     "type": "agent.wire",
@@ -1067,13 +1068,11 @@ impl HarnessRemoteCommandHandler {
         let session_id = bindings
             .first()
             .map(|binding| binding.agent_session.as_str().to_owned());
-        let interrupted = if let Some(binding) = bindings.first() {
-            self.engine
-                .interrupt_session(binding.agent_session.as_str())
-                .map_err(harness_to_remote_error)?
-        } else {
-            false
-        };
+        let mode = self.current_mode()?;
+        let interrupted = self
+            .conversation_bridge(&mode)
+            .interrupt_conversation(&conversation_id)
+            .map_err(harness_to_remote_error)?;
         self.emit_event(
             "turn.cancelled",
             Some(conversation_id.as_str()),

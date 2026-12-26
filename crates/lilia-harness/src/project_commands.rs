@@ -84,7 +84,7 @@ impl SessionProjects {
         }
     }
 
-    fn conversation(&self, session_id: &str) -> Option<ConversationId> {
+    pub(crate) fn conversation(&self, session_id: &str) -> Option<ConversationId> {
         resolve_conversation_id_for_session(
             self.store.as_deref(),
             self.parent_sessions.as_ref(),

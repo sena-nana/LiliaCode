@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lilia_contracts::ConversationId;
-use lilia_harness::{HarnessError, LiliaPermissionMode, RestoreChange};
+use lilia_harness::{HarnessError, KeptPath, KeptReason, LiliaPermissionMode, RestoreChange};
 use nana_ui::runtime::view::StorePath;
 use nana_ui::runtime::{Dialog, Entity};
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
@@ -38,7 +38,7 @@ pub(super) fn write(path: &str, content: &str) -> Reply {
     )
 }
 
-fn run(command: &str) -> Reply {
+pub(super) fn run(command: &str) -> Reply {
     let mut words = command.split(' ');
     let program = words.next();
     tool_call(
@@ -111,7 +111,7 @@ impl Conversation {
         self.dispatch(ConversationMsg::TimelineRegenerate(row));
     }
 
-    fn resend(&mut self, turn: usize, prompt: &str) {
+    pub(super) fn resend(&mut self, turn: usize, prompt: &str) {
         let row = self.row(TimelineRole::User, turn);
         self.dispatch(ConversationMsg::TimelineStartEdit(row));
         self.dispatch(ConversationMsg::DraftPromptChanged(prompt.into()));
@@ -123,7 +123,7 @@ impl Conversation {
         overlays.answer_replacement().get_untracked()
     }
 
-    fn draft(&self) -> String {
+    pub(super) fn draft(&self) -> String {
         let composer = self.running.store(MAIN).conversation().composer();
         composer.draft_prompt().get_untracked()
     }
@@ -159,7 +159,7 @@ impl Conversation {
         self.press(name, false);
     }
 
-    fn press(&mut self, name: &'static str, repeat: bool) {
+    pub(super) fn press(&mut self, name: &'static str, repeat: bool) {
         let key = KeyInput {
             physical: PhysicalKey(name.into()),
             logical: LogicalKey(name.into()),
@@ -222,12 +222,12 @@ impl Conversation {
         std::fs::write(self.root.join("src/b.rs/mine"), "").unwrap();
     }
 
-    fn is_editing(&self) -> Option<usize> {
+    pub(super) fn is_editing(&self) -> Option<usize> {
         let composer = self.running.store(MAIN).conversation().composer();
         composer.editing_user_turn_index().get_untracked()
     }
 
-    fn prompts(&self) -> Vec<String> {
+    pub(super) fn prompts(&self) -> Vec<String> {
         let harness = self.running.host.program().state.inner.harness_arc();
         let harness = harness.read().unwrap();
         let id = ConversationId::new(&self.id).unwrap();
@@ -490,6 +490,27 @@ fn what_is_known_to_stay_does_not_hold_up_the_new_answer() {
 }
 
 #[test]
+fn what_others_changed_is_listed_and_does_not_hold_up_the_new_answer() {
+    let mut conversation = Conversation::open(vec![vec![
+        write("src/a.rs", "changed\n"),
+        write("src/b.rs", "changed\n"),
+    ]]);
+    std::fs::write(conversation.root.join("src/b.rs"), "mine\n").unwrap();
+    conversation.regenerate(0);
+    conversation.wait_for_dialog();
+    let asked = conversation.replacement().unwrap();
+    let dropped = asked.asked().unwrap().0;
+    assert_eq!(dropped.kept[0].path, "src/b.rs");
+    assert!(dropped.not_restorable.is_empty());
+    conversation.dispatch(ConversationMsg::ReplaceAnswers {
+        restore_files: true,
+    });
+    conversation.wait_for_answer();
+    assert!(conversation.read("src/a.rs").unwrap().starts_with("one\n"));
+    assert_eq!(conversation.read("src/b.rs").as_deref(), Some("mine\n"));
+}
+
+#[test]
 fn an_edited_message_stays_in_the_composer_until_it_is_sent() {
     let mut conversation = Conversation::open(vec![
         vec![write("early.txt", "kept\n")],
@@ -725,6 +746,20 @@ fn snapshots_of_the_question() {
         dropped: Arc::clone(&typical),
         left: None,
     };
+    let mut others = (*typical).clone();
+    others.kept = ["docs/storage.md", "docs/plan.md"]
+        .into_iter()
+        .zip([KeptReason::ChangedSince, KeptReason::OtherConversation])
+        .map(|(path, reason)| KeptPath {
+            path: path.into(),
+            reason,
+            digest: String::new(),
+            moved_from: None,
+            others: Vec::new(),
+            changes: Vec::new(),
+            names: vec![path.into()],
+        })
+        .collect();
     let mut changed_later = (*typical).clone();
     changed_later.changed_later = true;
     let states = [
@@ -746,6 +781,7 @@ fn snapshots_of_the_question() {
         ("long", &resend, asking(&long, None)),
         ("commands", &regenerate, asking(&commands, None)),
         ("unreadable", &resend, asking(&Arc::new(unreadable), None)),
+        ("others", &regenerate, asking(&Arc::new(others), None)),
         (
             "changed-later",
             &regenerate,

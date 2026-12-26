@@ -69,6 +69,17 @@ impl Fixture {
         self.workspace.path().join(name)
     }
 
+    /// The files of this name of all turns.
+    fn records(&self, name: &str) -> Vec<PathBuf> {
+        let mut records = Vec::new();
+        for session in std::fs::read_dir(self.home.path().join("checkpoints")).unwrap() {
+            for turn in std::fs::read_dir(session.unwrap().path()).unwrap() {
+                records.push(turn.unwrap().path().join(name));
+            }
+        }
+        records
+    }
+
     fn turn(&self, replies: Vec<Reply>) {
         let mut replies = replies.into_iter();
         self.adapter
@@ -217,10 +228,7 @@ fn a_file_that_cannot_be_put_back_is_named() {
     let dropped = fixture.dropped(0);
     assert_eq!(files(&dropped), [("b.txt", RestoreChangeKind::PutBack)]);
     assert_eq!(dropped.not_restorable, ["a.txt"]);
-    assert_eq!(
-        fixture.restore(&dropped),
-        DroppedFilesRestore::Left(vec!["a.txt".into()])
-    );
+    assert_eq!(fixture.restore(&dropped), DroppedFilesRestore::Done);
     let b = std::fs::read_to_string(fixture.path("b.txt")).unwrap();
     assert_eq!(b, "two\n");
     assert!(fixture.path("a.txt").is_dir());
@@ -250,10 +258,7 @@ fn large_files_are_moved_back_or_named() {
         )]
     );
     assert_eq!(dropped.not_restorable, ["edited"]);
-    assert_eq!(
-        fixture.restore(&dropped),
-        DroppedFilesRestore::Left(vec!["edited".into()])
-    );
+    assert_eq!(fixture.restore(&dropped), DroppedFilesRestore::Done);
     assert_eq!(std::fs::read(fixture.path("moved")).unwrap(), large);
 }
 
@@ -276,16 +281,8 @@ fn commands_whose_record_is_damaged_are_unknown() {
     fixture.turn(vec![shell("first", "echo first")]);
     fixture.turn(vec![shell("second", "echo second")]);
     assert!(!fixture.dropped(0).commands_unknown);
-    let records = |fixture: &Fixture| {
-        let mut records = Vec::new();
-        for session in std::fs::read_dir(fixture.home.path().join("checkpoints")).unwrap() {
-            for turn in std::fs::read_dir(session.unwrap().path()).unwrap() {
-                records.push(turn.unwrap().path().join("summary.json"));
-            }
-        }
-        records
-    };
-    let first = records(&fixture)
+    let first = fixture
+        .records("summary.json")
         .into_iter()
         .find(|path| {
             std::fs::read_to_string(path)
@@ -307,7 +304,8 @@ fn commands_whose_record_is_damaged_are_unknown() {
         .unwrap();
     std::fs::remove_file(&first).unwrap();
     assert_eq!(
-        records(&fixture)
+        fixture
+            .records("summary.json")
             .iter()
             .filter(|path| path.is_file())
             .count(),
@@ -328,7 +326,26 @@ fn it_is_known_whether_a_file_was_changed_after_the_answers() {
     std::fs::write(fixture.path("other.txt"), "mine\n").unwrap();
     assert!(!fixture.dropped(0).changed_later);
     std::fs::write(fixture.path("new.txt"), "mine\n").unwrap();
-    assert!(fixture.dropped(0).changed_later);
+    let dropped = fixture.dropped(0);
+    assert_eq!(dropped.kept.len(), 1);
+    assert_eq!(dropped.kept[0].path, "new.txt");
+    assert!(dropped.not_restorable.is_empty() && !dropped.changed_later);
+
+    // Older versions did not record how a file was left.
+    for path in fixture.records("manifest.json") {
+        let manifest = std::fs::read(&path).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        assert!(
+            manifest
+                .as_object_mut()
+                .unwrap()
+                .remove("touches")
+                .is_some()
+        );
+        std::fs::write(&path, manifest.to_string()).unwrap();
+    }
+    let dropped = fixture.dropped(0);
+    assert!(dropped.kept.is_empty() && dropped.changed_later);
     // Its answer is not among these.
     assert!(!fixture.dropped(1).changed_later);
 }
@@ -357,14 +374,9 @@ fn a_renamed_file_counts_once() {
 fn a_damaged_checkpoint_is_not_taken_for_no_changes() {
     let fixture = Fixture::new();
     fixture.turn(vec![write("a.txt", "changed\n")]);
-    let mut manifests = 0;
-    for session in std::fs::read_dir(fixture.home.path().join("checkpoints")).unwrap() {
-        for turn in std::fs::read_dir(session.unwrap().path()).unwrap() {
-            std::fs::write(turn.unwrap().path().join("manifest.json"), "{").unwrap();
-            manifests += 1;
-        }
-    }
-    assert_eq!(manifests, 1);
+    let manifests = fixture.records("manifest.json");
+    assert_eq!(manifests.len(), 1);
+    std::fs::write(&manifests[0], "{").unwrap();
     let dropped = fixture.dropped(0);
     assert_eq!(dropped.files, None);
     assert!(dropped.had_effects());

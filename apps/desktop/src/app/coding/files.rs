@@ -2,13 +2,46 @@ use super::*;
 use crate::messages::WorktreeEnd;
 use crate::store::WorkspaceTreeSnapshot;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
+
+use lilia_harness::WorkspaceCheckpointStore;
 
 /// Names the worktree of a conversation as [`lilia_harness::WorkspaceRef::key`] does.
 pub(in crate::app) fn worktree_key(conversation_id: &str) -> String {
     ConversationId::new(conversation_id)
         .map(|conversation| WorkspaceRef::Conversation(conversation).key())
         .unwrap_or_default()
+}
+
+/// Commands that run at the same time do not take it for their own change.
+fn write_for_user(
+    checkpoints: &WorkspaceCheckpointStore,
+    sandbox: &WorkspaceSandbox,
+    rel_path: &str,
+    content: &[u8],
+) -> Result<(), String> {
+    let written = checkpoints.watch_user(sandbox, &[rel_path], || {
+        sandbox.write_atomic(rel_path, content)
+    });
+    written.map(|_| ()).map_err(|err| err.to_string())
+}
+
+/// See [`write_for_user`].
+fn delete_for_user(
+    checkpoints: &WorkspaceCheckpointStore,
+    root: &Path,
+    rel_path: &str,
+) -> Result<(), String> {
+    let outside = || format!("不允许删除工作区外路径: {rel_path}");
+    let sandbox = WorkspaceSandbox::new(root).map_err(|_| outside())?;
+    let target = sandbox.resolve_existing(rel_path).map_err(|_| outside())?;
+    if target.is_dir() {
+        return Err(String::from("暂仅支持删除单个文件"));
+    }
+    checkpoints
+        .watch_user(&sandbox, &[rel_path], || std::fs::remove_file(&target))
+        .map_err(|err| format!("删除文件失败 {rel_path}: {err}"))
 }
 
 impl LiliaDesktopApp {
@@ -592,6 +625,7 @@ impl LiliaDesktopApp {
             .map(|t| t.disk_hash)
             .unwrap_or(0);
         let lsp_manager = self.harness_read().lsp_manager();
+        let checkpoints = self.harness_read().engine().checkpoint_store();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
                 if !force_overwrite
@@ -617,9 +651,10 @@ impl LiliaDesktopApp {
                 }
                 let sandbox = WorkspaceSandbox::new(&root);
                 let result = match &sandbox {
-                    Ok(sandbox) => sandbox
-                        .write_atomic(&rel_path, content.as_bytes())
-                        .map_err(|err| format!("保存文件失败 {rel_path}: {err}")),
+                    Ok(sandbox) => {
+                        write_for_user(&checkpoints, sandbox, &rel_path, content.as_bytes())
+                            .map_err(|err| format!("保存文件失败 {rel_path}: {err}"))
+                    }
                     Err(err) => Err(err.to_string()),
                 };
                 let saved = result.is_ok();
@@ -671,13 +706,11 @@ impl LiliaDesktopApp {
 
         let sandbox = WorkspaceSandbox::new(&root)
             .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
-        sandbox
-            .write_atomic(&rel_path, content.as_bytes())
-            .map_err(|err| {
-                DesktopError::Harness(HarnessError::Agent(format!(
-                    "保存文件失败 {rel_path}: {err}"
-                )))
-            })?;
+        write_for_user(&checkpoints, &sandbox, &rel_path, content.as_bytes()).map_err(|err| {
+            DesktopError::Harness(HarnessError::Agent(format!(
+                "保存文件失败 {rel_path}: {err}"
+            )))
+        })?;
         self.mark_file_saved(window_id, &active_project, &rel_path, &content);
         if let Ok(project_id) = WorkspaceRef::parse(&active_project) {
             let _ = self
@@ -1161,6 +1194,7 @@ impl LiliaDesktopApp {
             ))));
         };
         let active_project = active_workspace_id(store);
+        let checkpoints = self.harness_read().engine().checkpoint_store();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
                 let result = match WorkspaceSandbox::new(&root) {
@@ -1170,7 +1204,7 @@ impl LiliaDesktopApp {
                         } else if sandbox.resolve_for_write(&rel_path).is_err() {
                             Err(String::from("请输入合法的工作区相对文件路径"))
                         } else {
-                            match sandbox.write_atomic(&rel_path, b"") {
+                            match write_for_user(&checkpoints, &sandbox, &rel_path, b"") {
                                 Ok(_) => Ok(()),
                                 Err(err) => Err(format!("创建文件失败: {err}")),
                             }
@@ -1202,7 +1236,7 @@ impl LiliaDesktopApp {
                 "请输入合法的工作区相对文件路径",
             ))));
         }
-        sandbox.write_atomic(&rel_path, b"").map_err(|err| {
+        write_for_user(&checkpoints, &sandbox, &rel_path, b"").map_err(|err| {
             DesktopError::Harness(HarnessError::Agent(format!("创建文件失败: {err}")))
         })?;
         store
@@ -1243,24 +1277,10 @@ impl LiliaDesktopApp {
             ))));
         };
         let active_project = active_workspace_id(store);
+        let checkpoints = self.harness_read().engine().checkpoint_store();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             std::thread::spawn(move || {
-                let result = match WorkspaceSandbox::new(&root)
-                    .ok()
-                    .and_then(|sb| sb.resolve_existing(&trimmed).ok())
-                {
-                    Some(target) => {
-                        if target.is_dir() {
-                            Err(String::from("暂仅支持删除单个文件"))
-                        } else {
-                            match std::fs::remove_file(&target) {
-                                Ok(_) => Ok(()),
-                                Err(err) => Err(format!("删除文件失败 {trimmed}: {err}")),
-                            }
-                        }
-                    }
-                    None => Err(format!("不允许删除工作区外路径: {trimmed}")),
-                };
+                let result = delete_for_user(&checkpoints, &root, &trimmed);
                 dispatch_ctx.dispatch(
                     CodingMsg::WorkspaceFileDeleted {
                         project_id: active_project,
@@ -1273,26 +1293,8 @@ impl LiliaDesktopApp {
             return Ok(());
         }
 
-        let Ok(sandbox) = WorkspaceSandbox::new(&root) else {
-            return Err(DesktopError::Harness(HarnessError::Agent(format!(
-                "不允许删除工作区外路径: {trimmed}"
-            ))));
-        };
-        let Ok(target) = sandbox.resolve_existing(&trimmed) else {
-            return Err(DesktopError::Harness(HarnessError::Agent(format!(
-                "不允许删除工作区外路径: {trimmed}"
-            ))));
-        };
-        if target.is_dir() {
-            return Err(DesktopError::Harness(HarnessError::Agent(String::from(
-                "暂仅支持删除单个文件",
-            ))));
-        }
-        std::fs::remove_file(&target).map_err(|err| {
-            DesktopError::Harness(HarnessError::Agent(format!(
-                "删除文件失败 {trimmed}: {err}"
-            )))
-        })?;
+        delete_for_user(&checkpoints, &root, &trimmed)
+            .map_err(|err| DesktopError::Harness(HarnessError::Agent(err)))?;
         Self::remove_tab_from_open_files(store, &trimmed);
         let changed = affected_dirs_for_paths(&[trimmed.as_str()]);
         self.invalidate_workspace_tree_dirs(window_id, cx, None, Some(changed), true)?;
@@ -2075,13 +2077,14 @@ impl LiliaDesktopApp {
                 };
                 let sandbox = WorkspaceSandbox::new(&root)
                     .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
-                sandbox
-                    .write_atomic(rel_path, tab.content.as_bytes())
-                    .map_err(|err| {
+                let checkpoints = self.harness_read().engine().checkpoint_store();
+                write_for_user(&checkpoints, &sandbox, rel_path, tab.content.as_bytes()).map_err(
+                    |err| {
                         DesktopError::Harness(HarnessError::Agent(format!(
                             "保存文件失败 {rel_path}: {err}"
                         )))
-                    })?;
+                    },
+                )?;
                 if let Ok(project_id) = self.active_workspace_ref(store) {
                     let _ = self
                         .harness_read()
@@ -2131,16 +2134,17 @@ impl LiliaDesktopApp {
         let mut tabs = store.tools().files().open_files().get_untracked();
         let mut saved_count = 0usize;
         let active_path = store.tools().files().selected_file_path().get_untracked();
+        let checkpoints = self.harness_read().engine().checkpoint_store();
         for tab in &mut tabs {
             if tab.dirty && !tab.readonly && !tab.is_image {
-                sandbox
-                    .write_atomic(&tab.path, tab.content.as_bytes())
-                    .map_err(|err| {
+                write_for_user(&checkpoints, &sandbox, &tab.path, tab.content.as_bytes()).map_err(
+                    |err| {
                         DesktopError::Harness(HarnessError::Agent(format!(
                             "保存文件失败 {}: {err}",
                             tab.path
                         )))
-                    })?;
+                    },
+                )?;
                 let (mtime_nanos, hash) =
                     compute_workspace_file_mtime_and_hash(&root, &tab.path).unwrap_or((0, 0));
                 tab.dirty = false;

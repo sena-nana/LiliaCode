@@ -186,6 +186,8 @@ impl LiliaDesktopApp {
         self.harness_read().delete_conversation(&tid)?;
         self.persistence.remove_conversation_draft(conversation_id);
         self.composer.pre_edit_drafts.remove(conversation_id);
+        self.composer.submitted_drafts.remove(conversation_id);
+        self.composer.sent_from_queue.remove(conversation_id);
         self.composer.waiting_for_directory.remove(conversation_id);
         self.persistence
             .queued_prompts_mut()
@@ -1137,7 +1139,7 @@ impl LiliaDesktopApp {
                         let prepared = exec.prepare_regenerate_session(tid, None)?;
                         Ok((prepared.session_id.clone(), prepared))
                     },
-                    |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
+                    |exec, _tid, prepared| exec.run_prepared_turn(prepared),
                 )?;
                 return Ok(());
             }

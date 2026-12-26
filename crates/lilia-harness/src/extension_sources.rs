@@ -10,6 +10,7 @@ use lilia_storage::ProjectConsent;
 use mutsuki_agent_bundle::ModelGateway;
 use mutsuki_agent_contracts::{AgentMessage, AgentModelGenerateRequest};
 
+use crate::change_recorder::ChangeRecorder;
 use crate::project_commands::SessionProjects;
 
 const PROMPT_HOOK_MAX_OUTPUT_TOKENS: u64 = 2_048;
@@ -21,6 +22,7 @@ pub(crate) struct ExtensionSources {
     pub(crate) user_home: Option<PathBuf>,
     pub(crate) prompt_evaluator: Option<HookPromptEvaluator>,
     pub(crate) projects: Arc<SessionProjects>,
+    pub(crate) recorder: Arc<ChangeRecorder>,
 }
 
 impl ExtensionSources {
@@ -53,6 +55,10 @@ impl ExtensionSources {
             &HookConfigStore::new(&self.lilia_home, workspace),
             consent.as_ref(),
         )?;
+        let recorder = Arc::clone(&self.recorder);
+        let engine = engine.with_observer(Arc::new(move |event, run| {
+            recorder.run_hook(event, run);
+        }));
         Ok(match &self.prompt_evaluator {
             Some(evaluator) => engine.with_prompt_evaluator(Arc::clone(evaluator)),
             None => engine,

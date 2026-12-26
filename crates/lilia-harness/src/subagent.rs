@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use crate::HarnessError;
 use crate::answered_by::{AnsweredBy, AnsweringModels};
+use crate::checkpoint::WorkspaceCheckpointStore;
 use crate::context_cache::LiliaContextPrefixOrder;
 use crate::conversation_bridge::now_unix_ms;
 use crate::engine::{
@@ -613,6 +614,11 @@ fn routed_tool(name: &str, description: &str, input_schema: Value) -> AgentToolD
         .build();
     descriptor.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
     descriptor
+}
+
+pub(crate) struct StoppedSubagent {
+    subagent_id: String,
+    child_session_id: String,
 }
 
 struct ActiveSubagentEntry {
@@ -1543,6 +1549,7 @@ impl SubagentManager {
         &self,
         subagent_id: &str,
         cleanup_after_merge: bool,
+        checkpoints: &WorkspaceCheckpointStore,
     ) -> Result<SubagentWorktreeMergeResult, HarnessError> {
         let target_id = subagent_id.trim();
         let preserved = self
@@ -1643,31 +1650,34 @@ impl SubagentManager {
 
             // Conflict pre-check 2: exact `git apply --check`, with 3-way merge fallback if
             // parent edited a different region of the same file cleanly.
-            if !diff_bytes.is_empty() {
-                if run_git_apply(parent_sandbox.root(), &diff_bytes, true).is_ok() {
-                    run_git_apply(parent_sandbox.root(), &diff_bytes, false)?;
-                } else {
-                    run_git_apply_3way_safe(parent_sandbox.root(), &diff_bytes, &changed_tracked)?;
+            let tracked = changed_tracked
+                .iter()
+                .chain(&status.staged)
+                .chain(&status.unstaged);
+            let new = untracked_payloads.iter().map(|(rel, ..)| rel);
+            let changed: Vec<&str> = tracked.clone().chain(new).map(String::as_str).collect();
+            checkpoints.watch_user(&parent_sandbox, &changed, || {
+                if !diff_bytes.is_empty() {
+                    let root = parent_sandbox.root();
+                    if run_git_apply(root, &diff_bytes, true).is_ok() {
+                        run_git_apply(root, &diff_bytes, false)?;
+                    } else {
+                        run_git_apply_3way_safe(root, &diff_bytes, &changed_tracked)?;
+                    }
+                    applied.extend(tracked.cloned());
                 }
-                for p in changed_tracked
-                    .into_iter()
-                    .chain(status.staged)
-                    .chain(status.unstaged)
-                {
-                    applied.insert(p);
+                for (rel, bytes, already_identical) in &untracked_payloads {
+                    if *already_identical {
+                        applied.insert(rel.clone());
+                    } else {
+                        let written = parent_sandbox
+                            .write_atomic(rel, bytes)
+                            .map_err(|err| HarnessError::Agent(err.to_string()))?;
+                        applied.insert(written.path);
+                    }
                 }
-            }
-
-            for (rel, bytes, already_identical) in untracked_payloads {
-                if !already_identical {
-                    let written = parent_sandbox
-                        .write_atomic(&rel, &bytes)
-                        .map_err(|err| HarnessError::Agent(err.to_string()))?;
-                    applied.insert(written.path);
-                } else {
-                    applied.insert(rel);
-                }
-            }
+                Ok::<_, HarnessError>(())
+            })?;
 
             applied.into_iter().collect::<Vec<_>>()
         };
@@ -1850,79 +1860,92 @@ impl SubagentManager {
         parent_session_id: &str,
         subagent_id: &str,
     ) -> Result<bool, HarnessError> {
-        let target = subagent_id.trim();
         let owner = self.owner_of(parent_session_id);
-        let (child_session_id, handle_opt, notify, was_active) = {
-            let mut guard = self
-                .entries
-                .lock()
-                .map_err(|_| HarnessError::Runtime("subagent registry mutex poisoned".into()))?;
-            let Some(entry) = guard.get_mut(target) else {
-                return Ok(false);
-            };
-            if entry.owner != owner {
-                return Ok(false);
-            }
-            let active = matches!(
-                entry.record.status,
-                SubAgentRunStatus::Queued | SubAgentRunStatus::Running
-            );
-            if active {
-                entry.cancel_flag.store(true, Ordering::SeqCst);
-                entry.record.status = SubAgentRunStatus::Cancelled;
-                entry.record.summary = "Cancelled by request".into();
-                entry.event_count += 1;
-            }
-            (
-                entry.record.child_session_id.clone(),
-                entry.active_tool_handle.clone(),
-                Arc::clone(&entry.cancel_notify),
-                active,
-            )
-        };
-
-        if !was_active {
-            return Ok(false);
-        }
-
-        notify.notify_waiters();
-        let _ = self
-            .terminal_execution_tracker
-            .cancel_session(&child_session_id);
-        if let Some(handle) = handle_opt {
-            let _ = self.client.cancel_task(&handle);
-        }
-        self.record_parent_status(
-            parent_session_id,
-            None,
-            None,
-            target,
-            SubAgentRunStatus::Cancelled,
-            "Cancelled by request",
-        );
-        Ok(true)
+        let stopped =
+            self.mark_stopped(|id, entry| id == subagent_id.trim() && entry.owner == owner)?;
+        self.cancel_stopped(&stopped);
+        self.end_stopped(parent_session_id, &stopped);
+        Ok(!stopped.is_empty())
     }
 
     /// Aborts all active subagents belonging to `parent_session_id`.
     pub fn abort_all_for_parent(&self, parent_session_id: &str) -> usize {
-        let ids: Vec<String> = self
-            .list_for_parent(parent_session_id)
-            .into_iter()
-            .filter(|rec| {
-                matches!(
-                    rec.status,
-                    SubAgentRunStatus::Queued | SubAgentRunStatus::Running
-                )
-            })
-            .map(|rec| rec.subagent_id)
-            .collect();
-        let mut count = 0;
-        for id in ids {
-            if self.abort_subagent(parent_session_id, &id).unwrap_or(false) {
-                count += 1;
+        let stopped = self.stop_calls_for_parent(parent_session_id);
+        self.cancel_stopped(&stopped);
+        self.end_stopped(parent_session_id, &stopped);
+        stopped.len()
+    }
+
+    /// No call of the subagents starts from now on. [`Self::cancel_stopped`] and then
+    /// [`Self::end_stopped`] end what they are doing.
+    pub(crate) fn stop_calls_for_parent(&self, parent_session_id: &str) -> Vec<StoppedSubagent> {
+        let owner = self.owner_of(parent_session_id);
+        self.mark_stopped(|_, entry| entry.owner == owner)
+            .unwrap_or_default()
+    }
+
+    fn mark_stopped(
+        &self,
+        is_meant: impl Fn(&str, &ActiveSubagentEntry) -> bool,
+    ) -> Result<Vec<StoppedSubagent>, HarnessError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| HarnessError::Runtime("subagent registry mutex poisoned".into()))?;
+        let mut stopped = Vec::new();
+        for (id, entry) in guard.iter_mut() {
+            let is_active = matches!(
+                entry.record.status,
+                SubAgentRunStatus::Queued | SubAgentRunStatus::Running
+            );
+            if !is_active || !is_meant(id, entry) {
+                continue;
+            }
+            entry.cancel_flag.store(true, Ordering::SeqCst);
+            stopped.push(StoppedSubagent {
+                subagent_id: id.clone(),
+                child_session_id: entry.record.child_session_id.clone(),
+            });
+        }
+        Ok(stopped)
+    }
+
+    /// A turn that waits for the subagents goes on after this.
+    pub(crate) fn cancel_stopped(&self, stopped: &[StoppedSubagent]) {
+        let mut tools = Vec::new();
+        if let Ok(mut guard) = self.entries.lock() {
+            for subagent in stopped {
+                let Some(entry) = guard.get_mut(&subagent.subagent_id) else {
+                    continue;
+                };
+                entry.record.status = SubAgentRunStatus::Cancelled;
+                entry.record.summary = "Cancelled by request".into();
+                entry.event_count += 1;
+                entry.cancel_notify.notify_waiters();
+                tools.extend(entry.active_tool_handle.clone());
             }
         }
-        count
+        for tool in &tools {
+            let _ = self.client.cancel_task(tool);
+        }
+    }
+
+    pub(crate) fn end_stopped(&self, parent_session_id: &str, stopped: &[StoppedSubagent]) {
+        for subagent in stopped {
+            let _ = self
+                .terminal_execution_tracker
+                .cancel_session(&subagent.child_session_id);
+        }
+        for subagent in stopped {
+            self.record_parent_status(
+                parent_session_id,
+                None,
+                None,
+                &subagent.subagent_id,
+                SubAgentRunStatus::Cancelled,
+                "Cancelled by request",
+            );
+        }
     }
 
     fn plan_spawn(
@@ -3391,6 +3414,9 @@ impl SubagentManager {
                                         {
                                             entry.active_tool_handle = Some(handle.clone());
                                         }
+                                        if cancel_flag.load(Ordering::SeqCst) {
+                                            let _ = self.client.cancel_task(&handle);
+                                        }
                                         let outcome = self
                                             .client
                                             .wait_outcome(&handle, Some(self.turn_timeout));
@@ -3754,6 +3780,7 @@ pub fn tools_plugin(manager: Arc<SubagentManager>) -> PluginBuilder {
         .runner(Box::new(SubagentToolRunner::new(manager)))
 }
 
+#[derive(Clone)]
 pub struct SubagentToolRunner {
     descriptor: RunnerDescriptor,
     manager: Arc<SubagentManager>,
@@ -4175,7 +4202,7 @@ fn collect_untracked_files_recursive(
 
 fn git_changed_files_against(worktree_path: &Path, revspec: &str) -> Vec<String> {
     let Ok(out) = std::process::Command::new("git")
-        .args(["diff", "--name-only", revspec])
+        .args(["diff", "--name-only", "-z", "--no-renames", revspec])
         .current_dir(worktree_path)
         .output()
     else {
@@ -4185,9 +4212,7 @@ fn git_changed_files_against(worktree_path: &Path, revspec: &str) -> Vec<String>
         return Vec::new();
     }
     String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
+        .split_terminator('\0')
         .map(ToOwned::to_owned)
         .collect()
 }
@@ -4651,6 +4676,31 @@ mod tests {
             vec!["workspace.read_file", "terminal.exec"]
         );
         assert_eq!(builder.system_prompt, "Build and test changes.");
+    }
+
+    #[test]
+    fn changed_files_have_the_names_they_have_on_the_disk() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let run_git = |args: &[&str]| {
+            let identity = ["-c", "user.name=Test", "-c", "user.email=test@lilia.local"];
+            let mut git = std::process::Command::new("git");
+            let git = git.args(identity).args(args).current_dir(repo.path());
+            assert!(git.output().expect("run git").status.success(), "{args:?}");
+        };
+        let path = |name: &str| repo.path().join(name);
+        std::fs::write(path("old name.txt"), "one\ntwo\nthree\n").expect("write");
+        std::fs::write(path("中文.txt"), "old\n").expect("write");
+        run_git(&["init"]);
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "base"]);
+        std::fs::rename(path("old name.txt"), path("new name.txt")).expect("rename");
+        std::fs::write(path("中文.txt"), "new\n").expect("write");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "work"]);
+        assert_eq!(
+            git_changed_files_against(repo.path(), "HEAD~1..HEAD"),
+            ["new name.txt", "old name.txt", "中文.txt"]
+        );
     }
 
     #[test]

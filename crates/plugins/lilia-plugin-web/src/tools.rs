@@ -96,6 +96,7 @@ pub fn tools_plugin(config: WebPluginConfig) -> PluginBuilder {
 }
 
 /// Mutsuki [`Runner`] executing `web_fetch` and `web_search` tool requests.
+#[derive(Clone)]
 pub struct WebToolRunner {
     descriptor: RunnerDescriptor,
     config: WebPluginConfig,

@@ -16,6 +16,7 @@ use mutsuki_runtime_sdk::{
 };
 use serde_json::{Value, json};
 
+use crate::callers::calling_for;
 use crate::manager::McpManager;
 use crate::protocol::McpToolDefinition;
 
@@ -219,6 +220,7 @@ pub fn tools_plugin(managers: McpManagerLookup) -> PluginBuilder {
 }
 
 /// Mutsuki [`Runner`] dispatching `mcp.<server>.<tool>` tool executions to the [`McpManager`] of the calling session.
+#[derive(Clone)]
 pub struct McpToolRunner {
     descriptor: RunnerDescriptor,
     managers: McpManagerLookup,
@@ -273,6 +275,10 @@ pub fn execute_tool_request(
     manager: &McpManager,
     request: &AgentToolExecuteRequest,
 ) -> AgentResult<Value> {
+    calling_for(request.session_id.as_deref(), || execute(manager, request))
+}
+
+fn execute(manager: &McpManager, request: &AgentToolExecuteRequest) -> AgentResult<Value> {
     if request.name == TOOL_READ_RESOURCE {
         return execute_read_resource(manager, &request.input);
     }

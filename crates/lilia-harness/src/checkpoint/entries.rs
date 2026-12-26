@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -52,13 +52,23 @@ pub(super) fn is_in(path: &str, dir: &str) -> bool {
         .is_some_and(|rest| dir.is_empty() || rest.is_empty() || rest.starts_with('/'))
 }
 
-pub(super) fn overlap(a: &str, b: &str) -> bool {
-    is_in(a, b) || is_in(b, a)
+pub(super) fn overlap(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    a.starts_with(b) || b.starts_with(a)
 }
 
 /// `path`, which is in `old`, as it is called when `old` is called `new`.
 pub(super) fn rebase(path: &str, old: &str, new: &str) -> String {
     format!("{new}{}", &path[old.len()..])
+}
+
+/// What `path` is called when `old` is called `new`.
+pub(super) fn renamed(path: &str, old: &str, new: &str) -> String {
+    if is_in(path, old) {
+        rebase(path, old, new)
+    } else {
+        path.to_owned()
+    }
 }
 
 /// The place of `rel` in the workspace, unless a link leads there.
@@ -449,9 +459,13 @@ pub(super) fn fingerprint_at(path: &Path) -> Option<String> {
 
 /// Not the same after a file was changed.
 pub(super) fn file_state(meta: &fs::Metadata) -> String {
-    let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+    state_of(meta.len(), meta.modified().ok())
+}
+
+pub(super) fn state_of(len: u64, modified: Option<SystemTime>) -> String {
+    let modified = modified.unwrap_or(UNIX_EPOCH);
     let modified = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
-    format!("{} bytes of {}", meta.len(), modified.as_nanos())
+    format!("{len} bytes of {}", modified.as_nanos())
 }
 
 pub(super) fn link_fingerprint(target: &str) -> String {

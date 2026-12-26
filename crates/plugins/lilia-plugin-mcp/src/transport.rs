@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use url::Url;
 
+use crate::callers::Callers;
 use crate::config::{
     KeyringCredentialResolver, McpCredentialResolver, McpOAuthConfig, expand_env_vars, moved,
     resolve_oauth_token_set, same_origin, same_service,
@@ -49,6 +50,7 @@ struct McpEventHub {
     tools_changed_cb: Mutex<Option<ToolsChangedCallback>>,
     elicitations: Mutex<VecDeque<McpElicitationRequest>>,
     elicitation_cb: Mutex<Option<ElicitationCallback>>,
+    callers: Callers,
 }
 
 impl McpEventHub {
@@ -59,6 +61,7 @@ impl McpEventHub {
             tools_changed_cb: Mutex::new(None),
             elicitations: Mutex::new(VecDeque::new()),
             elicitation_cb: Mutex::new(None),
+            callers: Callers::default(),
         }
     }
 
@@ -81,6 +84,7 @@ impl McpEventHub {
                 let server_name = self.server_name.lock().ok().and_then(|g| g.clone());
                 let req = McpElicitationRequest {
                     directory: None,
+                    sessions: self.callers.of_message(),
                     id: val.get("id").cloned().unwrap_or(Value::Null),
                     server_name,
                     message: params
@@ -132,9 +136,15 @@ impl McpEventHub {
             .unwrap_or_default()
     }
 
-    fn remove_elicitation(&self, id: &Value) {
+    fn take_elicitation(&self, id: &Value) -> Option<McpElicitationRequest> {
+        let mut queue = self.elicitations.lock().ok()?;
+        let index = queue.iter().position(|req| &req.id == id)?;
+        queue.remove(index)
+    }
+
+    fn return_elicitation(&self, request: McpElicitationRequest) {
         if let Ok(mut queue) = self.elicitations.lock() {
-            queue.retain(|req| &req.id != id);
+            queue.push_front(request);
         }
     }
 
@@ -180,7 +190,11 @@ pub trait McpTransport: Send + Sync {
         Vec::new()
     }
 
-    fn remove_elicitation(&self, _id: &Value) {}
+    fn take_elicitation(&self, _id: &Value) -> Option<McpElicitationRequest> {
+        None
+    }
+
+    fn return_elicitation(&self, _request: McpElicitationRequest) {}
 
     fn set_elicitation_callback(&self, _cb: ElicitationCallback) {}
 
@@ -462,6 +476,7 @@ impl McpTransport for StdioTransport {
                 stderr: self.stderr_snapshot(),
             });
         }
+        let _waiting = self.events.callers.enter();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         {
@@ -547,8 +562,12 @@ impl McpTransport for StdioTransport {
         self.events.pending_elicitations()
     }
 
-    fn remove_elicitation(&self, id: &Value) {
-        self.events.remove_elicitation(id);
+    fn take_elicitation(&self, id: &Value) -> Option<McpElicitationRequest> {
+        self.events.take_elicitation(id)
+    }
+
+    fn return_elicitation(&self, request: McpElicitationRequest) {
+        self.events.return_elicitation(request);
     }
 
     fn set_elicitation_callback(&self, cb: ElicitationCallback) {
@@ -1229,6 +1248,7 @@ impl McpTransport for StreamableHttpTransport {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, McpError> {
+        let _waiting = self.events.callers.enter();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let rpc = JsonRpcRequest::request(id, method, params);
         if self.legacy_sse || self.active_legacy_session().is_some() {
@@ -1401,8 +1421,12 @@ impl McpTransport for StreamableHttpTransport {
         self.events.pending_elicitations()
     }
 
-    fn remove_elicitation(&self, id: &Value) {
-        self.events.remove_elicitation(id);
+    fn take_elicitation(&self, id: &Value) -> Option<McpElicitationRequest> {
+        self.events.take_elicitation(id)
+    }
+
+    fn return_elicitation(&self, request: McpElicitationRequest) {
+        self.events.return_elicitation(request);
     }
 
     fn set_elicitation_callback(&self, cb: ElicitationCallback) {

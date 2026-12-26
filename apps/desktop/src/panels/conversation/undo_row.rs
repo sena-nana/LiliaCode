@@ -58,7 +58,7 @@ fn names(paths: &[String]) -> String {
     let shown: Vec<String> = paths.iter().take(SHOWN).map(|path| visible(path)).collect();
     let shown = shown.join("、");
     if paths.len() > SHOWN {
-        format!("{shown} 等 {} 个", paths.len())
+        format!("{shown} 等")
     } else {
         shown
     }
@@ -66,16 +66,23 @@ fn names(paths: &[String]) -> String {
 
 fn message(undo: &StoredUndo) -> String {
     if !undo.not_taken_back.is_empty() {
-        return format!("还原已撤回一部分，没有撤回 {}", names(&undo.not_taken_back));
+        let left = &undo.not_taken_back;
+        return format!(
+            "还原已撤回一部分，{} 个没有撤回：{}",
+            left.len(),
+            names(left)
+        );
     }
-    let done = match undo.files {
-        0 => String::from("已还原改动"),
-        files => format!("已还原 {files} 个文件"),
+    let done = match (undo.files, undo.folders) {
+        (0, 0) => String::from("已还原改动"),
+        (files, 0) => format!("已还原 {files} 个文件"),
+        (files, folders) => format!("已还原 {} 项", files + folders),
     };
     if undo.not_undone.is_empty() {
         done
     } else {
-        format!("{done}，保留 {}", names(&undo.not_undone))
+        let left = &undo.not_undone;
+        format!("{done}，保留 {} 个：{}", left.len(), names(left))
     }
 }
 

@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use lilia_contracts::{ConversationId, ConversationWorkspace, ProjectId};
 use lilia_harness::{
     AgentRunResult, AgentRunStatus, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
-    LiliaPermissionMode, McpConfigScope, McpCredentialResolver, McpServerStatus,
-    PermissionDecisionKind, ProjectCommand, SaveAutomationInput, WindowWorkspace, WorktreeRemoval,
+    LiliaPermissionMode, McpConfigScope, McpCredentialResolver, McpElicitationRequest,
+    McpServerStatus, PermissionDecisionKind, ProjectCommand, SaveAutomationInput, WindowWorkspace,
+    WorktreeRemoval,
 };
 use mutsuki_agent_contracts::{AgentRole, ModelGenerateRequest};
 use serde_json::{Value, json};
@@ -475,9 +476,15 @@ fn a_form_goes_to_the_server_of_the_directory_that_asked() {
         wait_until("a form", || !runtime.pending_mcp_elicitations().is_empty());
         let form = runtime.pending_mcp_elicitations().remove(0);
         assert_eq!(form.directory.as_deref(), Some(worktree.as_path()));
-        let asked_by = |directory: &Path| runtime.mcp_elicitation_conversations(Some(directory));
-        assert_eq!(asked_by(&worktree), std::slice::from_ref(isolated));
-        assert_eq!(asked_by(&fixture.root()), [plain]);
+        let asked = runtime.mcp_elicitation_conversations(&form);
+        assert_eq!(asked, std::slice::from_ref(isolated));
+        let of_no_call = |directory: &Path| McpElicitationRequest {
+            directory: Some(directory.to_path_buf()),
+            sessions: Vec::new(),
+            ..form.clone()
+        };
+        let asked = runtime.mcp_elicitation_conversations(&of_no_call(&fixture.root()));
+        assert_eq!(asked, [plain]);
         runtime
             .respond_mcp_elicitation(
                 form.directory.as_deref(),
@@ -490,6 +497,36 @@ fn a_form_goes_to_the_server_of_the_directory_that_asked() {
     });
     let answers: String = fixture.adapter.requests().iter().map(dump).collect();
     assert!(answers.contains(&format!("accept@{}", worktree.display())));
+}
+
+#[test]
+fn a_form_goes_to_the_conversation_whose_call_waits_for_it() {
+    let fixture = Fixture::new();
+    fixture.waiting_conversation();
+    let calling = fixture.conversation(false);
+    let runtime = &fixture.runtime;
+    std::thread::scope(|scope| {
+        let executor = runtime.turn_executor();
+        let calling = &calling;
+        scope.spawn(move || {
+            executor
+                .run_conversation_prompt(calling, "call mcp.shared.ask")
+                .unwrap()
+        });
+        wait_until("a form", || !runtime.pending_mcp_elicitations().is_empty());
+        let form = runtime.pending_mcp_elicitations().remove(0);
+        let asked = runtime.mcp_elicitation_conversations(&form);
+        assert_eq!(asked, std::slice::from_ref(calling));
+        runtime
+            .respond_mcp_elicitation(
+                form.directory.as_deref(),
+                form.server_name.as_deref().unwrap(),
+                form.id,
+                "accept",
+                None,
+            )
+            .unwrap();
+    });
 }
 
 #[test]

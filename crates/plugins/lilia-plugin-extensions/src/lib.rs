@@ -9,6 +9,7 @@ pub use hook_remote::{
     HookPromptRequest, HookPromptVerdict,
 };
 pub use hooks::{
+    HookObserver,
     DEFAULT_HOOK_TIMEOUT_MS, HOOKS_CONFIG_FILE_NAME, HookCommandDecision, HookConfigStore,
     HookDecisionKind, HookDryRunResult, HookEngine, HookEvent, HookExecutionOutcome,
     HookMatcherKind, HookPayload, HookRule, HookRunOutcome, HookScope, MAX_HOOK_OUTPUT_BYTES,

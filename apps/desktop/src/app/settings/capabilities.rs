@@ -2857,6 +2857,12 @@ pub(in crate::app) fn collect_mcp_elicitation_rows(
         .pending_mcp_elicitations()
         .into_iter()
         .map(|req| {
+            let mut conversations: Vec<String> = harness
+                .mcp_elicitation_conversations(&req)
+                .iter()
+                .map(|conversation| conversation.as_str().to_owned())
+                .collect();
+            conversations.sort();
             let server_name = req
                 .server_name
                 .unwrap_or_else(|| String::from("mcp-server"));
@@ -2884,12 +2890,6 @@ pub(in crate::app) fn collect_mcp_elicitation_rows(
                 .as_ref()
                 .and_then(|v| serde_json::to_string_pretty(v).ok())
                 .unwrap_or_default();
-            let mut conversations: Vec<String> = harness
-                .mcp_elicitation_conversations(directory.as_deref())
-                .iter()
-                .map(|conversation| conversation.as_str().to_owned())
-                .collect();
-            conversations.sort();
             McpElicitationRow {
                 directory,
                 key,

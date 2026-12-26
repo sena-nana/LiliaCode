@@ -4,14 +4,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lilia_plugin_workspace::WorkspaceSandbox;
 
-use super::entries::{file_state, is_in, overlap, place, rebase, shown, slashed};
+use super::entries::{is_in, overlap, place, rebase, shown, slashed, state_of};
+use super::ownership::EntryState;
+use super::running_calls::nanos;
 use super::{
-    EXEC_SNAPSHOT_LIMIT_REACHED, MAX_CHECKPOINT_FILE_BYTES, StagedFileSnapshot, StagedPreState,
-    sha256_hex, validate_checkpoint_rel_path,
+    EXEC_SNAPSHOT_LIMIT_REACHED, FILE_CLOCK_DELAY, MAX_CHECKPOINT_FILE_BYTES, StagedFileSnapshot,
+    StagedPreState, sha256_hex, validate_checkpoint_rel_path,
 };
 
 const MAX_EXEC_SNAPSHOT_TOTAL_BYTES: usize = 64 * 1024 * 1024;
@@ -19,11 +22,22 @@ const MAX_EXEC_SNAPSHOT_FILES: usize = if cfg!(test) { 100 } else { 4096 };
 const MAX_COMMAND_MOVES: usize = 500;
 const MAX_LISTED_NAMES: usize = 1000;
 
-/// The workspace as it was before a command, to find out what the command changed.
+/// Directories with what tools produce.
+const SKIPPED_DIRS: [&str; 5] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".lilia",
+    "agent-debug-runs",
+];
+
+/// The workspace at one time, to find out what a call changed.
 #[derive(Clone, Debug, Default)]
-pub struct WorkspaceExecSnapshot {
-    pub files: BTreeMap<String, Vec<u8>>,
-    pub truncated_files: Vec<String>,
+pub(super) struct WorkspaceExecSnapshot {
+    pub(super) files: BTreeMap<String, Arc<Vec<u8>>>,
+    pub(super) truncated_files: Vec<String>,
+    /// Only what is at or in these paths was looked at, if there are any.
+    scope: Option<Arc<BTreeSet<String>>>,
     /// Everything but directories, also the entries of `files`.
     entries: BTreeMap<String, ScannedEntry>,
     /// Paths at and below which there may be further entries.
@@ -34,7 +48,7 @@ pub struct WorkspaceExecSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum EntryKind {
+pub(super) enum EntryKind {
     File,
     Link(String),
     Other,
@@ -43,11 +57,12 @@ enum EntryKind {
 }
 
 #[derive(Clone, Debug)]
-struct ScannedEntry {
-    kind: EntryKind,
+pub(super) struct ScannedEntry {
+    pub(super) kind: EntryKind,
     len: u64,
     modified: Option<SystemTime>,
-    state: String,
+    /// When anything about it changed, where that is known.
+    changed: Option<(i64, i64)>,
     created: Option<SystemTime>,
     /// Device and number of the file, where there is such a thing.
     id: Option<(u64, u64)>,
@@ -67,8 +82,13 @@ impl ScannedEntry {
             use std::os::unix::fs::MetadataExt;
             Some((meta.dev(), meta.ino()))
         };
+        #[cfg(unix)]
+        let changed = {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.ctime(), meta.ctime_nsec()))
+        };
         #[cfg(not(unix))]
-        let id = None;
+        let (id, changed) = (None, None);
         let kind = if meta.is_file() {
             EntryKind::File
         } else if meta.file_type().is_symlink()
@@ -83,7 +103,7 @@ impl ScannedEntry {
             kind,
             len: meta.len(),
             modified: meta.modified().ok(),
-            state: file_state(meta),
+            changed,
             created: meta.created().ok(),
             id,
         }
@@ -92,6 +112,11 @@ impl ScannedEntry {
     fn read(path: &Path) -> Option<Self> {
         let meta = fs::symlink_metadata(path).ok()?;
         (!meta.is_dir()).then(|| Self::new(path, &meta))
+    }
+
+    /// See [`file_state`].
+    pub(super) fn state(&self) -> String {
+        state_of(self.len, self.modified)
     }
 
     fn identity(&self) -> Identity {
@@ -107,6 +132,90 @@ impl ScannedEntry {
     }
 }
 
+/// An entry and, if it was saved, its content.
+#[derive(Clone, Copy)]
+pub(super) struct Seen<'a> {
+    pub(super) entry: &'a ScannedEntry,
+    pub(super) content: Option<&'a Arc<Vec<u8>>>,
+}
+
+impl Seen<'_> {
+    fn is_same(&self, other: &Self) -> bool {
+        match (self.content, other.content) {
+            (Some(a), Some(b)) => a == b,
+            _ if self.entry.kind != other.entry.kind => false,
+            _ => {
+                matches!(self.entry.kind, EntryKind::Link(_))
+                    || self.entry.is_unchanged(other.entry)
+            }
+        }
+    }
+}
+
+/// See [`Seen`].
+struct Changed {
+    entry: ScannedEntry,
+    content: Option<Arc<Vec<u8>>>,
+}
+
+/// What a snapshot of the whole workspace shows that the one before it did not.
+pub(super) struct Difference {
+    entries: BTreeMap<String, Option<Changed>>,
+    unlisted: Vec<String>,
+    pub(super) taken_at: Option<SystemTime>,
+}
+
+impl Difference {
+    pub(super) fn names(&self) -> impl Iterator<Item = &String> {
+        self.entries.keys()
+    }
+
+    /// See [`WorkspaceExecSnapshot::seen`]. `last` is what the snapshot before it told; without it
+    /// there is only an answer for what has changed.
+    pub(super) fn seen<'a>(
+        &'a self,
+        rel: &str,
+        last: Option<Option<Option<Seen<'a>>>>,
+    ) -> Option<Option<Option<Seen<'a>>>> {
+        if let Some(seen) = self.entries.get(rel) {
+            return Some(Some(seen.as_ref().map(|seen| Seen {
+                entry: &seen.entry,
+                content: seen.content.as_ref(),
+            })));
+        }
+        if is_skipped(rel) || self.unlisted.iter().any(|dir| is_in(rel, dir)) {
+            return Some(None);
+        }
+        last.map(|last| Some(last.flatten()))
+    }
+}
+
+fn is_skipped(rel: &str) -> bool {
+    rel.split('/').any(|part| SKIPPED_DIRS.contains(&part))
+}
+
+/// `None` if it cannot be restored.
+pub(super) fn pre_state_of(seen: Option<Seen<'_>>) -> Option<StagedPreState> {
+    let Some(seen) = seen else {
+        return Some(StagedPreState::DidNotExist);
+    };
+    match (&seen.entry.kind, seen.content) {
+        (EntryKind::File, Some(bytes)) => Some(existed(bytes)),
+        (EntryKind::Link(target), _) => Some(StagedPreState::ExistedLink {
+            target: target.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Whether both are the same or there is nothing in either.
+pub(super) fn is_same_seen(a: Option<Seen<'_>>, b: Option<Seen<'_>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.is_same(&b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
 /// To be recorded in this order.
 #[derive(Default)]
 pub(super) struct CommandChanges {
@@ -118,15 +227,66 @@ pub(super) struct CommandChanges {
     pub(super) unsaved: Vec<String>,
     /// Files that no longer have an old content which was not saved, with its size.
     pub(super) lost: Vec<(String, u64)>,
+    /// What was at a path after the moves and after the command.
+    pub(super) states: Vec<(String, EntryState, EntryState)>,
+    /// From where to where files went, besides `moves`.
+    pub(super) moved: HashMap<String, String>,
 }
 
 impl WorkspaceExecSnapshot {
-    pub(super) fn take(sandbox: &WorkspaceSandbox, max_entries: usize) -> Self {
+    /// Everything in the workspace. Files that are as they are in `last` are not read again.
+    pub(super) fn take(
+        sandbox: &WorkspaceSandbox,
+        max_entries: usize,
+        last: Option<&Self>,
+    ) -> Self {
         let mut out = Self {
             taken_at: Some(SystemTime::now()),
             ..Self::default()
         };
-        let mut stack = vec![(sandbox.root().to_path_buf(), PathBuf::new())];
+        let stack = vec![(sandbox.root().to_path_buf(), PathBuf::new())];
+        out.scan(stack, max_entries, last);
+        out
+    }
+
+    /// What is at the paths `names`, and in them if `is_deep`.
+    pub(super) fn take_at(root: &Path, names: BTreeSet<String>, is_deep: bool) -> Self {
+        let mut out = Self {
+            taken_at: Some(SystemTime::now()),
+            ..Self::default()
+        };
+        let mut stack = Vec::new();
+        for rel in &names {
+            let Some(path) = place(root, rel) else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                let entry = ScannedEntry::new(&path, &meta);
+                let is_small = meta.is_file() && meta.len() <= MAX_CHECKPOINT_FILE_BYTES;
+                if is_small && let Ok(bytes) = fs::read(&path) {
+                    out.files.insert(rel.clone(), Arc::new(bytes));
+                }
+                out.entries.insert(rel.clone(), entry);
+            } else if is_deep {
+                stack.push((path, PathBuf::from(rel)));
+            }
+        }
+        out.scope = Some(Arc::new(names));
+        out.scan(stack, super::MAX_EXEC_SNAPSHOT_ENTRIES, None);
+        out
+    }
+
+    /// Looks into the directories in `stack`, each with its name.
+    fn scan(
+        &mut self,
+        mut stack: Vec<(PathBuf, PathBuf)>,
+        max_entries: usize,
+        last: Option<&Self>,
+    ) {
+        let out = self;
         let mut total_bytes = 0usize;
         let mut entry_count = 0usize;
         let mut limit_reached = false;
@@ -145,16 +305,16 @@ impl WorkspaceExecSnapshot {
                     break;
                 };
                 let name = entry.file_name();
-                if matches!(
-                    name.to_str(),
-                    Some(".git" | "target" | "node_modules" | ".lilia" | "agent-debug-runs")
-                ) {
+                if name
+                    .to_str()
+                    .is_some_and(|name| SKIPPED_DIRS.contains(&name))
+                {
                     continue;
                 }
                 entry_count += 1;
                 if entry_count > max_entries {
                     out.skip_unknown(String::new());
-                    return out;
+                    return;
                 }
                 let path = entry.path();
                 let rel_path = dir_rel.join(&name);
@@ -185,7 +345,9 @@ impl WorkspaceExecSnapshot {
                         && total_bytes.saturating_add(meta.len() as usize)
                             <= MAX_EXEC_SNAPSHOT_TOTAL_BYTES
                         && validate_checkpoint_rel_path(&rel).is_ok()
-                        && let Ok(bytes) = fs::read(&path)
+                        && let Some(bytes) = last
+                            .and_then(|last| last.content_of(&rel, &scanned))
+                            .or_else(|| fs::read(&path).ok().map(Arc::new))
                     {
                         total_bytes = total_bytes.saturating_add(bytes.len());
                         out.files.insert(rel.clone(), bytes);
@@ -200,7 +362,74 @@ impl WorkspaceExecSnapshot {
             out.truncated_files
                 .push(EXEC_SNAPSHOT_LIMIT_REACHED.to_owned());
         }
-        out
+    }
+
+    /// The content of a file that has not changed since this snapshot.
+    fn content_of(&self, rel: &str, now: &ScannedEntry) -> Option<Arc<Vec<u8>>> {
+        let (seconds, nanos) = now.changed?;
+        let changed = Duration::new(seconds.try_into().ok()?, nanos.try_into().ok()?);
+        // A later change could have the same time.
+        let is_settled = UNIX_EPOCH + changed + 2 * FILE_CLOCK_DELAY < self.taken_at?;
+        let before = self.entries.get(rel)?;
+        (is_settled && before.changed == now.changed && now.is_unchanged(before))
+            .then(|| self.files.get(rel).cloned())?
+    }
+
+    /// What was at `rel`, or `None` if the snapshot does not tell.
+    pub(super) fn seen(&self, rel: &str) -> Option<Option<Seen<'_>>> {
+        if let Some(entry) = self.entries.get(rel) {
+            let content = self.files.get(rel);
+            return Some(Some(Seen { entry, content }));
+        }
+        let is_known = match &self.scope {
+            Some(scope) => Path::new(rel)
+                .ancestors()
+                .filter_map(Path::to_str)
+                .any(|dir| scope.contains(dir)),
+            None => !is_skipped(rel),
+        } && !self.unlisted.iter().any(|dir| is_in(rel, dir));
+        is_known.then_some(None)
+    }
+
+    /// Both are of the whole workspace.
+    pub(super) fn since(&self, before: &Self) -> Difference {
+        let changed = before.changed_names(self).into_iter();
+        let entries = changed.filter_map(|rel| {
+            let seen = self.seen(rel)?;
+            let seen = seen.map(|seen| Changed {
+                entry: seen.entry.clone(),
+                content: seen.content.cloned(),
+            });
+            Some((rel.clone(), seen))
+        });
+        Difference {
+            entries: entries.collect(),
+            unlisted: self.unlisted.clone(),
+            taken_at: self.taken_at,
+        }
+    }
+
+    pub(super) fn state_of(&self, rel: &str) -> EntryState {
+        EntryState::of(self.seen(rel).flatten())
+    }
+
+    /// Makes `rel` look like it was when `seen` was taken.
+    pub(super) fn set(&mut self, rel: &str, seen: Option<Seen<'_>>) {
+        self.entries.remove(rel);
+        self.files.remove(rel);
+        self.truncated_files.retain(|path| path != rel);
+        if let Some(seen) = seen {
+            self.entries.insert(rel.to_owned(), seen.entry.clone());
+            match seen.content {
+                Some(content) => {
+                    self.files.insert(rel.to_owned(), Arc::clone(content));
+                }
+                None if seen.entry.kind == EntryKind::File => {
+                    self.truncated_files.push(rel.to_owned());
+                }
+                None => {}
+            }
+        }
     }
 
     fn skip_unknown(&mut self, rel: String) {
@@ -248,6 +477,25 @@ impl WorkspaceExecSnapshot {
         if !out.moves.is_empty() {
             changed = pre.changed_names(post);
         }
+        let places = pre.arrivals(post, &changed);
+        for rel in &changed {
+            let now = post.entry(root, rel);
+            if now.is_none()
+                && let Some(before) = pre.entries.get(*rel)
+                && let Some(Some(to)) = places.get(&before.identity())
+            {
+                out.moved.insert((*rel).clone(), (*to).clone());
+            }
+            let left = EntryState::of(now.as_deref().map(|entry| Seen {
+                entry,
+                content: post.files.get(*rel),
+            }));
+            let found = pre.state_of(rel);
+            let has_name = pre.has_name(rel) && post.has_name(rel);
+            if has_name && validate_checkpoint_rel_path(rel).is_ok() && !found.is_same(&left) {
+                out.states.push(((*rel).clone(), found, left));
+            }
+        }
         let mut lost: Vec<(String, String)> = Vec::new();
         let mut identities = HashSet::new();
         for (rel, before) in changed
@@ -260,7 +508,7 @@ impl WorkspaceExecSnapshot {
             let pre_state = match (&before.kind, pre.files.get(rel)) {
                 (EntryKind::Unnamed, _) => {
                     if !is_unchanged {
-                        lost.push((rel.clone(), before.state.clone()));
+                        lost.push((rel.clone(), before.state()));
                     }
                     None
                 }
@@ -273,7 +521,7 @@ impl WorkspaceExecSnapshot {
                     if !is_unchanged {
                         out.lost.push((rel.clone(), before.len));
                         identities.insert(before.identity());
-                        lost.push((rel.clone(), before.state.clone()));
+                        lost.push((rel.clone(), before.state()));
                     }
                     None
                 }
@@ -376,8 +624,13 @@ impl WorkspaceExecSnapshot {
         out
     }
 
+    /// What was at `rel`, to restore it.
+    pub(super) fn pre_state(&self, rel: &str) -> Option<StagedPreState> {
+        pre_state_of(self.seen(rel)?)
+    }
+
     /// Names of entries that are not the same in both.
-    fn changed_names<'a>(&'a self, post: &'a Self) -> BTreeSet<&'a String> {
+    pub(super) fn changed_names<'a>(&'a self, post: &'a Self) -> BTreeSet<&'a String> {
         let mut changed = BTreeSet::new();
         let mut later = post.entries.iter().peekable();
         for (rel, before) in &self.entries {
@@ -393,6 +646,31 @@ impl WorkspaceExecSnapshot {
         }
         changed.extend(later.map(|(new, _)| new));
         changed
+    }
+
+    /// The new places of files, without a place if there are several.
+    fn arrivals<'a>(
+        &self,
+        post: &'a Self,
+        changed: &BTreeSet<&String>,
+    ) -> HashMap<Identity, Option<&'a String>> {
+        let mut places = HashMap::new();
+        for (rel, now) in changed
+            .iter()
+            .filter_map(|rel| post.entries.get_key_value(*rel))
+        {
+            let before = self.entries.get(rel);
+            if matches!(now.kind, EntryKind::File | EntryKind::Unnamed)
+                && before.is_none_or(|before| before.identity() != now.identity())
+                && validate_checkpoint_rel_path(rel).is_ok()
+            {
+                places
+                    .entry(now.identity())
+                    .and_modify(|place| *place = None)
+                    .or_insert(Some(rel));
+            }
+        }
+        places
     }
 
     /// The moves of files whose content is not saved, or of directories with such files, in an
@@ -420,22 +698,7 @@ impl WorkspaceExecSnapshot {
         if gone.is_empty() {
             return Vec::new();
         }
-        let mut places: HashMap<Identity, Option<&String>> = HashMap::new();
-        for (rel, now) in changed
-            .iter()
-            .filter_map(|rel| post.entries.get_key_value(*rel))
-        {
-            let before = self.entries.get(rel);
-            if matches!(now.kind, EntryKind::File | EntryKind::Unnamed)
-                && before.is_none_or(|before| before.identity() != now.identity())
-                && validate_checkpoint_rel_path(rel).is_ok()
-            {
-                places
-                    .entry(now.identity())
-                    .and_modify(|place| *place = None)
-                    .or_insert(Some(rel));
-            }
-        }
+        let places = self.arrivals(post, changed);
         let mut moves: Vec<(String, String)> = Vec::new();
         for (old, identity) in gone {
             let Some(Some(new)) = places.get(&identity) else {
@@ -545,16 +808,26 @@ impl WorkspaceExecSnapshot {
     ) -> StagedFileSnapshot {
         let mut saved = Vec::new();
         let mut is_incomplete = false;
+        let state = self
+            .entries
+            .contains_key(&from)
+            .then(|| self.state_of(&from));
+        let mut replaced = Vec::new();
         for old in self.names_in(&to) {
+            replaced.push((old.clone(), self.state_of(&old)));
             let Some(entry) = self.entries.remove(&old) else {
                 continue;
             };
-            let pre_state = match (entry.kind, self.files.remove(&old)) {
-                (EntryKind::Link(target), _) => StagedPreState::ExistedLink { target },
+            let pre_state = match (&entry.kind, self.files.remove(&old)) {
+                (EntryKind::Link(target), _) => StagedPreState::ExistedLink {
+                    target: target.clone(),
+                },
                 (EntryKind::File, Some(bytes)) => existed(&bytes),
                 (EntryKind::File | EntryKind::Unnamed, _) => {
                     lost.push((old.clone(), entry.len));
-                    StagedPreState::ExistedUnsaved { state: entry.state }
+                    StagedPreState::ExistedUnsaved {
+                        state: entry.state(),
+                    }
                 }
                 (EntryKind::Other, _) => continue,
             };
@@ -587,6 +860,9 @@ impl WorkspaceExecSnapshot {
                 from,
                 saved,
                 is_incomplete,
+                state,
+                replaced,
+                moved_at: self.taken_at.map_or(0, nanos),
             },
         }
     }

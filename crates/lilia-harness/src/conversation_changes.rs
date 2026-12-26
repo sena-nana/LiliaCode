@@ -150,6 +150,21 @@ impl ConversationWorkspaces {
         Ok(events.iter().rev().find_map(turn_of).map(str::to_owned))
     }
 
+    /// The turns that messages of the user began, oldest first.
+    pub fn user_turns(&self, conversation: &ConversationId) -> Result<Vec<String>, HarnessError> {
+        let Some(session_id) = self.bound_session(conversation)? else {
+            return Ok(Vec::new());
+        };
+        let events = self.engine.get_session(&session_id)?.events;
+        let of_user = events
+            .into_iter()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::UserMessage { turn_id, .. } => Some(turn_id),
+                _ => None,
+            });
+        Ok(of_user.collect())
+    }
+
     /// Every turn of the conversation, oldest first.
     pub(crate) fn conversation_turns(
         &self,

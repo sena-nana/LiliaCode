@@ -943,6 +943,36 @@ fn real_stdio_child_process_mcp_server_end_to_end() {
     manager.shutdown_all();
 }
 
+#[test]
+fn calls_that_find_the_server_gone_share_one_new_process() {
+    let fixture_dir = tempdir().expect("fixture dir");
+    let server_bin = compile_stdio_mcp_fixture(fixture_dir.path());
+    let home = tempdir().expect("temp home");
+    let manager = McpManager::new(McpConfigStore::new(home.path(), None));
+    let command = server_bin.to_string_lossy().into_owned();
+    manager
+        .upsert_server(
+            McpConfigScope::Global,
+            McpServerConfig::stdio("shared", command, Vec::new()),
+        )
+        .expect("save server");
+    manager.connect_server("shared").expect("connect");
+    let _ = manager.call_namespaced_tool("mcp.shared.exit", json!({}));
+
+    std::thread::scope(|scope| {
+        let calls = [(); 3]
+            .map(|()| scope.spawn(|| manager.call_namespaced_tool("mcp.shared.slow", json!({}))));
+        for call in calls {
+            let result = call
+                .join()
+                .unwrap()
+                .expect("the call reaches the new process");
+            assert_eq!(result.joined_text(), "slept");
+        }
+    });
+    manager.shutdown_all();
+}
+
 fn compile_stdio_mcp_fixture(dir: &Path) -> PathBuf {
     let src_path = dir.join("mcp_stdio_fixture.rs");
     let bin_name = if cfg!(windows) {
@@ -1006,7 +1036,9 @@ fn main() {
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"description\":\"Greeting prompt\",\"messages\":[{{\"role\":\"user\",\"content\":{{\"type\":\"text\",\"text\":\"hello-prompt\"}}}}]}}}}"
             )
         } else if trimmed.contains("\"method\":\"tools/call\"") {
-            if trimmed.contains("\"name\":\"slow\"") {
+            if trimmed.contains("\"name\":\"exit\"") {
+                std::process::exit(1);
+            } else if trimmed.contains("\"name\":\"slow\"") {
                 thread::sleep(Duration::from_millis(1200));
                 format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"slept\"}}],\"isError\":false}}}}")
             } else if trimmed.contains("\"name\":\"check_env\"") {
@@ -2292,6 +2324,8 @@ fn elicitation_callback_runs_before_initialize_and_respond_clears_both_queues() 
         .respond_elicitation(json!(501), "accept", None)
         .expect("direct respond");
     assert!(direct_client.pending_elicitations().is_empty());
+    let again = direct_client.respond_elicitation(json!(501), "decline", None);
+    assert!(matches!(again, Err(McpError::AlreadyAnswered)));
     let _ = direct_client.shutdown();
 
     mgr.shutdown_all();

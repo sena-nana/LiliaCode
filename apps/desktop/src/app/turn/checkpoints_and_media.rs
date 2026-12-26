@@ -1,9 +1,13 @@
-use lilia_harness::CheckpointRestoreResult;
+use lilia_harness::{CheckpointRestoreResult, RestoreAnyway, RestoreChoice};
 
 use super::undos::named_paths;
 use super::*;
-use crate::store::{CheckpointPreview, WorkbenchStore};
+use crate::messages::RestoreFailure;
+use crate::store::{CheckpointPreview, WorkbenchStore, active_modal_untracked, is_about};
 use nana_ui::runtime::view::Store;
+
+/// Why nothing was restored.
+pub(crate) const OUTDATED: &str = "有文件在你选择之后又有了改动，还没有还原任何文件";
 
 impl LiliaDesktopApp {
     pub(in crate::app) fn request_restore_code_checkpoint(
@@ -31,19 +35,37 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        let conv = store.conversation();
-        conv.overlays()
+        let overlays = store.conversation().overlays();
+        overlays
             .checkpoint_restore_turn_id()
             .set(turn_id.to_owned());
+        overlays.checkpoint_restore_rewind_conversation().set(false);
+        overlays.checkpoint_restore_anyway().set(Vec::new());
+        overlays.checkpoint_restore_is_outdated().set(false);
+        self.show_checkpoint_preview(window_id, cx, context)
+    }
+
+    /// Opens the dialog and finds out what restoring the chosen turn would do. What the user has
+    /// chosen there stays.
+    fn show_checkpoint_preview(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let active_conversation = store.shell().active_conversation_id().get_untracked();
+        let conv = store.conversation();
+        let turn_id = conv.overlays().checkpoint_restore_turn_id().get_untracked();
         conv.overlays()
             .checkpoint_restore_preview()
             .set(CheckpointPreview::default());
         conv.overlays()
             .checkpoint_restore_error()
             .set(String::new());
-        conv.overlays()
-            .checkpoint_restore_rewind_conversation()
-            .set(false);
         conv.overlays().checkpoint_restore_loading().set(true);
         conv.overlays().checkpoint_restore_open().set(true);
         let shell = session.shell;
@@ -54,18 +76,16 @@ impl LiliaDesktopApp {
         }
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             let harness = self.harness_arc();
-            let conversation_id_owned = active_conversation.clone();
-            let turn_id_owned = turn_id.to_owned();
             std::thread::spawn(move || {
                 let res = preview_conversation_checkpoint_via_harness(
                     &harness,
-                    &conversation_id_owned,
-                    &turn_id_owned,
+                    &active_conversation,
+                    &turn_id,
                 );
                 dispatch_ctx.dispatch(
                     ConversationMsg::CodeCheckpointPreviewLoaded {
-                        conversation_id: conversation_id_owned,
-                        turn_id: turn_id_owned,
+                        conversation_id: active_conversation,
+                        turn_id,
                         result: res,
                     }
                     .into(),
@@ -75,14 +95,38 @@ impl LiliaDesktopApp {
         }
         let harness = self.harness_arc();
         let res =
-            preview_conversation_checkpoint_via_harness(&harness, &active_conversation, turn_id);
+            preview_conversation_checkpoint_via_harness(&harness, &active_conversation, &turn_id);
         self.handle_code_checkpoint_preview_loaded(
             window_id,
             cx,
             &active_conversation,
-            turn_id,
+            &turn_id,
             res,
         )
+    }
+
+    pub(super) fn set_restore_anyway(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        path: &str,
+        anyway: bool,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let overlays = session.store.conversation().overlays();
+        let preview = overlays.checkpoint_restore_preview().get_untracked();
+        overlays.checkpoint_restore_anyway().update(|wanted| {
+            wanted.retain(|wanted| wanted.path != path);
+            let kept = preview.kept.into_iter().find(|kept| kept.path == path);
+            wanted.extend(kept.filter(|_| anyway).map(|kept| RestoreAnyway {
+                path: kept.path,
+                digest: kept.digest,
+            }));
+        });
+        cx.flush_reactive()?;
+        Ok(())
     }
 
     pub(in crate::app) fn handle_code_checkpoint_preview_loaded(
@@ -110,7 +154,16 @@ impl LiliaDesktopApp {
         let conv = store.conversation();
         conv.overlays().checkpoint_restore_loading().set(false);
         match result {
-            Ok(preview) => conv.overlays().checkpoint_restore_preview().set(preview),
+            Ok(preview) => {
+                conv.overlays()
+                    .checkpoint_restore_anyway()
+                    .update(|anyway| {
+                        anyway.retain(|wanted| {
+                            preview.kept.iter().any(|kept| is_about(wanted, kept))
+                        });
+                    });
+                conv.overlays().checkpoint_restore_preview().set(preview);
+            }
             Err(err) => conv.overlays().checkpoint_restore_error().set(err),
         }
         cx.flush_reactive()?;
@@ -175,6 +228,22 @@ impl LiliaDesktopApp {
         let Some(undoing) = self.begin_undoing(window_id, cx, &active_conversation)? else {
             return Ok(());
         };
+        let overlays = store.conversation().overlays();
+        let is_shown = overlays.checkpoint_restore_turn_id().get_untracked() == turn_id;
+        let (preview, anyway) = if is_shown {
+            (
+                overlays.checkpoint_restore_preview().get_untracked(),
+                overlays.checkpoint_restore_anyway().get_untracked(),
+            )
+        } else {
+            Default::default()
+        };
+        let rewind_conversation = rewind_conversation && preview.can_rewind();
+        let choice = RestoreChoice {
+            rewind_conversation,
+            staying: preview.staying(&anyway),
+            anyway,
+        };
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             let harness = self.harness_arc();
             let conversation_id_owned = active_conversation.clone();
@@ -186,7 +255,7 @@ impl LiliaDesktopApp {
                     &harness,
                     &conversation_id_owned,
                     &turn_id_owned,
-                    rewind_conversation,
+                    &choice,
                 );
                 drop(undoing);
                 let changed = ConversationMsg::UndosChanged(conversation_id_owned.clone());
@@ -208,7 +277,7 @@ impl LiliaDesktopApp {
             &harness,
             &active_conversation,
             turn_id,
-            rewind_conversation,
+            &choice,
         );
         drop(undoing);
         self.sync_undos(window_id, cx, &active_conversation)?;
@@ -230,9 +299,9 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         conversation_id: &str,
-        _turn_id: &str,
+        turn_id: &str,
         rewind_conversation: bool,
-        result: Result<CheckpointRestoreResult, String>,
+        result: Result<CheckpointRestoreResult, RestoreFailure>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -254,7 +323,19 @@ impl LiliaDesktopApp {
                 self.refresh_diff_with_ctx(window_id, cx, context)?;
                 self.refresh_workspace_files_with_ctx(window_id, cx, context)?;
             }
-            Err(err) => {
+            Err(RestoreFailure::Outdated) => {
+                let overlays = store.conversation().overlays();
+                let is_still_wanted = store.shell().active_conversation_id().get_untracked()
+                    == conversation_id
+                    && overlays.checkpoint_restore_turn_id().get_untracked() == turn_id
+                    && active_modal_untracked(store).is_none();
+                if is_still_wanted {
+                    overlays.checkpoint_restore_is_outdated().set(true);
+                    return self.show_checkpoint_preview(window_id, cx, context);
+                }
+                self.show_toast(store, "warning", format!("{OUTDATED}。"));
+            }
+            Err(RestoreFailure::Other(err)) => {
                 self.show_toast(store, "danger", format!("还原失败：{err}"));
             }
         }
@@ -870,8 +951,9 @@ pub(super) fn preview_conversation_checkpoint_via_harness(
         .map_err(|err| err.to_string())?;
     Ok(CheckpointPreview {
         answers: preview.reverted_turns.len(),
+        not_restorable: preview.not_restorable(),
         changes: preview.changes,
-        not_restorable: preview.not_undone,
+        kept: preview.kept,
         changed_later: preview.changed_later,
     })
 }
@@ -880,18 +962,17 @@ pub(super) fn restore_conversation_checkpoint_via_harness(
     harness: &std::sync::Arc<std::sync::RwLock<lilia_harness::LiliaHarnessRuntime>>,
     conversation_id: &str,
     turn_id: &str,
-    rewind_conversation: bool,
-) -> Result<CheckpointRestoreResult, String> {
-    let parsed_conversation =
-        ConversationId::new(conversation_id).map_err(|err| err.to_string())?;
+    choice: &RestoreChoice,
+) -> Result<CheckpointRestoreResult, RestoreFailure> {
+    let failure = |err: HarnessError| match err {
+        HarnessError::RestoreOutdated(_) => RestoreFailure::Outdated,
+        err => RestoreFailure::Other(err.to_string()),
+    };
+    let conversation = ConversationId::new(conversation_id).map_err(|err| failure(err.into()))?;
     let guard = harness.read().unwrap_or_else(|e| e.into_inner());
     guard
-        .restore_conversation_checkpoint_with_options(
-            &parsed_conversation,
-            turn_id,
-            rewind_conversation,
-        )
-        .map_err(|err| err.to_string())
+        .restore_conversation_checkpoint_anyway(&conversation, turn_id, choice)
+        .map_err(failure)
 }
 
 /// Tone and text of the message after a checkpoint was restored.
@@ -909,10 +990,20 @@ fn checkpoint_restored_notice(
             ("success", String::from("已还原改动"))
         };
     };
+    let is_kept = |path: &String| restored.kept.iter().any(|kept| kept.names.contains(path));
+    if !restored.rewind_skipped && restored.not_undone.iter().all(is_kept) {
+        return if !is_unchanged {
+            ("success", format!("已还原改动，保留 {left}"))
+        } else if rewind_conversation {
+            ("success", format!("已回退对话，保留 {left}"))
+        } else {
+            ("info", format!("没有还原任何文件，保留 {left}"))
+        };
+    }
     let mut message = if is_unchanged {
-        format!("没有还原任何文件。以下内容未能还原：{left}")
+        format!("没有还原任何文件。以下内容保持现状：{left}")
     } else {
-        format!("只还原了一部分。以下内容未能还原：{left}")
+        format!("只还原了一部分。以下内容保持现状：{left}")
     };
     if restored.rewind_skipped {
         message.push_str("。对话没有回退");

@@ -49,12 +49,12 @@ use super::file_dialog::FileDialogPurpose;
 use super::workplace::prepare_directory;
 use super::{ApprovalResolution, DesktopError, EditedMessage, LiliaDesktopApp, SubmittedDraft};
 
+pub(crate) use checkpoints_and_media::{
+    OUTDATED, decode_image_rgba8_bytes, refresh_search_matches, search_matches_for_entries,
+};
 #[cfg(test)]
 pub(crate) use checkpoints_and_media::{
     build_markdown_export_from_entries, write_artifact_preview_file,
-};
-pub(crate) use checkpoints_and_media::{
-    decode_image_rgba8_bytes, refresh_search_matches, search_matches_for_entries,
 };
 #[cfg(test)]
 pub(crate) use interactions::build_ask_user_answers;
@@ -249,6 +249,9 @@ impl LiliaDesktopApp {
                     cx.flush_reactive()?;
                 }
                 Ok(())
+            }
+            ConversationMsg::SetRestoreAnyway { path, anyway } => {
+                self.set_restore_anyway(window_id, cx, &path, anyway)
             }
             ConversationMsg::ConfirmRestoreCodeCheckpoint {
                 turn_id,
@@ -994,24 +997,31 @@ impl LiliaDesktopApp {
         attachments: Vec<crate::store::ComposerAttachmentRow>,
         editor: Option<EditorContext>,
     ) -> String {
-        let seq = self
-            .composer
-            .next_queued_prompt_seq
-            .fetch_add(1, Ordering::Relaxed);
-        let id = format!("queue-{seq}");
+        let item = self.queued_prompt(prompt, attachments, editor);
+        let id = item.id.clone();
         self.persistence
             .queued_prompts_mut()
             .entry(conversation_id.to_owned())
             .or_default()
-            .push(crate::store::QueuedPromptItem {
-                id: id.clone(),
-                prompt,
-                attachments,
-                editor,
-            });
+            .push(item);
         self.persist_drafts_sync();
         self.sync_active_queued_prompts_to_store(store, conversation_id);
         id
+    }
+
+    fn queued_prompt(
+        &self,
+        prompt: String,
+        attachments: Vec<crate::store::ComposerAttachmentRow>,
+        editor: Option<EditorContext>,
+    ) -> crate::store::QueuedPromptItem {
+        let seq = &self.composer.next_queued_prompt_seq;
+        crate::store::QueuedPromptItem {
+            id: format!("queue-{}", seq.fetch_add(1, Ordering::Relaxed)),
+            prompt,
+            attachments,
+            editor,
+        }
     }
 
     pub fn edit_queued_prompt(
@@ -1228,10 +1238,19 @@ impl LiliaDesktopApp {
         item
     }
 
-    fn latest_turn(&self, conversation_id: &str) -> Option<String> {
-        let conversation = ConversationId::new(conversation_id).ok()?;
+    fn user_turns(&self, conversation_id: &str) -> Vec<String> {
+        let Ok(conversation) = ConversationId::new(conversation_id) else {
+            return Vec::new();
+        };
         let workspaces = self.harness_read().workspaces();
-        workspaces.latest_conversation_turn(&conversation).ok()?
+        workspaces.user_turns(&conversation).unwrap_or_default()
+    }
+
+    /// Whether the message that was sent after the turns `before` is part of the conversation. It
+    /// may have replaced some of them.
+    fn is_message_recorded(&self, conversation_id: &str, before: &[String]) -> bool {
+        let turns = self.user_turns(conversation_id);
+        turns.last().is_some_and(|turn| !before.contains(turn))
     }
 
     pub(in crate::app) fn put_back_queued_prompt(
@@ -1239,12 +1258,9 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         conversation_id: &str,
         item: crate::store::QueuedPromptItem,
+        place: usize,
     ) {
-        self.persistence
-            .queued_prompts_mut()
-            .entry(conversation_id.to_owned())
-            .or_default()
-            .insert(0, item);
+        self.keep_queued_prompt(conversation_id, item, place);
         self.persist_drafts_sync();
         if let Some(session) = self.windows.get(&window_id) {
             let active_conversation = session
@@ -1254,6 +1270,17 @@ impl LiliaDesktopApp {
                 .get_untracked();
             self.sync_active_queued_prompts_to_store(session.store, &active_conversation);
         }
+    }
+
+    fn keep_queued_prompt(
+        &mut self,
+        conversation_id: &str,
+        item: crate::store::QueuedPromptItem,
+        place: usize,
+    ) {
+        let queues = self.persistence.queued_prompts_mut();
+        let queue = queues.entry(conversation_id.to_owned()).or_default();
+        queue.insert(place.min(queue.len()), item);
     }
 
     pub(super) fn dispatch_queued_prompt_async(
@@ -1308,7 +1335,7 @@ impl LiliaDesktopApp {
             }
         };
         let notify = context.clone();
-        let latest_turn = self.latest_turn(conversation_id);
+        let user_turns = self.user_turns(conversation_id);
         let spawn_res = self.spawn_turn_worker_with_prompt(
             window_id,
             cx,
@@ -1332,14 +1359,14 @@ impl LiliaDesktopApp {
             },
         );
         if spawn_res.is_err() {
-            self.put_back_queued_prompt(window_id, conversation_id, item);
+            self.put_back_queued_prompt(window_id, conversation_id, item, 0);
         } else {
             self.show_attached_files(window_id, conversation_id, attached_files);
             self.record_prompt_history(&item.prompt);
             self.persist_drafts_sync();
             self.composer
                 .sent_from_queue
-                .insert(conversation_id.to_owned(), (item, latest_turn));
+                .insert(conversation_id.to_owned(), (item, user_turns));
         }
         spawn_res
     }
@@ -1411,7 +1438,7 @@ impl LiliaDesktopApp {
                 })
         };
         if let Err(err) = run_res {
-            self.put_back_queued_prompt(window_id, conversation_id, item);
+            self.put_back_queued_prompt(window_id, conversation_id, item, 0);
             return Err(DesktopError::Harness(err));
         }
         self.record_prompt_history(&item.prompt);
@@ -1613,14 +1640,14 @@ impl LiliaDesktopApp {
             self.show_toast(store, "info", "正在压缩会话上下文...");
             self.sync_window_toast(window_id, cx)?;
             cx.flush_reactive()?;
-            let harness = self.harness_arc();
+            // It waits for the run at work, for which the harness must not be held.
+            let executor = self.harness_read().turn_executor();
             let conversation_id_owned = current_conversation.clone();
             std::thread::spawn(move || {
                 let res = ConversationId::new(&conversation_id_owned)
                     .map_err(|err| err.to_string())
                     .and_then(|parsed_conversation| {
-                        let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                        guard
+                        executor
                             .compact_conversation_session(&parsed_conversation)
                             .map_err(|err| err.to_string())
                     });
@@ -2026,11 +2053,10 @@ impl LiliaDesktopApp {
                 conversation_id,
                 "正在重试本轮...",
                 move |exec, tid| {
-                    exec.check_dropped_answers(tid, &dropped)?;
-                    let prepared = exec.prepare_regenerate_session(tid, Some(target_turn))?;
+                    let prepared = exec.prepare_regenerate_dropping(tid, target_turn, &dropped)?;
                     Ok((prepared.session_id.clone(), prepared))
                 },
-                |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
+                |exec, _tid, prepared| exec.run_prepared_turn(prepared),
             )
         } else {
             let parsed_conversation =
@@ -2038,7 +2064,7 @@ impl LiliaDesktopApp {
             let exec = self.harness_read().turn_executor();
             let prepared =
                 exec.prepare_regenerate_session(&parsed_conversation, Some(target_turn))?;
-            let _ = exec.run_prepared_turn(&prepared)?;
+            let _ = exec.run_prepared_turn(prepared)?;
             let current_project = store.shell().active_project_id().get_untracked();
             self.sync_store_from_harness(
                 window_id,

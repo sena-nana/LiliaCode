@@ -7647,23 +7647,21 @@ fn p2_code_checkpoint_timeline_match_confirm_and_restore() {
     sandbox
         .write_atomic("src/app.rs", b"fn original() {}\n")
         .expect("seed app.rs");
-    cp_store
-        .record_pre_turn_file(&sandbox, &session_info.session_id, "turn-42", "src/app.rs")
-        .expect("record existing file");
-    sandbox
-        .write_atomic("src/app.rs", b"fn mutated() {}\n")
-        .expect("mutate app.rs");
-    cp_store
-        .record_pre_turn_file(
-            &sandbox,
-            &session_info.session_id,
-            "turn-42",
-            "src/extra.rs",
-        )
-        .expect("record new file");
-    sandbox
-        .write_atomic("src/extra.rs", b"pub const EXTRA: i32 = 1;\n")
-        .expect("create extra.rs");
+    let owner = lilia_harness::CallOwner {
+        conversation: conversation.id.to_string(),
+        turn: Some((session_info.session_id.clone(), String::from("turn-42"))),
+    };
+    for (path, content) in [
+        ("src/app.rs", "fn mutated() {}\n"),
+        ("src/extra.rs", "pub const EXTRA: i32 = 1;\n"),
+    ] {
+        let input = serde_json::json!({ "path": path });
+        let tool = ("workspace.write_file", &input);
+        cp_store.watch_tool(&sandbox, &owner, tool, || {
+            let written = sandbox.write_atomic(path, content.as_bytes());
+            (written.expect("write"), true)
+        });
+    }
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
     let doc_id = DocumentId::new(2102).expect("doc id");
@@ -7765,17 +7763,23 @@ fn an_incomplete_restore_is_told_and_leaves_the_conversation_alone() {
         .session_id;
     let sandbox = lilia_harness::WorkspaceSandbox::new(workspace.path()).expect("sandbox");
     let cp_store = WorkspaceCheckpointStore::from_lilia_home(home.path());
-    for (from, to) in [("one", "one2"), ("two", "two2")] {
-        sandbox.write_atomic(from, b"old").expect("seed");
-        let staged =
-            WorkspaceCheckpointStore::capture_pre_move(&sandbox, from, to).expect("capture");
-        sandbox.rename_path(from, to).expect("rename");
-        cp_store
-            .record_staged_snapshot(&sandbox, &session_id, "turn-1", staged)
-            .expect("record");
+    let owner = lilia_harness::CallOwner {
+        conversation: conversation.id.to_string(),
+        turn: Some((session_id.clone(), String::from("turn-1"))),
+    };
+    for name in ["one", "two"] {
+        sandbox.write_atomic(name, b"old").expect("seed");
     }
+    let input = serde_json::json!({ "path": "one" });
+    cp_store.watch_tool(&sandbox, &owner, ("workspace.delete_file", &input), || {
+        (sandbox.delete_file("one").expect("delete"), true)
+    });
+    let input = serde_json::json!({ "from": "two", "to": "two2" });
+    cp_store.watch_tool(&sandbox, &owner, ("workspace.rename_path", &input), || {
+        (sandbox.rename_path("two", "two2").expect("rename"), true)
+    });
     sandbox
-        .write_atomic("one", b"by the user")
+        .write_atomic("one/by the user", b"")
         .expect("take the place");
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
@@ -7808,7 +7812,7 @@ fn an_incomplete_restore_is_told_and_leaves_the_conversation_alone() {
         .store;
     let overlays = store.conversation().overlays();
     let preview = overlays.checkpoint_restore_preview().get_untracked();
-    assert_eq!(preview.not_restorable, ["one2"]);
+    assert_eq!(preview.not_restorable, ["one"]);
     let moved = lilia_harness::RestoreChange {
         path: String::from("two"),
         kind: lilia_harness::RestoreChangeKind::MoveBack {
@@ -7828,7 +7832,7 @@ fn an_incomplete_restore_is_told_and_leaves_the_conversation_alone() {
     assert!(workspace.path().join("two").exists());
     assert_eq!(store.shell().toast_tone().get_untracked(), "warning");
     let message = store.shell().toast_message().get_untracked();
-    assert!(message.contains("one2"), "{message}");
+    assert!(message.contains("one"), "{message}");
     let harness = app.harness_arc();
     let session = harness
         .read()

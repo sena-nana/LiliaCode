@@ -1051,7 +1051,11 @@ impl McpManager {
     where
         F: FnMut(&McpClient) -> Result<T, McpError>,
     {
-        let client = self.connected_client(server_name)?;
+        let client = self.connected_client(server_name).or_else(|_| {
+            let owner = self.owner(server_name);
+            let _until_reconnected = lock(&owner.reconnecting);
+            owner.connected_client(server_name)
+        })?;
         let client = if client.is_closed() {
             self.reconnect(server_name, &client)?
         } else {

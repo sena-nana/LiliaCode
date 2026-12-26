@@ -379,7 +379,7 @@ impl Running {
         shell.active_conversation_id().get_untracked()
     }
 
-    fn send(&mut self, window: WindowId, message: impl Into<DesktopMessage>) {
+    pub(super) fn send(&mut self, window: WindowId, message: impl Into<DesktopMessage>) {
         self.host.context_for(window).dispatch(message.into());
         self.turn();
     }

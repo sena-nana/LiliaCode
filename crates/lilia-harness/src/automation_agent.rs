@@ -10,7 +10,6 @@ use mutsuki_agent_contracts::{
 use crate::HarnessError;
 use crate::automation_service::{AutomationAgent, AutomationExecutionOutcome, AutomationSpec};
 use crate::conversation_bridge::LiliaConversationBridge;
-use crate::permission_mode::LiliaPermissionMode;
 
 impl AutomationAgent for LiliaConversationBridge<'_> {
     fn conversation(&self, automation: &AutomationSpec) -> Result<ConversationId, HarnessError> {
@@ -37,17 +36,10 @@ impl AutomationAgent for LiliaConversationBridge<'_> {
         step: &AgentStep,
         turn_id: &str,
     ) -> Result<AutomationExecutionOutcome, HarnessError> {
-        if let Some(mode) = &step.permission_mode {
-            let mode = LiliaPermissionMode::from_str_lossy(mode)
-                .ok_or_else(|| HarnessError::Agent(format!("unknown permission mode `{mode}`")))?;
-            self.set_conversation_lilia_permission_mode(conversation_id, mode)?;
-        }
-        let result = self.run_unattended_prompt(
-            conversation_id,
-            &step.prompt,
-            turn_id.to_owned(),
-            step.cost_limit_cents.map(|cents| cents as f64 / 100.0),
-        )?;
+        // Automations that were due at the same time share the bridge.
+        let result =
+            self.renewed()
+                .run_unattended_step(conversation_id, step, turn_id.to_owned())?;
         Ok(outcome(
             result.status,
             last_answer(&result.messages),

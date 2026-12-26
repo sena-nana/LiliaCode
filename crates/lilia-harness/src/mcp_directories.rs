@@ -1,13 +1,14 @@
 //! One set of MCP servers per directory in use, see `docs/design/mcp-directories.md`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use lilia_contracts::ConversationId;
 use lilia_plugin_mcp::{
-    McpConfigStore, McpManager, McpServerConfig, McpStartHistory, ToolsChangedCallback,
+    McpConfigStore, McpElicitationRequest, McpManager, McpServerConfig, McpStartHistory,
+    ToolsChangedCallback,
 };
 use lilia_plugin_workspace::WorkspaceResolver;
 use lilia_storage::ProjectConsent;
@@ -84,8 +85,6 @@ struct State {
     windows: BTreeMap<u64, McpPlace>,
     current_window: u64,
     removing: Vec<PathBuf>,
-    /// Conversations whose run has not begun yet, because servers start, and whether it still may.
-    awaiting: Vec<(ConversationId, bool)>,
     /// The failed servers each conversation knows about.
     told: HashMap<ConversationId, Vec<McpServerConfig>>,
 }
@@ -287,15 +286,9 @@ impl McpDirectories {
         session_id: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> bool {
-        lock(&self.state)
-            .awaiting
-            .push((conversation.clone(), true));
         let user = McpUser::Conversation(conversation.clone());
         self.start(user, self.place_of_session(session_id), cancelled);
-        let mut state = lock(&self.state);
-        let index = state.awaiting.iter().position(|(id, _)| id == conversation);
-        let wanted = index.is_none_or(|index| state.awaiting.swap_remove(index).1);
-        wanted && !cancelled()
+        !cancelled()
     }
 
     /// The servers `conversation` should have but that failed, unless it was told before.
@@ -317,20 +310,6 @@ impl McpDirectories {
             .filter(|config| !told.contains(config))
             .map(|config| config.name)
             .collect()
-    }
-
-    /// Keeps a run of `conversation` that still waits for servers from beginning. Returns whether
-    /// there is one.
-    pub(crate) fn cancel_awaiting(&self, conversation: &ConversationId) -> bool {
-        let mut state = lock(&self.state);
-        let mut found = false;
-        for (id, wanted) in &mut state.awaiting {
-            if id == conversation {
-                *wanted = false;
-                found = true;
-            }
-        }
-        found
     }
 
     /// Asks the servers of a session something before its turn starts.
@@ -473,9 +452,18 @@ impl McpDirectories {
             .collect()
     }
 
-    /// The conversations that may have caused a form of the servers in `directory`. One of a
-    /// global server has none, and may belong to any of them.
-    pub(crate) fn conversations_in(&self, directory: Option<&Path>) -> Vec<ConversationId> {
+    /// The conversations whose calls may have caused `form`. If no call did, those in the directory
+    /// of the server; one of a global server has none, and may belong to any of them.
+    pub(crate) fn conversations_of(&self, form: &McpElicitationRequest) -> Vec<ConversationId> {
+        let calling: BTreeSet<ConversationId> = form
+            .sessions
+            .iter()
+            .filter_map(|session| self.sources.projects.conversation(session))
+            .collect();
+        if !calling.is_empty() {
+            return calling.into_iter().collect();
+        }
+        let directory = form.directory.as_deref();
         lock(&self.state)
             .servers
             .iter()

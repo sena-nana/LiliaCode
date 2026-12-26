@@ -3083,7 +3083,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "mutsuki-agent-adapter-anthropic"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-adapter-api",
  "mutsuki-agent-contracts",
@@ -3096,7 +3096,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-adapter-api"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "serde_json",
@@ -3105,7 +3105,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-adapter-openai"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "futures",
  "mutsuki-agent-adapter-api",
@@ -3120,7 +3120,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-bundle"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-ext-api",
@@ -3146,7 +3146,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-client"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-link-core",
@@ -3157,7 +3157,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-contracts"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-runtime-contracts",
  "serde",
@@ -3168,7 +3168,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-api"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-runtime-contracts",
@@ -3179,7 +3179,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-code-index"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "hex",
  "mutsuki-agent-contracts",
@@ -3194,7 +3194,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-computer-use"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-ext-api",
@@ -3205,7 +3205,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-git"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "hex",
  "mutsuki-agent-contracts",
@@ -3219,7 +3219,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-lsp"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-ext-api",
@@ -3230,7 +3230,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-ext-mcp"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-ext-api",
@@ -3244,7 +3244,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-local-engine"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "async-trait",
  "mutsuki-agent-adapter-api",
@@ -3267,7 +3267,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-macros"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3277,7 +3277,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-sdk"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-macros",
@@ -3290,7 +3290,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-agent-services"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "hex",
  "mutsuki-agent-contracts",
@@ -3304,7 +3304,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-config-derive"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3314,7 +3314,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-config-service"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "async-trait",
  "mutsuki-config-derive",
@@ -3326,7 +3326,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-link-core"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "sha2 0.11.0",
 ]
@@ -3334,7 +3334,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-context"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
@@ -3346,7 +3346,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-essentials"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-adapter-api",
  "mutsuki-agent-contracts",
@@ -3358,7 +3358,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-loop"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
@@ -3371,7 +3371,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-model-gateway"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-adapter-api",
  "mutsuki-agent-contracts",
@@ -3385,7 +3385,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-proactive"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
@@ -3397,7 +3397,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-agent-tool-router"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
@@ -3409,7 +3409,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-api"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-runtime-contracts",
  "mutsuki-runtime-wire",
@@ -3420,7 +3420,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-plugin-host"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "libloading 0.9.0",
  "mutsuki-plugin-api",
@@ -3432,7 +3432,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-protocol-config"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "serde",
  "serde_json",
@@ -3442,7 +3442,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-contracts"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "serde",
  "serde_json",
@@ -3451,7 +3451,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-core"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-runtime-contracts",
  "serde_json",
@@ -3461,7 +3461,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-host"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "crossbeam-channel",
  "futures",
@@ -3479,7 +3479,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-portability"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-runtime-contracts",
  "serde",
@@ -3489,7 +3489,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-sdk"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-plugin-api",
  "mutsuki-runtime-contracts",
@@ -3504,7 +3504,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-sdk-macros"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3514,7 +3514,7 @@ dependencies = [
 [[package]]
 name = "mutsuki-runtime-wire"
 version = "0.1.0"
-source = "git+https://github.com/sena-nana/Mutsuki.git?rev=c9fda378db0617e6f8905195fb5578cfc11bf015#c9fda378db0617e6f8905195fb5578cfc11bf015"
+source = "git+https://github.com/sena-nana/Mutsuki.git?rev=e6ac9f1b54cf2a38966afed6b488a08be49e7130#e6ac9f1b54cf2a38966afed6b488a08be49e7130"
 dependencies = [
  "mutsuki-runtime-contracts",
  "rmp-serde",
@@ -3526,7 +3526,7 @@ dependencies = [
 [[package]]
 name = "nana-accesskit-windows"
 version = "0.35.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -3539,7 +3539,7 @@ dependencies = [
 [[package]]
 name = "nana-app-icon"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "flate2",
  "image",
@@ -3549,7 +3549,7 @@ dependencies = [
 [[package]]
 name = "nana-diagnostics"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -3558,7 +3558,7 @@ dependencies = [
 [[package]]
 name = "nana-frame-exchange"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-gpu",
  "nana-wgpu",
@@ -3567,7 +3567,7 @@ dependencies = [
 [[package]]
 name = "nana-gpu"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-diagnostics",
  "nana-wgpu",
@@ -3576,7 +3576,7 @@ dependencies = [
 [[package]]
 name = "nana-icons-tabler"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-ui-core",
 ]
@@ -3584,7 +3584,7 @@ dependencies = [
 [[package]]
 name = "nana-naga"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "arrayvec",
  "bit-set 0.10.0",
@@ -3610,7 +3610,7 @@ dependencies = [
 [[package]]
 name = "nana-naga-types"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
@@ -3622,7 +3622,7 @@ dependencies = [
 [[package]]
 name = "nana-svg-raster"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "resvg",
  "tiny-skia",
@@ -3631,7 +3631,7 @@ dependencies = [
 [[package]]
 name = "nana-text"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "fontdb 0.24.0",
  "harfrust",
@@ -3651,7 +3651,7 @@ dependencies = [
 [[package]]
 name = "nana-ui"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -3690,7 +3690,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-charts"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "bytemuck",
  "nana-ui-core",
@@ -3699,7 +3699,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-core"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-diagnostics",
  "serde",
@@ -3709,7 +3709,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-css"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-ui-core",
 ]
@@ -3717,7 +3717,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-devtools"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "image",
  "nana-gpu",
@@ -3735,7 +3735,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-diagram"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-ui-charts",
  "nana-ui-core",
@@ -3746,7 +3746,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-input"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-diagnostics",
  "nana-ui-core",
@@ -3755,7 +3755,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-platform"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "arboard",
  "jni 0.21.1",
@@ -3775,7 +3775,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-runtime"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "fancy-regex 0.16.2",
  "fixed_decimal",
@@ -3815,7 +3815,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-scene"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "i_overlay",
  "lyon_tessellation",
@@ -3828,7 +3828,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-view-codegen"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-ui-core",
  "nana-ui-css",
@@ -3841,7 +3841,7 @@ dependencies = [
 [[package]]
 name = "nana-ui-view-macros"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-ui-view-codegen",
  "proc-macro-crate",
@@ -3853,12 +3853,12 @@ dependencies = [
 [[package]]
 name = "nana-ui-view-schema"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 
 [[package]]
 name = "nana-wgpu"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -3887,7 +3887,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-core"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "arrayvec",
  "bit-set 0.10.0",
@@ -3920,7 +3920,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-core-deps-apple"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-wgpu-hal",
 ]
@@ -3928,7 +3928,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-core-deps-emscripten"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-wgpu-hal",
 ]
@@ -3936,7 +3936,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-core-deps-windows-linux-android"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-wgpu-hal",
 ]
@@ -3944,7 +3944,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-hal"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -3999,7 +3999,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-naga-bridge"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "nana-naga",
  "nana-wgpu-types",
@@ -4008,7 +4008,7 @@ dependencies = [
 [[package]]
 name = "nana-wgpu-types"
 version = "30.0.1-nana.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -4023,7 +4023,7 @@ dependencies = [
 [[package]]
 name = "nana-window"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/sena-nana/NanaUI.git?rev=a908c1145e86434099227d32a17b49338f2aa836#a908c1145e86434099227d32a17b49338f2aa836"
+source = "git+https://github.com/sena-nana/NanaUI.git?rev=6f829afd11e9aad2212598d37fff5031087440a3#6f829afd11e9aad2212598d37fff5031087440a3"
 dependencies = [
  "ashpd",
  "async-channel",

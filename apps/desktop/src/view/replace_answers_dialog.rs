@@ -13,7 +13,8 @@ use nana_ui::theme::{SpacingRole, SpacingStep};
 use nana_ui::{ButtonKind, DialogClosePolicy, DialogSize};
 
 use super::path_lists::{
-    WIDTH_PX, code_style, column, later_changes, list, moved_row, muted, path_row, row,
+    LATER_CHANGES, WIDTH_PX, code_style, column, kept_row, list, moved_row, muted, path_row, row,
+    scrolled,
 };
 use crate::messages::{ConversationMsg, DesktopMessage};
 use crate::panels::truncating_text;
@@ -62,6 +63,7 @@ fn explanation(replacement: &AnswerReplacement, dropped: &DroppedAnswers) -> Str
         .files
         .as_ref()
         .is_some_and(|files| !files.is_empty())
+        || !dropped.kept.is_empty()
         || !dropped.not_restorable.is_empty();
     let ran = !dropped.commands.is_empty();
     let may_have_run = ran || dropped.commands_unknown;
@@ -126,8 +128,11 @@ fn body(replacement: &AnswerReplacement) -> AnyView {
     match &dropped.files {
         None => parts.push(warning("无法读取改过哪些文件，所以不能还原。")),
         Some(files) if !files.is_empty() => {
-            let later = later_changes(dropped.changed_later);
-            parts.push(muted(format!("选择还原时，{later}还原后可以撤回。")));
+            parts.push(muted(if dropped.changed_later {
+                format!("选择还原时，{LATER_CHANGES}还原后可以撤回。")
+            } else {
+                String::from("还原文件后可以撤回。")
+            }));
             parts.push(list(
                 ("改过的文件", files.len()),
                 files.clone(),
@@ -151,6 +156,13 @@ fn body(replacement: &AnswerReplacement) -> AnyView {
         }
         Some(_) => {}
     }
+    if !dropped.kept.is_empty() {
+        parts.push(list(
+            ("会保留", dropped.kept.len()),
+            dropped.kept.clone(),
+            |kept| kept_row(kept, None),
+        ));
+    }
     if !dropped.not_restorable.is_empty() {
         let kept = dropped.not_restorable.clone();
         parts.push(list(("无法还原", kept.len()), kept, |path| {
@@ -170,9 +182,10 @@ fn body(replacement: &AnswerReplacement) -> AnyView {
 
 fn confirm_label(replacement: &AnswerReplacement) -> &'static str {
     let resent = is_resent(replacement);
-    let kept = replacement
-        .asked()
-        .is_some_and(|(dropped, _)| !dropped.not_restorable.is_empty() || dropped.files.is_none());
+    let kept = replacement.asked().is_some_and(|(dropped, _)| {
+        let stays = !dropped.kept.is_empty() || !dropped.not_restorable.is_empty();
+        stays || dropped.files.is_none()
+    });
     match (replacement.is_restoring(), replacement.can_restore()) {
         (true, _) => "正在还原…",
         (false, true) if resent => "先还原文件再发送",
@@ -279,7 +292,7 @@ pub(super) fn build_replace_answers_dialog(
                     _ => ModalInitialFocus::Surface,
                 };
             })
-            .body(content)
+            .body(scrolled("会受影响的内容", content, ()))
             .footer(footer)
             .on_cx(move |_, toggled: &DialogToggled, cx| {
                 let still_asked = replacement.get_untracked();

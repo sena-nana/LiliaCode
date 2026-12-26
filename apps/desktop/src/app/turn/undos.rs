@@ -1,9 +1,9 @@
 //! Taking back what was undone in a conversation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-use lilia_harness::{CheckpointRestoreResult, visible};
+use lilia_harness::{CheckpointRestoreResult, StoredUndo, reason_in_words, visible};
 use nana_ui::runtime::view::Store;
 
 use super::*;
@@ -16,8 +16,9 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 struct Conversations {
     /// Something is being undone or taken back there.
     undoing: HashSet<String>,
-    /// Something was just taken back there, and the next undo may be under the pointer now.
-    settling: HashSet<String>,
+    /// Something was just taken back there, and the next undo may be under the pointer now. Until
+    /// when that matters, once it is shown.
+    settling: HashMap<String, Option<Instant>>,
     /// The user stopped the answer there.
     stopped: HashSet<String>,
 }
@@ -56,6 +57,24 @@ impl UndoingConversations {
         let all = self.0.1.wait_while(self.lock(), must_wait);
         let all = all.unwrap_or_else(PoisonError::into_inner);
         !all.stopped.contains(conversation_id)
+    }
+
+    /// The windows show what was taken back. A window that is slow to do so has not counted the
+    /// time for a second click before.
+    fn count_down(&self, conversation_id: &str) {
+        if let Some(until) = self.lock().settling.get_mut(conversation_id) {
+            until.get_or_insert_with(|| Instant::now() + DOUBLE_CLICK);
+        }
+    }
+
+    pub(in crate::app) fn next_settled(&self) -> Option<Instant> {
+        self.lock().settling.values().flatten().min().copied()
+    }
+
+    fn settle(&self, now: Instant) -> Vec<String> {
+        let mut all = self.lock();
+        let is_over = |_: &String, until: &mut Option<Instant>| until.is_some_and(|at| at <= now);
+        all.settling.extract_if(is_over).map(|(id, _)| id).collect()
     }
 
     pub(crate) fn begin(&self, conversation_id: &str) -> Option<Undoing> {
@@ -115,7 +134,7 @@ impl LiliaDesktopApp {
         let known = ConversationId::new(conversation_id).ok();
         let is_busy = {
             let all = self.undoing.lock();
-            all.undoing.contains(conversation_id) || all.settling.contains(conversation_id)
+            all.undoing.contains(conversation_id) || all.settling.contains_key(conversation_id)
         };
         let undos = ConversationUndos {
             undos: known
@@ -135,12 +154,51 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         conversation_id: &str,
     ) -> Result<(), DesktopError> {
+        self.undoing.count_down(conversation_id);
         let Some(store) = self.windows.get(&window_id).map(|session| session.store) else {
             return Ok(());
         };
         if store.shell().active_conversation_id().get_untracked() == conversation_id {
             self.show_undos(store, conversation_id);
             cx.flush_reactive()?;
+        }
+        Ok(())
+    }
+
+    /// Allows the next undo to be taken back where a click can no longer belong to the last one.
+    /// Returns the windows that may show it.
+    pub(in crate::app) fn settle_undos(
+        &self,
+        now: Instant,
+        windows: &mut HashMap<WindowId, nana_ui::ApplicationWindow>,
+    ) -> Vec<WindowId> {
+        let settled = self.undoing.settle(now);
+        if settled.is_empty() {
+            return Vec::new();
+        }
+        for (&id, window) in windows.iter_mut() {
+            for conversation in &settled {
+                let _ = self.sync_undos(id, window.document.context_mut(), conversation);
+            }
+        }
+        windows.keys().copied().collect()
+    }
+
+    /// The folder that an undo waits for may be back.
+    pub(in crate::app) fn sync_undos_without_folder(
+        &self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        let Some(store) = self.windows.get(&window_id).map(|session| session.store) else {
+            return Ok(());
+        };
+        let shown = store.conversation().undos().get_untracked();
+        let waits =
+            |undo: &StoredUndo| undo.other_folder.is_some() || undo.newer_in_other_folder.is_some();
+        if shown.undos.iter().any(waits) {
+            let id = store.shell().active_conversation_id().get_untracked();
+            self.sync_undos(window_id, cx, &id)?;
         }
         Ok(())
     }
@@ -163,7 +221,7 @@ impl LiliaDesktopApp {
         let Some(context) = self.dispatch_context_for(window_id, context) else {
             return Ok(());
         };
-        if self.undoing.lock().settling.contains(&id) {
+        if self.undoing.lock().settling.contains_key(&id) {
             return Ok(());
         }
         let Some(undoing) = self.begin_undoing(window_id, cx, &id)? else {
@@ -176,19 +234,13 @@ impl LiliaDesktopApp {
         std::thread::spawn(move || {
             let result = executor
                 .undo_last_conversation_restore(&conversation, &undo_id)
-                .map_err(|err| err.to_string());
-            let is_taken_back = result.is_ok();
-            if is_taken_back {
-                all.lock().settling.insert(id.clone());
+                .map_err(|err| reason_in_words(&err));
+            if result.is_ok() {
+                all.lock().settling.insert(id.clone(), None);
             }
             drop(undoing);
-            context.dispatch(ConversationMsg::UndosChanged(id.clone()).into());
+            context.dispatch(ConversationMsg::UndosChanged(id).into());
             context.dispatch(ConversationMsg::UndoTakenBack { result }.into());
-            if is_taken_back {
-                std::thread::sleep(DOUBLE_CLICK);
-                all.lock().settling.remove(&id);
-                context.dispatch(ConversationMsg::UndosChanged(id).into());
-            }
         });
         Ok(())
     }
@@ -198,7 +250,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
-        result: Result<CheckpointRestoreResult, String>,
+        result: Result<CheckpointRestoreResult, Option<String>>,
     ) -> Result<(), DesktopError> {
         let Some(store) = self.windows.get(&window_id).map(|session| session.store) else {
             return Ok(());
@@ -208,7 +260,8 @@ impl LiliaDesktopApp {
                 None => ("success", String::from("已撤回这次还原")),
                 Some(left) => ("warning", format!("只撤回了一部分。没有撤回：{left}")),
             },
-            Err(err) => ("danger", format!("撤回失败：{err}")),
+            Err(Some(reason)) => ("danger", format!("撤回失败：{reason}")),
+            Err(None) => ("danger", String::from("撤回失败，请再试一次")),
         };
         self.show_toast(store, tone, message);
         self.refresh_diff_with_ctx(window_id, cx, context)?;

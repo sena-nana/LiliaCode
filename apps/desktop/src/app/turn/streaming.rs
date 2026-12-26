@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use lilia_harness::{AgentMessage, AgentRole};
 use nana_ui::runtime::view::Store;
 
 use super::*;
@@ -760,9 +759,11 @@ impl LiliaDesktopApp {
                 .auto_title_conversation_if_default(&parsed_conversation, &title_seed);
         }
         let saved_for_recovery = clear_draft.then(|| SubmittedDraft {
-            latest_turn: self.latest_turn(&conversation_id),
+            user_turns: self.user_turns(&conversation_id),
+            was_to_be_recorded: false,
             prompt: raw_prompt.clone(),
             attachments: attachments.clone(),
+            editor: editor.clone(),
             skipped_editor_files: forget_skipped_editor_files(store, &active_conversation),
             edited: edit.as_ref().map(|(user_turn_index, _)| EditedMessage {
                 user_turn_index: *user_turn_index,
@@ -839,17 +840,17 @@ impl LiliaDesktopApp {
                     );
                     let effective_prompt =
                         format_prompt_with_attachments(&expanded_raw, &attachments);
-                    exec.check_dropped_answers(tid, &dropped)?;
-                    let mut prepared = exec.prepare_edit_session_with_parts(
+                    let mut prepared = exec.prepare_edit_dropping(
                         tid,
                         user_turn_index,
                         &effective_prompt,
                         parts,
+                        &dropped,
                     )?;
                     prepared.editor = editor;
                     Ok((prepared.session_id.clone(), prepared))
                 },
-                |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
+                |exec, _tid, prepared| exec.run_prepared_turn(prepared),
             )
         } else {
             self.spawn_turn_worker_with_prompt(
@@ -966,11 +967,10 @@ impl LiliaDesktopApp {
             conversation_id,
             "正在重新生成...",
             move |exec, tid| {
-                exec.check_dropped_answers(tid, &dropped)?;
-                let prepared = exec.prepare_regenerate_session(tid, Some(target_turn))?;
+                let prepared = exec.prepare_regenerate_dropping(tid, target_turn, &dropped)?;
                 Ok((prepared.session_id.clone(), prepared))
             },
-            |exec, _tid, prepared| exec.run_prepared_turn(&prepared),
+            |exec, _tid, prepared| exec.run_prepared_turn(prepared),
         )
     }
 
@@ -1140,7 +1140,7 @@ impl LiliaDesktopApp {
     ) {
         // A message that is gone cannot be replaced; the draft then takes its place at the end.
         if let Some(edited) = draft.edited
-            && edited.user_turn_index < self.user_messages(conversation_id)
+            && edited.user_turn_index < self.user_turns(conversation_id).len()
         {
             let editing = store.conversation().composer().editing_user_turn_index();
             editing.set(Some(edited.user_turn_index));
@@ -1154,13 +1154,49 @@ impl LiliaDesktopApp {
         skip_editor_files(store, conversation_id, draft.skipped_editor_files);
     }
 
-    fn user_messages(&self, conversation_id: &str) -> usize {
-        let Ok(conversation) = ConversationId::new(conversation_id) else {
-            return 0;
-        };
-        let messages = self.harness_read().conversation_messages(&conversation);
-        let of_user = |message: &&AgentMessage| message.role == AgentRole::User;
-        messages.map_or(0, |messages| messages.iter().filter(of_user).count())
+    /// Leaves a message in the conversation that cannot go back to the composer. The turn ends for
+    /// the window with `finished`, once that is done or failed.
+    fn record_stopped_draft(
+        &self,
+        context: RuntimeProgramContext<DesktopMessage>,
+        conversation: ConversationId,
+        draft: &SubmittedDraft,
+        finished: ConversationMsg,
+    ) {
+        let executor = self.harness_read().turn_executor();
+        let prompt = format_prompt_with_attachments(draft.prompt.trim(), &draft.attachments);
+        let parts = attachments_to_content_parts(&draft.attachments);
+        let editor = draft.editor.clone();
+        std::thread::spawn(move || {
+            let recorded = executor.record_stopped_prompt(&conversation, &prompt, parts, editor);
+            if let Err(err) = recorded {
+                eprintln!("warning: a stopped message was not recorded: {err}");
+            }
+            context.dispatch(finished.into());
+        });
+    }
+
+    /// Before the program ends: what was sent but is in no conversation yet is there again after
+    /// the next start.
+    pub(in crate::app) fn keep_unrecorded_messages(&mut self) {
+        for (id, (item, user_turns)) in std::mem::take(&mut self.composer.sent_from_queue) {
+            if !self.is_message_recorded(&id, &user_turns) {
+                self.keep_queued_prompt(&id, item, 0);
+            }
+        }
+        for (id, draft) in std::mem::take(&mut self.composer.submitted_drafts) {
+            if self.is_message_recorded(&id, &draft.user_turns) {
+                continue;
+            }
+            if self.persistence.has_conversation_draft(&id) {
+                let item = self.queued_prompt(draft.prompt, draft.attachments, draft.editor);
+                self.keep_queued_prompt(&id, item, 0);
+            } else {
+                let persistence = &mut self.persistence;
+                persistence.set_conversation_draft(&id, draft.prompt, draft.attachments);
+            }
+        }
+        self.persist_drafts_sync();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1193,21 +1229,53 @@ impl LiliaDesktopApp {
             .map(|s| (!s.reply_text.trim().is_empty(), s.has_live_content()))
             .unwrap_or((false, false));
 
-        if let Some((item, latest_turn)) = self.composer.sent_from_queue.remove(conversation_id)
+        if let Some((item, user_turns)) = self.composer.sent_from_queue.remove(conversation_id)
             && !completed_cleanly
-            && self.latest_turn(conversation_id) == latest_turn
+            && !self.is_message_recorded(conversation_id, &user_turns)
         {
-            // No turn began, so the message is not part of the conversation.
-            self.put_back_queued_prompt(window_id, conversation_id, item);
+            // The message that it was stopped for goes first.
+            let steered = &self.composer.steer_queued_conversation_ids;
+            let place = usize::from(steered.contains(conversation_id));
+            self.put_back_queued_prompt(window_id, conversation_id, item, place);
         }
-        let submitted = self.composer.submitted_drafts.remove(conversation_id);
-        if let Some(draft) = submitted
-            && ((error.is_some() && !had_streamed_reply)
-                || (cancelled && self.latest_turn(conversation_id) == draft.latest_turn))
-        {
+        if let Some(mut draft) = self.composer.submitted_drafts.remove(conversation_id) {
+            let is_lost =
+                !completed_cleanly && !self.is_message_recorded(conversation_id, &draft.user_turns);
             let composer = store.conversation().composer();
-            if is_background_conversation {
-                if !self.persistence.has_conversation_draft(conversation_id) {
+            let has_newer_draft = if is_background_conversation {
+                self.persistence.has_conversation_draft(conversation_id)
+            } else {
+                !composer.draft_prompt().get_untracked().trim().is_empty()
+                    || !composer.composer_attachments().get_untracked().is_empty()
+            };
+            if has_newer_draft {
+                if is_lost
+                    && cancelled
+                    && !draft.was_to_be_recorded
+                    && let Some(context) = self.dispatch_context_for(window_id, None)
+                    && let Ok(conversation) = ConversationId::new(conversation_id)
+                {
+                    let finished = ConversationMsg::TurnFinished {
+                        conversation_id: conversation_id.to_owned(),
+                        status_note,
+                        error,
+                        cancelled,
+                        completed_cleanly,
+                    };
+                    self.record_stopped_draft(context, conversation, &draft, finished);
+                    draft.was_to_be_recorded = true;
+                    let drafts = &mut self.composer.submitted_drafts;
+                    drafts.insert(conversation_id.to_owned(), draft);
+                    return Ok(());
+                }
+                if is_lost {
+                    let item = self.queued_prompt(draft.prompt, draft.attachments, draft.editor);
+                    let steered = &self.composer.steer_queued_conversation_ids;
+                    let place = usize::from(steered.contains(conversation_id));
+                    self.put_back_queued_prompt(window_id, conversation_id, item, place);
+                }
+            } else if is_lost || (error.is_some() && !had_streamed_reply) {
+                if is_background_conversation {
                     self.persistence.set_conversation_draft(
                         conversation_id,
                         draft.prompt,
@@ -1215,11 +1283,9 @@ impl LiliaDesktopApp {
                     );
                     self.persist_drafts_sync();
                     skip_editor_files(store, conversation_id, draft.skipped_editor_files);
+                } else {
+                    self.put_back_submitted_draft(window_id, cx, store, conversation_id, draft);
                 }
-            } else if composer.draft_prompt().get_untracked().trim().is_empty()
-                && composer.composer_attachments().get_untracked().is_empty()
-            {
-                self.put_back_submitted_draft(window_id, cx, store, conversation_id, draft);
             }
         }
 

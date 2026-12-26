@@ -1,6 +1,8 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use lilia_harness::{WorkspaceCheckpointStore, WorkspaceSandbox};
 use nana_ui::{
     FileDialogError, FileDialogKind, FileDialogRequest, FileFilter, RuntimeProgramContext,
 };
@@ -12,6 +14,7 @@ use crate::messages::{
 };
 
 use super::LiliaDesktopApp;
+use super::coding::project_workspace_root;
 use super::workbench::write_atomic_trajectory_file;
 
 pub(super) enum FileDialogPurpose {
@@ -60,7 +63,12 @@ impl FileDialogPurpose {
         }
     }
 
-    fn complete(self, paths: Vec<PathBuf>, context: &RuntimeProgramContext<DesktopMessage>) {
+    fn complete(
+        self,
+        paths: Vec<PathBuf>,
+        app: &LiliaDesktopApp,
+        context: &RuntimeProgramContext<DesktopMessage>,
+    ) {
         if paths.is_empty() {
             return;
         }
@@ -96,8 +104,11 @@ impl FileDialogPurpose {
                     return;
                 };
                 let dispatch_ctx = context.clone();
+                let export = app.export_to(target);
                 std::thread::spawn(move || {
-                    let result = write_atomic_trajectory_file(&target, &jsonl)
+                    let target = &export.target;
+                    let result = export
+                        .run(&jsonl)
                         .map(|()| Some(target.to_string_lossy().into_owned()));
                     dispatch_ctx.dispatch(CodingMsg::TrajectoryExportCompleted { result }.into());
                 });
@@ -107,13 +118,49 @@ impl FileDialogPurpose {
                     return;
                 };
                 let dispatch_ctx = context.clone();
+                let export = app.export_to(target);
                 std::thread::spawn(move || {
-                    let result = write_atomic_trajectory_file(&target, &markdown)
+                    let target = &export.target;
+                    let result = export
+                        .run(&markdown)
                         .map(|()| Some(target.to_string_lossy().into_owned()));
                     dispatch_ctx
                         .dispatch(ConversationMsg::MarkdownExportCompleted { result }.into());
                 });
             }
+        }
+    }
+}
+
+struct Export {
+    target: PathBuf,
+    /// The projects and worktrees that may hold it.
+    roots: Vec<PathBuf>,
+    checkpoints: Arc<WorkspaceCheckpointStore>,
+}
+
+impl Export {
+    /// Commands that run at the same time do not take it for their own change.
+    fn run(&self, text: &str) -> Result<(), String> {
+        let write = || write_atomic_trajectory_file(&self.target, text);
+        let root = |dir: &Path| {
+            let roots = self
+                .roots
+                .iter()
+                .filter_map(|root| root.canonicalize().ok());
+            let inside = roots.filter(|root| dir.starts_with(root));
+            inside.max_by_key(|root| root.components().count())
+        };
+        let dir = self.target.parent().and_then(|dir| dir.canonicalize().ok());
+        let sandbox = dir
+            .and_then(|dir| root(&dir))
+            .and_then(|root| WorkspaceSandbox::new(root).ok());
+        match sandbox {
+            Some(sandbox) => {
+                let target = self.target.to_string_lossy();
+                self.checkpoints.watch_user(&sandbox, &[&*target], write)
+            }
+            None => write(),
         }
     }
 }
@@ -137,6 +184,22 @@ impl LiliaDesktopApp {
         dialogs.purposes.insert(request_id, purpose);
     }
 
+    fn export_to(&self, target: PathBuf) -> Export {
+        let harness = self.harness_read();
+        let projects = harness.list_projects().unwrap_or_default();
+        let worktrees = harness.conversation_worktrees().unwrap_or_default();
+        let worktrees = worktrees.into_iter();
+        Export {
+            target,
+            roots: projects
+                .iter()
+                .filter_map(project_workspace_root)
+                .chain(worktrees.map(|(_, worktree)| PathBuf::from(worktree.directory)))
+                .collect(),
+            checkpoints: harness.engine().checkpoint_store(),
+        }
+    }
+
     pub(super) fn take_file_dialog_commands(&mut self) -> Vec<WindowCommand> {
         std::mem::take(&mut self.file_dialogs.commands)
     }
@@ -154,7 +217,7 @@ impl LiliaDesktopApp {
                 if result.error.is_some() {
                     context.dispatch(ShellMsg::FileDialogFailed.into());
                 } else {
-                    purpose.complete(result.paths.clone(), context);
+                    purpose.complete(result.paths.clone(), self, context);
                 }
             }
             WindowEvent::FileDialogRejected {

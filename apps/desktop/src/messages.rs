@@ -383,6 +383,13 @@ pub enum SubagentApprovalChoice {
     AllowForSession,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreFailure {
+    /// A file that was to be restored anyway has changed since the preview.
+    Outdated,
+    Other(String),
+}
+
 #[derive(Debug)]
 pub enum ConversationMsg {
     PickComposerAttachments,
@@ -449,6 +456,10 @@ pub enum ConversationMsg {
     CancelEditUserMessage,
     RequestRestoreCodeCheckpoint(String),
     SetCheckpointRewindConversation(bool),
+    SetRestoreAnyway {
+        path: String,
+        anyway: bool,
+    },
     ConfirmRestoreCodeCheckpoint {
         turn_id: String,
         rewind_conversation: bool,
@@ -479,13 +490,13 @@ pub enum ConversationMsg {
         conversation_id: String,
         turn_id: String,
         rewind_conversation: bool,
-        result: Result<CheckpointRestoreResult, String>,
+        result: Result<CheckpointRestoreResult, RestoreFailure>,
     },
     TakeBackUndo {
         undo_id: String,
     },
     UndoTakenBack {
-        result: Result<CheckpointRestoreResult, String>,
+        result: Result<CheckpointRestoreResult, Option<String>>,
     },
     /// In this conversation something was undone or taken back, or that is going on.
     UndosChanged(String),
@@ -675,6 +686,7 @@ impl ConversationMsg {
             | Self::RequestRestoreCodeCheckpoint(_)
             | Self::TakeBackUndo { .. }
             | Self::SetCheckpointRewindConversation(_)
+            | Self::SetRestoreAnyway { .. }
             | Self::ConfirmRestoreCodeCheckpoint { .. }
             | Self::ReplaceAnswers { .. }
             | Self::ToggleAskUserOption { .. }

@@ -79,6 +79,13 @@ pub struct ConversationRunStates {
     settled: Mutex<Option<Settled>>,
 }
 
+impl std::fmt::Debug for ConversationRunStates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConversationRunStates")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Default)]
 struct Entry {
     active_runs: usize,
@@ -194,7 +201,18 @@ impl ConversationRunStates {
         ActiveRun {
             states: Arc::clone(self),
             conversation_id: conversation_id.clone(),
-            outcome: ConversationRunState::Failed,
+            outcome: Some(ConversationRunState::Failed),
+        }
+    }
+
+    /// A run waits behind another one. The conversation counts as running until the returned value
+    /// is dropped, so that it does not settle between the two.
+    pub(crate) fn expect_run(self: &Arc<Self>, conversation_id: &ConversationId) -> ActiveRun {
+        self.change(conversation_id, |entry| entry.active_runs += 1);
+        ActiveRun {
+            states: Arc::clone(self),
+            conversation_id: conversation_id.clone(),
+            outcome: None,
         }
     }
 
@@ -232,15 +250,17 @@ pub(crate) fn imported_state(conversation: &ProductConversation) -> Option<Conve
 }
 
 /// Settles as failed when dropped unfinished, so a panicking turn does not look like a running one.
+#[derive(Debug)]
 pub(crate) struct ActiveRun {
     states: Arc<ConversationRunStates>,
     conversation_id: ConversationId,
-    outcome: ConversationRunState,
+    /// `None` if it settles nothing.
+    outcome: Option<ConversationRunState>,
 }
 
 impl ActiveRun {
     pub(crate) fn finish(mut self, outcome: ConversationRunState) {
-        self.outcome = outcome;
+        self.outcome = Some(outcome);
     }
 }
 
@@ -249,7 +269,7 @@ impl Drop for ActiveRun {
         let outcome = self.outcome;
         self.states.change(&self.conversation_id, |entry| {
             entry.active_runs = entry.active_runs.saturating_sub(1);
-            entry.settled = Some(outcome);
+            entry.settled = outcome.or(entry.settled);
         });
     }
 }

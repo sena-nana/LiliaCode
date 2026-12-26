@@ -294,10 +294,13 @@ impl McpClient {
         if let Some(body) = content {
             result.insert("content".to_owned(), body);
         }
+        let request = self
+            .transport
+            .take_elicitation(&request_id)
+            .ok_or(McpError::AlreadyAnswered)?;
         self.transport
-            .send_response(request_id.clone(), Value::Object(result))?;
-        self.transport.remove_elicitation(&request_id);
-        Ok(())
+            .send_response(request_id, Value::Object(result))
+            .inspect_err(|_| self.transport.return_elicitation(request))
     }
 
     /// Returns `true` when the underlying transport (e.g. stdio child process) has closed/exited.

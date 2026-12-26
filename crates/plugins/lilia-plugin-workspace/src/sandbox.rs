@@ -3,8 +3,8 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::{Regex, RegexBuilder};
@@ -315,6 +315,14 @@ pub struct WorkspaceCreateDirResult {
 pub struct WorkspaceSandbox {
     canonical_root: PathBuf,
     max_read_bytes: usize,
+}
+
+/// Changing a file means reading it first, so two conversations must not do it at the same time.
+pub fn hold_file_changes() -> MutexGuard<'static, ()> {
+    static CHANGES: Mutex<()> = Mutex::new(());
+    CHANGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl WorkspaceSandbox {
@@ -1472,6 +1480,7 @@ impl WorkspaceSandbox {
             ));
         }
 
+        let _changes = hold_file_changes();
         let resolved = self.resolve_existing(path)?;
         let metadata = fs::metadata(&resolved)?;
         if !metadata.is_file() {

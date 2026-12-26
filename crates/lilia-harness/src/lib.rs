@@ -3,6 +3,7 @@ pub mod ask_user;
 pub mod attachments;
 mod automation_agent;
 pub mod automation_service;
+mod change_recorder;
 pub mod checkpoint;
 mod command_isolation;
 mod command_line;
@@ -10,6 +11,9 @@ pub mod compact;
 pub mod context_cache;
 pub mod conversation_bridge;
 mod conversation_changes;
+mod conversation_stops;
+mod conversation_turns;
+mod conversation_tools;
 mod conversation_workspace;
 mod directory_settings;
 pub mod domain_views;
@@ -73,9 +77,10 @@ pub use automation_service::{
     validate_cron_expr,
 };
 pub use checkpoint::{
-    CHECKPOINTS_DIR_NAME, CheckpointFileAction, CheckpointFilePreview, CheckpointRestorePreview,
-    CheckpointRestoreResult, PreTurnFileState, RestoreChange, RestoreChangeKind, StoredUndo,
-    WorkspaceCheckpointStore, WorkspaceCheckpointSummary,
+    CHECKPOINTS_DIR_NAME, CallOwner, CheckpointFileAction, CheckpointFilePreview,
+    CheckpointRestorePreview, CheckpointRestoreResult, KeptPath, KeptReason, PreTurnFileState,
+    RestoreAnyway, RestoreChange, RestoreChangeKind, RestoreChoice, StoredUndo,
+    WorkspaceCheckpointStore, WorkspaceCheckpointSummary, reason_in_words,
 };
 pub use command_isolation::CommandIsolationPrefs;
 pub use command_line::command_words;

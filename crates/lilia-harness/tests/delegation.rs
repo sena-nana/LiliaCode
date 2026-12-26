@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use lilia_harness::{
     AgentRunStatus, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode,
-    PermissionDecisionKind, SubagentApprovalQueue, TodoStatus,
+    PermissionDecisionKind, PermissionRule, PermissionRuleAction, SubagentApprovalQueue,
+    TodoStatus,
 };
 use mutsuki_agent_contracts::{
     AgentEvent, AgentRole, ModelGenerateRequest, ProtocolError, ProtocolErrorClass,
@@ -631,4 +632,59 @@ fn a_subagent_that_outlives_the_failed_turn_of_its_parent_is_not_running_after_a
 
     let runtime = open(home.path(), workspace.path(), &adapter);
     assert_eq!(status(&runtime), SubAgentRunStatus::Completed);
+}
+
+#[test]
+fn stopping_a_turn_starts_no_waiting_command_of_its_subagents() {
+    for _ in 0..8 {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut parent_steps = 0;
+        let adapter = ScriptedAdapter::with_script(move |request| {
+            if is_child(request) {
+                let script = "touch ran-$$; sleep 30";
+                let input = json!({ "program": "sh", "args": ["-c", script] });
+                return tool_call("run", "terminal.exec", input);
+            }
+            parent_steps += 1;
+            match parent_steps {
+                1..=6 => {
+                    let input =
+                        json!({ "prompt": "work", "role": "implementer", "background": true });
+                    tool_call("spawn", "subagent.spawn", input)
+                }
+                _ => text("waiting"),
+            }
+        });
+        let runtime = open(home.path(), workspace.path(), &adapter);
+        runtime
+            .upsert_permission_rule(PermissionRule {
+                id: "allow-sh".into(),
+                tool: "terminal.exec".into(),
+                command_prefix: Some("sh".into()),
+                path_glob: None,
+                action: PermissionRuleAction::Allow,
+                enabled: true,
+            })
+            .unwrap();
+        let conversation = runtime.create_conversation(None, "delegate").unwrap();
+        runtime
+            .set_conversation_lilia_permission_mode(&conversation.id, LiliaPermissionMode::Bypass)
+            .unwrap();
+        let ran = || std::fs::read_dir(workspace.path()).unwrap().count();
+        std::thread::scope(|scope| {
+            let turn = scope.spawn(|| runtime.run_conversation_prompt(&conversation.id, "go"));
+            let begun = Instant::now();
+            let children = || adapter.requests().iter().filter(|r| is_child(r)).count();
+            while ran() == 0 || children() < 6 {
+                assert!(begun.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            runtime.interrupt_conversation(&conversation.id).unwrap();
+            let _ = turn.join().unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(ran(), 1);
+    }
 }

@@ -24,6 +24,8 @@ pub enum McpError {
     Moved { what: &'static str, address: String },
     #[error("服务要求把消息发送到另一个地址 {0}，已停止连接")]
     EndpointElsewhere(String),
+    #[error("这个请求已经处理过了")]
+    AlreadyAnswered,
     #[error("MCP server `{0}` is not connected")]
     ServerNotConnected(String),
     #[error("MCP HTTP session expired (status {status}): {message}")]
@@ -63,6 +65,7 @@ impl McpError {
             Self::SignInUnavailable => "mcp.sign_in_unavailable",
             Self::Moved { .. } => "mcp.moved",
             Self::EndpointElsewhere(_) => "mcp.endpoint_elsewhere",
+            Self::AlreadyAnswered => "mcp.already_answered",
             Self::ServerNotConnected(_) => "mcp.server_not_connected",
             Self::SessionExpired { .. } => "mcp.session_expired",
             Self::Transport(_) => "mcp.transport_error",

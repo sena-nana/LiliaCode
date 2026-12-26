@@ -244,6 +244,7 @@ pub fn context_plugin(session_manager: Arc<BrowserSessionManager>) -> PluginBuil
 }
 
 /// Mutsuki [`Runner`] executing `browser.*` tool requests against [`BrowserSessionManager`].
+#[derive(Clone)]
 pub struct BrowserToolRunner {
     descriptor: RunnerDescriptor,
     session_manager: Arc<BrowserSessionManager>,

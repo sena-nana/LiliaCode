@@ -189,14 +189,6 @@ impl LiliaDesktopApp {
             Some(DroppedFilesRestore::Done) => {
                 return self.fulfil(window_id, cx, context, replacement, dropped);
             }
-            Some(DroppedFilesRestore::Left(left))
-                if left
-                    .iter()
-                    .all(|path| dropped.not_restorable.contains(path)) =>
-            {
-                // That was said before.
-                return self.fulfil(window_id, cx, context, replacement, dropped);
-            }
             Some(DroppedFilesRestore::Left(left)) => FilesLeft::Known(left),
             Some(DroppedFilesRestore::Unknown(reason)) => FilesLeft::Unknown(reason),
             None => return self.end_replacement(window_id, cx, "warning", CHANGED),

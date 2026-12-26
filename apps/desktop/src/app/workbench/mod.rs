@@ -425,6 +425,7 @@ impl LiliaDesktopApp {
                     if files_visible {
                         self.refresh_workspace_files_with_ctx(window_id, cx, context)?;
                     }
+                    self.sync_undos_without_folder(window_id, cx)?;
                 }
             }
             ShellMsg::SetThemePreference(pref) => {

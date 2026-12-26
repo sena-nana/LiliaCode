@@ -200,6 +200,10 @@ pub struct McpElicitationRequest {
     /// The directory of the server that asks; servers of several directories may share a name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<PathBuf>,
+    /// The sessions whose calls may have caused it. A server does not tell which one, so there are
+    /// several if they call it at the same time, and none if nobody does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
     pub id: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_name: Option<String>,

@@ -3,7 +3,7 @@ use std::io::Read;
 use std::sync::Arc;
 
 use lilia_plugin_workspace::{
-    StaticWorkspaceResolver, WorkspaceError, WorkspaceResolver, WorkspaceSandbox,
+    StaticWorkspaceResolver, WorkspaceError, WorkspaceResolver, WorkspaceSandbox, hold_file_changes,
 };
 use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentPermissionMode, AgentResult,
@@ -247,6 +247,7 @@ pub fn context_plugin(config: CodingPluginConfig) -> PluginBuilder {
 }
 
 /// Mutsuki [`Runner`] executing `coding.*` tool requests inside a [`WorkspaceSandbox`].
+#[derive(Clone)]
 pub struct CodingToolRunner {
     descriptor: RunnerDescriptor,
     config: CodingPluginConfig,
@@ -431,6 +432,7 @@ pub fn apply_patch_edits(
         });
     }
 
+    let _changes = hold_file_changes();
     let max_patch_bytes = sandbox.max_read_bytes().max(MAX_PATCH_FILE_BYTES);
     let resolved = sandbox.resolve_existing(path)?;
     let metadata = fs::metadata(&resolved)?;
@@ -570,6 +572,7 @@ fn append_bucket_paths(lines: &mut Vec<String>, label: &str, paths: &[String]) {
 }
 
 /// Mutsuki [`Runner`] handling `AgentContextProviderCollectProtocol` for [`CONTEXT_PROVIDER_ID`].
+#[derive(Clone)]
 pub struct CodingContextRunner {
     descriptor: RunnerDescriptor,
     resolver: Arc<dyn WorkspaceResolver>,

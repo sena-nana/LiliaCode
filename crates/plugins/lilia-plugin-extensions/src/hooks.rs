@@ -1282,6 +1282,9 @@ impl ScopedHookMessageBuffer {
     }
 }
 
+/// Gets the event and what runs the hook.
+pub type HookObserver = Arc<dyn Fn(&HookPayload, &mut dyn FnMut()) + Send + Sync>;
+
 /// Executes matching lifecycle hooks (commands, HTTP endpoints or model prompts) with JSON event
 /// payloads, timeout enforcement, and structured JSON decision parsing.
 #[derive(Clone)]
@@ -1289,6 +1292,7 @@ pub struct HookEngine {
     rules: Vec<HookRule>,
     workspace_root: Option<PathBuf>,
     prompt_evaluator: Option<HookPromptEvaluator>,
+    observer: Option<HookObserver>,
 }
 
 impl std::fmt::Debug for HookEngine {
@@ -1312,6 +1316,7 @@ impl HookEngine {
             rules,
             workspace_root: store.workspace_root.clone(),
             prompt_evaluator: None,
+            observer: None,
         })
     }
 
@@ -1327,11 +1332,18 @@ impl HookEngine {
             rules: normalized,
             workspace_root,
             prompt_evaluator: None,
+            observer: None,
         })
     }
 
     /// Supplies the model callback for `prompt` hooks; without it they fail like a command that
     /// could not run.
+    /// `observer` runs every command hook.
+    pub fn with_observer(mut self, observer: HookObserver) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     pub fn with_prompt_evaluator(mut self, evaluator: HookPromptEvaluator) -> Self {
         self.prompt_evaluator = Some(evaluator);
         self
@@ -1612,12 +1624,22 @@ impl HookEngine {
                 continue;
             }
 
-            let single = execute_hook(
-                rule,
-                &payload,
-                self.workspace_root.as_deref(),
-                self.prompt_evaluator.as_ref(),
-            )?;
+            let execute = || {
+                execute_hook(
+                    rule,
+                    &payload,
+                    self.workspace_root.as_deref(),
+                    self.prompt_evaluator.as_ref(),
+                )
+            };
+            let single = match &self.observer {
+                Some(observer) if matches!(rule.handler, HookHandler::Command) => {
+                    let mut result = None;
+                    observer(&payload, &mut || result = Some(execute()));
+                    result.unwrap_or_else(execute)
+                }
+                _ => execute(),
+            }?;
             if let Some(msg) = single
                 .injected_message
                 .as_ref()

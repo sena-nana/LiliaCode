@@ -7,7 +7,7 @@ use mutsuki_agent_contracts::AgentEvent;
 
 use crate::checkpoint::{WorkspaceCheckpointSummary, reason_in_words};
 use crate::engine::LiliaAgentEngine;
-use crate::{HarnessError, LiliaConversationBridge, RestoreChange};
+use crate::{HarnessError, KeptPath, LiliaConversationBridge, RestoreChange};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DroppedAnswers {
@@ -20,6 +20,10 @@ pub struct DroppedAnswers {
     pub files: Option<Vec<RestoreChange>>,
     /// What they changed that cannot be put back.
     pub not_restorable: Vec<String>,
+    /// What they changed that stays because others changed it as well.
+    pub kept: Vec<KeptPath>,
+    /// Everything that stays, by the names in a restore.
+    staying: Vec<String>,
     /// Empty text for a command whose text was not kept.
     pub commands: Vec<String>,
     /// More may have run than `commands` says.
@@ -30,8 +34,9 @@ pub struct DroppedAnswers {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DroppedFilesRestore {
+    /// Only what [`DroppedAnswers`] had named may still differ from what it was.
     Done,
-    /// These still differ from what they were.
+    /// These still differ, and some of them had not been named.
     Left(Vec<String>),
     /// It is not known what is left. With the reason in words for the user, if there are any.
     Unknown(Option<String>),
@@ -46,7 +51,7 @@ impl DroppedAnswers {
     pub fn had_effects(&self) -> bool {
         !self.commands.is_empty()
             || self.commands_unknown
-            || !self.not_restorable.is_empty()
+            || !self.staying.is_empty()
             || self.files.as_ref().is_none_or(|files| !files.is_empty())
     }
 }
@@ -116,30 +121,31 @@ pub(crate) fn find(
         && turns
             .iter()
             .all(|turn| checkpoints.can_read_turn(&session_id, turn));
-    let (files, not_restorable, changed_later) = match &restore_from {
-        _ if !readable => (None, Vec::new(), false),
-        None => (Some(Vec::new()), Vec::new(), false),
-        Some(turn) => bridge
-            .preview_conversation_checkpoint_restore(conversation, turn)
-            .map_or((None, Vec::new(), false), |preview| {
-                (
-                    Some(preview.changes),
-                    preview.not_undone,
-                    preview.changed_later,
-                )
-            }),
-    };
-    Ok(DroppedAnswers {
+    let mut dropped = DroppedAnswers {
         session_id,
         user_turn_index,
         turns,
         restore_from,
-        files,
-        not_restorable,
+        files: readable.then(Vec::new),
+        not_restorable: Vec::new(),
+        kept: Vec::new(),
+        staying: Vec::new(),
         commands,
         commands_unknown,
-        changed_later,
-    })
+        changed_later: false,
+    };
+    if let Some(turn) = dropped.restore_from.as_deref().filter(|_| readable) {
+        let preview = bridge.preview_conversation_checkpoint_restore(conversation, turn);
+        dropped.files = None;
+        if let Ok(preview) = preview {
+            dropped.not_restorable = preview.not_restorable();
+            dropped.files = Some(preview.changes);
+            dropped.kept = preview.kept;
+            dropped.staying = preview.not_undone;
+            dropped.changed_later = preview.changed_later;
+        }
+    }
+    Ok(dropped)
 }
 
 pub(crate) fn check(
@@ -166,7 +172,7 @@ pub(crate) fn restore(
     };
     match bridge.restore_conversation_checkpoint(conversation, turn) {
         Err(err) => DroppedFilesRestore::Unknown(reason_in_words(&err)),
-        Ok(restored) if restored.not_undone.is_empty() => DroppedFilesRestore::Done,
+        Ok(restored) if restored.is_as_told(&dropped.staying) => DroppedFilesRestore::Done,
         Ok(restored) => DroppedFilesRestore::Left(restored.not_undone),
     }
 }

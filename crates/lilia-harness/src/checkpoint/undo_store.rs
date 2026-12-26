@@ -14,10 +14,12 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use super::entries::{
-    Content, Root, Transfer, empty_tree, exists, faults, fingerprint_at, is_in, is_real_dir,
-    is_same_entry, overlap, place, remove_empty_tree, remove_tree, rename_to_free, slashed,
-    sync_parent,
+    Content, Root, Transfer, empty_tree, exists, faults, files_in, fingerprint_at, is_in,
+    is_real_dir, is_same_entry, overlap, place, rebase, remove_empty_tree, remove_tree,
+    rename_to_free, slashed, sync_parent,
 };
+use super::now_unix_ms;
+use super::ownership::{EntryState, OthersWork};
 use super::restore_plan::RestorePlan;
 use crate::HarnessError;
 
@@ -31,6 +33,9 @@ const COMPLETE_FILE_NAME: &str = "complete";
 /// The user knows that the undo waits for its project folder.
 const TOLD_FILE_NAME: &str = "told";
 
+/// So many files are noted that were moved back.
+const MAX_FILES_CAME_BACK: usize = 10_000;
+
 /// Something undoing did.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum UndoStep {
@@ -41,6 +46,12 @@ enum UndoStep {
     Wrote {
         path: String,
         fingerprint: String,
+        /// Where the file is that was there and moved away with its folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instead_of: Option<String>,
+        /// Where it was stashed because a command had moved it there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_from: Option<String>,
     },
     Moved {
         from: String,
@@ -76,10 +87,10 @@ pub(super) struct UndoHeader {
     pub(super) turn_id: String,
     /// Every turn that is undone.
     turns: HashSet<String>,
+    #[serde(default)]
+    pub(super) at_unix_ms: u64,
     /// Part of all temporary names in the workspace.
     pub(super) tag: String,
-    #[serde(default)]
-    at_unix_ms: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +100,10 @@ enum Line {
     /// These steps are not in effect: they failed, or were taken back.
     Cancelled(Vec<usize>),
     TakingBack,
+    /// What is in the places of the undone files after an undo.
+    Left(BTreeMap<String, EntryState>),
+    /// The files that were moved back, also those in folders.
+    CameBack(BTreeSet<String>),
     /// The messages of the turns were dropped as well.
     Rewound,
     /// Nothing is going on any more. After an undo, with the names of what could not be undone.
@@ -107,6 +122,8 @@ struct UndoLog {
     has_unreadable_lines: bool,
     is_finished: bool,
     not_undone: Option<Vec<String>>,
+    left: BTreeMap<String, EntryState>,
+    came_back: BTreeSet<String>,
     is_rewound: bool,
     /// Nothing can be added any more.
     is_broken: bool,
@@ -130,6 +147,8 @@ impl UndoLog {
             has_unreadable_lines: false,
             is_finished: false,
             not_undone: None,
+            left: BTreeMap::new(),
+            came_back: BTreeSet::new(),
             is_rewound: false,
             is_broken: false,
         }
@@ -168,6 +187,8 @@ impl UndoLog {
                     log.is_finished = false;
                     was_taking_back = true;
                 }
+                Some(Line::Left(left)) => log.left = left,
+                Some(Line::CameBack(files)) => log.came_back = files,
                 Some(Line::Rewound) => log.is_rewound = true,
                 Some(Line::End(not_undone)) => {
                     log.is_finished = true;
@@ -249,6 +270,11 @@ pub(super) struct Undone {
     pub(super) paths: HashSet<String>,
     /// From where to where a turn had moved something, and how often.
     pub(super) moves: HashMap<(String, String), usize>,
+    pub(super) at_unix_ms: u64,
+    /// What it moved itself, in that order.
+    pub(super) moved: Vec<(String, String)>,
+    /// What it left where, unless that was taken back.
+    pub(super) left: BTreeMap<String, EntryState>,
 }
 
 /// An undo that can be taken back.
@@ -260,6 +286,8 @@ pub struct StoredUndo {
     pub after_turn: Option<String>,
     /// How many files it brought back or put away.
     pub files: usize,
+    /// How many folders it removed.
+    pub folders: usize,
     /// What could not be undone.
     pub not_undone: Vec<String>,
     /// The messages of the turns are gone too.
@@ -355,6 +383,7 @@ impl ReadUndo {
 impl StoredUndo {
     fn of(dir: &Path, header: UndoHeader, log: &UndoLog) -> Option<Self> {
         let mut files = BTreeSet::new();
+        let mut folders = BTreeSet::new();
         let mut left = BTreeSet::new();
         for (at, step) in log.in_effect() {
             match step {
@@ -370,7 +399,9 @@ impl StoredUndo {
                     files.remove(from);
                     files.insert(to);
                 }
-                UndoStep::RemovedDir { .. } => {}
+                UndoStep::RemovedDir { path } => {
+                    folders.insert(path);
+                }
             }
             left.insert(step.place_now());
         }
@@ -390,6 +421,7 @@ impl StoredUndo {
             at_unix_ms: header.at_unix_ms,
             after_turn: None,
             files: files.len(),
+            folders: folders.difference(&files).count(),
             is_rewound: log.is_rewound,
             not_taken_back: if is_partly_back {
                 let outermost = left.iter().filter(|path| !is_named(path));
@@ -428,14 +460,18 @@ pub(super) fn undos_in(dir: &Path) -> Vec<PathBuf> {
 
 /// Which conversation the undos in `dir` belong to.
 pub(super) fn conversation_of(dir: &Path) -> Option<String> {
-    undos_in(dir).iter().rev().find_map(|undo| {
-        let log = File::open(undo.join(STEPS_FILE_NAME)).ok()?;
-        let first = BufReader::new(log).lines().next()?.ok()?;
-        match serde_json::from_str(&first).ok()? {
-            Line::Undo(header) => Some(header.conversation_id),
-            _ => None,
-        }
-    })
+    let headers = undos_in(dir).into_iter().rev();
+    let last = headers.filter_map(|undo| header_of(&undo)).next()?;
+    Some(last.conversation_id)
+}
+
+pub(super) fn header_of(undo: &Path) -> Option<UndoHeader> {
+    let log = File::open(undo.join(STEPS_FILE_NAME)).ok()?;
+    let first = BufReader::new(log).lines().next()?.ok()?;
+    match serde_json::from_str(&first).ok()? {
+        Line::Undo(header) => Some(header),
+        _ => None,
+    }
 }
 
 fn lock(file: &File) -> Result<(), HarnessError> {
@@ -474,13 +510,16 @@ pub(super) enum Opened {
 
 impl UndoStore {
     /// Starts a new undo beside the earlier ones of the conversation, whose directory is `dir`.
+    /// The clock may show an earlier time than `not_before_unix_ms`.
     pub(super) fn begin(
         dir: &Path,
         root: &Path,
-        conversation_id: &str,
-        turns: &[String],
+        (conversation_id, turns): (&str, &[String]),
+        not_before_unix_ms: u64,
     ) -> Result<Self, HarnessError> {
         let last = undos_in(dir).pop();
+        let last_at = last.as_deref().and_then(header_of);
+        let last_at = last_at.map_or(0, |header| header.at_unix_ms);
         let number = last
             .and_then(|last| last.file_name()?.to_str()?.parse::<u64>().ok())
             .map_or(1, |number| number + 1);
@@ -496,8 +535,8 @@ impl UndoStore {
             conversation_id: conversation_id.to_owned(),
             turn_id: turns.first().cloned().unwrap_or_default(),
             turns: turns.iter().cloned().collect(),
+            at_unix_ms: now_unix_ms().max(not_before_unix_ms).max(last_at),
             tag: uuid::Uuid::new_v4().simple().to_string(),
-            at_unix_ms: super::now_unix_ms(),
         };
         let mut store = Self {
             dir,
@@ -557,6 +596,15 @@ impl UndoStore {
         &self.header
     }
 
+    /// Every path that taking it back may change.
+    pub(super) fn paths(&self) -> BTreeSet<String> {
+        let paths = self.log.steps.values().flat_map(|step| match step {
+            UndoStep::Moved { from, to } => vec![from.clone(), to.clone()],
+            step => vec![step.path().clone()],
+        });
+        paths.collect()
+    }
+
     pub(super) fn is_finished(&self) -> bool {
         self.log.is_finished
     }
@@ -576,13 +624,28 @@ impl UndoStore {
                 .not_undone
                 .as_ref()
                 .is_some_and(|names| names.is_empty()),
+            at_unix_ms: self.header.at_unix_ms,
+            left: std::mem::take(&mut self.log.left),
             ..Undone::default()
         };
+        for at in &self.log.cancelled {
+            match self.log.steps.get(at) {
+                Some(UndoStep::Moved { from, to }) => {
+                    undone.left.remove(from);
+                    undone.left.remove(to);
+                }
+                Some(step) => {
+                    undone.left.remove(step.path());
+                }
+                None => {}
+            }
+        }
         for (_, step) in self.log.in_effect() {
             match step {
                 UndoStep::Moved { from, to } => {
                     let moved = (to.clone(), from.clone());
                     *undone.moves.entry(moved).or_default() += 1;
+                    undone.moved.push((from.clone(), to.clone()));
                     // Whatever is in this place now is new.
                     undone.paths.insert(from.clone());
                 }
@@ -591,6 +654,7 @@ impl UndoStore {
                 }
             }
         }
+        undone.paths.extend(undone.left.keys().cloned());
         let left = self.log.not_undone.iter().flatten();
         for name in left {
             undone.paths.retain(|path| !overlap(path, name));
@@ -760,13 +824,41 @@ impl UndoStore {
         is_moved
     }
 
+    /// Where the file is that was at `path` and moved away with its folder.
+    fn moved_from(&self, path: &str) -> Option<String> {
+        let mut now = path.to_owned();
+        for (_, step) in self.log.in_effect() {
+            if let UndoStep::Moved { from, to } = step
+                && is_in(&now, from)
+            {
+                now = rebase(&now, from, to);
+            }
+        }
+        (now != path && self.place(&now).is_ok_and(|place| exists(&place))).then_some(now)
+    }
+
     /// Puts files in places from which everything else was stashed. Returns those that failed.
-    fn write(&mut self, files: Vec<(&String, &Content)>) -> Vec<String> {
+    /// `moved` tells where commands had moved them.
+    fn write(
+        &mut self,
+        files: Vec<(&String, &Content)>,
+        moved: &BTreeMap<String, String>,
+    ) -> Vec<String> {
+        let stashed = self.log.in_effect().filter_map(|(_, step)| match step {
+            UndoStep::Stashed { path } => Some(path),
+            _ => None,
+        });
+        let stashed: HashSet<&String> = stashed.collect();
         let steps = files
             .iter()
             .map(|(path, content)| UndoStep::Wrote {
                 path: (*path).clone(),
                 fingerprint: content.fingerprint(),
+                instead_of: self.moved_from(path),
+                moved_from: moved
+                    .get(*path)
+                    .filter(|place| stashed.contains(place))
+                    .cloned(),
             })
             .collect();
         let Ok(steps) = self.announce(steps) else {
@@ -921,7 +1013,7 @@ impl UndoStore {
             is_free
         });
         let written: BTreeSet<String> = files.iter().map(|(path, _)| (*path).clone()).collect();
-        let failed = self.write(files);
+        let failed = self.write(files, &plan.moved_by_commands);
         self.put_back(&failed.iter().map(String::as_str).collect::<Vec<_>>());
         restored.extend(written.into_iter().filter(|path| !failed.contains(path)));
         not_undone.extend(failed);
@@ -942,10 +1034,15 @@ impl UndoStore {
     }
 
     /// An undo that did nothing leaves nothing behind.
-    pub(super) fn finish(mut self, not_undone: &BTreeSet<String>) -> Result<(), HarnessError> {
+    pub(super) fn finish(
+        mut self,
+        left: BTreeMap<String, EntryState>,
+        not_undone: &BTreeSet<String>,
+    ) -> Result<(), HarnessError> {
         if self.log.in_effect().next().is_some() || has_items(&self.dir) {
             let end = Line::End(Some(not_undone.iter().cloned().collect()));
-            if let Err(err) = self.log.append(&[end])
+            let came_back = Line::CameBack(self.came_back());
+            if let Err(err) = self.log.append(&[Line::Left(left), came_back, end])
                 && !(not_undone.is_empty() && self.mark_complete().is_ok())
             {
                 let reason = super::reason_in_words(&err)
@@ -958,6 +1055,18 @@ impl UndoStore {
             self.discard();
         }
         Ok(())
+    }
+
+    fn came_back(&self) -> BTreeSet<String> {
+        let places = self.log.in_effect().filter_map(|(_, step)| match step {
+            UndoStep::Moved { to, .. } => self.place(to).ok(),
+            _ => None,
+        });
+        places
+            .flat_map(|place| files_in(&place).unwrap_or_default())
+            .filter_map(|file| slashed(file.strip_prefix(&self.root).ok()?))
+            .take(MAX_FILES_CAME_BACK)
+            .collect()
     }
 
     /// An empty file still fits on a full disk.
@@ -978,8 +1087,16 @@ impl UndoStore {
 
     /// Takes the undo back in `root`, where the workspace is now. What has changed since stays as
     /// it is and is named; the store keeps what then has no place.
-    pub(super) fn take_back(mut self, root: &Path) -> Result<TakenBack, HarnessError> {
+    /// What `others` did since stays as well.
+    pub(super) fn take_back(
+        mut self,
+        root: &Path,
+        others: &OthersWork,
+    ) -> Result<TakenBack, HarnessError> {
         self.root = root.to_path_buf();
+        let is_finished = self.log.is_finished;
+        // Then what is gone was removed by somebody. Later that makes room for the rest.
+        let is_first = is_finished && self.log.not_undone.is_some();
         self.log.append(&[Line::TakingBack])?;
         let mark = self.dir.join(COMPLETE_FILE_NAME);
         if exists(&mark) {
@@ -997,10 +1114,72 @@ impl UndoStore {
             .rev()
             .map(|(at, step)| (at, step.clone()))
             .collect();
+        let is_filled = |path: &String| {
+            steps.iter().any(|(_, step)| match step {
+                UndoStep::Stashed { path: stashed } => stashed == path,
+                UndoStep::Moved { from, .. } => from == path,
+                _ => false,
+            })
+        };
+        // Somebody removed these since, under the names that they had before.
+        let removed: BTreeSet<&String> = steps
+            .iter()
+            .filter_map(|(_, step)| match step {
+                UndoStep::Wrote {
+                    path, moved_from, ..
+                } => moved_from
+                    .as_ref()
+                    .filter(|_| is_first && !exists(&root.join(path))),
+                _ => None,
+            })
+            .collect();
         let mut left = BTreeSet::new();
         // The places where files were a moment ago.
         let mut done: Vec<(usize, &str, bool)> = Vec::new();
         let mut blocked: Vec<String> = Vec::new();
+        if is_finished {
+            let is_changed = |path: &&String| {
+                self.log
+                    .left
+                    .get(*path)
+                    .is_some_and(|left| *left != EntryState::Absent && !left.is_at(root, path))
+            };
+            let moved = || {
+                steps.iter().filter_map(|(_, step)| match step {
+                    UndoStep::Moved { from, to } => Some((from, to)),
+                    _ => None,
+                })
+            };
+            let is_in_the_way = |from: &&String| {
+                is_changed(from) && (is_first || EntryState::at(root, from) != EntryState::Absent)
+            };
+            blocked.extend(moved().map(|(_, to)| to).filter(is_changed).cloned());
+            blocked.extend(moved().map(|(from, _)| from).filter(is_in_the_way).cloned());
+            // What was moved through several places stays as a whole.
+            let mut known = 0;
+            while known < blocked.len() {
+                let place = blocked[known].clone();
+                known += 1;
+                for (from, to) in moved() {
+                    let ends = [(from, to), (to, from)];
+                    let reached = ends.into_iter().filter(|(end, _)| overlap(end, &place));
+                    for (_, other) in reached {
+                        if !blocked.contains(other) {
+                            blocked.push(other.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let is_missing = |path: &&String| is_first && !exists(&root.join(path));
+        let missing: Vec<String> = self
+            .log
+            .came_back
+            .iter()
+            .filter(is_missing)
+            .cloned()
+            .collect();
+        let mut moved_back: Vec<(&String, &String)> = Vec::new();
         let mut is_stopped = false;
         let mut not_in_effect = Vec::new();
         let mut maybe_cut_off = Vec::new();
@@ -1036,23 +1215,33 @@ impl UndoStore {
                     if !exists(&self.stored(ITEMS_DIR_NAME, at)) {
                         continue;
                     }
-                    let place = self.place(path).ok().filter(|_| !is_blocked(path));
+                    let place = self.place(path).ok();
+                    let place = place.filter(|_| !is_blocked(path) && !removed.contains(path));
                     if let Some(place) = &place {
                         remove_empty_tree(place);
                     }
                     stays = !place
                         .is_some_and(|place| self.give(place, ITEMS_DIR_NAME, at).run().is_ok());
-                    if !stays {
+                    if stays {
+                        // What is there now is not what was moved to it before.
+                        blocked.push(path.clone());
+                    } else {
                         out.restored.insert(path.clone());
                         done.push((at, path, true));
                     }
                 }
-                UndoStep::Wrote { path, fingerprint } => match self.place(path) {
+                UndoStep::Wrote {
+                    path, fingerprint, ..
+                } => match self.place(path) {
                     Ok(place) => {
                         match self.take_written(at, place, fingerprint, is_blocked(path)) {
                             Some(true) => {
                                 out.removed.insert(path.clone());
                                 done.push((at, path, false));
+                            }
+                            Some(false) if is_first && is_filled(path) => {
+                                stays = true;
+                                blocked.push(path.clone());
                             }
                             Some(false) => not_in_effect.push(at),
                             None => stays = true,
@@ -1063,11 +1252,13 @@ impl UndoStore {
                 UndoStep::Moved { from, to } => {
                     if !is_blocked(from)
                         && !is_blocked(to)
+                        && !others.is_in(&self.root, to)
                         && move_within(&self.root, to, from).is_ok()
                     {
                         faults::may_crash();
                         out.restored.insert(from.clone());
                         out.removed.insert(to.clone());
+                        moved_back.push((to, from));
                         // Afterwards the places alone do not always tell that.
                         is_stopped = self.log.cancel([at]).is_err();
                         continue;
@@ -1113,6 +1304,29 @@ impl UndoStore {
         }
         out.restored.retain(|path| exists(&self.root.join(path)));
         out.removed.retain(|path| !exists(&self.root.join(path)));
+        let missing = missing.into_iter().map(|path| {
+            moved_back.iter().fold(path, |path, (from, to)| {
+                if is_in(&path, from) {
+                    rebase(&path, from, to)
+                } else {
+                    path
+                }
+            })
+        });
+        out.not_done
+            .extend(missing.filter(|path| !exists(&root.join(path))));
+        for (_, step) in &steps {
+            // What was there before did not come back.
+            if let UndoStep::Wrote {
+                path,
+                instead_of: Some(_),
+                ..
+            } = step
+                && out.removed.contains(path)
+            {
+                out.not_done.insert(path.clone());
+            }
+        }
 
         // The log does not tell where these belong.
         let mut lost: Vec<PathBuf> = Vec::new();

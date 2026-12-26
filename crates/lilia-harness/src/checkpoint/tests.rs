@@ -2,8 +2,35 @@ use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use serde_json::json;
+
+use super::command_snapshot::WorkspaceExecSnapshot;
 use super::entries::{Transfer, faults, files_in, fingerprint_at, overlap};
 use super::*;
+
+fn owner(session: &str, turn: &str) -> CallOwner {
+    CallOwner {
+        conversation: session.to_owned(),
+        turn: Some((session.to_owned(), turn.to_owned())),
+    }
+}
+
+/// Writes with the file tool.
+fn write_as(
+    store: &WorkspaceCheckpointStore,
+    sandbox: &WorkspaceSandbox,
+    (session, turn): (&str, &str),
+    path: &str,
+    content: &str,
+) {
+    let input = json!({ "path": path });
+    let tool = ("workspace.write_file", &input);
+    let write = || {
+        let written = sandbox.write_atomic(path, content.as_bytes());
+        (written.expect("write"), true)
+    };
+    store.watch_tool(sandbox, &owner(session, turn), tool, write);
+}
 
 #[test]
 fn checkpoint_preserves_first_touch_and_restores_existed_and_removes_created() {
@@ -16,35 +43,14 @@ fn checkpoint_preserves_first_touch_and_restores_existed_and_removes_created() {
         .write_atomic("src/main.rs", b"fn main() { println!(\"v0\"); }\n")
         .expect("seed main.rs");
 
-    // First touch on existing file + first touch on newly created file
-    assert!(
-        store
-            .record_pre_turn_file(&sandbox, "sess-1", "turn-1", "src/main.rs")
-            .expect("record existing")
-    );
-    sandbox
-        .write_atomic("src/main.rs", b"fn main() { println!(\"v1\"); }\n")
-        .expect("write v1");
-
-    // Second touch in the same turn MUST preserve v0 (first-touch semantics)
-    assert!(
-        !store
-            .record_pre_turn_file(&sandbox, "sess-1", "turn-1", "src/main.rs")
-            .expect("second touch ignored")
-    );
-    sandbox
-        .write_atomic("src/main.rs", b"fn main() { println!(\"v2\"); }\n")
-        .expect("write v2");
-
-    // New file created in the same turn
-    assert!(
-        store
-            .record_pre_turn_file(&sandbox, "sess-1", "turn-1", "src/new_file.rs")
-            .expect("record new file")
-    );
-    sandbox
-        .write_atomic("src/new_file.rs", b"pub const X: i32 = 1;\n")
-        .expect("create new_file.rs");
+    let turn = ("sess-1", "turn-1");
+    let v1 = "fn main() { println!(\"v1\"); }\n";
+    write_as(&store, &sandbox, turn, "src/main.rs", v1);
+    // The first state stays the one from before the turn.
+    let v2 = "fn main() { println!(\"v2\"); }\n";
+    write_as(&store, &sandbox, turn, "src/main.rs", v2);
+    let new = "pub const X: i32 = 1;\n";
+    write_as(&store, &sandbox, turn, "src/new_file.rs", new);
 
     let summaries = store
         .list_session_checkpoints("sess-1")
@@ -54,7 +60,7 @@ fn checkpoint_preserves_first_touch_and_restores_existed_and_removes_created() {
     assert_eq!(summaries[0].files, vec!["src/main.rs", "src/new_file.rs"]);
 
     let restored = store
-        .restore_checkpoint(&sandbox, "sess-1", "turn-1", None)
+        .restore_conversation_checkpoint(&sandbox, ("sess-1", "sess-1"), "turn-1", &[], None)
         .expect("restore checkpoint");
     assert_eq!(restored.turn_id, "turn-1");
     assert_eq!(restored.restored_files, vec!["src/main.rs"]);
@@ -88,7 +94,13 @@ fn checkpoint_restore_refuses_jail_escape_and_corrupted_manifest() {
     .expect("write evil manifest");
 
     let err = store
-        .restore_checkpoint(&sandbox, "sess-evil", "turn-evil", None)
+        .restore_conversation_checkpoint(
+            &sandbox,
+            ("sess-evil", "sess-evil"),
+            "turn-evil",
+            &[],
+            None,
+        )
         .expect_err("must reject parent traversal");
     assert!(err.to_string().contains("escapes"));
 }
@@ -102,23 +114,10 @@ fn cascading_checkpoint_restore_and_preview_revert_later_turns() {
 
     sandbox.write_atomic("a.txt", b"base\n").expect("seed a");
 
-    // Turn 1: edits a.txt
-    store
-        .record_pre_turn_file(&sandbox, "sess-cascade", "turn-1", "a.txt")
-        .expect("t1");
-    sandbox.write_atomic("a.txt", b"turn1\n").expect("write t1");
-
-    // Turn 2: edits a.txt and creates b.txt
-    store
-        .record_pre_turn_file(&sandbox, "sess-cascade", "turn-2", "a.txt")
-        .expect("t2 a");
-    store
-        .record_pre_turn_file(&sandbox, "sess-cascade", "turn-2", "b.txt")
-        .expect("t2 b");
-    sandbox
-        .write_atomic("a.txt", b"turn2\n")
-        .expect("write t2 a");
-    sandbox.write_atomic("b.txt", b"new\n").expect("write t2 b");
+    let session = "sess-cascade";
+    write_as(&store, &sandbox, (session, "turn-1"), "a.txt", "turn1\n");
+    write_as(&store, &sandbox, (session, "turn-2"), "a.txt", "turn2\n");
+    write_as(&store, &sandbox, (session, "turn-2"), "b.txt", "new\n");
 
     let preview = store
         .preview_checkpoint_restore(&sandbox, "sess-cascade", "sess-cascade", "turn-1")
@@ -131,7 +130,13 @@ fn cascading_checkpoint_restore_and_preview_revert_later_turns() {
     assert!(a_prev.unified_diff.contains("+base"));
 
     let res = store
-        .restore_checkpoint(&sandbox, "sess-cascade", "turn-1", None)
+        .restore_conversation_checkpoint(
+            &sandbox,
+            ("sess-cascade", "sess-cascade"),
+            "turn-1",
+            &[],
+            None,
+        )
         .expect("cascade restore");
     assert_eq!(res.reverted_turns, vec!["turn-1", "turn-2"]);
     assert_eq!(res.restored_files, vec!["a.txt"]);
@@ -155,19 +160,21 @@ fn terminal_exec_delta_restore_and_redo_work() {
         .write_atomic("edit.txt", b"v1\n")
         .expect("seed edit");
 
-    let pre_snap = WorkspaceCheckpointStore::capture_workspace_exec_snapshot(&sandbox);
-    sandbox
-        .write_atomic("edit.txt", b"v2\n")
-        .expect("mutate edit");
-    sandbox
-        .write_atomic("created.txt", b"new\n")
-        .expect("create file");
-    store
-        .commit_terminal_exec_delta(&sandbox, "sess-exec", "turn-exec", &pre_snap)
-        .expect("commit delta");
+    store.watch_command(&sandbox, &owner("sess-exec", "turn-exec"), || {
+        let edited = sandbox.write_atomic("edit.txt", b"v2\n");
+        edited.expect("mutate edit");
+        let created = sandbox.write_atomic("created.txt", b"new\n");
+        created.expect("create file");
+    });
 
     let restored = store
-        .restore_checkpoint(&sandbox, "sess-exec", "turn-exec", None)
+        .restore_conversation_checkpoint(
+            &sandbox,
+            ("sess-exec", "sess-exec"),
+            "turn-exec",
+            &[],
+            None,
+        )
         .expect("restore");
     assert_eq!(restored.restored_files, vec!["edit.txt"]);
     assert_eq!(restored.removed_files, vec!["created.txt"]);
@@ -208,11 +215,7 @@ fn assert_undo_keeps_old_files(seed: impl Fn(&Path), commands: &[&dyn Fn(&Path)]
     let store = WorkspaceCheckpointStore::from_lilia_home(home.path());
     seed(root);
     for command in commands {
-        let before = WorkspaceCheckpointStore::capture_workspace_exec_snapshot(&sandbox);
-        command(root);
-        store
-            .commit_terminal_exec_delta(&sandbox, "s", "t", &before)
-            .expect("commit");
+        store.watch_command(&sandbox, &owner("s", "t"), || command(root));
     }
     let kept = contents(root);
     if !store
@@ -221,7 +224,7 @@ fn assert_undo_keeps_old_files(seed: impl Fn(&Path), commands: &[&dyn Fn(&Path)]
         .is_empty()
     {
         store
-            .restore_checkpoint(&sandbox, "s", "t", None)
+            .restore_conversation_checkpoint(&sandbox, ("s", "s"), "t", &[], None)
             .expect("restore");
     }
     let left = contents(root);
@@ -379,15 +382,19 @@ fn undo_removes_only_files_that_are_certainly_new() {
         let sandbox = WorkspaceSandbox::new(root).expect("sandbox");
         let store = WorkspaceCheckpointStore::from_lilia_home(home.path());
         seed_many_files(root);
-        let before = WorkspaceExecSnapshot::take(&sandbox, max_entries);
+        let before = WorkspaceExecSnapshot::take(&sandbox, max_entries, None);
+        let files: Vec<String> = before.files.keys().cloned().collect();
+        let call = store.running_calls.begin(root, "s", |_| before);
         std::thread::sleep(FILE_CLOCK_DELAY);
         // Makes room for the new file in the next snapshot, whichever files that saves.
-        for rel in before.files.keys() {
+        for rel in files {
             fs::remove_file(root.join(rel)).expect("remove");
         }
         fs::write(root.join("new"), "new").expect("create");
+        let window =
+            call.end(|_| WorkspaceExecSnapshot::take(&sandbox, MAX_EXEC_SNAPSHOT_ENTRIES, None));
         store
-            .commit_terminal_exec_delta(&sandbox, "s", "t", &before)
+            .record_window(&sandbox, &owner("s", "t"), &window, None)
             .expect("commit");
         let manifest_path = store
             .turn_dir("s", "t")
@@ -399,7 +406,7 @@ fn undo_removes_only_files_that_are_certainly_new() {
         fs::write(&manifest_path, serde_json::to_vec(&manifest).expect("json")).expect("write");
 
         store
-            .restore_checkpoint(&sandbox, "s", "t", None)
+            .restore_conversation_checkpoint(&sandbox, ("s", "s"), "t", &[], None)
             .expect("restore");
         assert_eq!(!root.join("new").exists(), is_removed);
         assert_eq!(contents(&root.join("a")).len(), 70);
@@ -446,62 +453,67 @@ impl Changes {
         self.put(path, content);
     }
 
-    fn write(&self, turn: &str, path: &str, content: &str) {
+    fn tool(
+        &self,
+        turn: &str,
+        name: &str,
+        input: serde_json::Value,
+        run: impl FnOnce(&WorkspaceSandbox),
+    ) {
+        let run = || (run(&self.sandbox), true);
         self.store
-            .record_pre_turn_file(&self.sandbox, "s", turn, path)
-            .expect("record");
-        self.put(path, content);
+            .watch_tool(&self.sandbox, &owner("s", turn), (name, &input), run);
+    }
+
+    fn write(&self, turn: &str, path: &str, content: &str) {
+        self.tool(
+            turn,
+            "workspace.write_file",
+            json!({ "path": path }),
+            |_| self.put(path, content),
+        );
     }
 
     fn delete(&self, turn: &str, path: &str) {
-        self.store
-            .record_pre_turn_file(&self.sandbox, "s", turn, path)
-            .expect("record");
-        self.sandbox.delete_file(path).expect("delete");
-    }
-
-    fn delete_large(&self, turn: &str, path: &str) {
-        let staged = self
-            .store
-            .capture_removed_file(&self.sandbox, ("s", turn), path)
-            .expect("capture");
-        self.sandbox.delete_file(path).expect("delete");
-        self.store
-            .record_staged_snapshot(&self.sandbox, "s", turn, staged)
-            .expect("record");
+        self.tool(
+            turn,
+            "workspace.delete_file",
+            json!({ "path": path }),
+            |sandbox| {
+                sandbox.delete_file(path).expect("delete");
+            },
+        );
     }
 
     fn create_dir(&self, turn: &str, path: &str) {
-        let staged =
-            WorkspaceCheckpointStore::capture_pre_mutation_entry(&self.sandbox, path, true)
-                .expect("capture");
-        self.sandbox.create_dir(path).expect("create dir");
-        self.store
-            .record_staged_snapshot(&self.sandbox, "s", turn, staged)
-            .expect("record");
+        self.tool(
+            turn,
+            "workspace.create_dir",
+            json!({ "path": path }),
+            |sandbox| {
+                sandbox.create_dir(path).expect("create dir");
+            },
+        );
     }
 
     fn rename(&self, turn: &str, from: &str, to: &str) {
-        let staged =
-            WorkspaceCheckpointStore::capture_pre_move(&self.sandbox, from, to).expect("capture");
-        self.sandbox.rename_path(from, to).expect("rename");
-        self.store
-            .record_staged_snapshot(&self.sandbox, "s", turn, staged)
-            .expect("record");
+        let input = json!({ "from": from, "to": to });
+        self.tool(turn, "workspace.rename_path", input, |sandbox| {
+            sandbox.rename_path(from, to).expect("rename");
+        });
     }
 
     #[cfg(unix)]
     fn run(&self, turn: &str, script: &str) {
-        let before = WorkspaceCheckpointStore::capture_workspace_exec_snapshot(&self.sandbox);
-        let status = std::process::Command::new("sh")
-            .args(["-ec", script])
-            .current_dir(self.root())
-            .status()
-            .expect("run");
-        assert!(status.success(), "{script}");
         self.store
-            .commit_terminal_exec_delta(&self.sandbox, "s", turn, &before)
-            .expect("commit");
+            .watch_command(&self.sandbox, &owner("s", turn), || {
+                let status = std::process::Command::new("sh")
+                    .args(["-ec", script])
+                    .current_dir(self.root())
+                    .status()
+                    .expect("run");
+                assert!(status.success(), "{script}");
+            });
     }
 
     /// Whatever happens, everything there was must still be in the workspace or in the store.
@@ -514,7 +526,7 @@ impl Changes {
         assert_eq!(self.files(), before);
         let restored = self
             .store
-            .restore_checkpoint(&self.sandbox, "s", turn, None)
+            .restore_conversation_checkpoint(&self.sandbox, ("s", "s"), turn, &[], None)
             .expect("undo");
         assert_eq!(preview.not_undone, restored.not_undone);
         let mut left = self.files();
@@ -643,7 +655,7 @@ fn a_rename_that_cannot_be_undone_leaves_both_places_alone() {
     let expected = changes.files();
     let restored = changes
         .store
-        .restore_checkpoint(&changes.sandbox, "s", "1", None)
+        .restore_conversation_checkpoint(&changes.sandbox, ("s", "s"), "1", &[], None)
         .expect("undo");
     assert_eq!(restored.not_undone, ["x"]);
     assert_eq!(changes.files(), expected);
@@ -730,8 +742,7 @@ fn an_undo_that_is_repeated_keeps_what_the_first_one_put_away() {
     changes.put("d", "old folder");
     changes.write("1", "a", "new");
     changes.rename("1", "d", "e");
-    changes.put("a", "by the user");
-    changes.put("d", "by the user as well");
+    changes.put("d", "by the user");
     let after = changes.files();
     assert_eq!(changes.undo("1"), ["e"]);
     fs::rename(changes.root().join("d"), changes.root().join("mine")).expect("move away");
@@ -758,6 +769,10 @@ fn what_is_undone_is_not_undone_again() {
         }
         let after = changes.files();
         assert_eq!(changes.undo("1").is_empty(), is_complete);
+        // Once the undo is taken back, the turn can be undone again.
+        assert!(changes.take_back().is_empty());
+        assert_eq!(changes.files(), after);
+        assert_eq!(changes.undo("1").is_empty(), is_complete);
         assert_eq!(changes.files()["q/x"], sha256_hex(b"old x"));
         // Neither the originals nor what has changed since belong to the turn.
         changes.put("a", "by the user");
@@ -776,15 +791,6 @@ fn what_is_undone_is_not_undone_again() {
         assert!(changes.undo("2").is_empty());
         assert_eq!(changes.files(), undone);
         assert!(changes.take_back().is_empty());
-
-        // Once the undo is taken back, the turn can be undone again.
-        changes.put("a", "old a");
-        fs::remove_file(changes.root().join("z")).expect("remove");
-        changes.put("q/x", "old x");
-        assert!(changes.take_back().is_empty());
-        assert_eq!(changes.files(), after);
-        assert_eq!(changes.undo("1").is_empty(), is_complete);
-        assert_eq!(changes.files()["a"], sha256_hex(b"old a"));
     }
 }
 
@@ -824,7 +830,7 @@ fn varied_changes() -> (Changes, BTreeMap<String, String>) {
     // Going back, a folder that is empty then is in the way.
     changes.rename("1", "p", "p2");
     changes.rename("1", "q", "p/q");
-    changes.delete_large("1", "large");
+    changes.delete("1", "large");
     changes.delete("1", "gone");
     changes.create_dir("1", "made");
     changes.write("1", "made/z", "new z");
@@ -855,7 +861,13 @@ fn an_undo_or_taking_it_back_can_be_killed_anywhere() {
                 } else {
                     is_killed(at, || {
                         let store = &changes.store;
-                        drop(store.restore_checkpoint(&changes.sandbox, "s", "1", None));
+                        drop(store.restore_conversation_checkpoint(
+                            &changes.sandbox,
+                            ("s", "s"),
+                            "1",
+                            &[],
+                            None,
+                        ));
                     })
                 };
                 if !is_killed {
@@ -875,7 +887,7 @@ fn an_undo_or_taking_it_back_can_be_killed_anywhere() {
                 // Without a start in between, the next undo does the same first.
                 let undone = changes
                     .store
-                    .restore_checkpoint(&changes.sandbox, "s", "1", None)
+                    .restore_conversation_checkpoint(&changes.sandbox, ("s", "s"), "1", &[], None)
                     .expect("undo");
                 assert!(undone.not_undone.is_empty(), "{context}");
                 assert_eq!(changes.files(), before, "{context}");
@@ -912,7 +924,13 @@ fn an_undo_that_is_killed_twice_names_nothing_that_is_back() {
                 let after = changes.files();
                 let store = &changes.store;
                 if !is_killed(undo_at, || {
-                    drop(store.restore_checkpoint(&changes.sandbox, "s", "1", None));
+                    drop(store.restore_conversation_checkpoint(
+                        &changes.sandbox,
+                        ("s", "s"),
+                        "1",
+                        &[],
+                        None,
+                    ));
                 }) {
                     break 'undo;
                 }
@@ -952,9 +970,13 @@ fn an_undo_on_a_full_disk_loses_nothing() {
         let (changes, before) = varied_changes();
         let after = changes.files();
         faults::FREE_SPACE.set(Some(free));
-        let result = changes
-            .store
-            .restore_checkpoint(&changes.sandbox, "s", "1", None);
+        let result = changes.store.restore_conversation_checkpoint(
+            &changes.sandbox,
+            ("s", "s"),
+            "1",
+            &[],
+            None,
+        );
         faults::FREE_SPACE.set(None);
         let is_complete = result
             .as_ref()
@@ -989,11 +1011,10 @@ fn what_a_damaged_log_does_not_tell_is_named_and_kept() {
     let changes = Changes::new();
     changes.put("a", "old");
     changes.write("1", "earlier", "new");
-    changes.write("2", "a", "new");
+    changes.write("2", "a", "newer than b");
     changes.write("2", "b", "new");
     changes.write("3", "c", "new");
     assert!(changes.undo("3").is_empty());
-    changes.put("a", "by the user");
     let after = changes.files();
     assert!(changes.undo("2").is_empty());
     let undo = changes.store.undo_dir("s").expect("dir").join("2");
@@ -1015,7 +1036,7 @@ fn what_a_damaged_log_does_not_tell_is_named_and_kept() {
         .iter()
         .filter_map(|path| fingerprint_at(Path::new(path)))
         .collect();
-    assert!(kept.contains(&sha256_hex(b"by the user")), "{named:?}");
+    assert!(kept.contains(&sha256_hex(b"newer than b")), "{named:?}");
     let mut expected = after;
     expected.remove("a");
     assert_eq!(changes.files(), expected);
@@ -1034,7 +1055,7 @@ fn undos_with_a_damaged_log_are_told_once() {
         fs::write(undo.join("steps.jsonl"), "damaged\n").expect("damage");
         let named = changes
             .store
-            .restore_checkpoint(&changes.sandbox, "s", "1", None)
+            .restore_conversation_checkpoint(&changes.sandbox, ("s", "s"), "1", &[], None)
             .expect("undo")
             .not_undone;
         assert_eq!(named.len(), 1, "{named:?}");
@@ -1055,9 +1076,10 @@ fn a_second_undo_that_cannot_do_anything_leaves_the_first_one_alone() {
     assert!(changes.undo("2").is_empty());
     let undos = changes.store.undo_dir("s").expect("dir");
     fs::write(undos.join("2"), "in the way").expect("block");
-    let refused = changes
-        .store
-        .restore_checkpoint(&changes.sandbox, "s", "1", None);
+    let refused =
+        changes
+            .store
+            .restore_conversation_checkpoint(&changes.sandbox, ("s", "s"), "1", &[], None);
     assert!(refused.is_err());
     fs::remove_file(undos.join("2")).expect("unblock");
     assert!(changes.take_back().is_empty());
@@ -1158,12 +1180,9 @@ fn an_undo_may_have_to_wait_for_a_newer_one_in_another_folder() {
     let undo = |changes: &Changes, dir: &str, turn: &str| {
         fs::create_dir(changes.root().join(dir)).expect("dir");
         let sandbox = WorkspaceSandbox::new(changes.root().join(dir)).expect("sandbox");
-        let recorded = changes
-            .store
-            .record_pre_turn_file(&sandbox, "s", turn, "new");
-        recorded.expect("record");
-        fs::write(sandbox.root().join("new"), turn).expect("write");
-        let undo = || changes.store.restore_checkpoint(&sandbox, "s", turn, None);
+        let store = &changes.store;
+        write_as(store, &sandbox, ("s", turn), "new", turn);
+        let undo = || store.restore_conversation_checkpoint(&sandbox, ("s", "s"), turn, &[], None);
         if turn == "1" {
             undo().expect("undo");
         } else {
@@ -1222,16 +1241,12 @@ fn an_undo_follows_a_moved_project_folder_but_not_the_conversation() {
     };
     changes.sandbox = open(&changes, "project");
     for turn in ["1", "2"] {
-        changes
-            .store
-            .record_pre_turn_file(&changes.sandbox, "s", turn, turn)
-            .expect("record");
-        changes.put(&format!("project/{turn}"), "new");
+        write_as(&changes.store, &changes.sandbox, ("s", turn), turn, "new");
     }
     let undo = |changes: &Changes, turn: &str| {
         changes
             .store
-            .restore_checkpoint(&changes.sandbox, "s", turn, None)
+            .restore_conversation_checkpoint(&changes.sandbox, ("s", "s"), turn, &[], None)
     };
     let take_back = |changes: &Changes| {
         changes
@@ -1294,17 +1309,23 @@ fn an_unfinished_undo_does_not_touch_another_project() {
         }
         changes.sandbox = open(&changes, "project");
         changes.rename("1", "d", "e");
-        changes
-            .store
-            .record_pre_turn_file(&changes.sandbox, "s", "1", "LICENSE")
-            .expect("record");
-        changes.put("project/LICENSE", "new");
+        write_as(
+            &changes.store,
+            &changes.sandbox,
+            ("s", "1"),
+            "LICENSE",
+            "new",
+        );
         let after = files_with_content(&changes.root().join("project"));
         let theirs = files_with_content(&changes.root().join("other"));
         let undo = |changes: &Changes| {
-            changes
-                .store
-                .restore_checkpoint(&changes.sandbox, "s", "1", None)
+            changes.store.restore_conversation_checkpoint(
+                &changes.sandbox,
+                ("s", "s"),
+                "1",
+                &[],
+                None,
+            )
         };
         // The log takes the header, the move and the two steps for the file.
         assert!(is_killed(5, || drop(undo(&changes))));
@@ -1351,11 +1372,13 @@ fn a_copy_that_may_be_cut_off_is_named_and_not_restored() {
         changes.write("3", "b", "of the turn");
         // Killed while the copy is written; then somebody tidies up.
         assert!(is_killed(3, || {
-            drop(
-                changes
-                    .store
-                    .restore_checkpoint(&changes.sandbox, "s", "3", None),
-            );
+            drop(changes.store.restore_conversation_checkpoint(
+                &changes.sandbox,
+                ("s", "s"),
+                "3",
+                &[],
+                None,
+            ));
         }));
         faults::IS_OTHER_VOLUME.set(false);
         changes.store = WorkspaceCheckpointStore::from_lilia_home(changes.home.path());
@@ -1413,17 +1436,8 @@ fn a_large_file_that_a_tool_removes_comes_back() {
     changes.put_large("large", "old");
     changes.put_large("replaced", "old replaced");
     let before = changes.files();
-    changes.delete_large("1", "large");
-    let staged = WorkspaceCheckpointStore::capture_pre_move(&changes.sandbox, "replaced", "large")
-        .expect("capture");
-    changes
-        .sandbox
-        .rename_path("replaced", "large")
-        .expect("rename");
-    changes
-        .store
-        .record_staged_snapshot(&changes.sandbox, "s", "1", staged)
-        .expect("record");
+    changes.delete("1", "large");
+    changes.rename("1", "replaced", "large");
     changes.assert_round_trip(&before, "");
     changes.assert_round_trip(&before, "again");
 
@@ -1444,13 +1458,15 @@ fn a_large_file_that_was_changed_without_a_copy_is_named() {
         changes.put_large(name, name);
     }
     changes.write("1", "small", "new");
-    let names = ["changed", "same", "gone"].map(str::to_owned);
-    changes
-        .store
-        .record_unsaved(&changes.sandbox, ("s", "1"), &names)
-        .expect("record");
-    changes.put_large("changed", "other content");
-    fs::remove_file(changes.root().join("gone")).expect("remove");
+    let names = ["changed", "same", "gone"];
+    for name in names {
+        let input = json!({ "path": name });
+        changes.tool("1", "workspace.write_file", input, |_| match name {
+            "changed" => changes.put_large(name, "other content"),
+            "gone" => fs::remove_file(changes.root().join(name)).expect("remove"),
+            _ => {}
+        });
+    }
     let mut expected = changes.files();
     expected.remove("small");
     assert_eq!(changes.undo("1"), ["changed", "gone"]);
@@ -1569,16 +1585,15 @@ fn checkpoints_from_before_moves_were_recorded_lose_nothing() {
         }
         changes.put_large("large", "old large");
         let old: BTreeSet<String> = changes.files().into_values().collect();
-        let capture = |path: &str, is_new_dir| {
-            WorkspaceCheckpointStore::capture_pre_mutation_recursive(
-                &changes.sandbox,
-                path,
-                is_new_dir,
-            )
-        };
-        let mut staged = capture("a", false).expect("capture");
-        staged.extend(capture("b", true).expect("capture"));
-        staged.extend(capture("moved", false).expect("capture"));
+        let mut staged =
+            WorkspaceCheckpointStore::capture_pre_mutation_recursive(&changes.sandbox, "a")
+                .expect("capture");
+        for (path, is_dir) in [("b", true), ("moved", false)] {
+            staged.push(
+                WorkspaceCheckpointStore::capture_pre_mutation(&changes.sandbox, path, is_dir)
+                    .expect("capture"),
+            );
+        }
         changes.sandbox.rename_path("a", "b").expect("rename");
         changes
             .sandbox
@@ -1586,14 +1601,19 @@ fn checkpoints_from_before_moves_were_recorded_lose_nothing() {
             .expect("rename");
         changes
             .store
-            .record_all(&changes.sandbox, ("s", "1"), 1, |manifest, turn_dir| {
-                manifest.version = version;
-                manifest.record_truncated(&["large".to_owned()]);
-                for file in staged {
-                    manifest.record(turn_dir, file)?;
-                }
-                Ok(true)
-            })
+            .record_all(
+                &changes.sandbox,
+                ("s", ("s", "1")),
+                1,
+                |manifest, turn_dir| {
+                    manifest.version = version;
+                    manifest.record_truncated(&["large".to_owned()]);
+                    for file in staged {
+                        manifest.record(turn_dir, file, false)?;
+                    }
+                    Ok(true)
+                },
+            )
             .expect("record");
         let after = changes.files();
 

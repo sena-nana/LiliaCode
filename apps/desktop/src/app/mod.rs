@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use lilia_harness::{
-    AgentMessage, ConversationId, HarnessError, LiliaHarnessRuntime, LiliaMode,
+    AgentMessage, ConversationId, EditorContext, HarnessError, LiliaHarnessRuntime, LiliaMode,
     LiliaTrajectoryView, RemoteBridgeServer, SubagentNode,
 };
 use lilia_product::{MilestoneChange, TaskChange};
@@ -336,8 +336,8 @@ pub(in crate::app) struct ComposerRuntimeState {
     pub(super) prompt_history_cursor: Option<usize>,
     pub(super) prompt_history_stash: String,
     pub(super) pre_edit_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
-    /// Queued messages on their way to the agent, with the latest turn before them.
-    pub(super) sent_from_queue: BTreeMap<String, (crate::store::QueuedPromptItem, Option<String>)>,
+    /// Queued messages on their way to the agent, with the turns of the user before them.
+    pub(super) sent_from_queue: BTreeMap<String, (crate::store::QueuedPromptItem, Vec<String>)>,
     pub(super) submitted_drafts: BTreeMap<String, SubmittedDraft>,
     pub(super) pending_cli_prompts: VecDeque<String>,
     pub(super) interrupted_banner_dismissed: bool,
@@ -347,10 +347,13 @@ pub(in crate::app) struct ComposerRuntimeState {
 pub(in crate::app) struct SubmittedDraft {
     pub(super) prompt: String,
     pub(super) attachments: Vec<ComposerAttachmentRow>,
+    pub(super) editor: Option<EditorContext>,
     pub(super) skipped_editor_files: BTreeSet<String>,
     pub(super) edited: Option<EditedMessage>,
-    /// The turn before it.
-    pub(super) latest_turn: Option<String>,
+    /// The turns that messages of the user had begun before it.
+    pub(super) user_turns: Vec<String>,
+    /// It was tried to leave it in the conversation after it was stopped.
+    pub(super) was_to_be_recorded: bool,
 }
 
 /// The message that a submitted one replaces.
@@ -2133,6 +2136,9 @@ impl ApplicationState for LiliaDesktopApp {
         self.forget_browser_texture_window(id);
         #[cfg(debug_assertions)]
         self.fail_pending_frame_probes_for_window(id);
+        if self.windows.is_empty() {
+            self.keep_unrecorded_messages();
+        }
         self.persistence.flush_all_sync();
         self.sync_tray_running_count();
         if self.windows.is_empty() {
@@ -2579,6 +2585,7 @@ impl ApplicationState for LiliaDesktopApp {
             self.timers.draft_persist_at,
             self.timers.lsp_sync_at.map(|(_, at)| at),
             self.next_sidebar_search(),
+            self.undoing.next_settled(),
             self.timers.browser_poll_at,
         ]
         .into_iter()
@@ -2663,6 +2670,7 @@ impl ApplicationState for LiliaDesktopApp {
             }
         }
         self.start_due_sidebar_searches(now);
+        redrawn_windows.extend(self.settle_undos(now, windows));
         if self
             .timers
             .browser_poll_at

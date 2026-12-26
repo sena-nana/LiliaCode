@@ -248,6 +248,8 @@ pub const CONVERSATION_SEARCH_CLOSE: &str = "lilia.task-session.search.close";
 pub const MARKDOWN_CODE_COPY_PREFIX: &str = "lilia.markdown.code-copy.";
 pub const CHECKPOINT_RESTORE_DIALOG: &str = "lilia.checkpoint.restore-dialog";
 pub const CHECKPOINT_RESTORE_REWIND_CHECK: &str = "lilia.checkpoint.restore-rewind";
+/// Followed by the path.
+pub const CHECKPOINT_RESTORE_ANYWAY_PREFIX: &str = "lilia.checkpoint.restore-anyway.";
 pub const CHECKPOINT_RESTORE_CONFIRM: &str = "lilia.checkpoint.restore-confirm";
 pub const CHECKPOINT_RESTORE_CANCEL: &str = "lilia.checkpoint.restore-cancel";
 pub const TIMELINE_EXPAND_PREFIX: &str = "lilia.timeline.expand.";

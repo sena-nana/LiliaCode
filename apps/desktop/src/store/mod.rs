@@ -286,16 +286,17 @@ pub fn has_blocking_interaction(store: Store<WorkbenchStore>) -> bool {
     !interactions.approvals().get().is_empty()
         || !interactions.pending_plan_reviews().get().is_empty()
         || !interactions.pending_ask_users().get().is_empty()
-        || !store.settings().mcp_elicitations().get().is_empty()
         || {
             let active = store.shell().active_conversation_id().get();
-            store
-                .conversation()
-                .session()
-                .subagent_approvals()
-                .get()
-                .iter()
-                .any(|row| row.conversation_id == active)
+            let forms = store.settings().mcp_elicitations().get();
+            forms.iter().any(|row| row.concerns(&active, &active))
+                || store
+                    .conversation()
+                    .session()
+                    .subagent_approvals()
+                    .get()
+                    .iter()
+                    .any(|row| row.conversation_id == active)
         }
 }
 
@@ -307,19 +308,16 @@ pub fn has_blocking_interaction_untracked(store: Store<WorkbenchStore>) -> bool 
             .get_untracked()
             .is_empty()
         || !interactions.pending_ask_users().get_untracked().is_empty()
-        || !store
-            .settings()
-            .mcp_elicitations()
-            .get_untracked()
-            .is_empty()
         || {
             let active = store.shell().active_conversation_id().get_untracked();
-            store
-                .conversation()
-                .session()
-                .subagent_approvals()
-                .get_untracked()
-                .iter()
-                .any(|row| row.conversation_id == active)
+            let forms = store.settings().mcp_elicitations().get_untracked();
+            forms.iter().any(|row| row.concerns(&active, &active))
+                || store
+                    .conversation()
+                    .session()
+                    .subagent_approvals()
+                    .get_untracked()
+                    .iter()
+                    .any(|row| row.conversation_id == active)
         }
 }

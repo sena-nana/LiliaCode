@@ -21,6 +21,7 @@ pub use sandbox::{
     WorkspaceGlobResult, WorkspaceListResult, WorkspaceRenameResult, WorkspaceResolver,
     WorkspaceSandbox, WorkspaceSearchContextLine, WorkspaceSearchMatch, WorkspaceSearchOptions,
     WorkspaceSearchResult, WorkspaceSkippedFile, WorkspaceTreeEntry, WorkspaceWriteResult,
+    hold_file_changes,
 };
 pub use tools::{
     PLUGIN_ID, TOOLS_RUNNER_ID, WORKSPACE_TOOL_PROTOCOL, WorkspaceToolProtocol,

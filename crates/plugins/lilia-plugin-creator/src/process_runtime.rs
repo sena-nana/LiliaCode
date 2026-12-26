@@ -612,6 +612,7 @@ pub struct CreatorPluginRuntime {
     context_routes: Mutex<BTreeMap<String, String>>,
     retired_tools: Mutex<BTreeSet<String>>,
     allowlist_sync: Mutex<()>,
+    respawning: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 impl CreatorPluginRuntime {
@@ -796,7 +797,7 @@ impl CreatorPluginRuntime {
         match client.call_tool(tool_name, arguments.clone()) {
             Ok(val) => Ok(val),
             Err(CreatorError::Runtime(_)) => {
-                if let Ok(fresh) = self.respawn_plugin_client(&plugin_id) {
+                if let Ok(fresh) = self.respawn_plugin_client(&plugin_id, &client) {
                     return fresh.call_tool(tool_name, arguments);
                 }
                 Err(CreatorError::Runtime(format!(
@@ -825,7 +826,18 @@ impl CreatorPluginRuntime {
     fn respawn_plugin_client(
         &self,
         plugin_id: &str,
+        failed: &Arc<ProcessPluginClient>,
     ) -> Result<Arc<ProcessPluginClient>, CreatorError> {
+        let plugin = self
+            .respawning
+            .lock()
+            .map_err(|_| CreatorError::Runtime("respawning mutex poisoned".into()))?
+            .entry(plugin_id.to_owned())
+            .or_default()
+            .clone();
+        let _guard = plugin
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (plugin_dir, entrypoint, old_client) = {
             let plugins = self
                 .plugins
@@ -842,6 +854,10 @@ impl CreatorPluginRuntime {
             (entry.plugin_dir.clone(), entrypoint, entry.client.clone())
         };
         if let Some(old) = old_client {
+            // A call that ran next to this one already replaced the process.
+            if !Arc::ptr_eq(&old, failed) {
+                return Ok(old);
+            }
             old.shutdown();
         }
         let fresh = Arc::new(ProcessPluginClient::spawn(
@@ -899,7 +915,7 @@ impl CreatorPluginRuntime {
         let raw = match client.collect_context(provider_id, input.clone(), query) {
             Ok(val) => val,
             Err(CreatorError::Runtime(_)) => {
-                let fresh = self.respawn_plugin_client(&plugin_id)?;
+                let fresh = self.respawn_plugin_client(&plugin_id, &client)?;
                 fresh.collect_context(provider_id, input, query)?
             }
             Err(err) => return Err(err),
@@ -1171,6 +1187,7 @@ impl Runner for UserPluginContextRunner {
 }
 
 /// Mutsuki [`Runner`] executing dynamically loaded user plugin tools via [`CreatorPluginRuntime`].
+#[derive(Clone)]
 pub struct CreatorPluginRunner {
     descriptor: RunnerDescriptor,
     runtime: Arc<CreatorPluginRuntime>,

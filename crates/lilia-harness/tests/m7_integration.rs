@@ -920,8 +920,9 @@ fn multi_turn_edit_and_resend_and_regenerate_specific_turn_preserve_prior_histor
         }
     });
 
+    let edited_session = prepared_edit.session_id.clone();
     let edit_res = executor
-        .run_prepared_turn(&prepared_edit)
+        .run_prepared_turn(prepared_edit)
         .expect("run prepared edit");
     stop_edit.store(true, std::sync::atomic::Ordering::Release);
     reader.join().expect("join edit reader");
@@ -933,7 +934,7 @@ fn multi_turn_edit_and_resend_and_regenerate_specific_turn_preserve_prior_histor
     let prepared_regen = executor
         .prepare_regenerate_session(&conversation.id, Some(1))
         .expect("prepare regen");
-    assert_ne!(prepared_regen.session_id, prepared_edit.session_id);
+    assert_ne!(prepared_regen.session_id, edited_session);
     assert_eq!(prepared_regen.prompt, "Prompt one edited");
     let regen_stream = executor
         .subscribe_session_stream(&prepared_regen.session_id)
@@ -973,7 +974,7 @@ fn multi_turn_edit_and_resend_and_regenerate_specific_turn_preserve_prior_histor
     });
 
     let regen_res = executor
-        .run_prepared_turn(&prepared_regen)
+        .run_prepared_turn(prepared_regen)
         .expect("run prepared regen");
     stop_regen.store(true, std::sync::atomic::Ordering::Release);
     reader2.join().expect("join regen reader");

@@ -328,6 +328,7 @@ pub fn tools_plugin(config: TerminalPluginConfig) -> PluginBuilder {
 }
 
 /// Mutsuki [`Runner`] executing terminal tool requests inside a [`WorkspaceSandbox`].
+#[derive(Clone)]
 pub struct TerminalToolRunner {
     descriptor: RunnerDescriptor,
     config: TerminalPluginConfig,

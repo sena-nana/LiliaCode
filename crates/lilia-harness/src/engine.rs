@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5,33 +6,35 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use lilia_plugin_browser::{
-    BrowserBackend, BrowserSessionManager, CONTEXT_PROVIDER_ID as BROWSER_CONTEXT_PROVIDER_ID,
+    BrowserBackend, BrowserSessionManager, BrowserToolRunner,
+    CONTEXT_PROVIDER_ID as BROWSER_CONTEXT_PROVIDER_ID,
 };
 use lilia_plugin_coding::{
-    CONTEXT_PROVIDER_ID as CODING_CONTEXT_PROVIDER_ID, CodingPluginConfig, LspManager,
+    CONTEXT_PROVIDER_ID as CODING_CONTEXT_PROVIDER_ID, CodingContextRunner, CodingPluginConfig,
+    CodingToolRunner, LspManager,
 };
 use lilia_plugin_creator::{
-    CONTEXT_PROVIDER_ID as CREATOR_CONTEXT_PROVIDER_ID, CreatorPluginConfig, CreatorPluginRuntime,
-    USER_PLUGIN_TOOL_PROTOCOL,
+    CONTEXT_PROVIDER_ID as CREATOR_CONTEXT_PROVIDER_ID, CreatorPluginConfig, CreatorPluginRunner,
+    CreatorPluginRuntime, USER_PLUGIN_TOOL_PROTOCOL,
 };
 use lilia_plugin_extensions::{
     HookDecisionKind, HookEngine, HookPromptEvaluator, SKILLS_ACTIVE_CONTEXT_PROVIDER_ID,
     SKILLS_CONTEXT_PROVIDER_ID, ScopedHookMessageBuffer, SkillDirectoryWatcher,
     SkillDiscoveryReport, SkillsContextConfig,
 };
-use lilia_plugin_mcp::{MCP_TOOL_PROTOCOL, McpError};
+use lilia_plugin_mcp::{MCP_TOOL_PROTOCOL, McpError, McpManagerLookup, McpToolRunner};
 use lilia_plugin_project::{
     CONTEXT_PROVIDER_ID as TASK_CONTEXT_PROVIDER_ID, TaskScope, TaskTools, WRITE_TOOLS,
 };
 use lilia_plugin_ptc::{PtcError, PtcHookDecision, PtcPluginConfig, PtcToolHook};
 use lilia_plugin_terminal::{
     AgentProcessManager, PtySessionManager, TerminalExecutionTracker, TerminalPluginConfig,
-    TerminalStreamKind, TerminalStreamListener,
+    TerminalStreamKind, TerminalStreamListener, TerminalToolRunner,
 };
-use lilia_plugin_web::{WebPluginConfig, WebSearchConfig, load_web_search_config};
+use lilia_plugin_web::{WebPluginConfig, WebSearchConfig, WebToolRunner, load_web_search_config};
 use lilia_plugin_workspace::{
     CONTEXT_PROVIDER_ID, TREE_CONTEXT_PROVIDER_ID, WorkspaceError, WorkspacePluginConfig,
-    WorkspaceResolver, WorkspaceSandbox,
+    WorkspaceResolver, WorkspaceSandbox, WorkspaceToolRunner,
 };
 use lilia_product::ProductService;
 use lilia_storage::{HomeWriter, LiliaDataPaths, SqliteProductStore};
@@ -64,7 +67,7 @@ use mutsuki_runtime_contracts::{
     RuntimeProfileMode, ScalarValue, Task, TaskHandle, TaskId as RuntimeTaskId, TaskOutcome,
     WorkBatch,
 };
-use mutsuki_runtime_core::{RunnerIsolation, RunnerManagementHandle};
+use mutsuki_runtime_core::{RunnerIsolation, RunnerManagementHandle, TaskHistoryRetention};
 use mutsuki_runtime_host::{
     DeferredHostClient, HostRuntime, HostRuntimeConfig, PluginLifetime, PluginScopeManager,
     RuntimeBootstrapper, ScopeId, TokioAsyncExecutor,
@@ -78,13 +81,17 @@ use crate::answered_by::{
     AnsweredBy, AnsweringModels, PricedModel, UnreportedAnswers, by_answering_model,
 };
 use crate::ask_user::{ask_user_tool_descriptor, pending_interactions_from_events};
+use crate::change_recorder::ChangeRecorder;
 use crate::checkpoint::{
-    CheckpointRestorePreview, CheckpointRestoreResult, STALE_TMP_AGE, StagedFileSnapshot,
-    StagedPreState, WorkspaceCheckpointStore, WorkspaceCheckpointSummary, WorkspaceExecSnapshot,
+    CheckpointRestorePreview, CheckpointRestoreResult, RestoreAnyway, STALE_TMP_AGE,
+    WorkspaceCheckpointStore, WorkspaceCheckpointSummary, tool_targets,
 };
 use crate::command_isolation::{CommandIsolationPrefs, CommandIsolationStore};
 use crate::compact::{ContextBudgetPlan, estimate_messages_tokens};
 use crate::context_cache::LiliaContextPrefixOrder;
+use crate::conversation_stops::ConversationStops;
+use crate::conversation_tools::{ConversationTools, is_task_over, lock, replace_descriptor};
+use crate::conversation_turns::ConversationTurns;
 use crate::extension_sources::{ExtensionSources, model_prompt_evaluator};
 use crate::gemini::{GEMINI_PROTOCOL, GeminiAdapter};
 use crate::mcp_directories::{McpDirectories, McpPlace, McpSources, McpUser, WindowWorkspace};
@@ -117,9 +124,10 @@ use crate::session_digest::UsageIncreases;
 use crate::session_store::SqliteSessionPersistence;
 use crate::subagent::{
     SessionWorkspaceOverrides, SubagentExecutionResult, SubagentHookDecision, SubagentManager,
-    SubagentModel, SubagentNode, SubagentSpawnRequest, SubagentToolHook, SubagentTranscriptEntry,
-    SubagentWorktreeDiff, SubagentWorktreeMergeResult, project_subagent_tree,
-    tool_descriptors as subagent_tool_descriptors, tools_plugin as subagent_tools_plugin,
+    SubagentModel, SubagentNode, SubagentSpawnRequest, SubagentToolHook, SubagentToolRunner,
+    SubagentTranscriptEntry, SubagentWorktreeDiff, SubagentWorktreeMergeResult,
+    project_subagent_tree, tool_descriptors as subagent_tool_descriptors,
+    tools_plugin as subagent_tools_plugin,
 };
 use crate::taken_answers::TakenAnswers;
 use crate::terminal::LiliaPtyTerminalService;
@@ -1403,6 +1411,8 @@ pub struct LiliaAgentEngine {
     subagent_manager: Arc<SubagentManager>,
     todos: Arc<TodoStore>,
     run_states: Arc<crate::ConversationRunStates>,
+    conversation_stops: ConversationStops,
+    conversation_turns: Arc<ConversationTurns>,
     checkpoint_store: Arc<WorkspaceCheckpointStore>,
     memory_service: Option<Arc<MemoryService>>,
     plan_modes: Arc<PlanModeRegistry>,
@@ -1441,6 +1451,7 @@ pub struct LiliaAgentEngine {
     conversation_stream_hub: Arc<ConversationLiveStreamHub>,
     adapter_middleware: AdapterMiddlewareContext,
     active_tasks: Mutex<BTreeMap<String, Vec<TaskHandle>>>,
+    tool_router: Arc<HookInterceptingToolRunner>,
     active_turn_ids: Arc<Mutex<BTreeMap<String, String>>>,
     active_turn_prompts: Arc<Mutex<BTreeMap<String, String>>>,
     cancel_generations: Arc<Mutex<BTreeMap<String, u64>>>,
@@ -1934,6 +1945,15 @@ impl LiliaAgentEngine {
         let unsaved_files = UnsavedFiles::default();
         let deferred = Arc::new(DeferredHostClient::new("lilia.harness.agent"));
         let client: RuntimeClientRef = deferred.clone();
+        let recorder = Arc::new(ChangeRecorder {
+            checkpoint_store: Arc::clone(&checkpoint_store),
+            workspace_root: config.workspace_root.clone(),
+            workspace_resolver: effective_workspace_resolver.clone(),
+            active_turn_ids: Arc::clone(&active_turn_ids),
+            subagent_turns: Mutex::default(),
+            product_store: config.product_store.clone(),
+            subagent_parent_sessions: config.subagent_parent_sessions.clone(),
+        });
         let extensions = ExtensionSources {
             lilia_home: lilia_home.clone(),
             user_home: config.user_home.clone(),
@@ -1942,15 +1962,12 @@ impl LiliaAgentEngine {
                 Arc::clone(&provider_models),
             )),
             projects,
+            recorder: Arc::clone(&recorder),
         };
         let hook_bridge = Arc::new(HarnessPtcHookBridge {
             extensions: extensions.clone(),
-            workspace_root: config.workspace_root.clone(),
-            workspace_resolver: effective_workspace_resolver.clone(),
-            active_turn_ids: Arc::clone(&active_turn_ids),
+            recorder: Arc::clone(&recorder),
             hook_messages: hook_messages.clone(),
-            checkpoint_store: Arc::clone(&checkpoint_store),
-            subagent_turns: Mutex::default(),
             running_calls: Mutex::default(),
             plan_modes: Arc::clone(&plan_modes),
             permission_modes: Arc::clone(&permission_modes),
@@ -2001,34 +2018,57 @@ impl LiliaAgentEngine {
             })
             .collect();
         let mut bootstrapper = RuntimeBootstrapper::new();
+        let tool_router = Arc::new(HookInterceptingToolRunner::new(
+            bundle.runtime_runner(AgentRuntimeRunner::Tool, client.clone()),
+            client.clone(),
+            extensions.clone(),
+            Arc::clone(&recorder),
+            hook_messages.clone(),
+            Arc::clone(&lsp_manager),
+            Arc::clone(&plan_modes),
+            Arc::clone(&permission_modes),
+            bundle.tools.clone(),
+            Arc::clone(&active_session_skills),
+            Arc::clone(&judged_calls),
+            unsaved_files.clone(),
+            config.product_store.clone(),
+            config.subagent_parent_sessions.clone(),
+        ));
+        let conversation_tools = {
+            let subagents = Arc::downgrade(&subagent_manager);
+            ConversationTools::new(
+                client.clone(),
+                config.subagent_parent_sessions.clone(),
+                recorder,
+                Arc::new(move |session_id| {
+                    subagents
+                        .upgrade()
+                        .and_then(|subagents| subagents.cancel_flag(session_id))
+                        .is_some_and(|stopped| stopped.load(Ordering::SeqCst))
+                }),
+            )
+        };
+        let router_handler = {
+            let tool_router = Arc::clone(&tool_router);
+            conversation_tools.handler(tool_router.descriptor(), move |ctx, batch| {
+                tool_router.run_batch(ctx, batch)
+            })
+        };
         for manifest in &manifests {
-            bootstrapper.register_manifest(manifest.clone());
+            let mut manifest = manifest.clone();
+            replace_descriptor(&mut manifest, router_handler.descriptor());
+            bootstrapper.register_manifest(manifest);
         }
+        bootstrapper.register_async_handler(router_handler);
         for kind in AgentRuntimeRunner::ALL {
             if has_context_plugins && kind == AgentRuntimeRunner::ContextCollect {
                 continue;
             }
+            if kind == AgentRuntimeRunner::Tool {
+                continue;
+            }
             let runner = bundle.runtime_runner(kind, client.clone());
-            let runner = if kind == AgentRuntimeRunner::Tool {
-                Box::new(HookInterceptingToolRunner::new(
-                    runner,
-                    extensions.clone(),
-                    config.workspace_root.clone(),
-                    effective_workspace_resolver.clone(),
-                    Arc::clone(&active_turn_ids),
-                    hook_messages.clone(),
-                    Arc::clone(&lsp_manager),
-                    Arc::clone(&checkpoint_store),
-                    Arc::clone(&plan_modes),
-                    Arc::clone(&permission_modes),
-                    bundle.tools.clone(),
-                    Arc::clone(&active_session_skills),
-                    Arc::clone(&judged_calls),
-                    unsaved_files.clone(),
-                    config.product_store.clone(),
-                    config.subagent_parent_sessions.clone(),
-                ))
-            } else if kind == AgentRuntimeRunner::Session {
+            let runner = if kind == AgentRuntimeRunner::Session {
                 Box::new(SessionLogRunner {
                     inner: runner,
                     judged_calls: Arc::clone(&judged_calls),
@@ -2062,7 +2102,10 @@ impl LiliaAgentEngine {
             if let Some(resolver) = effective_workspace_resolver.as_ref() {
                 workspace_cfg = workspace_cfg.with_resolver(Arc::clone(resolver));
             }
-            let tools_loaded = lilia_plugin_workspace::tools_plugin(workspace_cfg.clone()).build();
+            let tools_loaded = conversation_tools.spread(
+                lilia_plugin_workspace::tools_plugin(workspace_cfg.clone()).build(),
+                WorkspaceToolRunner::new(workspace_cfg.clone()),
+            );
             let context_loaded =
                 lilia_plugin_workspace::context_plugin(workspace_cfg.clone()).build();
             let tree_context_loaded =
@@ -2080,8 +2123,14 @@ impl LiliaAgentEngine {
             if let Some(resolver) = effective_workspace_resolver.as_ref() {
                 coding_cfg = coding_cfg.with_resolver(Arc::clone(resolver));
             }
-            let coding_tools_loaded = lilia_plugin_coding::tools_plugin(coding_cfg.clone()).build();
-            let coding_ctx_loaded = lilia_plugin_coding::context_plugin(coding_cfg).build();
+            let coding_tools_loaded = conversation_tools.spread(
+                lilia_plugin_coding::tools_plugin(coding_cfg.clone()).build(),
+                CodingToolRunner::new(coding_cfg.clone()),
+            );
+            let coding_ctx_loaded = conversation_tools.spread(
+                lilia_plugin_coding::context_plugin(coding_cfg.clone()).build(),
+                CodingContextRunner::new(coding_cfg),
+            );
             enabled_plugins.push(coding_tools_loaded.manifest.plugin_id.clone());
             enabled_plugins.push(coding_ctx_loaded.manifest.plugin_id.clone());
             bootstrapper.register_loaded_plugin(coding_tools_loaded);
@@ -2125,7 +2174,10 @@ impl LiliaAgentEngine {
                     }
                 });
             terminal_cfg = terminal_cfg.with_stream_listener(composed_listener);
-            let terminal_loaded = lilia_plugin_terminal::tools_plugin(terminal_cfg).build();
+            let terminal_loaded = conversation_tools.spread(
+                lilia_plugin_terminal::tools_plugin(terminal_cfg.clone()).build(),
+                TerminalToolRunner::new(terminal_cfg),
+            );
             enabled_plugins.push(terminal_loaded.manifest.plugin_id.clone());
             bootstrapper.register_loaded_plugin(terminal_loaded);
         }
@@ -2259,11 +2311,17 @@ impl LiliaAgentEngine {
             &initial_user_cps_for_host,
         )
         .build();
+        let user_plugins_loaded = conversation_tools.spread(
+            user_plugins_loaded,
+            CreatorPluginRunner::new(Arc::clone(&creator_plugin_runtime)),
+        );
         enabled_plugins.push(user_plugins_loaded.manifest.plugin_id.clone());
         bootstrapper.register_loaded_plugin(user_plugins_loaded);
 
-        let browser_tools_loaded =
-            lilia_plugin_browser::tools_plugin(Arc::clone(&browser_sessions)).build();
+        let browser_tools_loaded = conversation_tools.spread(
+            lilia_plugin_browser::tools_plugin(Arc::clone(&browser_sessions)).build(),
+            BrowserToolRunner::new(Arc::clone(&browser_sessions)),
+        );
         let browser_ctx_loaded =
             lilia_plugin_browser::context_plugin(Arc::clone(&browser_sessions)).build();
         enabled_plugins.push(browser_tools_loaded.manifest.plugin_id.clone());
@@ -2271,15 +2329,21 @@ impl LiliaAgentEngine {
         bootstrapper.register_loaded_plugin(browser_tools_loaded);
         bootstrapper.register_loaded_plugin(browser_ctx_loaded);
 
-        let web_tools_loaded = lilia_plugin_web::tools_plugin(web_plugin_config).build();
+        let web_tools_loaded = conversation_tools.spread(
+            lilia_plugin_web::tools_plugin(web_plugin_config.clone()).build(),
+            WebToolRunner::new(web_plugin_config),
+        );
         enabled_plugins.push(web_tools_loaded.manifest.plugin_id.clone());
         bootstrapper.register_loaded_plugin(web_tools_loaded);
 
-        let mcp_tools_loaded = lilia_plugin_mcp::tools_plugin({
+        let mcp_managers: McpManagerLookup = {
             let mcp = Arc::clone(&mcp);
             Arc::new(move |session_id| mcp.of_session(session_id))
-        })
-        .build();
+        };
+        let mcp_tools_loaded = conversation_tools.spread(
+            lilia_plugin_mcp::tools_plugin(Arc::clone(&mcp_managers)).build(),
+            McpToolRunner::new(mcp_managers),
+        );
         enabled_plugins.push(mcp_tools_loaded.manifest.plugin_id.clone());
         bootstrapper.register_loaded_plugin(mcp_tools_loaded);
 
@@ -2377,7 +2441,10 @@ impl LiliaAgentEngine {
             }
         }
 
-        let subagent_loaded = subagent_tools_plugin(Arc::clone(&subagent_manager)).build();
+        let subagent_loaded = conversation_tools.by_session().spread(
+            subagent_tools_plugin(Arc::clone(&subagent_manager)).build(),
+            SubagentToolRunner::new(Arc::clone(&subagent_manager)),
+        );
         enabled_plugins.push(subagent_loaded.manifest.plugin_id.clone());
         bootstrapper.register_loaded_plugin(subagent_loaded);
 
@@ -2613,7 +2680,7 @@ impl LiliaAgentEngine {
             allow_hot_reload: false,
         };
 
-        let async_executor = TokioAsyncExecutor::new(4, 64, 128, 16 * 1024 * 1024)
+        let async_executor = TokioAsyncExecutor::new(4, 4096, 4096, 64 * 1024 * 1024)
             .map_err(|err| HarnessError::Runtime(err.to_string()))?;
 
         let runtime = bootstrapper
@@ -2621,7 +2688,8 @@ impl LiliaAgentEngine {
                 runtime_profile,
                 HostRuntimeConfig {
                     event_driven: true,
-                    async_executor: Some(Arc::new(async_executor)),
+                    async_executor: Some(conversation_tools.executor(async_executor)),
+                    task_history_retention: Some(TaskHistoryRetention::new(256, 65536)),
                     ..HostRuntimeConfig::default()
                 },
             )
@@ -2707,6 +2775,9 @@ impl LiliaAgentEngine {
             adapter_middleware,
             active_tasks: Mutex::new(BTreeMap::new()),
             run_states,
+            conversation_stops: ConversationStops::default(),
+            conversation_turns: Arc::default(),
+            tool_router,
             active_turn_ids,
             active_turn_prompts,
             cancel_generations,
@@ -2811,8 +2882,11 @@ impl LiliaAgentEngine {
         subagent_id: &str,
         cleanup_after_merge: bool,
     ) -> Result<SubagentWorktreeMergeResult, HarnessError> {
-        self.subagent_manager
-            .merge_subagent_worktree(subagent_id, cleanup_after_merge)
+        self.subagent_manager.merge_subagent_worktree(
+            subagent_id,
+            cleanup_after_merge,
+            &self.checkpoint_store,
+        )
     }
 
     pub fn cleanup_subagent_worktree(&self, subagent_id: &str) -> Result<bool, HarnessError> {
@@ -2862,16 +2936,16 @@ impl LiliaAgentEngine {
 
     pub fn restore_conversation_checkpoint(
         &self,
-        conversation_id: &str,
-        session_id: &str,
+        owner: (&str, &str),
         turn_id: &str,
+        anyway: &[RestoreAnyway],
         sandbox: &WorkspaceSandbox,
     ) -> Result<CheckpointRestoreResult, HarnessError> {
         self.checkpoint_store.restore_conversation_checkpoint(
             sandbox,
-            conversation_id,
-            session_id,
+            owner,
             turn_id,
+            anyway,
             Some(self.lsp_manager.as_ref()),
         )
     }
@@ -3001,6 +3075,14 @@ impl LiliaAgentEngine {
         names.sort();
         names.dedup();
         names
+    }
+
+    pub(crate) fn conversation_stops(&self) -> &ConversationStops {
+        &self.conversation_stops
+    }
+
+    pub(crate) fn conversation_turns(&self) -> &Arc<ConversationTurns> {
+        &self.conversation_turns
     }
 
     pub fn run_states(&self) -> &Arc<crate::ConversationRunStates> {
@@ -3811,7 +3893,16 @@ impl LiliaAgentEngine {
         turn_lock_of(&self.session_turn_locks, session_id?)
     }
 
-    pub fn run_turn(&self, mut request: AgentRunRequest) -> Result<AgentRunResult, HarnessError> {
+    pub fn run_turn(&self, request: AgentRunRequest) -> Result<AgentRunResult, HarnessError> {
+        self.run_turn_unless(request, &|| false)
+    }
+
+    /// `is_stopped` tells about a stop that came before there was a task to cancel.
+    pub(crate) fn run_turn_unless(
+        &self,
+        mut request: AgentRunRequest,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<AgentRunResult, HarnessError> {
         let _session_lock_arc = self.acquire_session_turn_lock(request.session_id.as_deref());
         let _session_guard = _session_lock_arc
             .as_ref()
@@ -3831,7 +3922,7 @@ impl LiliaAgentEngine {
             .session_id
             .as_deref()
             .map(|sid| self.subagent_manager.turn_runs(sid));
-        let result = self.run_locked_turn(&request);
+        let result = self.run_locked_turn(&request, is_stopped);
         drop(running);
         if let (Some(session_id), Some(turn_id)) = (&request.session_id, &request.turn_id) {
             self.forget_settled_turns_before(session_id, turn_id);
@@ -3840,7 +3931,11 @@ impl LiliaAgentEngine {
         result
     }
 
-    fn run_locked_turn(&self, request: &AgentRunRequest) -> Result<AgentRunResult, HarnessError> {
+    fn run_locked_turn(
+        &self,
+        request: &AgentRunRequest,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Result<AgentRunResult, HarnessError> {
         let turn_id_for_cancel = request.turn_id.clone().unwrap_or_default();
         let session_id_for_cancel = request.session_id.clone();
         if let Some(session_id) = &session_id_for_cancel {
@@ -3900,6 +3995,10 @@ impl LiliaAgentEngine {
                 .entry(session_label.clone())
                 .or_default()
                 .push(handle.clone());
+        }
+        // From now on a stop finds the task.
+        if is_stopped() {
+            let _ = self.runtime.cancel_task(&handle);
         }
 
         let hard_ceiling = self.turn_timeout;
@@ -3995,6 +4094,7 @@ impl LiliaAgentEngine {
             if let Ok(mut guard) = self.active_turn_prompts.lock() {
                 guard.remove(sid);
             }
+            self.tool_router.forget_ended_turns();
         }
 
         if let Ok(mut guard) = self.active_tasks.lock()
@@ -4016,10 +4116,10 @@ impl LiliaAgentEngine {
 
         let Some(outcome) = waited_outcome else {
             if let Some(sid) = session_id_for_cancel.as_deref() {
-                let _ = self.terminal_execution_tracker.cancel_session(sid);
-                let _ = self.subagent_manager.abort_all_for_parent(sid);
+                self.stop_work_of(sid, std::slice::from_ref(&handle));
+            } else {
+                let _ = self.runtime.cancel_task(&handle);
             }
-            let _ = self.runtime.cancel_task(&handle);
             let _ =
                 self.finalize_timed_out_turn(session_id_for_cancel.as_deref(), &turn_id_for_cancel);
             self.record_failed_turn_event(
@@ -4071,6 +4171,11 @@ impl LiliaAgentEngine {
                     session_id_for_cancel.as_deref(),
                     &turn_id_for_cancel,
                     live_partial,
+                    request
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == AgentRole::User),
                 );
                 Err(HarnessError::Cancelled {
                     reason: reason.unwrap_or_else(|| "agent turn cancelled".into()),
@@ -4167,6 +4272,7 @@ impl LiliaAgentEngine {
         session_id: Option<&str>,
         turn_id: &str,
         live_partial: Option<String>,
+        asked: Option<&AgentMessage>,
     ) -> Option<String> {
         self.finalize_interrupted_turn(
             session_id,
@@ -4174,6 +4280,7 @@ impl LiliaAgentEngine {
             "cancelled",
             "Tool execution was cancelled before completion.",
             live_partial,
+            asked,
         )
     }
 
@@ -4184,9 +4291,11 @@ impl LiliaAgentEngine {
             "failed",
             "Tool execution timed out before completion.",
             None,
+            None,
         )
     }
 
+    /// `asked` is the message that began the turn. It is recorded if the turn did not get that far.
     fn finalize_interrupted_turn(
         &self,
         session_id: Option<&str>,
@@ -4194,6 +4303,7 @@ impl LiliaAgentEngine {
         terminal_status: &str,
         tool_interrupt_reason: &str,
         live_partial: Option<String>,
+        asked: Option<&AgentMessage>,
     ) -> Option<String> {
         let sid = session_id?;
         self.judged_calls
@@ -4206,6 +4316,26 @@ impl LiliaAgentEngine {
         let mut report = None;
         let mut partial_output = None;
         append_next(&self.bundle.sessions, sid, |session| {
+            let asked = asked
+                .filter(|_| !has_message_of(session, turn_id))
+                .map(|message| AgentEventEnvelope {
+                    session_id: sid.to_owned(),
+                    sequence: session.next_event_sequence.saturating_add(1),
+                    meta: AgentEventMeta::new(format!("unanswered:{turn_id}"), "lilia.harness")
+                        .with_turn(turn_id),
+                    event: AgentEvent::UserMessage {
+                        turn_id: turn_id.to_owned(),
+                        content: message.content.clone(),
+                        metadata: message.metadata.clone(),
+                    },
+                });
+            let mut session = Cow::Borrowed(session);
+            if let Some(asked) = &asked {
+                let session = session.to_mut();
+                session.next_event_sequence = asked.sequence;
+                session.events.push(asked.clone());
+            }
+            let session = session.as_ref();
             let (partial, messages, mut events) = Self::interruption_of(
                 session,
                 turn_id,
@@ -4222,6 +4352,7 @@ impl LiliaAgentEngine {
                 |env: &AgentEventEnvelope| matches!(env.event, AgentEvent::TurnState { .. });
             let end = events.iter().position(is_end).unwrap_or(events.len());
             events.splice(end..end, report.clone());
+            events.splice(0..0, asked);
             (messages, events)
         });
         partial_output
@@ -4236,7 +4367,7 @@ impl LiliaAgentEngine {
             });
         if is_open {
             let reason = "The turn failed before the tool completed.";
-            self.finalize_interrupted_turn(session_id, turn_id, "failed", reason, None);
+            self.finalize_interrupted_turn(session_id, turn_id, "failed", reason, None, None);
         }
     }
 
@@ -4571,7 +4702,8 @@ impl LiliaAgentEngine {
     /// Ends `turns`, which nothing works on, as cancelled.
     pub(crate) fn close_turns(&self, session_id: &str, turns: &[String], reason: &str) {
         for turn_id in turns {
-            self.finalize_interrupted_turn(Some(session_id), turn_id, "cancelled", reason, None);
+            let session_id = Some(session_id);
+            self.finalize_interrupted_turn(session_id, turn_id, "cancelled", reason, None, None);
         }
     }
 
@@ -4601,6 +4733,7 @@ impl LiliaAgentEngine {
             None,
             ReasoningEffort::Auto,
             rejection_reasons,
+            &|| false,
         )
     }
 
@@ -4643,6 +4776,7 @@ impl LiliaAgentEngine {
             model_override,
             reasoning_effort,
             HashMap::new(),
+            &|| false,
         )
     }
 
@@ -4724,7 +4858,7 @@ impl LiliaAgentEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve_approval_with_options_and_reasons(
+    pub(crate) fn resolve_approval_with_options_and_reasons(
         &self,
         session_id: &str,
         profile_id: &str,
@@ -4734,6 +4868,7 @@ impl LiliaAgentEngine {
         model_override: Option<&str>,
         reasoning_effort: ReasoningEffort,
         rejection_reasons: HashMap<String, String>,
+        is_stopped: &dyn Fn() -> bool,
     ) -> Result<AgentRunResult, HarnessError> {
         let denials = decisions
             .iter()
@@ -4757,6 +4892,7 @@ impl LiliaAgentEngine {
             model_override,
             reasoning_effort,
             denials,
+            is_stopped,
         )
     }
 
@@ -4772,6 +4908,7 @@ impl LiliaAgentEngine {
         model_override: Option<&str>,
         reasoning_effort: ReasoningEffort,
         denials: HashMap<String, Denial>,
+        is_stopped: &dyn Fn() -> bool,
     ) -> Result<AgentRunResult, HarnessError> {
         if let Ok(mut guard) = self.pending_denials.lock() {
             guard.insert(session_id.to_owned(), denials.clone());
@@ -4790,7 +4927,7 @@ impl LiliaAgentEngine {
             reasoning_effort,
             &mut request,
         );
-        let run_res = self.run_turn(request);
+        let run_res = self.run_turn_unless(request, is_stopped);
         if let Ok(mut guard) = self.pending_denials.lock() {
             guard.remove(session_id);
         }
@@ -4831,11 +4968,12 @@ impl LiliaAgentEngine {
             permission_mode,
             None,
             ReasoningEffort::Auto,
+            &|| false,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve_interaction_with_options(
+    pub(crate) fn resolve_interaction_with_options(
         &self,
         session_id: &str,
         profile_id: &str,
@@ -4844,6 +4982,7 @@ impl LiliaAgentEngine {
         permission_mode: AgentPermissionMode,
         model_override: Option<&str>,
         reasoning_effort: ReasoningEffort,
+        is_stopped: &dyn Fn() -> bool,
     ) -> Result<AgentRunResult, HarnessError> {
         let mut request = AgentRunRequest::new(profile_id, Vec::new());
         request.session_id = Some(session_id.to_owned());
@@ -4859,7 +4998,7 @@ impl LiliaAgentEngine {
             reasoning_effort,
             &mut request,
         );
-        self.run_turn(request)
+        self.run_turn_unless(request, is_stopped)
     }
 
     pub fn interrupt_session(&self, session_id: &str) -> Result<bool, HarnessError> {
@@ -4875,16 +5014,22 @@ impl LiliaAgentEngine {
                 .map_err(|_| HarnessError::Runtime("active_tasks lock poisoned".into()))?;
             guard.remove(session_id).unwrap_or_default()
         };
-        let mut interrupted = self.terminal_execution_tracker.cancel_session(session_id) > 0;
-        if self.subagent_manager.abort_all_for_parent(session_id) > 0 {
-            interrupted = true;
+        Ok(self.stop_work_of(session_id, &handles))
+    }
+
+    /// Whether there was something to stop. Ending a command lets the next call of the
+    /// conversation start, so everything that may make calls is stopped before.
+    fn stop_work_of(&self, session_id: &str, tasks: &[TaskHandle]) -> bool {
+        let subagents = self.subagent_manager.stop_calls_for_parent(session_id);
+        let mut stopped = !subagents.is_empty();
+        for task in tasks {
+            stopped |= self.runtime.cancel_task(task).is_ok();
         }
-        for handle in handles {
-            if self.runtime.cancel_task(&handle).is_ok() {
-                interrupted = true;
-            }
-        }
-        Ok(interrupted)
+        self.subagent_manager.cancel_stopped(&subagents);
+        stopped |= self.terminal_execution_tracker.cancel_session(session_id) > 0;
+        self.subagent_manager.end_stopped(session_id, &subagents);
+        // One may have been spawned in between.
+        stopped | (self.subagent_manager.abort_all_for_parent(session_id) > 0)
     }
 
     pub fn abort_subagent(
@@ -6585,79 +6730,6 @@ impl WorkspaceResolver for OverrideStaticWorkspaceResolver {
     }
 }
 
-fn capture_checkpoints_for_tool_if_first_touch(
-    store: &WorkspaceCheckpointStore,
-    sandbox: &WorkspaceSandbox,
-    session_id: &str,
-    turn_id: &str,
-    tool_name: &str,
-    input: &Value,
-) -> Vec<StagedFileSnapshot> {
-    let mut snapshots = Vec::new();
-    let mut truncated_paths = Vec::new();
-    let targets = extract_checkpoint_target_paths(tool_name, input);
-    if tool_name == "workspace.rename_path"
-        && let [from, to] = targets[..]
-        && let Ok(mut moved) = WorkspaceCheckpointStore::capture_pre_move(sandbox, from, to)
-    {
-        if WorkspaceCheckpointStore::capture_pre_mutation(sandbox, to).is_err() {
-            if let Some(kept) = store.capture_removed_file(sandbox, (session_id, turn_id), to)
-                && let StagedPreState::MovedFrom { saved, .. } = &mut moved.pre_state
-            {
-                saved.push(kept);
-            } else {
-                // It is replaced without a copy.
-                let _ = store.record_unsaved(sandbox, (session_id, turn_id), &[to.to_owned()]);
-            }
-        }
-        return vec![moved];
-    }
-    let create_dir_intent = tool_name == "workspace.create_dir";
-    for raw_path in targets {
-        let staged_list = match WorkspaceCheckpointStore::capture_pre_mutation_recursive(
-            sandbox,
-            raw_path,
-            create_dir_intent,
-        ) {
-            Ok(list) => list,
-            Err(_) => {
-                let kept = (tool_name == "workspace.delete_file")
-                    .then(|| store.capture_removed_file(sandbox, (session_id, turn_id), raw_path))
-                    .flatten();
-                let Some(kept) = kept else {
-                    truncated_paths.push(raw_path.to_owned());
-                    continue;
-                };
-                vec![kept]
-            }
-        };
-        if staged_list.len() >= 256 {
-            truncated_paths.push(raw_path.to_owned());
-        }
-        for staged in staged_list {
-            if !store
-                .has_file_entry(session_id, turn_id, &staged.rel_path)
-                .unwrap_or(false)
-                && !snapshots
-                    .iter()
-                    .any(|s: &StagedFileSnapshot| s.rel_path == staged.rel_path)
-            {
-                snapshots.push(staged);
-            }
-        }
-    }
-    if !truncated_paths.is_empty() {
-        let _ = store.record_unsaved(sandbox, (session_id, turn_id), &truncated_paths);
-    }
-    snapshots
-}
-
-/// A bridged call that changes something the turn keeps track of.
-struct RunningCall {
-    owner: (String, String),
-    staged: Vec<StagedFileSnapshot>,
-}
-
 enum CallEnd<'a> {
     Completed(&'a Value),
     Failed,
@@ -6667,15 +6739,10 @@ enum CallEnd<'a> {
 
 struct HarnessPtcHookBridge {
     extensions: ExtensionSources,
-    workspace_root: Option<PathBuf>,
-    workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
-    active_turn_ids: Arc<Mutex<BTreeMap<String, String>>>,
+    recorder: Arc<ChangeRecorder>,
     hook_messages: ScopedHookMessageBuffer,
-    checkpoint_store: Arc<WorkspaceCheckpointStore>,
-    /// The conversation session and turn that each subagent works for.
-    subagent_turns: Mutex<HashMap<String, (String, String)>>,
-    /// By [`bridged_call`]; equal calls may run beside each other.
-    running_calls: Mutex<HashMap<String, VecDeque<RunningCall>>>,
+    /// The turns of calls by [`bridged_call`]; equal calls may run beside each other.
+    running_calls: Mutex<HashMap<String, VecDeque<(String, String)>>>,
     plan_modes: Arc<PlanModeRegistry>,
     permission_modes: Arc<PermissionModeRegistry>,
     tool_registry: ToolRegistry,
@@ -6787,51 +6854,6 @@ pub(crate) fn main_session_of(
     current
 }
 
-fn extract_checkpoint_target_paths<'a>(tool_name: &str, input: &'a Value) -> Vec<&'a str> {
-    match tool_name {
-        "workspace.write_file"
-        | "workspace.edit_file"
-        | "workspace.delete_file"
-        | "coding.apply_patch" => input
-            .get("path")
-            .or_else(|| input.get("file_path"))
-            .or_else(|| input.get("target_path"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .into_iter()
-            .collect(),
-        "workspace.create_dir" => input
-            .get("path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .into_iter()
-            .collect(),
-        "workspace.rename_path" => {
-            let mut out = Vec::with_capacity(2);
-            if let Some(from) = input
-                .get("from")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-            {
-                out.push(from);
-            }
-            if let Some(to) = input
-                .get("to")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-            {
-                out.push(to);
-            }
-            out
-        }
-        _ => Vec::new(),
-    }
-}
-
 /// Why `tool_name` may not write its targets now, as told to the agent and shown to the user.
 fn unsaved_changes_refusal(
     unsaved_files: &UnsavedFiles,
@@ -6842,7 +6864,7 @@ fn unsaved_changes_refusal(
     if tool_name == "workspace.create_dir" {
         return None;
     }
-    let targets = extract_checkpoint_target_paths(tool_name, input);
+    let targets = tool_targets(tool_name, input);
     if targets.is_empty() {
         return None;
     }
@@ -6864,13 +6886,7 @@ fn bridged_call(session_id: Option<&str>, tool_name: &str, input: &Value) -> Str
 
 impl HarnessPtcHookBridge {
     fn resolve_workspace_sandbox(&self, session_id: Option<&str>) -> Option<WorkspaceSandbox> {
-        // An unavailable directory must not turn into another one.
-        if let Some(resolver) = &self.workspace_resolver {
-            return resolver.resolve_workspace(session_id).ok();
-        }
-        self.workspace_root
-            .as_deref()
-            .and_then(|root| WorkspaceSandbox::new(root).ok())
+        self.recorder.sandbox_of(session_id)
     }
 
     fn resolve_workspace(&self, session_id: Option<&str>) -> Option<PathBuf> {
@@ -6878,30 +6894,8 @@ impl HarnessPtcHookBridge {
             .map(|sandbox| sandbox.root().to_path_buf())
     }
 
-    /// The conversation turn that the work of `session_id` belongs to. Subagents have no turn of
-    /// their own.
-    fn turn_owner(&self, session_id: Option<&str>) -> Option<(String, String)> {
-        let session = session_id?;
-        if let Some(turn) = self.active_turn_id(session_id) {
-            return Some((session.to_owned(), turn));
-        }
-        self.subagent_turns.lock().ok()?.get(session).cloned()
-    }
-
-    /// Whether `session_id` changes the files of the turn it belongs to: a subagent that works in
-    /// the parent's directory does, so undoing the parent's turn has to cover it. One with its own
-    /// worktree does not.
-    fn shares_directory(&self, owner: &str, session_id: Option<&str>) -> bool {
-        session_id == Some(owner)
-            || self.resolve_workspace(Some(owner)) == self.resolve_workspace(session_id)
-    }
-
     fn active_turn_id(&self, session_id: Option<&str>) -> Option<String> {
-        let sid = session_id?;
-        self.active_turn_ids
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(sid).cloned())
+        self.recorder.active_turn_of(session_id?)
     }
 
     fn record_injected_messages(
@@ -6927,8 +6921,7 @@ impl HarnessPtcHookBridge {
         )
     }
 
-    /// The last check of a call that is allowed. Then keeps what the call is about to change, so
-    /// that it can be undone. [`Self::finish_call`] follows.
+    /// The last check of a call that is allowed. [`Self::finish_call`] follows.
     fn start_call(
         &self,
         tool_name: &str,
@@ -6938,33 +6931,17 @@ impl HarnessPtcHookBridge {
         if let Some(reason) = self.unsaved_changes_refusal(tool_name, input, session_id) {
             return Err(reason);
         }
-        let Some(owner) = self.turn_owner(session_id) else {
+        let Some((owner, elsewhere)) = session_id.and_then(|sid| self.recorder.works_for(sid))
+        else {
             return Ok(());
         };
         let (sid, tid) = &owner;
-        let elsewhere = !self.shares_directory(sid, session_id);
-        let staged = (!elsewhere)
-            .then(|| self.resolve_workspace_sandbox(Some(sid)))
-            .flatten()
-            .map(|sandbox| {
-                capture_checkpoints_for_tool_if_first_touch(
-                    &self.checkpoint_store,
-                    &sandbox,
-                    sid,
-                    tid,
-                    tool_name,
-                    input,
-                )
-            })
-            .unwrap_or_default();
         let call = bridged_call(session_id, tool_name, input);
-        self.checkpoint_store
+        self.recorder
+            .checkpoint_store
             .record_command_start(sid, tid, &call, tool_name, input, elsewhere);
         if let Ok(mut guard) = self.running_calls.lock() {
-            guard
-                .entry(call)
-                .or_default()
-                .push_back(RunningCall { owner, staged });
+            guard.entry(call).or_default().push_back(owner);
         }
         Ok(())
     }
@@ -6986,29 +6963,17 @@ impl HarnessPtcHookBridge {
             }
             running
         });
-        let Some(RunningCall {
-            owner: (sid, tid),
-            staged,
-        }) = running
-        else {
+        let Some((sid, tid)) = running else {
             return;
         };
         let output = match end {
             CallEnd::Completed(output) => Some(output),
-            CallEnd::Failed | CallEnd::Unknown => None,
+            CallEnd::Failed => None,
+            CallEnd::Unknown => return,
         };
-        if !matches!(end, CallEnd::Failed) {
-            let sandbox = self.resolve_workspace_sandbox(Some(&sid));
-            for (staged, sandbox) in staged.into_iter().zip(sandbox.iter().cycle()) {
-                let _ = self
-                    .checkpoint_store
-                    .record_staged_snapshot(sandbox, &sid, &tid, staged);
-            }
-        }
-        if !matches!(end, CallEnd::Unknown) {
-            self.checkpoint_store
-                .record_command_end(&sid, &tid, &call, tool_name, output);
-        }
+        self.recorder
+            .checkpoint_store
+            .record_command_end(&sid, &tid, &call, tool_name, output);
     }
 
     fn before_tool_call_scoped(
@@ -7322,7 +7287,7 @@ impl PtcToolHook for HarnessPtcHookBridge {
 
 impl SubagentToolHook for HarnessPtcHookBridge {
     fn on_end(&self, child_session_id: &str) {
-        if let Ok(mut guard) = self.subagent_turns.lock() {
+        if let Ok(mut guard) = self.recorder.subagent_turns.lock() {
             guard.remove(child_session_id);
         }
     }
@@ -7333,7 +7298,7 @@ impl SubagentToolHook for HarnessPtcHookBridge {
 
     fn on_spawn(&self, child_session_id: &str, parent_session_id: &str) {
         if let Some(turn) = self.active_turn_id(Some(parent_session_id))
-            && let Ok(mut guard) = self.subagent_turns.lock()
+            && let Ok(mut guard) = self.recorder.subagent_turns.lock()
         {
             guard.insert(
                 child_session_id.to_owned(),
@@ -7408,8 +7373,6 @@ struct PendingToolHookContext {
     effective_input: serde_json::Value,
     pre_injected_messages: Vec<String>,
     checkpoint_owner: Option<(String, String)>,
-    staged_checkpoints: Vec<StagedFileSnapshot>,
-    exec_snapshot: Option<WorkspaceExecSnapshot>,
 }
 
 /// By session, the turns the engine ended itself. Whoever writes to a log of a turn holds the lock,
@@ -7500,6 +7463,13 @@ fn append_next(
             return;
         }
     }
+}
+
+/// Whether the message that began the turn is in the log.
+pub(crate) fn has_message_of(session: &AgentSession, turn_id: &str) -> bool {
+    session.events.iter().any(|envelope| {
+        matches!(&envelope.event, AgentEvent::UserMessage { turn_id: of, .. } if of == turn_id)
+    })
 }
 
 /// The last state of a turn in the log.
@@ -7742,17 +7712,14 @@ impl Runner for SessionLogRunner {
 
 /// Wraps Mutsuki's `AgentRuntimeRunner::Tool` router so every normal tool call routed
 /// through `mutsuki.agent.tool/execute@1` runs `PreToolUse` and `PostToolUse` lifecycle hooks,
-/// surfaces hook `injected_messages`, snapshots pre-turn workspace checkpoints before file
-/// mutations, and notifies LSP when `workspace.write_file` writes a file.
+/// surfaces hook `injected_messages`, and notifies LSP when `workspace.write_file` writes a file.
 struct HookInterceptingToolRunner {
-    inner: Box<dyn Runner>,
+    inner: Mutex<Box<dyn Runner>>,
+    client: RuntimeClientRef,
     extensions: ExtensionSources,
-    workspace_root: Option<PathBuf>,
-    workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
-    active_turn_ids: Arc<Mutex<BTreeMap<String, String>>>,
+    recorder: Arc<ChangeRecorder>,
     hook_messages: ScopedHookMessageBuffer,
     lsp_manager: Arc<LspManager>,
-    checkpoint_store: Arc<WorkspaceCheckpointStore>,
     plan_modes: Arc<PlanModeRegistry>,
     permission_modes: Arc<PermissionModeRegistry>,
     tool_registry: ToolRegistry,
@@ -7761,21 +7728,18 @@ struct HookInterceptingToolRunner {
     unsaved_files: UnsavedFiles,
     product_store: Option<Arc<SqliteProductStore>>,
     subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
-    in_flight: HashMap<RuntimeTaskId, PendingToolHookContext>,
-    invocation_tasks: HashMap<String, RuntimeTaskId>,
+    in_flight: Mutex<HashMap<RuntimeTaskId, PendingToolHookContext>>,
 }
 
 impl HookInterceptingToolRunner {
     #[allow(clippy::too_many_arguments)]
     fn new(
         inner: Box<dyn Runner>,
+        client: RuntimeClientRef,
         extensions: ExtensionSources,
-        workspace_root: Option<PathBuf>,
-        workspace_resolver: Option<Arc<dyn WorkspaceResolver>>,
-        active_turn_ids: Arc<Mutex<BTreeMap<String, String>>>,
+        recorder: Arc<ChangeRecorder>,
         hook_messages: ScopedHookMessageBuffer,
         lsp_manager: Arc<LspManager>,
-        checkpoint_store: Arc<WorkspaceCheckpointStore>,
         plan_modes: Arc<PlanModeRegistry>,
         permission_modes: Arc<PermissionModeRegistry>,
         tool_registry: ToolRegistry,
@@ -7786,14 +7750,12 @@ impl HookInterceptingToolRunner {
         subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
     ) -> Self {
         Self {
-            inner,
+            inner: Mutex::new(inner),
+            client,
             extensions,
-            workspace_root,
-            workspace_resolver,
-            active_turn_ids,
+            recorder,
             hook_messages,
             lsp_manager,
-            checkpoint_store,
             plan_modes,
             permission_modes,
             tool_registry,
@@ -7802,8 +7764,7 @@ impl HookInterceptingToolRunner {
             unsaved_files,
             product_store,
             subagent_parent_sessions,
-            in_flight: HashMap::new(),
-            invocation_tasks: HashMap::new(),
+            in_flight: Mutex::default(),
         }
     }
 
@@ -7944,40 +7905,50 @@ impl HookInterceptingToolRunner {
     }
 
     fn resolve_workspace_sandbox(&self, session_id: Option<&str>) -> Option<WorkspaceSandbox> {
-        // An unavailable directory must not turn into another one.
-        if let Some(resolver) = &self.workspace_resolver {
-            return resolver.resolve_workspace(session_id).ok();
-        }
-        self.workspace_root
-            .as_deref()
-            .and_then(|root| WorkspaceSandbox::new(root).ok())
+        self.recorder.sandbox_of(session_id)
+    }
+
+    fn resolve_workspace(&self, session_id: Option<&str>) -> Option<PathBuf> {
+        self.resolve_workspace_sandbox(session_id)
+            .map(|sandbox| sandbox.root().to_path_buf())
     }
 
     fn checkpoint_owner(&self, session_id: Option<&str>) -> Option<(String, String)> {
+        // The calls of subagents go through the bridge.
         Some((session_id?.to_owned(), self.active_turn_id(session_id)?))
     }
 
     fn active_turn_id(&self, session_id: Option<&str>) -> Option<String> {
-        let sid = session_id?;
-        self.active_turn_ids
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(sid).cloned())
+        self.recorder.active_turn_of(session_id?)
     }
 
-    fn resolve_workspace(&self, session_id: Option<&str>) -> Option<PathBuf> {
-        if let Some(resolver) = &self.workspace_resolver {
-            let sandbox = resolver.resolve_workspace(session_id).ok()?;
-            return Some(sandbox.root().to_path_buf());
+    fn descriptor(&self) -> RunnerDescriptor {
+        lock(&self.inner).descriptor().clone()
+    }
+
+    /// Drops the calls of turns that ended before the call did. A subagent has no turn.
+    fn forget_ended_turns(&self) {
+        let active = lock(&self.recorder.active_turn_ids).clone();
+        let mut over: Vec<RuntimeTaskId> = lock(&self.in_flight)
+            .iter()
+            .filter(|(_, call)| call.turn_id.is_none())
+            .map(|(task_id, _)| task_id.clone())
+            .collect();
+        over.retain(|task_id| {
+            is_task_over(&self.client, task_id.clone(), AGENT_TOOL_EXECUTE_PROTOCOL)
+        });
+        let is_ended = |task_id: &RuntimeTaskId, call: &mut PendingToolHookContext| match call
+            .session_id
+            .as_ref()
+            .zip(call.turn_id.as_ref())
+        {
+            Some((session, turn)) => active.get(session) != Some(turn),
+            None => over.contains(task_id),
+        };
+        let ended: Vec<_> = lock(&self.in_flight).extract_if(is_ended).collect();
+        for (task_id, _) in &ended {
+            let _ = lock(&self.inner).cancel(task_id.as_str());
         }
-        self.workspace_root.clone()
-    }
-
-    fn clear_tracking(&mut self, task_id: &RuntimeTaskId) -> Option<PendingToolHookContext> {
-        let removed = self.in_flight.remove(task_id);
-        self.invocation_tasks
-            .retain(|_, tracked| tracked != task_id);
-        removed
     }
 }
 
@@ -8011,17 +7982,9 @@ fn blocked_tool_completion(
     }
 }
 
-impl Runner for HookInterceptingToolRunner {
-    fn descriptor(&self) -> &RunnerDescriptor {
-        self.inner.descriptor()
-    }
-
+impl HookInterceptingToolRunner {
     #[allow(clippy::result_large_err)]
-    fn run_batch(
-        &mut self,
-        ctx: RunnerContext,
-        batch: WorkBatch,
-    ) -> RuntimeResult<CompletionBatch> {
+    fn run_batch(&self, ctx: RunnerContext, batch: WorkBatch) -> RuntimeResult<CompletionBatch> {
         let total = batch.entries.len();
         let mut short_circuited: BTreeMap<usize, EntryCompletion> = BTreeMap::new();
         let mut forwarded_indices: Vec<usize> = Vec::with_capacity(total);
@@ -8031,12 +7994,12 @@ impl Runner for HookInterceptingToolRunner {
         for (idx, entry) in batch.entries.iter().enumerate() {
             let Ok(task_cow) = batch.payload_task(entry.payload_index) else {
                 // Delegate malformed batch entries directly to inner runner.
-                return self.inner.run_batch(ctx, batch);
+                return lock(&self.inner).run_batch(ctx, batch);
             };
             let mut task = task_cow.into_owned();
             if task.protocol_id == AGENT_TOOL_EXECUTE_PROTOCOL
                 && task.task_id == entry.task_id
-                && !self.in_flight.contains_key(&task.task_id)
+                && !lock(&self.in_flight).contains_key(&task.task_id)
                 && let Ok(mut req) =
                     serde_json::from_value::<AgentToolExecuteRequest>(task.payload.clone().into())
             {
@@ -8146,34 +8109,8 @@ impl Runner for HookInterceptingToolRunner {
                 }
 
                 let checkpoint_owner = self.checkpoint_owner(req.session_id.as_deref());
-                let staged_checkpoints = if let Some((sid, tid)) = &checkpoint_owner
-                    && !extract_checkpoint_target_paths(&req.name, &req.input).is_empty()
-                    && let Some(sandbox) = self.resolve_workspace_sandbox(Some(sid))
-                {
-                    capture_checkpoints_for_tool_if_first_touch(
-                        &self.checkpoint_store,
-                        &sandbox,
-                        sid,
-                        tid,
-                        &req.name,
-                        &req.input,
-                    )
-                } else {
-                    Vec::new()
-                };
-                let exec_snapshot = if req.name == "terminal.exec"
-                    && checkpoint_owner.is_some()
-                    && let Some(sandbox) = self.resolve_workspace_sandbox(req.session_id.as_deref())
-                {
-                    Some(WorkspaceCheckpointStore::capture_workspace_exec_snapshot(
-                        &sandbox,
-                    ))
-                } else {
-                    None
-                };
-
                 if let Some((sid, tid)) = &checkpoint_owner {
-                    self.checkpoint_store.record_command_start(
+                    self.recorder.checkpoint_store.record_command_start(
                         sid,
                         tid,
                         task.task_id.as_str(),
@@ -8183,11 +8120,7 @@ impl Runner for HookInterceptingToolRunner {
                     );
                 }
 
-                if !ctx.invocation_id.is_empty() {
-                    self.invocation_tasks
-                        .insert(ctx.invocation_id.clone(), task.task_id.clone());
-                }
-                self.in_flight.insert(
+                lock(&self.in_flight).insert(
                     task.task_id.clone(),
                     PendingToolHookContext {
                         session_id: req.session_id.clone(),
@@ -8196,16 +8129,8 @@ impl Runner for HookInterceptingToolRunner {
                         effective_input: req.input.clone(),
                         pre_injected_messages,
                         checkpoint_owner,
-                        staged_checkpoints,
-                        exec_snapshot,
                     },
                 );
-            } else if task.protocol_id == AGENT_TOOL_EXECUTE_PROTOCOL
-                && self.in_flight.contains_key(&task.task_id)
-                && !ctx.invocation_id.is_empty()
-            {
-                self.invocation_tasks
-                    .insert(ctx.invocation_id.clone(), task.task_id.clone());
             }
 
             let mut forwarded_entry = entry.clone();
@@ -8226,7 +8151,7 @@ impl Runner for HookInterceptingToolRunner {
                 resource_plan: batch.resource_plan.clone(),
                 task_leases: batch.task_leases.clone(),
             };
-            let completion = self.inner.run_batch(ctx, forwarded_batch)?;
+            let completion = lock(&self.inner).run_batch(ctx, forwarded_batch)?;
             for (orig_idx, mut entry_completion) in
                 forwarded_indices.into_iter().zip(completion.results)
             {
@@ -8235,7 +8160,7 @@ impl Runner for HookInterceptingToolRunner {
                     .as_ref()
                     .is_some_and(|res| res.status == RunnerStatus::Waiting);
                 if !is_waiting
-                    && let Some(hook_ctx) = self.clear_tracking(&entry_completion.task_id)
+                    && let Some(hook_ctx) = lock(&self.in_flight).remove(&entry_completion.task_id)
                 {
                     let mut all_hook_messages = hook_ctx.pre_injected_messages;
                     if hook_ctx.tool_name == "run_tool_program" {
@@ -8254,7 +8179,7 @@ impl Runner for HookInterceptingToolRunner {
                             serde_json::from_value::<AgentToolExecuteResult>(output_val.clone())
                     {
                         if let Some((sid, tid)) = &hook_ctx.checkpoint_owner {
-                            self.checkpoint_store.record_command_end(
+                            self.recorder.checkpoint_store.record_command_end(
                                 sid,
                                 tid,
                                 entry_completion.task_id.as_str(),
@@ -8294,20 +8219,6 @@ impl Runner for HookInterceptingToolRunner {
                                 }
                             }
                         } else {
-                            if let Some((sid, tid)) = &hook_ctx.checkpoint_owner
-                                && let Some(sandbox) = self.resolve_workspace_sandbox(Some(sid))
-                            {
-                                for staged in hook_ctx.staged_checkpoints {
-                                    let _ = self
-                                        .checkpoint_store
-                                        .record_staged_snapshot(&sandbox, sid, tid, staged);
-                                }
-                                if let Some(ref pre_exec) = hook_ctx.exec_snapshot {
-                                    let _ = self
-                                        .checkpoint_store
-                                        .commit_terminal_exec_delta(&sandbox, sid, tid, pre_exec);
-                                }
-                            }
                             if matches!(
                                 hook_ctx.tool_name.as_str(),
                                 "workspace.write_file"
@@ -8388,38 +8299,6 @@ impl Runner for HookInterceptingToolRunner {
             }
         }
         Ok(CompletionBatch::from_results(&batch, merged))
-    }
-
-    fn cancel(&mut self, invocation_id: &str) -> RuntimeResult<()> {
-        if let Some(task_id) = self.invocation_tasks.get(invocation_id).cloned() {
-            self.clear_tracking(&task_id);
-        } else {
-            let direct = RuntimeTaskId::from(invocation_id);
-            if self.in_flight.contains_key(&direct) {
-                self.clear_tracking(&direct);
-            }
-        }
-        self.inner.cancel(invocation_id)
-    }
-
-    fn dispose(&mut self) -> RuntimeResult<()> {
-        self.in_flight.clear();
-        self.invocation_tasks.clear();
-        self.inner.dispose()
-    }
-
-    fn isolation(&self) -> RunnerIsolation {
-        self.inner.isolation()
-    }
-
-    fn management_handle(&self) -> Option<Arc<dyn RunnerManagementHandle>> {
-        self.inner.management_handle()
-    }
-
-    fn recover_after_hard_termination(&mut self) -> RuntimeResult<()> {
-        self.in_flight.clear();
-        self.invocation_tasks.clear();
-        self.inner.recover_after_hard_termination()
     }
 }
 
@@ -8524,6 +8403,7 @@ mod wave1_tests {
             "turn-cancel",
             "cancelled",
             "Tool execution was cancelled before completion.",
+            None,
             None,
         );
 
@@ -8636,7 +8516,7 @@ mod wave1_tests {
     }
 
     fn cancel_turn(engine: &LiliaAgentEngine, session: &str) {
-        engine.finalize_cancelled_turn(Some(session), TURN, None);
+        engine.finalize_cancelled_turn(Some(session), TURN, None, None);
     }
 
     #[test]
@@ -8820,12 +8700,8 @@ mod wave1_tests {
 
         let hook_bridge = HarnessPtcHookBridge {
             extensions: engine.extensions.clone(),
-            workspace_root: engine.workspace_root().map(Path::to_path_buf),
-            workspace_resolver: None,
-            active_turn_ids: Arc::clone(&engine.active_turn_ids),
+            recorder: Arc::clone(&engine.extensions.recorder),
             hook_messages: ScopedHookMessageBuffer::default(),
-            checkpoint_store: Arc::clone(&engine.checkpoint_store),
-            subagent_turns: Mutex::default(),
             running_calls: Mutex::default(),
             plan_modes: Arc::clone(&engine.plan_modes),
             permission_modes: Arc::clone(&engine.permission_modes),

@@ -14,13 +14,16 @@ use nana_ui_platform::WindowId;
 
 use crate::actions::action_id_for_mode;
 use crate::app::LiliaDesktopApp;
-use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, SubagentApprovalChoice};
+use crate::messages::{
+    ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg, SubagentApprovalChoice,
+};
 use crate::store::{
-    ConversationAttention, ConversationStoreStoreFields, SessionStoreStoreFields,
-    SettingsStoreStoreFields, ShellStoreStoreFields, SubagentApprovalRow, WorkbenchStore,
-    WorkbenchStoreStoreFields, conversation_attention, effective_mode,
+    ConversationAttention, ConversationStoreStoreFields, McpElicitationRow,
+    SessionStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentApprovalRow,
+    WorkbenchStore, WorkbenchStoreStoreFields, conversation_attention, effective_mode,
     has_blocking_interaction_untracked,
 };
+use crate::target_ids::CENTER_MCP_ELICITATION_ACCEPT_PREFIX;
 
 struct Bench {
     _home: tempfile::TempDir,
@@ -83,6 +86,17 @@ impl Bench {
             .rename_conversation(&ConversationId::new(&id).expect("id"), title)
             .expect("rename");
         id
+    }
+
+    /// Whether the open conversation shows the form with this key.
+    fn is_asked_for(&self, form: &str) -> bool {
+        let target = format!("{CENTER_MCP_ELICITATION_ACCEPT_PREFIX}{form}");
+        self.app
+            .window_session(WindowId::PRIMARY)
+            .expect("session")
+            .targets
+            .mounted_node_id(self.document.context().world(), &target)
+            .is_some()
     }
 
     fn switch_mode(&mut self, mode: LiliaMode) {
@@ -203,6 +217,37 @@ fn deciding_a_subagent_approval_releases_the_waiting_subagent() {
         },
     ]));
     assert!(!has_blocking_interaction_untracked(bench.store()));
+}
+
+#[test]
+fn a_form_of_an_mcp_server_is_shown_in_the_conversation_that_called_it_only() {
+    let mut bench = Bench::open(1807);
+    let first = bench.new_conversation("first");
+    let second = bench.new_conversation("second");
+    let quiet = bench.new_conversation("quiet");
+    let form = |conversation: &String| McpElicitationRow {
+        directory: None,
+        key: conversation.clone(),
+        server_name: "demo".into(),
+        request_id_json: "1".into(),
+        message: "?".into(),
+        schema_preview: String::new(),
+        fields: Vec::new(),
+        conversations: vec![conversation.clone()],
+        received_at_ms: 0,
+    };
+    let forms = vec![form(&first), form(&second)];
+    bench.send(SettingsMsg::McpElicitationsSynced(forms));
+    assert!(!has_blocking_interaction_untracked(bench.store()));
+
+    for (shown, other) in [(&first, &second), (&second, &first)] {
+        bench.send(ShellMsg::SelectConversation(shown.clone()));
+        assert!(has_blocking_interaction_untracked(bench.store()));
+        assert!(bench.is_asked_for(shown), "{shown} of {first}, {second}");
+        assert!(!bench.is_asked_for(other));
+    }
+    bench.send(ShellMsg::SelectConversation(quiet));
+    assert!(!bench.is_asked_for(&first) && !bench.is_asked_for(&second));
 }
 
 fn wait_for_request(queue: &SubagentApprovalQueue) -> u64 {

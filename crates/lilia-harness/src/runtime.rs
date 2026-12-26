@@ -75,12 +75,13 @@ use crate::automation_service::{
     now_unix_ms as automation_now_unix_ms,
 };
 use crate::checkpoint::{
-    CheckpointRestorePreview, CheckpointRestoreResult, WorkspaceCheckpointSummary,
+    CheckpointRestorePreview, CheckpointRestoreResult, RestoreChoice, WorkspaceCheckpointSummary,
 };
 use crate::compact::{ContextCompactionOptions, ContextCompactionReport};
 use crate::conversation_bridge::{
     ConversationAccessState, LiliaConversationBridge, PreparedConversationTurn,
 };
+use crate::conversation_stops::StopMark;
 use crate::conversation_workspace::{
     PreparedWorkspace, WorkspaceRef, has_worktree, load_workspace, open_worktree, prepare_workspace,
 };
@@ -176,6 +177,9 @@ pub enum HarnessError {
     /// Why files are not restored, in words for the user.
     #[error("{0}")]
     Restore(String),
+    /// This file was to be restored anyway and has changed since the preview.
+    #[error("`{0}` 在预览之后又有改动，没有还原任何文件")]
+    RestoreOutdated(String),
     /// Someone else was faster, or the question is gone.
     #[error("这个请求已经处理过了")]
     AlreadyAnswered,
@@ -1104,12 +1108,12 @@ impl LiliaHarnessRuntime {
             .collect()
     }
 
-    /// The conversations that may wait for a form of a server in `directory`.
+    /// The conversations whose calls may have caused `form`, or else all that use its servers.
     pub fn mcp_elicitation_conversations(
         &self,
-        directory: Option<&Path>,
+        form: &McpElicitationRequest,
     ) -> Vec<lilia_contracts::ConversationId> {
-        self.engine.mcp().conversations_in(directory)
+        self.engine.mcp().conversations_of(form)
     }
 
     /// Answers a form of the server `server_name` in `directory`.
@@ -1355,6 +1359,7 @@ impl LiliaHarnessRuntime {
             shared_mode: Arc::clone(&self.shared_mode),
             automation_service: Arc::clone(&self.automation_service),
             home: self.paths.home().to_path_buf(),
+            since: self.engine.conversation_stops().mark(),
         }
     }
 
@@ -1437,7 +1442,7 @@ impl LiliaHarnessRuntime {
 
     pub fn run_prepared_turn(
         &self,
-        prepared: &PreparedConversationTurn,
+        prepared: PreparedConversationTurn,
     ) -> Result<AgentRunResult, HarnessError> {
         self.prepare_conversation_workspace(&prepared.conversation_id, &prepared.prompt)?;
         self.conversation_bridge().run_prepared_turn(prepared)
@@ -2253,7 +2258,11 @@ impl LiliaHarnessRuntime {
         path: &str,
     ) -> Result<GitStatusSnapshot, HarnessError> {
         let sandbox = self.workspace_sandbox(workspace)?;
-        lilia_plugin_coding::git_discard_file(&sandbox, path)
+        self.engine
+            .checkpoint_store()
+            .watch_user(&sandbox, &[path], || {
+                lilia_plugin_coding::git_discard_file(&sandbox, path)
+            })
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -2286,7 +2295,11 @@ impl LiliaHarnessRuntime {
         hunk: &lilia_plugin_coding::ShownHunk,
     ) -> Result<GitStatusSnapshot, HarnessError> {
         let sandbox = self.workspace_sandbox(workspace)?;
-        lilia_plugin_coding::git_revert_hunk(&sandbox, path, hunk)
+        self.engine
+            .checkpoint_store()
+            .watch_user(&sandbox, &[path], || {
+                lilia_plugin_coding::git_revert_hunk(&sandbox, path, hunk)
+            })
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -2419,7 +2432,11 @@ impl LiliaHarnessRuntime {
         side: GitConflictSide,
     ) -> Result<GitDetailedStatusSnapshot, HarnessError> {
         let sandbox = self.workspace_sandbox(workspace)?;
-        lilia_plugin_coding::git_resolve_conflict(&sandbox, path, side)
+        self.engine
+            .checkpoint_store()
+            .watch_user(&sandbox, &[path], || {
+                lilia_plugin_coding::git_resolve_conflict(&sandbox, path, side)
+            })
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -2573,8 +2590,9 @@ impl LiliaHarnessRuntime {
         rel_path: &str,
     ) -> Result<PathBuf, HarnessError> {
         let sandbox = self.workspace_sandbox(workspace)?;
-        sandbox
-            .create_dir(rel_path)
+        self.engine
+            .checkpoint_store()
+            .watch_user(&sandbox, &[rel_path], || sandbox.create_dir(rel_path))
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -2585,8 +2603,11 @@ impl LiliaHarnessRuntime {
         to_rel: &str,
     ) -> Result<PathBuf, HarnessError> {
         let sandbox = self.workspace_sandbox(workspace)?;
-        sandbox
-            .rename_path(from_rel, to_rel)
+        self.engine
+            .checkpoint_store()
+            .watch_user(&sandbox, &[from_rel, to_rel], || {
+                sandbox.rename_path(from_rel, to_rel)
+            })
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -2597,8 +2618,11 @@ impl LiliaHarnessRuntime {
         recursive: bool,
     ) -> Result<(), HarnessError> {
         let sandbox = self.workspace_sandbox(workspace)?;
-        sandbox
-            .delete_dir(rel_path, recursive)
+        self.engine
+            .checkpoint_store()
+            .watch_user(&sandbox, &[rel_path], || {
+                sandbox.delete_dir(rel_path, recursive)
+            })
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -2649,6 +2673,16 @@ impl LiliaHarnessRuntime {
                 turn_id,
                 rewind_conversation,
             )
+    }
+
+    pub fn restore_conversation_checkpoint_anyway(
+        &self,
+        conversation_id: &ConversationId,
+        turn_id: &str,
+        choice: &RestoreChoice,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        self.conversation_bridge()
+            .restore_conversation_checkpoint_anyway(conversation_id, turn_id, choice)
     }
 
     /// Files with edits the user has not saved, by path with links resolved. The agent cannot write
@@ -3502,7 +3536,9 @@ pub fn upgrade_home(writer: &HomeWriter) -> Result<(), HarnessError> {
 }
 
 /// Cloneable, `Send + Sync` turn executor that background UI worker threads can use
-/// to stream and execute turns without holding a borrow on [`LiliaHarnessRuntime`].
+/// to stream and execute turns without holding a borrow on [`LiliaHarnessRuntime`]. When the user
+/// stops a conversation, that also ends what this has yet to run there, so make a new one each time
+/// the user wants something.
 #[derive(Clone)]
 pub struct LiliaTurnExecutor {
     product_store: Arc<SqliteProductStore>,
@@ -3510,6 +3546,7 @@ pub struct LiliaTurnExecutor {
     shared_mode: Arc<Mutex<SharedHarnessMode>>,
     automation_service: Arc<AutomationService>,
     home: PathBuf,
+    since: StopMark,
 }
 
 impl LiliaTurnExecutor {
@@ -3542,6 +3579,7 @@ impl LiliaTurnExecutor {
             profile_id,
             permission_mode,
         )
+        .since(self.since)
     }
 
     pub fn global_lilia_permission_mode(&self) -> LiliaPermissionMode {
@@ -3644,9 +3682,22 @@ impl LiliaTurnExecutor {
             .run_conversation_prompt_with_editor(conversation_id, prompt, parts, editor)
     }
 
+    /// Leaves a message in the conversation that was stopped before it got there, as if it had
+    /// not been answered.
+    pub fn record_stopped_prompt(
+        &self,
+        conversation_id: &ConversationId,
+        prompt: &str,
+        parts: Vec<AgentContentPart>,
+        editor: Option<EditorContext>,
+    ) -> Result<(), HarnessError> {
+        self.conversation_bridge()
+            .record_stopped_prompt(conversation_id, prompt, parts, editor)
+    }
+
     pub fn run_prepared_turn(
         &self,
-        prepared: &PreparedConversationTurn,
+        prepared: PreparedConversationTurn,
     ) -> Result<AgentRunResult, HarnessError> {
         self.prepare_conversation_workspace(&prepared.conversation_id, &prepared.prompt)?;
         self.conversation_bridge().run_prepared_turn(prepared)
@@ -3962,7 +4013,7 @@ impl LiliaTurnExecutor {
     }
 
     /// Fails when the conversation changed since `dropped` was read.
-    pub fn check_dropped_answers(
+    fn check_dropped_answers(
         &self,
         conversation: &ConversationId,
         dropped: &DroppedAnswers,
@@ -3984,6 +4035,35 @@ impl LiliaTurnExecutor {
         self.check_dropped_answers(conversation, dropped)?;
         let bridge = self.conversation_bridge();
         Ok(dropped_answers::restore(&bridge, conversation, dropped))
+    }
+
+    /// Like [`Self::prepare_regenerate_session`], but only while nothing else than `dropped` is lost.
+    pub fn prepare_regenerate_dropping(
+        &self,
+        conversation_id: &ConversationId,
+        user_turn_index: usize,
+        dropped: &DroppedAnswers,
+    ) -> Result<PreparedConversationTurn, HarnessError> {
+        let bridge = self.conversation_bridge();
+        bridge.prepare_regenerate_if(conversation_id, Some(user_turn_index), || {
+            self.check_dropped_answers(conversation_id, dropped)
+        })
+    }
+
+    /// Like [`Self::prepare_edit_session_with_parts`], but only while nothing else than `dropped` is
+    /// lost.
+    pub fn prepare_edit_dropping(
+        &self,
+        conversation_id: &ConversationId,
+        user_turn_index: usize,
+        new_prompt: &str,
+        parts: Vec<AgentContentPart>,
+        dropped: &DroppedAnswers,
+    ) -> Result<PreparedConversationTurn, HarnessError> {
+        let bridge = self.conversation_bridge();
+        bridge.prepare_edit_if(conversation_id, user_turn_index, new_prompt, parts, || {
+            self.check_dropped_answers(conversation_id, dropped)
+        })
     }
 
     pub fn prepare_regenerate_session(
@@ -4240,14 +4320,25 @@ impl LiliaTurnExecutor {
             )
     }
 
+    pub fn restore_conversation_checkpoint_anyway(
+        &self,
+        conversation_id: &ConversationId,
+        turn_id: &str,
+        choice: &RestoreChoice,
+    ) -> Result<CheckpointRestoreResult, HarnessError> {
+        self.conversation_bridge()
+            .restore_conversation_checkpoint_anyway(conversation_id, turn_id, choice)
+    }
+
     pub fn workspace_create_dir(
         &self,
         project_id: &ProjectId,
         rel_path: &str,
     ) -> Result<PathBuf, HarnessError> {
         let sandbox = project_workspace_sandbox_for_store(self.product_store.as_ref(), project_id)?;
-        sandbox
-            .create_dir(rel_path)
+        self.engine
+            .checkpoint_store()
+            .watch_user(&sandbox, &[rel_path], || sandbox.create_dir(rel_path))
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -4258,8 +4349,11 @@ impl LiliaTurnExecutor {
         to_rel: &str,
     ) -> Result<PathBuf, HarnessError> {
         let sandbox = project_workspace_sandbox_for_store(self.product_store.as_ref(), project_id)?;
-        sandbox
-            .rename_path(from_rel, to_rel)
+        self.engine
+            .checkpoint_store()
+            .watch_user(&sandbox, &[from_rel, to_rel], || {
+                sandbox.rename_path(from_rel, to_rel)
+            })
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
@@ -4270,8 +4364,11 @@ impl LiliaTurnExecutor {
         recursive: bool,
     ) -> Result<(), HarnessError> {
         let sandbox = project_workspace_sandbox_for_store(self.product_store.as_ref(), project_id)?;
-        sandbox
-            .delete_dir(rel_path, recursive)
+        self.engine
+            .checkpoint_store()
+            .watch_user(&sandbox, &[rel_path], || {
+                sandbox.delete_dir(rel_path, recursive)
+            })
             .map_err(|err| HarnessError::Agent(err.to_string()))
     }
 
