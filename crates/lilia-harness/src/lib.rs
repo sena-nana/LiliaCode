@@ -44,6 +44,7 @@ pub mod remote_bridge;
 mod remote_interaction;
 mod run_state;
 pub mod runtime;
+mod sent_message;
 mod session_digest;
 pub mod session_store;
 pub mod subagent;
@@ -95,6 +96,7 @@ pub use context_cache::{ContextSegment, ContextSegmentTier, LiliaContextPrefixOr
 pub use conversation_bridge::{
     ConversationAccessState, ConversationReadOnlyReason, DEFAULT_CONVERSATION_TITLE,
     LiliaConversationBridge, PreparedConversationTurn, is_default_conversation_title,
+    new_turn_id,
 };
 pub use conversation_changes::{
     ChangeKind, ChangeScope, ConversationChange, ConversationChanges, LineAnchor,

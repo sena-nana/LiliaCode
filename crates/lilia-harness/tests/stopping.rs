@@ -11,6 +11,7 @@ use lilia_contracts::{ConversationId, ConversationWorkspace, ProductWorkflowRunS
 use lilia_harness::{
     AgentContentPart, AgentRunStatus, HookEvent, HookRule, HookScope, LiliaHarnessOptions,
     LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, RemoteCommandHandler, SaveAutomationInput,
+    new_turn_id,
 };
 use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
 use serde_json::json;
@@ -307,7 +308,7 @@ fn a_message_stopped_before_it_was_sent_is_recorded_unless_a_hook_refuses_it() {
             text: "attached".into(),
         };
         let executor = fixture.runtime.turn_executor();
-        executor.record_stopped_prompt(conversation, prompt, vec![part], None)
+        executor.record_stopped_prompt(conversation, prompt, vec![part], None, new_turn_id())
     };
     record("nobody stopped this").unwrap();
     assert_eq!(fixture.messages(), []);

@@ -176,6 +176,9 @@ pub struct RemoteCapabilities {
     pub supports_process_session: bool,
     #[serde(default = "default_true")]
     pub supports_sse_events: bool,
+    /// Messages keep the id that the phone gives them, so it can tell which ones arrived.
+    #[serde(default)]
+    pub supports_message_ids: bool,
 }
 
 fn default_true() -> bool {
@@ -195,6 +198,7 @@ impl Default for RemoteCapabilities {
             supports_session_fork: false,
             supports_process_session: false,
             supports_sse_events: true,
+            supports_message_ids: true,
         }
     }
 }

@@ -5,10 +5,10 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URLEncoder
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -149,7 +149,7 @@ class RemoteHttpClient(
             if (input.runtimeCommand == null) {
                 submitAgentMessage(pc, input)
             } else {
-                dispatch(pc, input.toRequestJson())
+                unlessTaken(pc, input) { dispatch(pc, input.toRequestJson()) }
             }
             Unit
         }
@@ -300,37 +300,63 @@ class RemoteHttpClient(
         val session = opened.getJSONObject("session")
         val sessionId = session.getString("session_id")
         val expectedVersion = session.getJSONObject("cell").getLong("generation")
-        val turnId = "android-turn-${UUID.randomUUID()}"
         val metadata = JSONObject(opened.optJSONObject("context")?.toString() ?: "{}")
             .putIfPresent("composer", input.composer)
             .putIfPresent("attachments", input.attachments)
             .putIfPresent("conversationReferences", input.conversationReferences)
             .putIfPresent("workflow", input.workflow)
             .putIfPresent("runtimeOptions", input.runtimeOptions)
-        val response = agentWire(
-            pc,
-            "submit_turn",
-            JSONObject()
-                .put("session_id", sessionId)
-                .put("expected_version", expectedVersion)
-                .put("turn_id", turnId)
-                .put(
-                    "messages",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("role", "user")
-                            .put("content", input.content)
-                            .put("metadata", metadata)
-                            .put("parts", JSONArray()),
-                    ),
-                )
-                .put("idempotency_key", "android:${input.taskId}:$turnId"),
-        )
-        val accepted = agentWireValue(response, "accepted")
-        check(accepted.getString("session_id") == sessionId) {
-            "Agent Wire accepted a different session"
+        val turnId = input.turnId ?: newRemoteTurnId()
+        val params = JSONObject()
+            .put("session_id", sessionId)
+            .put("expected_version", expectedVersion)
+            .put("turn_id", turnId)
+            .put(
+                "messages",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("content", input.content)
+                        .put("metadata", metadata)
+                        .put("parts", JSONArray()),
+                ),
+            )
+            .put("idempotency_key", "android:${input.taskId}:$turnId")
+        unlessTaken(pc, input) {
+            val accepted = agentWireValue(agentWire(pc, "submit_turn", params), "accepted")
+            check(accepted.getString("session_id") == sessionId) {
+                "Agent Wire accepted a different session"
+            }
         }
     }
+
+    /**
+     * The PC replies when the turn is over, so a long turn or a lost connection leaves open whether
+     * it took the message. The timeline tells.
+     */
+    private fun unlessTaken(pc: SavedPc, input: RemoteSendMessageInput, send: () -> Unit) {
+        try {
+            send()
+        } catch (err: IOException) {
+            val turnId = input.turnId ?: throw err
+            val timeline = runCatching { latestTimeline(pc, input.taskId) }.getOrDefault(emptyList())
+            if (timeline.none { it.isMessageOf(turnId) }) {
+                throw RemoteBridgeException(UNCONFIRMED_SEND_CODE, UNCONFIRMED_SEND_MESSAGE, retryable = true)
+            }
+        }
+    }
+
+    private fun latestTimeline(pc: SavedPc, taskId: String): List<RemoteTimelineItem> =
+        RemotePayloadParser.parseTimelinePagePayload(
+            dispatch(
+                pc,
+                JSONObject()
+                    .put("type", "timeline.snapshot")
+                    .put("taskId", taskId)
+                    .put("limit", REMOTE_TIMELINE_PAGE_SIZE)
+                    .put("direction", "latest"),
+            ),
+        ).events
 
     private fun ensureAgentWireNegotiated(pc: SavedPc) {
         synchronized(agentNegotiationLock) {
@@ -487,6 +513,7 @@ private fun RemoteSendMessageInput.toRequestJson(): JSONObject =
         .put("type", "chat.send")
         .put("taskId", taskId)
         .put("content", content)
+        .putOpt("turnId", turnId)
         .putIfPresent("composer", composer)
         .putIfPresent("attachments", attachments)
         .putIfPresent("conversationReferences", conversationReferences)

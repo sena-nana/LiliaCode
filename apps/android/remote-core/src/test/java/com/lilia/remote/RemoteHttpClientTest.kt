@@ -576,6 +576,83 @@ class RemoteHttpClientTest {
     }
 
     @Test
+    fun messageWhoseReplyIsLostIsTakenWhenTheTimelineShowsIt() = runBlocking {
+        val turnId = newRemoteTurnId()
+        val sent = RemoteSendMessageInput(taskId = "task-1", content = "Continue from Android", turnId = turnId)
+        for (shown in listOf(turnId, "another-turn")) {
+            val result = RemoteHttpClient(FakeDeviceStore())
+                .sendMessage(savedPc(startBridgeThatLosesReplies(shown)), sent)
+
+            assertEquals(shown == turnId, result.isSuccess)
+            assertEquals(shown != turnId, isUnconfirmedSend(result.exceptionOrNull()))
+        }
+    }
+
+    @Test
+    fun lostReplyToSomethingWithoutANameIsAnOrdinaryFailure() = runBlocking {
+        val inputs = listOf(
+            RemoteSendMessageInput(taskId = "task-1", content = "Continue from Android"),
+            RemoteSendMessageInput(
+                taskId = "task-1",
+                content = "",
+                runtimeCommand = RemoteRuntimeCommandAdapter.processKill(),
+            ),
+        )
+        for (input in inputs) {
+            val result = RemoteHttpClient(FakeDeviceStore())
+                .sendMessage(savedPc(startBridgeThatLosesReplies("another-turn")), input)
+
+            assertTrue(result.isFailure)
+            assertFalse(isUnconfirmedSend(result.exceptionOrNull()))
+        }
+    }
+
+    @Test
+    fun refusedMessageFailsWithTheWordsOfThePc() = runBlocking {
+        val refusal = "请先答复等待中的请求"
+        val server = startBridge { exchange ->
+            exchange.respond(
+                """{ "ok": false, "error": { "code": "invalidRequest", "message": "$refusal", "retryable": false } }""",
+                400,
+            )
+        }
+
+        val result = RemoteHttpClient(FakeDeviceStore()).sendMessage(
+            savedPc(server),
+            RemoteSendMessageInput(taskId = "task-1", content = "Continue from Android"),
+        )
+
+        assertEquals(refusal, result.exceptionOrNull()?.message)
+    }
+
+    private fun startBridgeThatLosesReplies(shownMessageId: String): HttpServer = startBridge { exchange ->
+        val request = JSONObject(exchange.requestBody.reader(Charsets.UTF_8).readText()).getJSONObject("request")
+        val method = request.optJSONObject("envelope")?.getJSONObject("request")?.getString("method")
+        val payload = when {
+            method == "submit_turn" || request.getString("type") == "chat.send" -> null
+            method == "negotiate" ->
+                """{ "envelope": { "response": { "Ok": { "type": "negotiated", "value": { "version": 1 } } } } }"""
+            request.getString("type") == "agent.session.open" ->
+                """{ "session": { "session_id": "session-1", "cell": { "generation": 1 } } }"""
+            else -> """
+                {
+                  "events": [{
+                    "id": "event-1",
+                    "kind": "message",
+                    "turnId": "turn-1",
+                    "payload": {
+                      "role": "user",
+                      "content": "Continue from Android",
+                      "messageId": "$shownMessageId"
+                    }
+                  }]
+                }
+            """.trimIndent()
+        }
+        if (payload == null) exchange.close() else exchange.respond("""{ "ok": true, "payload": $payload }""")
+    }
+
+    @Test
     fun sendMessageDispatchesRuntimeCommandWhenPresent() = runBlocking {
         val requestBody = AtomicReference<JSONObject>()
         val server = startBridge { exchange ->

@@ -171,6 +171,9 @@ pub enum HarnessError {
     Extensions(#[from] lilia_plugin_extensions::ExtensionsError),
     #[error(transparent)]
     Coding(#[from] lilia_plugin_coding::CodingError),
+    /// The message is in the conversation, but the next answers do not know it.
+    #[error("{0}")]
+    MessageRefused(Box<HarnessError>),
     /// The answers to replace are not the ones that the user saw.
     #[error("对话已有变化，请再试一次")]
     AnswersChanged,
@@ -183,6 +186,14 @@ pub enum HarnessError {
     /// Someone else was faster, or the question is gone.
     #[error("这个请求已经处理过了")]
     AlreadyAnswered,
+    /// A new message, while a turn of the conversation waits for the user.
+    #[error("请先答复等待中的请求")]
+    AnswerFirst,
+    /// A message that is sent again has another text than before.
+    #[error("这条消息已经以其他内容发送过")]
+    MessageIdInUse,
+    #[error("请先答复等待中的请求，再压缩上下文")]
+    AnswerBeforeCompacting,
     #[error("会话已经开始，不能再更改工作位置")]
     WorkspaceFixed,
     #[error("无法识别该对话的工作目录，暂时不能继续对话，请升级 LiliaCode 后再试")]
@@ -1427,17 +1438,18 @@ impl LiliaHarnessRuntime {
     }
 
     /// Like [`Self::run_conversation_prompt_with_parts`], and tells the agent what the user has open
-    /// in the editor.
+    /// in the editor. `turn_id` names the message, see [`crate::new_turn_id`].
     pub fn run_conversation_prompt_with_editor(
         &self,
         conversation_id: &ConversationId,
         prompt: &str,
         parts: Vec<AgentContentPart>,
         editor: Option<EditorContext>,
+        turn_id: String,
     ) -> Result<AgentRunResult, HarnessError> {
         self.prepare_conversation_workspace(conversation_id, prompt)?;
         self.conversation_bridge()
-            .run_conversation_prompt_with_editor(conversation_id, prompt, parts, editor)
+            .run_conversation_prompt_with_editor(conversation_id, prompt, parts, editor, turn_id)
     }
 
     pub fn run_prepared_turn(
@@ -3669,17 +3681,18 @@ impl LiliaTurnExecutor {
     }
 
     /// Like [`Self::run_conversation_prompt_with_parts`], and tells the agent what the user has open
-    /// in the editor.
+    /// in the editor. `turn_id` names the message, see [`crate::new_turn_id`].
     pub fn run_conversation_prompt_with_editor(
         &self,
         conversation_id: &ConversationId,
         prompt: &str,
         parts: Vec<AgentContentPart>,
         editor: Option<EditorContext>,
+        turn_id: String,
     ) -> Result<AgentRunResult, HarnessError> {
         self.prepare_conversation_workspace(conversation_id, prompt)?;
         self.conversation_bridge()
-            .run_conversation_prompt_with_editor(conversation_id, prompt, parts, editor)
+            .run_conversation_prompt_with_editor(conversation_id, prompt, parts, editor, turn_id)
     }
 
     /// Leaves a message in the conversation that was stopped before it got there, as if it had
@@ -3690,9 +3703,15 @@ impl LiliaTurnExecutor {
         prompt: &str,
         parts: Vec<AgentContentPart>,
         editor: Option<EditorContext>,
+        turn_id: String,
     ) -> Result<(), HarnessError> {
-        self.conversation_bridge()
-            .record_stopped_prompt(conversation_id, prompt, parts, editor)
+        self.conversation_bridge().record_stopped_prompt(
+            conversation_id,
+            prompt,
+            parts,
+            editor,
+            turn_id,
+        )
     }
 
     pub fn run_prepared_turn(

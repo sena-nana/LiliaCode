@@ -39,6 +39,7 @@ use crate::compact::{
     build_compaction_summary_message, build_deterministic_summary,
     build_model_compaction_prompt_bounded, estimate_messages_tokens,
     estimate_prompt_overhead_tokens, partition_session_for_compaction_with_budget,
+    summarized_messages,
 };
 use crate::conversation_stops::StopMark;
 use crate::conversation_turns::ConversationTurn;
@@ -58,6 +59,7 @@ use crate::plan_mode::{
 use crate::project_overview::spent_usd;
 use crate::prompt_engine::ResolvedPromptTarget;
 use crate::run_state::{ActiveRun, ConversationRunState};
+use crate::sent_message::{self, SentMessage};
 use crate::subagent::{
     SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
     SubagentWorktreeMergeResult,
@@ -88,8 +90,18 @@ pub struct PreparedConversationTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<EditorContext>,
     pub user_turn_index: usize,
+    /// The message, if it is the one that was sent before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent: Option<SentMessage>,
     #[serde(skip)]
     place: Option<RunPlace>,
+}
+
+impl PreparedConversationTurn {
+    /// Names the message, so that its sender finds it in the conversation.
+    pub fn name_message(&mut self, id: String) {
+        self.sent = Some(SentMessage::new(id));
+    }
 }
 
 /// The time in which one run of a conversation works.
@@ -1181,7 +1193,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 None,
                 self.turn_after(conversation_id, turn_id),
                 1,
-                false,
+                None,
             );
         }
         if let Some(prompt) = self.background_results_prompt(conversation_id, session_id) {
@@ -1195,7 +1207,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 None,
                 next,
                 0,
-                false,
+                None,
             );
         }
         for notice in notices {
@@ -1226,6 +1238,7 @@ impl<'a> LiliaConversationBridge<'a> {
             .subagent_manager()
             .mark_unattended(conversation_id.as_str());
         self.unless_stopped(conversation_id)?;
+        self.unless_waiting(conversation_id)?;
         if let Some(mode) = &step.permission_mode {
             let mode = LiliaPermissionMode::from_str_lossy(mode)
                 .ok_or_else(|| HarnessError::Agent(format!("unknown permission mode `{mode}`")))?;
@@ -1243,7 +1256,13 @@ impl<'a> LiliaConversationBridge<'a> {
         prompt: &str,
         parts: Vec<AgentContentPart>,
     ) -> Result<AgentRunResult, HarnessError> {
-        self.run_conversation_prompt_with_editor(conversation_id, prompt, parts, None)
+        self.run_conversation_prompt_with_editor(
+            conversation_id,
+            prompt,
+            parts,
+            None,
+            new_turn_id(),
+        )
     }
 
     pub fn run_conversation_prompt_with_editor(
@@ -1252,9 +1271,10 @@ impl<'a> LiliaConversationBridge<'a> {
         prompt: &str,
         parts: Vec<AgentContentPart>,
         editor: Option<EditorContext>,
+        turn_id: String,
     ) -> Result<AgentRunResult, HarnessError> {
         self.unless_stopped(conversation_id)?;
-        self.run_wanted_prompt(conversation_id, prompt, parts, editor)
+        self.run_wanted_prompt(conversation_id, prompt, parts, editor, turn_id)
     }
 
     /// A stop from now on leaves the prompt in the conversation, unless a hook refuses it.
@@ -1264,10 +1284,77 @@ impl<'a> LiliaConversationBridge<'a> {
         prompt: &str,
         parts: Vec<AgentContentPart>,
         editor: Option<EditorContext>,
+        turn_id: String,
     ) -> Result<AgentRunResult, HarnessError> {
-        let turn_id = new_turn_id();
         let _place = self.enter(conversation_id, &turn_id);
+        self.unless_waiting(conversation_id)?;
         self.run_prompt_as_turn(conversation_id, prompt, parts, editor, turn_id)
+    }
+
+    /// Runs a message that may be sent again because its sender got no reply, as the turn `turn_id`.
+    /// `None` if it already is in the conversation. An error means that it is not.
+    pub(crate) fn run_sent_prompt(
+        &self,
+        conversation_id: &ConversationId,
+        prompt: &str,
+        turn_id: String,
+    ) -> Result<Option<AgentRunStatus>, HarnessError> {
+        if self.is_taken(conversation_id, &turn_id, prompt)? {
+            return Ok(None);
+        }
+        let _place = self.enter(conversation_id, &turn_id);
+        if self.is_taken(conversation_id, &turn_id, prompt)? {
+            return Ok(None);
+        }
+        self.unless_waiting(conversation_id)?;
+        let run =
+            self.run_prompt_as_turn(conversation_id, prompt, Vec::new(), None, turn_id.clone());
+        match run {
+            Ok(run) => Ok(Some(run.status)),
+            Err(err) if !self.is_recorded(conversation_id, &turn_id) => Err(err),
+            Err(err) if err.is_cancelled() => Ok(Some(AgentRunStatus::Cancelled)),
+            Err(_) => Ok(Some(AgentRunStatus::Failed)),
+        }
+    }
+
+    fn is_recorded(&self, conversation_id: &ConversationId, id: &str) -> bool {
+        self.current_session(conversation_id)
+            .is_some_and(|session| sent_message::has_message(&session, id))
+    }
+
+    fn is_taken(
+        &self,
+        conversation_id: &ConversationId,
+        id: &str,
+        prompt: &str,
+    ) -> Result<bool, HarnessError> {
+        let Some(session) = self.current_session(conversation_id) else {
+            return Ok(false);
+        };
+        if sent_message::differs(&session, id, prompt) {
+            return Err(HarnessError::MessageIdInUse);
+        }
+        Ok(sent_message::has_message(&session, id))
+    }
+
+    fn current_session(&self, conversation_id: &ConversationId) -> Option<AgentSession> {
+        let session_id = self.bound_session(conversation_id)?;
+        self.engine.get_session(&session_id).ok()
+    }
+
+    /// The agent takes nothing but an answer then.
+    fn unless_waiting(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
+        if self.is_waiting(conversation_id) {
+            return Err(HarnessError::AnswerFirst);
+        }
+        Ok(())
+    }
+
+    fn is_waiting(&self, conversation_id: &ConversationId) -> bool {
+        let approvals = self.conversation_pending_approvals(conversation_id);
+        let questions = self.conversation_pending_interactions(conversation_id);
+        approvals.is_ok_and(|approvals| !approvals.is_empty())
+            || questions.is_ok_and(|questions| !questions.is_empty())
     }
 
     /// Leaves a message in the conversation that was stopped before it got there.
@@ -1277,12 +1364,13 @@ impl<'a> LiliaConversationBridge<'a> {
         prompt: &str,
         parts: Vec<AgentContentPart>,
         editor: Option<EditorContext>,
+        turn_id: String,
     ) -> Result<(), HarnessError> {
         let stopped = self.renewed().since(StopMark::BEFORE_ALL);
         if !stopped.is_stopped(conversation_id) {
             return Ok(());
         }
-        match stopped.run_wanted_prompt(conversation_id, prompt, parts, editor) {
+        match stopped.run_wanted_prompt(conversation_id, prompt, parts, editor, turn_id) {
             Err(err) if !err.is_cancelled() => Err(err),
             _ => Ok(()),
         }
@@ -1295,6 +1383,19 @@ impl<'a> LiliaConversationBridge<'a> {
         parts: Vec<AgentContentPart>,
         editor: Option<EditorContext>,
         turn_id: String,
+    ) -> Result<AgentRunResult, HarnessError> {
+        let sent = SentMessage::new(&turn_id);
+        self.run_message_as_turn(conversation_id, prompt, parts, editor, turn_id, sent)
+    }
+
+    fn run_message_as_turn(
+        &self,
+        conversation_id: &ConversationId,
+        prompt: &str,
+        parts: Vec<AgentContentPart>,
+        editor: Option<EditorContext>,
+        turn_id: String,
+        sent: SentMessage,
     ) -> Result<AgentRunResult, HarnessError> {
         self.require_mutable_conversation(conversation_id)?;
         if prompt.trim().is_empty() && parts.is_empty() {
@@ -1359,6 +1460,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 }
             }
         }
+        let sent = sent.or_rewritten(effective_prompt != prompt);
         if !effective_prompt.trim().is_empty() {
             let _ = self.auto_title_conversation_if_default(conversation_id, &effective_prompt);
         }
@@ -1370,6 +1472,7 @@ impl<'a> LiliaConversationBridge<'a> {
                     &effective_prompt,
                     &parts,
                     editor.as_ref(),
+                    &sent,
                 );
                 return Err(err);
             }
@@ -1399,7 +1502,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 editor,
                 turn_id,
                 0,
-                true,
+                Some(sent),
             )
         })
     }
@@ -1470,10 +1573,9 @@ impl<'a> LiliaConversationBridge<'a> {
         prompt: &str,
         parts: &[AgentContentPart],
         editor: Option<&EditorContext>,
+        sent: &SentMessage,
     ) {
-        let session = self
-            .bound_session(conversation_id)
-            .and_then(|session_id| self.engine.get_session(&session_id).ok());
+        let session = self.current_session(conversation_id);
         let Some(session) = session.filter(|session| !has_message_of(session, turn_id)) else {
             return;
         };
@@ -1484,6 +1586,8 @@ impl<'a> LiliaConversationBridge<'a> {
         if !parts.is_empty() {
             metadata.insert("attachment_parts".into(), serde_json::json!(parts));
         }
+        let mut metadata = (!metadata.is_empty()).then_some(serde_json::Value::Object(metadata));
+        sent.note_in(turn_id, &mut metadata);
         let event = AgentEventEnvelope {
             session_id: session.session_id.clone(),
             sequence: session.next_event_sequence.saturating_add(1),
@@ -1492,7 +1596,7 @@ impl<'a> LiliaConversationBridge<'a> {
             event: AgentEvent::UserMessage {
                 turn_id: turn_id.to_owned(),
                 content: prompt.to_owned(),
-                metadata: (!metadata.is_empty()).then_some(serde_json::Value::Object(metadata)),
+                metadata,
             },
         };
         let session_id = &session.session_id;
@@ -1536,7 +1640,7 @@ impl<'a> LiliaConversationBridge<'a> {
         next
     }
 
-    /// `is_of_user` tells whether the user wrote the prompt.
+    /// `sent` is the prompt if the user wrote it.
     #[allow(clippy::too_many_arguments)]
     fn run_turn_loop(
         &self,
@@ -1547,7 +1651,7 @@ impl<'a> LiliaConversationBridge<'a> {
         editor: Option<EditorContext>,
         mut turn_id: String,
         mut stop_continuations: usize,
-        mut is_of_user: bool,
+        mut sent: Option<SentMessage>,
     ) -> Result<AgentRunResult, HarnessError> {
         self.seed_conversation_cost(conversation_id);
         let incoming_text = match &editor {
@@ -1573,13 +1677,16 @@ impl<'a> LiliaConversationBridge<'a> {
             Some(&incoming_message),
         );
         if let Err(err) = compacted {
-            if err.is_cancelled() && is_of_user {
+            if err.is_cancelled()
+                && let Some(sent) = &sent
+            {
                 self.record_unanswered_prompt(
                     conversation_id,
                     &turn_id,
                     &effective_prompt,
                     &effective_parts,
                     editor.as_ref(),
+                    sent,
                 );
             }
             return Err(err);
@@ -1617,7 +1724,7 @@ impl<'a> LiliaConversationBridge<'a> {
             }
             prefix_injections.extend(editor.as_ref().map(EditorContext::injection));
             let mut meta_map = serde_json::Map::new();
-            if let Some(editor) = editor.as_ref().filter(|_| is_of_user)
+            if let Some(editor) = editor.as_ref().filter(|_| sent.is_some())
                 && let Ok(editor) = serde_json::to_value(editor)
             {
                 meta_map.insert(EDITOR_CONTEXT_META.into(), editor);
@@ -1649,8 +1756,11 @@ impl<'a> LiliaConversationBridge<'a> {
                     &mut active_session_id,
                     &mut turn_id,
                     |sid, tid| {
-                        let mut request =
-                            AgentRunRequest::new(profile_id.clone(), vec![user_message.clone()]);
+                        let mut message = user_message.clone();
+                        if let Some(sent) = &sent {
+                            sent.note_in(tid, &mut message.metadata);
+                        }
+                        let mut request = AgentRunRequest::new(profile_id.clone(), vec![message]);
                         request.session_id = Some(sid.to_owned());
                         request.turn_id = Some(tid.to_owned());
                         request.max_steps = self
@@ -1717,7 +1827,7 @@ impl<'a> LiliaConversationBridge<'a> {
                                 stop_continuations += 1;
                                 effective_prompt = stop_feedback_prompt(&feedback);
                                 effective_parts.clear();
-                                is_of_user = false;
+                                sent = None;
                                 session = self.ensure_conversation_session(conversation_id)?;
                                 let followup_msg = AgentMessage::user(&effective_prompt);
                                 let _ = self.maybe_auto_compact_before_turn(
@@ -1735,7 +1845,7 @@ impl<'a> LiliaConversationBridge<'a> {
                         {
                             effective_prompt = prompt;
                             effective_parts.clear();
-                            is_of_user = false;
+                            sent = None;
                             session = self.ensure_conversation_session(conversation_id)?;
                             let followup_msg = AgentMessage::user(&effective_prompt);
                             let _ = self.maybe_auto_compact_before_turn(
@@ -1757,13 +1867,14 @@ impl<'a> LiliaConversationBridge<'a> {
                 }
                 Err(err @ HarnessError::Cancelled { .. }) => {
                     // An attempt that failed before was taken back with its message.
-                    if is_of_user {
+                    if let Some(sent) = &sent {
                         self.record_unanswered_prompt(
                             conversation_id,
                             &turn_id,
                             &effective_prompt,
                             &effective_parts,
                             editor.as_ref(),
+                            sent,
                         );
                     }
                     let _ = self.fire_turn_end_hooks(
@@ -1826,7 +1937,7 @@ impl<'a> LiliaConversationBridge<'a> {
                                         "without repeating already-finished file edits or commands.",
                                     );
                                     effective_parts.clear();
-                                    is_of_user = false;
+                                    sent = None;
                                 }
                                 self.engine.push_conversation_status_note(
                                     conversation_id,
@@ -1836,13 +1947,14 @@ impl<'a> LiliaConversationBridge<'a> {
                                 continue;
                             }
                             Err(cancel_err @ HarnessError::Cancelled { .. }) => {
-                                if !committed_side_effects && is_of_user {
+                                if !committed_side_effects && let Some(sent) = &sent {
                                     self.record_unanswered_prompt(
                                         conversation_id,
                                         &turn_id,
                                         &effective_prompt,
                                         &effective_parts,
                                         editor.as_ref(),
+                                        sent,
                                     );
                                 }
                                 return Err(cancel_err);
@@ -1850,6 +1962,24 @@ impl<'a> LiliaConversationBridge<'a> {
                             Err(refusal) if is_cost_refusal(&refusal) => return Err(refusal),
                             _ => {}
                         }
+                    }
+                    let is_unknown =
+                        self.engine
+                            .get_session(&active_session_id)
+                            .is_ok_and(|failed| {
+                                has_message_of(&failed, &turn_id)
+                                    && failed.messages.len() <= session.messages.len()
+                            });
+                    let is_kept = err.is_provider_failure();
+                    if is_unknown && is_kept {
+                        // It stays in the conversation, so the next answer has to know it.
+                        let asked = vec![user_message];
+                        let _ = self.engine.append_session_history(
+                            &active_session_id,
+                            asked,
+                            Vec::new(),
+                            false,
+                        );
                     }
                     self.fire_notification_hook(
                         &active_session_id,
@@ -1860,7 +1990,11 @@ impl<'a> LiliaConversationBridge<'a> {
                         &turn_id,
                         &AgentRunStatus::Failed,
                     );
-                    return Err(err);
+                    return Err(if is_unknown && !is_kept && sent.is_some() {
+                        HarnessError::MessageRefused(Box::new(err))
+                    } else {
+                        err
+                    });
                 }
             }
         }
@@ -1964,35 +2098,50 @@ impl<'a> LiliaConversationBridge<'a> {
         if projected < plan.auto_compact_threshold {
             return Ok(None);
         }
-        self.engine
-            .push_conversation_status_note(conversation_id, "上下文接近上限，正在自动压缩...");
         let options = ContextCompactionOptions {
             keep_recent_turns: 2,
             max_summary_chars: plan.max_summary_chars(),
             use_model_summary: true,
         };
-        match self.compact_conversation_session_internal(
+        // Instructions and tools may fill the context. What the conversation can give is worth the
+        // price only if it is more than a summary may take.
+        let summary_size = plan
+            .summary_max_output_tokens()
+            .min(plan.effective_input_budget / 20);
+        let split = partition_session_for_compaction_with_budget(
+            session,
+            options.keep_recent_turns,
+            Some(plan.tail_token_budget),
+            true,
+        );
+        if split.is_none_or(|split| {
+            estimate_messages_tokens(&session.messages)
+                <= estimate_messages_tokens(&split.recent_messages).saturating_add(summary_size)
+        }) {
+            return Ok(None);
+        }
+        self.engine
+            .push_conversation_status_note(conversation_id, "上下文接近上限，正在自动压缩...");
+        let report = match self.compact_conversation_session_internal(
             conversation_id,
             options,
             Some(plan.tail_token_budget),
             Some(plan),
             true,
+            true,
         ) {
-            Ok(report)
-                if report.compacted
-                    && report.compacted_estimated_tokens < report.original_estimated_tokens =>
-            {
-                *session = self.ensure_conversation_session(conversation_id)?;
-                self.engine.push_conversation_status_note(
-                    conversation_id,
-                    "上下文已自动压缩，正在继续...",
-                );
-                Ok(Some(report))
-            }
-            Ok(_) => Ok(None),
-            Err(err @ HarnessError::Cancelled { .. }) => Err(err),
-            Err(_) => Ok(None),
-        }
+            Ok(report) => Some(report),
+            Err(err @ HarnessError::Cancelled { .. }) => return Err(err),
+            Err(_) => None,
+        };
+        // Another session may be bound now, or the old one hold the price of the summary.
+        *session = self.ensure_conversation_session(conversation_id)?;
+        let Some(report) = report.filter(|report| report.compacted) else {
+            return Ok(None);
+        };
+        self.engine
+            .push_conversation_status_note(conversation_id, "上下文已自动压缩，正在继续...");
+        Ok(Some(report))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2652,6 +2801,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 tail_budget,
                 Some(*plan),
                 true,
+                false,
             )?;
             if report.compacted {
                 return Ok(report);
@@ -2667,6 +2817,7 @@ impl<'a> LiliaConversationBridge<'a> {
             None,
             Some(*plan),
             true,
+            false,
         )
     }
 
@@ -2697,12 +2848,15 @@ impl<'a> LiliaConversationBridge<'a> {
         let place = prepared
             .place
             .unwrap_or_else(|| self.enter(conversation_id, &new_turn_id()));
-        self.run_prompt_as_turn(
+        let turn_id = place.turn.id();
+        let sent = prepared.sent.unwrap_or_else(|| SentMessage::new(&turn_id));
+        self.run_message_as_turn(
             conversation_id,
             &prepared.prompt,
             prepared.parts,
             prepared.editor,
-            place.turn.id(),
+            turn_id,
+            sent,
         )
     }
 
@@ -2884,13 +3038,15 @@ impl<'a> LiliaConversationBridge<'a> {
             ))
         })?;
         let session = self.engine.get_session(binding.agent_session.as_str())?;
-        let user_messages: Vec<(&String, Option<EditorContext>)> = session
+        let user_messages: Vec<_> = session
             .events
             .iter()
             .filter_map(|env| match &env.event {
                 AgentEvent::UserMessage {
-                    content, metadata, ..
-                } => Some((content, EditorContext::from_metadata(metadata.as_ref()))),
+                    turn_id,
+                    content,
+                    metadata,
+                } => Some((turn_id, content, metadata.as_ref())),
                 _ => None,
             })
             .collect();
@@ -2909,7 +3065,7 @@ impl<'a> LiliaConversationBridge<'a> {
             }
             None => user_messages.len() - 1,
         };
-        let (prompt, editor) = user_messages[target_idx].clone();
+        let (turn_id, prompt, metadata) = user_messages[target_idx];
         let original_parts = session
             .messages
             .iter()
@@ -2919,7 +3075,8 @@ impl<'a> LiliaConversationBridge<'a> {
             .unwrap_or_default();
         let mut prepared =
             self.rewind_before(place, conversation_id, target_idx, prompt, original_parts)?;
-        prepared.editor = editor;
+        prepared.editor = EditorContext::from_metadata(metadata);
+        prepared.sent = Some(SentMessage::of(turn_id, metadata));
         Ok(prepared)
     }
 
@@ -3079,6 +3236,7 @@ impl<'a> LiliaConversationBridge<'a> {
             parts,
             editor: None,
             user_turn_index,
+            sent: None,
             place: Some(place),
         })
     }
@@ -3334,15 +3492,22 @@ impl<'a> LiliaConversationBridge<'a> {
         let turns = self.engine.conversation_turns();
         let _turn = turns.enter(conversation_id, &new_turn_id());
         self.unless_stopped(conversation_id)?;
+        // The request belongs to the session that would be replaced.
+        if self.is_waiting(conversation_id) {
+            return Err(HarnessError::AnswerBeforeCompacting);
+        }
         self.compact_conversation_session_internal(
             conversation_id,
             options,
             None,
             None,
             force_intra_turn,
+            false,
         )
     }
 
+    /// With `must_shrink`, the conversation keeps its session if the new one were no smaller.
+    #[allow(clippy::too_many_arguments)]
     fn compact_conversation_session_internal(
         &self,
         conversation_id: &ConversationId,
@@ -3350,6 +3515,7 @@ impl<'a> LiliaConversationBridge<'a> {
         tail_token_budget: Option<u64>,
         budget_plan: Option<ContextBudgetPlan>,
         force_intra_turn: bool,
+        must_shrink: bool,
     ) -> Result<ContextCompactionReport, HarnessError> {
         let conversation = self.require_mutable_conversation(conversation_id)?;
         let bindings = self
@@ -3473,22 +3639,34 @@ impl<'a> LiliaConversationBridge<'a> {
             .engine
             .take_usage_of(&source.session_id, &summary_request);
         // The summary was paid for although the new session does not come about.
-        let give_up = |error| {
+        let record_usage = || {
             if let Some(usage) = summary_usage.clone() {
                 self.engine
                     .record_usage_between_turns(&source.session_id, usage);
             }
+        };
+        let give_up = |error| {
+            record_usage();
             error
         };
         let summary = summarized.map_err(give_up)?.unwrap_or_else(|| {
             build_deterministic_summary(&split.earlier_messages, options.max_summary_chars)
         });
 
+        let mut summarized: Vec<_> = summarized_messages(&source).map(str::to_owned).collect();
+        let kept: HashSet<_> = split.recent_events.iter().map(|env| env.sequence).collect();
+        let dropped = source
+            .events
+            .iter()
+            .filter(|env| !kept.contains(&env.sequence));
+        let messages = dropped.filter_map(sent_message::sent_message);
+        summarized.extend(messages.map(|(sent, _)| sent.into_id()));
         let summary_msg = build_compaction_summary_message(
             &source.session_id,
             split.summarized_turns,
             split.preserved_turns,
             original_message_count,
+            &summarized,
             &summary,
         );
         let mut compacted_messages = Vec::with_capacity(split.recent_messages.len() + 1);
@@ -3510,6 +3688,22 @@ impl<'a> LiliaConversationBridge<'a> {
         );
         let compacted_estimated_tokens = estimate_messages_tokens(&compacted_messages);
         let compacted_message_count = compacted_messages.len();
+        if must_shrink && compacted_estimated_tokens >= original_estimated_tokens {
+            record_usage();
+            return Ok(ContextCompactionReport {
+                conversation_id: conversation.id,
+                source_session_id: source.session_id.clone(),
+                compacted_session_id: source.session_id,
+                compacted: false,
+                summarized_turns: 0,
+                preserved_turns: split.summarized_turns + split.preserved_turns,
+                original_message_count,
+                compacted_message_count: original_message_count,
+                original_estimated_tokens,
+                compacted_estimated_tokens: original_estimated_tokens,
+                summary,
+            });
+        }
 
         let compacted_session = self
             .engine
@@ -4358,7 +4552,8 @@ fn is_terminal_run_status(status: &AgentRunStatus) -> bool {
     )
 }
 
-fn new_turn_id() -> String {
+/// A name for a message that is sent, and for the turn that it begins.
+pub fn new_turn_id() -> String {
     format!("turn-{}", Uuid::new_v4())
 }
 
@@ -4432,6 +4627,47 @@ pub(crate) fn parse_retry_after_duration(message: &str) -> Option<Duration> {
         }
     }
     None
+}
+
+impl HarnessError {
+    /// Whether the provider would have failed with any other message too. If that is not known, it
+    /// would not.
+    fn is_provider_failure(&self) -> bool {
+        let Self::Agent(text) = self else {
+            return false;
+        };
+        let text = text.to_ascii_lowercase();
+        let is_about_the_message = is_context_overflow_error(self)
+            || [
+                "moderation",
+                "flagged",
+                "content policy",
+                "extra usage is required",
+            ]
+            .iter()
+            .any(|reason| text.contains(reason));
+        if is_about_the_message {
+            return false;
+        }
+        let (code, message) = text.split_once(": ").unwrap_or((&text, ""));
+        let status = message
+            .split_once("http ")
+            .and_then(|(_, rest)| rest.get(..3)?.parse().ok());
+        match code {
+            "agent.adapter.authentication"
+            | "agent.adapter.rate_limited"
+            | "agent.adapter.retry_exhausted"
+            | "agent.adapter.timeout"
+            | "agent.adapter.transport" => true,
+            "agent.adapter.http_status" | "agent.adapter.http_error" => {
+                // Local servers answer a plain 500 to what they cannot take, and a firewall a 403
+                // with a page.
+                matches!(status, Some(401 | 403 | 408 | 429 | 502..=504 | 529))
+                    && !(status == Some(403) && message.contains("<html"))
+            }
+            _ => code.starts_with("agent.credential.") || is_cost_refusal(self),
+        }
+    }
 }
 
 pub(crate) fn is_context_overflow_error(err: &HarnessError) -> bool {

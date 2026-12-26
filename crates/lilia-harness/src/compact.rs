@@ -624,6 +624,7 @@ pub(crate) fn build_compaction_summary_message(
     summarized_turns: usize,
     preserved_turns: usize,
     original_message_count: usize,
+    message_ids: &[String],
     summary: &str,
 ) -> AgentMessage {
     AgentMessage {
@@ -638,10 +639,24 @@ pub(crate) fn build_compaction_summary_message(
                 "summarized_turns": summarized_turns,
                 "preserved_turns": preserved_turns,
                 "original_message_count": original_message_count,
+                "message_ids": message_ids,
             }
         })),
         parts: Vec::new(),
     }
+}
+
+/// The names of the messages that were summarized.
+pub(crate) fn summarized_messages(session: &AgentSession) -> impl Iterator<Item = &str> {
+    let summaries = session
+        .messages
+        .iter()
+        .filter(|message| message.name.as_deref() == Some(COMPACTION_MESSAGE_NAME))
+        .filter_map(|message| message.metadata.as_ref());
+    summaries
+        .filter_map(|metadata| metadata["context_compaction"]["message_ids"].as_array())
+        .flatten()
+        .filter_map(|id| id.as_str())
 }
 
 /// The sessions whose earlier turns were summarized in a log.

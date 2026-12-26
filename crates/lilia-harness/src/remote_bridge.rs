@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::HarnessError;
 use crate::ask_user::{AskUserAnswer, pending_interactions_from_events};
-use crate::conversation_bridge::{LiliaConversationBridge, is_criteria_only_note};
+use crate::conversation_bridge::{LiliaConversationBridge, is_criteria_only_note, new_turn_id};
 use crate::conversation_workspace::{has_worktree, prepare_workspace};
 use crate::engine::LiliaAgentEngine;
 use crate::mode::LiliaMode;
@@ -34,6 +34,7 @@ use crate::provider_config::load_provider_profiles;
 use crate::remote_interaction::{
     PhoneAnswer, interaction_request_id, pending_interaction_json, read_answer,
 };
+use crate::sent_message::SentMessage;
 use crate::timeline_projection::{approval_line, approval_lines};
 use crate::trajectory::without_choices_never_applied;
 use crate::waiting_approval::{ApprovalAnswer, PendingApproval};
@@ -870,9 +871,9 @@ impl HarnessRemoteCommandHandler {
         session_id: &str,
         prompt: &str,
         run_fn: F,
-    ) -> Result<crate::AgentRunResult, RemoteError>
+    ) -> Result<Option<AgentRunStatus>, RemoteError>
     where
-        F: FnOnce() -> Result<crate::AgentRunResult, crate::HarnessError>,
+        F: FnOnce() -> Result<Option<AgentRunStatus>, HarnessError>,
     {
         self.emit_event(
             "turn.started",
@@ -908,24 +909,38 @@ impl HarnessRemoteCommandHandler {
             stop.store(true, Ordering::Release);
             let _ = join.join();
         }
-        let result = result?;
-        self.emit_run_outcome_events(conversation_id, session_id, &result.status);
-        Ok(result)
+        if let Ok(Some(status)) = &result {
+            self.emit_run_outcome_events(conversation_id, session_id, status);
+        } else if let Ok(conversation) = self.product_store.get_conversation(conversation_id) {
+            // Nothing ran, so the conversation is still in the state before.
+            self.emit_event(
+                "task.updated",
+                Some(conversation_id.as_str()),
+                Some(session_id),
+                json!({
+                    "taskId": conversation_id.as_str(),
+                    "sessionId": session_id,
+                    "status": self.engine.run_states().reported_status(&conversation),
+                }),
+            );
+        }
+        result
     }
 
     fn handle_chat_send(&self, request: &Value) -> Result<Value, RemoteError> {
         let conversation_id = parse_conversation_id(request, "taskId")?;
         let content = required_non_empty_str(request, "content")?;
+        let turn_id = sent_turn_id(request, "turnId")?;
         let mode = self.current_mode()?;
         let bridge = self.conversation_bridge(&mode);
         let session = bridge
             .ensure_conversation_session(&conversation_id)
             .map_err(harness_to_remote_error)?;
-        let result = self.execute_conversation_turn(
+        let status = self.execute_conversation_turn(
             &conversation_id,
             &session.session_id,
             &content,
-            || bridge.run_wanted_prompt(&conversation_id, &content, Vec::new(), None),
+            || bridge.run_sent_prompt(&conversation_id, &content, turn_id),
         )?;
 
         Ok(json!({
@@ -933,7 +948,7 @@ impl HarnessRemoteCommandHandler {
             "accepted": true,
             "taskId": conversation_id.as_str(),
             "sessionId": session.session_id,
-            "status": run_status_str(&result.status),
+            "status": status.as_ref().map(run_status_str),
         }))
     }
 
@@ -945,11 +960,11 @@ impl HarnessRemoteCommandHandler {
             .prepare_regenerate_session(&conversation_id, None)
             .map_err(harness_to_remote_error)?;
         let session_id = prepared.session_id.clone();
-        let result = self.execute_conversation_turn(
+        let status = self.execute_conversation_turn(
             &conversation_id,
             &session_id,
             &prepared.prompt.clone(),
-            || bridge.run_prepared_turn(prepared),
+            || Ok(Some(bridge.run_prepared_turn(prepared)?.status)),
         )?;
 
         Ok(json!({
@@ -957,7 +972,7 @@ impl HarnessRemoteCommandHandler {
             "accepted": true,
             "taskId": conversation_id.as_str(),
             "sessionId": session_id,
-            "status": run_status_str(&result.status),
+            "status": status.as_ref().map(run_status_str),
         }))
     }
 
@@ -1024,6 +1039,7 @@ impl HarnessRemoteCommandHandler {
                         )
                     })?
                     .to_owned();
+                let turn_id = sent_turn_id(params, "turn_id")?;
                 let conversation_id = self
                     .product_store
                     .find_conversation_by_session(&session_id)
@@ -1034,7 +1050,7 @@ impl HarnessRemoteCommandHandler {
                 let mode = self.current_mode()?;
                 let bridge = self.conversation_bridge(&mode);
                 self.execute_conversation_turn(&conversation_id, &session_id, &content, || {
-                    bridge.run_wanted_prompt(&conversation_id, &content, Vec::new(), None)
+                    bridge.run_sent_prompt(&conversation_id, &content, turn_id)
                 })?;
                 Ok(json!({
                     "type": "agent.wire",
@@ -1807,7 +1823,9 @@ fn project_remote_timeline_events(
                 }),
             )),
             AgentEvent::UserMessage {
-                turn_id, content, ..
+                turn_id,
+                content,
+                metadata,
             } => Some((
                 "message",
                 "User",
@@ -1817,6 +1835,7 @@ fn project_remote_timeline_events(
                 json!({
                     "role": "user",
                     "content": content,
+                    "messageId": SentMessage::of(turn_id, metadata.as_ref()).into_id(),
                 }),
             )),
             AgentEvent::ToolCall {
@@ -1950,6 +1969,18 @@ fn project_remote_timeline_events(
     out
 }
 
+/// The phone names the turn, so that a message it sends again is known.
+fn sent_turn_id(request: &Value, field: &str) -> Result<String, RemoteError> {
+    let Some(id) = request.get(field).filter(|id| !id.is_null()) else {
+        return Ok(new_turn_id());
+    };
+    let is_id_char = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    id.as_str()
+        .filter(|id| (1..=128).contains(&id.len()) && id.chars().all(is_id_char))
+        .map(str::to_owned)
+        .ok_or_else(|| RemoteError::invalid_request(format!("`{field}` is not a turn id")))
+}
+
 fn run_status_str(status: &AgentRunStatus) -> &'static str {
     match status {
         AgentRunStatus::Completed => "completed",
@@ -2066,8 +2097,10 @@ fn answered_so_far(
 fn harness_to_remote_error(err: HarnessError) -> RemoteError {
     match err {
         HarnessError::AlreadyAnswered => RemoteError::not_found(err.to_string()),
+        HarnessError::AnswerFirst | HarnessError::MessageIdInUse => RemoteError::invalid_request(err.to_string()),
         HarnessError::Storage(product) => product_to_remote_error(product),
         HarnessError::Remote(remote) => remote,
+        HarnessError::MessageRefused(err) => harness_to_remote_error(*err),
         HarnessError::Agent(msg)
             if msg.contains("provider_unavailable") || msg.contains("unavailable") =>
         {

@@ -32,6 +32,7 @@ object RemotePayloadParser {
             supportsSessionFork = capabilities.optBoolean("supportsSessionFork", false),
             supportsProcessSession = capabilities.optBoolean("supportsProcessSession", false),
             supportsSseEvents = capabilities.optBoolean("supportsSseEvents", false),
+            supportsMessageIds = capabilities.optBoolean("supportsMessageIds", false),
         )
     }
 
@@ -166,6 +167,7 @@ object RemotePayloadParser {
                 status = event.optString("status").ifBlank { "info" },
                 role = timelineRole(event),
                 details = timelineDetails(event),
+                messageId = event.optJSONObject("payload")?.optString("messageId")?.takeIf { it.isNotBlank() },
                 branchSourceTurnId = timelineBranchSourceTurnId(event),
                 retryable = timelineRetryableError(event, rows),
             )

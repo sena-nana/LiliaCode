@@ -2,6 +2,7 @@ package com.lilia.remote
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 const val DEFAULT_PC_DISPLAY_NAME = "Lilia 电脑"
 
@@ -52,6 +53,8 @@ data class RemoteTimelineItem(
     val kind: String = "event",
     val role: String? = null,
     val details: List<RemoteTimelineDetail> = emptyList(),
+    /** The name that the sender gave to this message. */
+    val messageId: String? = null,
     val branchSourceTurnId: String? = null,
     val retryable: Boolean = false,
 )
@@ -88,7 +91,14 @@ data class RemoteSendMessageInput(
     val workflow: JSONObject? = null,
     val runtimeCommand: JSONObject? = null,
     val runtimeOptions: JSONObject? = null,
+    /**
+     * Names a message, so that the PC takes it once however often it is sent. Only for a PC that
+     * keeps the names, see [RemoteCapabilities.supportsMessageIds].
+     */
+    val turnId: String? = null,
 )
+
+fun newRemoteTurnId(): String = "android-turn-${UUID.randomUUID()}"
 
 data class PendingInteraction(
     val taskId: String,
@@ -136,6 +146,7 @@ data class RemoteCapabilities(
     val supportsSessionFork: Boolean = false,
     val supportsProcessSession: Boolean = false,
     val supportsSseEvents: Boolean = false,
+    val supportsMessageIds: Boolean = false,
 )
 
 data class RemoteProviderStatus(

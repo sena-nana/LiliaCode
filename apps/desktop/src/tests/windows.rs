@@ -8,6 +8,7 @@ use lilia_harness::{
     ConversationRunState, LiliaPermissionMode, PermissionDecisionKind, SaveAutomationInput,
     SubagentApprovalBroker,
 };
+use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
 use nana_ui::RuntimeProgramUpdate;
 use nana_ui::runtime::ActionId;
 use nana_ui::runtime::view::StorePath;
@@ -21,7 +22,6 @@ use serde_json::json;
 
 use super::desk::{open_app, repository};
 use super::found_messages::Running;
-use super::project_page::overview::refused;
 use super::support::{Reply, ScriptedAdapter, text, tool_call};
 use crate::actions::ACTION_TOGGLE_THEME;
 use crate::messages::{
@@ -359,7 +359,14 @@ fn turns_of_two_windows_run_side_by_side() {
 fn a_turn_that_fails_after_its_window_closed_gives_the_prompt_back() {
     let mut windows = TwoWindows::open();
     let gate = Gate::default();
-    gate.holds_back(&windows.adapter, refused);
+    gate.holds_back(&windows.adapter, || {
+        Err(ProtocolError {
+            code: "agent.adapter.http_status".into(),
+            class: ProtocolErrorClass::NonRetryable,
+            message: "http 400 bad request".into(),
+            retry_after_ms: None,
+        })
+    });
     windows.submit(windows.other, "别丢了这句话");
     let id = windows.other;
     windows.running.turn_until("the turn runs", |running| {
@@ -957,7 +964,7 @@ fn a_conversation_compacted_by_a_window_that_closed_is_loaded_again() {
     });
     let compacted = ConversationMsg::CompactSessionCompleted {
         conversation_id: windows.main_conversation.clone(),
-        result: Ok(serde_json::from_value(report).unwrap()),
+        result: Ok(Some(serde_json::from_value(report).unwrap())),
     };
     sender.dispatch(compacted.into());
     windows.running.turn_for(Duration::from_millis(300));

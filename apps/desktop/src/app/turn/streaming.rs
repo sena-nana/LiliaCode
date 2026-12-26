@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use nana_ui::runtime::view::Store;
 
 use super::*;
 use crate::app::workplace::prepare_directory;
 use crate::app::{PendingStreamDelta, STREAM_FLUSH_INTERVAL};
+use crate::messages::TurnError;
 use crate::store::{SelectionLoad, WorkbenchStore};
 
 impl LiliaDesktopApp {
@@ -249,7 +250,7 @@ impl LiliaDesktopApp {
                         ConversationMsg::TurnFinished {
                             conversation_id,
                             status_note: cancelled.then(|| String::from("已停止生成")),
-                            error: (!cancelled).then(|| err.to_string()),
+                            error: (!cancelled).then(|| (&err).into()),
                             cancelled,
                             completed_cleanly: false,
                         }
@@ -566,7 +567,7 @@ impl LiliaDesktopApp {
                 Err(err) => ConversationMsg::TurnFinished {
                     conversation_id,
                     status_note: None,
-                    error: Some(err.to_string()),
+                    error: Some((&err).into()),
                     cancelled: false,
                     completed_cleanly: false,
                 }
@@ -758,8 +759,9 @@ impl LiliaDesktopApp {
                 .harness_read()
                 .auto_title_conversation_if_default(&parsed_conversation, &title_seed);
         }
+        let turn_id = new_turn_id();
         let saved_for_recovery = clear_draft.then(|| SubmittedDraft {
-            user_turns: self.user_turns(&conversation_id),
+            turn_id: turn_id.clone(),
             was_to_be_recorded: false,
             prompt: raw_prompt.clone(),
             attachments: attachments.clone(),
@@ -848,6 +850,7 @@ impl LiliaDesktopApp {
                         &dropped,
                     )?;
                     prepared.editor = editor;
+                    prepared.name_message(turn_id);
                     Ok((prepared.session_id.clone(), prepared))
                 },
                 |exec, _tid, prepared| exec.run_prepared_turn(prepared),
@@ -873,7 +876,13 @@ impl LiliaDesktopApp {
                     );
                     let effective_prompt =
                         format_prompt_with_attachments(&expanded_raw, &attachments);
-                    exec.run_conversation_prompt_with_editor(tid, &effective_prompt, parts, editor)
+                    exec.run_conversation_prompt_with_editor(
+                        tid,
+                        &effective_prompt,
+                        parts,
+                        editor,
+                        turn_id,
+                    )
                 },
             )
         };
@@ -1167,8 +1176,10 @@ impl LiliaDesktopApp {
         let prompt = format_prompt_with_attachments(draft.prompt.trim(), &draft.attachments);
         let parts = attachments_to_content_parts(&draft.attachments);
         let editor = draft.editor.clone();
+        let turn_id = draft.turn_id.clone();
         std::thread::spawn(move || {
-            let recorded = executor.record_stopped_prompt(&conversation, &prompt, parts, editor);
+            let recorded =
+                executor.record_stopped_prompt(&conversation, &prompt, parts, editor, turn_id);
             if let Err(err) = recorded {
                 eprintln!("warning: a stopped message was not recorded: {err}");
             }
@@ -1179,13 +1190,13 @@ impl LiliaDesktopApp {
     /// Before the program ends: what was sent but is in no conversation yet is there again after
     /// the next start.
     pub(in crate::app) fn keep_unrecorded_messages(&mut self) {
-        for (id, (item, user_turns)) in std::mem::take(&mut self.composer.sent_from_queue) {
-            if !self.is_message_recorded(&id, &user_turns) {
+        for (id, (item, turn_id)) in std::mem::take(&mut self.composer.sent_from_queue) {
+            if !self.is_message_recorded(&id, &turn_id) {
                 self.keep_queued_prompt(&id, item, 0);
             }
         }
         for (id, draft) in std::mem::take(&mut self.composer.submitted_drafts) {
-            if self.is_message_recorded(&id, &draft.user_turns) {
+            if self.is_message_recorded(&id, &draft.turn_id) {
                 continue;
             }
             if self.persistence.has_conversation_draft(&id) {
@@ -1206,7 +1217,7 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         conversation_id: &str,
         status_note: Option<String>,
-        error: Option<String>,
+        error: Option<TurnError>,
         cancelled: bool,
         completed_cleanly: bool,
     ) -> Result<(), DesktopError> {
@@ -1228,19 +1239,34 @@ impl LiliaDesktopApp {
             .get(conversation_id)
             .map(|s| (!s.reply_text.trim().is_empty(), s.has_live_content()))
             .unwrap_or((false, false));
+        let is_refused = error.as_ref().is_some_and(|error| error.is_message_refused);
 
-        if let Some((item, user_turns)) = self.composer.sent_from_queue.remove(conversation_id)
+        if let Some((item, turn_id)) = self.composer.sent_from_queue.remove(conversation_id)
             && !completed_cleanly
-            && !self.is_message_recorded(conversation_id, &user_turns)
         {
-            // The message that it was stopped for goes first.
-            let steered = &self.composer.steer_queued_conversation_ids;
-            let place = usize::from(steered.contains(conversation_id));
-            self.put_back_queued_prompt(window_id, conversation_id, item, place);
+            if !self.is_message_recorded(conversation_id, &turn_id) {
+                // The message that it was stopped for goes first.
+                let steered = &self.composer.steer_queued_conversation_ids;
+                let place = usize::from(steered.contains(conversation_id));
+                self.put_back_queued_prompt(window_id, conversation_id, item, place);
+            } else if is_refused {
+                // The queue would send it again by itself.
+                let draft = SubmittedDraft {
+                    prompt: item.prompt,
+                    attachments: item.attachments,
+                    editor: item.editor,
+                    skipped_editor_files: BTreeSet::new(),
+                    edited: None,
+                    turn_id,
+                    was_to_be_recorded: false,
+                };
+                let drafts = &mut self.composer.submitted_drafts;
+                drafts.insert(conversation_id.to_owned(), draft);
+            }
         }
         if let Some(mut draft) = self.composer.submitted_drafts.remove(conversation_id) {
             let is_lost =
-                !completed_cleanly && !self.is_message_recorded(conversation_id, &draft.user_turns);
+                !completed_cleanly && !self.is_message_recorded(conversation_id, &draft.turn_id);
             let composer = store.conversation().composer();
             let has_newer_draft = if is_background_conversation {
                 self.persistence.has_conversation_draft(conversation_id)
@@ -1274,7 +1300,7 @@ impl LiliaDesktopApp {
                     let place = usize::from(steered.contains(conversation_id));
                     self.put_back_queued_prompt(window_id, conversation_id, item, place);
                 }
-            } else if is_lost || (error.is_some() && !had_streamed_reply) {
+            } else if is_lost || (is_refused && !had_streamed_reply) {
                 if is_background_conversation {
                     self.persistence.set_conversation_draft(
                         conversation_id,
@@ -1288,6 +1314,7 @@ impl LiliaDesktopApp {
                 }
             }
         }
+        let error = error.map(|error| error.text);
 
         let mut gen_ids = store
             .conversation()

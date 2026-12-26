@@ -1,21 +1,24 @@
 //! 停止之后，消息要么在对话中，要么回到输入框。
 
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use lilia_contracts::ConversationId;
-use lilia_harness::{HookEvent, HookRule, HookScope};
+use lilia_harness::{AgentRunStatus, HookEvent, HookRule, HookScope, LiliaPermissionMode};
+use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
 use nana_ui::RuntimeProgramUpdate;
 use nana_ui::runtime::view::StorePath;
 use nana_ui_platform::WindowId;
 use nana_ui_platform::host::WindowCommand;
 
 use super::found_messages::Running;
-use super::replace_answers::{Conversation, write};
-use super::support::text;
+use super::replace_answers::{Conversation, run, write};
+use super::support::{Reply, text, tool_call};
 use crate::messages::{ConversationMsg, DesktopMessage};
 use crate::store::{
     ComposerAttachmentRow, ComposerStoreStoreFields, ConversationStoreStoreFields,
-    LiveStreamStoreStoreFields, TimelineStoreStoreFields, WorkbenchStoreStoreFields,
+    LiveStreamStoreStoreFields, QueuedPromptItem, ShellStoreStoreFields, TimelineStoreStoreFields,
+    WorkbenchStoreStoreFields,
 };
 use crate::timeline::TimelineRole;
 
@@ -398,4 +401,313 @@ fn a_stop_during_a_slow_prompt_hook_holds() {
         conversation.compose("", Vec::new());
     }
     assert_eq!(conversation.adapter.requests().len(), asked);
+}
+
+/// Two messages of the phone, the first of which is being answered. A message of the desktop that is
+/// sent now has its turn after both.
+struct FromPhone {
+    runs: [std::thread::JoinHandle<AgentRunStatus>; 2],
+    asked: Receiver<()>,
+    go_on: Sender<()>,
+}
+
+impl FromPhone {
+    /// `last` answers the second message.
+    fn send(conversation: &Conversation, last: impl Fn() -> Reply + Send + 'static) -> Self {
+        let program = conversation.running.host.program();
+        let harness = program.state.inner.harness_arc();
+        let id = ConversationId::new(&conversation.id).unwrap();
+        let (is_asked, asked) = channel();
+        let (go_on, may_go_on) = channel::<()>();
+        let mut answers = 0;
+        conversation.adapter.set_script(move |_| {
+            answers += 1;
+            if answers > 2 {
+                return text(ANSWER);
+            }
+            is_asked.send(()).unwrap();
+            may_go_on.recv().unwrap();
+            if answers == 1 { text(ANSWER) } else { last() }
+        });
+        let runs = ["手机一", "手机二"].map(|prompt| {
+            let (id, executor) = (id.clone(), harness.read().unwrap().turn_executor());
+            let run = std::thread::spawn(move || {
+                let run = executor.run_conversation_prompt(&id, prompt);
+                run.unwrap().status
+            });
+            // Long enough to take its place.
+            std::thread::sleep(Duration::from_millis(300));
+            run
+        });
+        asked.recv().unwrap();
+        Self { runs, asked, go_on }
+    }
+
+    fn finish(self) -> [AgentRunStatus; 2] {
+        for _ in 0..2 {
+            let _ = self.go_on.send(());
+        }
+        self.runs.map(|run| run.join().unwrap())
+    }
+}
+
+impl Conversation {
+    fn queue(&self) -> Vec<QueuedPromptItem> {
+        let composer = self.running.store(MAIN).conversation().composer();
+        composer.queued_prompts().get_untracked()
+    }
+
+    /// Sends a message, and writes the next one while it waits for its turn.
+    fn send_behind(&mut self, prompt: &str) -> Vec<ComposerAttachmentRow> {
+        let attachments = vec![note(&self.root)];
+        self.compose(prompt, attachments.clone());
+        self.dispatch(ConversationMsg::SubmitPrompt);
+        assert_eq!(self.draft(), "");
+        self.compose("新的草稿", Vec::new());
+        self.running.turn_for(Duration::from_millis(300));
+        attachments
+    }
+
+    fn assert_came_back(&mut self, prompt: &str, attachments: &[ComposerAttachmentRow]) {
+        self.running
+            .turn_until("it ended", |running| !Self::is_running(running));
+        let queued = self.queue();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].prompt, prompt);
+        assert_eq!(queued[0].attachments, attachments);
+        assert_eq!(self.draft(), "新的草稿");
+        assert_eq!(self.prompts(), ["问题 0", "手机一", "手机二"]);
+    }
+}
+
+#[test]
+fn a_message_that_meets_a_request_from_the_phone_comes_back() {
+    let mut conversation = Conversation::open(vec![vec![]]);
+    let id = ConversationId::new(&conversation.id).unwrap();
+    let program = conversation.running.host.program();
+    let harness = program.state.inner.harness_arc();
+    let ask = LiliaPermissionMode::Ask;
+    let set = harness
+        .read()
+        .unwrap()
+        .set_conversation_lilia_permission_mode(&id, ask);
+    set.unwrap();
+    let phone = FromPhone::send(&conversation, || run("touch made"));
+    let attachments = conversation.send_behind("别丢了这句话");
+    assert_eq!(phone.finish()[1], AgentRunStatus::WaitingApproval);
+    conversation.assert_came_back("别丢了这句话", &attachments);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_message_refused_behind_messages_from_the_phone_comes_back() {
+    let mut conversation = Conversation::open(vec![vec![]]);
+    conversation.add_prompt_hook("if grep -q 别丢; then exit 2; fi");
+    let phone = FromPhone::send(&conversation, || text(ANSWER));
+    let attachments = conversation.send_behind("别丢了这句话");
+    phone.finish();
+    conversation.assert_came_back("别丢了这句话", &attachments);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_queued_message_refused_behind_one_from_the_phone_comes_back() {
+    let mut conversation = Conversation::open(vec![vec![]]);
+    conversation.add_prompt_hook("if grep -q 别丢; then exit 2; fi");
+    let program = conversation.running.host.program();
+    let harness = program.state.inner.harness_arc();
+    let (is_asked, asked) = channel();
+    let (go_on, may_go_on) = channel::<()>();
+    conversation.adapter.set_script(move |_| {
+        is_asked.send(()).unwrap();
+        may_go_on.recv().unwrap();
+        text(ANSWER)
+    });
+    conversation.compose("桌面一", Vec::new());
+    conversation.dispatch(ConversationMsg::SubmitPrompt);
+    asked.recv().unwrap();
+    conversation.compose("别丢了这句话", Vec::new());
+    conversation.dispatch(ConversationMsg::SubmitPrompt);
+    let id = ConversationId::new(&conversation.id).unwrap();
+    let executor = harness.read().unwrap().turn_executor();
+    let phone = std::thread::spawn(move || executor.run_conversation_prompt(&id, "手机一"));
+    // Long enough to take its place.
+    std::thread::sleep(Duration::from_millis(300));
+    go_on.send(()).unwrap();
+    conversation.running.turn_until("it is sent", |running| {
+        let composer = running.store(MAIN).conversation().composer();
+        composer.queued_prompts().get_untracked().is_empty()
+    });
+    asked.recv().unwrap();
+    conversation.running.turn_for(Duration::from_millis(300));
+    go_on.send(()).unwrap();
+    phone.join().unwrap().unwrap();
+    conversation.running.turn_until("it is refused", |running| {
+        !Conversation::is_running(running)
+    });
+    let queued = conversation.queue();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].prompt, "别丢了这句话");
+    assert_eq!(conversation.prompts(), ["问题 0", "桌面一", "手机一"]);
+}
+
+#[test]
+fn a_message_behind_messages_from_the_phone_is_kept_when_the_program_ends() {
+    let mut conversation = Conversation::open(vec![vec![]]);
+    let home = conversation.home();
+    let phone = FromPhone::send(&conversation, || text(ANSWER));
+    conversation.send_behind("别丢了这句话");
+    phone.go_on.send(()).unwrap();
+    phone.asked.recv().unwrap();
+    let program = conversation.running.host.program();
+    let workspaces = program.state.inner.harness_read().workspaces();
+    let id = ConversationId::new(&conversation.id).unwrap();
+    conversation
+        .running
+        .turn_until("both messages are recorded", |_| {
+            workspaces.user_turns(&id).unwrap().len() == 3
+        });
+    conversation.close_last_window();
+    let kept = std::fs::read_to_string(home.join("view-state/drafts.json")).unwrap();
+    assert!(kept.contains("别丢了这句话") && kept.contains("note.txt"));
+    assert!(kept.contains("新的草稿"));
+    phone.finish();
+}
+
+#[test]
+fn a_stopped_compaction_is_no_failure() {
+    let mut conversation = Conversation::open(vec![vec![]]);
+    let id = ConversationId::new(&conversation.id).unwrap();
+    let harness = conversation
+        .running
+        .host
+        .program()
+        .state
+        .inner
+        .harness_arc();
+    let executor = harness.read().unwrap().turn_executor();
+    let (asked, is_asked) = channel();
+    conversation.adapter.set_script(move |_| {
+        asked.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        text(ANSWER)
+    });
+    let of_phone = std::thread::spawn(move || executor.run_conversation_prompt(&id, "手机一"));
+    is_asked.recv().unwrap();
+    let toast = |running: &Running| {
+        let shell = running.store(MAIN).shell();
+        let (tone, words) = (shell.toast_tone(), shell.toast_message());
+        (tone.get_untracked(), words.get_untracked())
+    };
+    conversation.dispatch(ConversationMsg::CompactActiveSession);
+    let begun = toast(&conversation.running);
+    std::thread::sleep(Duration::from_millis(100));
+    conversation.dispatch(ConversationMsg::StopGeneration);
+    conversation
+        .running
+        .turn_until("the compaction ended", |running| toast(running) != begun);
+    assert_eq!(toast(&conversation.running).0, "info");
+    assert!(of_phone.join().unwrap().is_err());
+}
+
+fn failure(class: ProtocolErrorClass, message: &str) -> Reply {
+    Err(ProtocolError {
+        code: "agent.adapter.http_status".into(),
+        class,
+        message: message.into(),
+        retry_after_ms: None,
+    })
+}
+
+fn refusal() -> Reply {
+    failure(ProtocolErrorClass::NonRetryable, "http 400: no image input")
+}
+
+impl Conversation {
+    fn send_and_wait(&mut self, prompt: &str) -> Vec<ComposerAttachmentRow> {
+        let attachments = vec![note(&self.root)];
+        self.compose(prompt, attachments.clone());
+        self.dispatch(ConversationMsg::SubmitPrompt);
+        self.wait_until_it_runs();
+        self.running
+            .turn_until("it ended", |running| !Self::is_running(running));
+        attachments
+    }
+}
+
+#[test]
+fn a_message_whose_answer_fails_is_kept_once() {
+    let mut conversation = Conversation::open(vec![vec![]]);
+    let class = ProtocolErrorClass::Authentication;
+    let script = move |_: &_| failure(class.clone(), "http 401 unauthorized");
+    conversation.adapter.set_script(script);
+    let attachments = conversation.send_and_wait("别丢了这句话");
+    assert_eq!(conversation.draft(), "");
+    conversation.assert_is_kept_once("别丢了这句话", &attachments);
+}
+
+#[test]
+fn a_message_that_the_provider_refuses_comes_back() {
+    let mut conversation = Conversation::open(vec![vec![]]);
+    conversation.adapter.set_script(|_| refusal());
+    let attachments = conversation.send_and_wait("别丢了这句话");
+    assert_eq!(conversation.draft(), "别丢了这句话");
+    assert_eq!(conversation.attachments(), attachments);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_message_refused_after_a_step_stays_where_the_next_answer_knows_it() {
+    let mut conversation = Conversation::open(vec![vec![]]);
+    let id = ConversationId::new(&conversation.id).unwrap();
+    let harness = conversation
+        .running
+        .host
+        .program()
+        .state
+        .inner
+        .harness_arc();
+    let mode = LiliaPermissionMode::Bypass;
+    let set = harness.read().unwrap();
+    set.set_conversation_lilia_permission_mode(&id, mode)
+        .unwrap();
+    drop(set);
+    let input = serde_json::json!({ "program": "touch", "args": ["made"] });
+    let mut step = Some(tool_call("call", "terminal.exec", input));
+    let script = move |_: &_| step.take().unwrap_or_else(refusal);
+    conversation.adapter.set_script(script);
+    let attachments = conversation.send_and_wait("别丢了这句话");
+    assert!(conversation.root.join("made").exists());
+    assert_eq!(conversation.draft(), "");
+    conversation.assert_is_kept_once("别丢了这句话", &attachments);
+}
+
+#[test]
+fn a_queued_message_that_the_provider_refuses_comes_back_and_is_not_sent_again() {
+    let mut conversation = Conversation::open(vec![vec![]]);
+    let (is_asked, asked) = channel();
+    let (go_on, may_go_on) = channel::<()>();
+    let mut first = Some(text(ANSWER));
+    conversation.adapter.set_script(move |_| {
+        let Some(answer) = first.take() else {
+            return refusal();
+        };
+        is_asked.send(()).unwrap();
+        may_go_on.recv().unwrap();
+        answer
+    });
+    conversation.compose("第一句", Vec::new());
+    conversation.dispatch(ConversationMsg::SubmitPrompt);
+    asked.recv().unwrap();
+    let attachments = vec![note(&conversation.root)];
+    conversation.compose("别丢了这句话", attachments.clone());
+    conversation.dispatch(ConversationMsg::SubmitPrompt);
+    assert_eq!(conversation.queue().len(), 1);
+    go_on.send(()).unwrap();
+    conversation.running.turn_until("it is back", |running| {
+        let composer = running.store(MAIN).conversation().composer();
+        composer.draft_prompt().get_untracked() == "别丢了这句话"
+    });
+    assert_eq!(conversation.attachments(), attachments);
+    assert!(conversation.queue().is_empty());
 }

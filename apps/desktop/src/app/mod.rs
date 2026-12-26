@@ -336,8 +336,8 @@ pub(in crate::app) struct ComposerRuntimeState {
     pub(super) prompt_history_cursor: Option<usize>,
     pub(super) prompt_history_stash: String,
     pub(super) pre_edit_drafts: HashMap<String, (String, Vec<ComposerAttachmentRow>)>,
-    /// Queued messages on their way to the agent, with the turns of the user before them.
-    pub(super) sent_from_queue: BTreeMap<String, (crate::store::QueuedPromptItem, Vec<String>)>,
+    /// Queued messages on their way to the agent, with their names.
+    pub(super) sent_from_queue: BTreeMap<String, (crate::store::QueuedPromptItem, String)>,
     pub(super) submitted_drafts: BTreeMap<String, SubmittedDraft>,
     pub(super) pending_cli_prompts: VecDeque<String>,
     pub(super) interrupted_banner_dismissed: bool,
@@ -350,8 +350,8 @@ pub(in crate::app) struct SubmittedDraft {
     pub(super) editor: Option<EditorContext>,
     pub(super) skipped_editor_files: BTreeSet<String>,
     pub(super) edited: Option<EditedMessage>,
-    /// The turns that messages of the user had begun before it.
-    pub(super) user_turns: Vec<String>,
+    /// Names the message in the conversation.
+    pub(super) turn_id: String,
     /// It was tried to leave it in the conversation after it was stopped.
     pub(super) was_to_be_recorded: bool,
 }

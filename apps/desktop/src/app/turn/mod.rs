@@ -16,7 +16,7 @@ use lilia_harness::{
     EditorContext, HarnessError, InteractionRequest, LiveTerminalChunk, ModelStreamEvent,
     PermissionDecision, PermissionDecisionKind, PermissionRule, PermissionRuleAction,
     ReasoningEffort, TerminalStreamKind, TimelineAttachedFile, approve_plan_resolution,
-    build_ask_user_resolution, cancel_interaction_resolution, parse_ask_user_form,
+    build_ask_user_resolution, cancel_interaction_resolution, new_turn_id, parse_ask_user_form,
     parse_plan_submission, reject_plan_with_feedback_resolution,
 };
 use nana_ui::RuntimeProgramContext;
@@ -884,6 +884,7 @@ impl LiliaDesktopApp {
             &expanded_prompt,
             Vec::new(),
             editor,
+            new_turn_id(),
         )?;
         drop(guard);
         forget_skipped_editor_files(store, &active_conversation);
@@ -1246,11 +1247,13 @@ impl LiliaDesktopApp {
         workspaces.user_turns(&conversation).unwrap_or_default()
     }
 
-    /// Whether the message that was sent after the turns `before` is part of the conversation. It
-    /// may have replaced some of them.
-    fn is_message_recorded(&self, conversation_id: &str, before: &[String]) -> bool {
-        let turns = self.user_turns(conversation_id);
-        turns.last().is_some_and(|turn| !before.contains(turn))
+    /// Whether the message that was sent as `turn_id` is part of the conversation.
+    fn is_message_recorded(&self, conversation_id: &str, turn_id: &str) -> bool {
+        let workspaces = self.harness_read().workspaces();
+        ConversationId::new(conversation_id).is_ok_and(|conversation| {
+            let recorded = workspaces.has_message(&conversation, turn_id);
+            recorded.unwrap_or_default()
+        })
     }
 
     pub(in crate::app) fn put_back_queued_prompt(
@@ -1335,7 +1338,8 @@ impl LiliaDesktopApp {
             }
         };
         let notify = context.clone();
-        let user_turns = self.user_turns(conversation_id);
+        let turn_id = new_turn_id();
+        let sent_as = turn_id.clone();
         let spawn_res = self.spawn_turn_worker_with_prompt(
             window_id,
             cx,
@@ -1355,7 +1359,13 @@ impl LiliaDesktopApp {
                     },
                 );
                 let effective_prompt = format_prompt_with_attachments(&expanded_raw, &attachments);
-                exec.run_conversation_prompt_with_editor(tid, &effective_prompt, parts, editor)
+                exec.run_conversation_prompt_with_editor(
+                    tid,
+                    &effective_prompt,
+                    parts,
+                    editor,
+                    turn_id,
+                )
             },
         );
         if spawn_res.is_err() {
@@ -1366,7 +1376,7 @@ impl LiliaDesktopApp {
             self.persist_drafts_sync();
             self.composer
                 .sent_from_queue
-                .insert(conversation_id.to_owned(), (item, user_turns));
+                .insert(conversation_id.to_owned(), (item, sent_as));
         }
         spawn_res
     }
@@ -1434,6 +1444,7 @@ impl LiliaDesktopApp {
                         &effective_prompt,
                         parts,
                         item.editor.clone(),
+                        new_turn_id(),
                     )
                 })
         };
@@ -1647,9 +1658,9 @@ impl LiliaDesktopApp {
                 let res = ConversationId::new(&conversation_id_owned)
                     .map_err(|err| err.to_string())
                     .and_then(|parsed_conversation| {
-                        executor
-                            .compact_conversation_session(&parsed_conversation)
-                            .map_err(|err| err.to_string())
+                        unless_cancelled(
+                            executor.compact_conversation_session(&parsed_conversation),
+                        )
                     });
                 dispatch_ctx.dispatch(
                     ConversationMsg::CompactSessionCompleted {
@@ -1663,10 +1674,10 @@ impl LiliaDesktopApp {
         }
         let parsed_conversation =
             ConversationId::new(&current_conversation).map_err(HarnessError::from)?;
-        let res = self
-            .harness_read()
-            .compact_conversation_session(&parsed_conversation)
-            .map_err(|err| err.to_string());
+        let res = unless_cancelled(
+            self.harness_read()
+                .compact_conversation_session(&parsed_conversation),
+        );
         self.handle_compact_session_completed(window_id, cx, &current_conversation, res)
     }
 
@@ -1675,7 +1686,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         conversation_id: &str,
-        result: Result<ContextCompactionReport, String>,
+        result: Result<Option<ContextCompactionReport>, String>,
     ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
@@ -1684,7 +1695,8 @@ impl LiliaDesktopApp {
         let current_project = store.shell().active_project_id().get_untracked();
         let active_conversation = store.shell().active_conversation_id().get_untracked();
         match result {
-            Ok(report) => {
+            Ok(None) => self.show_toast(store, "info", "已停止压缩上下文"),
+            Ok(Some(report)) => {
                 let msg = if report.compacted {
                     format!(
                         "已压缩上下文：合并 {} 轮历史，保留最近 {} 轮",
@@ -2176,5 +2188,13 @@ impl LiliaDesktopApp {
             ),
             _ => Ok(()),
         }
+    }
+}
+
+fn unless_cancelled<T>(result: Result<T, HarnessError>) -> Result<Option<T>, String> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.is_cancelled() => Ok(None),
+        Err(err) => Err(err.to_string()),
     }
 }

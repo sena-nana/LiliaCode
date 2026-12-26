@@ -7,7 +7,7 @@ use std::sync::Arc;
 use lilia_harness::{
     AgentRunStatus, ChangeKind, ChangeScope, ConversationChange, EditorContext, EditorFile,
     LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, LineAnchor,
-    PermissionDecision, PermissionDecisionKind, ProductConversation,
+    PermissionDecision, PermissionDecisionKind, ProductConversation, new_turn_id,
 };
 use lilia_plugin_remote::RemoteCommandHandler;
 use serde_json::json;
@@ -417,7 +417,13 @@ fn the_editor_is_shown_for_one_whole_turn_and_never_moves_what_came_before() {
         .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
     fixture
         .runtime
-        .run_conversation_prompt_with_editor(&conversation.id, "look", Vec::new(), editor)
+        .run_conversation_prompt_with_editor(
+            &conversation.id,
+            "look",
+            Vec::new(),
+            editor,
+            new_turn_id(),
+        )
         .unwrap();
 
     let contents = || -> Vec<Vec<String>> {
@@ -484,7 +490,13 @@ fn the_editor_of_a_waiting_turn_stays_with_it_and_not_with_a_fork() {
         .set_script(move |_| replies.next().unwrap_or_else(|| text("done")));
     let run = fixture
         .runtime
-        .run_conversation_prompt_with_editor(&conversation.id, "look", Vec::new(), editor)
+        .run_conversation_prompt_with_editor(
+            &conversation.id,
+            "look",
+            Vec::new(),
+            editor,
+            new_turn_id(),
+        )
         .unwrap();
     assert_eq!(run.status, AgentRunStatus::WaitingApproval);
     let shows_editor = || {
@@ -542,7 +554,13 @@ fn unsaved_text_of_the_editor_never_reaches_the_phone() {
     fixture.adapter.set_script(|_| text("done"));
     fixture
         .runtime
-        .run_conversation_prompt_with_editor(&conversation.id, "look", Vec::new(), editor)
+        .run_conversation_prompt_with_editor(
+            &conversation.id,
+            "look",
+            Vec::new(),
+            editor,
+            new_turn_id(),
+        )
         .unwrap();
 
     let manager = fixture.runtime.remote_manager();

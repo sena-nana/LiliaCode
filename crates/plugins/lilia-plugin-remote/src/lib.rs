@@ -359,6 +359,10 @@ mod tests {
             status_res["status"]["capabilities"]["supportsSseEvents"],
             json!(true)
         );
+        assert_eq!(
+            status_res["status"]["capabilities"]["supportsMessageIds"],
+            json!(true)
+        );
         assert!(status_res["status"].get("activePairing").is_none());
 
         // 2. Start pairing & reject wrong challenge on POST /pair.

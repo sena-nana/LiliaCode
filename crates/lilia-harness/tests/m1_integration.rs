@@ -632,7 +632,7 @@ fn production_runtime_fails_loud_when_no_provider_is_registered() {
     let err = runtime
         .run_conversation_prompt(&conversation.id, "Hello")
         .expect_err("must fail loud without fake provider");
-    assert!(matches!(err, HarnessError::Agent(_)));
+    assert!(matches!(err, HarnessError::MessageRefused(_)));
     assert!(err.to_string().contains("provider_unavailable"));
 }
 

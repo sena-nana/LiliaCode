@@ -13,7 +13,7 @@ use mutsuki_agent_contracts::{AgentEvent, AgentEventEnvelope};
 
 use crate::checkpoint::{MAX_CHECKPOINT_FILE_BYTES, render_unified_diff};
 use crate::conversation_workspace::{load_workspace, open_worktree};
-use crate::{ConversationWorkspaces, HarnessError};
+use crate::{ConversationWorkspaces, HarnessError, sent_message};
 
 const MAX_WORKTREE_DIFF_BYTES: usize = 8 * 1024 * 1024;
 
@@ -163,6 +163,20 @@ impl ConversationWorkspaces {
                 _ => None,
             });
         Ok(of_user.collect())
+    }
+
+    /// Whether the message of this name is part of the conversation. Other turns than the one that it
+    /// began may have answered it.
+    pub fn has_message(
+        &self,
+        conversation: &ConversationId,
+        id: &str,
+    ) -> Result<bool, HarnessError> {
+        let Some(session_id) = self.bound_session(conversation)? else {
+            return Ok(false);
+        };
+        let session = self.engine.get_session(&session_id)?;
+        Ok(sent_message::has_message(&session, id))
     }
 
     /// Every turn of the conversation, oldest first.

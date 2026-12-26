@@ -30,6 +30,7 @@ class RemoteBridgeStatusParserTest {
         assertTrue(status.capabilities.supportsChatSend)
         assertFalse(status.capabilities.supportsSessionFork)
         assertFalse(status.capabilities.supportsProcessSession)
+        assertFalse(status.capabilities.supportsMessageIds)
     }
 
     @Test
@@ -50,7 +51,8 @@ class RemoteBridgeStatusParserTest {
                       "supportsInteractionResponse": false,
                       "supportsInterrupt": false,
                       "supportsSessionFork": true,
-                      "supportsProcessSession": true
+                      "supportsProcessSession": true,
+                      "supportsMessageIds": true
                     }
                   }
                 }
@@ -58,6 +60,7 @@ class RemoteBridgeStatusParserTest {
             ),
         )
 
+        assertTrue(status.capabilities.supportsMessageIds)
         assertTrue(status.capabilities.supportsTaskInbox)
         assertFalse(status.capabilities.supportsTimelineSubscription)
         assertFalse(status.capabilities.supportsChatSend)

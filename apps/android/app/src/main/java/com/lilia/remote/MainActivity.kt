@@ -41,10 +41,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.mapSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -153,6 +157,15 @@ fun LiliaRemoteApp(
     var pendingColdRestoreTaskId by remember { mutableStateOf(initialTaskId) }
     var pendingBranchAnchor by remember(selectedTask?.task?.taskId) { mutableStateOf<RemoteBranchAnchor?>(null) }
 
+    val drafts = rememberSaveable(saver = draftsSaver) { mutableStateMapOf<String, RemoteDraft>() }
+
+    fun changeDraft(pc: SavedPc, taskId: String, change: (RemoteDraft) -> RemoteDraft): RemoteDraft {
+        val key = draftKey(pc, taskId)
+        val draft = change(drafts[key] ?: RemoteDraft())
+        if (draft == RemoteDraft()) drafts.remove(key) else drafts[key] = draft
+        return draft
+    }
+
     fun resetActivePcDerivedState() {
         selectedTask = null
         inboxTasks = emptyList()
@@ -258,10 +271,20 @@ fun LiliaRemoteApp(
         remoteError = DETAIL_LIVE_UPDATE_ERROR_MESSAGE
     }
 
+    fun clearUnconfirmedSend() {
+        if (remoteError == UNCONFIRMED_SEND_MESSAGE) {
+            remoteError = ""
+        }
+    }
+
     fun applyTaskDetail(detail: RemoteTaskDetail) {
         selectedTask = detail
         fallbackRepository?.setActiveTaskId(detail.task.taskId)
         inboxTasks = syncInboxTaskStatus(inboxTasks, detail)
+        val pc = activePc ?: return
+        val sent = drafts[draftKey(pc, detail.task.taskId)]?.sent ?: return
+        val draft = changeDraft(pc, detail.task.taskId) { it.seenIn(detail.timeline) }
+        if (draft.sent != sent) clearUnconfirmedSend()
     }
 
     fun applyOlderTimelinePage(taskId: String, page: RemoteTimelinePage) {
@@ -271,6 +294,7 @@ fun LiliaRemoteApp(
     }
 
     fun closeTaskDetail() {
+        clearUnconfirmedSend()
         selectedTask = null
         timelineLoadingOlder = false
         fallbackRepository?.setActiveTaskId(null)
@@ -459,7 +483,11 @@ fun LiliaRemoteApp(
         if (clearError) remoteError = ""
         scope.launch {
             val result = action(remoteClient)
-            result.onFailure { handleRemoteFailure(it, failureMessage, pc) }
+            result.onFailure {
+                if (!isUnconfirmedSend(it) || selectedTask?.task?.taskId == taskId) {
+                    handleRemoteFailure(it, failureMessage, pc)
+                }
+            }
             if (result.isSuccess) {
                 if (!shouldIgnorePcResult(activePc, pc)) {
                     onSuccess()
@@ -705,6 +733,7 @@ fun LiliaRemoteApp(
                     providerStatus = providerStatus,
                     loading = detailLoading,
                     error = remoteError,
+                    draft = drafts[draftKey(activePc!!, selectedTask!!.task.taskId)]?.text.orEmpty(),
                     pendingBranchAnchor = pendingBranchAnchor,
                     timelineLoadingOlder = timelineLoadingOlder,
                     onBack = { closeTaskDetail() },
@@ -742,7 +771,10 @@ fun LiliaRemoteApp(
                     onLoadOlderTimeline = {
                         loadOlderTimeline(activePc!!, selectedTask!!.task.taskId)
                     },
-                    onSend = { message, branchAnchor ->
+                    onDraftChange = { text ->
+                        changeDraft(activePc!!, selectedTask!!.task.taskId) { it.copy(text = text) }
+                    },
+                    onSend = { branchAnchor ->
                         val pc = activePc!!
                         val detail = selectedTask!!
                         val taskId = detail.task.taskId
@@ -750,6 +782,9 @@ fun LiliaRemoteApp(
                         if (blockInfo != null) {
                             remoteError = blockInfo.reason
                         } else {
+                            val message = changeDraft(pc, taskId) { it.send(branchAnchor) }.sent!!
+                            val isNamed = bridgeStatus?.capabilities?.supportsMessageIds != false
+                            if (!isNamed) changeDraft(pc, taskId) { it.taken(message.turnId) }
                             runTaskAction(
                                 pc,
                                 taskId,
@@ -764,10 +799,13 @@ fun LiliaRemoteApp(
                                     pc,
                                     RemoteSendMessageInput(
                                         taskId = taskId,
-                                        content = message,
+                                        content = message.text,
                                         runtimeCommand = branchAnchor?.let(RemoteRuntimeCommandAdapter::sessionFork),
+                                        turnId = message.turnId.takeIf { isNamed },
                                     ),
-                                )
+                                ).onSuccess {
+                                    changeDraft(pc, taskId) { it.taken(message.turnId) }
+                                }.orSeen(changeDraft(pc, taskId) { it }, message.turnId)
                             }
                         }
                     },
@@ -1028,6 +1066,21 @@ private fun InboxScreen(
     }
 }
 
+private fun draftKey(pc: SavedPc, taskId: String): String = "${pc.endpointId}/$taskId"
+
+private val draftsSaver = mapSaver(
+    save = { drafts: SnapshotStateMap<String, RemoteDraft> ->
+        drafts.mapValues { ArrayList(it.value.toSaved()) }
+    },
+    restore = { saved ->
+        mutableStateMapOf<String, RemoteDraft>().apply {
+            saved.forEach { (key, draft) ->
+                put(key, remoteDraftFromSaved((draft as List<*>).filterIsInstance<String>()))
+            }
+        }
+    },
+)
+
 @Composable
 private fun TaskDetailScreen(
     pc: SavedPc,
@@ -1038,6 +1091,7 @@ private fun TaskDetailScreen(
     providerStatus: RemoteProviderStatus?,
     loading: Boolean,
     error: String,
+    draft: String,
     pendingBranchAnchor: RemoteBranchAnchor?,
     timelineLoadingOlder: Boolean,
     onBack: () -> Unit,
@@ -1049,12 +1103,12 @@ private fun TaskDetailScreen(
     onSelectBranchAnchor: (RemoteBranchAnchor) -> Unit,
     onClearBranchAnchor: () -> Unit,
     onLoadOlderTimeline: () -> Unit,
-    onSend: (String, RemoteBranchAnchor?) -> Unit,
+    onDraftChange: (String) -> Unit,
+    onSend: (RemoteBranchAnchor?) -> Unit,
     onStartProcess: (String) -> Unit,
     onSendProcessStdin: (String) -> Unit,
     onStopProcess: () -> Unit,
 ) {
-    var draft by remember(detail.task.taskId) { mutableStateOf("") }
     var processCommand by remember(detail.task.taskId) { mutableStateOf("") }
     var processStdin by remember(detail.processSessionId) { mutableStateOf("") }
     val pendingInteraction = detail.pendingInteraction
@@ -1335,7 +1389,7 @@ private fun TaskDetailScreen(
         }
         OutlinedTextField(
             value = draft,
-            onValueChange = { draft = it },
+            onValueChange = onDraftChange,
             modifier = Modifier.fillMaxWidth(),
             enabled = taskRunBlockInfo == null,
             label = { Text("消息") },
@@ -1343,11 +1397,8 @@ private fun TaskDetailScreen(
         )
         Button(
             onClick = {
-                val message = draft.trim()
-                if (message.isNotEmpty() && taskRunBlockInfo == null) {
-                    val branchAnchor = pendingBranchAnchor
-                    draft = ""
-                    onSend(message, branchAnchor)
+                if (draft.isNotBlank() && taskRunBlockInfo == null) {
+                    onSend(pendingBranchAnchor)
                 }
             },
             modifier = Modifier.fillMaxWidth(),

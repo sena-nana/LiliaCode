@@ -56,6 +56,56 @@ class MainActivityStateTest {
     }
 
     @Test
+    fun draftKeepsItsMessageAndItsNameUntilThePcHasIt() {
+        val sent = RemoteDraft(" Go on ").send(anchor = null)
+        val turnId = sent.sent!!.turnId
+
+        assertEquals(sent, sent.send(anchor = null))
+        assertEquals(sent, sent.taken("another-turn"))
+        assertEquals(RemoteDraft(), sent.taken(turnId))
+        assertEquals(RemoteDraft("Go on, please"), sent.copy(text = "Go on, please").taken(turnId))
+        assertFalse(turnId == sent.copy(text = "Stop").send(anchor = null).sent!!.turnId)
+
+        val anchor = RemoteBranchAnchor("turn-1", RemoteSessionForkMode.FORK)
+        assertFalse(turnId == sent.send(anchor).sent!!.turnId)
+    }
+
+    @Test
+    fun draftIsTakenOnceItsMessageIsInTheTimeline() {
+        val sent = RemoteDraft("Go on").send(anchor = null)
+        fun item(role: String, messageId: String?) =
+            RemoteTimelineItem("event", "", "", "success", role = role, messageId = messageId)
+        val turnId = sent.sent!!.turnId
+
+        assertEquals(sent, sent.seenIn(listOf(item("user", null), item("assistant", turnId))))
+        assertEquals(RemoteDraft(), sent.seenIn(listOf(item("user", turnId))))
+    }
+
+    @Test
+    fun lostReplyIsNoFailureOnceTheMessageWasSeen() {
+        val sent = RemoteDraft("Go on").send(anchor = null)
+        val turnId = sent.sent!!.turnId
+        val lost = Result.failure<Unit>(RemoteBridgeException(UNCONFIRMED_SEND_CODE, UNCONFIRMED_SEND_MESSAGE))
+        val refused = Result.failure<Unit>(RemoteBridgeException("invalidRequest", "No"))
+
+        assertTrue(lost.orSeen(sent.copy(text = "Go on, please"), turnId).isFailure)
+        assertTrue(lost.orSeen(sent.taken(turnId), turnId).isSuccess)
+        assertTrue(refused.orSeen(sent.taken(turnId), turnId).isFailure)
+    }
+
+    @Test
+    fun draftSurvivesARestartOfTheApp() {
+        val anchor = RemoteBranchAnchor("turn-1", RemoteSessionForkMode.FORK)
+        val drafts = listOf(
+            RemoteDraft("Go on"),
+            RemoteDraft("Go on").send(anchor = null),
+            RemoteDraft("Go on").send(anchor),
+        )
+
+        assertEquals(drafts, drafts.map { remoteDraftFromSaved(it.toSaved()) })
+    }
+
+    @Test
     fun unauthorizedRemoteFailureRequiresPairAgain() {
         val revoked = RemoteBridgeException(
             code = "unauthorized",

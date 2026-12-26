@@ -391,6 +391,22 @@ pub enum RestoreFailure {
 }
 
 #[derive(Debug)]
+pub struct TurnError {
+    pub text: String,
+    /// The next answers do not know the message although it is in the conversation.
+    pub is_message_refused: bool,
+}
+
+impl From<&lilia_harness::HarnessError> for TurnError {
+    fn from(error: &lilia_harness::HarnessError) -> Self {
+        Self {
+            text: error.to_string(),
+            is_message_refused: matches!(error, lilia_harness::HarnessError::MessageRefused(_)),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum ConversationMsg {
     PickComposerAttachments,
     AttachComposerFiles(Vec<PathBuf>),
@@ -432,7 +448,7 @@ pub enum ConversationMsg {
     TurnFinished {
         conversation_id: String,
         status_note: Option<String>,
-        error: Option<String>,
+        error: Option<TurnError>,
         cancelled: bool,
         completed_cleanly: bool,
     },
@@ -442,7 +458,8 @@ pub enum ConversationMsg {
     CompactActiveSession,
     CompactSessionCompleted {
         conversation_id: String,
-        result: Result<lilia_harness::ContextCompactionReport, String>,
+        /// `None` if it was stopped.
+        result: Result<Option<lilia_harness::ContextCompactionReport>, String>,
     },
     ForkActiveSession,
     TimelineToggleExpand(String),

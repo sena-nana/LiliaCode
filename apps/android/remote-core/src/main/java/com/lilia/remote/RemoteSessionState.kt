@@ -2,7 +2,62 @@ package com.lilia.remote
 
 const val UNTRUSTED_PC_MESSAGE = "这台电脑已取消信任本手机，请重新配对。"
 
+const val UNCONFIRMED_SEND_CODE = "unconfirmed"
+const val UNCONFIRMED_SEND_MESSAGE = "还没有收到电脑的确认，消息仍保留在输入框中。"
+
 private const val TASK_DEPENDENCY_CYCLE_MESSAGE = "检测到任务依赖循环，无法启动会话。"
+
+/** What the user writes to a task. It stays until the PC has the message. */
+data class RemoteDraft(
+    val text: String = "",
+    val sent: RemoteSentMessage? = null,
+) {
+    /** The same message keeps its name when it is sent again. */
+    fun send(anchor: RemoteBranchAnchor?): RemoteDraft {
+        val message = text.trim()
+        if (sent != null && sent.text == message && sent.anchor == anchor) return this
+        return copy(sent = RemoteSentMessage(message, anchor, newRemoteTurnId()))
+    }
+
+    fun taken(turnId: String): RemoteDraft = when {
+        sent?.turnId != turnId -> this
+        text.trim() == sent.text -> RemoteDraft()
+        else -> RemoteDraft(text)
+    }
+
+    fun seenIn(timeline: List<RemoteTimelineItem>): RemoteDraft =
+        if (sent != null && timeline.any { it.isMessageOf(sent.turnId) }) taken(sent.turnId) else this
+}
+
+data class RemoteSentMessage(
+    val text: String,
+    val anchor: RemoteBranchAnchor?,
+    val turnId: String,
+)
+
+fun RemoteTimelineItem.isMessageOf(turnId: String): Boolean = role == "user" && messageId == turnId
+
+fun isUnconfirmedSend(err: Throwable?): Boolean =
+    (err as? RemoteBridgeException)?.code == UNCONFIRMED_SEND_CODE
+
+/** The message [turnId] arrived although its reply was lost, if its [draft] was already cleared. */
+fun Result<Unit>.orSeen(draft: RemoteDraft, turnId: String): Result<Unit> =
+    if (isUnconfirmedSend(exceptionOrNull()) && draft.sent?.turnId != turnId) Result.success(Unit) else this
+
+/** One draft as strings, to be kept while the app is restarted. */
+fun RemoteDraft.toSaved(): List<String> =
+    listOf(text) + sent?.let {
+        listOf(it.text, it.turnId, it.anchor?.mode?.name.orEmpty(), it.anchor?.sourceTurnId.orEmpty())
+    }.orEmpty()
+
+fun remoteDraftFromSaved(saved: List<String>): RemoteDraft {
+    val sent = saved.drop(1).takeIf { it.size == 4 }?.let { (text, turnId, mode, sourceTurnId) ->
+        val anchor = mode.takeIf { it.isNotEmpty() }
+            ?.let { RemoteBranchAnchor(sourceTurnId, RemoteSessionForkMode.valueOf(it)) }
+        RemoteSentMessage(text, anchor, turnId)
+    }
+    return RemoteDraft(saved.first(), sent)
+}
 
 data class ActivePcSwitcherItem(
     val pc: SavedPc,
