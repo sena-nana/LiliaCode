@@ -2,30 +2,30 @@
 //! beside it, the one being looked at.
 
 mod asset_detail;
-mod asset_history;
 mod automation_detail;
 mod automation_editor;
 mod automations;
-mod date_field;
+pub(super) mod date_field;
 mod dependencies;
 mod design;
 mod detail;
 mod diagram_detail;
 mod diagram_picture;
-mod list;
+pub(super) mod list;
 mod milestone_detail;
 mod milestone_dialogs;
 mod milestone_note;
 mod milestones;
-mod new_task;
+pub(super) mod new_task;
 mod outputs;
 mod overview;
-mod parts;
+pub(super) mod parts;
 pub(super) mod picker;
 mod run_detail;
 mod steps;
 mod task_principles;
 mod task_team;
+pub(super) mod version_history;
 
 pub use automation_editor::build_automation_editor;
 pub use dependencies::build_start_early_dialog;

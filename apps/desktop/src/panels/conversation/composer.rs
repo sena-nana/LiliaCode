@@ -20,6 +20,7 @@ use crate::actions::action_id_for_mode;
 use crate::composer::{build_composer_completions, format_attachment_size};
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
 use crate::panels::{build_composer_footer_bar, composer_card_with_focus, horizontal_scroll_strip};
+use crate::store::PluginsStoreStoreFields;
 use crate::store::{
     ComposerAttachmentRowStoreFields, ComposerEditorFile, ComposerStoreStoreFields,
     ConversationStoreStoreFields, FilesStoreStoreFields, QueuedPromptItemStoreFields,
@@ -32,6 +33,8 @@ use crate::target_ids::{self, bind_target};
 use crate::timeline::line_range_label;
 
 use super::{is_active_conversation_running, is_active_stream_visible};
+
+const SHOWN_LINES: usize = 6;
 
 pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     dynamic(
@@ -172,6 +175,16 @@ fn build_archived_composer_bar(
     ))
 }
 
+/// Whether not all of `draft` may be in sight in the composer.
+fn is_longer_than_shown(draft: &str) -> bool {
+    const LINE_UNITS: usize = 64;
+    let lines = draft.split('\n').map(|line| {
+        let units = line.chars().map(|ch| if ch.is_ascii() { 1 } else { 2 });
+        units.sum::<usize>().div_ceil(LINE_UNITS).max(1)
+    });
+    lines.sum::<usize>() > SHOWN_LINES
+}
+
 fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     let tools = store.tools();
@@ -230,7 +243,7 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     let mut prompt_ta = TextArea::new(initial_prompt)
         .bare(true)
         .accessible_name("任务描述输入框")
-        .auto_grow(1, 6)
+        .auto_grow(1, SHOWN_LINES)
         .submit_on_enter(true);
     {
         let layout = prompt_ta.style.layout_mut();
@@ -243,13 +256,21 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             let draft = conv.composer().draft_prompt().get();
             let skills = conv.composer().discovered_skills().get();
             let mcp_extras = store.settings().mcp_extras().get();
+            let plugins = store.plugins().interfaces().get();
             let (source, selection) = if ta.state.value.as_str() == draft.as_str() {
                 (Arc::from(ta.state.value.as_str()), ta.state.selection)
             } else {
                 (Arc::from(draft.as_str()), TextSelection::caret(draft.len()))
             };
             ta.completions = tools.files().workspace_files().with(|files| {
-                build_composer_completions(&source, selection, &skills, files, &mcp_extras)
+                build_composer_completions(
+                    &source,
+                    selection,
+                    &skills,
+                    files,
+                    &mcp_extras,
+                    &plugins,
+                )
             });
         })
         .model(conv.composer().draft_prompt())
@@ -262,9 +283,11 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             if crate::store::has_blocking_interaction_untracked(store) {
                 return;
             }
-            if ev.item.label.starts_with('/')
-                && !matches!(ev.item.kind_label.as_str(), "技能" | "MCP")
-            {
+            // The others put their text into the composer.
+            let is_built_in = ev.item.label.starts_with('/')
+                && !ev.item.label.contains(':')
+                && !matches!(ev.item.kind_label.as_str(), "技能" | "MCP");
+            if is_built_in {
                 cx.dispatch_program_all(DesktopMessage::from(
                     ConversationMsg::ExecuteSlashCommand(ev.item.label.clone()),
                 ));
@@ -275,6 +298,28 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
                 cx.dispatch_program_all(DesktopMessage::from(ConversationMsg::SubmitPrompt));
             }
         });
+
+    let length_hint = when(
+        move || {
+            let draft = conv.composer().draft_prompt();
+            draft.with(|draft| is_longer_than_shown(draft))
+        },
+        move || {
+            let count = move || {
+                let draft = conv.composer().draft_prompt();
+                draft.with(|draft| draft.chars().count())
+            };
+            // Below the text, beside the button for more.
+            widget(Stack::row(0.0).padding_xy(space::XXL, 0.0)).children(
+                widget(
+                    Text::new("")
+                        .role(TypeRole::Hint)
+                        .color(SemanticColorRole::Muted),
+                )
+                .value(move || format!("共 {} 字，滚动查看全文", count())),
+            )
+        },
+    );
 
     let picker_controls = widget(
         Stack::row(0.0)
@@ -380,6 +425,7 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             attachments_row,
             editor_files_row,
             input_row,
+            length_hint,
         ));
 
     widget(

@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod composer;
 pub mod messages;
 pub mod panels;
+pub mod plugin_results;
 pub mod store;
 pub mod target_ids;
 pub mod theme;

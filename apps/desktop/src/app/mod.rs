@@ -1,7 +1,9 @@
 mod coding;
 mod file_dialog;
+mod memories;
 mod outputs;
 mod persistence;
+mod plugins;
 mod project_commands;
 mod project_page;
 mod settings;
@@ -12,6 +14,7 @@ pub(crate) mod turn;
 pub(crate) mod workbench;
 mod workplace;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -20,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use lilia_harness::{
     AgentMessage, ConversationId, EditorContext, HarnessError, LiliaHarnessRuntime, LiliaMode,
-    LiliaTrajectoryView, RemoteBridgeServer, SubagentNode,
+    LiliaTrajectoryView, RemoteBridgeServer,
 };
-use lilia_product::{AssetChange, MilestoneChange, TaskChange};
+use lilia_product::{AssetChange, MemoryChange, MilestoneChange, TaskChange};
 use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
@@ -48,12 +51,14 @@ use crate::messages::{
     AutomationMsg, CodingMsg, DesktopMessage, PendingConfirmAction, ProjectPageMsg, SettingsMsg,
     ShellMsg, TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
 };
+use crate::plugin_results::PluginLayouts;
 use crate::store::{
     BrowserStoreStoreFields, ComposerAttachmentRow, ComposerStoreStoreFields,
-    ConversationStoreStoreFields, DiagramPart, LiveStreamStoreStoreFields, QueuedPromptItem,
-    ShellStoreStoreFields, TerminalStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, WorkspaceLayoutPrefs, active_workspace_id,
-    agent_label, current_unix_ms, is_dock_pane_open_untracked, this_asset,
+    ConversationStoreStoreFields, DiagramPart, LiveStreamStoreStoreFields, NEW_MEMORY,
+    QueuedPromptItem, ShellStoreStoreFields, SubagentRow, TerminalStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    WorkspaceLayoutPrefs, active_workspace_id, agent_label, current_unix_ms,
+    is_dock_pane_open_untracked, this_asset,
 };
 use crate::view::{mount_workbench_view_with_handles, place_toast_stack, toast_tone_from_str};
 
@@ -92,7 +97,7 @@ struct ResolvedSelection {
     messages: Vec<AgentMessage>,
     trajectory_view: Option<LiliaTrajectoryView>,
     last_copied_turn: Option<String>,
-    subagents: Vec<SubagentNode>,
+    subagents: Vec<SubagentRow>,
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +159,8 @@ pub struct WindowSession {
     pub(super) sidebar_search: workbench::SidebarSearch,
     /// What had the focus when Enter or Space last went down.
     pressed_at: Option<StableNodeId>,
+    /// When a key other than these last went down.
+    typed_at: Option<Instant>,
 }
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
@@ -397,6 +404,7 @@ pub struct LiliaDesktopApp {
     pub(in crate::app) ui: WindowUiState,
     pub(in crate::app) composer: ComposerRuntimeState,
     project_page: project_page::ProjectPage,
+    plugin_layouts: RefCell<PluginLayouts>,
     /// Kept for what it knows of the logs.
     outputs_reader: Option<lilia_harness::TaskOutputsReader>,
     /// Shows a web address to the user.
@@ -539,6 +547,7 @@ impl LiliaDesktopApp {
             pending_window_initial_selection: HashMap::new(),
             dedicated_conversation_windows: HashMap::new(),
             unsaved_tabs: Default::default(),
+            plugin_layouts: RefCell::default(),
             remote_bridge: Arc::new(std::sync::Mutex::new(remote_bridge)),
             subagent_approvals,
             process_watches: Arc::default(),
@@ -786,7 +795,6 @@ impl LiliaDesktopApp {
                                 rows: Vec::new(),
                                 env_rows: Vec::new(),
                                 provider_ready: false,
-                                web_search_cfg: None,
                             }),
                             toast: Some(("error", format!("模型服务初始化失败：{err}"))),
                             reset_form: false,
@@ -1029,10 +1037,15 @@ impl LiliaDesktopApp {
                 layout_resize_dirty: false,
                 sidebar_search: Default::default(),
                 pressed_at: None,
+                typed_at: None,
             },
         );
         self.sync_dock_targets(window_id, cx);
         self.refresh_project_commands(handles.store);
+        self.refresh_plugin_interfaces(cx)?;
+        if window_id == WindowId::PRIMARY {
+            self.offer_new_plugins(window_id, false);
+        }
         cx.flush_reactive()?;
         if let Some((tone, message)) = initial_toast {
             self.ui.pending_toasts.push_back(PendingToast {
@@ -1443,8 +1456,11 @@ impl LiliaDesktopApp {
             PendingConfirmAction::DeleteGlobalSkill(name) => {
                 self.delete_global_skill_action(window_id, cx, &name)?;
             }
-            PendingConfirmAction::DeleteMemory(id) => {
-                self.delete_memory_action(window_id, cx, &id)?;
+            PendingConfirmAction::DeleteMemory { seen, .. } => {
+                self.run_memory_change(window_id, cx, None, *seen, MemoryChange::Delete)?;
+            }
+            PendingConfirmAction::DropNewMemory => {
+                self.drop_memory_draft(window_id, cx, NEW_MEMORY)?;
             }
             PendingConfirmAction::DeleteAutomation { id, .. } => {
                 self.delete_automation(window_id, cx, id)?;
@@ -2116,6 +2132,7 @@ impl ApplicationState for LiliaDesktopApp {
 
     fn window_closed(&mut self, id: WindowId) {
         self.windows.remove(&id);
+        self.hand_on_plugin_offer();
         self.ui.focused_windows.remove(&id);
         self.ui.hidden_windows.remove(&id);
         self.sync_unsaved_files();
@@ -2266,6 +2283,7 @@ impl ApplicationState for LiliaDesktopApp {
             }
         }
         self.kick_initial_background_sync(window_id, context);
+        self.read_web_search(window_id, window.document.context_mut())?;
         if window_id == WindowId::PRIMARY {
             self.follow_tasks();
         } else {
@@ -2354,9 +2372,11 @@ impl ApplicationState for LiliaDesktopApp {
         let InputPayload::Key(key) = &probe.event.payload else {
             return InputClaim::Pass;
         };
-        if key.state != KeyState::Pressed
-            || !matches!(key.logical.0.as_ref(), "Enter" | " " | "Space")
-        {
+        if key.state != KeyState::Pressed {
+            return InputClaim::Pass;
+        }
+        if !matches!(key.logical.0.as_ref(), "Enter" | " " | "Space") {
+            self.note_typing(id);
             return InputClaim::Pass;
         }
         let Some(session) = self.windows.get_mut(&id) else {
@@ -2375,8 +2395,15 @@ impl ApplicationState for LiliaDesktopApp {
             let mut focused = probe.focused.into_iter();
             focused.any(|node| session.targets.is_named(node, is_named))
         };
+        // What it did at first, such as filling the composer, is not sent before it was read.
+        let sends = || {
+            let is_line_break = key.modifiers.shift || !matches!(key.logical.0.as_ref(), "Enter");
+            let is_named = crate::target_ids::is_composer_input;
+            let mut focused = probe.focused.into_iter();
+            !is_line_break && focused.any(|node| session.targets.is_named(node, is_named))
+        };
         // A key that is still down acts on nothing but what it was pressed on.
-        if probe.focused != session.pressed_at || is_asked() || is_on_single_press() {
+        if probe.focused != session.pressed_at || is_asked() || is_on_single_press() || sends() {
             InputClaim::Claim
         } else {
             InputClaim::Pass
@@ -2830,8 +2857,14 @@ impl LiliaDesktopApp {
             DesktopMessage::ProjectPage(msg) => {
                 self.handle_project_page_message(window_id, cx, context, msg)?;
             }
+            DesktopMessage::Memory(msg) => {
+                self.handle_memory_message(window_id, cx, context, msg)?;
+            }
             DesktopMessage::Outputs(msg) => {
                 self.handle_outputs_message(window_id, cx, context, msg)?;
+            }
+            DesktopMessage::Plugin(msg) => {
+                self.handle_plugin_message(window_id, cx, context, msg)?;
             }
             DesktopMessage::TerminalBrowser(msg) => {
                 self.handle_terminal_browser_message(window_id, cx, context, msg)?;
@@ -3127,10 +3160,15 @@ fn confirm_copy_for_action(
             format!("确定删除全局技能 `/{name}` 吗？"),
             String::from("删除技能"),
         ),
-        PendingConfirmAction::DeleteMemory(_) => (
-            String::from("删除长期记忆"),
-            String::from("确定删除该条长期记忆吗？删除后无法恢复。"),
-            String::from("删除记忆"),
+        PendingConfirmAction::DeleteMemory { message, .. } => (
+            String::from("删除这条记忆？"),
+            message.clone(),
+            String::from("删除"),
+        ),
+        PendingConfirmAction::DropNewMemory => (
+            String::from("放弃这条记忆？"),
+            String::from("你写的内容还没保存，放弃后不能恢复。"),
+            String::from("放弃"),
         ),
         PendingConfirmAction::DeleteAutomation { is_running, .. } => (
             String::from("删除自动化"),

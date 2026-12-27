@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lilia_contracts::ConversationId;
 use lilia_harness::{
@@ -15,11 +15,11 @@ use nana_ui_platform::WindowId;
 
 use crate::app::settings::collect_mcp_elicitation_rows;
 use crate::app::{DesktopError, LiliaDesktopApp};
-use crate::messages::{ConversationMsg, DesktopMessage, SubagentApprovalChoice};
+use crate::messages::{CodingMsg, ConversationMsg, DesktopMessage, SubagentApprovalChoice};
 use crate::store::{
     AgentProcessRow, ConversationStoreStoreFields, SessionActivity, SessionStoreStoreFields,
     ShellStoreStoreFields, SubagentApprovalRow, TurnResults, WorkbenchStore,
-    WorkbenchStoreStoreFields, load_turn_results,
+    WorkbenchStoreStoreFields, load_turn_results, subagent_rows,
 };
 
 const PROCESS_OUTPUT_TAIL_BYTES: usize = 4_000;
@@ -112,21 +112,41 @@ pub(in crate::app) fn watch_session_activity(
     let mut last_activity = None;
     // What another watch showed may be over.
     let mut last_approvals = None;
+    let mut had_subagent = false;
+    let mut subagents_shown: Option<Instant> = None;
     loop {
         let ended = turn_ended.load(Ordering::Acquire);
         let Some(shared) = harness.upgrade() else {
             break;
         };
         let snapshot = shared.try_read().ok().map(|guard| {
+            let has_subagent = guard.has_working_subagent(conversation_id);
+            let is_due = subagents_shown.is_none_or(|at| at.elapsed() >= PROCESS_POLL_INTERVAL);
+            // Once more after the last one, for how it ended.
+            let rows = (has_subagent != had_subagent || has_subagent && is_due)
+                .then(|| subagent_rows(&guard, conversation_id).ok())
+                .flatten();
             (
                 collect_session_activity(&guard, conversation_id),
                 collect_subagent_approvals(&guard, queue),
-                guard.has_working_subagent(conversation_id),
+                has_subagent,
+                rows,
             )
         });
         drop(shared);
-        if let Some((activity, approvals, has_subagent)) = snapshot {
+        if let Some((activity, approvals, has_subagent, rows)) = snapshot {
             let running = has_subagent || activity.processes.iter().any(|row| row.running);
+            had_subagent = has_subagent;
+            if let Some(rows) = rows {
+                subagents_shown = Some(Instant::now());
+                context.dispatch(
+                    CodingMsg::SubagentsSynced {
+                        conversation_id: conversation_id.as_str().to_owned(),
+                        rows,
+                    }
+                    .into(),
+                );
+            }
             if last_approvals.as_ref() != Some(&approvals) {
                 last_approvals = Some(approvals.clone());
                 context.dispatch(ConversationMsg::SubagentApprovalsSynced(approvals).into());
@@ -155,6 +175,29 @@ pub(in crate::app) fn watch_session_activity(
 }
 
 impl LiliaDesktopApp {
+    /// Its turn ended long ago, so nothing else tells of it.
+    pub(in crate::app) fn watch_of_continued_subagent(
+        &self,
+        context: RuntimeProgramContext<DesktopMessage>,
+        conversation_id: ConversationId,
+    ) -> impl FnOnce() + Send + use<> {
+        let harness = Arc::clone(&self.harness);
+        let queue = self.subagent_approvals.clone();
+        let watches = Arc::clone(&self.process_watches);
+        move || {
+            let turn_ended = Arc::new(AtomicBool::new(true));
+            let conversation = &conversation_id;
+            watch_session_activity(
+                &harness,
+                &queue,
+                &watches,
+                &context,
+                conversation,
+                &turn_ended,
+            );
+        }
+    }
+
     /// Loads the session-scoped choices and agent state of `conversation_id` into the store.
     pub(in crate::app) fn sync_session_state(
         &self,

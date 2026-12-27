@@ -458,7 +458,21 @@ pub fn git_worktree_add(
     worktree_path: &Path,
     branch_name: Option<&str>,
 ) -> Result<GitWorktreeCreated, CodingError> {
-    git_worktree_add_internal(sandbox, None, worktree_path, branch_name)
+    git_worktree_add_internal(sandbox, None, worktree_path, branch_name, "HEAD")
+}
+
+/// Creates a detached git worktree at `worktree_path` from `commit`.
+pub fn git_worktree_add_at(
+    sandbox: &WorkspaceSandbox,
+    worktree_path: &Path,
+    commit: &str,
+) -> Result<GitWorktreeCreated, CodingError> {
+    if commit.is_empty() || !commit.chars().all(|digit| digit.is_ascii_hexdigit()) {
+        return Err(CodingError::InvalidInput(format!(
+            "`{commit}` is not a commit"
+        )));
+    }
+    git_worktree_add_internal(sandbox, None, worktree_path, None, commit)
 }
 
 /// Creates a new isolated git worktree at `worktree_path` under an explicit `approved_root`.
@@ -468,7 +482,13 @@ pub fn git_worktree_add_under(
     worktree_path: &Path,
     branch_name: Option<&str>,
 ) -> Result<GitWorktreeCreated, CodingError> {
-    git_worktree_add_internal(sandbox, Some(approved_root), worktree_path, branch_name)
+    git_worktree_add_internal(
+        sandbox,
+        Some(approved_root),
+        worktree_path,
+        branch_name,
+        "HEAD",
+    )
 }
 
 fn git_worktree_add_internal(
@@ -476,6 +496,7 @@ fn git_worktree_add_internal(
     approved_root: Option<&Path>,
     worktree_path: &Path,
     branch_name: Option<&str>,
+    start: &str,
 ) -> Result<GitWorktreeCreated, CodingError> {
     ensure_git_repo(sandbox)?;
     let clean_path = resolve_worktree_path_with_root(sandbox, worktree_path, approved_root, false)?;
@@ -515,13 +536,13 @@ fn git_worktree_add_internal(
             args.push(OsString::from("-b"));
             args.push(OsString::from(branch));
             args.push(clean_path.as_os_str().to_os_string());
-            args.push(OsString::from("HEAD"));
+            args.push(OsString::from(start));
             format!("git worktree add -b {branch} {}", clean_path.display())
         }
     } else {
         args.push(OsString::from("--detach"));
         args.push(clean_path.as_os_str().to_os_string());
-        args.push(OsString::from("HEAD"));
+        args.push(OsString::from(start));
         format!("git worktree add --detach {}", clean_path.display())
     };
 

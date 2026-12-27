@@ -1,7 +1,6 @@
 //! The design principles and diagrams of the projects, and what the window shows and edits of them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 use lilia_contracts::{
     AssetContent, AssetKind, AssetUsage, AssetVersion, DesignPrinciple, Diagram, ProductTask,
@@ -14,7 +13,9 @@ use lilia_product::{
 use nana_ui::runtime::view::{Store, StorePath, untrack};
 
 use super::diagrams::{DiagramPart, diagram_problem, merged_diagram, name_parts, parts_left_out};
-use super::{ProjectPageStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields};
+use super::{
+    ProjectPageStoreStoreFields, VersionHistory, WorkbenchStore, WorkbenchStoreStoreFields,
+};
 
 const NEW_PRINCIPLE: &str = "new:principle:";
 const NEW_DIAGRAM: &str = "new:diagram:";
@@ -64,26 +65,7 @@ pub struct AssetDraft {
     pub moved: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AssetHistory {
-    pub id: String,
-    /// The newest first.
-    pub versions: Vec<AssetVersion>,
-    pub has_older: bool,
-    pub reading: bool,
-    pub read_failed: bool,
-    pub chosen: Option<AssetVersion>,
-    /// The number of the current version the user compares with.
-    pub compared_with: u32,
-    /// When another version took the place of that one.
-    pub moved_on: Option<Instant>,
-    pub restoring: bool,
-    pub restore_failed: bool,
-    /// The user moves by keyboard, so the focus has to go on from somewhere.
-    pub by_keyboard: bool,
-    /// The row of the current version is to get the focus.
-    pub takes_focus: bool,
-}
+pub type AssetHistory = VersionHistory<AssetVersion>;
 
 /// The one asset of a kind that is being written for a project has this key.
 pub fn new_asset_key(kind: AssetKind, project: &str) -> String {

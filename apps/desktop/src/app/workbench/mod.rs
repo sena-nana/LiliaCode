@@ -69,13 +69,11 @@ use crate::store::{
     git_status_entries_from_snapshot, git_status_summary_text, has_blocking_interaction_untracked,
     is_dock_pane_front_untracked, is_dock_pane_open_untracked, lilia_permission_mode_key,
     normalize_right_panel, provider_rows_from_profiles, remote_device_rows_from_status,
-    runtime_scope_rows_from_introspection, runtime_tool_rows_from_introspection,
-    subagent_rows_from_nodes, tab_for_dock_id, terminal_rows_from_conversation,
-    trajectory_rows_from_view, user_plugin_rows_from_summaries,
+    runtime_scope_rows_from_introspection, runtime_tool_rows_from_introspection, subagent_rows,
+    tab_for_dock_id, terminal_rows_from_conversation, trajectory_rows_from_view,
+    user_plugin_rows_from_summaries,
 };
-use crate::timeline::{
-    StepKind, TimelineRole, attach_checkpoints_to_timeline, timeline_entries_from_harness,
-};
+use crate::timeline::{StepKind, TimelineRole, attach_checkpoints_to_timeline};
 use crate::view::{
     INSPECTOR_MAX_WIDTH_PX, INSPECTOR_MIN_WIDTH_PX, SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX,
     compute_breadcrumb_items,
@@ -83,13 +81,15 @@ use crate::view::{
 
 use super::coding::{collect_workspace_files, project_workspace_root, workspace_root};
 use super::file_dialog::FileDialogPurpose;
-use super::settings::{custom_profile_rows, memory_row_from_record, migration_run_row_from_record};
+use super::settings::{custom_profile_rows, migration_run_row_from_record};
 use super::terminal_browser::pty_tab_rows_from_sessions;
 use super::{
     DesktopError, LiliaDesktopApp, PendingToastAction, ResolvedSelection, ThemePreference,
     appearance_name, interaction_rows_from_requests, write_appearance_settings_to_home,
     write_theme_preference_to_home,
 };
+use crate::plugin_results::PanelKey;
+use crate::store::PluginsStoreStoreFields;
 use crate::store::WorkplaceStore;
 use crate::store::active_workspace_id;
 use lilia_contracts::ConversationWorkspace;
@@ -501,6 +501,7 @@ impl LiliaDesktopApp {
             ShellMsg::RefreshProjectCommands => {
                 if let Some(session) = self.windows.get(&window_id) {
                     self.refresh_project_commands(session.store);
+                    self.offer_due_plugins(window_id);
                     cx.flush_reactive()?;
                 }
             }
@@ -509,6 +510,8 @@ impl LiliaDesktopApp {
             }
             ShellMsg::RunStatesChanged => {
                 self.sync_run_states(window_id, cx)?;
+                // The agent may have changed plugins.
+                self.refresh_plugin_interfaces(cx)?;
                 self.follow_automation_runs(window_id, cx, context)?;
                 self.refresh_outputs(window_id, cx, context)?;
             }
@@ -751,10 +754,13 @@ impl LiliaDesktopApp {
             .get_untracked()
             .as_str()
             .to_owned();
+        let plugin_panel = store.plugins().panel().get_untracked();
+        let plugin_panel = plugin_panel.map(|key| key.text());
         self.persistence.update_layout_prefs(
             |prefs| {
                 prefs.inspector_visible = inspector_visible;
                 prefs.active_right_panel = active_right_panel;
+                prefs.plugin_panel = plugin_panel;
             },
             false,
             false,
@@ -1057,6 +1063,10 @@ impl LiliaDesktopApp {
         if let Some(panel) = parse_right_panel(&layout_prefs.active_right_panel) {
             initial.shell.active_right_panel = panel;
         }
+        initial.plugins.panel = layout_prefs
+            .plugin_panel
+            .as_deref()
+            .and_then(PanelKey::parse);
         if let Some(width_px) = layout_prefs.inspector_width_px {
             let clamped = (width_px as f32)
                 .clamp(INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX)
@@ -1238,7 +1248,7 @@ impl LiliaDesktopApp {
         initial.conversation.timeline.telemetry_context_percent = context_percent;
         initial.conversation.timeline.telemetry_cost_label = cost_label;
 
-        initial.tools.subagents.subagents = subagent_rows_from_nodes(&subagents);
+        initial.tools.subagents.subagents = subagents;
 
         if !defer_heavy_io {
             let providers = guard.list_provider_profiles()?;
@@ -1284,6 +1294,9 @@ impl LiliaDesktopApp {
         initial.shell.remote_keep_awake = remote_status.keep_awake_enabled;
         initial.shell.remote_state_label = remote_status.state.clone();
         initial.shell.remote_pc_name = remote_status.pc_name.clone();
+        initial.settings.draft_remote_pc_name = remote_status.pc_name.clone();
+        initial.settings.remote_configured_port = guard.remote_configured_port();
+        initial.settings.draft_remote_port = guard.remote_configured_port().to_string();
         initial.shell.remote_pairing_uri = remote_status
             .active_pairing
             .as_ref()
@@ -1292,10 +1305,6 @@ impl LiliaDesktopApp {
         initial.shell.remote_devices = remote_device_rows_from_status(&remote_status);
 
         if !defer_heavy_io {
-            initial.settings.memories = guard
-                .list_memories(None, None)
-                .map(|rows| rows.iter().map(memory_row_from_record).collect())
-                .unwrap_or_default();
             initial.settings.migration_runs = guard
                 .list_migration_runs()
                 .map(|rows| rows.iter().map(migration_run_row_from_record).collect())
@@ -1350,11 +1359,6 @@ impl LiliaDesktopApp {
             drop(guard);
             initial.settings.mcp_servers = self.load_mcp_server_rows(&workspace);
             initial.settings.hook_rules = self.load_hook_rule_rows_and_extras(&workspace).0;
-            let web_cfg = self.load_web_search_settings_state();
-            initial.settings.web_search_provider = web_cfg.provider;
-            initial.settings.web_search_endpoint = web_cfg.endpoint_override;
-            initial.settings.web_search_max_results = web_cfg.max_results.to_string();
-            initial.settings.web_search_has_key = web_cfg.has_api_key;
             let guard = self.harness_read();
             let active_profile_id = guard.active_profile_spec().profile_id.clone();
             initial.conversation.composer.active_profile_name = active_profile_id
@@ -1617,7 +1621,7 @@ impl LiliaDesktopApp {
         interactions: &[InteractionRequest],
         messages: &[lilia_harness::AgentMessage],
         trajectory_view: Option<&LiliaTrajectoryView>,
-        subagents: &[lilia_harness::SubagentNode],
+        subagents: &[SubagentRow],
         checkpoints: &[ConversationCheckpointInfo],
         last_copied_turn: Option<String>,
     ) -> bool {
@@ -2137,11 +2141,7 @@ impl LiliaDesktopApp {
             .timeline()
             .checkpoints()
             .set(checkpoints.to_vec());
-        let mut timeline_entries = timeline_entries_from_harness(
-            messages,
-            trajectory_view,
-            &self.composer.expanded_timeline_ids,
-        );
+        let mut timeline_entries = self.timeline_rows(store, messages, trajectory_view);
         let checkpoint_pairs: Vec<(String, usize)> = checkpoints
             .iter()
             .map(|cp| (cp.turn_id.clone(), cp.files.len()))
@@ -2203,11 +2203,7 @@ impl LiliaDesktopApp {
                 .set(terminal_rows);
         }
 
-        let subagent_rows: Vec<SubagentRow> = subagent_rows_from_nodes(subagents);
-        if store.tools().subagents().subagents().get_untracked() != subagent_rows {
-            store.tools().subagents().subagents().set(subagent_rows);
-        }
-        self.sync_subagents_live_state(store, subagents);
+        self.show_subagents(store, subagents.to_vec());
 
         self.refresh_project_commands(store);
         workspace_switched
@@ -2632,14 +2628,9 @@ impl LiliaDesktopApp {
         } else {
             let conversation_id =
                 ConversationId::new(active_conversation_id).map_err(HarnessError::from)?;
-            self.harness_read()
-                .conversation_subagents(&conversation_id)?
+            subagent_rows(&self.harness_read(), &conversation_id)?
         };
-        let subagent_rows = subagent_rows_from_nodes(&subagents);
-        if store.tools().subagents().subagents().get_untracked() != subagent_rows {
-            store.tools().subagents().subagents().set(subagent_rows);
-        }
-        self.sync_subagents_live_state(store, &subagents);
+        self.show_subagents(store, subagents);
         Ok(())
     }
 
@@ -2707,6 +2698,7 @@ impl LiliaDesktopApp {
             }
             // The agent may have changed what the project runs.
             self.refresh_project_commands(session.store);
+            self.offer_due_plugins(window_id);
             cx.flush_reactive()?;
             if changed {
                 self.search_again_soon();
@@ -2857,7 +2849,7 @@ pub(super) fn resolve_selection_with_harness(
                 ConversationId::new(&active_conversation_id).map_err(HarnessError::from)?;
             let messages = harness.conversation_messages(&conversation_id)?;
             let trajectory = harness.conversation_trajectory(&conversation_id)?;
-            let subagents = harness.conversation_subagents(&conversation_id)?;
+            let subagents = subagent_rows(harness, &conversation_id)?;
             // Without it nothing tells where a fork begins to be its own.
             let last_copied_turn = harness.last_copied_turn(&conversation_id).unwrap_or(None);
             (messages, Some(trajectory), last_copied_turn, subagents)

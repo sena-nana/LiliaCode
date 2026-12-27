@@ -35,10 +35,10 @@ use lilia_plugin_terminal::{
 use lilia_plugin_web::{WebPluginConfig, WebSearchConfig, WebToolRunner, load_web_search_config};
 use lilia_plugin_workspace::{
     CONTEXT_PROVIDER_ID, TREE_CONTEXT_PROVIDER_ID, WorkspaceError, WorkspacePluginConfig,
-    WorkspaceResolver, WorkspaceSandbox, WorkspaceToolRunner,
+    WorkspaceResolver, WorkspaceSandbox, WorkspaceToolRunner, collect_static_rules_context_items,
 };
 use lilia_product::ProductService;
-use lilia_storage::{HomeWriter, LiliaDataPaths, SqliteProductStore};
+use lilia_storage::{HomeWriter, LiliaDataPaths, PluginRecord, SqliteProductStore};
 use mutsuki_agent_adapter_anthropic::AnthropicMessagesAdapter;
 use mutsuki_agent_adapter_api::{CredentialBroker, ModelProtocolAdapter};
 use mutsuki_agent_adapter_openai::{OpenAiCompatibleAdapter, OpenAiResponsesAdapter};
@@ -97,8 +97,8 @@ use crate::extension_sources::{ExtensionSources, model_prompt_evaluator};
 use crate::gemini::{GEMINI_PROTOCOL, GeminiAdapter};
 use crate::mcp_directories::{McpDirectories, McpPlace, McpSources, McpUser, WindowWorkspace};
 use crate::memory_service::{
-    MEMORY_CONTEXT_PROVIDER_ID, MemoryService, memory_context_plugin_with_queries,
-    memory_tool_descriptors, memory_tools_plugin,
+    MEMORY_CONTEXT_PROVIDER_ID, MemoryService, memory_tool_descriptors, memory_tools_plugin,
+    scope_of_session,
 };
 use crate::mode::{LiliaMode, LiliaProfileSpec};
 use crate::model_middleware::{
@@ -119,17 +119,24 @@ use crate::prompt_engine::{
     assemble_static_system_segments, build_prompt_assembly_inspection,
     filter_user_custom_instructions,
 };
+use crate::provided_memories::{
+    MemoryQuestion, ProfilesWithMemories, ProvidedMemories, UncountedMemories, WithheldMemories,
+    drop_inactive, inactive_of_last_turn, is_memory_source, memories_of_last_turn,
+    memory_injections,
+};
 use crate::provider_config::LiliaModelLimits;
 use crate::proxy_bridge::{LocalProxyBridge, is_non_loopback_http_endpoint};
+use crate::sent_message::SentMessage;
 use crate::session_digest::UsageIncreases;
 use crate::session_store::SqliteSessionPersistence;
 use crate::subagent::{
     SessionWorkspaceOverrides, StartedBy, SubagentExecutionResult, SubagentHookDecision,
     SubagentManager, SubagentModel, SubagentNode, SubagentSpawnRequest, SubagentToolHook,
-    SubagentToolRunner, SubagentTranscriptEntry, SubagentWorktreeDiff, SubagentWorktreeMergeResult,
+    SubagentToolRunner, SubagentWorktreeDiff, SubagentWorktreeMergeResult, child_session_id,
     project_subagent_tree, tool_descriptors as subagent_tool_descriptors,
     tools_plugin as subagent_tools_plugin,
 };
+use crate::subagent_run::{SubagentTranscriptEntry, transcript};
 use crate::taken_answers::TakenAnswers;
 use crate::terminal::LiliaPtyTerminalService;
 use crate::todo::{TodoStore, todo_plugin, todo_tool_descriptor};
@@ -1423,6 +1430,7 @@ pub(crate) struct ScannedSession {
     pub session_id: String,
     pub open_turns: Vec<String>,
     pub state: Option<crate::ConversationRunState>,
+    pub subagents: crate::subagent_run::ScannedSubagents,
 }
 
 /// In-process Mutsuki AgentKit engine backed by [`HostRuntime`] + [`AgentPluginBundle`]
@@ -1455,12 +1463,13 @@ pub struct LiliaAgentEngine {
     conversation_turns: Arc<ConversationTurns>,
     checkpoint_store: Arc<WorkspaceCheckpointStore>,
     memory_service: Option<Arc<MemoryService>>,
+    profiles_with_memories: ProfilesWithMemories,
+    workspace_config: Option<WorkspacePluginConfig>,
     plan_modes: Arc<PlanModeRegistry>,
     permission_modes: Arc<PermissionModeRegistry>,
     product_store: Option<Arc<SqliteProductStore>>,
     subagent_parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
     mounted_context_providers: Arc<RwLock<BTreeSet<String>>>,
-    user_context_providers: Arc<RwLock<Vec<String>>>,
     profile_prompt_meta: ProfilePromptMetaMap,
     profile_models: Arc<Mutex<BTreeMap<String, String>>>,
     profile_providers: Arc<Mutex<BTreeMap<String, String>>>,
@@ -1493,9 +1502,24 @@ pub struct LiliaAgentEngine {
     active_tasks: Mutex<BTreeMap<String, Vec<TaskHandle>>>,
     tool_router: Arc<HookInterceptingToolRunner>,
     active_turn_ids: Arc<Mutex<BTreeMap<String, String>>>,
-    active_turn_prompts: Arc<Mutex<BTreeMap<String, String>>>,
     cancel_generations: Arc<Mutex<BTreeMap<String, u64>>>,
     cancel_notify: Arc<tokio::sync::Notify>,
+}
+
+/// What stands for the results of the calls that an ended turn left open.
+#[derive(Clone, Copy)]
+struct OpenCallResults<'a> {
+    begun: &'a str,
+    never_begun: &'a str,
+}
+
+impl<'a> OpenCallResults<'a> {
+    fn all(reason: &'a str) -> Self {
+        Self {
+            begun: reason,
+            never_begun: reason,
+        }
+    }
 }
 
 impl LiliaAgentEngine {
@@ -1657,6 +1681,7 @@ impl LiliaAgentEngine {
                 )?)
             }
         };
+        permission_modes.set_user_plugins(&creator_plugin_runtime);
         let conversation_overrides_path =
             default_conversation_overrides_path(&lilia_home, &sessions_db_path);
         let todos = Arc::new(TodoStore::open(
@@ -1805,25 +1830,23 @@ impl LiliaAgentEngine {
         let mut user_context_providers: Vec<String> = Vec::new();
         if let Some(plugins_root) = &config.plugins_root {
             mounted_context_providers.insert(CREATOR_CONTEXT_PROVIDER_ID.to_owned());
-            if let Ok(installed) = lilia_plugin_creator::list_user_plugins(plugins_root) {
-                for summary in installed {
-                    if !summary.valid {
-                        continue;
-                    }
-                    let manifest_path = plugins_root
-                        .join(&summary.plugin_id)
-                        .join(lilia_plugin_creator::MANIFEST_FILE_NAME);
-                    if let Ok(raw) = std::fs::read_to_string(&manifest_path)
-                        && let Ok(manifest) =
-                            serde_json::from_str::<lilia_plugin_creator::UserPluginManifest>(&raw)
+            let record = PluginRecord::new(&config.writer);
+            let installed = lilia_plugin_creator::list_user_plugins(plugins_root, &record);
+            for summary in installed.unwrap_or_default() {
+                if !summary.valid {
+                    continue;
+                }
+                let Ok(manifest) =
+                    lilia_plugin_creator::read_plugin_manifest(plugins_root, &summary.plugin_id)
+                else {
+                    continue;
+                };
+                // The plugin may be loaded later. Until then no profile asks these.
+                for provider in manifest.context_providers {
+                    let provider = provider.trim();
+                    if !provider.is_empty() && mounted_context_providers.insert(provider.to_owned())
                     {
-                        for cp in manifest.context_providers {
-                            let trimmed = cp.trim();
-                            if !trimmed.is_empty() && !mounted_context_providers.contains(trimmed) {
-                                mounted_context_providers.insert(trimmed.to_owned());
-                                user_context_providers.push(trimmed.to_owned());
-                            }
-                        }
+                        user_context_providers.push(provider.to_owned());
                     }
                 }
             }
@@ -1839,8 +1862,8 @@ impl LiliaAgentEngine {
         }
 
         let mounted_context_providers = Arc::new(RwLock::new(mounted_context_providers));
-        let user_context_providers = Arc::new(RwLock::new(user_context_providers));
 
+        let profiles_with_memories = ProfilesWithMemories::default();
         let mut initial_profile_prompt_meta = BTreeMap::new();
         let mut initial_profile_models = BTreeMap::new();
         let mut initial_profile_providers = BTreeMap::new();
@@ -1848,15 +1871,9 @@ impl LiliaAgentEngine {
             let mounted_guard = mounted_context_providers.read().map_err(|_| {
                 HarnessError::Runtime("mounted_context_providers lock poisoned".into())
             })?;
-            let user_providers_guard = user_context_providers.read().map_err(|_| {
-                HarnessError::Runtime("user_context_providers lock poisoned".into())
-            })?;
             for profile in &profiles {
-                let effective = filter_profile_context_providers(
-                    profile,
-                    &mounted_guard,
-                    &user_providers_guard,
-                );
+                let mut effective = filter_profile_context_providers(profile, &mounted_guard, &[]);
+                profiles_with_memories.take_from(&mut effective);
                 bundle
                     .configure_profile(&effective)
                     .map_err(|err| HarnessError::Profile(err.message))?;
@@ -1981,8 +1998,6 @@ impl LiliaAgentEngine {
             plan_modes: Arc::clone(&plan_modes),
         });
         let active_turn_ids: Arc<Mutex<BTreeMap<String, String>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
-        let active_turn_prompts: Arc<Mutex<BTreeMap<String, String>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
         let cancel_generations: Arc<Mutex<BTreeMap<String, u64>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
@@ -2141,6 +2156,7 @@ impl LiliaAgentEngine {
             .map(|manifest| manifest.plugin_id.clone())
             .collect();
 
+        let mut workspace_config = None;
         if has_workspace {
             let root_fallback = config
                 .workspace_root
@@ -2154,6 +2170,7 @@ impl LiliaAgentEngine {
             if let Some(resolver) = effective_workspace_resolver.as_ref() {
                 workspace_cfg = workspace_cfg.with_resolver(Arc::clone(resolver));
             }
+            workspace_config = Some(workspace_cfg.clone());
             let tools_loaded = conversation_tools.spread(
                 lilia_plugin_workspace::tools_plugin(workspace_cfg.clone()).build(),
                 WorkspaceToolRunner::new(workspace_cfg.clone()),
@@ -2239,7 +2256,7 @@ impl LiliaAgentEngine {
         let sync_mcp = Arc::downgrade(&mcp);
         let sync_creator = Arc::downgrade(&creator_plugin_runtime);
         let sync_mounted = Arc::clone(&mounted_context_providers);
-        let sync_user_providers = Arc::clone(&user_context_providers);
+        let sync_with_memories = profiles_with_memories.clone();
         let sync_home = lilia_home.clone();
         let on_live_reload: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let (Some(sync_mcp), Some(sync_creator)) = (sync_mcp.upgrade(), sync_creator.upgrade())
@@ -2268,17 +2285,6 @@ impl LiliaAgentEngine {
             user_tools.sort();
             user_tools.dedup();
 
-            if let Ok(mounted_guard) = sync_mounted.read()
-                && let Ok(mut user_guard) = sync_user_providers.write()
-            {
-                let active_user_cps: Vec<String> = sync_creator
-                    .active_context_providers()
-                    .into_iter()
-                    .filter(|cp| mounted_guard.contains(cp))
-                    .collect();
-                *user_guard = active_user_cps;
-            }
-
             let data_paths = LiliaDataPaths::from_home(&sync_home);
             let mut specs = crate::profile_store::load_all_profile_specs(&data_paths)
                 .unwrap_or_else(|_| {
@@ -2293,19 +2299,17 @@ impl LiliaAgentEngine {
                 }
             }
             let mounted_snapshot = sync_mounted.read().map(|g| g.clone()).unwrap_or_default();
-            let user_providers_snapshot = sync_user_providers
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_default();
+            let user_providers = sync_creator.active_context_providers();
             for spec in specs {
                 if let Ok(compiled) =
                     spec.compile_agent_profile_with_dynamic_tools(&mcp_tools, &user_tools)
                 {
-                    let effective = filter_profile_context_providers(
+                    let mut effective = filter_profile_context_providers(
                         &compiled,
                         &mounted_snapshot,
-                        &user_providers_snapshot,
+                        &user_providers,
                     );
+                    sync_with_memories.take_from(&mut effective);
                     let _ = sync_bundle.configure_profile(&effective);
                 }
             }
@@ -2340,6 +2344,7 @@ impl LiliaAgentEngine {
                 root_scope.clone(),
                 bundle.tools.clone(),
                 mounted_snapshot_for_creator,
+                PluginRecord::new(&config.writer),
             )
             .with_runtime(Arc::clone(&creator_plugin_runtime))
             .with_on_live_reload(on_live_reload);
@@ -2354,13 +2359,9 @@ impl LiliaAgentEngine {
             bootstrapper.register_loaded_plugin(creator_tools_loaded);
             bootstrapper.register_loaded_plugin(creator_ctx_loaded);
         }
-        let initial_user_cps_for_host = user_context_providers
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
         let user_plugins_loaded = lilia_plugin_creator::user_plugins_plugin_with_context_providers(
             Arc::clone(&creator_plugin_runtime),
-            &initial_user_cps_for_host,
+            &user_context_providers,
         )
         .build();
         let user_plugins_loaded = conversation_tools.spread(
@@ -2466,16 +2467,6 @@ impl LiliaAgentEngine {
                     )
                 })));
             }
-            let memory_ctx_loaded = memory_context_plugin_with_queries(
-                Arc::clone(memory_svc),
-                Arc::clone(product_store),
-                bundle.sessions.clone(),
-                Arc::clone(&active_turn_prompts),
-            )
-            .build();
-            enabled_plugins.push(memory_ctx_loaded.manifest.plugin_id.clone());
-            bootstrapper.register_loaded_plugin(memory_ctx_loaded);
-
             let memory_tools_loaded =
                 memory_tools_plugin(Arc::clone(memory_svc), Arc::clone(product_store)).build();
             enabled_plugins.push(memory_tools_loaded.manifest.plugin_id.clone());
@@ -2592,27 +2583,7 @@ impl LiliaAgentEngine {
                 {
                     return None;
                 }
-                let mut allowed = BTreeSet::new();
-                let rules = ptc_permission_modes.list_rules();
-                for rule in &rules {
-                    if rule.enabled
-                        && rule.action == PermissionRuleAction::Allow
-                        && rule.command_prefix.is_none()
-                        && rule.path_glob.is_none()
-                        && !rules.iter().any(|other| {
-                            other.enabled
-                                && other.tool == rule.tool
-                                && matches!(
-                                    other.action,
-                                    PermissionRuleAction::Deny | PermissionRuleAction::Ask
-                                )
-                                && other.command_prefix.is_none()
-                                && other.path_glob.is_none()
-                        })
-                    {
-                        allowed.insert(rule.tool.clone());
-                    }
-                }
+                let mut allowed = ptc_permission_modes.tools_always_allowed();
                 if let Some(sid) = session_id
                     && let Some(conversation_id) = resolve_conversation_id_for_session(
                         ptc_product_store.as_deref(),
@@ -2787,12 +2758,13 @@ impl LiliaAgentEngine {
             todos,
             checkpoint_store,
             memory_service: config.memory_service,
+            profiles_with_memories,
+            workspace_config,
             plan_modes,
             permission_modes,
             product_store: config.product_store.clone(),
             subagent_parent_sessions: config.subagent_parent_sessions.clone(),
             mounted_context_providers,
-            user_context_providers,
             profile_prompt_meta,
             profile_models,
             profile_providers,
@@ -2828,7 +2800,6 @@ impl LiliaAgentEngine {
             conversation_turns: Arc::default(),
             tool_router,
             active_turn_ids,
-            active_turn_prompts,
             cancel_generations,
             cancel_notify,
         })
@@ -2932,11 +2903,103 @@ impl LiliaAgentEngine {
             .collect()
     }
 
+    /// The memories for a message, or those of the turn before if the agent goes on with its work.
+    /// None if the profile has none or they cannot be read, which is no reason to stop the turn.
+    pub(crate) fn provided_memories(
+        &self,
+        session: &AgentSession,
+        message: &str,
+        sent: Option<&SentMessage>,
+    ) -> ProvidedMemories {
+        let (Some(service), Some(store)) = (&self.memory_service, &self.product_store) else {
+            return ProvidedMemories::default();
+        };
+        if !self.profiles_with_memories.contains(&session.profile_id) {
+            return ProvidedMemories::default();
+        }
+        let Some(sent) = sent.filter(|sent| !sent.goes_on()) else {
+            return ProvidedMemories {
+                injections: memories_of_last_turn(session, service),
+                uncounted: None,
+            };
+        };
+        let (project_id, conversation_id) = scope_of_session(store, &session.session_id);
+        let question = MemoryQuestion {
+            project_id: project_id.as_ref(),
+            conversation_id: conversation_id.as_ref(),
+            message,
+            first_sent_at: sent.first_sent_at,
+        };
+        let chosen = service.choose(&question, || self.rules_for(session));
+        let chosen = chosen.unwrap_or_default();
+        let injections = memory_injections(&chosen);
+        let ids = chosen.into_iter().map(|one| one.memory.id);
+        let ids: Vec<_> = ids
+            .filter(|id| !sent.counted_memories.contains(id))
+            .collect();
+        ProvidedMemories {
+            injections,
+            uncounted: (!ids.is_empty()).then(|| UncountedMemories::new(service, ids)),
+        }
+    }
+
+    /// For each attempt to send a message. What the user switched off since the memories were
+    /// chosen stays out.
+    pub(crate) fn prepare_memories(
+        &self,
+        session_id: &str,
+        memories: &ProvidedMemories,
+        metadata: &mut Option<serde_json::Value>,
+    ) {
+        if let Some(service) = &self.memory_service {
+            drop_inactive(metadata.as_mut(), service);
+        }
+        let requests = &self.adapter_middleware.memories;
+        requests.count_when_sent(session_id, memories.uncounted.clone());
+    }
+
+    /// A turn that goes on is given what its message holds, but not the memories that the user
+    /// switched off since then.
+    fn withhold_inactive_memories(&self, request: &AgentRunRequest) -> Option<WithheldMemories> {
+        let service = self.memory_service.as_ref()?;
+        let session_id = request.session_id.as_deref()?;
+        if !request.messages.is_empty() {
+            return None;
+        }
+        let session = self.get_session(session_id).ok()?;
+        let texts = inactive_of_last_turn(&session, service);
+        let requests = &self.adapter_middleware.memories;
+        (!texts.is_empty()).then(|| requests.withhold(session_id, texts))
+    }
+
+    /// The rule files as the model gets them.
+    fn rules_for(&self, session: &AgentSession) -> Vec<String> {
+        let profile = self.bundle.agent_loop.profile(&session.profile_id);
+        let providers = profile.ok().flatten().map(|it| it.context.provider_ids);
+        let is_given = |id: &String| id == CONTEXT_PROVIDER_ID;
+        let config = self.workspace_config.as_ref();
+        let Some(config) = config.filter(|_| providers.iter().flatten().any(is_given)) else {
+            return Vec::new();
+        };
+        let resolver = config.resolver();
+        let Ok(sandbox) = resolver.resolve_workspace(Some(&session.session_id)) else {
+            return Vec::new();
+        };
+        let rules = collect_static_rules_context_items(&sandbox, config, "1");
+        let rules = rules.unwrap_or_default().into_iter();
+        rules.map(|rule| rule.summary).collect()
+    }
+
     pub fn subagent_transcript(
         &self,
         subagent_id: &str,
     ) -> Result<Vec<SubagentTranscriptEntry>, HarnessError> {
-        self.subagent_manager.transcript(subagent_id)
+        let session_id = child_session_id(subagent_id);
+        let session = self
+            .get_session(&session_id)
+            .or_else(|err| self.persistence.stored(&session_id).ok_or(err))?;
+        let is_at_work = self.subagent_manager.is_at_work(subagent_id);
+        Ok(transcript(&session, is_at_work))
     }
 
     pub fn inspect_subagent_worktree_diff(
@@ -3516,12 +3579,9 @@ impl LiliaAgentEngine {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
-        let user_providers = self
-            .user_context_providers
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        let effective = filter_profile_context_providers(profile, &mounted, &user_providers);
+        let user_providers = self.creator_plugin_runtime.active_context_providers();
+        let mut effective = filter_profile_context_providers(profile, &mounted, &user_providers);
+        self.profiles_with_memories.take_from(&mut effective);
         self.bundle
             .configure_profile(&effective)
             .map_err(|err| HarnessError::Profile(err.message))?;
@@ -4031,7 +4091,9 @@ impl LiliaAgentEngine {
             .session_id
             .as_deref()
             .map(|sid| self.subagent_manager.turn_runs(sid));
+        let withheld = self.withhold_inactive_memories(&request);
         let result = self.run_locked_turn(&request, is_stopped);
+        drop(withheld);
         drop(running);
         if let (Some(session_id), Some(turn_id)) = (&request.session_id, &request.turn_id) {
             self.forget_settled_turns_before(session_id, turn_id);
@@ -4053,12 +4115,6 @@ impl LiliaAgentEngine {
                 turns.remove(&turn_id_for_cancel);
             }
         }
-        let latest_user_prompt = request
-            .messages
-            .iter()
-            .rev()
-            .find(|msg| msg.role == AgentRole::User && !msg.content.trim().is_empty())
-            .map(|msg| msg.content.trim().to_owned());
         let live_sub = session_id_for_cancel
             .as_deref()
             .map(|sid| self.bundle.model.subscribe_live(sid));
@@ -4071,15 +4127,10 @@ impl LiliaAgentEngine {
             .to_owned();
         let task_id = format!("lilia-turn:{session_label}:{seq}");
         let payload = serde_json::to_value(request)?;
-        if let Some(sid) = session_id_for_cancel.as_deref() {
-            if let Ok(mut guard) = self.active_turn_ids.lock() {
-                guard.insert(sid.to_owned(), turn_id_for_cancel.clone());
-            }
-            if let Some(prompt_text) = latest_user_prompt
-                && let Ok(mut guard) = self.active_turn_prompts.lock()
-            {
-                guard.insert(sid.to_owned(), prompt_text);
-            }
+        if let Some(sid) = session_id_for_cancel.as_deref()
+            && let Ok(mut guard) = self.active_turn_ids.lock()
+        {
+            guard.insert(sid.to_owned(), turn_id_for_cancel.clone());
         }
         let handle = match self
             .runtime
@@ -4087,13 +4138,10 @@ impl LiliaAgentEngine {
         {
             Ok(handle) => handle,
             Err(err) => {
-                if let Some(sid) = session_id_for_cancel.as_deref() {
-                    if let Ok(mut guard) = self.active_turn_ids.lock() {
-                        guard.remove(sid);
-                    }
-                    if let Ok(mut guard) = self.active_turn_prompts.lock() {
-                        guard.remove(sid);
-                    }
+                if let Some(sid) = session_id_for_cancel.as_deref()
+                    && let Ok(mut guard) = self.active_turn_ids.lock()
+                {
+                    guard.remove(sid);
                 }
                 return Err(HarnessError::Runtime(err.to_string()));
             }
@@ -4198,9 +4246,6 @@ impl LiliaAgentEngine {
 
         if let Some(sid) = session_id_for_cancel.as_deref() {
             if let Ok(mut guard) = self.active_turn_ids.lock() {
-                guard.remove(sid);
-            }
-            if let Ok(mut guard) = self.active_turn_prompts.lock() {
                 guard.remove(sid);
             }
             self.tool_router.forget_ended_turns();
@@ -4387,7 +4432,7 @@ impl LiliaAgentEngine {
             session_id,
             turn_id,
             "cancelled",
-            "Tool execution was cancelled before completion.",
+            OpenCallResults::all("Tool execution was cancelled before completion."),
             live_partial,
             asked,
         )
@@ -4398,7 +4443,7 @@ impl LiliaAgentEngine {
             session_id,
             turn_id,
             "failed",
-            "Tool execution timed out before completion.",
+            OpenCallResults::all("Tool execution timed out before completion."),
             None,
             None,
         )
@@ -4410,7 +4455,7 @@ impl LiliaAgentEngine {
         session_id: Option<&str>,
         turn_id: &str,
         terminal_status: &str,
-        tool_interrupt_reason: &str,
+        open_calls: OpenCallResults<'_>,
         live_partial: Option<String>,
         asked: Option<&AgentMessage>,
     ) -> Option<String> {
@@ -4449,7 +4494,7 @@ impl LiliaAgentEngine {
                 session,
                 turn_id,
                 terminal_status,
-                tool_interrupt_reason,
+                open_calls,
                 live_partial.clone(),
             );
             partial_output = partial;
@@ -4476,7 +4521,14 @@ impl LiliaAgentEngine {
             });
         if is_open {
             let reason = "The turn failed before the tool completed.";
-            self.finalize_interrupted_turn(session_id, turn_id, "failed", reason, None, None);
+            self.finalize_interrupted_turn(
+                session_id,
+                turn_id,
+                "failed",
+                OpenCallResults::all(reason),
+                None,
+                None,
+            );
         }
     }
 
@@ -4521,7 +4573,7 @@ impl LiliaAgentEngine {
         session: &AgentSession,
         turn_id: &str,
         terminal_status: &str,
-        tool_interrupt_reason: &str,
+        open_calls: OpenCallResults<'_>,
         live_partial: Option<String>,
     ) -> (Option<String>, Vec<AgentMessage>, Vec<AgentEventEnvelope>) {
         let sid = session.session_id.as_str();
@@ -4700,14 +4752,15 @@ impl LiliaAgentEngine {
             }
 
             for (call_id, tool_name, from_started_event) in &unresolved_calls {
+                let reason = match from_started_event {
+                    true => open_calls.begun,
+                    false => open_calls.never_begun,
+                };
                 let mut tool_meta = serde_json::to_value(AgentToolResultMetadata {
                     call_id: call_id.clone(),
                     output_ref: None,
                     is_error: true,
-                    error: Some(AgentError::new(
-                        "agent.turn_interrupted",
-                        tool_interrupt_reason,
-                    )),
+                    error: Some(AgentError::new("agent.turn_interrupted", reason)),
                 })
                 .unwrap_or_else(|_| json!({ "call_id": call_id, "is_error": true }));
                 if let Some(obj) = tool_meta.as_object_mut() {
@@ -4717,7 +4770,7 @@ impl LiliaAgentEngine {
                 }
                 appended_messages.push(AgentMessage {
                     role: AgentRole::Tool,
-                    content: tool_interrupt_reason.to_owned(),
+                    content: reason.to_owned(),
                     name: Some(tool_name.clone()),
                     metadata: Some(tool_meta),
                     parts: Vec::new(),
@@ -4745,9 +4798,7 @@ impl LiliaAgentEngine {
                         event: AgentEvent::ToolResult {
                             turn_id: turn_id.to_owned(),
                             call_id: call_id.clone(),
-                            summary: format!(
-                                "{tool_name} ({terminal_status}): {tool_interrupt_reason}"
-                            ),
+                            summary: format!("{tool_name} ({terminal_status}): {reason}"),
                             details: None,
                         },
                     });
@@ -4803,6 +4854,7 @@ impl LiliaAgentEngine {
                     session_id,
                     open_turns: crate::session_store::detect_interrupted_turns(&session),
                     state: crate::ConversationRunState::from_session(&session),
+                    subagents: crate::subagent_run::ScannedSubagents::of(&session),
                 })
             })
             .collect())
@@ -4810,9 +4862,34 @@ impl LiliaAgentEngine {
 
     /// Ends `turns`, which nothing works on, as cancelled.
     pub(crate) fn close_turns(&self, session_id: &str, turns: &[String], reason: &str) {
+        self.close_turns_with(session_id, turns, OpenCallResults::all(reason));
+    }
+
+    /// The log of a subagent says of each call without a result whether it was begun.
+    pub(crate) fn close_turns_of_subagent(&self, session_id: &str, turns: &[String]) {
+        let open_calls = OpenCallResults {
+            begun: lilia_contracts::harness_subagent_unknown_result(),
+            never_begun: lilia_contracts::harness_subagent_not_run(),
+        };
+        self.close_turns_with(session_id, turns, open_calls);
+    }
+
+    fn close_turns_with(
+        &self,
+        session_id: &str,
+        turns: &[String],
+        open_calls: OpenCallResults<'_>,
+    ) {
         for turn_id in turns {
             let session_id = Some(session_id);
-            self.finalize_interrupted_turn(session_id, turn_id, "cancelled", reason, None, None);
+            self.finalize_interrupted_turn(
+                session_id,
+                turn_id,
+                "cancelled",
+                open_calls,
+                None,
+                None,
+            );
         }
     }
 
@@ -4825,7 +4902,14 @@ impl LiliaAgentEngine {
     ) {
         let session_id = Some(session_id);
         self.record_failed_turn_event(session_id, turn_id, code, message, false);
-        self.finalize_interrupted_turn(session_id, turn_id, "failed", message, None, None);
+        self.finalize_interrupted_turn(
+            session_id,
+            turn_id,
+            "failed",
+            OpenCallResults::all(message),
+            None,
+            None,
+        );
     }
 
     pub fn resolve_approval(
@@ -6057,14 +6141,15 @@ fn rewrite_messages_context_injections(
         if let Some(meta) = msg.metadata.as_mut().and_then(|v| v.as_object_mut())
             && let Some(before) = meta.remove(AGENT_MESSAGE_CONTEXT_INJECTIONS_META)
         {
-            // The principles belong to the project, not to the profile. A turn that waits for an
-            // approval goes on with those it began with, but without a list that names a tool it
-            // no longer has.
+            // The principles and the memories do not belong to the profile. A turn that waits for
+            // an approval goes on with those it began with, but without a list that names a tool
+            // it no longer has.
             let mut kept: Vec<AgentMessageContextInjection> =
                 serde_json::from_value(before).unwrap_or_default();
             kept.retain(|injection| {
-                injection.source_kind == PRINCIPLE_SOURCE
-                    && (can_read_principles || injection.source_id != OTHER_PRINCIPLES)
+                is_memory_source(&injection.source_kind)
+                    || injection.source_kind == PRINCIPLE_SOURCE
+                        && (can_read_principles || injection.source_id != OTHER_PRINCIPLES)
             });
             let injections: Vec<_> = target_injections.iter().chain(&kept).collect();
             if !injections.is_empty()
@@ -8552,7 +8637,7 @@ mod wave1_tests {
             Some(&session.session_id),
             "turn-cancel",
             "cancelled",
-            "Tool execution was cancelled before completion.",
+            OpenCallResults::all("Tool execution was cancelled before completion."),
             None,
             None,
         );

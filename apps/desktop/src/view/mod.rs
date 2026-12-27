@@ -2,6 +2,7 @@ mod dialogs;
 mod merge_dialog;
 mod overlays;
 mod path_lists;
+mod plugin_offer_dialog;
 mod project_commands_dialog;
 mod replace_answers_dialog;
 mod restore_dialog;
@@ -21,21 +22,22 @@ use nana_ui::theme::space;
 use nana_ui::{RegionId, RegionRole, RegionState, WorkspaceLayout};
 
 pub use crate::messages::{
-    AutomationMsg, CodingMsg, ConversationMsg, DesktopMessage, MilestoneMsg, PendingConfirmAction,
-    ProjectPageMsg, SettingsMsg, ShellMsg, TerminalBrowserMsg, WorkplaceMsg,
+    AutomationMsg, CodingMsg, ConversationMsg, DesktopMessage, MemoryMsg, MilestoneMsg,
+    PendingConfirmAction, ProjectPageMsg, SettingsMsg, ShellMsg, TerminalBrowserMsg, WorkplaceMsg,
 };
 use crate::panels::{
     build_automation_editor, build_center_stage, build_complete_early_dialog,
-    build_enlarged_diagram, build_left_rail, build_new_milestone_dialog, build_new_task_dialog,
-    build_start_early_dialog, left_rail::build_sidebar_context_menu,
+    build_enlarged_diagram, build_left_rail, build_merge_memories_dialog,
+    build_new_milestone_dialog, build_new_task_dialog, build_start_early_dialog,
+    left_rail::build_sidebar_context_menu,
 };
 use crate::store::{
     AssetsStoreStoreFields, AutomationsStoreStoreFields, BrowserStoreStoreFields,
-    ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, MergeStoreStoreFields,
-    ModalSurface, ProjectPageStoreStoreFields, SettingsEditor, SettingsStoreStoreFields,
-    ShellStoreStoreFields, SubagentsStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, WorkplaceStoreStoreFields, activate_dock_tab,
-    dock_id_for_tab, normalize_right_panel,
+    ConversationOverlaysStoreStoreFields, ConversationStoreStoreFields, MemoriesStoreStoreFields,
+    MergeStoreStoreFields, ModalSurface, ProjectPageStoreStoreFields, SettingsEditor,
+    SettingsStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
+    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
+    WorkplaceStoreStoreFields, activate_dock_tab, dock_id_for_tab, normalize_right_panel,
 };
 
 const TOAST_MAX_WIDTH: f32 = 460.0;
@@ -117,10 +119,12 @@ pub struct MountedWorkbenchHandles {
     pub workspace_settings_dialog: Entity<Dialog>,
     pub merge_dialog: Entity<Dialog>,
     pub project_commands_dialog: Entity<Dialog>,
+    pub plugin_offer_dialog: Entity<Dialog>,
     pub replace_answers_dialog: Entity<Dialog>,
     pub new_task_dialog: Entity<Dialog>,
     pub start_early_dialog: Entity<Dialog>,
     pub new_milestone_dialog: Entity<Dialog>,
+    pub merge_memories_dialog: Entity<Dialog>,
     pub automation_editor: Entity<Dialog>,
     pub complete_early_dialog: Entity<Dialog>,
     pub enlarged_diagram_dialog: Entity<Dialog>,
@@ -318,8 +322,8 @@ pub fn mount_workbench_view_with_handles(
                         (
                             new_milestone_dialog,
                             automation_editor,
-                            (complete_early_dialog, enlarged_diagram_dialog),
-                            project_commands_dialog,
+                            (complete_early_dialog, enlarged_diagram_dialog, merge_memories_dialog),
+                            (project_commands_dialog, plugin_offer_dialog),
                             replace_answers_dialog,
                         ),
                         sidebar_context_menu,
@@ -350,11 +354,13 @@ pub fn mount_workbench_view_with_handles(
         let workspace_settings_dialog_ref = entity_ref::<Dialog>();
         let merge_dialog_ref = entity_ref::<Dialog>();
         let project_commands_dialog_ref = entity_ref::<Dialog>();
+        let plugin_offer_dialog_ref = entity_ref::<Dialog>();
         let replace_answers_dialog_ref = entity_ref::<Dialog>();
         let new_task_dialog_ref = entity_ref::<Dialog>();
         let start_early_dialog_ref = entity_ref::<Dialog>();
         let new_milestone_dialog_ref = entity_ref::<Dialog>();
         let automation_editor_ref = entity_ref::<Dialog>();
+        let merge_memories_dialog_ref = entity_ref::<Dialog>();
         let complete_early_dialog_ref = entity_ref::<Dialog>();
         let enlarged_diagram_dialog_ref = entity_ref::<Dialog>();
         let sidebar_context_menu_ref = entity_ref::<AnchoredActionMenu>();
@@ -393,8 +399,11 @@ pub fn mount_workbench_view_with_handles(
             store,
             project_commands_dialog_ref,
         );
+        let plugin_offer_dialog =
+            plugin_offer_dialog::build_plugin_offer_dialog(store, plugin_offer_dialog_ref);
         let new_task_dialog = build_new_task_dialog(store, new_task_dialog_ref);
         let start_early_dialog = build_start_early_dialog(store, start_early_dialog_ref);
+        let merge_memories_dialog = build_merge_memories_dialog(store, merge_memories_dialog_ref);
         let new_milestone_dialog = build_new_milestone_dialog(store, new_milestone_dialog_ref);
         let automation_editor = build_automation_editor(store, automation_editor_ref);
         let complete_early_dialog = build_complete_early_dialog(store, complete_early_dialog_ref);
@@ -454,11 +463,13 @@ pub fn mount_workbench_view_with_handles(
         .overlay(new_task_dialog)
         .overlay(start_early_dialog)
         .overlay(new_milestone_dialog)
+        .overlay(merge_memories_dialog)
         .overlay(automation_editor)
         .overlay(complete_early_dialog)
         .overlay(enlarged_diagram_dialog)
         .overlay(sidebar_context_menu)
         .overlay(replace_answers_dialog)
+        .overlay(plugin_offer_dialog)
         .overlay(project_commands_dialog);
 
         let root = widget(Stack::fill_column(0.0).with_layout(|layout| {
@@ -493,8 +504,12 @@ pub fn mount_workbench_view_with_handles(
                             (
                                 new_milestone_dialog_ref,
                                 automation_editor_ref,
-                                (complete_early_dialog_ref, enlarged_diagram_dialog_ref),
-                                project_commands_dialog_ref,
+                                (
+                                    complete_early_dialog_ref,
+                                    enlarged_diagram_dialog_ref,
+                                    merge_memories_dialog_ref,
+                                ),
+                                (project_commands_dialog_ref, plugin_offer_dialog_ref),
                                 replace_answers_dialog_ref,
                             ),
                             sidebar_context_menu_ref,
@@ -521,10 +536,12 @@ pub fn mount_workbench_view_with_handles(
         let merge_dialog_id = merge_dialog.stable_id();
         let replace_answers_dialog_id = replace_answers_dialog.stable_id();
         let project_commands_dialog_id = project_commands_dialog.stable_id();
+        let plugin_offer_dialog_id = plugin_offer_dialog.stable_id();
         let new_task_dialog_id = new_task_dialog.stable_id();
         let start_early_dialog_id = start_early_dialog.stable_id();
         let new_milestone_dialog_id = new_milestone_dialog.stable_id();
         let automation_editor_id = automation_editor.stable_id();
+        let merge_memories_dialog_id = merge_memories_dialog.stable_id();
         let complete_early_dialog_id = complete_early_dialog.stable_id();
         let enlarged_diagram_dialog_id = enlarged_diagram_dialog.stable_id();
         let sidebar_context_menu_id = sidebar_context_menu.stable_id();
@@ -551,6 +568,11 @@ pub fn mount_workbench_view_with_handles(
                 && store.project_page().new_milestone_open().get_untracked()
             {
                 view_cx.dispatch_program_all(DesktopMessage::from(MilestoneMsg::HideNew));
+            }
+            if closing.root == merge_memories_dialog_id
+                && store.memories().merging_open().get_untracked()
+            {
+                view_cx.dispatch_program_all(DesktopMessage::from(MemoryMsg::HideMerge));
             }
             if closing.root == automation_editor_id
                 && store
@@ -585,6 +607,13 @@ pub fn mount_workbench_view_with_handles(
             {
                 view_cx.dispatch_program_all(DesktopMessage::from(
                     ShellMsg::AnswerProjectCommands(false),
+                ));
+            }
+            if closing.root == plugin_offer_dialog_id
+                && ModalSurface::PluginOffer.is_open_untracked(store)
+            {
+                view_cx.dispatch_program_all(DesktopMessage::from(
+                    crate::messages::PluginMsg::AnswerOffer { allowed: false },
                 ));
             }
             if closing.root == replace_answers_dialog_id
@@ -756,10 +785,12 @@ pub fn mount_workbench_view_with_handles(
         workspace_settings_dialog,
         merge_dialog,
         project_commands_dialog,
+        plugin_offer_dialog,
         replace_answers_dialog,
         new_task_dialog,
         start_early_dialog,
         new_milestone_dialog,
+        merge_memories_dialog,
         automation_editor,
         complete_early_dialog,
         enlarged_diagram_dialog,

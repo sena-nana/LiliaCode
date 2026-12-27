@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lilia_contracts::ConversationId;
 
 /// When the user stopped which conversation. A run asks here whether it was stopped since it was
 /// wanted, because it may have no session and no task yet that could be cancelled.
-#[derive(Debug, Default)]
-pub(crate) struct ConversationStops(Mutex<Stops>);
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ConversationStops(Arc<Mutex<Stops>>);
 
 #[derive(Debug, Default)]
 struct Stops {
@@ -23,9 +23,31 @@ impl StopMark {
     pub(crate) const BEFORE_ALL: Self = Self(0);
 }
 
+/// Whether a conversation was stopped since a point.
+#[derive(Clone, Debug)]
+pub(crate) struct StopWatch {
+    stops: ConversationStops,
+    conversation: ConversationId,
+    since: StopMark,
+}
+
+impl StopWatch {
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stops.is_stopped_since(&self.conversation, self.since)
+    }
+}
+
 impl ConversationStops {
     pub(crate) fn mark(&self) -> StopMark {
         StopMark(self.lock().count)
+    }
+
+    pub(crate) fn watch(&self, conversation: &ConversationId, since: StopMark) -> StopWatch {
+        StopWatch {
+            stops: self.clone(),
+            conversation: conversation.clone(),
+            since,
+        }
     }
 
     pub(crate) fn stop(&self, conversation: &ConversationId) {

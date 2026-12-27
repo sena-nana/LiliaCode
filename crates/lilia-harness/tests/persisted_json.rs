@@ -1,9 +1,9 @@
 //! JSON that existing homes and scripts hold. Its keys must survive renames.
 
+use lilia_contracts::MemoryScope;
 use lilia_harness::{
     AutomationRunRecord, AutomationRunStatus, AutomationSpec, ContextCompactionReport,
-    LiliaPermissionMode, MemoryRecord, MemoryScope, MemorySource, PreparedConversationTurn,
-    SaveAutomationInput, SaveMemoryInput,
+    LiliaPermissionMode, PreparedConversationTurn, SaveAutomationInput,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -64,40 +64,11 @@ fn conversation_scoped_records_keep_their_json() {
     assert_eq!(run.conversation_id.as_deref(), Some("task-1"));
     assert_eq!(run.run_status, AutomationRunStatus::WaitingApproval);
 
-    let memory: MemoryRecord = load(json!({
-        "id": "memory-1",
-        "scope": "conversation",
-        "project_id": "project-1",
-        "task_id": "task-1",
-        "title": "Style",
-        "content": "Short answers",
-        "tags": ["style"],
-        "source": "auto_extracted",
-        "created_at_ms": 1,
-        "updated_at_ms": 2,
-        "last_accessed_at": 3,
-        "hit_count": 4
-    }));
-    assert_eq!(memory.scope, MemoryScope::Conversation);
     assert_eq!(
         serde_json::from_value::<MemoryScope>(json!("task")).unwrap(),
         MemoryScope::Conversation,
         "homes and scripts from before the split"
     );
-    assert_eq!(memory.conversation_id.as_deref(), Some("task-1"));
-    assert_eq!(memory.source, MemorySource::AutoExtracted);
-
-    let input: SaveMemoryInput = load(json!({
-        "id": "memory-1",
-        "scope": "conversation",
-        "project_id": "project-1",
-        "task_id": "task-1",
-        "title": "Style",
-        "content": "Short answers",
-        "tags": ["style"],
-        "source": "manual"
-    }));
-    assert_eq!(input.conversation_id.as_deref(), Some("task-1"));
 
     let turn: PreparedConversationTurn = load(json!({
         "task_id": "task-1",

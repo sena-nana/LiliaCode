@@ -11,10 +11,10 @@ use crate::messages::{AssetMsg, TasksLoaded};
 use crate::store::{AssetDraft, AssetsStoreStoreFields, new_asset_key, task_untracked};
 use crate::tests::replace_answers::Conversation;
 use target_ids::{
-    ASSET_CANCEL, ASSET_DELETE, ASSET_HISTORY, ASSET_HISTORY_BACK, ASSET_HISTORY_OLDER, ASSET_MENU,
-    ASSET_RESTORE, ASSET_SAVE, ASSET_TITLE, PRINCIPLE_EXAMPLES, PRINCIPLE_SCOPE, PRINCIPLE_TEXT,
-    PRINCIPLE_USAGE, PRINCIPLES_NEW, TASK_DROP_EDITS, TASK_KEEP_EDITS, TASK_PRINCIPLES,
-    TASK_SAVE_EDITS,
+    ASSET_CANCEL, ASSET_DELETE, ASSET_HISTORY, ASSET_MENU, ASSET_SAVE, ASSET_TITLE,
+    PRINCIPLE_EXAMPLES, PRINCIPLE_SCOPE, PRINCIPLE_TEXT, PRINCIPLE_USAGE, PRINCIPLES_NEW,
+    TASK_DROP_EDITS, TASK_KEEP_EDITS, TASK_PRINCIPLES, TASK_SAVE_EDITS, VERSIONS_BACK,
+    VERSIONS_OLDER, VERSIONS_RESTORE,
 };
 
 pub(super) fn content(title: &str, text: &str, scope: &str) -> DesignPrinciple {
@@ -49,7 +49,7 @@ pub(super) fn row(asset: &ProjectAsset) -> String {
 }
 
 pub(super) fn version(number: u32) -> String {
-    target_ids::asset_version_target_id(number)
+    target_ids::version_target_id(number)
 }
 
 impl Page {
@@ -483,12 +483,12 @@ fn an_old_version_is_compared_and_restored_as_a_new_one() {
     assert!(page.is_focused(&version(2)));
     assert!(page.name(&version(2)).ends_with("，当前"));
     page.click(&version(2));
-    assert!(page.is_disabled(ASSET_RESTORE));
+    assert!(page.is_disabled(VERSIONS_RESTORE));
     page.click(&version(1));
 
     let inbox = page.desk.app.run_in_background();
     let release = page.hold();
-    page.press_enter_at(ASSET_RESTORE);
+    page.press_enter_at(VERSIONS_RESTORE);
     let id = asset.id.as_str().to_owned();
     page.desk.send(AssetMsg::Restore(id));
     drop(release);
@@ -499,7 +499,7 @@ fn an_old_version_is_compared_and_restored_as_a_new_one() {
     assert_eq!(restored.current.restored_from, Some(1));
     assert!(page.is_focused(&version(3)));
     assert!(page.name(&version(3)).contains("恢复自版本 1"));
-    page.press_enter_at(ASSET_HISTORY_BACK);
+    page.press_enter_at(VERSIONS_BACK);
     assert!(page.is_focused(ASSET_HISTORY));
 }
 
@@ -513,13 +513,13 @@ fn a_version_is_not_restored_over_a_change_the_user_has_not_seen() {
     page.click(ASSET_HISTORY);
     page.click(&version(1));
     page.agent_writes(&asset, becomes(content("标题", "第三版", "")));
-    page.click(ASSET_RESTORE);
+    page.click(VERSIONS_RESTORE);
     // The second press of a double click.
-    page.click(ASSET_RESTORE);
+    page.click(VERSIONS_RESTORE);
     assert_eq!(page.asset(&asset.id).current.number, 3);
     assert!(page.is_shown(&version(3)));
     page.click(&version(1));
-    page.click(ASSET_RESTORE);
+    page.click(VERSIONS_RESTORE);
     assert_eq!(text_of(&page.asset(&asset.id)).text, "第一版");
 }
 
@@ -533,8 +533,8 @@ fn edits_stay_when_an_old_version_is_restored() {
     page.type_into(PRINCIPLE_SCOPE, "我的范围");
     page.click(ASSET_HISTORY);
     page.click(&version(1));
-    page.click(ASSET_RESTORE);
-    page.click(ASSET_HISTORY_BACK);
+    page.click(VERSIONS_RESTORE);
+    page.click(VERSIONS_BACK);
     page.click(ASSET_SAVE);
     let saved = page.asset(&asset.id);
     assert_eq!(text_of(&saved), &content("标题", "第一版", "我的范围"));
@@ -551,9 +551,9 @@ fn old_versions_are_read_in_parts_and_only_for_their_principle() {
     page.click(&row(&asset));
     page.click(ASSET_HISTORY);
     assert!(page.is_shown(&version(6)) && !page.is_shown(&version(5)));
-    page.click(ASSET_HISTORY_OLDER);
+    page.click(VERSIONS_OLDER);
     assert!(page.is_shown(&version(1)));
-    assert!(!page.is_shown(ASSET_HISTORY_OLDER));
+    assert!(!page.is_shown(VERSIONS_OLDER));
     // What was read stays when a new version comes.
     page.agent_writes(&asset, becomes(content("标题", "26", "")));
     page.hear_of(&asset);
@@ -583,9 +583,9 @@ fn versions_that_could_not_be_read_are_read_again() {
         before: None,
         read: None,
     });
-    page.click(target_ids::ASSET_HISTORY_RETRY);
+    page.click(target_ids::VERSIONS_RETRY);
     page.settle(&inbox);
-    assert!(!page.is_shown(target_ids::ASSET_HISTORY_RETRY));
+    assert!(!page.is_shown(target_ids::VERSIONS_RETRY));
     assert!(page.is_shown(&version(1)));
 }
 
@@ -916,8 +916,8 @@ fn a_restore_that_failed_is_told_after_the_versions_were_left() {
     page.click(&version(1));
     let inbox = page.desk.app.run_in_background();
     let release = page.hold();
-    page.click(ASSET_RESTORE);
-    page.click(ASSET_HISTORY_BACK);
+    page.click(VERSIONS_RESTORE);
+    page.click(VERSIONS_BACK);
     page.agent_writes(&asset, becomes(content("标题", "第三版", "")));
     drop(release);
     page.settle(&inbox);
@@ -937,9 +937,9 @@ fn a_restore_that_its_deleted_project_dropped_is_told() {
         page.click(&version(1));
         let inbox = page.desk.app.run_in_background();
         let release = page.hold();
-        page.click(ASSET_RESTORE);
+        page.click(VERSIONS_RESTORE);
         if leaves {
-            page.click(ASSET_HISTORY_BACK);
+            page.click(VERSIONS_BACK);
         }
         page.delete_project();
         drop(release);
@@ -1015,10 +1015,10 @@ fn a_held_enter_presses_only_once() {
     focus(&mut window, &version(1));
     window.press("Enter", false);
     window.running.turn_for(Duration::from_millis(50));
-    focus(&mut window, ASSET_RESTORE);
+    focus(&mut window, VERSIONS_RESTORE);
     hold_enter(&mut window);
     assert_eq!(service.asset(&first.id).unwrap().current.number, 2);
-    focus(&mut window, ASSET_HISTORY_BACK);
+    focus(&mut window, VERSIONS_BACK);
     window.press("Enter", false);
     hold_enter(&mut window);
     assert!(principles.history().with(Option::is_none));
@@ -1257,7 +1257,7 @@ fn principles_fit_in_both_themes() {
             shot(&mut page, "versions");
             page.click(&version(1));
             shot(&mut page, "changes");
-            page.click(ASSET_HISTORY_BACK);
+            page.click(VERSIONS_BACK);
             page.type_into(PRINCIPLE_SCOPE, "我的范围");
             shot(&mut page, "unsaved");
             let scope = format!("代理在 {width} 写的 {name}");

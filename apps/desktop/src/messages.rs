@@ -2,23 +2,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use lilia_contracts::{
-    AssetKind, MilestoneId, MilestoneNote, ProductMilestone, ProductRevision, ProductTask,
-    ProductTaskStatus, ProjectAsset, ProjectAssetId, TaskId,
+    AssetKind, MemoryState, MilestoneId, MilestoneNote, ProductMemory, ProductMilestone,
+    ProductRevision, ProductTask, ProductTaskStatus, ProjectAsset, ProjectAssetId, TaskId,
 };
 use lilia_harness::{
     BrowserScope, CheckpointRestoreResult, ConversationChanges, DiscoveredProviderModel,
     ProviderConnectionTestResult, UsageRange,
 };
-use lilia_product::{AssetChange, AssetVersions, MilestoneChange, TaskChange};
+use lilia_product::{
+    AssetChange, AssetVersions, MemoryChange, MemoryPairs, MemoryVersions, MilestoneChange,
+    TaskChange,
+};
 use nana_ui::runtime::{ActionId, StableNodeId};
 use nana_ui::settings::AppearanceEvent;
 use nana_ui::theme::ThemeAppearance;
 use nana_ui_platform::WindowId;
 
+use crate::plugin_results::PanelKey;
 use crate::store::{
-    AwaitedMessage, ChangeView, ConversationRow, DiagramPart, MessageHits, MilestoneField,
-    OutputAct, OutputGroup, OutputsAnswer, OverviewAnswer, ReviewComment, SettingsSection,
-    TaskAgents, TaskField, UsageAnswer, WorkbenchTab,
+    AwaitedMessage, ChangeView, ConversationRow, DiagramPart, MemoryOrigin, MemoryUse, MessageHits,
+    MilestoneField, OutputAct, OutputGroup, OutputsAnswer, OverviewAnswer, ReviewComment,
+    SettingsSection, TaskAgents, TaskField, UsageAnswer, WorkbenchTab,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,7 +78,13 @@ pub enum PendingConfirmAction {
         scope: String,
     },
     DeleteGlobalSkill(String),
-    DeleteMemory(String),
+    DeleteMemory {
+        /// As the user saw it when asked.
+        seen: Box<ProductMemory>,
+        message: String,
+    },
+    /// What the user wrote for a new one is lost.
+    DropNewMemory,
     DeleteAutomation {
         id: String,
         is_running: bool,
@@ -136,6 +146,30 @@ pub struct MergeDone {
     pub pull_request: Option<String>,
     /// How removing the worktree went, if that was asked for.
     pub removal: Option<Result<RemovedWorktree, String>>,
+}
+
+#[derive(Debug)]
+pub enum PluginMsg {
+    /// Runs the ticked ones of the plugins that were found, or none.
+    AnswerOffer {
+        allowed: bool,
+    },
+    ShowInterface {
+        plugin_id: String,
+        shown: bool,
+    },
+    /// The choice was recorded, or could not be.
+    InterfaceChosen(String),
+    /// Puts the text of a command into the composer.
+    RunCommand {
+        plugin_id: String,
+        command: String,
+    },
+    OpenPanel(PanelKey),
+    /// The user looked for new plugins.
+    Refreshed,
+    /// Goes to the step that the result in the panel is from.
+    ShowPanelStep,
 }
 
 #[derive(Debug)]
@@ -234,14 +268,13 @@ pub struct ConversationSelectionPayload {
     pub messages: Vec<lilia_harness::AgentMessage>,
     pub trajectory: Option<lilia_harness::LiliaTrajectoryView>,
     pub last_copied_turn: Option<String>,
-    pub subagents: Vec<lilia_harness::SubagentNode>,
+    pub subagents: Vec<crate::store::SubagentRow>,
     pub interactions: Vec<lilia_harness::InteractionRequest>,
     pub checkpoints: Vec<ConversationCheckpointInfo>,
 }
 
 #[derive(Debug)]
 pub struct M10SettingsPayload {
-    pub memories: Vec<crate::store::MemoryItemRow>,
     pub migration_runs: Vec<crate::store::MigrationRunRow>,
     pub custom_profiles: Vec<crate::store::CustomProfileRow>,
 }
@@ -251,7 +284,6 @@ pub struct ProvidersSyncPayload {
     pub rows: Vec<crate::store::ProviderProfileRow>,
     pub env_rows: Vec<crate::store::DetectedEnvProviderRow>,
     pub provider_ready: bool,
-    pub web_search_cfg: Option<(String, String, String, u32, bool)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -923,6 +955,20 @@ pub enum CodingMsg {
     },
     AbortSubagent(String),
     ToggleSubagentTranscript(String),
+    ReloadSubagentTranscript,
+    /// Empty if the user would rather leave it.
+    AskToContinueSubagent(String),
+    ContinueSubagent(String),
+    /// It works again, or why it does not.
+    SubagentContinued {
+        conversation_id: String,
+        subagent_id: String,
+        result: Result<(), String>,
+    },
+    SubagentsSynced {
+        conversation_id: String,
+        rows: Vec<crate::store::SubagentRow>,
+    },
     WorkspaceFilesLoaded {
         generation: u64,
         project_id: String,
@@ -1373,6 +1419,10 @@ pub enum SettingsMsg {
     OpenEditor(crate::store::SettingsEditor),
     CloseEditor,
     SetCapabilitiesSubtab(&'static str),
+    /// By its key.
+    ToggleAgent(String),
+    ShowAllAgentTools,
+    OpenAgentFile(std::path::PathBuf),
     SetAdvancedSubtab(&'static str),
     ToggleProviderAdvanced,
     ApplyProviderPreset(String),
@@ -1381,6 +1431,7 @@ pub enum SettingsMsg {
     ScaffoldPlugin,
     ValidatePlugin(String),
     ReloadPlugin(String),
+    AllowPlugin(lilia_harness::PluginStart),
     SaveProviderProfile,
     EditProviderProfile(String),
     TestProviderConnection(Option<String>),
@@ -1439,11 +1490,22 @@ pub enum SettingsMsg {
     SetWebSearchMaxResults(String),
     SaveWebSearchConfig,
     ClearWebSearchApiKey,
+    WebSearchRead(crate::store::WebSearchSettingsState),
+    WebSearchKeyRead {
+        provider: String,
+        has_key: bool,
+    },
+    /// Tells what was sent, because the user may go on typing meanwhile.
+    WebSearchSaved {
+        window: WindowId,
+        sent: crate::store::WebSearchForm,
+        result: Result<crate::store::WebSearchSettingsState, String>,
+    },
+    WebSearchKeyCleared {
+        provider: String,
+        result: Result<crate::store::WebSearchSettingsState, String>,
+    },
     SetDraftPluginKind(&'static str),
-    SetDraftMemoryScope(&'static str),
-    SaveMemory,
-    EditMemory(String),
-    CancelEditMemory,
     SetDraftProfileBaseMode(&'static str),
     SaveCustomProfile,
     EditCustomProfile(String),
@@ -1484,25 +1546,13 @@ pub enum SettingsMsg {
         introspection: Option<lilia_harness::RuntimeIntrospection>,
         error: Option<String>,
     },
-    M10OperationCompleted {
-        payload: Box<M10SettingsPayload>,
-        toast: Option<(&'static str, String)>,
-        clear_memory_draft: bool,
-        error: Option<String>,
-    },
+    /// The remote control was changed. The windows read it themselves, because the answers of two
+    /// changes may come in any order.
     RemoteSynced {
-        status: Option<lilia_harness::RemoteControlStatus>,
-        keep_awake_changed: Option<bool>,
-        host_enabled_changed: Option<bool>,
         toast: Option<(&'static str, String)>,
         error: Option<String>,
     },
     RemoteToggleRequireHmac,
-    RemoteRequireHmacSynced {
-        require_hmac: Option<bool>,
-        toast: Option<(&'static str, String)>,
-        error: Option<String>,
-    },
     OpenLiliaHomeDir,
     AddDraftProviderModel(String),
     ToggleDraftProviderModel(String),
@@ -1519,8 +1569,6 @@ pub enum SettingsMsg {
     },
     UnloadPlugin(String),
     DeletePlugin(String),
-    SetMemoryFilterScope(&'static str),
-    SetMemorySearchQuery(String),
     // Wave 2 desktop-settings additions
     EditPermissionRule(String),
     CancelEditPermissionRule,
@@ -1965,17 +2013,111 @@ pub struct AssetChangeDone {
     pub id: String,
     pub kind: AssetKind,
     pub change: AssetChange,
-    pub result: AssetChangeResult,
+    pub result: ChangeResult<ProjectAsset>,
 }
 
 #[derive(Clone, Debug)]
-pub enum AssetChangeResult {
-    Saved(Box<ProjectAsset>),
+pub enum ChangeResult<T> {
+    Saved(Box<T>),
     /// By this change or before it.
     Deleted,
     /// Somebody else changed it first. This is how it is now.
-    Late(Box<ProjectAsset>),
+    Late(Box<T>),
     Refused(String),
+}
+
+#[derive(Debug)]
+pub enum MemoryMsg {
+    /// Memories changed, wherever that was.
+    Changed,
+    /// Reads them anew.
+    Load,
+    /// Those of every state, or `None` if they could not be read.
+    Loaded(Option<Vec<ProductMemory>>),
+    Open(String),
+    /// Goes on with the memory that is being written, or begins one.
+    OpenNew,
+    /// Asks first if there is something to lose.
+    CancelNew,
+    Close,
+    Save(String),
+    /// Or why it was not created.
+    Created(Result<Box<ProductMemory>, String>),
+    KeepEdits(String),
+    DropEdits(String),
+    SetState {
+        id: String,
+        state: MemoryState,
+    },
+    /// Asks first.
+    Delete(String),
+    ChangeDone(Box<MemoryChangeDone>),
+    OriginRead(Box<MemoryOrigin>),
+    OpenHistory(String),
+    CloseHistory,
+    /// Reads the versions below those that are shown, or again what could not be read.
+    ReadVersions,
+    VersionsRead {
+        id: String,
+        /// The version below which was read. `None` if from the newest one on.
+        before: Option<u32>,
+        read: Option<MemoryVersions>,
+    },
+    /// Writes the content of the chosen version as a new one.
+    Restore(String),
+    /// `None` if the comparison was given up.
+    PairsFound(Option<MemoryPairs>),
+    /// Decides on what may need tidying and has this key.
+    Tidy {
+        key: String,
+        id: String,
+        change: MemoryChange,
+    },
+    OpenMerge([String; 2]),
+    /// Which of the two stays.
+    KeepOfMerge(usize),
+    /// Keeps what the user wrote.
+    HideMerge,
+    CancelMerge,
+    Merge,
+    Merged {
+        ids: [String; 2],
+        /// The one that stays, or why they were not merged.
+        result: Result<Box<ProductMemory>, String>,
+    },
+    UndoMerge,
+    MergeUndone(MemoryMergeUndone),
+    /// Lists the memories below the answer of this turn, or no longer.
+    ToggleUses(String),
+    /// Shows what the memory said at that time, or no longer.
+    ToggleUsedText(MemoryUse),
+    /// Shows it in the settings, or all of them.
+    ViewUsed(Option<String>),
+    ChangeUsed(MemoryUse, MemoryChange),
+    ChangeUsedAgain(MemoryUse),
+    UsedChanged {
+        place: MemoryUse,
+        change: MemoryChange,
+        result: ChangeResult<ProductMemory>,
+    },
+}
+
+#[derive(Debug)]
+pub enum MemoryMergeUndone {
+    /// `false` if what stays was changed since and still says so.
+    Done {
+        content_restored: bool,
+    },
+    /// There is nothing left to undo.
+    TooLate,
+    Failed,
+}
+
+#[derive(Debug)]
+pub struct MemoryChangeDone {
+    pub id: String,
+    pub change: MemoryChange,
+    pub result: ChangeResult<ProductMemory>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2032,6 +2174,8 @@ pub enum DesktopMessage {
     Workplace(WorkplaceMsg),
     ProjectPage(ProjectPageMsg),
     Outputs(OutputsMsg),
+    Memory(MemoryMsg),
+    Plugin(PluginMsg),
     TerminalBrowser(TerminalBrowserMsg),
     Settings(SettingsMsg),
     BackgroundTasksFinished,
@@ -2052,6 +2196,16 @@ impl DesktopMessage {
             Self::Coding(CodingMsg::LspDiagnosticsPublished(file)) => {
                 Some(CodingMsg::LspDiagnosticsPublished(file.clone()).into())
             }
+            Self::Coding(CodingMsg::SubagentsSynced {
+                conversation_id,
+                rows,
+            }) => Some(
+                CodingMsg::SubagentsSynced {
+                    conversation_id: conversation_id.clone(),
+                    rows: rows.clone(),
+                }
+                .into(),
+            ),
             Self::Conversation(ConversationMsg::SubagentApprovalsSynced(rows)) => {
                 Some(ConversationMsg::SubagentApprovalsSynced(rows.clone()).into())
             }
@@ -2070,14 +2224,7 @@ impl DesktopMessage {
 
     /// What another window has to take in once the window it was sent from has closed, because it
     /// changes more than that window.
-    pub(crate) fn after_its_window(mut self) -> Option<Self> {
-        if let Self::Settings(SettingsMsg::M10OperationCompleted {
-            clear_memory_draft, ..
-        }) = &mut self
-        {
-            // The drafts of the other window are not what was saved.
-            *clear_memory_draft = false;
-        }
+    pub(crate) fn after_its_window(self) -> Option<Self> {
         matches!(
             self,
             Self::Conversation(
@@ -2096,7 +2243,9 @@ impl DesktopMessage {
                     }
             ) | Self::Workplace(WorkplaceMsg::PlaceSettled(_))
                 | Self::Settings(
-                    SettingsMsg::M10OperationCompleted { .. } | SettingsMsg::RemoteSynced { .. }
+                    SettingsMsg::RemoteSynced { .. }
+                        | SettingsMsg::WebSearchSaved { .. }
+                        | SettingsMsg::WebSearchKeyCleared { .. }
                 )
                 | Self::ProjectPage(ProjectPageMsg::Automation(
                     AutomationMsg::Changed
@@ -2132,6 +2281,12 @@ impl From<WorkplaceMsg> for DesktopMessage {
     }
 }
 
+impl From<PluginMsg> for DesktopMessage {
+    fn from(msg: PluginMsg) -> Self {
+        Self::Plugin(msg)
+    }
+}
+
 impl From<ProjectPageMsg> for DesktopMessage {
     fn from(msg: ProjectPageMsg) -> Self {
         Self::ProjectPage(msg)
@@ -2141,6 +2296,12 @@ impl From<ProjectPageMsg> for DesktopMessage {
 impl From<OutputsMsg> for DesktopMessage {
     fn from(msg: OutputsMsg) -> Self {
         Self::Outputs(msg)
+    }
+}
+
+impl From<MemoryMsg> for DesktopMessage {
+    fn from(msg: MemoryMsg) -> Self {
+        Self::Memory(msg)
     }
 }
 

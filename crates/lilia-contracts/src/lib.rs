@@ -23,12 +23,15 @@ mod handoff;
 mod ids;
 mod memory;
 mod milestone;
+mod plugin_ui;
 mod project;
 mod projection;
 mod remote;
 mod revision;
 mod secret;
+mod shown_text;
 mod sidebar;
+mod subagent;
 mod task;
 mod terminal;
 mod workflow;
@@ -52,8 +55,9 @@ pub use assistant::{
     harness_compaction_request_instruction, harness_compaction_system_instruction,
     harness_core_prompt, harness_minimal_core_prompt, harness_mode_addendum, harness_model_overlay,
     harness_plan_mode_active_reminder, harness_plan_mode_approved_reminder,
-    harness_plan_mode_exited_reminder, harness_subagent_baseline, harness_subagent_role_names,
-    harness_subagent_role_prompt, harness_windows_platform_note, plan_mode_preset,
+    harness_plan_mode_exited_reminder, harness_subagent_baseline, harness_subagent_continuation,
+    harness_subagent_not_run, harness_subagent_role_names, harness_subagent_role_prompt,
+    harness_subagent_unknown_result, harness_windows_platform_note, plan_mode_preset,
     prompt_optimize_request_instruction, prompt_optimize_requirements,
     prompt_optimize_system_instruction, prompt_router_request_instruction,
     prompt_router_requirements, prompt_router_scenarios, prompt_router_system_instruction,
@@ -90,28 +94,34 @@ pub use handoff::{
     PullRequestHandoffContext, TaskHandoffRepository, TaskHandoffSource, WorkflowHandoffContext,
 };
 pub use ids::{
-    ArtifactId, AssignmentId, BindingId, ConversationId, MilestoneId, ProjectAssetId, ProjectId,
-    TaskId, WorkflowId, WorkflowRunId,
+    ArtifactId, AssignmentId, BindingId, ConversationId, MemoryId, MilestoneId, ProjectAssetId,
+    ProjectId, TaskId, WorkflowId, WorkflowRunId,
 };
 pub use memory::{
-    MEMORY_TURN_INJECTION_CONTRACT, MemoryScopeDisplay, MemoryTurnInjection, memory_scope_display,
+    MemoryAuthor, MemoryContent, MemoryFeedback, MemoryScope, MemoryState, MemoryVersion,
+    MergedMemory, ProductMemory,
 };
 pub use milestone::{MilestoneNote, MilestoneNoteTask, ProductMilestone, ProductMilestoneStatus};
+pub use plugin_ui::{
+    ComposedPrompt, MAX_UI_BYTES, MAX_UI_RESULT_BYTES, PLUGIN_UI_VERSION, PluginUi, ShownBlock,
+    ShownCell, ShownResult, UiCard, UiCommand, UiPanel, UiPart, UiProblem, UiProblemReason,
+    UiRefusal, UiTone,
+};
 pub use project::{
     DEFAULT_WORKSPACE_PROJECT_ID, DEFAULT_WORKSPACE_PROJECT_NAME, GitWorkspaceRef,
     ProductProjectReorderEntry, ProductProjectReorderOutcome, Project, ProjectArchiveState,
     ProjectSettings, default_workspace_project_id, is_default_workspace_project_id,
 };
 pub use projection::{
-    ArtifactProjection, PRODUCT_TIMELINE_STORE_ID, PendingProjection, PendingProjectionStatus,
-    ProductApprovalDecision, ProjectionEventId, TIMELINE_CONTRACT_JSON, TIMELINE_UI_CACHE_KIND,
-    TimelineAttachedFile, TimelineContract, TimelineDisplayLimits, TimelineDisplayPayload,
-    TimelinePayloadPolicy, TimelineProjectionCommand, TimelineProjectionCursor,
-    TimelineProjectionEvent, TimelineProjectionPage, TimelineRecalledMemory, TimelineRole,
-    TimelineStepKind, TimelineTone, TimelineUsedPrinciple, TodoProjection,
-    is_running_timeline_status, is_terminal_timeline_status, is_tool_window_kind,
-    normalize_timeline_status, sanitize_timeline_payload, timeline_action_kind_for_event,
-    timeline_contract, truncate_timeline_text,
+    ArtifactProjection, MemoryReason, PRODUCT_TIMELINE_STORE_ID, PendingProjection,
+    PendingProjectionStatus, ProductApprovalDecision, ProjectionEventId, ProvidedMemory,
+    TIMELINE_CONTRACT_JSON, TIMELINE_UI_CACHE_KIND, TimelineAttachedFile, TimelineContract,
+    TimelineDisplayLimits, TimelineDisplayPayload, TimelinePayloadPolicy,
+    TimelineProjectionCommand, TimelineProjectionCursor, TimelineProjectionEvent,
+    TimelineProjectionPage, TimelineRecalledMemory, TimelineRole, TimelineStepKind, TimelineTone,
+    TimelineUsedPrinciple, TodoProjection, is_running_timeline_status, is_terminal_timeline_status,
+    is_tool_window_kind, normalize_timeline_status, sanitize_timeline_payload,
+    timeline_action_kind_for_event, timeline_contract, truncate_timeline_text,
 };
 pub use remote::{
     REMOTE_CONTROL_CONTRACT_JSON, REMOTE_DISCOVERY_FINGERPRINT_KEY, REMOTE_DISCOVERY_SERVICE_TYPE,
@@ -119,14 +129,14 @@ pub use remote::{
 };
 pub use revision::{ExpectedRevision, ProductRevision};
 pub use secret::Secret;
+pub use shown_text::{HIDDEN, is_unseen_format, visible, visible_lines};
 pub use sidebar::{
     SIDEBAR_NAVIGATION_EXTENSION_ID, SIDEBAR_NAVIGATION_SCHEMA_VERSION,
     SidebarNavigationContribution, SidebarNavigationContributionError,
     SidebarNavigationContributionSet, SidebarNavigationIcon, SidebarNavigationTarget,
 };
-pub use task::{
-    CompletionCriterion, ProductTask, ProductTaskPriority, ProductTaskStatus,
-};
+pub use subagent::{BUILTIN_AGENTS, BuiltinAgent, SubagentContinueRefusal, SubagentEndCause};
+pub use task::{CompletionCriterion, ProductTask, ProductTaskPriority, ProductTaskStatus};
 pub use terminal::{
     TERMINAL_GRID_CONTRACT_JSON, TerminalCellColor, TerminalCursorShape, TerminalGridCell,
     TerminalGridCursor, TerminalGridDelta, TerminalGridPosition, TerminalGridRowDelta,

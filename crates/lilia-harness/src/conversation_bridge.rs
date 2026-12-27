@@ -1,12 +1,13 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
-    AgentSessionBinding, AgentSessionRef, AgentStep, BindingId, ConversationId,
+    Actor, AgentSessionBinding, AgentSessionRef, AgentStep, BindingId, ConversationId,
     ConversationWorkspace, ExpectedRevision, ProductConversation, ProductRevision,
-    ProductWorkflowRun, Project, ProjectArchiveState, ProjectId, WorkflowAction,
+    ProductWorkflowRun, Project, ProjectArchiveState, ProjectId, SubagentContinueRefusal,
+    WorkflowAction,
 };
 use lilia_plugin_extensions::HookDecisionKind;
 use lilia_plugin_project::{WRITE_TOOLS, check_call};
@@ -18,7 +19,8 @@ use mutsuki_agent_contracts::{
     AgentPermissionMode, AgentRole, AgentRunRequest, AgentRunResult, AgentRunStatus, AgentSession,
     AgentToolListRequest, AgentUsage, ApprovalDenialPolicy, CONTEXT_SOURCE_PROMPT,
     ContextInjectionPlacement, ContextProvenance, InteractionRequest, InteractionResolution,
-    PermissionDecision, PermissionDecisionKind, PermissionRequest, ToolSideEffect,
+    PermissionDecision, PermissionDecisionKind, PermissionRequest, SubAgentRunStatus,
+    ToolSideEffect,
 };
 
 const DEFAULT_CODING_MAX_STEPS: u32 = 24;
@@ -65,8 +67,9 @@ use crate::run_state::{ActiveRun, ConversationRunState};
 use crate::sent_message::{self, SentMessage};
 use crate::subagent::{
     StartedBy, SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
-    SubagentWorktreeMergeResult,
+    SubagentWorktreeMergeResult, child_session_id,
 };
+use crate::subagent_run::SubagentOverview;
 use crate::timeline_projection::approval_lines;
 use crate::trajectory::LiliaTrajectoryView;
 use crate::waiting_approval::{
@@ -105,7 +108,10 @@ pub struct PreparedConversationTurn {
 impl PreparedConversationTurn {
     /// Names the message, so that its sender finds it in the conversation.
     pub fn name_message(&mut self, id: String) {
-        self.sent = Some(SentMessage::new(id));
+        self.sent = Some(match self.sent.take() {
+            Some(sent) => sent.renamed(id),
+            None => SentMessage::new(id),
+        });
     }
 }
 
@@ -137,6 +143,19 @@ impl ConversationReadOnlyReason {
 pub enum ConversationAccessState {
     Writable,
     ReadOnly(ConversationReadOnlyReason),
+}
+
+/// Why no subagent of the conversation can go on.
+fn refusal_of_access(access: ConversationAccessState) -> Option<SubagentContinueRefusal> {
+    match access {
+        ConversationAccessState::Writable => None,
+        ConversationAccessState::ReadOnly(ConversationReadOnlyReason::ConversationArchived) => {
+            Some(SubagentContinueRefusal::ConversationArchived)
+        }
+        ConversationAccessState::ReadOnly(ConversationReadOnlyReason::ProjectArchived) => {
+            Some(SubagentContinueRefusal::ProjectArchived)
+        }
+    }
 }
 
 /// Without knowing where the agent of a conversation works, nothing may run for it.
@@ -1198,6 +1217,13 @@ impl<'a> LiliaConversationBridge<'a> {
             return None;
         }
         manager.flush_pending_parent_events(session_id);
+        let (finished, not_noted): (Vec<_>, _) = finished
+            .into_iter()
+            .partition(|run| manager.note_delivered(run));
+        manager.put_back(turns, not_noted);
+        if finished.is_empty() {
+            return None;
+        }
         let reports: Vec<String> = finished
             .iter()
             .map(|run| {
@@ -1483,12 +1509,15 @@ impl<'a> LiliaConversationBridge<'a> {
             .resolve_effective_workspace(Some(&session.session_id));
         let mut effective_prompt =
             self.prepare_slash_skill_prompt(&session.session_id, ws_for_prompt.as_deref(), prompt);
+        let is_skill = effective_prompt != prompt;
+        let asked = sent.typed.clone().unwrap_or_else(|| prompt.to_owned());
         let hooks_for_prompt = self.engine.hook_engine(&session.session_id)?;
         let prompt_hook = hooks_for_prompt.run_user_prompt_submit(
             Some(&session.session_id),
             None,
             &effective_prompt,
         )?;
+        let mut is_rewritten_by_hook = false;
         let mut prompt_notices = normalize_hook_notices(prompt_hook.injected_messages);
         match prompt_hook.decision {
             HookDecisionKind::Deny | HookDecisionKind::Ask => {
@@ -1512,6 +1541,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 {
                     let trimmed = rewritten.trim();
                     if !trimmed.is_empty() {
+                        is_rewritten_by_hook = rewritten != effective_prompt;
                         effective_prompt = rewritten.to_owned();
                     }
                 }
@@ -1536,7 +1566,13 @@ impl<'a> LiliaConversationBridge<'a> {
                 }
             }
         }
-        let sent = sent.or_rewritten(effective_prompt != prompt);
+        let mut sent = sent.or_rewritten(effective_prompt != prompt);
+        // A hook may have taken out what must not get into the log.
+        if is_rewritten_by_hook {
+            sent.typed = None;
+        } else if is_skill {
+            sent.typed = Some(prompt.to_owned());
+        }
         if !effective_prompt.trim().is_empty() {
             let _ = self.auto_title_conversation_if_default(conversation_id, &effective_prompt);
         }
@@ -1578,7 +1614,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 editor,
                 turn_id,
                 0,
-                Some(sent),
+                Some((sent, asked)),
             )
         })
     }
@@ -1914,7 +1950,7 @@ impl<'a> LiliaConversationBridge<'a> {
         next
     }
 
-    /// `sent` is the prompt if the user wrote it.
+    /// `sent` is the prompt if the user wrote it, with what the user typed.
     #[allow(clippy::too_many_arguments)]
     fn run_turn_loop(
         &self,
@@ -1925,13 +1961,19 @@ impl<'a> LiliaConversationBridge<'a> {
         editor: Option<EditorContext>,
         mut turn_id: String,
         mut stop_continuations: usize,
-        mut sent: Option<SentMessage>,
+        sent: Option<(SentMessage, String)>,
     ) -> Result<AgentRunResult, HarnessError> {
         self.seed_conversation_cost(conversation_id);
-        let incoming_text = match &editor {
-            Some(editor) => format!("{}\n{effective_prompt}", editor.text),
-            None => effective_prompt.clone(),
-        };
+        let (mut sent, asked) = sent.unzip();
+        // Chosen once, so that a retry, a compaction and what the agent goes on to do keep them.
+        let asked = asked.as_deref().unwrap_or_default();
+        let mut memories = (self.engine).provided_memories(&session, asked, sent.as_ref());
+        let mut incoming_text = effective_prompt.clone();
+        let attached = editor.iter().map(|editor| &editor.text);
+        for text in attached.chain(memories.injections.iter().map(|it| &it.text)) {
+            incoming_text.push('\n');
+            incoming_text.push_str(text);
+        }
         let incoming_message = AgentMessage::user(incoming_text).with_parts(parts.clone());
         let mut effective_parts = parts;
         let permission_mode =
@@ -1997,6 +2039,7 @@ impl<'a> LiliaConversationBridge<'a> {
                     placement: ContextInjectionPlacement::Trailing,
                 });
             }
+            prefix_injections.extend(memories.injections.iter().cloned());
             prefix_injections.extend(editor.as_ref().map(EditorContext::injection));
             let mut meta_map = serde_json::Map::new();
             if let Some(editor) = editor.as_ref().filter(|_| sent.is_some())
@@ -2032,6 +2075,8 @@ impl<'a> LiliaConversationBridge<'a> {
                     &mut turn_id,
                     |sid, tid| {
                         let mut message = user_message.clone();
+                        self.engine
+                            .prepare_memories(sid, &memories, &mut message.metadata);
                         let sent = sent.clone();
                         sent.unwrap_or_else(|| SentMessage::going_on(tid))
                             .note_in(tid, &mut message.metadata);
@@ -2079,6 +2124,7 @@ impl<'a> LiliaConversationBridge<'a> {
                     if result.status == AgentRunStatus::Completed {
                         self.maybe_auto_extract_memories(
                             conversation_id,
+                            &active_session_id,
                             &effective_prompt,
                             &result,
                         );
@@ -2122,6 +2168,8 @@ impl<'a> LiliaConversationBridge<'a> {
                             effective_parts.clear();
                             sent = None;
                             session = self.ensure_conversation_session(conversation_id)?;
+                            // That can have taken long.
+                            memories = self.engine.provided_memories(&session, "", None);
                             let followup_msg = AgentMessage::user(&effective_prompt);
                             let _ = self.maybe_auto_compact_before_turn(
                                 conversation_id,
@@ -3243,7 +3291,10 @@ impl<'a> LiliaConversationBridge<'a> {
         self.engine.run_states().forget(conversation_id);
         let turns = self.engine.conversation_turns();
         let stops = self.engine.conversation_stops();
-        stops.forget_deleted(conversation_id, |id| turns.is_free(id));
+        let subagents = self.engine.subagent_manager();
+        stops.forget_deleted(conversation_id, |id| {
+            turns.is_free(id) && !subagents.has_active(id)
+        });
         Ok(())
     }
 
@@ -3355,7 +3406,9 @@ impl<'a> LiliaConversationBridge<'a> {
         let mut prepared =
             self.rewind_before(place, conversation_id, target_idx, prompt, original_parts)?;
         prepared.editor = EditorContext::from_metadata(metadata);
-        prepared.sent = Some(SentMessage::of(turn_id, metadata));
+        // The same message, not another one in its place.
+        let again = SentMessage::of(turn_id, metadata);
+        prepared.sent = prepared.sent.map(|sent| again.with_history_of(sent));
         Ok(prepared)
     }
 
@@ -3435,11 +3488,17 @@ impl<'a> LiliaConversationBridge<'a> {
         let source = self.engine.get_session(binding.agent_session.as_str())?;
         let target_profile_id = self.effective_profile_id_for_conversation(conversation_id);
 
-        let user_turns: Vec<(u64, &str)> = source
+        let user_turns: Vec<_> = source
             .events
             .iter()
             .filter_map(|env| match &env.event {
-                AgentEvent::UserMessage { turn_id, .. } => Some((env.sequence, turn_id.as_str())),
+                AgentEvent::UserMessage {
+                    turn_id, metadata, ..
+                } => Some((
+                    turn_id.as_str(),
+                    metadata.as_ref(),
+                    env.meta.timestamp_unix_ms,
+                )),
                 _ => None,
             })
             .collect();
@@ -3449,7 +3508,9 @@ impl<'a> LiliaConversationBridge<'a> {
                 user_turns.len()
             )));
         }
-        let target_turn_id = user_turns[user_turn_index].1;
+        let (target_turn_id, metadata, sent_at) = user_turns[user_turn_index];
+        let sent =
+            SentMessage::in_place_of(place.turn.id(), &source, target_turn_id, metadata, sent_at);
         let cut_seq = if user_turn_index == 0 {
             None
         } else {
@@ -3515,7 +3576,7 @@ impl<'a> LiliaConversationBridge<'a> {
             parts,
             editor: None,
             user_turn_index,
-            sent: None,
+            sent: Some(sent),
             place: Some(place),
         })
     }
@@ -4162,6 +4223,7 @@ impl<'a> LiliaConversationBridge<'a> {
                     if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
                         self.maybe_auto_extract_memories(
                             conversation_id,
+                            &session.session_id,
                             &last_user_prompt,
                             &result,
                         );
@@ -4327,6 +4389,7 @@ impl<'a> LiliaConversationBridge<'a> {
                     if result.status == AgentRunStatus::Completed && !last_user_prompt.is_empty() {
                         self.maybe_auto_extract_memories(
                             conversation_id,
+                            &session.session_id,
                             &last_user_prompt,
                             &result,
                         );
@@ -4571,6 +4634,84 @@ impl<'a> LiliaConversationBridge<'a> {
             .spawn_subagent(&session.session_id, permission_mode, request)
     }
 
+    pub(crate) fn subagent_overviews(
+        &self,
+        conversation_id: &ConversationId,
+        subagents: &[SubagentNode],
+    ) -> BTreeMap<String, SubagentOverview> {
+        let Some(session) = self.bound_session(conversation_id) else {
+            return BTreeMap::new();
+        };
+        let manager = self.engine.subagent_manager();
+        let is_any_unfinished = subagents.iter().any(|one| {
+            matches!(
+                one.status,
+                SubAgentRunStatus::Failed | SubAgentRunStatus::Cancelled
+            )
+        });
+        let refusal = || {
+            let access = self.conversation_access_state(conversation_id);
+            let archived = access.map_or(
+                Some(SubagentContinueRefusal::ConversationArchived),
+                refusal_of_access,
+            );
+            let is_busy = !self.engine.conversation_turns().is_free(conversation_id)
+                || self.is_waiting(conversation_id);
+            archived.or(is_busy.then_some(SubagentContinueRefusal::ConversationAtWork))
+        };
+        let refusal = is_any_unfinished.then(refusal).flatten();
+        manager.overviews(&session, subagents, refusal)
+    }
+
+    /// Lets a subagent that did not finish go on. The next turn of the user gets its result.
+    pub fn continue_subagent(
+        &self,
+        conversation_id: &ConversationId,
+        subagent_id: &str,
+    ) -> Result<(), HarnessError> {
+        if let Some(refusal) = refusal_of_access(self.conversation_access_state(conversation_id)?) {
+            return Err(refusal.into());
+        }
+        require_readable_workspace(&self.product_store.get_conversation(conversation_id)?)?;
+        let turns = self.engine.conversation_turns();
+        let place = new_turn_id();
+        let _place = turns
+            .try_enter(conversation_id, &place)
+            .filter(|_| !self.is_waiting(conversation_id))
+            .ok_or(SubagentContinueRefusal::ConversationAtWork)?;
+        let subagents = self.conversation_subagents(conversation_id)?;
+        let subagent = subagents
+            .iter()
+            .find(|subagent| subagent.subagent_id == subagent_id)
+            .ok_or_else(|| HarnessError::Agent(format!("unknown subagent `{subagent_id}`")))?;
+        match subagent.status {
+            SubAgentRunStatus::Failed | SubAgentRunStatus::Cancelled => {}
+            SubAgentRunStatus::Queued | SubAgentRunStatus::Running => {
+                return Err(SubagentContinueRefusal::AtWork.into());
+            }
+            SubAgentRunStatus::Completed => {
+                return Err(SubagentContinueRefusal::Completed.into());
+            }
+        }
+        // Calls that never returned must not look as if they had not run.
+        let log = child_session_id(subagent_id);
+        if let Ok(session) = self.engine.get_session(&log) {
+            let open = crate::session_store::detect_interrupted_turns(&session);
+            self.engine.close_turns_of_subagent(&log, &open);
+        }
+        let session = self.ensure_conversation_session(conversation_id)?;
+        let permission_mode = self.effective_permission_mode_for_conversation(conversation_id);
+        self.seed_conversation_cost(conversation_id);
+        self.engine.subagent_manager().continue_subagent(
+            &session.session_id,
+            subagent_id,
+            permission_mode,
+            self.engine
+                .conversation_stops()
+                .watch(conversation_id, self.since),
+        )
+    }
+
     pub fn inspect_subagent_worktree_diff(
         &self,
         subagent_id: &str,
@@ -4764,17 +4905,21 @@ impl<'a> LiliaConversationBridge<'a> {
     fn maybe_auto_extract_memories(
         &self,
         conversation_id: &ConversationId,
+        session_id: &str,
         prompt: &str,
         result: &AgentRunResult,
     ) {
         let Some(memory_svc) = self.engine.memory_service() else {
             return;
         };
+        let Ok(session) = AgentSessionRef::new(session_id) else {
+            return;
+        };
         let project_id = self
             .product_store
             .get_conversation(conversation_id)
             .ok()
-            .map(|conversation| conversation.project_id.as_str().to_owned());
+            .map(|conversation| conversation.project_id);
         let assistant_reply = result
             .messages
             .iter()
@@ -4783,8 +4928,9 @@ impl<'a> LiliaConversationBridge<'a> {
             .map(|msg| msg.content.as_str())
             .unwrap_or("");
         let _ = memory_svc.extract_and_persist_from_turn(
-            project_id.as_deref(),
-            Some(conversation_id.as_str()),
+            Actor::Agent { session },
+            project_id.as_ref(),
+            Some(conversation_id),
             prompt,
             assistant_reply,
         );
@@ -4829,7 +4975,7 @@ fn is_terminal_run_status(status: &AgentRunStatus) -> bool {
     )
 }
 
-fn stopped() -> HarnessError {
+pub(crate) fn stopped() -> HarnessError {
     HarnessError::Cancelled {
         reason: "stopped by the user".into(),
         partial_output: None,

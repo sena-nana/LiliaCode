@@ -23,7 +23,7 @@ use crate::target_ids::{self, bind_target};
 pub(super) const DIALOG_WIDTH_PX: f32 = 520.0;
 pub(super) const DESCRIPTION_HEIGHT_PX: f32 = 72.0;
 
-pub(super) fn field(label: &'static str, input: impl IntoView) -> impl IntoView {
+pub(in crate::panels) fn field(label: &'static str, input: impl IntoView) -> impl IntoView {
     widget(
         Stack::column(6.0)
             .width(LengthSpec::Fill)

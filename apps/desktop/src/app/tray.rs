@@ -230,29 +230,7 @@ impl LiliaDesktopApp {
                 ])
             }
             TrayEvent::ToggleKeepAwake => {
-                let current = self
-                    .harness_read()
-                    .remote_status()
-                    .map(|r| r.keep_awake_enabled)
-                    .unwrap_or(false);
-                let next = !current;
-                let _ = self.harness_read().remote_set_keep_awake_enabled(next);
-                self.set_keep_awake_active(next);
-                self.sync_tray_keep_awake_checked(next);
-                if let Some(session) = self.windows.get(&window_id) {
-                    let store = session.store;
-                    store.shell().remote_keep_awake().set(next);
-                    self.show_toast(
-                        store,
-                        "info",
-                        if next {
-                            "已开启系统防休眠"
-                        } else {
-                            "已关闭系统防休眠"
-                        },
-                    );
-                    cx.flush_reactive()?;
-                }
+                self.remote_toggle_keep_awake(window_id, cx)?;
                 Ok(Vec::new())
             }
             TrayEvent::Quit => {

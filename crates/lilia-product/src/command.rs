@@ -1,6 +1,7 @@
 use lilia_contracts::{
-    AssetContent, AssetUsage, ConversationId, LocalDate, MilestoneId, ProductMilestoneStatus,
-    ProductRole, ProductTaskPriority, ProductTaskStatus, ProjectAssetId, ProjectId, TaskId,
+    AssetContent, AssetUsage, ConversationId, ExpectedRevision, LocalDate, MemoryContent,
+    MemoryFeedback, MemoryId, MemoryState, MilestoneId, ProductMilestoneStatus, ProductRole,
+    ProductTaskPriority, ProductTaskStatus, ProjectAssetId, ProjectId, TaskId,
 };
 use serde::Serialize;
 
@@ -31,6 +32,23 @@ pub enum ProductCommand {
     ChangeAsset {
         id: ProjectAssetId,
         change: AssetChange,
+    },
+    /// Takes no expected revision. Changes nothing and returns the memory that is there if it is
+    /// not from the user and one in the same place, in whatever state, says the same.
+    CreateMemory(NewMemory),
+    /// Only for the user, as are all commands on memories that exist.
+    ChangeMemory {
+        id: MemoryId,
+        change: MemoryChange,
+    },
+    /// Expects the revision of the memory that stays.
+    MergeMemories(MemoryMerge),
+    /// Undoes the merge that wrote `version` of the memory `id`: what it archived is as before, and
+    /// so is the content, unless that was changed since. See
+    /// [`crate::CommandValue::MergeUndone`]. Takes no expected revision.
+    UndoMemoryMerge {
+        id: MemoryId,
+        version: u32,
     },
     ChangeConversation {
         id: ConversationId,
@@ -275,6 +293,69 @@ pub enum AssetChange {
     },
     /// Also deletes all versions and takes the asset out of the tasks that name it.
     Delete,
+}
+
+/// See [`crate::MEMORY_MAX_CHARS`] and [`crate::MEMORY_TITLE_MAX_CHARS`] for how long a content may
+/// be. Tags are stored in lower case and sorted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NewMemory {
+    pub place: MemoryPlace,
+    pub content: MemoryContent,
+    pub always: bool,
+    /// The conversation it comes from.
+    pub source: Option<ConversationId>,
+    /// Found by the program in what was said, not written down by anyone.
+    pub is_extracted: bool,
+}
+
+/// Where a memory applies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryPlace {
+    Global,
+    Project(ProjectId),
+    Conversation(ConversationId),
+}
+
+/// Fields left at `None` stay as they are.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MemoryPatch {
+    /// Becomes a new version, unless the current one says the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<MemoryContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place: Option<MemoryPlace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub always: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<MemoryFeedback>,
+}
+
+/// Every change needs the expected revision of the memory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryChange {
+    Edit(MemoryPatch),
+    /// Writes a new version with the content of an earlier one. Does nothing if that is what the
+    /// current one says. The state stays.
+    Restore {
+        version: u32,
+    },
+    SetState(MemoryState),
+    /// Remembers that these are no duplicates of the memory, which also holds the other way round.
+    KeepApart(Vec<MemoryId>),
+    /// The user still wants it although it was not used for long.
+    KeepUnused,
+    /// Also deletes all versions.
+    Delete,
+}
+
+/// `keep` gets `content` as a new version, the others are archived.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MemoryMerge {
+    pub keep: MemoryId,
+    pub content: MemoryContent,
+    pub others: Vec<(MemoryId, ExpectedRevision)>,
 }
 
 /// Every change needs the expected revision of the conversation.

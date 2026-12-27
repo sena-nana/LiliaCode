@@ -3,8 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use lilia_contracts::{ComposedPrompt, UiCommand};
 use lilia_harness::{
-    AgentContentPart, WorkspaceSandbox, attachments_dir as harness_attachments_dir,
+    ActiveInterface, AgentContentPart, WorkspaceSandbox,
+    attachments_dir as harness_attachments_dir,
     attachments_to_content_parts as harness_attachments_to_content_parts,
     format_attachment_size as harness_format_attachment_size,
     format_prompt_with_attachments as harness_format_prompt_with_attachments,
@@ -798,12 +800,75 @@ fn fuzzy_path_score(path: &str, name: &str, needle: &str) -> Option<i32> {
     None
 }
 
+fn plugin_command_label(plugin: &ActiveInterface, command: &UiCommand) -> String {
+    format!("/{}:{}", plugin.plugin_id, command.name)
+}
+
+fn starts_with_ignoring_case(text: &str, start: &str) -> bool {
+    text.to_lowercase().starts_with(&start.to_lowercase())
+}
+
+/// The commands of plugins that fit what is written up to `caret`. Accepting one puts its text into
+/// the composer, with the caret where the user goes on.
+fn plugin_command_completions(
+    source: &Arc<str>,
+    caret: usize,
+    plugins: &[ActiveInterface],
+) -> Vec<TextCompletion> {
+    let Some(query) = active_slash_query(&source[..caret]) else {
+        return Vec::new();
+    };
+    let query = query.trim().to_lowercase();
+    let mut items = Vec::new();
+    for plugin in plugins {
+        for command in &plugin.ui.commands {
+            let label = plugin_command_label(plugin, command);
+            let texts = [label.as_str(), &command.description, &plugin.name];
+            if !texts
+                .iter()
+                .any(|text| text.to_lowercase().contains(&query))
+            {
+                continue;
+            }
+            let ComposedPrompt { text, cursor } = command.compose("");
+            let mut item = TextCompletion::new(label, plugin.name.clone());
+            item.detail = command.description.clone();
+            item.edit = Some(TextCompletionEdit {
+                snippet: None,
+                variables: Default::default(),
+                source: Arc::clone(source),
+                caret,
+                range: 0..caret,
+                text,
+                additional: Vec::new(),
+                stops: std::iter::once(cursor..cursor).collect(),
+            });
+            items.push(item);
+        }
+    }
+    items
+}
+
+/// The text of the command of a plugin that `input` starts with, such as `/tracker:查缺陷 1482`.
+pub fn composed_plugin_command(input: &str, plugins: &[ActiveInterface]) -> Option<ComposedPrompt> {
+    let input = input.trim();
+    let (name, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    let name = name.to_lowercase();
+    plugins.iter().find_map(|plugin| {
+        let mut commands = plugin.ui.commands.iter();
+        let is_meant =
+            |command: &&UiCommand| plugin_command_label(plugin, command).to_lowercase() == name;
+        Some(commands.find(is_meant)?.compose(rest))
+    })
+}
+
 pub fn build_composer_completions(
     source: &Arc<str>,
     selection: TextSelection,
     skills: &[ComposerSkillRow],
     files: &[WorkspaceFileEntryRow],
     mcp_extras: &BTreeMap<String, McpServerExtra>,
+    plugins: &[ActiveInterface],
 ) -> Arc<[TextCompletion]> {
     if selection.anchor != selection.focus {
         return Arc::from([]);
@@ -823,33 +888,34 @@ pub fn build_composer_completions(
             slash_matches.truncate(10);
         }
     }
-    if !slash_matches.is_empty() {
-        let items: Vec<TextCompletion> = slash_matches
-            .into_iter()
-            .map(|cmd| {
-                let needs_trailing_space = matches!(cmd.category.as_str(), "技能" | "MCP");
-                let insert_text = if needs_trailing_space {
-                    format!("{} ", cmd.command)
-                } else {
-                    cmd.command.clone()
-                };
-                let edit = TextCompletionEdit {
-                    snippet: None,
-                    variables: Default::default(),
-                    source: Arc::clone(source),
-                    caret,
-                    range: 0..caret,
-                    text: insert_text,
-                    additional: Vec::new(),
-                    stops: Vec::new(),
-                };
-                let mut item = TextCompletion::new(cmd.command, cmd.category);
-                item.detail = cmd.description;
-                item.edit = Some(edit);
-                item
-            })
-            .collect();
-        return Arc::from(items);
+    let of_plugins = plugin_command_completions(source, caret, plugins);
+    if !slash_matches.is_empty() || !of_plugins.is_empty() {
+        let items = slash_matches.into_iter().map(|cmd| {
+            let needs_trailing_space = matches!(cmd.category.as_str(), "技能" | "MCP");
+            let insert_text = if needs_trailing_space {
+                format!("{} ", cmd.command)
+            } else {
+                cmd.command.clone()
+            };
+            let edit = TextCompletionEdit {
+                snippet: None,
+                variables: Default::default(),
+                source: Arc::clone(source),
+                caret,
+                range: 0..caret,
+                text: insert_text,
+                additional: Vec::new(),
+                stops: Vec::new(),
+            };
+            let mut item = TextCompletion::new(cmd.command, cmd.category);
+            item.detail = cmd.description;
+            item.edit = Some(edit);
+            item
+        });
+        let of_plugins = of_plugins.into_iter();
+        let (named, described): (Vec<_>, Vec<_>) =
+            of_plugins.partition(|item| starts_with_ignoring_case(&item.label, prefix));
+        return items.chain(named).chain(described).collect();
     }
 
     if let Some(mention) = active_mention_query(prefix) {

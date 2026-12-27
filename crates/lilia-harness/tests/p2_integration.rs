@@ -515,6 +515,7 @@ fn p2_parallel_writing_subagents_isolate_in_git_worktrees_without_racing_main_wo
                 tasks: vec![
                     SubagentTaskSpec {
                         prompt: "WRITER_A".into(),
+                        title: None,
                         role: Some("writer-a".into()),
                         allowed_tools: vec![
                             "workspace.write_file".into(),
@@ -528,6 +529,7 @@ fn p2_parallel_writing_subagents_isolate_in_git_worktrees_without_racing_main_wo
                     },
                     SubagentTaskSpec {
                         prompt: "WRITER_B".into(),
+                        title: None,
                         role: Some("writer-b".into()),
                         allowed_tools: vec![
                             "workspace.write_file".into(),
@@ -541,6 +543,7 @@ fn p2_parallel_writing_subagents_isolate_in_git_worktrees_without_racing_main_wo
                     },
                     SubagentTaskSpec {
                         prompt: "READER_C".into(),
+                        title: None,
                         role: Some("clean-worker".into()),
                         allowed_tools: vec![
                             "workspace.write_file".into(),

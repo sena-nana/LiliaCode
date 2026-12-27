@@ -1,12 +1,11 @@
 use lilia_contracts::{
-    ArtifactMaterializationStatus, ProductEntity, ProductEntityKind, ProductMilestoneStatus,
-    ProductWorkflowStatus,
+    ArtifactMaterializationStatus, MemoryState, ProductEntity, ProductEntityKind,
+    ProductMilestoneStatus, ProductWorkflowStatus,
 };
 use lilia_storage::ProductRepository;
 use serde::{Deserialize, Serialize};
 
 use crate::HarnessError;
-use crate::memory_service::MemoryService;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainItemSummary {
@@ -28,15 +27,6 @@ pub struct DomainSummary {
 
 /// Reads persisted domain entities from `product.db` via [`ProductRepository::list_entities`].
 pub fn read_domain_summary(repo: &dyn ProductRepository) -> Result<DomainSummary, HarnessError> {
-    read_domain_summary_with_memories(repo, None)
-}
-
-/// Reads persisted domain entities from `product.db` and memories from `product_memories` via
-/// [`MemoryService`] when supplied.
-pub fn read_domain_summary_with_memories(
-    repo: &dyn ProductRepository,
-    memory_service: Option<&MemoryService>,
-) -> Result<DomainSummary, HarnessError> {
     let milestones = repo
         .list_entities(ProductEntityKind::Milestone)?
         .into_iter()
@@ -70,16 +60,15 @@ pub fn read_domain_summary_with_memories(
         .count();
 
     let mut memories = Vec::new();
-    let mut seen_memory_ids = std::collections::HashSet::new();
-    if let Some(svc) = memory_service {
-        for mem in svc.list_memories(None, None)? {
-            if seen_memory_ids.insert(mem.id.clone()) {
-                memories.push(DomainItemSummary {
-                    id: mem.id,
-                    title: mem.title,
-                    status: mem.scope.as_str().to_owned(),
-                });
-            }
+    for entity in repo.list_entities(ProductEntityKind::Memory)? {
+        if let ProductEntity::Memory(memory) = entity
+            && memory.state == MemoryState::Active
+        {
+            memories.push(DomainItemSummary {
+                id: memory.id.into_inner(),
+                title: memory.content.title,
+                status: memory.scope.as_str().to_owned(),
+            });
         }
     }
     for entity in repo.list_entities(ProductEntityKind::Artifact)? {
@@ -90,14 +79,11 @@ pub fn read_domain_summary_with_memories(
                 .is_some_and(is_memory_provenance)
                 || artifact.artifact_ref.starts_with("memory:"))
         {
-            let id = artifact.id.as_str().to_owned();
-            if seen_memory_ids.insert(id.clone()) {
-                memories.push(DomainItemSummary {
-                    id,
-                    title: artifact.artifact_ref,
-                    status: artifact_status_label(artifact.materialization).to_owned(),
-                });
-            }
+            memories.push(DomainItemSummary {
+                id: artifact.id.into_inner(),
+                title: artifact.artifact_ref,
+                status: artifact_status_label(artifact.materialization).to_owned(),
+            });
         }
     }
 

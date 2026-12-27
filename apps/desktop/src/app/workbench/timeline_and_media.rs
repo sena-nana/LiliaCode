@@ -60,8 +60,7 @@ impl LiliaDesktopApp {
         trajectory: &LiliaTrajectoryView,
     ) -> bool {
         let timeline = store.conversation().timeline();
-        let expanded = &self.composer.expanded_timeline_ids;
-        let mut next = timeline_entries_from_harness(messages, Some(trajectory), expanded);
+        let mut next = self.timeline_rows(store, messages, Some(trajectory));
         let checkpoints: Vec<(String, usize)> = timeline.checkpoints().with(|checkpoints| {
             let checkpoints = checkpoints.iter();
             checkpoints

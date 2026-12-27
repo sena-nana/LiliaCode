@@ -35,10 +35,11 @@ mod tests {
 
     use crate::{
         Actor, AgentSessionBinding, AgentSessionRef, ArtifactId, AssetContent, AssetUsage,
-        AssetVersion, AssignmentId, BindingId, ConversationId, DesignPrinciple, MilestoneId,
+        AssetVersion, AssignmentId, BindingId, ConversationId, DesignPrinciple, MemoryAuthor,
+        MemoryContent, MemoryFeedback, MemoryId, MemoryScope, MemoryState, MilestoneId,
         ProductArtifact, ProductAssignment, ProductConversation, ProductEntity, ProductEntityKind,
-        ProductMilestone, ProductRevision, ProductTask, ProductWorkflow, Project, ProjectAsset,
-        ProjectAssetId, ProjectId, TaskId, WorkflowId, WorkflowRunId,
+        ProductMemory, ProductMilestone, ProductRevision, ProductTask, ProductWorkflow, Project,
+        ProjectAsset, ProjectAssetId, ProjectId, TaskId, WorkflowId, WorkflowRunId,
     };
 
     use super::PRODUCT_CORE_FRONTEND_CONTRACT_JSON;
@@ -144,6 +145,27 @@ mod tests {
                     created_at: 1,
                     restored_from: None,
                 },
+                revision: ProductRevision::INITIAL,
+            }),
+            ProductEntity::Memory(ProductMemory {
+                id: MemoryId::new("memory-1").unwrap(),
+                scope: MemoryScope::Global,
+                project_id: None,
+                conversation_id: None,
+                content: MemoryContent::default(),
+                version: 1,
+                origin: MemoryAuthor::Manual,
+                state: MemoryState::Active,
+                always: true,
+                feedback: MemoryFeedback::None,
+                merged_into: None,
+                kept_apart: Vec::new(),
+                provided_count: 0,
+                last_provided_at: None,
+                counted_since: 1,
+                kept_at: None,
+                created_at: 1,
+                updated_at: 1,
                 revision: ProductRevision::INITIAL,
             }),
         ]

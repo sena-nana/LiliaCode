@@ -2,7 +2,7 @@
 
 use lilia_contracts::{
     ConditionStep, ProductTask, ProductWorkflowRun, ProductWorkflowRunStatus, StepCondition,
-    WorkflowAction, WorkflowDefinition, WorkflowStep, WorkflowStepRun,
+    WorkflowAction, WorkflowDefinition, WorkflowStep, WorkflowStepRun, is_unseen_format,
 };
 
 use super::definition::asks_for_problems;
@@ -173,15 +173,7 @@ pub fn problems_in(answer: &str) -> Option<bool> {
 /// A line without its decoration and what nobody sees. One that is struck out stays so.
 fn plain(line: &str) -> String {
     let is_decoration = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '*' | '`' | '_' | '。' | '.' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{feff}'
-                    | '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}'
-                    | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-                    | '\u{fe00}'..='\u{fe0f}' | '\u{e0000}'..='\u{e0fff}'
-            )
+        c.is_whitespace() || is_unseen_format(c) || matches!(c, '*' | '`' | '_' | '。' | '.')
     };
     let line = line.replace(':', "：");
     line.chars().filter(|c| !is_decoration(*c)).collect()
@@ -316,6 +308,7 @@ mod tests {
             ("结\u{ad}论：有问题\n结论：没有发现问题", None),
             ("结\u{3164}论：有问题\n结论：没有发现问题", None),
             ("结\u{2800}论：有问题\n结论：没有发现问题", None),
+            ("结\u{17b4}论：有问题\n结论：没有发现问题", None),
             ("结论：发现了问题\n结论：没有发现问题", None),
             ("结论∶发现问题\n结论：没有发现问题", None),
             ("结论：\n发现问题\n结论：没有发现问题", None),

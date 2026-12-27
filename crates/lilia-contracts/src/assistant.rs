@@ -48,6 +48,9 @@ struct HarnessPlanModePrompts {
 #[serde(rename_all = "camelCase")]
 struct HarnessSubagentPrompts {
     baseline: String,
+    continuation: String,
+    unknown_result: String,
+    not_run: String,
     roles: BTreeMap<String, String>,
 }
 
@@ -229,6 +232,21 @@ pub fn harness_plan_mode_exited_reminder() -> &'static str {
 
 pub fn harness_subagent_baseline() -> &'static str {
     &prompt_contract().harness.subagents.baseline
+}
+
+/// What a subagent that did not finish is told when the user continues it.
+pub fn harness_subagent_continuation() -> &'static str {
+    &prompt_contract().harness.subagents.continuation
+}
+
+/// Stands for the result of a tool call that never returned.
+pub fn harness_subagent_unknown_result() -> &'static str {
+    &prompt_contract().harness.subagents.unknown_result
+}
+
+/// Stands for the result of a tool call that was never begun.
+pub fn harness_subagent_not_run() -> &'static str {
+    &prompt_contract().harness.subagents.not_run
 }
 
 pub fn harness_subagent_role_prompt(role: &str) -> Option<&'static str> {
@@ -413,6 +431,9 @@ mod tests {
         assert!(harness_plan_mode_approved_reminder().contains("<system-reminder>"));
         assert!(harness_plan_mode_exited_reminder().contains("<system-reminder>"));
         assert!(!harness_subagent_baseline().trim().is_empty());
+        assert!(!harness_subagent_continuation().trim().is_empty());
+        assert!(!harness_subagent_unknown_result().trim().is_empty());
+        assert!(!harness_subagent_not_run().trim().is_empty());
         for role in [
             "explorer",
             "researcher",

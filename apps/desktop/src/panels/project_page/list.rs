@@ -18,7 +18,7 @@ use nana_ui::theme::{RadiusTier, TextWeight, TypeRole};
 
 use super::picker::{ChoiceList, build_picker, picker_popover};
 use super::{attention_of, conversations_of, relative_time, send, status_glyph};
-use crate::messages::ProjectPageMsg;
+use crate::messages::{DesktopMessage, ProjectPageMsg};
 use crate::panels::{centered_empty_slot, truncating_text};
 use crate::store::{
     ConversationAttention, MilestoneChoice, PRIORITIES, ProjectPageStoreStoreFields, TagChoice,
@@ -28,12 +28,12 @@ use crate::store::{
 };
 use crate::target_ids::{self, bind_target};
 
-pub(super) const EDGE_LEFT_PX: f32 = 20.0;
+pub(in crate::panels) const EDGE_LEFT_PX: f32 = 20.0;
 const LIST_INSET_PX: f32 = 8.0;
-pub(super) const EDGE_RIGHT_PX: f32 = 16.0;
+pub(in crate::panels) const EDGE_RIGHT_PX: f32 = 16.0;
 const SEARCH_WIDTH_PX: f32 = 280.0;
 const ROW_HEIGHT_PX: f32 = 38.0;
-pub(super) const ROW_INSET_PX: f32 = 12.0;
+pub(in crate::panels) const ROW_INSET_PX: f32 = 12.0;
 const HEADING_HEIGHT_PX: f32 = 24.0;
 const MENU_WIDTH_PX: f32 = 168.0;
 const PRIORITY_COLUMN: f32 = 14.0;
@@ -174,11 +174,11 @@ pub(super) fn tasks_failed(title: &'static str) -> impl IntoView {
     load_failed(title, "重试", target_ids::TASKS_RETRY, reload)
 }
 
-pub(super) fn load_failed(
+pub(in crate::panels) fn load_failed<M: Into<DesktopMessage> + 'static>(
     title: &'static str,
     action: &'static str,
     retry: &'static str,
-    message: fn() -> ProjectPageMsg,
+    message: fn() -> M,
 ) -> impl IntoView {
     widget(centered_empty_slot()).children(
         empty_state(title).action(bind_target(
@@ -272,7 +272,7 @@ pub(super) fn scrolled_groups(
 }
 
 /// The part of the page below the tabs, which scrolls.
-pub(super) fn scrolled(
+pub(in crate::panels) fn scrolled(
     label: &'static str,
     scroll: Option<EntityRef<ScrollView>>,
     content: impl IntoView,

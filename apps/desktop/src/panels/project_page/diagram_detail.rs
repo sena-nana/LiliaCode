@@ -16,10 +16,10 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier};
 
-use super::asset_detail::{Shown, focus_on_mount, text_field};
+use super::asset_detail::{Shown, text_field};
 use super::diagram_picture::{Picture, build_picture};
 use super::new_task::field;
-use super::parts::{column, hint, opened_field, row, section_heading, select_chip};
+use super::parts::{column, focus_on_mount, hint, opened_field, row, section_heading, select_chip};
 use super::picker::{Choice, ChoiceList, build_picker, picker_popover};
 use super::send;
 use crate::messages::AssetMsg;

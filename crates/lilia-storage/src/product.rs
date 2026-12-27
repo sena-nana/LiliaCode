@@ -13,7 +13,7 @@ use crate::product_schema::{
 use crate::repository::{ProductRepository, ensure_expected_revision};
 use lilia_contracts::{
     AgentSessionBinding, AssignmentId, BindingId, ConflictKind, ConversationId,
-    ConversationWorkspace, DEFAULT_WORKSPACE_PROJECT_NAME, ExpectedRevision, MilestoneId,
+    ConversationWorkspace, DEFAULT_WORKSPACE_PROJECT_NAME, ExpectedRevision, MemoryId, MilestoneId,
     ProductConversation, ProductEntity, ProductEntityKind, ProductError, ProductMilestone,
     ProductResult, ProductRevision, ProductTask, ProductTaskPriority, ProductTaskStatus,
     ProductWorkflow, Project, ProjectArchiveState, ProjectAssetId, ProjectId, TaskId, WorkflowId,
@@ -98,6 +98,18 @@ impl SqliteProductStore {
             conn,
             mutation_lock: Mutex::new(()),
         })
+    }
+
+    /// Whether plugins of this home only run once the user allowed them. Older versions ran all of
+    /// them, and a home they left does not say so yet.
+    pub fn plugin_consent_is_required(&self) -> Result<bool, DbError> {
+        product_schema::plugin_consent_is_required(&self.conn.lock())
+            .map_err(|error| DbError::storage("read whether plugins need consent", error))
+    }
+
+    pub fn require_plugin_consent(&self) -> Result<(), DbError> {
+        product_schema::require_plugin_consent(&self.conn.lock())
+            .map_err(|error| DbError::storage("require consent for plugins", error))
     }
 
     pub fn db(&self) -> Db {
@@ -255,9 +267,9 @@ impl SqliteProductStore {
         })
     }
 
-    /// Deletes a project. Its tasks, milestones, conversations, workflows and assets move to the
-    /// default workspace. The assets are switched off there: they were not meant for its
-    /// conversations.
+    /// Deletes a project. Its tasks, milestones, conversations, workflows, assets and memories move
+    /// to the default workspace. The assets and memories are switched off there: they were not
+    /// meant for its conversations.
     pub fn delete_project(&self, project_id: &ProjectId) -> ProductResult<()> {
         if is_default_workspace_project_id(project_id.as_str()) {
             return Err(ProductError::InvalidState {
@@ -290,6 +302,7 @@ impl SqliteProductStore {
             let tx = ProductTx { conn: &transaction };
             tx.move_workflows(project_id, &default_project.id)?;
             tx.move_assets(project_id, &default_project.id)?;
+            tx.move_memories(project_id, &default_project.id)?;
             transaction
                 .execute(
                     "DELETE FROM projects WHERE id = ?1",
@@ -423,6 +436,9 @@ impl ProductRepository for SqliteProductStore {
             ProductEntityKind::ProjectAsset => ProjectAssetId::new(id)
                 .and_then(|id| self.get_asset(&id))
                 .map(ProductEntity::ProjectAsset),
+            ProductEntityKind::Memory => MemoryId::new(id)
+                .and_then(|id| self.get_memory(&id))
+                .map(ProductEntity::Memory),
             _ => self.with_conn(|conn| {
                 entity_on(conn, kind, id)?.ok_or_else(|| ProductError::NotFound {
                     entity: kind.as_str().into(),
@@ -455,6 +471,9 @@ impl ProductRepository for SqliteProductStore {
                     .map(ProductEntity::ProjectAsset)
                     .collect()
             }),
+            ProductEntityKind::Memory => self
+                .list_memories()
+                .map(|values| values.into_iter().map(ProductEntity::Memory).collect()),
             _ => self.with_conn(|conn| {
                 let mut stmt = conn
                     .prepare(

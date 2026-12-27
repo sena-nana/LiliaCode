@@ -1201,15 +1201,15 @@ impl LiliaDesktopApp {
             .harness_read()
             .abort_subagent(&parsed_conversation, subagent_id)?;
         let msg = if aborted {
-            format!("已中止子代理：{subagent_id}")
+            "已中止子代理"
         } else {
-            format!("子代理 `{subagent_id}` 当前未在运行")
+            "子代理当前未在运行"
         };
         self.sync_store_from_harness(
             window_id,
             (!current_project.is_empty()).then_some(current_project.as_str()),
             Some(&current_conversation),
-            Some(msg.clone()),
+            Some(msg.to_owned()),
         )?;
         self.show_toast(store, "info", msg);
         cx.flush_reactive()?;
@@ -1247,28 +1247,83 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        let entries = self.harness_read().subagent_transcript(subagent_id)?;
-        let rows: Vec<crate::store::SubagentTranscriptRow> = entries
-            .into_iter()
-            .enumerate()
-            .map(|(idx, entry)| crate::store::SubagentTranscriptRow {
-                id: format!("{subagent_id}:{idx}"),
-                role: entry.role,
-                content: entry.content,
-            })
-            .collect();
-        store
-            .tools()
-            .subagents()
-            .expanded_subagent_id()
-            .set(subagent_id.to_owned());
-        store
-            .tools()
-            .subagents()
-            .active_subagent_transcript()
-            .set(rows);
+        let subagents = store.tools().subagents();
+        subagents.expanded_subagent_id().set(subagent_id.to_owned());
+        self.refresh_subagent_transcript(store);
         cx.flush_reactive()?;
         Ok(())
+    }
+
+    pub(in crate::app) fn continue_subagent(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        subagent_id: String,
+    ) -> Result<(), DesktopError> {
+        let Some(store) = self.windows.get(&window_id).map(|window| window.store) else {
+            return Ok(());
+        };
+        let Some(context) = self.dispatch_context_for(window_id, context) else {
+            return Ok(());
+        };
+        let shown = store.shell().active_conversation_id().get_untracked();
+        let conversation = ConversationId::new(&shown).map_err(HarnessError::from)?;
+        let subagents = store.tools().subagents();
+        subagents.continuing_subagent_id().set(String::new());
+        let starting = subagents.starting_subagent_ids();
+        if starting.get_untracked().contains(&subagent_id) {
+            return Ok(());
+        }
+        starting.update(|starting| starting.push(subagent_id.clone()));
+        cx.flush_reactive()?;
+        let executor = self.harness_read().turn_executor();
+        let watch = self.watch_of_continued_subagent(context.clone(), conversation.clone());
+        // Its worktree may have to be made again.
+        std::thread::spawn(move || {
+            let result = executor.continue_subagent(&conversation, &subagent_id);
+            let is_at_work = result.is_ok();
+            context.dispatch(
+                CodingMsg::SubagentContinued {
+                    conversation_id: shown,
+                    subagent_id,
+                    result: match result {
+                        // The user did that and needs no word about it.
+                        Err(error) if error.is_cancelled() => Ok(()),
+                        result => result.map_err(|error| error.user_message()),
+                    },
+                }
+                .into(),
+            );
+            drop(executor);
+            if is_at_work {
+                watch();
+            }
+        });
+        Ok(())
+    }
+
+    pub(in crate::app) fn subagent_continued(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        conversation_id: &str,
+        subagent_id: &str,
+        result: Result<(), String>,
+    ) -> Result<(), DesktopError> {
+        let Some(store) = self.windows.get(&window_id).map(|window| window.store) else {
+            return Ok(());
+        };
+        let starting = store.tools().subagents().starting_subagent_ids();
+        starting.update(|starting| starting.retain(|id| id != subagent_id));
+        if let Err(reason) = result {
+            self.show_toast(store, "warning", reason);
+        }
+        if store.shell().active_conversation_id().get_untracked() == conversation_id {
+            self.sync_subagents_and_domain(store, conversation_id)?;
+        }
+        cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)
     }
 
     pub fn open_sidebar_context_menu(

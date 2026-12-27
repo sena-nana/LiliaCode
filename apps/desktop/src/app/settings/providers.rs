@@ -13,13 +13,14 @@ use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
+use crate::app::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use crate::app::{DesktopError, LiliaDesktopApp};
 use crate::messages::{DesktopMessage, ProvidersSyncPayload, SettingsMsg};
 use crate::store::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, CustomProfileExtra, CustomProfileRow,
     DraftProviderModelRow, PermissionRuleRow, ProviderDraftSnapshot, ProviderTestStatus,
-    SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, WebSearchSettingsState,
-    WorkbenchStore, WorkbenchStoreStoreFields, agent_label, cents_text,
+    SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, WebSearchForm,
+    WebSearchSettingsState, WorkbenchStore, WorkbenchStoreStoreFields, agent_label, cents_text,
     detected_env_rows_from_harness, mode_label_zh, parse_cost_limit_cents,
     permission_mode_label_zh, provider_draft_snapshot, provider_rows_from_profiles,
 };
@@ -132,7 +133,6 @@ impl LiliaDesktopApp {
                         rows: Vec::new(),
                         env_rows: Vec::new(),
                         provider_ready: false,
-                        web_search_cfg: None,
                     }
                 });
                 drop(guard);
@@ -380,7 +380,6 @@ impl LiliaDesktopApp {
                         rows: Vec::new(),
                         env_rows: Vec::new(),
                         provider_ready: false,
-                        web_search_cfg: None,
                     }
                 });
                 drop(guard);
@@ -434,7 +433,6 @@ impl LiliaDesktopApp {
                         rows: Vec::new(),
                         env_rows: Vec::new(),
                         provider_ready: false,
-                        web_search_cfg: None,
                     }
                 });
                 drop(guard);
@@ -491,7 +489,6 @@ impl LiliaDesktopApp {
                         rows: Vec::new(),
                         env_rows: Vec::new(),
                         provider_ready: false,
-                        web_search_cfg: None,
                     }
                 });
                 drop(guard);
@@ -856,34 +853,41 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
-    pub(in crate::app) fn load_web_search_settings_state(&self) -> WebSearchSettingsState {
-        let guard = self.harness_read();
-        let cfg = guard.load_web_search_config().unwrap_or_default();
-        let has_api_key = guard.has_web_search_api_key(&cfg);
-        WebSearchSettingsState {
-            provider: cfg.provider.as_str().to_owned(),
-            endpoint_override: cfg.endpoint_override.unwrap_or_default(),
-            max_results: cfg.max_results,
-            has_api_key,
-        }
+    /// Reads and changes the settings of the web search in the background, one after another: the
+    /// store with the keys may be slow, and what is shown in the end has to be what is saved.
+    fn run_web_search(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        work: impl FnOnce(&LiliaHarnessRuntime) -> SettingsMsg + Send + 'static,
+    ) -> Result<(), DesktopError> {
+        let harness = self.harness_arc();
+        let program = self.dispatch_context_for(window_id, None);
+        let key = TaskKey::project("web-search", "web-search");
+        let work = Task::new(window_id, key, Policy::Queue, move |_| {
+            let guard = harness.read().unwrap_or_else(|e| e.into_inner());
+            let message = work(&guard);
+            drop(guard);
+            // Not as an outcome, which nobody would get once the window is closed.
+            match program {
+                Some(program) => {
+                    program.dispatch(message.into());
+                    TaskOutcome::default()
+                }
+                None => TaskOutcome::done(message),
+            }
+        });
+        self.run_task(cx, None, work)
     }
 
-    pub(in crate::app) fn sync_web_search(&self, store: Store<WorkbenchStore>) {
-        let cfg = self.load_web_search_settings_state();
-        let settings = store.settings();
-        if settings.web_search_provider().get_untracked() != cfg.provider {
-            settings.web_search_provider().set(cfg.provider);
-        }
-        if settings.web_search_endpoint().get_untracked() != cfg.endpoint_override {
-            settings.web_search_endpoint().set(cfg.endpoint_override);
-        }
-        let max_str = cfg.max_results.to_string();
-        if settings.web_search_max_results().get_untracked() != max_str {
-            settings.web_search_max_results().set(max_str);
-        }
-        if settings.web_search_has_key().get_untracked() != cfg.has_api_key {
-            settings.web_search_has_key().set(cfg.has_api_key);
-        }
+    pub(in crate::app) fn read_web_search(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+    ) -> Result<(), DesktopError> {
+        self.run_web_search(window_id, cx, |harness| {
+            SettingsMsg::WebSearchRead(web_search_state(harness))
+        })
     }
 
     pub fn select_web_search_provider(
@@ -901,21 +905,23 @@ impl LiliaDesktopApp {
                 "不支持的搜索提供方: {provider}"
             )))
         })?;
-        let guard = self.harness_read();
-        let mut cfg = guard.load_web_search_config().unwrap_or_default();
-        if cfg.provider != provider_kind {
-            cfg.provider = provider_kind;
-            cfg.credential_key = None;
-        }
-        let has_key = guard.has_web_search_api_key(&cfg);
-        drop(guard);
         settings
             .web_search_provider()
             .set(provider_kind.as_str().to_owned());
-        settings.web_search_has_key().set(has_key);
+        settings.web_search_has_key().set(None);
         settings.web_search_api_key().set(String::new());
         cx.flush_reactive()?;
-        Ok(())
+        self.run_web_search(window_id, cx, move |harness| {
+            let mut cfg = harness.load_web_search_config().unwrap_or_default();
+            if cfg.provider != provider_kind {
+                cfg.provider = provider_kind;
+                cfg.credential_key = None;
+            }
+            SettingsMsg::WebSearchKeyRead {
+                provider: provider_kind.as_str().to_owned(),
+                has_key: harness.has_web_search_api_key(&cfg),
+            }
+        })
     }
 
     pub fn save_web_search_config_action(
@@ -927,18 +933,15 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let settings = store.settings();
-        let provider_raw = settings.web_search_provider().get_untracked();
-        let endpoint = settings.web_search_endpoint().get_untracked();
-        let max_results_raw = settings.web_search_max_results().get_untracked();
-        let api_key = settings.web_search_api_key().get_untracked();
+        let sent = web_search_form(store);
+        let provider_raw = &sent.provider;
 
-        let provider_kind = WebSearchProviderKind::from_str_id(&provider_raw).ok_or_else(|| {
+        let provider_kind = WebSearchProviderKind::from_str_id(provider_raw).ok_or_else(|| {
             DesktopError::Harness(HarnessError::Agent(format!(
                 "不支持的搜索提供方: {provider_raw}"
             )))
         })?;
-        let trimmed_endpoint = endpoint.trim();
+        let trimmed_endpoint = sent.endpoint.trim();
         if !trimmed_endpoint.is_empty()
             && !(trimmed_endpoint.starts_with("http://")
                 || trimmed_endpoint.starts_with("https://"))
@@ -947,7 +950,8 @@ impl LiliaDesktopApp {
                 "自定义搜索地址必须以 http:// 或 https:// 开头",
             ))));
         }
-        let max_results = max_results_raw
+        let max_results = sent
+            .max_results
             .trim()
             .parse::<usize>()
             .map_err(|_| {
@@ -965,62 +969,39 @@ impl LiliaDesktopApp {
             timeout_ms: WebSearchConfig::default().timeout_ms,
         };
 
-        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
-            let harness = self.harness_arc();
-            let api_key_owned = (!api_key.trim().is_empty()).then_some(api_key);
-            std::thread::spawn(move || {
-                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                let res = guard.save_web_search_config(cfg, api_key_owned.as_deref());
-                let payload = collect_providers_sync_payload(&guard).unwrap_or_else(|_| {
-                    ProvidersSyncPayload {
-                        rows: Vec::new(),
-                        env_rows: Vec::new(),
-                        provider_ready: false,
-                        web_search_cfg: None,
-                    }
-                });
-                drop(guard);
-                let msg = match res {
-                    Ok(_) => SettingsMsg::ProvidersSynced {
-                        payload: Box::new(payload),
-                        toast: Some(("success", String::from("已保存联网搜索配置并更新引擎"))),
-                        reset_form: false,
-                        error: None,
-                    },
-                    Err(err) => SettingsMsg::ProvidersSynced {
-                        payload: Box::new(payload),
-                        toast: None,
-                        reset_form: false,
-                        error: Some(err.to_string()),
-                    },
-                };
-                dispatch_ctx.dispatch(msg.into());
-            });
-            return Ok(());
+        let api_key = Some(sent.api_key.clone()).filter(|key| !key.trim().is_empty());
+        self.run_web_search(window_id, cx, move |harness| {
+            let saved = harness.save_web_search_config(cfg, api_key.as_deref());
+            SettingsMsg::WebSearchSaved {
+                window: window_id,
+                sent,
+                result: saved
+                    .map(|_| web_search_state(harness))
+                    .map_err(|err| err.to_string()),
+            }
+        })
+    }
+
+    /// `sent` came from `window`, which may be closed. Its form becomes what is saved if it still
+    /// says what was sent, and stays otherwise, even if it says again what was saved before.
+    pub(super) fn web_search_saved(
+        &mut self,
+        store: Store<WorkbenchStore>,
+        window: WindowId,
+        sent: &WebSearchForm,
+        now: WebSearchSettingsState,
+    ) {
+        for (id, session) in &self.windows {
+            if *id != window {
+                show_web_search(session.store, now.clone());
+            } else if web_search_form(session.store) == *sent {
+                fill_web_search_form(session.store, &now);
+                note_saved_web_search(session.store, now.clone());
+            } else {
+                note_saved_web_search(session.store, now.clone());
+            }
         }
-
-        let guard = self.harness_read();
-        let saved = guard.save_web_search_config(
-            cfg,
-            (!api_key.trim().is_empty()).then_some(api_key.as_str()),
-        )?;
-        let has_key = guard.has_web_search_api_key(&saved);
-        drop(guard);
-
-        settings.web_search_api_key().set(String::new());
-        settings
-            .web_search_provider()
-            .set(saved.provider.as_str().to_owned());
-        settings
-            .web_search_endpoint()
-            .set(saved.endpoint_override.unwrap_or_default());
-        settings
-            .web_search_max_results()
-            .set(saved.max_results.to_string());
-        settings.web_search_has_key().set(has_key);
         self.show_toast(store, "success", "已保存联网搜索配置并更新引擎");
-        cx.flush_reactive()?;
-        Ok(())
     }
 
     pub fn clear_web_search_api_key(
@@ -1039,58 +1020,30 @@ impl LiliaDesktopApp {
                 "不支持的搜索提供方: {provider_raw}"
             )))
         })?;
-        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
-            let harness = self.harness_arc();
-            std::thread::spawn(move || {
-                let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                let saved_cfg = guard.load_web_search_config().unwrap_or_default();
-                let cred_key = resolve_search_credential_key(&saved_cfg, provider_kind);
-                let res = cred_key
-                    .as_deref()
-                    .map(delete_search_api_key)
-                    .transpose()
-                    .map_err(|err| err.to_string());
-                let payload = collect_providers_sync_payload(&guard).unwrap_or_else(|_| {
-                    ProvidersSyncPayload {
-                        rows: Vec::new(),
-                        env_rows: Vec::new(),
-                        provider_ready: false,
-                        web_search_cfg: None,
-                    }
-                });
-                drop(guard);
-                let msg = match res {
-                    Ok(_) => SettingsMsg::ProvidersSynced {
-                        payload: Box::new(payload),
-                        toast: Some(("info", String::from("已清除联网搜索凭据"))),
-                        reset_form: false,
-                        error: None,
-                    },
-                    Err(err) => SettingsMsg::ProvidersSynced {
-                        payload: Box::new(payload),
-                        toast: None,
-                        reset_form: false,
-                        error: Some(err),
-                    },
-                };
-                dispatch_ctx.dispatch(msg.into());
-            });
-            return Ok(());
+        self.run_web_search(window_id, cx, move |harness| {
+            let saved_cfg = harness.load_web_search_config().unwrap_or_default();
+            let cleared = resolve_search_credential_key(&saved_cfg, provider_kind)
+                .map_or(Ok(()), |key| delete_search_api_key(&key));
+            SettingsMsg::WebSearchKeyCleared {
+                provider: provider_raw,
+                result: cleared
+                    .map(|()| web_search_state(harness))
+                    .map_err(|err| err.to_string()),
+            }
+        })
+    }
+
+    pub(super) fn web_search_key_cleared(
+        &mut self,
+        store: Store<WorkbenchStore>,
+        provider: &str,
+        now: WebSearchSettingsState,
+    ) {
+        for session in self.windows.values() {
+            show_web_search_key(session.store, provider, false);
+            show_web_search(session.store, now.clone());
         }
-        let saved_cfg = self
-            .harness_read()
-            .load_web_search_config()
-            .unwrap_or_default();
-        let cred_key = resolve_search_credential_key(&saved_cfg, provider_kind);
-        if let Some(key) = cred_key {
-            delete_search_api_key(&key)
-                .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
-        }
-        settings.web_search_api_key().set(String::new());
-        settings.web_search_has_key().set(false);
         self.show_toast(store, "info", "已清除联网搜索凭据");
-        cx.flush_reactive()?;
-        Ok(())
     }
 
     /// The agents are the same in all windows, and automations may have steps for them.
@@ -1166,15 +1119,16 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         change: impl FnOnce(&mut lilia_harness::CommandIsolationPrefs),
     ) -> Result<(), DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        if !self.windows.contains_key(&window_id) {
             return Ok(());
-        };
-        let store = session.store;
+        }
         let mut prefs = self.harness_read().command_isolation();
         change(&mut prefs);
         let saved = self.harness_read().set_command_isolation(prefs);
         if saved.is_ok() {
-            self.sync_command_isolation(store);
+            for session in self.windows.values() {
+                self.sync_command_isolation(session.store);
+            }
         }
         cx.flush_reactive()?;
         Ok(saved?)
@@ -2017,19 +1971,10 @@ pub(in crate::app) fn collect_providers_sync_payload(
     let rows = provider_rows_from_profiles(&providers);
     let env_rows = detected_env_rows_from_harness(&harness.detect_env_providers());
     let provider_ready = harness.has_registered_provider();
-    let cfg = harness.load_web_search_config().unwrap_or_default();
-    let has_key = harness.has_web_search_api_key(&cfg);
     Ok(ProvidersSyncPayload {
         rows,
         env_rows,
         provider_ready,
-        web_search_cfg: Some((
-            cfg.provider.as_str().to_owned(),
-            cfg.endpoint_override.unwrap_or_default(),
-            cfg.max_results.to_string(),
-            cfg.max_results as u32,
-            has_key,
-        )),
     })
 }
 
@@ -2047,21 +1992,65 @@ pub(in crate::app) fn apply_providers_sync_payload(
     if settings.provider_ready().get_untracked() != payload.provider_ready {
         settings.provider_ready().set(payload.provider_ready);
     }
-    if let Some((provider, endpoint_override, max_str, _max_u32, has_key)) = payload.web_search_cfg
-    {
-        settings.web_search_api_key().set(String::new());
-        if settings.web_search_provider().get_untracked() != provider {
-            settings.web_search_provider().set(provider);
-        }
-        if settings.web_search_endpoint().get_untracked() != endpoint_override {
-            settings.web_search_endpoint().set(endpoint_override);
-        }
-        if settings.web_search_max_results().get_untracked() != max_str {
-            settings.web_search_max_results().set(max_str);
-        }
-        if settings.web_search_has_key().get_untracked() != has_key {
-            settings.web_search_has_key().set(has_key);
-        }
+}
+
+fn web_search_state(harness: &LiliaHarnessRuntime) -> WebSearchSettingsState {
+    let cfg = harness.load_web_search_config().unwrap_or_default();
+    WebSearchSettingsState {
+        has_api_key: harness.has_web_search_api_key(&cfg),
+        provider: cfg.provider.as_str().to_owned(),
+        endpoint_override: cfg.endpoint_override.unwrap_or_default(),
+        max_results: cfg.max_results.to_string(),
+    }
+}
+
+fn web_search_form(store: Store<WorkbenchStore>) -> WebSearchForm {
+    let settings = store.settings();
+    WebSearchForm {
+        provider: settings.web_search_provider().get_untracked(),
+        endpoint: settings.web_search_endpoint().get_untracked(),
+        max_results: settings.web_search_max_results().get_untracked(),
+        api_key: settings.web_search_api_key().get_untracked(),
+    }
+}
+
+pub(super) fn show_web_search(store: Store<WorkbenchStore>, now: WebSearchSettingsState) {
+    let settings = store.settings();
+    let before = settings.saved_web_search().get_untracked();
+    let untouched = WebSearchForm {
+        provider: before.provider,
+        endpoint: before.endpoint_override,
+        max_results: before.max_results,
+        api_key: String::new(),
+    };
+    if web_search_form(store) == untouched {
+        fill_web_search_form(store, &now);
+    }
+    note_saved_web_search(store, now);
+}
+
+fn fill_web_search_form(store: Store<WorkbenchStore>, saved: &WebSearchSettingsState) {
+    let settings = store.settings();
+    settings.web_search_provider().set(saved.provider.clone());
+    settings
+        .web_search_endpoint()
+        .set(saved.endpoint_override.clone());
+    settings
+        .web_search_max_results()
+        .set(saved.max_results.clone());
+    settings.web_search_api_key().set(String::new());
+}
+
+fn note_saved_web_search(store: Store<WorkbenchStore>, now: WebSearchSettingsState) {
+    show_web_search_key(store, &now.provider, now.has_api_key);
+    store.settings().saved_web_search().set(now);
+}
+
+/// Unless the window shows another provider meanwhile.
+pub(super) fn show_web_search_key(store: Store<WorkbenchStore>, provider: &str, has_key: bool) {
+    let settings = store.settings();
+    if settings.web_search_provider().get_untracked() == provider {
+        settings.web_search_has_key().set(Some(has_key));
     }
 }
 

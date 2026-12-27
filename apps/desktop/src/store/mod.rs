@@ -6,15 +6,18 @@ pub mod automation_steps;
 pub mod automations;
 pub mod conversation;
 pub mod diagrams;
+pub mod memories;
 pub mod milestones;
 pub mod outputs;
 pub mod overlay;
+pub mod plugins;
 pub mod project_overview;
 pub mod project_page;
 pub mod schedule;
 pub mod settings;
 pub mod shell;
 pub mod tools;
+mod versions;
 
 use std::collections::HashSet;
 
@@ -34,15 +37,18 @@ pub use automation_steps::*;
 pub use automations::*;
 pub use conversation::*;
 pub use diagrams::*;
+pub use memories::*;
 pub use milestones::*;
 pub use outputs::*;
 pub use overlay::*;
+pub use plugins::*;
 pub use project_overview::*;
 pub use project_page::*;
 pub use schedule::*;
 pub use settings::*;
 pub use shell::*;
 pub use tools::*;
+pub use versions::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WorkbenchTab {
@@ -53,6 +59,8 @@ pub enum WorkbenchTab {
     Terminal,
     Subagents,
     Browser,
+    /// What a plugin shows beside the conversation. Which panel it is, is kept apart.
+    PluginPanel,
     /// The tasks of a project. Opened from the sidebar, not by an action of its own.
     Tasks,
     Settings,
@@ -77,6 +85,7 @@ impl WorkbenchTab {
             Self::Terminal => "Terminal",
             Self::Subagents => "Subagents",
             Self::Browser => "Browser",
+            Self::PluginPanel => "PluginPanel",
             Self::Tasks => "Tasks",
             Self::Settings => "Settings",
         }
@@ -90,6 +99,7 @@ impl WorkbenchTab {
             Self::Terminal => "terminal",
             Self::Subagents => "subagents",
             Self::Browser => "browser",
+            Self::PluginPanel => "plugin_panel",
             Self::Tasks => "tasks",
             Self::Settings => "settings",
         }
@@ -102,7 +112,12 @@ impl WorkbenchTab {
     pub const fn is_inspector_detail(self) -> bool {
         matches!(
             self,
-            Self::Diff | Self::Files | Self::Terminal | Self::Subagents | Self::Browser
+            Self::Diff
+                | Self::Files
+                | Self::Terminal
+                | Self::Subagents
+                | Self::Browser
+                | Self::PluginPanel
         )
     }
 }
@@ -153,6 +168,8 @@ pub struct WorkbenchStore {
     pub settings: SettingsStore,
     pub project_page: ProjectPageStore,
     pub outputs: OutputsStore,
+    pub memories: MemoriesStore,
+    pub plugins: PluginsStore,
 }
 
 impl WorkbenchStore {
@@ -164,6 +181,8 @@ impl WorkbenchStore {
             settings: SettingsStore::initial(mode),
             project_page: ProjectPageStore::default(),
             outputs: OutputsStore::initial(),
+            memories: MemoriesStore::default(),
+            plugins: PluginsStore::default(),
         }
     }
 
@@ -229,6 +248,8 @@ impl WorkbenchStore {
             settings,
             project_page: ProjectPageStore::default(),
             outputs: OutputsStore::initial(),
+            memories: MemoriesStore::default(),
+            plugins: PluginsStore::default(),
         }
     }
 }

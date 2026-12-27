@@ -605,6 +605,9 @@ fn an_answered_run_of_version_11_is_over_and_does_not_make_the_automation_due() 
                DROP TABLE milestone_notes;
                DROP TABLE project_asset_versions;
                DROP TABLE project_assets;
+               DROP TABLE product_memory_versions;
+               DROP TABLE product_memory_index;
+               DROP TABLE product_memories;
                CREATE TABLE workflow_triggers (
                  workflow_id TEXT NOT NULL, event_sequence INTEGER NOT NULL, task_id TEXT NOT NULL,
                  chain_depth INTEGER NOT NULL, run_id TEXT,

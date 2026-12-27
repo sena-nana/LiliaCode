@@ -5,28 +5,27 @@ use std::sync::Arc;
 use lilia_contracts::{
     Actor, AssetContent, AssetKind, AssetUsage, AssetVersion, LocalDate, ProjectAsset,
 };
-use lilia_product::AssetField;
+use lilia_product::{AssetField, asset_changes};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    Computed, IntoView, NodeRef, Store, StorePath, button, computed, dynamic, node_ref, on_mount,
-    text_area, text_input, untrack, when, widget,
+    Computed, IntoView, Store, StorePath, button, computed, dynamic, node_ref, text_area,
+    text_input, untrack, when, widget,
 };
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AlignSpec, AppContext, LengthSpec, MenuItemMark,
-    PopoverAlignment, PopoverPlacement, Stack, Text, TextChanged,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, LengthSpec, MenuItemMark, PopoverAlignment,
+    PopoverPlacement, Stack, Text, TextChanged,
 };
-use nana_ui::theme::{TextWeight, TypeRole};
 
-use super::asset_history::build_history;
 use super::date_field::moment_label;
 use super::diagram_detail::build_diagram;
 use super::new_task::field;
 use super::parts::{
-    column, conflict_note, deleted_note, detail_frame, detail_top, footer, hint, lost_note, row,
-    select_chip, unsaved_note, with_footer,
+    column, conflict_note, deleted_note, detail_frame, detail_top, focus_on_mount, footer, hint,
+    lost_note, name, row, select_chip, unsaved_note, with_footer,
 };
 use super::send;
+use super::version_history::{FieldChange, History, Kind, build_history};
 use crate::messages::{AssetMsg, ProjectPageMsg};
 use crate::store::{
     AssetDraft, AssetsStoreStoreFields, PRINCIPLE_USAGES, ProjectPageStoreStoreFields,
@@ -105,7 +104,7 @@ pub(super) fn build_asset(store: Store<WorkbenchStore>, key: &str) -> impl IntoV
         move || assets.history().with(Option::is_some),
         move |history| {
             if *history {
-                build_history(&shown).into_any()
+                build_versions(&shown).into_any()
             } else {
                 build_current(&shown).into_any()
             }
@@ -113,29 +112,8 @@ pub(super) fn build_asset(store: Store<WorkbenchStore>, key: &str) -> impl IntoV
     )
 }
 
-/// Gives `node` the focus once it is there.
-pub(super) fn focus_on_mount(node: NodeRef) {
-    on_mount(move |cx: &mut AppContext| {
-        if let Some(node) = node.get_untracked()
-            && let Some(document) = cx.world().document_of(node)
-        {
-            let _ = cx.focus_node(document, node);
-        }
-    });
-}
-
-pub(super) fn name(text: impl Fn() -> String + Send + 'static) -> impl IntoView {
-    let text_view = Text::new("")
-        .role(TypeRole::Section)
-        .weight(TextWeight::Semibold);
-    widget(text_view)
-        .width(LengthSpec::Fill)
-        .min_width(LengthSpec::Px(0.0))
-        .value(text)
-}
-
 /// Who wrote a version, and when.
-pub(super) fn written(version: &AssetVersion, when: &str) -> String {
+fn written(version: &AssetVersion, when: &str) -> String {
     let author = match version.author {
         Actor::User | Actor::Remote { .. } => "你",
         Actor::Agent { .. } => "代理",
@@ -144,7 +122,7 @@ pub(super) fn written(version: &AssetVersion, when: &str) -> String {
     format!("{author} · {when}")
 }
 
-pub(super) fn build_top<L: IntoView>(shown: &Shown, leading: L) -> impl IntoView + use<L> {
+fn build_top<L: IntoView>(shown: &Shown, leading: L) -> impl IntoView + use<L> {
     let asset = shown.asset;
     let key = Arc::clone(&shown.key);
     let menu = when(
@@ -178,6 +156,40 @@ pub(super) fn build_top<L: IntoView>(shown: &Shown, leading: L) -> impl IntoView
         },
     );
     detail_top(leading, menu, |cx| send(cx, AssetMsg::Close))
+}
+
+fn build_versions(shown: &Shown) -> impl IntoView + use<> {
+    let (store, asset) = (shown.store, shown.asset);
+    let history = History {
+        shown: store.project_page().assets().history(),
+        kind: Kind {
+            this: this_asset(shown.kind),
+            written,
+            changes: |current, chosen| {
+                let changes = asset_changes(&current.content, &chosen.content).into_iter();
+                let named = changes.map(|change| FieldChange {
+                    field: asset_field_name(change.field),
+                    before: change.before,
+                    after: change.after,
+                });
+                named.collect()
+            },
+            read: || AssetMsg::ReadVersions.into(),
+            close: || AssetMsg::CloseHistory.into(),
+            restore: |id| AssetMsg::Restore(id).into(),
+        },
+        current: computed(move || asset.with(|asset| Some(asset.as_ref()?.current.clone()))),
+        today: computed(move || today(store)),
+    };
+    let title = move || {
+        let title = asset.with(|asset| asset.as_ref().map(|asset| asset.title().to_owned()));
+        title.unwrap_or_default()
+    };
+    build_history(
+        history,
+        build_top(shown, widget(hint()).value("版本历史")),
+        title,
+    )
 }
 
 fn build_current(shown: &Shown) -> impl IntoView + use<> {

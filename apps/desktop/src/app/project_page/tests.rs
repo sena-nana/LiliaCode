@@ -21,6 +21,10 @@ impl LiliaDesktopApp {
         self.hold_changes(TaskKey::project(project, "tasks.change"))
     }
 
+    pub(crate) fn hold_memory_changes(&self) -> mpsc::Sender<()> {
+        self.hold_changes(crate::app::memories::change_key())
+    }
+
     pub(crate) fn hold_automation_changes(&self) -> mpsc::Sender<()> {
         self.hold_changes(super::automations::change_key())
     }

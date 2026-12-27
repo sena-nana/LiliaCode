@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use lilia_contracts::ConversationWorkspace;
 use lilia_harness::{
     ConversationId, ConversationRunState, GitConflictSide, GitDiffResult, HarnessError,
-    LiliaHarnessRuntime, Project, ShownHunk, SubagentNode, WindowWorkspace, WorkspaceRef,
-    WorkspaceSandbox, WorkspaceSearchOptions, file_uri_to_path, is_private_file,
+    LiliaHarnessRuntime, Project, ShownHunk, WindowWorkspace, WorkspaceRef, WorkspaceSandbox,
+    WorkspaceSearchOptions, file_uri_to_path, is_private_file,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -29,16 +29,16 @@ use crate::store::{
     GitBranchDetailRow, GitConflictEntryRow, GitLogEntryRow, GitRemoteBranchRow, GitStashEntryRow,
     GitStatusEntryRow, GitStoreStoreFields, GitWorktreeRow, LspCompletionOptionRow,
     LspDiagnosticRow, LspLocationRow, OpenFileTab, ShellStoreStoreFields, StashedProjectTabs,
-    SubagentsStoreStoreFields, ToolsStoreStoreFields, WORKSPACE_SEARCH_MAX_FILE_BYTES,
+    SubagentRow, SubagentsStoreStoreFields, ToolsStoreStoreFields, WORKSPACE_SEARCH_MAX_FILE_BYTES,
     WORKSPACE_SEARCH_PAGE_SIZE, WorkbenchStore, WorkbenchStoreStoreFields, WorkspaceFileEntryRow,
     WorkspaceSearchHitRow, diff_file_rows_from_result_with_truncated,
-    extract_subagent_role_from_summary, git_detailed_status_entries_from_snapshot_with_truncated,
-    git_detailed_status_summary_text, parse_unified_diff_to_rows, trajectory_rows_from_view,
+    git_detailed_status_entries_from_snapshot_with_truncated, git_detailed_status_summary_text,
+    parse_unified_diff_to_rows, trajectory_rows_from_view,
 };
 
 use super::file_dialog::FileDialogPurpose;
 use super::{DesktopError, LiliaDesktopApp};
-use crate::store::active_workspace_id;
+use crate::store::{active_workspace_id, transcript_rows};
 
 pub(in crate::app) use files::reveal_path_in_system_file_manager;
 pub(super) use files::{
@@ -383,7 +383,7 @@ impl LiliaDesktopApp {
                         .subagents_subtab()
                         .set(subtab.to_owned());
                     if subtab == "subagents" {
-                        self.sync_subagents_live_state_from_store(session.store);
+                        self.refresh_subagent_transcript(session.store);
                     }
                     let _ = cx.flush_reactive();
                 }
@@ -419,9 +419,41 @@ impl LiliaDesktopApp {
             }
             CodingMsg::AbortSubagent(sub_id) => self.abort_subagent(window_id, cx, &sub_id),
             CodingMsg::ToggleSubagentTranscript(sub_id) => {
-                self.toggle_subagent_transcript(window_id, cx, &sub_id)?;
+                self.toggle_subagent_transcript(window_id, cx, &sub_id)
+            }
+            CodingMsg::ReloadSubagentTranscript => {
                 if let Some(session) = self.windows.get(&window_id) {
-                    self.sync_subagents_live_state_from_store(session.store);
+                    self.refresh_subagent_transcript(session.store);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            CodingMsg::AskToContinueSubagent(subagent_id) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let subagents = session.store.tools().subagents();
+                    subagents.continuing_subagent_id().set(subagent_id);
+                    cx.flush_reactive()?;
+                }
+                Ok(())
+            }
+            CodingMsg::ContinueSubagent(subagent_id) => {
+                self.continue_subagent(window_id, cx, context, subagent_id)
+            }
+            CodingMsg::SubagentContinued {
+                conversation_id,
+                subagent_id,
+                result,
+            } => self.subagent_continued(window_id, cx, &conversation_id, &subagent_id, result),
+            CodingMsg::SubagentsSynced {
+                conversation_id,
+                rows,
+            } => {
+                let Some(session) = self.windows.get(&window_id) else {
+                    return Ok(());
+                };
+                let shown = session.store.shell().active_conversation_id();
+                if shown.get_untracked() == conversation_id {
+                    self.show_subagents(session.store, rows);
                     cx.flush_reactive()?;
                 }
                 Ok(())
@@ -1156,13 +1188,8 @@ impl LiliaDesktopApp {
                 let store = session.store;
                 match result {
                     Ok(msg) => {
-                        store
-                            .tools()
-                            .subagents()
-                            .subagent_worktree_ids()
-                            .update(|ids| {
-                                ids.retain(|id| id != &subagent_id);
-                            });
+                        let shown = store.shell().active_conversation_id().get_untracked();
+                        self.sync_subagents_and_domain(store, &shown)?;
                         if store
                             .tools()
                             .subagents()
@@ -1954,110 +1981,38 @@ impl LiliaDesktopApp {
         })
     }
 
-    pub(in crate::app) fn sync_subagents_live_state_from_store(
+    pub(in crate::app) fn show_subagents(
         &self,
         store: Store<WorkbenchStore>,
+        rows: Vec<SubagentRow>,
     ) {
-        let rows = store.tools().subagents().subagents().get_untracked();
-        let nodes: Vec<SubagentNode> = rows
-            .into_iter()
-            .map(|row| SubagentNode {
-                subagent_id: row.subagent_id,
-                child_session_id: None,
-                parent_event_id: None,
-                status: match row.status.as_str() {
-                    "queued" => lilia_harness::SubAgentRunStatus::Queued,
-                    "running" => lilia_harness::SubAgentRunStatus::Running,
-                    "completed" => lilia_harness::SubAgentRunStatus::Completed,
-                    "failed" => lilia_harness::SubAgentRunStatus::Failed,
-                    _ => lilia_harness::SubAgentRunStatus::Cancelled,
-                },
-                summary: row.summary,
-                event_count: row.event_count,
-            })
-            .collect();
-        self.sync_subagents_live_state(store, &nodes);
+        let subagents = store.tools().subagents();
+        let asked = subagents.continuing_subagent_id();
+        let is_asked = |row: &SubagentRow| row.subagent_id == asked.get_untracked();
+        if rows.iter().any(|row| is_asked(row) && row.is_open()) {
+            asked.set(String::new());
+        }
+        if subagents.subagents().get_untracked() != rows {
+            subagents.subagents().set(rows);
+        }
+        self.refresh_subagent_transcript(store);
     }
 
-    pub(in crate::app) fn sync_subagents_live_state(
-        &self,
-        store: Store<WorkbenchStore>,
-        subagents: &[SubagentNode],
-    ) {
-        let mut roles = store.tools().subagents().subagent_roles().get_untracked();
-        let mut roles_changed = false;
-        for node in subagents {
-            if let Some(role) = extract_subagent_role_from_summary(&node.summary)
-                && roles.get(&node.subagent_id).map(String::as_str) != Some(role.as_str())
-            {
-                roles.insert(node.subagent_id.clone(), role);
-                roles_changed = true;
-            }
+    /// Of the subagent whose details are open.
+    pub(in crate::app) fn refresh_subagent_transcript(&self, store: Store<WorkbenchStore>) {
+        let subagents = store.tools().subagents();
+        let expanded = subagents.expanded_subagent_id().get_untracked();
+        if expanded.is_empty() {
+            return;
         }
-        if roles_changed {
-            store.tools().subagents().subagent_roles().set(roles);
+        let entries = self.harness_read().subagent_transcript(&expanded);
+        let failed = entries.is_err();
+        let rows = transcript_rows(entries.unwrap_or_default());
+        if subagents.active_subagent_transcript().get_untracked() != rows {
+            subagents.active_subagent_transcript().set(rows);
         }
-
-        let harness = self.harness_read();
-        let conversation = store.shell().active_conversation_id().get_untracked();
-        if roles_changed && let Ok(conversation) = ConversationId::new(conversation) {
-            let labels = harness.subagent_labels(&conversation);
-            store.tools().subagents().subagent_labels().set(labels);
-        }
-        let mut worktree_ids = Vec::new();
-        for node in subagents {
-            if harness
-                .inspect_subagent_worktree_diff(&node.subagent_id)
-                .is_ok()
-                && !worktree_ids.contains(&node.subagent_id)
-            {
-                worktree_ids.push(node.subagent_id.clone());
-            }
-        }
-        if store
-            .tools()
-            .subagents()
-            .subagent_worktree_ids()
-            .get_untracked()
-            != worktree_ids
-        {
-            store
-                .tools()
-                .subagents()
-                .subagent_worktree_ids()
-                .set(worktree_ids);
-        }
-
-        let expanded = store
-            .tools()
-            .subagents()
-            .expanded_subagent_id()
-            .get_untracked();
-        if !expanded.is_empty()
-            && let Ok(entries) = harness.subagent_transcript(&expanded)
-        {
-            let rows: Vec<crate::store::SubagentTranscriptRow> = entries
-                .into_iter()
-                .enumerate()
-                .map(|(idx, entry)| crate::store::SubagentTranscriptRow {
-                    id: format!("{expanded}:{idx}"),
-                    role: entry.role,
-                    content: entry.content,
-                })
-                .collect();
-            if store
-                .tools()
-                .subagents()
-                .active_subagent_transcript()
-                .get_untracked()
-                != rows
-            {
-                store
-                    .tools()
-                    .subagents()
-                    .active_subagent_transcript()
-                    .set(rows);
-            }
+        if subagents.subagent_transcript_failed().get_untracked() != failed {
+            subagents.subagent_transcript_failed().set(failed);
         }
     }
 

@@ -1,0 +1,106 @@
+{
+  "plugin_id": "tracker",
+  "name": "缺陷跟踪",
+  "version": "1.0.0",
+  "description": "查询和更新 defects.json 中的缺陷",
+  "kind": "process",
+  "protocol_id": "lilia.user.tracker/execute@1",
+  "tools": ["tracker.get", "tracker.list", "tracker.update"],
+  "tool_specs": [
+    {
+      "name": "tracker.get",
+      "description": "按编号读取缺陷",
+      "requires_approval": false,
+      "input_schema": {
+        "type": "object",
+        "properties": { "id": { "type": "integer" } },
+        "required": ["id"]
+      }
+    },
+    {
+      "name": "tracker.list",
+      "description": "列出缺陷",
+      "requires_approval": false,
+      "input_schema": {
+        "type": "object",
+        "properties": { "owner": { "type": "string" } }
+      }
+    },
+    {
+      "name": "tracker.update",
+      "description": "修改缺陷的状态",
+      "requires_approval": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "state": { "type": "string", "enum": ["待修复", "修复中", "已修复"] }
+        },
+        "required": ["id", "state"]
+      }
+    }
+  ],
+  "entrypoint": { "command": "python3", "args": ["./main.py"], "timeout_ms": 5000 },
+  "ui": {
+    "api_version": 1,
+    "commands": [
+      {
+        "name": "查缺陷",
+        "description": "按编号查缺陷",
+        "prompt": "用 tracker.get 查询缺陷 {{输入}}，并说明影响"
+      },
+      {
+        "name": "我的缺陷",
+        "description": "列出一个人的缺陷",
+        "prompt": "用 tracker.list 列出 {{输入}} 负责的缺陷"
+      },
+      {
+        "name": "更新状态",
+        "description": "修改一个缺陷的状态",
+        "prompt": "用 tracker.update 把缺陷 {{输入}} 的状态改为已修复"
+      }
+    ],
+    "cards": [
+      {
+        "tool": "tracker.get",
+        "title": "/title",
+        "blocks": [
+          { "type": "field", "label": "编号", "path": "/id" },
+          {
+            "type": "status",
+            "label": "状态",
+            "path": "/state",
+            "tones": { "待修复": "warning", "已修复": "success" }
+          },
+          { "type": "field", "label": "负责人", "path": "/owner" },
+          { "type": "text", "path": "/description" },
+          { "type": "button", "label": "更新状态", "command": "更新状态" }
+        ]
+      }
+    ],
+    "panels": [
+      {
+        "id": "issues",
+        "title": "缺陷",
+        "tool": "tracker.list",
+        "blocks": [
+          {
+            "type": "table",
+            "path": "/defects",
+            "columns": [
+              { "label": "编号", "path": "/id" },
+              { "label": "标题", "path": "/title" },
+              {
+                "label": "状态",
+                "path": "/state",
+                "tones": { "待修复": "warning", "修复中": "normal", "已修复": "success" }
+              },
+              { "label": "负责人", "path": "/owner" }
+            ]
+          },
+          { "type": "button", "label": "我的缺陷", "command": "我的缺陷" }
+        ]
+      }
+    ]
+  }
+}

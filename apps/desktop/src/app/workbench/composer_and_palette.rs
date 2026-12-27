@@ -1,6 +1,8 @@
 use super::*;
 
-use crate::messages::{AutomationMsg, ProjectPageMsg};
+use crate::messages::{AutomationMsg, MemoryMsg, PluginMsg, ProjectPageMsg};
+use crate::plugin_results::PanelKey;
+use crate::store::PluginsStoreStoreFields;
 
 impl LiliaDesktopApp {
     pub fn attach_composer_files(
@@ -942,6 +944,21 @@ impl LiliaDesktopApp {
             }
         }
 
+        for plugin in store.plugins().interfaces().get_untracked().iter() {
+            for panel in &plugin.ui.panels {
+                let label = format!("打开 {}（{}）", panel.title, plugin.plugin_id);
+                if matches_query(&format!("{label} {}", plugin.name)) {
+                    let key = PanelKey {
+                        plugin_id: plugin.plugin_id.clone(),
+                        panel_id: panel.id.clone(),
+                    };
+                    let action = ActionId::new(format!("jump.plugin-panel:{}", key.text()));
+                    let item = nana_ui::runtime::CommandPaletteItem::new(action, label);
+                    items.push(item.category("扩展"));
+                }
+            }
+        }
+
         let file_limit = if tokens.is_empty() { 6 } else { 16 };
         session
             .store
@@ -1078,6 +1095,15 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let raw = normalized.as_str();
+        if let Some(panel) = raw.strip_prefix("jump.plugin-panel:") {
+            return match PanelKey::parse(panel) {
+                Some(key) => {
+                    let open = PluginMsg::OpenPanel(key);
+                    self.handle_plugin_message(window_id, cx, context, open)
+                }
+                None => Ok(()),
+            };
+        }
         if let Some(project_id) = raw.strip_prefix("jump.project:") {
             if let Some(session) = self.windows.get(&window_id)
                 && session
@@ -1653,6 +1679,10 @@ impl LiliaDesktopApp {
             ModalSurface::ProjectCommands => {
                 self.answer_project_commands(window_id, cx, false)?;
             }
+            ModalSurface::PluginOffer => {
+                let answer = PluginMsg::AnswerOffer { allowed: false };
+                self.handle_plugin_message(window_id, cx, context, answer)?;
+            }
             ModalSurface::MergeConversation => {
                 self.handle_workplace_message(window_id, cx, context, WorkplaceMsg::CloseMerge)?;
             }
@@ -1671,6 +1701,9 @@ impl LiliaDesktopApp {
                     context,
                     ProjectPageMsg::Automation(AutomationMsg::HideEditor),
                 )?;
+            }
+            ModalSurface::MergeMemories => {
+                self.handle_memory_message(window_id, cx, context, MemoryMsg::HideMerge)?;
             }
             ModalSurface::Confirm => return Ok(false),
             ModalSurface::SettingsEditor => {

@@ -25,7 +25,7 @@ pub(super) fn civil(date: LocalDate) -> CivilDate {
     CivilDate::from_days_since_epoch(start.days_until(date))
 }
 
-pub(super) fn date_label(date: LocalDate, today: LocalDate) -> String {
+pub(in crate::panels) fn date_label(date: LocalDate, today: LocalDate) -> String {
     let (day, now) = (civil(date), civil(today));
     let short = format!("{} 月 {} 日", day.month(), day.day());
     if day.year() == now.year() || today.days_until(date).abs() <= NEAR_DAYS {
@@ -36,12 +36,12 @@ pub(super) fn date_label(date: LocalDate, today: LocalDate) -> String {
 }
 
 /// The day and the time of day.
-pub(super) fn moment_label(at_ms: i64, today: LocalDate) -> String {
+pub(in crate::panels) fn moment_label(at_ms: i64, today: LocalDate) -> String {
     let day = day_label(local_date(at_ms), today);
     format!("{day} {}", clock_label(at_ms))
 }
 
-pub(super) fn day_label(date: LocalDate, today: LocalDate) -> String {
+pub(in crate::panels) fn day_label(date: LocalDate, today: LocalDate) -> String {
     match today.days_until(date) {
         0 => String::from("今天"),
         1 => String::from("明天"),
@@ -50,7 +50,7 @@ pub(super) fn day_label(date: LocalDate, today: LocalDate) -> String {
     }
 }
 
-pub(super) fn clock_label(at_ms: i64) -> String {
+pub(in crate::panels) fn clock_label(at_ms: i64) -> String {
     let (hour, minute) = local_time(at_ms);
     format!("{hour}:{minute:02}")
 }

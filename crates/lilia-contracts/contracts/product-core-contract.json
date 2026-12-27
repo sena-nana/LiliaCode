@@ -17,7 +17,8 @@
     "workflow",
     "assignment",
     "artifact",
-    "project_asset"
+    "project_asset",
+    "memory"
   ],
   "fields": {
     "project": [
@@ -129,6 +130,27 @@
       "usage",
       "sortOrder",
       "current",
+      "revision"
+    ],
+    "memory": [
+      "id",
+      "scope",
+      "projectId",
+      "conversationId",
+      "content",
+      "version",
+      "origin",
+      "state",
+      "always",
+      "feedback",
+      "mergedInto",
+      "keptApart",
+      "keptAt",
+      "providedCount",
+      "lastProvidedAt",
+      "countedSince",
+      "createdAt",
+      "updatedAt",
       "revision"
     ]
   }

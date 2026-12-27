@@ -1240,19 +1240,22 @@ pub(super) fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoVi
                     )
                     .children((
                         status_badge(move || {
-                            if settings.web_search_has_key().get() {
+                            let has_key = settings.web_search_has_key().get();
+                            if has_key == Some(true) {
                                 Arc::from("已配置密钥")
                             } else if matches!(
                                 settings.web_search_provider().get().as_str(),
                                 "auto" | "duckduckgo" | "wikipedia"
                             ) {
                                 Arc::from("免密钥可用")
+                            } else if has_key.is_none() {
+                                Arc::from("正在检查…")
                             } else {
                                 Arc::from("未配置密钥")
                             }
                         })
                         .tone(move || {
-                            if settings.web_search_has_key().get()
+                            if settings.web_search_has_key().get() == Some(true)
                                 || matches!(
                                     settings.web_search_provider().get().as_str(),
                                     "auto" | "duckduckgo" | "wikipedia"
@@ -1265,7 +1268,7 @@ pub(super) fn build_web_search_card(store: Store<WorkbenchStore>) -> impl IntoVi
                         })
                         .compact(true),
                         when(
-                            move || settings.web_search_has_key().get(),
+                            move || settings.web_search_has_key().get() == Some(true),
                             || {
                                 bind_target(
                                     subtle_small_button("清除密钥"),

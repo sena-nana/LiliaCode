@@ -45,7 +45,7 @@
 | 长驻进程 | `terminal.start/read/write/stop/list`，进程归任务所有，会话分叉后仍可访问，删除任务或退出应用时结束。启动和写入沿用 `terminal.exec` 的拒绝、询问规则与钩子匹配 | 进程启动后改动的文件不进检查点；同一时刻只执行一次终端调用 |
 | 命令隔离 | Linux 用 bubblewrap，macOS 用 `sandbox-exec`，在「权限」设置中开启，默认关闭。凭据、数据库和浏览器资料目录始终隐藏 | Windows 不支持；开启后若隔离不可用，命令直接失败，不会退回无隔离执行。断网时不共享本机端口 |
 | 视觉结果 | 工具返回的图片按服务协议送入模型，模型不支持图片时退回文字说明 | |
-| 后台子代理 | `subagent.spawn` 可后台运行，配合 `subagent.wait`、`subagent.send_message`；主会话结束前等待结果并继续 | 应用重启后不恢复 |
+| 后台子代理 | `subagent.spawn` 可后台运行，配合 `subagent.wait`、`subagent.send_message`；主会话结束前等待结果并继续 | 应用重启后不自动继续，规则见产品领域架构第 6 节 |
 | 子代理审批 | 子代理请求进入会话内的审批卡；自动化没有人值守，直接按未批准处理 | |
 | 待办清单 | `todo.write` 按任务保存，未完成项每轮提醒模型，输入框上方显示进度 | |
 | 模型协议 | 新增 OpenAI Responses 与 Gemini 原生接口 | Responses 暂不逐字显示 |

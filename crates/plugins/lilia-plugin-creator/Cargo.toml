@@ -6,8 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+lilia-contracts = { workspace = true }
 lilia-platform = { workspace = true }
 lilia-plugin-workspace = { workspace = true }
+lilia-storage = { workspace = true }
 mutsuki-agent-contracts = { workspace = true }
 mutsuki-agent-sdk = { workspace = true }
 mutsuki-agent-services = { workspace = true }
@@ -15,8 +17,9 @@ mutsuki-runtime-contracts = { workspace = true }
 mutsuki-runtime-host = { workspace = true }
 mutsuki-runtime-sdk = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
+unicode-normalization = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -7,7 +7,9 @@ use lilia_harness::{LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPe
 use nana_ui::NanaTextShaper;
 use nana_ui::runtime::host::RuntimeDocument;
 use nana_ui::runtime::view::Store;
-use nana_ui::runtime::{Activate, Button, ComponentView, DocumentId, Entity, LayoutViewport};
+use nana_ui::runtime::{
+    Activate, Button, ComponentView, DocumentId, Entity, LayoutViewport, ScrollView,
+};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size};
 use nana_ui_platform::WindowId;
 use serde_json::json;
@@ -177,6 +179,25 @@ impl Desk {
             let message = message.downcast::<DesktopMessage>().expect("message");
             self.send(*message);
         }
+    }
+
+    /// Whether the scrolled row around the control at `target` shows it whole.
+    pub(super) fn is_in_row(&self, target: &str) -> bool {
+        let context = self.document.context();
+        let world = context.world();
+        let session = self.app.window_session(WindowId::PRIMARY).unwrap();
+        let node = session.targets.mounted_node_id(world, target).unwrap();
+        let at = world.layout_box(node).unwrap();
+        let mut row = world.parent_id(node).unwrap();
+        while context
+            .read(Entity::<ScrollView>::from_stable_id(row), |_| ())
+            .is_err()
+        {
+            row = world.parent_id(row).unwrap();
+        }
+        let port = world.layout_box(row).unwrap();
+        let left = at.x - world.scroll_offset(row).unwrap().x;
+        left >= port.x - 0.5 && left + at.width <= port.x + port.width + 0.5
     }
 
     pub(super) fn press(&mut self, target: &str) {

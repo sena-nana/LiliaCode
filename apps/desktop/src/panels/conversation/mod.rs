@@ -10,6 +10,7 @@ pub(crate) mod timeline_row;
 mod turn_result;
 mod undo_row;
 mod usage;
+mod used_memories;
 mod workplace;
 
 #[cfg(test)]
@@ -206,7 +207,8 @@ fn build_dock_workspace(store: Store<WorkbenchStore>) -> impl IntoView {
         .title("files", "文件")
         .title("terminal", "终端")
         .title("subagents", "子代理")
-        .title("browser", "浏览器");
+        .title("browser", "浏览器")
+        .title("plugin_panel", "扩展面板");
     dock.hidden = shell
         .dock_hidden()
         .get_untracked()
@@ -260,6 +262,7 @@ fn build_dock_workspace(store: Store<WorkbenchStore>) -> impl IntoView {
             dock_slot("terminal", WorkbenchTab::Terminal),
             dock_slot("subagents", WorkbenchTab::Subagents),
             dock_slot("browser", WorkbenchTab::Browser),
+            dock_slot("plugin_panel", WorkbenchTab::PluginPanel),
         ))
 }
 

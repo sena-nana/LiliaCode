@@ -8,7 +8,7 @@ use super::{DesktopError, LiliaDesktopApp};
 use crate::messages::ShellMsg;
 use crate::store::{
     ProjectCommandsPrompt, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields,
+    WorkbenchStoreStoreFields, put_off_plugin_offer,
 };
 
 impl LiliaDesktopApp {
@@ -50,6 +50,9 @@ impl LiliaDesktopApp {
             requests,
         });
         if shown.get_untracked() != next {
+            if next.is_some() {
+                put_off_plugin_offer(store);
+            }
             shown.set(next);
         }
     }
@@ -91,6 +94,7 @@ impl LiliaDesktopApp {
             }
             Err(err) => self.show_toast(store, "error", err.to_string()),
         }
+        self.offer_due_plugins(window_id);
         cx.flush_reactive()?;
         Ok(())
     }

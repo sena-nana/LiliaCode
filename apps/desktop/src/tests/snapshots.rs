@@ -247,6 +247,10 @@ fn offscreen_snapshots_render_plugins_tab_in_light_and_dark_themes() {
                 path: String::from("~/.lilia/plugins/demo-helper"),
                 valid: true,
                 errors_summary: String::new(),
+                disabled: false,
+                start: None,
+                consent: lilia_harness::PluginConsent::Allowed,
+                contents: Default::default(),
             },
             crate::store::UserPluginRow {
                 plugin_id: String::from("bad-plugin"),
@@ -255,6 +259,10 @@ fn offscreen_snapshots_render_plugins_tab_in_light_and_dark_themes() {
                 path: String::from("~/.lilia/plugins/bad-plugin"),
                 valid: false,
                 errors_summary: String::from("forbidden JS/TS/web files detected: index.js"),
+                disabled: false,
+                start: None,
+                consent: lilia_harness::PluginConsent::Allowed,
+                contents: Default::default(),
             },
         ];
 
@@ -498,6 +506,7 @@ fn offscreen_snapshots_render_signature_timeline_in_light_and_dark_themes() {
             checkpoint_turn_id: None,
             checkpoint_file_count: 0,
             attached_files: Vec::new(),
+            plugin_card: None,
             recalled_memories: Vec::new(),
             used_principles: Vec::new(),
         },
@@ -657,10 +666,11 @@ fn offscreen_snapshots_render_activity_overview_and_detail_modes() {
     }];
     base.tools.subagents.subagents = vec![crate::store::SubagentRow {
         subagent_id: String::from("agent-verify-ui"),
-        parent_event_id: String::from("evt-3"),
+        name: String::from("验证桌面布局"),
         status: String::from("completed"),
-        summary: String::from("已验证桌面布局与主题对比度"),
-        event_count: 4,
+        summary: String::new(),
+        end_cause: None,
+        overview: lilia_harness::SubagentOverview::default(),
     }];
     base.settings.runtime_tools = vec![
         crate::store::RuntimeToolRow {
@@ -1025,10 +1035,11 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     }];
     overview_base.tools.subagents.subagents = vec![SubagentRow {
         subagent_id: String::from("redesign-work-surface"),
-        parent_event_id: String::from("evt-12"),
+        name: String::from("装配文件浏览器"),
         status: String::from("completed"),
-        summary: String::from("已完成宽版 DiffView 与 Files 浏览器装配"),
-        event_count: 6,
+        summary: String::new(),
+        end_cause: None,
+        overview: lilia_harness::SubagentOverview::default(),
     }];
     overview_base.settings.runtime_tools = vec![
         RuntimeToolRow {
@@ -1163,6 +1174,10 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             path: String::from("~/.lilia/plugins/rust-workspace-helper"),
             valid: true,
             errors_summary: String::new(),
+            disabled: false,
+            start: None,
+            consent: lilia_harness::PluginConsent::Allowed,
+            contents: Default::default(),
         },
         UserPluginRow {
             plugin_id: String::from("git-commit-reviewer"),
@@ -1171,6 +1186,10 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
             path: String::from("~/.lilia/plugins/git-commit-reviewer"),
             valid: true,
             errors_summary: String::new(),
+            disabled: false,
+            start: None,
+            consent: lilia_harness::PluginConsent::Allowed,
+            contents: Default::default(),
         },
     ];
 
@@ -1686,7 +1705,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
     websearch_store.settings.web_search_provider = String::from("tavily");
     websearch_store.settings.web_search_endpoint = String::from("https://api.tavily.com/search");
     websearch_store.settings.web_search_max_results = String::from("5");
-    websearch_store.settings.web_search_has_key = true;
+    websearch_store.settings.web_search_has_key = Some(true);
 
     let cases = [
         ("m8-conversation-rich", rich_conv),
@@ -1996,21 +2015,6 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         error: String::new(),
     }];
 
-    // Case 6: M10 Settings -> Memories
-    let mut mem_store = populated_sample_store();
-    mem_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
-    mem_store.settings.active_settings_section = crate::store::SettingsSection::Memory;
-    mem_store.settings.memories = vec![crate::store::MemoryItemRow {
-        id: String::from("mem-1"),
-        scope: String::from("project"),
-        title: String::from("NanaUI 布局约定"),
-        content: String::from(
-            "水平排列必须使用 Stack::row 或 Stack::bar，边框必须成对设置颜色与宽度",
-        ),
-        tags_text: String::from("nanaui, layout"),
-        source: String::from("auto_extracted"),
-    }];
-
     let mut profiles_store = populated_sample_store();
     profiles_store.shell.active_tab = crate::store::WorkbenchTab::Settings;
     profiles_store.settings.active_settings_section = crate::store::SettingsSection::Advanced;
@@ -2043,7 +2047,6 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         ("m9-terminal-pty", term_store),
         ("m9-browser-controls", browser_store),
         ("m10-settings-legacy-import", import_store),
-        ("m10-settings-memories", mem_store),
         ("m10-settings-custom-profiles", profiles_store),
     ];
 

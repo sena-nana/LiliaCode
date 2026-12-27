@@ -9,8 +9,8 @@ use nana_ui::theme::{SpacingRole, SpacingStep};
 use crate::messages::{CodingMsg, DesktopMessage};
 use crate::panels::PANEL_INSET_X;
 use crate::panels::{
-    build_browser_view, build_diff_view, build_files_view, build_subagents_view,
-    build_terminal_view,
+    build_browser_view, build_diff_view, build_files_view, build_plugin_panel,
+    build_subagents_view, build_terminal_view,
 };
 use crate::store::{
     FilesStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
@@ -25,6 +25,7 @@ fn build_tab_body(store: Store<WorkbenchStore>, tab: WorkbenchTab) -> impl IntoV
         WorkbenchTab::Terminal => build_terminal_view(store).into_any(),
         WorkbenchTab::Subagents => build_subagents_view(store).into_any(),
         WorkbenchTab::Browser => build_browser_view(store).into_any(),
+        WorkbenchTab::PluginPanel => build_plugin_panel(store).into_any(),
         _ => build_diff_view(store).into_any(),
     }
 }

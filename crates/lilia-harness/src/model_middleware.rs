@@ -38,6 +38,7 @@ use crate::pricing::{
     estimate_usage_cost_usd_for_protocol, input_tokens_exclude_cache_for_protocol,
     model_accepts_images,
 };
+use crate::provided_memories::MemoriesInRequests;
 use crate::provider_config::LiliaModelLimits;
 use crate::waiting_approval::{APPROVAL_DENIED_CODE, Denial};
 
@@ -410,6 +411,7 @@ pub(crate) struct AdapterMiddlewareContext {
     pub(crate) stream_hub: Arc<ConversationLiveStreamHub>,
     pub(crate) cost_ledger: Arc<CostLedger>,
     pub(crate) answering_models: Arc<AnsweringModels>,
+    pub(crate) memories: Arc<MemoriesInRequests>,
     pub(crate) tool_media: Arc<ToolMediaSources>,
     /// The callback of the servers keeps the adapters alive, so this must not keep the servers.
     mcp: Weak<McpDirectories>,
@@ -443,6 +445,7 @@ impl AdapterMiddlewareContext {
             stream_hub,
             cost_ledger: Arc::default(),
             answering_models: Arc::default(),
+            memories: Arc::default(),
             tool_media: Arc::new(tool_media),
             mcp: Arc::downgrade(&mcp),
             routes: Arc::default(),
@@ -616,6 +619,10 @@ impl AdapterMiddlewareContext {
         let provider_id = provider.provider_id.clone();
         let protocol = self.protocol_of(&provider_id);
         self.apply_denials(&mut request);
+        if let Some(session_id) = tracked_session(&request) {
+            let messages = &mut request.request.messages;
+            self.memories.settle(&session_id, messages);
+        }
         self.apply_context_budget(&provider_id, &mut request);
         let tracked = tracked_session(&request);
         let message_count = request.request.messages.len();

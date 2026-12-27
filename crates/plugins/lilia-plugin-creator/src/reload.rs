@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use lilia_storage::PluginStart;
 use mutsuki_agent_contracts::{AgentToolDescriptor, AgentToolListRequest};
 use mutsuki_agent_services::ToolRegistry;
 use mutsuki_runtime_host::{PluginLifetime, PluginScopeManager, ScopeId, ScopeState};
@@ -11,14 +12,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::manifest::{
-    UserPluginKind, UserPluginManifest, UserPluginToolSpec, contain_plugin_dir,
-    read_manifest_from_sandbox, validate_plugin_id,
+    InstalledManifest, UserPluginKind, UserPluginManifest, UserPluginToolSpec, contain_plugin_dir,
+    read_manifest_from_sandbox, read_plugin_manifest, require_consent, validate_plugin_id,
 };
 use crate::process_runtime::{
-    CreatorPluginRuntime, LoadedUserPlugin, ProcessPluginClient, descriptor_for_user_tool,
-    resolve_plugin_entrypoint, run_process_conformance_and_keep_client,
+    CreatorPluginRuntime, LoadedUserPlugin, ProcessPluginClient, USER_PLUGIN_TOOL_PROTOCOL,
+    descriptor_for_user_tool, resolve_plugin_entrypoint, run_process_conformance_and_keep_client,
+    start_plugin,
 };
-use crate::validate::{ValidationOptions, validate_user_plugin_with_options};
+use crate::scaffold::{ScaffoldPluginRequest, ScaffoldPluginResult, scaffold_user_plugin};
+use crate::validate::{ValidationOptions, tool_name_problem, validate};
 use crate::{CreatorError, CreatorPluginConfig};
 
 const DEFAULT_SCOPE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -79,72 +82,105 @@ pub struct PluginDeleteReceipt {
     pub deleted_path: Option<PathBuf>,
 }
 
-/// Validates `plugin_id` under `plugins_root` and atomically activates a child scope under
-/// `root_scope` via Mutsuki `PluginScopeManager::scope_builder` with generation `prev + 1`,
-/// disposing any older non-disposed scopes for `plugin_id`.
-///
-/// Fails before creating any scope if validation/conformance fails, leaving zero leaked scopes.
-pub fn reload_user_plugin(
-    scope_manager: &PluginScopeManager,
-    root_scope: &ScopeId,
-    plugins_root: &Path,
-    plugin_id: &str,
-) -> Result<PluginReloadReceipt, CreatorError> {
-    validate_plugin_id(plugin_id)?;
-    let report = validate_user_plugin_with_options(
-        plugins_root,
-        plugin_id,
-        &ValidationOptions {
-            run_build_check: false,
-            run_conformance_check: true,
-            ..ValidationOptions::default()
-        },
-    )?;
-    if !report.valid {
-        return Err(CreatorError::ValidationFailed {
-            plugin_id: plugin_id.to_owned(),
-            errors: report.errors,
-        });
-    }
-
-    let (next_generation, previous_active_scopes) =
-        inspect_existing_scopes(scope_manager, plugin_id);
-    let new_scope_id = activate_child_scope(scope_manager, root_scope, plugin_id, next_generation)?;
-    let previous_scope_disposed =
-        dispose_previous_scopes(scope_manager, &new_scope_id, &previous_active_scopes)?;
-
-    Ok(PluginReloadReceipt {
-        plugin_id: plugin_id.to_owned(),
-        scope_id: new_scope_id.as_str().to_owned(),
-        generation: next_generation,
-        previous_scope_disposed,
-        registered_tools: report
-            .discovered_tools
-            .into_iter()
-            .map(|t| t.name)
-            .collect(),
-        removed_tools: Vec::new(),
-        live_process_attached: report.conformance_passed,
-    })
-}
-
 /// Performs full staged hot-reload with build/conformance verification, live process activation,
 /// dynamic tool registration into `config.tools`, and **automatic rollback** on any failure
-/// (preserving the previous active generation, scope, and registered tools cleanly).
+/// (preserving the previous active generation, scope, and registered tools cleanly). Refuses a plugin
+/// that the user stopped or has not allowed.
 pub fn reload_user_plugin_live(
     config: &CreatorPluginConfig,
     plugin_id: &str,
     options: &ReloadOptions,
 ) -> Result<PluginReloadReceipt, CreatorError> {
     validate_plugin_id(plugin_id)?;
+    let change = config.runtime.change_lock(plugin_id);
+    let _changing = change.lock();
+    if config.record.is_disabled(plugin_id) {
+        return Err(CreatorError::Disabled {
+            plugin_id: plugin_id.to_owned(),
+        });
+    }
+    load_plugin(config, plugin_id, options)
+}
 
+/// Creates a plugin from a template. What the user decided about an earlier one of the same name, which
+/// was removed by hand, does not count for it.
+pub fn create_user_plugin(
+    config: &CreatorPluginConfig,
+    request: &ScaffoldPluginRequest,
+) -> Result<ScaffoldPluginResult, CreatorError> {
+    let plugin_id = request.plugin_id.as_str();
+    validate_plugin_id(plugin_id)?;
+    let change = config.runtime.change_lock(plugin_id);
+    let _changing = change.lock();
+    if fs::symlink_metadata(config.plugins_root.join(plugin_id)).is_err() {
+        config.record.forget(plugin_id)?;
+    }
+    scaffold_user_plugin(&config.plugins_root, request)
+}
+
+/// Loads a plugin because the user asked for it, who thereby takes back having stopped it.
+pub fn enable_user_plugin(
+    config: &CreatorPluginConfig,
+    plugin_id: &str,
+    options: &ReloadOptions,
+) -> Result<PluginReloadReceipt, CreatorError> {
+    validate_plugin_id(plugin_id)?;
+    let change = config.runtime.change_lock(plugin_id);
+    let _changing = change.lock();
+    let receipt = load_plugin(config, plugin_id, options)?;
+    config.record.set_disabled(plugin_id, false)?;
+    Ok(receipt)
+}
+
+/// Loads a plugin because the user allowed what `seen` showed. From then on it runs as any other.
+pub fn allow_user_plugin(
+    config: &CreatorPluginConfig,
+    seen: &PluginStart,
+    options: &ReloadOptions,
+) -> Result<PluginReloadReceipt, CreatorError> {
+    let plugin_id = seen.plugin_id.as_str();
+    validate_plugin_id(plugin_id)?;
+    let change = config.runtime.change_lock(plugin_id);
+    let _changing = change.lock();
+    if read_plugin_manifest(&config.plugins_root, plugin_id)?.start() != *seen {
+        return Err(CreatorError::invalid_input(
+            format!("user plugin `{plugin_id}` has changed since it was shown"),
+            "扩展在显示之后又有变化，请看过后再允许",
+        ));
+    }
+    config.record.allow(seen)?;
+    let receipt = load_plugin(config, plugin_id, options)?;
+    config.record.set_disabled(plugin_id, false)?;
+    Ok(receipt)
+}
+
+/// Unloads a plugin because the user asked for it. It stays off until the user starts it again.
+pub fn disable_user_plugin(
+    config: &CreatorPluginConfig,
+    plugin_id: &str,
+) -> Result<PluginUnloadReceipt, CreatorError> {
+    validate_plugin_id(plugin_id)?;
+    let change = config.runtime.change_lock(plugin_id);
+    let _changing = change.lock();
+    let recorded = config.record.set_disabled(plugin_id, true);
+    let receipt = unload_plugin(config, plugin_id)?;
+    recorded?;
+    Ok(receipt)
+}
+
+fn load_plugin(
+    config: &CreatorPluginConfig,
+    plugin_id: &str,
+    options: &ReloadOptions,
+) -> Result<PluginReloadReceipt, CreatorError> {
     // Stage 1: Static + build check BEFORE touching active generation.
     // Auto-build `rust_crate` binary plugins when their compiled binary is missing so newly
     // scaffolded plugins never register unrunnable tools.
     let mut effective_run_build_check = options.run_build_check;
     if !effective_run_build_check
         && let Ok((pre_sandbox, pre_dir)) = contain_plugin_dir(&config.plugins_root, plugin_id)
-        && let Ok(pre_manifest) = read_manifest_from_sandbox(&pre_sandbox, plugin_id)
+        && let Ok(pre_read) = read_manifest_from_sandbox(&pre_sandbox, plugin_id)
+        && let pre_manifest = pre_read.manifest
         && pre_manifest.kind == UserPluginKind::RustCrate
         && pre_dir.join("src/main.rs").is_file()
         && resolve_plugin_entrypoint(&pre_dir, &pre_manifest).is_none()
@@ -157,16 +193,28 @@ pub fn reload_user_plugin_live(
         run_conformance_check: false,
         ..ValidationOptions::default()
     };
-    let report = validate_user_plugin_with_options(&config.plugins_root, plugin_id, &val_opts)?;
+    let report = validate(
+        &config.plugins_root,
+        plugin_id,
+        &val_opts,
+        Some(&config.record),
+    )?;
     if !report.valid {
         return Err(CreatorError::ValidationFailed {
             plugin_id: plugin_id.to_owned(),
             errors: report.errors,
+            shown: report.shown_errors,
         });
     }
 
     let (sandbox, plugin_dir) = contain_plugin_dir(&config.plugins_root, plugin_id)?;
-    let manifest = read_manifest_from_sandbox(&sandbox, plugin_id)?;
+    let InstalledManifest {
+        manifest,
+        interface,
+    } = read_manifest_from_sandbox(&sandbox, plugin_id)?;
+
+    // This is what is started, whatever the validation read.
+    require_consent(&manifest, &config.record)?;
 
     // Stage 2: Start candidate live process (if runnable) and verify conformance ONCE
     // before touching any Mutsuki scope or ToolRegistry entry.
@@ -176,8 +224,14 @@ pub fn reload_user_plugin_live(
         &report.discovered_tools,
         options.run_conformance_check,
     )?;
+    let is_builtin = |name: &str| {
+        let known = config.tools.get(name);
+        known.is_ok_and(|tool| tool.target_protocol_id != USER_PLUGIN_TOOL_PROTOCOL)
+    };
     let descriptors: Vec<AgentToolDescriptor> = tool_specs
         .iter()
+        // What the program lists is not checked before, and must not pass for one of these.
+        .filter(|spec| tool_name_problem(&spec.name).is_none() && !is_builtin(&spec.name))
         .map(|spec| descriptor_for_user_tool(plugin_id, spec))
         .collect();
     let registered_tool_names: Vec<String> = descriptors.iter().map(|d| d.name.clone()).collect();
@@ -243,6 +297,7 @@ pub fn reload_user_plugin_live(
     let live_process_attached = candidate_client.is_some();
     let loaded = LoadedUserPlugin {
         plugin_id: plugin_id.to_owned(),
+        name: manifest.shown_name(),
         version: manifest.version.clone(),
         generation: next_generation,
         scope_id: new_scope_id.as_str().to_owned(),
@@ -251,6 +306,7 @@ pub fn reload_user_plugin_live(
         client: candidate_client,
         descriptors,
         context_providers: manifest.context_providers.clone(),
+        interface,
     };
     let (previous_loaded, removed_tools) = config.runtime.swap_plugin_with_diff(loaded);
     sync_tool_registry_allowlist(&config.tools, &config.runtime);
@@ -309,12 +365,21 @@ pub fn reload_user_plugin_live(
 }
 
 /// Unloads a live user plugin, shuts down its child process, removes its tool routes, and disposes
-/// any active Mutsuki scopes associated with `plugin_id`.
+/// any active Mutsuki scopes associated with `plugin_id`. It may start again with LiliaCode.
 pub fn unload_user_plugin(
     config: &CreatorPluginConfig,
     plugin_id: &str,
 ) -> Result<PluginUnloadReceipt, CreatorError> {
     validate_plugin_id(plugin_id)?;
+    let change = config.runtime.change_lock(plugin_id);
+    let _changing = change.lock();
+    unload_plugin(config, plugin_id)
+}
+
+fn unload_plugin(
+    config: &CreatorPluginConfig,
+    plugin_id: &str,
+) -> Result<PluginUnloadReceipt, CreatorError> {
     let (removed_entry, removed_tools) = config.runtime.unload_plugin(plugin_id);
     sync_tool_registry_allowlist(&config.tools, &config.runtime);
     let unloaded = removed_entry.is_some();
@@ -354,13 +419,18 @@ pub fn delete_user_plugin(
     plugin_id: &str,
 ) -> Result<PluginDeleteReceipt, CreatorError> {
     validate_plugin_id(plugin_id)?;
+    let change = config.runtime.change_lock(plugin_id);
+    let _changing = change.lock();
     let (sandbox, plugin_dir) = contain_plugin_dir(&config.plugins_root, plugin_id)?;
     let meta = fs::symlink_metadata(&plugin_dir).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
-            CreatorError::InvalidInput(format!(
-                "user plugin `{plugin_id}` does not exist under `{}`",
-                sandbox.root().display()
-            ))
+            CreatorError::invalid_input(
+                format!(
+                    "user plugin `{plugin_id}` does not exist under `{}`",
+                    sandbox.root().display()
+                ),
+                "扩展已经不存在",
+            )
         } else {
             CreatorError::Io(err)
         }
@@ -371,7 +441,9 @@ pub fn delete_user_plugin(
         });
     }
 
-    let unload = unload_user_plugin(config, plugin_id)?;
+    let unload = unload_plugin(config, plugin_id)?;
+    // First, so that nothing that is left of it, or takes its name, may run.
+    config.record.forget(plugin_id)?;
     fs::remove_dir_all(&plugin_dir)?;
 
     Ok(PluginDeleteReceipt {
@@ -396,52 +468,8 @@ fn prepare_candidate_runtime(
                 run_process_conformance_and_keep_client(plugin_dir, manifest)?;
             return Ok((Some(Arc::new(client)), conf_report.listed_tools));
         }
-        let client = Arc::new(ProcessPluginClient::spawn(
-            &manifest.plugin_id,
-            plugin_dir,
-            &entrypoint,
-        )?);
-        let handshake = match client.handshake() {
-            Ok(h) => h,
-            Err(err) => {
-                client.shutdown();
-                return Err(err);
-            }
-        };
-        if handshake.plugin_id != manifest.plugin_id {
-            client.shutdown();
-            return Err(CreatorError::ValidationFailed {
-                plugin_id: manifest.plugin_id.clone(),
-                errors: vec![format!(
-                    "handshake plugin_id `{}` != manifest `{}`",
-                    handshake.plugin_id, manifest.plugin_id
-                )],
-            });
-        }
-        let mut listed = match client.list_tools() {
-            Ok(tools) => tools,
-            Err(err) => {
-                client.shutdown();
-                return Err(err);
-            }
-        };
-        for spec in &mut listed {
-            if let Some(manifest_spec) = manifest.tool_specs.iter().find(|s| s.name == spec.name) {
-                spec.requires_approval |= manifest_spec.requires_approval;
-            }
-        }
-        for expected in &manifest.tools {
-            if !listed.iter().any(|t| &t.name == expected) {
-                client.shutdown();
-                return Err(CreatorError::ValidationFailed {
-                    plugin_id: manifest.plugin_id.clone(),
-                    errors: vec![format!(
-                        "runtime `tools/list` missing manifest tool `{expected}`"
-                    )],
-                });
-            }
-        }
-        return Ok((Some(client), listed));
+        let (client, _, listed) = start_plugin(plugin_dir, manifest, &entrypoint)?;
+        return Ok((Some(Arc::new(client)), listed));
     }
 
     if run_conformance
@@ -452,8 +480,10 @@ fn prepare_candidate_runtime(
         return Err(CreatorError::ValidationFailed {
             plugin_id: manifest.plugin_id.clone(),
             errors: vec![
-                "plugin has no runnable entrypoint (`src/main.rs` binary or `manifest.entrypoint`)".to_owned(),
+                "plugin has no runnable entrypoint (`src/main.rs` binary or `manifest.entrypoint`)"
+                    .to_owned(),
             ],
+            shown: vec!["没有可以启动的程序".to_owned()],
         });
     }
 
@@ -470,7 +500,7 @@ fn prepare_candidate_runtime(
                 name: name.clone(),
                 description: manifest.description.clone(),
                 input_schema: json!({ "type": "object", "additionalProperties": true }),
-                requires_approval: false,
+                requires_approval: None,
             })
             .collect()
     };

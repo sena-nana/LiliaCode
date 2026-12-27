@@ -1,9 +1,13 @@
 mod appearance;
 pub(crate) mod capabilities;
 mod editor_drawer;
+mod extensions;
 mod memory;
 mod providers;
+mod subagents;
 mod system;
+
+pub use memory::build_merge_memories_dialog;
 
 pub(crate) use editor_drawer::{
     build_settings_editor_body, build_settings_editor_footer, editor_drawer_title,
@@ -25,10 +29,11 @@ use nana_ui::{ButtonKind, icons_tabler as tabler};
 
 use crate::messages::{DesktopMessage, SettingsMsg};
 use crate::panels::{
-    CHAT_CONTENT_MAX_WIDTH, horizontal_scroll_strip, single_line_segmented, surface_item_card,
+    CHAT_CONTENT_MAX_WIDTH, horizontal_scroll_strip, scrolled_tabs, single_line_segmented,
+    surface_item_card,
 };
 use crate::store::{
-    MemoryItemRow, SettingsEditor, SettingsSection, SettingsStoreStoreFields, WorkbenchStore,
+    SettingsEditor, SettingsSection, SettingsStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target};
@@ -206,23 +211,23 @@ pub(super) fn settings_empty_action_card(
     settings_empty_card(is_empty, title, message)
 }
 
-pub(super) fn small_button(label: impl Into<String>, kind: ButtonKind) -> El<Button> {
+pub(crate) fn small_button(label: impl Into<String>, kind: ButtonKind) -> El<Button> {
     widget(Button::new(label).kind(kind).size(ControlSize::Small))
 }
 
-pub(super) fn primary_small_button(label: impl Into<String>) -> El<Button> {
+pub(crate) fn primary_small_button(label: impl Into<String>) -> El<Button> {
     small_button(label, ButtonKind::Primary)
 }
 
-pub(super) fn subtle_small_button(label: impl Into<String>) -> El<Button> {
+pub(crate) fn subtle_small_button(label: impl Into<String>) -> El<Button> {
     small_button(label, ButtonKind::Subtle)
 }
 
-pub(super) fn ghost_small_button(label: impl Into<String>) -> El<Button> {
+pub(crate) fn ghost_small_button(label: impl Into<String>) -> El<Button> {
     small_button(label, ButtonKind::Ghost)
 }
 
-pub(super) fn danger_small_button(label: impl Into<String>) -> El<Button> {
+pub(crate) fn danger_small_button(label: impl Into<String>) -> El<Button> {
     small_button(label, ButtonKind::Danger)
 }
 
@@ -251,30 +256,10 @@ pub(crate) fn scope_label_zh(scope: &str) -> &'static str {
         .iter()
         .any(|word| scope.eq_ignore_ascii_case(word))
     {
-        "任务"
+        "会话"
     } else {
         "全局"
     }
-}
-
-/// Whether the memory list shows `row`. `project_memories` are those of the open project, or `None`
-/// without one.
-pub(crate) fn memory_matches_filter(
-    row: &MemoryItemRow,
-    scope_filter: &str,
-    project_memories: Option<&[String]>,
-    search: &str,
-) -> bool {
-    let in_scope = match scope_filter {
-        "" | "all" => true,
-        "project" => project_memories.is_some_and(|ids| ids.contains(&row.id)),
-        scope => row.scope == scope,
-    };
-    let search = search.trim().to_ascii_lowercase();
-    in_scope
-        && [&row.title, &row.content, &row.tags_text]
-            .iter()
-            .any(|text| text.to_ascii_lowercase().contains(&search))
 }
 
 const PROVIDER_SETTINGS_MAX_WIDTH: f32 = 1080.0;
@@ -288,6 +273,20 @@ fn settings_content_max_width(section: SettingsSection) -> f32 {
 }
 
 pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
+    let section = store.settings().active_settings_section();
+    dynamic(
+        move || section.get() == SettingsSection::Memory,
+        move |is_memory| {
+            if *is_memory {
+                memory::build_memories(store).into_any()
+            } else {
+                build_sections(store).into_any()
+            }
+        },
+    )
+}
+
+fn build_sections(store: Store<WorkbenchStore>) -> impl IntoView {
     let settings = store.settings();
     let initial_section = settings.active_settings_section().get_untracked();
     let page_content = dynamic(
@@ -351,6 +350,16 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 }),
                             target_ids::SETTINGS_CAPABILITIES_SUBTAB_WEB_SEARCH,
                         ),
+                        bind_target(
+                            segmented_option("子代理")
+                                .selected(move || settings.capabilities_subtab().get() == "agents")
+                                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                                    cx.dispatch_program_all(DesktopMessage::from(
+                                        SettingsMsg::SetCapabilitiesSubtab("agents"),
+                                    ));
+                                }),
+                            target_ids::SETTINGS_CAPABILITIES_SUBTAB_AGENTS,
+                        ),
                     ));
                     let header_row = widget(
                         Stack::bar(0.0)
@@ -359,7 +368,14 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             .justify(JustifySpec::SpaceBetween)
                             .min_width(LengthSpec::Px(0.0)),
                     )
-                    .children((subtab_bar, make_refresh_btn()));
+                    .children((
+                        scrolled_tabs(
+                            "能力与扩展子页面",
+                            move || settings.capabilities_subtab().get(),
+                            subtab_bar,
+                        ),
+                        make_refresh_btn(),
+                    ));
                     let sub_body = dynamic(
                         move || settings.capabilities_subtab().get(),
                         move |subtab| match subtab.as_str() {
@@ -367,6 +383,7 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                                 capabilities::build_skills_management_card(store).into_any()
                             }
                             "web_search" => providers::build_web_search_card(store).into_any(),
+                            "agents" => subagents::build_agents_section(store).into_any(),
                             _ => capabilities::build_mcp_management_card(store).into_any(),
                         },
                     );
@@ -374,7 +391,8 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         .children((header_row, sub_body))
                         .into_any()
                 }
-                SettingsSection::Memory => memory::build_memories_card(store).into_any(),
+                // It has its own page.
+                SettingsSection::Memory => ().into_any(),
                 SettingsSection::Remote => system::build_remote_card(store).into_any(),
                 SettingsSection::Advanced => {
                     let subtab_bar = single_line_segmented("高级与开发者子页面").children((
@@ -449,13 +467,20 @@ pub fn build_settings_view(store: Store<WorkbenchStore>) -> impl IntoView {
                             .justify(JustifySpec::SpaceBetween)
                             .min_width(LengthSpec::Px(0.0)),
                     )
-                    .children((subtab_bar, make_refresh_btn()));
+                    .children((
+                        scrolled_tabs(
+                            "高级与开发者子页面",
+                            move || settings.advanced_subtab().get(),
+                            subtab_bar,
+                        ),
+                        make_refresh_btn(),
+                    ));
                     let sub_body = dynamic(
                         move || settings.advanced_subtab().get(),
                         move |subtab| match subtab.as_str() {
                             "hooks" => capabilities::build_hooks_management_card(store).into_any(),
                             "extensions" => {
-                                capabilities::build_extensions_management_view(store).into_any()
+                                extensions::build_extensions_management_view(store).into_any()
                             }
                             "telemetry" => system::build_telemetry_card(store).into_any(),
                             "worktrees" => system::build_worktrees_card(store).into_any(),

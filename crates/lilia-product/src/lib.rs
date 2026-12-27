@@ -8,6 +8,7 @@ mod asset;
 mod command;
 mod conversation;
 mod diagram;
+mod memory;
 mod milestone;
 mod notify;
 mod outcome;
@@ -23,13 +24,20 @@ pub use asset::{
     asset_changes, principle_chars,
 };
 pub use command::{
-    AssetChange, AssetPatch, ConversationChange, MilestoneChange, MilestonePatch, NewAsset,
-    NewMilestone, NewMilestoneNote, NewTask, ProductCommand, TaskChange, TaskPatch,
+    AssetChange, AssetPatch, ConversationChange, MemoryChange, MemoryMerge, MemoryPatch,
+    MemoryPlace, MilestoneChange, MilestonePatch, NewAsset, NewMemory, NewMilestone,
+    NewMilestoneNote, NewTask, ProductCommand, TaskChange, TaskPatch,
 };
 pub use conversation::{LABEL_MAX_CHARS, clean_label, same_label, sort_labels};
 pub use diagram::{
     DIAGRAM_MAX_CHARS, DIAGRAM_MAX_EDGES, DIAGRAM_MAX_NODES, DIAGRAM_NODE_ID_MAX_CHARS,
     DIAGRAM_NODE_NAME_MAX_CHARS, diagram_chars, diagram_prompt, edge_name,
+};
+pub use memory::{
+    MEMORIES_COMPARED, MEMORIES_PER_MESSAGE, MEMORY_MAX_CHARS, MEMORY_TITLE_MAX_CHARS,
+    MEMORY_UNUSED_DAYS, MemoryLikeness, MemoryPair, MemoryPairs, MemoryVersions, are_kept_apart,
+    is_memory_unused, memory_likeness, memory_pairs, memory_use_unknown_since, memory_words,
+    topic_words,
 };
 pub use milestone::{
     MILESTONE_NOTE_MAX_CHARS, MILESTONE_NOTE_SAVED, MilestoneOverview, MilestoneProgress,

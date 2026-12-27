@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+use crate::plugin_results::PanelKey;
 use crate::store::{
     ComposerAttachmentRow, QueuedPromptItem, ReviewComment, WorkbenchStore, WorkspaceLayoutPrefs,
 };
@@ -145,6 +146,7 @@ impl AppPersistence {
             active_project_id: initial.shell.active_project_id.clone(),
             active_conversation_id: initial.shell.active_conversation_id.clone(),
             active_right_panel: initial.shell.active_right_panel.as_str().to_owned(),
+            plugin_panel: initial.plugins.panel.as_ref().map(PanelKey::text),
             inspector_width_px: initial
                 .shell
                 .inspector_user_resized

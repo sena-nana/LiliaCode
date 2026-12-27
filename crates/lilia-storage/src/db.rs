@@ -17,7 +17,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 use crate::HomeWriter;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-const LEDGER: &str = r#"
+pub(crate) const LEDGER: &str = r#"
 CREATE TABLE IF NOT EXISTS lilia_migrations (
   id         TEXT PRIMARY KEY,
   applied_at INTEGER NOT NULL

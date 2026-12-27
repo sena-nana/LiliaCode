@@ -33,9 +33,9 @@ pub use git::{
     git_show_commit, git_stage_all, git_stage_file, git_stage_hunk, git_stash_apply,
     git_stash_drop, git_stash_list, git_stash_pop, git_stash_push, git_stash_show, git_status,
     git_status_detailed, git_uncommitted_paths, git_unstage_all, git_unstage_file,
-    git_unstage_hunk, git_worktree_add, git_worktree_add_under, git_worktree_list,
-    git_worktree_remove, git_worktree_remove_under, parse_git_status_porcelain_v2_z,
-    parse_git_status_porcelain_z_detailed,
+    git_unstage_hunk, git_worktree_add, git_worktree_add_at, git_worktree_add_under,
+    git_worktree_list, git_worktree_remove, git_worktree_remove_under,
+    parse_git_status_porcelain_v2_z, parse_git_status_porcelain_z_detailed,
 };
 pub use index::{
     CodeIndexResult, DEFAULT_MAX_INDEX_FILE_BYTES, DEFAULT_MAX_INDEX_RESULTS, IndexCacheStats,

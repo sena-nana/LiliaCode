@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use lilia_contracts::{
     BrowserHostDecision, BrowserHostRequest, BrowserScope, BrowserState, ConversationId,
-    ConversationWorkspace, ExpectedRevision, ProductConversation, Project, ProjectId, StepWait,
-    TimelineProjectionEvent,
+    ConversationWorkspace, ExpectedRevision, PluginUi, ProductConversation, Project, ProjectId,
+    StepWait, SubagentContinueRefusal, TimelineProjectionEvent,
 };
 use lilia_plugin_browser::{
     BrowserBackend, BrowserConsoleLogEntry, BrowserHostDecisionReceipt, BrowserNetworkLogEntry,
@@ -20,15 +20,13 @@ use lilia_plugin_coding::{
     WorktreeInfo,
 };
 use lilia_plugin_creator::{
-    CreatorPluginConfig, CreatorPluginRuntime, PluginDeleteReceipt, PluginReloadReceipt,
-    PluginUnloadReceipt, PluginValidationReport, ReloadOptions, RuntimeIntrospection,
-    ScaffoldPluginRequest, ScaffoldPluginResult, UserPluginSummary, ValidationOptions,
-    delete_user_plugin as creator_delete_user_plugin, inspect_runtime as creator_inspect_runtime,
-    list_user_plugins as creator_list_user_plugins,
-    reload_user_plugin as creator_reload_user_plugin,
+    ActiveInterface, CreatorError, CreatorPluginConfig, CreatorPluginRuntime, PluginDeleteReceipt,
+    PluginReloadReceipt, PluginUnloadReceipt, PluginValidationReport, ReloadOptions,
+    RuntimeIntrospection, ScaffoldPluginRequest, ScaffoldPluginResult, UserPluginSummary,
+    ValidationOptions, allow_user_plugin, create_user_plugin,
+    delete_user_plugin as creator_delete_user_plugin, disable_user_plugin, enable_user_plugin,
+    inspect_runtime as creator_inspect_runtime, list_user_plugins as creator_list_user_plugins,
     reload_user_plugin_live as creator_reload_user_plugin_live,
-    scaffold_user_plugin as creator_scaffold_user_plugin,
-    unload_user_plugin as creator_unload_user_plugin,
     validate_user_plugin as creator_validate_user_plugin,
     validate_user_plugin_with_options as creator_validate_user_plugin_with_options,
 };
@@ -55,9 +53,10 @@ use lilia_plugin_workspace::{WorkspaceError, WorkspaceResolver, WorkspaceSandbox
 use lilia_product::ProductService;
 use lilia_storage::{
     DbError, HomeWriter, HomeWriterError, LegacyImportPreview, LegacyImportReport, LiliaDataPaths,
-    MigrationRunRecord, ProjectCommand, ProjectConsent, SqliteProductStore, WriterRole,
-    ensure_product_schema_supported, execute_legacy_import as run_legacy_import,
-    list_migration_runs as query_migration_runs, preview_legacy_import as inspect_legacy_import,
+    MigrationRunRecord, PluginConsent, PluginRecord, PluginStart, ProjectCommand, ProjectConsent,
+    SqliteProductStore, WriterRole, ensure_product_schema_supported,
+    execute_legacy_import as run_legacy_import, list_migration_runs as query_migration_runs,
+    preview_legacy_import as inspect_legacy_import,
 };
 use mutsuki_agent_contracts::{
     AgentContentPart, AgentMessage, AgentPermissionMode, AgentRunResult, AgentRuntimeProfile,
@@ -86,7 +85,7 @@ use crate::conversation_workspace::{
     PreparedWorkspace, WorkspaceRef, has_worktree, load_workspace, open_worktree, prepare_workspace,
 };
 use crate::directory_settings::DirectorySettings;
-use crate::domain_views::{DomainSummary, read_domain_summary_with_memories};
+use crate::domain_views::{DomainSummary, read_domain_summary};
 use crate::dropped_answers::{self, DroppedAnswers, DroppedFilesRestore};
 use crate::editor_context::EditorContext;
 use crate::engine::{
@@ -95,7 +94,7 @@ use crate::engine::{
     SessionStreamHandle, TerminalStreamSubscription,
 };
 use crate::mcp_directories::WindowWorkspace;
-use crate::memory_service::{MemoryRecord, MemoryScope, MemoryService, SaveMemoryInput};
+use crate::memory_service::MemoryService;
 use crate::mode::{LiliaMode, LiliaModeCapabilities, LiliaProfileSpec};
 use crate::permission_mode::{LiliaPermissionMode, PermissionRule};
 use crate::profile_store::{
@@ -183,6 +182,8 @@ pub enum HarnessError {
     /// This file was to be restored anyway and has changed since the preview.
     #[error("`{0}` 在预览之后又有改动，没有还原任何文件")]
     RestoreOutdated(String),
+    #[error("{}", .0.user_message())]
+    SubagentStays(SubagentContinueRefusal),
     /// Someone else was faster, or the question is gone.
     #[error("这个请求已经处理过了")]
     AlreadyAnswered,
@@ -212,6 +213,12 @@ pub enum HarnessError {
     ConversationRunning,
 }
 
+impl From<SubagentContinueRefusal> for HarnessError {
+    fn from(refusal: SubagentContinueRefusal) -> Self {
+        Self::SubagentStays(refusal)
+    }
+}
+
 impl HarnessError {
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled { .. })
@@ -238,6 +245,7 @@ impl HarnessError {
             }
             Self::Storage(error) => error.to_string(),
             Self::MessageRefused(error) => error.user_message(),
+            Self::Creator(error) => error.shown(),
             error => error.to_string(),
         }
     }
@@ -334,6 +342,7 @@ pub struct LiliaHarnessRuntime {
     memory_service: Arc<MemoryService>,
     automation_service: Arc<AutomationService>,
     remote_manager: Arc<RemoteControlManager>,
+    plugin_record: PluginRecord,
     user_plugin_load_diagnostics: Mutex<Vec<UserPluginLoadDiagnostic>>,
     conversation_recovery_diagnostics: Vec<ConversationRecoveryDiagnostic>,
     github_cli: Option<PathBuf>,
@@ -540,7 +549,7 @@ impl LiliaHarnessRuntime {
         let workspace_resolver: Arc<dyn WorkspaceResolver> =
             Arc::clone(&conversation_workspace_resolver) as Arc<dyn WorkspaceResolver>;
 
-        let memory_service = Arc::new(MemoryService::new(Arc::clone(&product_store))?);
+        let memory_service = Arc::new(MemoryService::new(Arc::clone(&product_service)));
         let automation_service = Arc::new(AutomationService::new(Arc::clone(&product_store)));
 
         let shared_mode = Arc::new(Mutex::new(SharedHarnessMode {
@@ -618,6 +627,7 @@ impl LiliaHarnessRuntime {
             memory_service,
             automation_service,
             remote_manager,
+            plugin_record: PluginRecord::new(&writer),
             user_plugin_load_diagnostics: Mutex::new(Vec::new()),
             conversation_recovery_diagnostics: Vec::new(),
             github_cli: options.github_cli,
@@ -627,7 +637,17 @@ impl LiliaHarnessRuntime {
             runtime.reconcile_workspace_servers();
         }
         let mut boot_diagnostics = Vec::new();
-        match creator_list_user_plugins(&runtime.plugins_dir()) {
+        let creator_config = runtime.creator_config();
+        let taken_in = runtime.take_in_earlier_plugins();
+        let readable = runtime.plugin_record.check();
+        if let Err(err) = taken_in.and(readable.map_err(Into::into)) {
+            boot_diagnostics.push(UserPluginLoadDiagnostic {
+                plugin_id: "*".to_owned(),
+                stage: "record".to_owned(),
+                error: err.to_string(),
+            });
+        }
+        match runtime.list_user_plugins() {
             Ok(installed_plugins) => {
                 for plugin in installed_plugins {
                     if !plugin.valid {
@@ -642,28 +662,19 @@ impl LiliaHarnessRuntime {
                         });
                         continue;
                     }
+                    if plugin.disabled || plugin.consent != PluginConsent::Allowed {
+                        continue;
+                    }
                     let plugin_dir = runtime.plugins_dir().join(&plugin.plugin_id);
-                    let manifest_path = plugin_dir.join(lilia_plugin_creator::MANIFEST_FILE_NAME);
-                    let raw = match std::fs::read_to_string(&manifest_path) {
-                        Ok(raw) => raw,
-                        Err(err) => {
-                            boot_diagnostics.push(UserPluginLoadDiagnostic {
-                                plugin_id: plugin.plugin_id,
-                                stage: "manifest_read".to_owned(),
-                                error: err.to_string(),
-                            });
-                            continue;
-                        }
-                    };
-                    let manifest = match serde_json::from_str::<
-                        lilia_plugin_creator::UserPluginManifest,
-                    >(&raw)
-                    {
+                    let manifest = match lilia_plugin_creator::read_plugin_manifest(
+                        &runtime.plugins_dir(),
+                        &plugin.plugin_id,
+                    ) {
                         Ok(manifest) => manifest,
                         Err(err) => {
                             boot_diagnostics.push(UserPluginLoadDiagnostic {
                                 plugin_id: plugin.plugin_id,
-                                stage: "manifest_parse".to_owned(),
+                                stage: "manifest_read".to_owned(),
                                 error: err.to_string(),
                             });
                             continue;
@@ -674,8 +685,11 @@ impl LiliaHarnessRuntime {
                         &manifest,
                     )
                     .is_some()
-                        && let Err(err) = runtime
-                            .reload_user_plugin_live(&plugin.plugin_id, &ReloadOptions::default())
+                        && let Err(err) = creator_reload_user_plugin_live(
+                            &creator_config,
+                            &plugin.plugin_id,
+                            &ReloadOptions::default(),
+                        )
                     {
                         boot_diagnostics.push(UserPluginLoadDiagnostic {
                             plugin_id: plugin.plugin_id,
@@ -779,7 +793,7 @@ impl LiliaHarnessRuntime {
             report(None, err.to_string());
             Vec::new()
         });
-        for session in sessions {
+        for session in &sessions {
             let session_id = session.session_id.as_str();
             let conversation_id = self
                 .product_store
@@ -796,11 +810,13 @@ impl LiliaHarnessRuntime {
             {
                 report(Some(session_id), err.to_string());
             }
-            self.engine.close_turns(
-                session_id,
-                &session.open_turns,
-                "Interrupted by unexpected application exit.",
-            );
+            let turns = &session.open_turns;
+            if session.subagents.own.is_some() {
+                self.engine.close_turns_of_subagent(session_id, turns);
+            } else {
+                let reason = "Interrupted by unexpected application exit.";
+                self.engine.close_turns(session_id, turns, reason);
+            }
             if let Some(conversation_id) = &conversation_id {
                 let state = if interrupted {
                     Some(ConversationRunState::Failed)
@@ -810,6 +826,9 @@ impl LiliaHarnessRuntime {
                 self.engine.run_states().settle(conversation_id, state);
             }
         }
+        self.engine
+            .subagent_manager()
+            .settle_after_restart(&sessions);
         match self.product_store.list_unreadable_conversations() {
             Ok(unreadable) => {
                 for row in unreadable {
@@ -2799,12 +2818,34 @@ impl LiliaHarnessRuntime {
         let named = agents
             .iter()
             .map(|agent| (agent.name.as_str(), agent.display_name.as_deref()));
-        let mut taken = lilia_contracts::harness_subagent_role_names();
-        taken.push(crate::subagent::DEFAULT_ROLE);
-        crate::agent_labels(named, &taken)
-            .into_iter()
-            .map(|(name, label)| (name.to_ascii_lowercase(), label))
+        let builtin = || lilia_contracts::BUILTIN_AGENTS.iter();
+        let mut taken = vec![crate::subagent::DEFAULT_ROLE];
+        taken.extend(builtin().flat_map(|agent| [agent.name, agent.display_name]));
+        let labels = crate::agent_labels(named, &taken);
+        builtin()
+            .map(|agent| (agent.name.to_owned(), agent.display_name.to_owned()))
+            .chain(
+                labels
+                    .into_iter()
+                    .map(|(name, label)| (name.to_ascii_lowercase(), label)),
+            )
             .collect()
+    }
+
+    /// The agents that a conversation in `directory` can send off, and those that others of the
+    /// same name replace.
+    pub fn agent_catalog(&self, directory: Option<&std::path::Path>) -> crate::AgentCatalog {
+        self.engine.subagent_manager().agent_catalog(directory)
+    }
+
+    /// Of `subagents`, which the conversation shows, by id.
+    pub fn subagent_overviews(
+        &self,
+        conversation_id: &ConversationId,
+        subagents: &[SubagentNode],
+    ) -> BTreeMap<String, crate::SubagentOverview> {
+        self.conversation_bridge()
+            .subagent_overviews(conversation_id, subagents)
     }
 
     pub fn command_isolation(&self) -> crate::CommandIsolationPrefs {
@@ -2876,6 +2917,17 @@ impl LiliaHarnessRuntime {
             .spawn_subagent(conversation_id, request)
     }
 
+    /// Lets a subagent that did not finish go on in the background. Fails with
+    /// [`HarnessError::SubagentStays`] if it cannot.
+    pub fn continue_subagent(
+        &self,
+        conversation_id: &ConversationId,
+        subagent_id: &str,
+    ) -> Result<(), HarnessError> {
+        self.conversation_bridge()
+            .continue_subagent(conversation_id, subagent_id)
+    }
+
     pub fn inspect_subagent_worktree_diff(
         &self,
         subagent_id: &str,
@@ -2902,55 +2954,6 @@ impl LiliaHarnessRuntime {
 
     pub fn memory_service(&self) -> Arc<MemoryService> {
         Arc::clone(&self.memory_service)
-    }
-
-    pub fn list_memories(
-        &self,
-        scope: Option<MemoryScope>,
-        project_id: Option<&str>,
-    ) -> Result<Vec<MemoryRecord>, HarnessError> {
-        self.memory_service.list_memories(scope, project_id)
-    }
-
-    pub fn get_memory(&self, id: &str) -> Result<Option<MemoryRecord>, HarnessError> {
-        self.memory_service.get_memory(id)
-    }
-
-    pub fn save_memory(&self, input: SaveMemoryInput) -> Result<MemoryRecord, HarnessError> {
-        self.memory_service.save_memory(input)
-    }
-
-    pub fn delete_memory(&self, id: &str) -> Result<bool, HarnessError> {
-        self.memory_service.delete_memory(id)
-    }
-
-    pub fn search_relevant_memories(
-        &self,
-        project_id: Option<&str>,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<MemoryRecord>, HarnessError> {
-        self.memory_service
-            .search_relevant_memories(project_id, query, limit)
-    }
-
-    pub fn list_memories_for_project(
-        &self,
-        project_id: &str,
-    ) -> Result<Vec<MemoryRecord>, HarnessError> {
-        self.memory_service.list_memories_for_project(project_id)
-    }
-
-    pub fn update_memory(
-        &self,
-        id: &str,
-        title: Option<String>,
-        content: Option<String>,
-        scope: Option<MemoryScope>,
-        tags: Option<Vec<String>>,
-    ) -> Result<MemoryRecord, HarnessError> {
-        self.memory_service
-            .update_memory(id, title, content, scope, tags)
     }
 
     // --- Automations & Proactive Scheduler ---
@@ -3019,10 +3022,7 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn domain_summary(&self) -> Result<DomainSummary, HarnessError> {
-        read_domain_summary_with_memories(
-            self.product_store.as_ref(),
-            Some(self.memory_service.as_ref()),
-        )
+        read_domain_summary(self.product_store.as_ref())
     }
 
     pub fn plugins_dir(&self) -> PathBuf {
@@ -3430,14 +3430,7 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn inspect_runtime(&self) -> Result<RuntimeIntrospection, HarnessError> {
-        let mounted = self.engine.mounted_context_providers();
-        Ok(creator_inspect_runtime(
-            self.active_mode().as_str(),
-            &self.scope_manager,
-            self.engine.tool_registry(),
-            &mounted,
-            &self.plugins_dir(),
-        )?)
+        Ok(creator_inspect_runtime(&self.creator_config())?)
     }
 
     pub fn inspect_prompt_assembly(
@@ -3461,7 +3454,10 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn list_user_plugins(&self) -> Result<Vec<UserPluginSummary>, HarnessError> {
-        Ok(creator_list_user_plugins(&self.plugins_dir())?)
+        Ok(creator_list_user_plugins(
+            &self.plugins_dir(),
+            &self.plugin_record,
+        )?)
     }
 
     pub fn validate_user_plugin(
@@ -3483,6 +3479,7 @@ impl LiliaHarnessRuntime {
             &self.plugins_dir(),
             plugin_id,
             options,
+            &self.plugin_record,
         )?)
     }
 
@@ -3490,68 +3487,106 @@ impl LiliaHarnessRuntime {
         &self,
         request: ScaffoldPluginRequest,
     ) -> Result<ScaffoldPluginResult, HarnessError> {
-        Ok(creator_scaffold_user_plugin(&self.plugins_dir(), &request)?)
+        Ok(create_user_plugin(&self.creator_config(), &request)?)
     }
 
-    pub fn reload_user_plugin(&self, plugin_id: &str) -> Result<PluginReloadReceipt, HarnessError> {
-        Ok(creator_reload_user_plugin(
-            &self.scope_manager,
-            &self.root_scope,
-            &self.plugins_dir(),
-            plugin_id,
-        )?)
-    }
-
+    /// Starts a plugin, or starts it anew, as the user asks. It does so again with LiliaCode, even if
+    /// the user had stopped it.
     pub fn reload_user_plugin_live(
         &self,
         plugin_id: &str,
         options: &ReloadOptions,
     ) -> Result<PluginReloadReceipt, HarnessError> {
-        let cfg = CreatorPluginConfig::new(
-            self.plugins_dir(),
-            self.active_mode().as_str(),
-            self.scope_manager.clone(),
-            self.root_scope.clone(),
-            self.engine.tool_registry().clone(),
-            self.engine.mounted_context_providers(),
-        )
-        .with_runtime(self.engine.creator_plugin_runtime());
-        let receipt = creator_reload_user_plugin_live(&cfg, plugin_id, options)?;
-        let _ = self.sync_mcp_tools_into_profiles()?;
-        self.engine.sync_context_tools();
-        Ok(receipt)
+        self.change_plugins(|config| enable_user_plugin(config, plugin_id, options))
     }
 
+    /// Starts a plugin that the user allows as `seen`.
+    pub fn allow_user_plugin(
+        &self,
+        seen: &PluginStart,
+        options: &ReloadOptions,
+    ) -> Result<PluginReloadReceipt, HarnessError> {
+        // A plugin that is allowed for the first time did not get what one of its name before it had.
+        if self.plugin_record.consent(seen) == PluginConsent::Missing {
+            self.engine
+                .permission_modes()
+                .forget_plugin(&seen.plugin_id)?;
+        }
+        self.change_plugins(|config| allow_user_plugin(config, seen, options))
+    }
+
+    /// Remembers that the user did not want to run these versions of plugins.
+    pub fn decline_user_plugins(
+        &self,
+        starts: &[(PluginStart, String)],
+    ) -> Result<(), HarnessError> {
+        Ok(self.plugin_record.decline(starts)?)
+    }
+
+    /// Homes of versions that ran every plugin keep those running that they have.
+    fn take_in_earlier_plugins(&self) -> Result<(), HarnessError> {
+        if self.product_store.plugin_consent_is_required()? {
+            return Ok(());
+        }
+        let taken_in = self.list_user_plugins().and_then(|plugins| {
+            let starts: Vec<_> = plugins.into_iter().filter_map(|it| it.start).collect();
+            Ok(self.plugin_record.take_in_earlier(&starts)?)
+        });
+        // Only now is there a chance to tell them from later ones.
+        self.product_store.require_plugin_consent()?;
+        taken_in
+    }
+
+    /// Stops a plugin until the user starts it again.
     pub fn unload_user_plugin(&self, plugin_id: &str) -> Result<PluginUnloadReceipt, HarnessError> {
-        let cfg = CreatorPluginConfig::new(
-            self.plugins_dir(),
-            self.active_mode().as_str(),
-            self.scope_manager.clone(),
-            self.root_scope.clone(),
-            self.engine.tool_registry().clone(),
-            self.engine.mounted_context_providers(),
-        )
-        .with_runtime(self.engine.creator_plugin_runtime());
-        let receipt = creator_unload_user_plugin(&cfg, plugin_id)?;
-        let _ = self.sync_mcp_tools_into_profiles()?;
-        self.engine.sync_context_tools();
-        Ok(receipt)
+        self.change_plugins(|config| disable_user_plugin(config, plugin_id))
     }
 
     pub fn delete_user_plugin(&self, plugin_id: &str) -> Result<PluginDeleteReceipt, HarnessError> {
-        let cfg = CreatorPluginConfig::new(
+        self.change_plugins(|config| creator_delete_user_plugin(config, plugin_id))
+    }
+
+    /// What the user switched on, by plugin.
+    pub fn active_plugin_interfaces(&self) -> Vec<ActiveInterface> {
+        lilia_plugin_creator::active_interfaces(&self.creator_config())
+    }
+
+    /// Switches the interface of a plugin on as the user `seen` it, or off.
+    pub fn choose_plugin_interface(
+        &self,
+        plugin_id: &str,
+        seen: Option<&PluginUi>,
+    ) -> Result<(), HarnessError> {
+        let config = self.creator_config();
+        Ok(lilia_plugin_creator::choose_plugin_interface(
+            &config, plugin_id, seen,
+        )?)
+    }
+
+    fn change_plugins<T>(
+        &self,
+        change: impl FnOnce(&CreatorPluginConfig) -> Result<T, CreatorError>,
+    ) -> Result<T, HarnessError> {
+        let changed = change(&self.creator_config());
+        // Some of a failed change may have happened.
+        let synced = self.sync_mcp_tools_into_profiles();
+        self.engine.sync_context_tools();
+        let changed = changed?;
+        synced?;
+        Ok(changed)
+    }
+
+    fn creator_config(&self) -> CreatorPluginConfig {
+        CreatorPluginConfig::new(
             self.plugins_dir(),
             self.active_mode().as_str(),
             self.scope_manager.clone(),
             self.root_scope.clone(),
             self.engine.tool_registry().clone(),
             self.engine.mounted_context_providers(),
+            self.plugin_record.clone(),
         )
-        .with_runtime(self.engine.creator_plugin_runtime());
-        let receipt = creator_delete_user_plugin(&cfg, plugin_id)?;
-        let _ = self.sync_mcp_tools_into_profiles()?;
-        self.engine.sync_context_tools();
-        Ok(receipt)
+        .with_runtime(self.engine.creator_plugin_runtime())
     }
 
     pub fn notify_project_file_saved(
@@ -4339,6 +4374,17 @@ impl LiliaTurnExecutor {
     ) -> Result<SubagentExecutionResult, HarnessError> {
         self.conversation_bridge()
             .spawn_subagent(conversation_id, request)
+    }
+
+    /// Lets a subagent that did not finish go on in the background. Fails with
+    /// [`HarnessError::SubagentStays`] if it cannot.
+    pub fn continue_subagent(
+        &self,
+        conversation_id: &ConversationId,
+        subagent_id: &str,
+    ) -> Result<(), HarnessError> {
+        self.conversation_bridge()
+            .continue_subagent(conversation_id, subagent_id)
     }
 
     pub fn inspect_subagent_worktree_diff(

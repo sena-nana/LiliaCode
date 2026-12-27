@@ -11,11 +11,11 @@ use crate::store::{
     parts_left_out,
 };
 use target_ids::{
-    ASSET_CANCEL, ASSET_HISTORY, ASSET_HISTORY_BACK, ASSET_RESTORE, ASSET_SAVE, ASSET_TITLE,
-    DIAGRAM_ADD_EDGE, DIAGRAM_ADD_NODE, DIAGRAM_EDGE_FROM, DIAGRAM_EDGE_NOTE, DIAGRAM_EDGE_TO,
-    DIAGRAM_ENLARGE, DIAGRAM_LET_AGENT, DIAGRAM_LOST_SEEN, DIAGRAM_NODE_NAME, DIAGRAM_NODE_NOTE,
-    DIAGRAM_NOTE, DIAGRAM_PART_DONE, DIAGRAMS_EMPTY_LET_AGENT, DIAGRAMS_EMPTY_NEW, DIAGRAMS_NEW,
-    TASK_DROP_EDITS, TASK_KEEP_EDITS,
+    ASSET_CANCEL, ASSET_HISTORY, ASSET_SAVE, ASSET_TITLE, DIAGRAM_ADD_EDGE, DIAGRAM_ADD_NODE,
+    DIAGRAM_EDGE_FROM, DIAGRAM_EDGE_NOTE, DIAGRAM_EDGE_TO, DIAGRAM_ENLARGE, DIAGRAM_LET_AGENT,
+    DIAGRAM_LOST_SEEN, DIAGRAM_NODE_NAME, DIAGRAM_NODE_NOTE, DIAGRAM_NOTE, DIAGRAM_PART_DONE,
+    DIAGRAMS_EMPTY_LET_AGENT, DIAGRAMS_EMPTY_NEW, DIAGRAMS_NEW, TASK_DROP_EDITS, TASK_KEEP_EDITS,
+    VERSIONS_BACK, VERSIONS_RESTORE,
 };
 
 fn node(id: &str, name: &str, note: &str) -> DiagramNode {
@@ -410,7 +410,7 @@ fn an_older_diagram_comes_back_with_the_code_it_describes() {
 
     page.click(ASSET_HISTORY);
     page.click(&version(1));
-    page.click(ASSET_RESTORE);
+    page.click(VERSIONS_RESTORE);
     let restored = page.asset(&asset.id);
     assert_eq!(restored.current.number, 3);
     assert_eq!(restored.current.content, asset.current.content);
@@ -631,7 +631,7 @@ fn diagrams_fit_in_both_themes() {
             page.click(ASSET_HISTORY);
             page.click(&version(1));
             shot(&mut page, "changes", width, name);
-            page.click(ASSET_HISTORY_BACK);
+            page.click(VERSIONS_BACK);
             page.click(target_ids::TASK_CLOSE);
             for (step, asset) in [("hard", &hard), ("many", &many)] {
                 page.click(&row(asset));

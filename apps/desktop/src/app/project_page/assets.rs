@@ -3,13 +3,13 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use lilia_contracts::{AssetContent, AssetKind, AssetVersion, ProjectAsset};
+use lilia_contracts::{AssetContent, AssetKind, ProjectAsset};
 use lilia_harness::{WorkspaceSandbox, git_head_commit, git_moved_on_since};
 use lilia_product::{AssetChange, AssetPatch, NewAsset, diagram_prompt};
 
 use super::*;
 use crate::app::DOUBLE_CLICK;
-use crate::messages::{AssetChangeDone, AssetChangeResult, AssetMsg};
+use crate::messages::{AssetChangeDone, AssetMsg, ChangeResult};
 use crate::store::{
     AssetDraft, AssetHistory, DiagramPart, asset_kind_name, asset_untracked, edit_asset,
     edited_diagram_untracked, home_of_assets, new_asset_key, project_of_new, project_view,
@@ -24,48 +24,27 @@ use crate::target_ids::{
 /// How many versions are read at a time.
 const VERSIONS: u32 = 20;
 
-impl OwnLog {
-    fn apply_to_asset(
-        &self,
-        window: WindowId,
-        service: &ProductService,
-        mut seen: ProjectAsset,
-        change: &AssetChange,
-    ) -> AssetChangeResult {
-        let mut tries = 0;
-        loop {
-            tries += 1;
-            let command = ProductCommand::ChangeAsset {
-                id: seen.id.clone(),
-                change: change.clone(),
-            };
-            let ran = self.run_on(window, service, seen.id.as_str(), seen.revision, &command);
-            let error = match ran {
-                Ok(outcome) => {
-                    let saved = outcome.asset().cloned().map(Box::new);
-                    return saved.map_or(AssetChangeResult::Deleted, AssetChangeResult::Saved);
-                }
-                Err(error) => error,
-            };
-            let Some(current) = error.current_asset() else {
-                return match error {
-                    CommandError::Product(ProductError::NotFound { entity, .. })
-                        if entity == "project_asset" =>
-                    {
-                        AssetChangeResult::Deleted
-                    }
-                    _ => AssetChangeResult::Refused(SAVE_FAILED.into()),
-                };
-            };
-            let stands = match change {
-                AssetChange::Restore { .. } => current.current.number == seen.current.number,
-                _ => says_the_same(&seen, current),
-            };
-            if !stands || tries == ADDING_TRIES {
-                return AssetChangeResult::Late(Box::new(current.clone()));
-            }
-            seen = current.clone();
-        }
+impl Revised for ProjectAsset {
+    const ENTITY: &'static str = "project_asset";
+
+    fn key(&self) -> (&str, ProductRevision) {
+        (self.id.as_str(), self.revision)
+    }
+
+    fn changed(outcome: &CommandOutcome) -> Option<&Self> {
+        outcome.asset()
+    }
+
+    fn current(error: &CommandError) -> Option<&Self> {
+        error.current_asset()
+    }
+}
+
+/// Whether what the user wants with `seen` means the same with `current`.
+fn stands(change: &AssetChange, seen: &ProjectAsset, current: &ProjectAsset) -> bool {
+    match change {
+        AssetChange::Restore { .. } => current.current.number == seen.current.number,
+        _ => says_the_same(seen, current),
     }
 }
 
@@ -165,14 +144,6 @@ fn edit_history(store: Store<WorkbenchStore>, id: &str, edit: impl FnOnce(&mut A
             }
         });
     }
-}
-
-/// The user's own change made `asset` the current version.
-fn compare_with(history: &mut AssetHistory, asset: &ProjectAsset) {
-    history.compared_with = asset.current.number;
-    history.chosen = None;
-    history.moved_on = None;
-    history.takes_focus = history.by_keyboard;
 }
 
 impl LiliaDesktopApp {
@@ -306,12 +277,8 @@ impl LiliaDesktopApp {
                 let Some(current) = asset_untracked(store, &id) else {
                     return Ok(());
                 };
-                let mut history = AssetHistory {
-                    id,
-                    by_keyboard: self.moves_by_keyboard(window_id, cx),
-                    ..AssetHistory::default()
-                };
-                compare_with(&mut history, &current);
+                let by_keyboard = self.moves_by_keyboard(window_id, cx);
+                let history = AssetHistory::of(id, current.current.number, by_keyboard);
                 assets.history().set(Some(history));
                 self.read_versions(window_id, cx, context, store, None)?;
             }
@@ -321,56 +288,24 @@ impl LiliaDesktopApp {
                 assets.history().set(None);
             }
             AssetMsg::ReadVersions => {
-                let last = assets.history().with(|history| {
-                    let history = history.as_ref().filter(|history| !history.reading)?;
-                    let is_newest =
-                        |version: &&AssetVersion| version.number >= history.compared_with;
-                    let from_top = history.versions.first().filter(is_newest).is_none();
-                    let last = history.versions.last().filter(|_| !from_top);
-                    Some(last.map(|version| version.number))
-                });
-                if let Some(before) = last {
+                let history = assets.history();
+                let next = history.with(|history| history.as_ref()?.next_to_read());
+                if let Some(before) = next {
                     self.read_versions(window_id, cx, context, store, before)?;
                 }
             }
             AssetMsg::VersionsRead { id, before, read } => {
-                edit_history(store, &id, |history| {
-                    history.reading = false;
-                    history.read_failed = read.is_none();
-                    if let Some(read) = read {
-                        let mut below = Vec::new();
-                        if before.is_none() {
-                            below = std::mem::take(&mut history.versions);
-                        }
-                        history.versions.extend(read.items);
-                        let last = history.versions.last().map(|version| version.number);
-                        below.retain(|version| Some(version.number) < last);
-                        let joins = |next: &AssetVersion| Some(next.number + 1) == last;
-                        if below.first().is_some_and(joins) {
-                            history.versions.extend(below);
-                        } else {
-                            history.has_older = read.has_older;
-                        }
-                    }
-                });
+                let read = read.map(|read| (read.items, read.has_older));
+                edit_history(store, &id, |history| history.take_in(before, read));
             }
             AssetMsg::Restore(id) => {
                 let chosen = assets.history().with(|history| {
                     let history = history.as_ref().filter(|history| history.id == id)?;
-                    // The second press of a double click does not take what just appeared.
-                    let was_seen = history
-                        .moved_on
-                        .is_none_or(|at| at.elapsed() >= DOUBLE_CLICK);
-                    let chosen = history.chosen.as_ref()?;
-                    (was_seen && !history.restoring).then_some(chosen.number)
+                    history.to_restore(DOUBLE_CLICK)
                 });
                 if let Some(version) = chosen {
                     let by_keyboard = self.moves_by_keyboard(window_id, cx);
-                    edit_history(store, &id, |history| {
-                        history.by_keyboard = by_keyboard;
-                        history.restoring = true;
-                        history.restore_failed = false;
-                    });
+                    edit_history(store, &id, |history| history.begin_restoring(by_keyboard));
                     let change = AssetChange::Restore { version };
                     self.change_asset(window_id, cx, context, &id, change)?;
                 }
@@ -380,13 +315,13 @@ impl LiliaDesktopApp {
     }
 
     /// Whether what was just pressed shows that it has the focus.
-    fn moves_by_keyboard(&self, window_id: WindowId, cx: &AppContext) -> bool {
+    pub(in crate::app) fn moves_by_keyboard(&self, window_id: WindowId, cx: &AppContext) -> bool {
         let session = self.windows.get(&window_id);
         session.is_some_and(|session| cx.world().focus_visible(session.document).is_some())
     }
 
     /// Puts the focus on the first of `targets` that is there, if what had it is gone.
-    fn go_on_at(
+    pub(in crate::app) fn go_on_at(
         &self,
         window_id: WindowId,
         cx: &mut AppContext,
@@ -573,7 +508,13 @@ impl LiliaDesktopApp {
             {
                 note_commit(content, sandbox.as_ref());
             }
-            let result = log.apply_to_asset(window_id, &service, seen, &change);
+            let command = ProductCommand::ChangeAsset {
+                id: seen.id.clone(),
+                change: change.clone(),
+            };
+            let result = log.apply_to(window_id, &service, seen, &command, |seen, current| {
+                stands(&change, seen, current)
+            });
             let _ = answered.set(result.clone());
             TaskOutcome::done(AssetMsg::ChangeDone(Box::new(AssetChangeDone {
                 id: changed,
@@ -587,7 +528,7 @@ impl LiliaDesktopApp {
             if let Some(store) = store.filter(|_| !shown) {
                 let result = answer.get().cloned();
                 let result =
-                    result.unwrap_or_else(|| AssetChangeResult::Refused(SAVE_FAILED.to_owned()));
+                    result.unwrap_or_else(|| ChangeResult::Refused(SAVE_FAILED.to_owned()));
                 let change = lost;
                 // The versions are not in view any more, so a toast tells what became of them.
                 edit_history(store, &id, |history| history.restoring = false);
@@ -649,7 +590,7 @@ impl LiliaDesktopApp {
             history.is_some_and(|history| history.restoring)
         });
         match (done.result, done.change) {
-            (AssetChangeResult::Saved(asset), AssetChange::Restore { .. }) => {
+            (ChangeResult::Saved(asset), AssetChange::Restore { .. }) => {
                 put_asset(store, (*asset).clone());
                 let has_edits = assets.drafts().with(|drafts| drafts.contains_key(id));
                 if has_edits {
@@ -661,17 +602,17 @@ impl LiliaDesktopApp {
                 }
                 edit_history(store, id, |history| {
                     history.restoring = false;
-                    compare_with(history, &asset);
+                    history.compare_with(asset.current.number);
                 });
                 if assets.drafts().with(|drafts| drafts.contains_key(id)) {
                     self.show_toast(store, "info", "已恢复，你没保存的修改还在");
                 }
             }
-            (AssetChangeResult::Saved(asset), _) => {
+            (ChangeResult::Saved(asset), _) => {
                 put_asset(store, (*asset).clone());
                 edit_asset(store, id, |draft| draft.after_save(&asset));
             }
-            (AssetChangeResult::Deleted, change) => {
+            (ChangeResult::Deleted, change) => {
                 assets
                     .all()
                     .update(|all| all.retain(|one| one.id.as_str() != id));
@@ -690,7 +631,7 @@ impl LiliaDesktopApp {
                 }
                 close_if_gone(store);
             }
-            (AssetChangeResult::Late(current), change) => {
+            (ChangeResult::Late(current), change) => {
                 let title = current.title().to_owned();
                 put_asset(store, *current);
                 match change {
@@ -711,7 +652,7 @@ impl LiliaDesktopApp {
                     }
                 }
             }
-            (AssetChangeResult::Refused(reason), change) => match change {
+            (ChangeResult::Refused(reason), change) => match change {
                 AssetChange::Restore { .. } if is_restoring => {
                     edit_history(store, id, |history| {
                         history.restoring = false;
@@ -746,27 +687,15 @@ impl LiliaDesktopApp {
         store: Store<WorkbenchStore>,
     ) -> Result<(), DesktopError> {
         let history = store.project_page().assets().history();
-        let Some((id, first)) = history.with(|history| {
-            let history = history.as_ref()?;
-            let first = history.versions.first().map(|version| version.number);
-            Some((history.id.clone(), first))
-        }) else {
+        let id = history.with(|history| history.as_ref().map(|history| history.id.clone()));
+        let Some(current) = id.and_then(|id| asset_untracked(store, &id)) else {
             return Ok(());
         };
-        let Some(current) = asset_untracked(store, &id) else {
-            return Ok(());
-        };
-        let number = current.current.number;
-        edit_history(store, &id, |history| {
-            // What the user restores is on its way to become the current version.
-            if history.compared_with != number && !history.restoring {
-                history.compared_with = number;
-                if history.chosen.is_some() {
-                    history.moved_on = Some(Instant::now());
-                }
-            }
+        let mut is_newer = false;
+        edit_history(store, current.id.as_str(), |history| {
+            is_newer = history.follow(current.current.number);
         });
-        if first.is_some_and(|first| first < number) {
+        if is_newer {
             self.read_versions(window_id, cx, context, store, None)?;
         }
         Ok(())

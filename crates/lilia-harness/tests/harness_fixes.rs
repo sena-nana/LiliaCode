@@ -15,13 +15,12 @@ use lilia_harness::{
     BrowserSurfaceWheelInput, CheckpointFileAction, ContextInjectionPlacement, ConversationId,
     HookEvent, HookMatcherKind, HookPayload, HookRule, HookScope, LiliaHarnessOptions,
     LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, LiliaProfileSpec, LiliaProviderConfig,
-    MEMORY_CONTEXT_PROVIDER_ID, MEMORY_DELETE_TOOL_NAME, MEMORY_SAVE_TOOL_NAME,
-    MEMORY_SEARCH_TOOL_NAME, MEMORY_UPDATE_TOOL_NAME, MemoryScope, MemorySource,
-    PermissionDecision, PermissionDecisionKind, PermissionRule, PermissionRuleAction,
-    ProductWorkflowRunStatus, ProjectId, ReasoningEffort, SaveAutomationInput, SaveMemoryInput,
-    SubagentExecutionMode, SubagentSpawnRequest, is_mutating_tool_blocked_in_plan_mode,
-    project_trajectory_to_timeline_events,
+    MEMORY_CONTEXT_PROVIDER_ID, MEMORY_SAVE_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME, PermissionDecision,
+    PermissionDecisionKind, PermissionRule, PermissionRuleAction, ProductWorkflowRunStatus,
+    ProjectId, ReasoningEffort, SaveAutomationInput, SubagentExecutionMode, SubagentSpawnRequest,
+    is_mutating_tool_blocked_in_plan_mode, project_trajectory_to_timeline_events,
 };
+use lilia_product::MemoryPlace;
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{
     CredentialBroker, CredentialFuture, CredentialValue, ModelAdapterFuture, ModelProtocolAdapter,
@@ -616,7 +615,7 @@ fn unbound_conversation_does_not_leak_another_projects_active_workspace() {
 }
 
 #[test]
-fn memory_context_runner_uses_live_user_prompt_for_relevance_ranking() {
+fn memories_about_the_message_come_before_others() {
     let home = tempfile::tempdir().expect("temp home");
     let adapter = Arc::new(ScriptedAdapter::new(vec![text_result("Checked memories")]));
 
@@ -632,31 +631,19 @@ fn memory_context_runner_uses_live_user_prompt_for_relevance_ranking() {
     .expect("open runtime");
 
     // Save 10 memories: #1 matches "quantum_flux_capacitor", #2..#10 are newer unrelated fillers.
-    runtime
-        .save_memory(SaveMemoryInput {
-            id: None,
-            scope: MemoryScope::Global,
-            project_id: None,
-            conversation_id: None,
-            title: "Quantum Flux Capacitor".into(),
-            content: "Always calibrate quantum_flux_capacitor to 1.21 gigawatts".into(),
-            tags: vec!["quantum_flux_capacitor".into()],
-            source: MemorySource::Manual,
-        })
-        .expect("save target memory");
+    support::save_memory(
+        &runtime,
+        MemoryPlace::Global,
+        "Quantum Flux Capacitor",
+        "Always calibrate quantum_flux_capacitor to 1.21 gigawatts",
+    );
     for i in 0..10 {
-        runtime
-            .save_memory(SaveMemoryInput {
-                id: None,
-                scope: MemoryScope::Global,
-                project_id: None,
-                conversation_id: None,
-                title: format!("Unrelated filler {i}"),
-                content: format!("Generic note number {i} about lunches and meetings"),
-                tags: vec!["filler".into()],
-                source: MemorySource::Manual,
-            })
-            .expect("save filler memory");
+        support::save_memory(
+            &runtime,
+            MemoryPlace::Global,
+            &format!("Unrelated filler {i}"),
+            &format!("Generic note number {i} about lunches and meetings"),
+        );
     }
 
     let conversation = runtime
@@ -681,7 +668,7 @@ fn memory_context_runner_uses_live_user_prompt_for_relevance_ranking() {
         .join("\n");
     assert!(
         combined_system.contains("1.21 gigawatts"),
-        "MemoryContextRunner must rank query-relevant memory into top 8 using live prompt, got: {combined_system}"
+        "the memory about the message must be among the 8 that are provided, got: {combined_system}"
     );
     // Also verify memory tools are exposed in Standard profile.
     let std_tools: Vec<String> = runtime
@@ -982,18 +969,12 @@ fn volatile_context_providers_emit_trailing_placement_and_preserve_prompt_prefix
     )
     .expect("open runtime");
 
-    runtime
-        .save_memory(SaveMemoryInput {
-            id: None,
-            scope: MemoryScope::Global,
-            project_id: None,
-            conversation_id: None,
-            title: "Prefix cache rule".into(),
-            content: "VOLATILE_MEMORY_MARKER_77".into(),
-            tags: vec!["cache".into()],
-            source: MemorySource::Manual,
-        })
-        .expect("save memory");
+    support::save_memory(
+        &runtime,
+        MemoryPlace::Global,
+        "Prefix cache rule",
+        "VOLATILE_MEMORY_MARKER_77",
+    );
 
     let project = runtime
         .create_project("CacheTest", Some(&ws.path().display().to_string()))
@@ -1028,6 +1009,7 @@ fn volatile_context_providers_emit_trailing_placement_and_preserve_prompt_prefix
         } = &env.event
         {
             provider_placements.insert(provenance.provider_id.clone(), *placement);
+            provider_placements.insert(provenance.source_kind.clone(), *placement);
         }
     }
     assert_eq!(
@@ -1051,7 +1033,7 @@ fn volatile_context_providers_emit_trailing_placement_and_preserve_prompt_prefix
         Some(&ContextInjectionPlacement::Trailing)
     );
     assert_eq!(
-        provider_placements.get(MEMORY_CONTEXT_PROVIDER_ID),
+        provider_placements.get("lilia.memory.always"),
         Some(&ContextInjectionPlacement::Trailing)
     );
 
@@ -3736,8 +3718,12 @@ fn creator_plugin_tool_unregister_context_providers_and_boot_diagnostics() {
     answer_context_collect(&plugin_dir, "LIVE_USER_PLUGIN_CONTEXT");
     let _ = scaffold;
 
-    let runtime =
-        LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Creator).expect("open runtime");
+    let open =
+        || LiliaHarnessRuntime::open_in_dir(home.path(), LiliaMode::Creator).expect("open runtime");
+    let runtime = open();
+    support::allow_plugin(&runtime, "ctx-echo");
+    drop(runtime);
+    let runtime = open();
 
     // Boot diagnostics collected the broken plugin!
     let diags = runtime.user_plugin_load_diagnostics();
@@ -3882,44 +3868,26 @@ fn completed_turn_unpaired_tool_call_settles_while_interrupted_turn_fails() {
 }
 
 #[test]
-fn mode_default_includes_memory_update_and_delete_for_writable_modes() {
-    let std_profile = LiliaProfileSpec::default_for_mode(LiliaMode::Standard)
+fn agents_can_save_and_find_memories_but_not_change_them() {
+    let profile = LiliaProfileSpec::default_for_mode(LiliaMode::Standard)
         .compile_agent_profile()
         .expect("compile standard");
-    let std_tools: Vec<String> = std_profile
+    let mut offered: Vec<String> = profile
         .plugins
         .iter()
-        .flat_map(|p| p.tools.iter().cloned())
+        .flat_map(|plugin| plugin.tools.iter().cloned())
+        .filter(|name| name.starts_with("memory."))
         .collect();
-    assert!(std_tools.iter().any(|t| t == MEMORY_SEARCH_TOOL_NAME));
-    assert!(std_tools.iter().any(|t| t == MEMORY_UPDATE_TOOL_NAME));
-    assert!(std_tools.iter().any(|t| t == MEMORY_DELETE_TOOL_NAME));
+    offered.sort();
+    assert_eq!(offered, [MEMORY_SAVE_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME]);
 
-    let mem_descriptors = lilia_harness::memory_tool_descriptors();
-    let search_desc = mem_descriptors
-        .iter()
-        .find(|d| d.name == MEMORY_SEARCH_TOOL_NAME)
-        .expect("memory.search descriptor");
-    let update_desc = mem_descriptors
-        .iter()
-        .find(|d| d.name == MEMORY_UPDATE_TOOL_NAME)
-        .expect("memory.update descriptor");
-    let delete_desc = mem_descriptors
-        .iter()
-        .find(|d| d.name == MEMORY_DELETE_TOOL_NAME)
-        .expect("memory.delete descriptor");
-    assert!(!is_mutating_tool_blocked_in_plan_mode(
-        MEMORY_SEARCH_TOOL_NAME,
-        Some(search_desc)
-    ));
-    assert!(is_mutating_tool_blocked_in_plan_mode(
-        MEMORY_UPDATE_TOOL_NAME,
-        Some(update_desc)
-    ));
-    assert!(is_mutating_tool_blocked_in_plan_mode(
-        MEMORY_DELETE_TOOL_NAME,
-        Some(delete_desc)
-    ));
+    for descriptor in lilia_harness::memory_tool_descriptors() {
+        assert!(offered.contains(&descriptor.name));
+        assert_eq!(
+            is_mutating_tool_blocked_in_plan_mode(&descriptor.name, Some(&descriptor)),
+            descriptor.name == MEMORY_SAVE_TOOL_NAME
+        );
+    }
 }
 
 #[test]
@@ -4112,30 +4080,6 @@ fn lifecycle_hooks_and_skill_allowed_tools_and_runtime_wrappers_work() {
         )
         .expect("dry run");
     assert!(dry.matched);
-
-    let mem = runtime
-        .save_memory(SaveMemoryInput {
-            id: None,
-            scope: MemoryScope::Project,
-            project_id: Some("proj-wrap".into()),
-            conversation_id: None,
-            title: "T1".into(),
-            content: "C1".into(),
-            tags: vec![],
-            source: MemorySource::Manual,
-        })
-        .expect("save mem");
-    assert_eq!(
-        runtime
-            .list_memories_for_project("proj-wrap")
-            .unwrap()
-            .len(),
-        1
-    );
-    let updated = runtime
-        .update_memory(&mem.id, Some("T2".into()), None, None, None)
-        .expect("update mem");
-    assert_eq!(updated.title, "T2");
 
     assert!(runtime.browser_set_allow_localhost(true));
     assert!(runtime.browser_is_allow_localhost());
@@ -4808,6 +4752,7 @@ fn creator_context_providers_mount_once_across_modes_and_compaction_cancels_prom
             },
         )
         .expect("open runtime");
+        support::allow_plugin(&runtime, "once-ctx");
         let conversation = runtime
             .create_conversation(None, "Ctx Count Check")
             .expect("task");

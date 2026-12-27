@@ -14,35 +14,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
-    ConversationId, ProductConversation, ProductEntityKind, ProductError, ProductResult,
-    ProductRevision, ProductWorkflow, ProductWorkflowStatus, Project, ProjectArchiveState,
-    ProjectId, WorkflowId, default_workspace_project_id,
+    ConversationId, MemoryAuthor, MemoryContent, MemoryFeedback, MemoryId, MemoryScope,
+    MemoryState, MemoryVersion, ProductConversation, ProductEntityKind, ProductError,
+    ProductMemory, ProductResult, ProductRevision, ProductWorkflow, ProductWorkflowStatus, Project,
+    ProjectArchiveState, ProjectId, WorkflowId, default_workspace_project_id,
 };
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{LegacySessionProvenance, ProductRepository, SqliteProductStore};
+use crate::product::current_unix_ms_i64;
+use crate::{LegacySessionProvenance, ProductRepository, ProductTx, SqliteProductStore};
 
 const LEGACY_SOURCE_LABEL: &str = "legacy_lilia_db";
 const LEGACY_MEMORY_ENTITY_KIND: &str = "legacy_memory";
 const LEGACY_MESSAGE_ENTITY_KIND: &str = "legacy_message";
-const PRODUCT_MEMORIES_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS product_memories (
-  id TEXT PRIMARY KEY NOT NULL,
-  scope TEXT NOT NULL,
-  project_id TEXT,
-  conversation_id TEXT,
-  title TEXT NOT NULL,
-  content TEXT NOT NULL,
-  tags_json TEXT NOT NULL DEFAULT '[]',
-  source TEXT NOT NULL DEFAULT 'manual',
-  created_at_ms INTEGER NOT NULL,
-  updated_at_ms INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_product_memories_scope_project
-  ON product_memories(scope, project_id, updated_at_ms DESC);
-"#;
 static NEXT_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Imported legacy message row stored in `product_entities` (`legacy_message`) to fill the
@@ -528,16 +514,7 @@ pub fn execute_legacy_import(
             }
         }
 
-        // 5. Legacy memories -> durable `product_memories` table (plus legacy_memory provenance)
-        {
-            let db = product_store.db();
-            let conn = db.lock();
-            conn.execute_batch(PRODUCT_MEMORIES_SCHEMA).map_err(|err| {
-                ProductError::Unavailable {
-                    message: format!("failed to ensure product_memories schema: {err}"),
-                }
-            })?;
-        }
+        // 5. Legacy memories -> memories (plus legacy_memory provenance)
         for row in &snapshot.memories {
             let scope = match row.scope.trim().to_ascii_lowercase().as_str() {
                 "project"
@@ -546,16 +523,13 @@ pub fn execute_legacy_import(
                         .as_deref()
                         .is_some_and(|pid| known_project_ids.contains(pid)) =>
                 {
-                    "project"
+                    MemoryScope::Project
                 }
-                "task" => "conversation",
-                _ => "global",
+                "task" => MemoryScope::Conversation,
+                _ => MemoryScope::Global,
             };
-            let project_id = if scope == "project" {
-                row.project_id
-                    .as_deref()
-                    .filter(|pid| known_project_ids.contains(*pid))
-                    .map(str::to_owned)
+            let project_id = if scope == MemoryScope::Project {
+                row.project_id.clone().map(ProjectId::new).transpose()?
             } else {
                 None
             };
@@ -570,32 +544,52 @@ pub fn execute_legacy_import(
                 content_text.chars().take(60).collect::<String>()
             };
             let ts_ms = normalize_legacy_timestamp_ms(row.created_at);
-            let inserted_memory = {
-                let db = product_store.db();
-                let conn = db.lock();
-                let affected = conn
-                    .execute(
-                        "INSERT OR IGNORE INTO product_memories
-                         (id, scope, project_id, conversation_id, title, content, tags_json, source, created_at_ms, updated_at_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                        params![
-                            row.id,
-                            scope,
-                            project_id,
-                            Option::<String>::None,
-                            title,
-                            content_text,
-                            serde_json::to_string(&vec![LEGACY_SOURCE_LABEL]).unwrap_or_else(|_| "[]".into()),
-                            "manual",
-                            ts_ms,
-                            ts_ms,
-                        ],
-                    )
-                    .map_err(|err| ProductError::Unavailable {
-                        message: format!("failed to insert legacy memory `{}`: {err}", row.id),
-                    })?;
-                affected > 0
+            let id = match MemoryId::new(row.id.clone()) {
+                Ok(id) => id,
+                Err(_) => {
+                    warnings.push(String::from("skipped a legacy memory without an id"));
+                    continue;
+                }
             };
+            let version = MemoryVersion {
+                number: 1,
+                content: MemoryContent {
+                    title,
+                    text: content_text,
+                    tags: vec![LEGACY_SOURCE_LABEL.into()],
+                },
+                author: MemoryAuthor::Imported,
+                conversation_id: None,
+                created_at: ts_ms,
+                restored_from: None,
+                merged: Vec::new(),
+            };
+            let memory = ProductMemory {
+                id,
+                scope,
+                project_id,
+                conversation_id: None,
+                content: version.content.clone(),
+                version: version.number,
+                origin: version.author,
+                state: MemoryState::Active,
+                // The user had written it down, as with those of the upgrade to version 14.
+                always: true,
+                feedback: MemoryFeedback::None,
+                merged_into: None,
+                kept_apart: Vec::new(),
+                provided_count: 0,
+                last_provided_at: None,
+                counted_since: current_unix_ms_i64(),
+                kept_at: None,
+                created_at: ts_ms,
+                updated_at: ts_ms,
+                revision: ProductRevision::INITIAL,
+            };
+            let inserted_memory = ProductTx {
+                conn: &product_store.db().lock(),
+            }
+            .insert_memory(&memory, &version)?;
             let payload = json!({
                 "id": row.id,
                 "scope": scope,
@@ -1576,6 +1570,20 @@ mod tests {
             .expect("list workflows");
         assert_eq!(workflows.len(), 1);
 
+        let id = lilia_contracts::MemoryId::new("mem-1").unwrap();
+        let memory = store.get_memory(&id).unwrap();
+        assert_eq!(memory.content.text, "Use rustfmt 2024");
+        assert_eq!(memory.origin, MemoryAuthor::Imported);
+        assert!(memory.always);
+        // What the user makes of it survives another import.
+        let edited = lilia_contracts::ProductMemory {
+            state: lilia_contracts::MemoryState::Disabled,
+            ..memory.clone()
+        };
+        let edited = store
+            .transact(|tx| tx.update_memory(edited.clone(), memory.revision, None))
+            .unwrap();
+
         let provenance = store
             .list_legacy_session_provenance()
             .expect("list provenance");
@@ -1594,6 +1602,7 @@ mod tests {
         assert_eq!(second.imported.conversations, 0);
         assert_eq!(second.imported.messages, 0);
         assert_eq!(second.imported.memories, 0);
+        assert_eq!(store.get_memory(&id).unwrap(), edited);
         assert_eq!(second.imported.automations, 0);
         assert_eq!(second.skipped_existing.projects, 1);
         assert_eq!(second.skipped_existing.tasks, 2);

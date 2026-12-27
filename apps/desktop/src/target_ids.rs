@@ -6,7 +6,7 @@ use nana_ui::runtime::view::{El, NodeRef, node_ref, on_cleanup, on_mount, use_co
 use nana_ui::runtime::{ComponentView, StableNodeId, UiWorld};
 use nana_ui::theme::ThemeAppearance;
 
-use crate::store::{OutputGroup, WorkbenchTab};
+use crate::store::{MemoryUse, OutputGroup, WorkbenchTab};
 
 pub const TAB_CONVERSATION: &str = "lilia.workbench.tab.conversation";
 pub const TAB_DIFF: &str = "lilia.workbench.tab.diff";
@@ -101,6 +101,13 @@ pub const REPLACE_ANSWERS_DIALOG: &str = "lilia.replace-answers.dialog";
 pub const REPLACE_ANSWERS_CANCEL: &str = "lilia.replace-answers.cancel";
 pub const REPLACE_ANSWERS_KEEP: &str = "lilia.replace-answers.keep";
 pub const REPLACE_ANSWERS_CONFIRM: &str = "lilia.replace-answers.confirm";
+pub const PLUGIN_OFFER_DIALOG: &str = "lilia.plugin-offer.dialog";
+pub const PLUGIN_OFFER_TICK_PREFIX: &str = "lilia.plugin-offer.tick.";
+pub const PLUGIN_OFFER_DECLINE: &str = "lilia.plugin-offer.decline";
+pub const PLUGIN_OFFER_ALLOW: &str = "lilia.plugin-offer.allow";
+pub const PLUGIN_PANEL: &str = "lilia.plugin-panel";
+pub const PLUGIN_PANEL_STEP: &str = "lilia.plugin-panel.step";
+pub const PLUGIN_PANEL_ORIGINAL: &str = "lilia.plugin-panel.original";
 pub const PROJECT_COMMANDS_DIALOG: &str = "lilia.project-commands.dialog";
 pub const PROJECT_COMMANDS_DECLINE: &str = "lilia.project-commands.decline";
 pub const PROJECT_COMMANDS_ALLOW: &str = "lilia.project-commands.allow";
@@ -195,10 +202,39 @@ pub const ASSET_DELETE: &str = "lilia.assets.detail.delete";
 pub const ASSET_CANCEL: &str = "lilia.assets.detail.cancel";
 pub const ASSET_SAVE: &str = "lilia.assets.detail.save";
 pub const ASSET_HISTORY: &str = "lilia.assets.detail.history";
-pub const ASSET_HISTORY_BACK: &str = "lilia.assets.history.back";
-pub const ASSET_HISTORY_OLDER: &str = "lilia.assets.history.older";
-pub const ASSET_HISTORY_RETRY: &str = "lilia.assets.history.retry";
-pub const ASSET_RESTORE: &str = "lilia.assets.history.restore";
+pub const MEMORIES_PAGE: &str = "lilia.memories.page";
+pub const MEMORIES_NEW: &str = "lilia.memories.new";
+pub const MEMORIES_EMPTY_NEW: &str = "lilia.memories.empty.new";
+pub const MEMORIES_EMPTY_CLEAR: &str = "lilia.memories.empty.clear";
+pub const MEMORIES_SEARCH: &str = "lilia.memories.search";
+pub const MEMORIES_FILTER: &str = "lilia.memories.filter";
+pub const MEMORIES_FILTER_CLEAR: &str = "lilia.memories.filter.clear";
+pub const MEMORIES_RETRY: &str = "lilia.memories.retry";
+pub const MEMORIES_MORE: &str = "lilia.memories.more";
+pub const MEMORY_DETAIL: &str = "lilia.memories.detail";
+pub const MEMORY_TITLE: &str = "lilia.memories.detail.title";
+pub const MEMORY_TEXT: &str = "lilia.memories.detail.text";
+pub const MEMORY_PLACE: &str = "lilia.memories.detail.place";
+pub const MEMORY_ADD_TAG: &str = "lilia.memories.detail.add-tag";
+pub const MEMORY_NEW_TAG: &str = "lilia.memories.detail.new-tag";
+pub const MEMORY_ALWAYS: &str = "lilia.memories.detail.always";
+pub const MEMORY_SOURCE: &str = "lilia.memories.detail.source";
+pub const MEMORY_MENU: &str = "lilia.memories.detail.menu";
+pub const MEMORY_ARCHIVE: &str = "lilia.memories.detail.archive";
+pub const MEMORY_DELETE: &str = "lilia.memories.detail.delete";
+pub const MEMORY_STATE: &str = "lilia.memories.detail.state";
+pub const MEMORY_HISTORY: &str = "lilia.memories.detail.history";
+pub const MEMORY_CANCEL: &str = "lilia.memories.detail.cancel";
+pub const MEMORY_SAVE: &str = "lilia.memories.detail.save";
+pub const MEMORY_UNDO_MERGE: &str = "lilia.memories.undo-merge";
+pub const MEMORY_MERGE_DIALOG: &str = "lilia.memories.merge";
+pub const MEMORY_MERGE_TEXT: &str = "lilia.memories.merge.text";
+pub const MEMORY_MERGE_CANCEL: &str = "lilia.memories.merge.cancel";
+pub const MEMORY_MERGE_CONFIRM: &str = "lilia.memories.merge.confirm";
+pub const VERSIONS_BACK: &str = "lilia.versions.back";
+pub const VERSIONS_OLDER: &str = "lilia.versions.older";
+pub const VERSIONS_RETRY: &str = "lilia.versions.retry";
+pub const VERSIONS_RESTORE: &str = "lilia.versions.restore";
 pub const DIAGRAM_ENLARGE: &str = "lilia.diagrams.detail.enlarge";
 pub const DIAGRAM_LOST_SEEN: &str = "lilia.diagrams.lost.seen";
 pub const DIAGRAM_NOTE: &str = "lilia.diagrams.detail.note";
@@ -488,6 +524,10 @@ pub const SUBAGENTS_EXPORT: &str = "lilia.subagents.export";
 pub const SUBAGENTS_FOCUS_CLEAR: &str = "lilia.subagents.focus-clear";
 pub const SUBAGENT_TOGGLE_PREFIX: &str = "lilia.subagents.toggle.";
 pub const SUBAGENT_ABORT_PREFIX: &str = "lilia.subagents.abort.";
+pub const SUBAGENT_CONTINUE_PREFIX: &str = "lilia.subagents.continue.";
+pub const SUBAGENT_CONTINUE_CONFIRM: &str = "lilia.subagents.continue-confirm";
+pub const SUBAGENT_CONTINUE_CANCEL: &str = "lilia.subagents.continue-cancel";
+pub const SUBAGENT_DETAILS_RETRY: &str = "lilia.subagents.details-retry";
 pub const SUBAGENT_WORKTREE_DIFF_PREFIX: &str = "lilia.subagents.worktree.diff.";
 pub const SUBAGENT_WORKTREE_MERGE_PREFIX: &str = "lilia.subagents.worktree.merge.";
 pub const SUBAGENT_WORKTREE_CLEANUP_PREFIX: &str = "lilia.subagents.worktree.cleanup.";
@@ -609,19 +649,12 @@ pub const PLUGINS_DESCRIPTION: &str = "lilia.plugins.description";
 pub const PLUGINS_KIND: &str = "lilia.plugins.kind";
 pub const PLUGINS_VALIDATE_PREFIX: &str = "lilia.plugins.validate.";
 pub const PLUGINS_RELOAD_PREFIX: &str = "lilia.plugins.reload.";
+pub const PLUGINS_ALLOW_PREFIX: &str = "lilia.plugins.allow.";
 pub const PLUGINS_UNLOAD_PREFIX: &str = "lilia.plugins.unload.";
 pub const PLUGINS_DELETE_PREFIX: &str = "lilia.plugins.delete.";
+pub const PLUGINS_INTERFACE_PREFIX: &str = "lilia.plugins.interface.";
+pub const PLUGINS_RETRY: &str = "lilia.plugins.retry";
 pub const PLUGINS_UNINSTALL_PREFIX: &str = "lilia.plugins.uninstall.";
-pub const SETTINGS_MEMORY_SEARCH: &str = "lilia.settings.memory.search";
-pub const SETTINGS_MEMORY_FILTER_SCOPE: &str = "lilia.settings.memory.filter-scope";
-pub const SETTINGS_MEMORY_SCOPE: &str = "lilia.settings.memory.scope";
-pub const SETTINGS_MEMORY_TITLE: &str = "lilia.settings.memory.title";
-pub const SETTINGS_MEMORY_CONTENT: &str = "lilia.settings.memory.content";
-pub const SETTINGS_MEMORY_TAGS: &str = "lilia.settings.memory.tags";
-pub const SETTINGS_MEMORY_CANCEL_EDIT: &str = "lilia.settings.memory.cancel-edit";
-pub const SETTINGS_MEMORY_SAVE: &str = "lilia.settings.memory.save";
-pub const SETTINGS_MEMORY_EDIT_PREFIX: &str = "lilia.settings.memory.edit.";
-pub const SETTINGS_MEMORY_DELETE_PREFIX: &str = "lilia.settings.memory.delete.";
 pub const SETTINGS_REMOTE_TOGGLE: &str = "lilia.settings.remote.toggle";
 pub const SETTINGS_REMOTE_KEEP_AWAKE: &str = "lilia.settings.remote.keep-awake";
 pub const SETTINGS_REMOTE_START_PAIRING: &str = "lilia.settings.remote.start-pairing";
@@ -673,6 +706,10 @@ pub const SETTINGS_TELEMETRY_PROMPT_PREVIEW_TOGGLE: &str =
 pub const SETTINGS_CAPABILITIES_SUBTAB_MCP: &str = "lilia.settings.capabilities.mcp";
 pub const SETTINGS_CAPABILITIES_SUBTAB_SKILLS: &str = "lilia.settings.capabilities.skills";
 pub const SETTINGS_CAPABILITIES_SUBTAB_WEB_SEARCH: &str = "lilia.settings.capabilities.web-search";
+pub const SETTINGS_CAPABILITIES_SUBTAB_AGENTS: &str = "lilia.settings.capabilities.agents";
+pub const SETTINGS_AGENT_TOGGLE_PREFIX: &str = "lilia.settings.agents.toggle.";
+pub const SETTINGS_AGENT_ALL_TOOLS: &str = "lilia.settings.agents.all-tools";
+pub const SETTINGS_AGENT_OPEN_FILE: &str = "lilia.settings.agents.open-file";
 pub const SETTINGS_ADVANCED_SUBTAB_PROFILES: &str = "lilia.settings.advanced.profiles";
 pub const SETTINGS_ADVANCED_SUBTAB_HOOKS: &str = "lilia.settings.advanced.hooks";
 pub const SETTINGS_ADVANCED_SUBTAB_EXTENSIONS: &str = "lilia.settings.advanced.extensions";
@@ -690,7 +727,6 @@ pub const SETTINGS_SKILL_PREVIEW_CLOSE: &str = "lilia.settings.skill.preview-clo
 pub const SETTINGS_REMOTE_REQUIRE_HMAC: &str = "lilia.settings.remote.require-hmac";
 pub const SETTINGS_REMOTE_COPY_PAIRING_URI: &str = "lilia.settings.remote.copy-pairing-uri";
 pub const SETTINGS_ABOUT_OPEN_HOME: &str = "lilia.settings.about.open-home";
-pub const SETTINGS_MEMORY_CLEAR_FILTER: &str = "lilia.settings.memory.clear-filter";
 pub const SETTINGS_EDITOR_DRAWER: &str = "lilia.settings.editor.drawer";
 pub const SETTINGS_PROVIDER_NEW: &str = "lilia.settings.provider.new";
 pub const SETTINGS_ISOLATION_ENABLED: &str = "lilia.settings.isolation.enabled";
@@ -704,7 +740,6 @@ pub const SETTINGS_MCP_NEW: &str = "lilia.settings.mcp.new";
 pub const SETTINGS_SKILL_NEW: &str = "lilia.settings.skill.new";
 pub const SETTINGS_HOOK_NEW: &str = "lilia.settings.hook.new";
 pub const SETTINGS_PROFILE_NEW: &str = "lilia.settings.profile.new";
-pub const SETTINGS_MEMORY_NEW: &str = "lilia.settings.memory.new";
 
 pub const BROWSER_BACK: &str = "lilia.browser.nav.back";
 pub const BROWSER_FORWARD: &str = "lilia.browser.nav.forward";
@@ -885,6 +920,7 @@ pub const fn tab_target_id(tab: WorkbenchTab) -> &'static str {
         WorkbenchTab::Terminal => TAB_TERMINAL,
         WorkbenchTab::Subagents => TAB_SUBAGENTS,
         WorkbenchTab::Browser => TAB_BROWSER,
+        WorkbenchTab::PluginPanel => PLUGIN_PANEL,
         WorkbenchTab::Tasks => TASKS_PAGE,
         WorkbenchTab::Settings => TAB_SETTINGS,
     }
@@ -983,6 +1019,14 @@ pub fn terminal_pty_tab_target_id(session_id: &str) -> String {
 
 pub fn subagent_toggle_target_id(subagent_id: &str) -> String {
     format!("{SUBAGENT_TOGGLE_PREFIX}{subagent_id}")
+}
+
+pub fn agent_toggle_target_id(key: &str) -> String {
+    format!("{SETTINGS_AGENT_TOGGLE_PREFIX}{key}")
+}
+
+pub fn subagent_continue_target_id(subagent_id: &str) -> String {
+    format!("{SUBAGENT_CONTINUE_PREFIX}{subagent_id}")
 }
 
 pub fn subagent_abort_target_id(subagent_id: &str) -> String {
@@ -1627,12 +1671,66 @@ pub fn principle_usage_choice_target_id(usage: &str) -> String {
     format!("lilia.principles.detail.usage.{usage}")
 }
 
-pub fn asset_version_target_id(number: u32) -> String {
-    format!("lilia.assets.history.version.{number}")
+pub fn version_target_id(number: u32) -> String {
+    format!("lilia.versions.version.{number}")
 }
 
 pub fn task_principle_choice_target_id(id: &str) -> String {
     format!("lilia.tasks.detail.principles.choice.{id}")
+}
+
+/// The line below the answer of a turn that lists its memories.
+pub fn used_memories_target_id(turn_id: &str) -> String {
+    format!("lilia.conversation.memories.line.{turn_id}")
+}
+
+pub fn used_memories_view_target_id(turn_id: &str) -> String {
+    format!("lilia.conversation.memories.view.{turn_id}")
+}
+
+pub fn used_memories_read_again_target_id(turn_id: &str) -> String {
+    format!("lilia.conversation.memories.read_again.{turn_id}")
+}
+
+pub fn memory_use_target_id(action: &str, place: &MemoryUse) -> String {
+    format!(
+        "lilia.conversation.memories.{action}.{}.{}",
+        place.turn, place.id
+    )
+}
+
+pub fn memory_row_target_id(id: &str) -> String {
+    format!("lilia.memories.row.{id}")
+}
+
+pub fn memory_tab_target_id(tab: &str) -> String {
+    format!("lilia.memories.tab.{tab}")
+}
+
+/// One of the decisions on what may need tidying.
+pub fn tidy_target_id(key: &str, decision: &str) -> String {
+    format!("lilia.memories.tidy.{decision}.{key}")
+}
+
+/// The first or the second of two memories that are merged.
+pub fn merge_choice_target_id(at: usize) -> String {
+    format!("lilia.memories.merge.keep.{at}")
+}
+
+pub fn memory_filter_target_id(name: &str) -> String {
+    format!("lilia.memories.filter.{name}")
+}
+
+pub fn plugin_command_target_id(plugin_id: &str, command: &str) -> String {
+    format!("lilia.plugin-command.{plugin_id}.{command}")
+}
+
+pub fn plugin_card_panel_target_id(row: &str) -> String {
+    format!("lilia.plugin-card.panel.{row}")
+}
+
+pub fn is_composer_input(id: &str) -> bool {
+    id == COMPOSER_INPUT
 }
 
 /// Whether a key that is held down presses this only once: what it says may have changed since the
@@ -1650,10 +1748,22 @@ pub fn takes_single_presses(id: &str) -> bool {
             | DIAGRAM_PART_DONE
             | ASSET_CANCEL
             | ASSET_HISTORY
-            | ASSET_HISTORY_BACK
-            | ASSET_RESTORE
+            | VERSIONS_BACK
+            | VERSIONS_RESTORE
+            | MEMORIES_NEW
+            | MEMORIES_EMPTY_NEW
+            | MEMORY_CANCEL
+            | MEMORY_HISTORY
+            | MEMORY_STATE
+            | MEMORY_UNDO_MERGE
+            | MEMORY_MERGE_CONFIRM
             | TASK_PRINCIPLES
+            | PLUGIN_OFFER_ALLOW
+            | COMPOSER_SEND
     ) || id.starts_with(&asset_row_target_id(""))
+        || id.starts_with(&memory_row_target_id(""))
+        || id.starts_with("lilia.memories.tidy.")
+        || id.starts_with("lilia.conversation.memories.")
         || ["menu", "edit", "remove"].iter().any(|action| {
             let prefixes = ["node", "edge"].map(|part| format!("lilia.diagrams.{part}.{action}."));
             prefixes.iter().any(|prefix| id.starts_with(prefix))

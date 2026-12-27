@@ -96,7 +96,7 @@ impl Page {
         self.handle_program_messages();
     }
 
-    fn choose(&mut self, target: &str, value: &str) {
+    pub(super) fn choose(&mut self, target: &str, value: &str) {
         let value = value.into();
         self.desk
             .emit::<nana_ui::runtime::Select, _>(target, SelectChanged { value });

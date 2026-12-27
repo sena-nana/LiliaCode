@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::HarnessError;
 use crate::session_digest::SessionDigest;
+use crate::subagent::CHILD_SESSION_PREFIX;
 
 const AGENT_DIR_NAME: &str = "agent";
 const SESSIONS_DB_FILE: &str = "sessions.sqlite3";
@@ -479,6 +480,21 @@ pub fn detect_interrupted_turn(session: &AgentSession) -> Option<String> {
     detect_interrupted_turns(session).into_iter().next()
 }
 
+impl SqliteSessionPersistence {
+    /// The session as it is stored, also if it could not be read when the program started.
+    pub(crate) fn stored(&self, session_id: &str) -> Option<AgentSession> {
+        let conn = self.conn.lock().ok()?;
+        let payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM agent_sessions WHERE session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .ok()?;
+        serde_json::from_str(&payload).ok()
+    }
+}
+
 impl SessionPersistence for SqliteSessionPersistence {
     fn load(&self) -> AgentResult<Vec<AgentSession>> {
         let conn = self.conn.lock().map_err(|_| {
@@ -489,7 +505,7 @@ impl SessionPersistence for SqliteSessionPersistence {
         })?;
         let mut stmt = conn
             .prepare(
-                "SELECT payload_json, next_event_sequence, updated_at
+                "SELECT session_id, payload_json, next_event_sequence, updated_at
                  FROM agent_sessions ORDER BY rowid ASC",
             )
             .map_err(|err| AgentError::new("agent.session.persistence_failed", err.to_string()))?;
@@ -497,23 +513,29 @@ impl SessionPersistence for SqliteSessionPersistence {
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
                 ))
             })
             .map_err(|err| AgentError::new("agent.session.persistence_failed", err.to_string()))?;
         let mut sessions = Vec::new();
         let mut watermarks = HashMap::new();
         for row in rows {
-            let (payload, next_seq, updated_at) = row.map_err(|err| {
+            let (session_id, payload, next_seq, updated_at) = row.map_err(|err| {
                 AgentError::new("agent.session.persistence_failed", err.to_string())
             })?;
-            let session: AgentSession = serde_json::from_str(&payload).map_err(|err| {
-                AgentError::new(
-                    "agent.session.persistence_invalid",
-                    format!("failed to decode persisted session: {err}"),
-                )
-            })?;
+            let session: AgentSession = match serde_json::from_str(&payload) {
+                Ok(session) => session,
+                // Only how one subagent got to its result is lost. The row stays as it is.
+                Err(_) if session_id.starts_with(CHILD_SESSION_PREFIX) => continue,
+                Err(err) => {
+                    return Err(AgentError::new(
+                        "agent.session.persistence_invalid",
+                        format!("failed to decode persisted session: {err}"),
+                    ));
+                }
+            };
             watermarks.insert(
                 session.session_id.clone(),
                 ObservedSessionVersion {

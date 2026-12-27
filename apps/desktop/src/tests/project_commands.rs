@@ -70,7 +70,7 @@ fn show_hooks(desk: &mut Desk) {
 }
 
 /// Everything the window says.
-fn texts(desk: &Desk) -> String {
+pub(super) fn texts(desk: &Desk) -> String {
     let session = desk.app.window_session(WindowId::PRIMARY).unwrap();
     let world = desk.document.context().world();
     let mut left = vec![session.shell.stable_id()];

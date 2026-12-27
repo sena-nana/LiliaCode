@@ -1,9 +1,11 @@
 mod support;
 
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lilia_contracts::SubagentEndCause;
 use lilia_harness::{
     AgentRunStatus, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode,
     PermissionDecisionKind, PermissionRule, PermissionRuleAction, SubagentApprovalQueue,
@@ -632,6 +634,91 @@ fn a_subagent_that_outlives_the_failed_turn_of_its_parent_is_not_running_after_a
 
     let runtime = open(home.path(), workspace.path(), &adapter);
     assert_eq!(status(&runtime), SubAgentRunStatus::Completed);
+}
+
+#[test]
+fn a_subagent_without_its_worktree_has_failed() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    // Without a commit there is nothing to make a worktree of.
+    let made = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(workspace.path())
+        .status();
+    assert!(made.unwrap().success());
+    let mut parent_steps = 0;
+    let adapter = ScriptedAdapter::with_script(move |_| {
+        parent_steps += 1;
+        if parent_steps > 1 {
+            return text("ok");
+        }
+        let input = json!({ "prompt": "look around", "isolate_worktree": true });
+        tool_call("spawn", "subagent.spawn", input)
+    });
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    let conversation = runtime.create_conversation(None, "delegate").unwrap();
+
+    runtime
+        .run_conversation_prompt(&conversation.id, "go")
+        .unwrap();
+
+    let node = runtime.conversation_subagents(&conversation.id).unwrap();
+    assert_eq!(node[0].status, SubAgentRunStatus::Failed);
+    assert_eq!(node[0].end_cause, Some(SubagentEndCause::Other));
+    assert!(!runtime.has_working_subagent(&conversation.id));
+}
+
+#[test]
+fn a_fork_shows_how_a_subagent_that_was_at_work_ended() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut parent_steps = 0;
+    let adapter = ScriptedAdapter::with_script(move |request| {
+        if is_child(request) {
+            std::thread::sleep(Duration::from_millis(50));
+            return tool_call("list", "workspace.list_dir", json!({ "path": "." }));
+        }
+        parent_steps += 1;
+        if parent_steps > 1 {
+            return Err(ProtocolError {
+                code: "agent.adapter.http_status".into(),
+                class: ProtocolErrorClass::Authentication,
+                message: "http 401 unauthorized".into(),
+                retry_after_ms: None,
+            });
+        }
+        let input = json!({ "prompt": "look around", "background": true, "max_steps": 100 });
+        tool_call("spawn", "subagent.spawn", input)
+    });
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    let conversation = runtime.create_conversation(None, "delegate").unwrap();
+    let _ = runtime.run_conversation_prompt(&conversation.id, "go");
+    let shown = |runtime: &LiliaHarnessRuntime, id| {
+        let node = runtime.conversation_subagents(id).unwrap().remove(0);
+        (node.status, node.end_cause)
+    };
+    assert_eq!(
+        shown(&runtime, &conversation.id).0,
+        SubAgentRunStatus::Running
+    );
+    let fork = runtime.fork_conversation(&conversation.id, None).unwrap();
+    assert_eq!(shown(&runtime, &fork.id).0, SubAgentRunStatus::Running);
+    let id = runtime.conversation_subagents(&fork.id).unwrap()[0]
+        .subagent_id
+        .clone();
+
+    assert!(!runtime.abort_subagent(&fork.id, &id).unwrap());
+    assert!(runtime.abort_subagent(&conversation.id, &id).unwrap());
+
+    let stopped = (
+        SubAgentRunStatus::Cancelled,
+        Some(SubagentEndCause::Stopped),
+    );
+    assert_eq!(shown(&runtime, &fork.id), stopped);
+    drop(runtime);
+    support::wait_until_released(home.path());
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    assert_eq!(shown(&runtime, &fork.id), stopped);
 }
 
 #[test]

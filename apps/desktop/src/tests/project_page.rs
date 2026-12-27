@@ -31,11 +31,13 @@ use crate::target_ids;
 
 mod automations;
 mod diagrams;
+mod memories;
 mod milestones;
 mod outputs;
 pub(super) mod overview;
 mod principles;
 mod together;
+mod used_memories;
 
 struct Page {
     desk: Desk,

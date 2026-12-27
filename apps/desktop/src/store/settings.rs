@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use lilia_harness::{
     DetectedEnvProvider, LiliaMode, LiliaModelLimits, LiliaProviderProfile, LiliaTrajectoryView,
-    ProjectCommand, RuntimeIntrospection, RuntimeScopeSummary, UserPluginSummary,
-    has_provider_credential, is_local_keyless_endpoint,
+    PluginConsent, PluginContents, PluginStart, ProjectCommand, RuntimeIntrospection,
+    RuntimeScopeSummary, UserPluginSummary, has_provider_credential, is_local_keyless_endpoint,
 };
 use nana_ui::runtime::view::{Store, StorePath};
 
@@ -49,8 +49,28 @@ pub struct HookRuleRow {
 pub struct WebSearchSettingsState {
     pub provider: String,
     pub endpoint_override: String,
-    pub max_results: usize,
+    pub max_results: String,
     pub has_api_key: bool,
+}
+
+/// What the user entered, as one unit: a typed key belongs to the chosen provider and its address.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WebSearchForm {
+    pub provider: String,
+    pub endpoint: String,
+    pub max_results: String,
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for WebSearchForm {
+    /// Without the key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebSearchForm")
+            .field("provider", &self.provider)
+            .field("endpoint", &self.endpoint)
+            .field("max_results", &self.max_results)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -150,16 +170,6 @@ pub struct CustomProfileExtra {
     pub context_providers_summary: String,
     pub max_steps_label: String,
     pub default_permission_mode_label: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Store)]
-pub struct MemoryItemRow {
-    pub id: String,
-    pub scope: String,
-    pub title: String,
-    pub content: String,
-    pub tags_text: String,
-    pub source: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -356,6 +366,10 @@ pub struct UserPluginRow {
     pub path: String,
     pub valid: bool,
     pub errors_summary: String,
+    pub disabled: bool,
+    pub start: Option<PluginStart>,
+    pub consent: PluginConsent,
+    pub contents: PluginContents,
 }
 
 impl UserPluginRow {
@@ -366,7 +380,11 @@ impl UserPluginRow {
             version: summary.version.clone(),
             path: summary.path.clone(),
             valid: summary.valid,
-            errors_summary: summary.errors.join("\n"),
+            errors_summary: summary.shown_errors.join("\n"),
+            disabled: summary.disabled,
+            start: summary.start.clone(),
+            consent: summary.consent,
+            contents: summary.contents.clone(),
         }
     }
 }
@@ -503,7 +521,6 @@ pub enum SettingsEditor {
     Hook,
     Profile,
     PermissionRule,
-    Memory,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -511,6 +528,11 @@ pub struct SettingsStore {
     pub active_settings_section: SettingsSection,
     pub active_editor: SettingsEditor,
     pub capabilities_subtab: String,
+    /// `None` until it was read.
+    pub agent_catalog: Option<lilia_harness::AgentCatalog>,
+    /// By its key.
+    pub expanded_agent: String,
+    pub shows_all_agent_tools: bool,
     pub advanced_subtab: String,
     /// `None` until the list was opened.
     pub worktrees: Option<Vec<WorktreeRow>>,
@@ -560,7 +582,9 @@ pub struct SettingsStore {
     pub web_search_endpoint: String,
     pub web_search_max_results: String,
     pub web_search_api_key: String,
-    pub web_search_has_key: bool,
+    /// Whether there is one for the provider in the form. `None` until that is known.
+    pub web_search_has_key: Option<bool>,
+    pub saved_web_search: WebSearchSettingsState,
     pub mcp_servers: Vec<McpServerRow>,
     pub mcp_extras: BTreeMap<String, McpServerExtra>,
     pub expanded_mcp_stderr: Vec<String>,
@@ -633,19 +657,11 @@ pub struct SettingsStore {
     pub runtime_tools: Vec<RuntimeToolRow>,
     pub runtime_context_providers: Vec<ContextProviderRow>,
     pub user_plugins: Vec<UserPluginRow>,
+    pub user_plugins_unread: bool,
     pub draft_plugin_id: String,
     pub draft_plugin_name: String,
     pub draft_plugin_description: String,
     pub draft_plugin_kind: String,
-    pub memories: Vec<MemoryItemRow>,
-    pub active_project_memory_ids: Vec<String>,
-    pub memory_search_query: String,
-    pub memory_scope_filter: String,
-    pub draft_editing_memory_id: String,
-    pub draft_memory_scope: String,
-    pub draft_memory_title: String,
-    pub draft_memory_content: String,
-    pub draft_memory_tags: String,
     pub isolation_support: Option<lilia_harness::IsolationSupport>,
     pub isolation_enabled: bool,
     pub isolation_network_allowed: bool,
@@ -703,6 +719,9 @@ impl SettingsStore {
             active_settings_section: SettingsSection::Appearance,
             active_editor: SettingsEditor::None,
             capabilities_subtab: String::from("mcp"),
+            agent_catalog: None,
+            expanded_agent: String::new(),
+            shows_all_agent_tools: false,
             advanced_subtab: String::from("profiles"),
             worktrees: None,
             global_usage: super::GlobalUsageOverview::empty_grid_now(),
@@ -751,7 +770,13 @@ impl SettingsStore {
             web_search_endpoint: String::new(),
             web_search_max_results: String::from("5"),
             web_search_api_key: String::new(),
-            web_search_has_key: false,
+            web_search_has_key: None,
+            saved_web_search: WebSearchSettingsState {
+                provider: String::from("auto"),
+                endpoint_override: String::new(),
+                max_results: String::from("5"),
+                has_api_key: false,
+            },
             mcp_servers: Vec::new(),
             mcp_extras: BTreeMap::new(),
             expanded_mcp_stderr: Vec::new(),
@@ -824,19 +849,11 @@ impl SettingsStore {
             runtime_tools: Vec::new(),
             runtime_context_providers: Vec::new(),
             user_plugins: Vec::new(),
+            user_plugins_unread: false,
             draft_plugin_id: String::new(),
             draft_plugin_name: String::new(),
             draft_plugin_description: String::new(),
             draft_plugin_kind: String::from("rust_crate"),
-            memories: Vec::new(),
-            active_project_memory_ids: Vec::new(),
-            memory_search_query: String::new(),
-            memory_scope_filter: String::from("all"),
-            draft_editing_memory_id: String::new(),
-            draft_memory_scope: String::from("global"),
-            draft_memory_title: String::new(),
-            draft_memory_content: String::new(),
-            draft_memory_tags: String::new(),
             isolation_support: None,
             isolation_enabled: false,
             isolation_network_allowed: false,

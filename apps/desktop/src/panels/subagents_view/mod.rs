@@ -3,33 +3,41 @@ mod trajectory;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use lilia_contracts::SubagentEndCause;
+use lilia_harness::SubagentStepState;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, callout, computed, css, divider, dynamic, empty_state,
-    expansion_body, heading_row, heading_tools, inline_expansion, scroll_foot_fade,
-    segmented_option, signal, status_badge, text, when, widget,
+    AnyView, IntoView, Store, StoreList, StorePath, callout, computed, divider, dynamic,
+    empty_state, expansion_body, heading_row, heading_tools, icon, inline_expansion,
+    scroll_foot_fade, segmented_option, signal, status_badge, text, when, widget,
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, DiffLayout,
-    DiffReviewActions, DiffView, IconButton, LengthSpec, LevelMeter, NativeMarkdown, NodeStyle,
-    PathText, PopoverAlignment, PopoverPlacement, PositionSpec, ScrollAxes, ScrollView,
+    DiffReviewActions, DiffView, IconButton, JustifySpec, LengthSpec, LevelMeter, NativeMarkdown,
+    NodeStyle, PathText, PopoverAlignment, PopoverPlacement, PositionSpec, ScrollAxes, ScrollView,
     SegmentedOptionChosen, SemanticColorRole, Stack, StatusTone, Text,
 };
-use nana_ui::theme::{RadiusTier, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole, space};
+use nana_ui::theme::{
+    RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole, space,
+};
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
 use crate::panels::diff_view::map_diff_hunks;
+use crate::panels::project_command::wrapped;
+use crate::panels::settings::{
+    danger_small_button, ghost_small_button, primary_small_button, subtle_small_button,
+};
 use crate::panels::{
-    PANEL_INSET_X, centered_empty_slot, nowrap_text, panel_toolbar, single_line_segmented,
-    surface_item_card,
+    PANEL_INSET_X, centered_empty_slot, nowrap_text, panel_toolbar, scrolled_tabs,
+    single_line_segmented, surface_item_card, truncating_text,
 };
 use crate::store::{
-    ConversationStoreStoreFields, SettingsStoreStoreFields, ShellStoreStoreFields,
-    SubagentRowStoreFields, SubagentTranscriptRowStoreFields, SubagentsStoreStoreFields,
-    TimelineStoreStoreFields, ToolsStoreStoreFields, TrajectoryRow, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab, extract_subagent_role_from_summary,
+    ComposerStoreStoreFields, ConversationStoreStoreFields, SettingsStoreStoreFields,
+    ShellStoreStoreFields, SubagentRow, SubagentRowStoreFields, SubagentTranscriptRow,
+    SubagentTranscriptRowStoreFields, SubagentsStoreStoreFields, TimelineStoreStoreFields,
+    ToolsStoreStoreFields, TrajectoryRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab,
     format_duration_compact,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
@@ -41,29 +49,36 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
     let tools = store.tools();
     let expanded_trajectory_seqs = signal(HashSet::<u64>::new());
     let subtab_bar = widget(panel_toolbar("子代理与轨迹工具栏")).children((
-        single_line_segmented("子代理与轨迹视图").children((
-            bind_target(
-                segmented_option("子代理")
-                    .selected(move || tools.subagents().subagents_subtab().get() != "trajectory")
-                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            CodingMsg::SetSubagentsSubtab("subagents"),
-                        ));
-                    }),
-                target_ids::SUBAGENTS_SUBTAB_LIST,
-            ),
-            bind_target(
-                segmented_option("执行轨迹")
-                    .selected(move || tools.subagents().subagents_subtab().get() == "trajectory")
-                    .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                        cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                            CodingMsg::SetSubagentsSubtab("trajectory"),
-                        ));
-                    }),
-                target_ids::SUBAGENTS_SUBTAB_TRAJECTORY,
-            ),
-        )),
-        widget(Stack::spacer()),
+        scrolled_tabs(
+            "子代理与轨迹视图",
+            move || tools.subagents().subagents_subtab().get(),
+            single_line_segmented("子代理与轨迹视图").children((
+                bind_target(
+                    segmented_option("子代理")
+                        .selected(move || {
+                            tools.subagents().subagents_subtab().get() != "trajectory"
+                        })
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                CodingMsg::SetSubagentsSubtab("subagents"),
+                            ));
+                        }),
+                    target_ids::SUBAGENTS_SUBTAB_LIST,
+                ),
+                bind_target(
+                    segmented_option("执行轨迹")
+                        .selected(move || {
+                            tools.subagents().subagents_subtab().get() == "trajectory"
+                        })
+                        .on_cx(|_, _: &SegmentedOptionChosen, cx| {
+                            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
+                                CodingMsg::SetSubagentsSubtab("trajectory"),
+                            ));
+                        }),
+                    target_ids::SUBAGENTS_SUBTAB_TRAJECTORY,
+                ),
+            )),
+        ),
         when(
             move || tools.subagents().subagents_subtab().get() == "trajectory",
             move || {
@@ -214,203 +229,109 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                 .keyed(|node| node.subagent_id.clone())
                 .each(move |node| {
                     let subagent_id = node.subagent_id().get_untracked();
-                    let title_id = subagent_id.clone();
-                    let detail_id = subagent_id.clone();
-                    let detail_id_label = subagent_id.clone();
-                    let detail_target_id = subagent_id.clone();
-                    let abort_id = subagent_id.clone();
-                    let worktree_check_id = subagent_id.clone();
-                    let worktree_btn_id = subagent_id.clone();
-                    let expanded_match_id = subagent_id.clone();
+                    let worktree_id = subagent_id.clone();
+                    let expanded_id = subagent_id.clone();
+                    let asked_id = subagent_id.clone();
 
-                    let header_title = widget(
-                        Text::new("")
-                            .weight(TextWeight::Medium)
-                            .color(SemanticColorRole::Text)
-                            .truncating(),
-                    )
-                    .flex_shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0))
-                    .value(move || subagent_display_label(store, &title_id));
-
-                    let header_tools = heading_tools((
-                        nowrap_text(move || format!("{} 个事件", node.event_count().get()))
-                            .foreground(Some(SemanticColorRole::Muted)),
-                        status_badge(move || {
-                            let status = node.status().get();
-                            match status.as_str() {
-                                "completed" => Arc::from("已完成"),
-                                "failed" => Arc::from("失败"),
-                                "running" => Arc::from("运行中"),
-                                "queued" => Arc::from("排队中"),
-                                "cancelled" => Arc::from("已取消"),
-                                _ => Arc::from(status),
-                            }
-                        })
-                        .tone(move || match node.status().get().as_str() {
-                            "completed" => StatusTone::Success,
-                            "failed" => StatusTone::Danger,
-                            "running" | "queued" => StatusTone::Info,
-                            "cancelled" => StatusTone::Warning,
-                            _ => StatusTone::Neutral,
-                        })
-                        .compact(true),
-                        bind_target(
-                            widget(
-                                Button::new("查看详情")
-                                    .kind(ButtonKind::Text)
-                                    .size(ControlSize::Small),
-                            )
-                            .label(move || {
-                                if tools.subagents().expanded_subagent_id().get() == detail_id_label
-                                {
-                                    String::from("收起详情")
-                                } else {
-                                    String::from("查看详情")
-                                }
-                            })
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    CodingMsg::ToggleSubagentTranscript(detail_id.clone()),
-                                ));
-                            }),
-                            target_ids::subagent_toggle_target_id(&detail_target_id),
-                        ),
-                        when(
-                            move || matches!(node.status().get().as_str(), "running" | "queued"),
-                            move || {
-                                let abort_id = abort_id.clone();
-                                let abort_target_id = abort_id.clone();
-                                bind_target(
-                                    widget(
-                                        Button::new("中止")
-                                            .kind(ButtonKind::Danger)
-                                            .size(ControlSize::Small),
-                                    )
-                                    .on_cx(
-                                        move |_, _: &Activate, cx| {
-                                            cx.dispatch_program_all(
-                                                crate::messages::DesktopMessage::from(
-                                                    CodingMsg::AbortSubagent(abort_id.clone()),
-                                                ),
-                                            );
-                                        },
-                                    ),
-                                    target_ids::subagent_abort_target_id(&abort_target_id),
-                                )
-                            },
-                        ),
-                        when(
-                            move || {
-                                tools
-                                    .subagents()
-                                    .subagent_worktree_ids()
-                                    .get()
-                                    .contains(&worktree_check_id)
-                            },
-                            move || {
-                                let diff_id = worktree_btn_id.clone();
-                                let merge_id = worktree_btn_id.clone();
-                                let cleanup_id = worktree_btn_id.clone();
-                                let diff_target_id = format!(
-                                    "{}{}",
-                                    target_ids::SUBAGENT_WORKTREE_DIFF_PREFIX,
-                                    diff_id
-                                );
-                                let merge_target_id = format!(
-                                    "{}{}",
-                                    target_ids::SUBAGENT_WORKTREE_MERGE_PREFIX,
-                                    merge_id
-                                );
-                                let cleanup_target_id = format!(
-                                    "{}{}",
-                                    target_ids::SUBAGENT_WORKTREE_CLEANUP_PREFIX,
-                                    cleanup_id
-                                );
-                                widget(
-                                    ActionMenu::new()
-                                        .trigger_icon(tabler::DOTS, "工作树操作")
-                                        .bare_trigger(true)
-                                        .compact_trigger(true)
-                                        .placement(PopoverPlacement::Bottom)
-                                        .alignment(PopoverAlignment::End),
-                                )
-                                .children((
-                                    bind_target_dynamic(
+                    let title =
+                        heading_row(
+                            widget(Text::new("").weight(TextWeight::Medium).truncating())
+                                .flex_shrink(1.0)
+                                .min_width(LengthSpec::Px(0.0))
+                                .value(move || node.name().get()),
+                            heading_tools((
+                                status_badge(move || Arc::from(status_label(&node.get())))
+                                    .tone(move || status_tone(&node.get()))
+                                    .compact(true),
+                                when(
+                                    move || node.overview().with(|overview| overview.has_worktree),
+                                    move || {
+                                        let diff_id = worktree_id.clone();
+                                        let merge_id = worktree_id.clone();
+                                        let cleanup_id = worktree_id.clone();
+                                        let diff_target_id = format!(
+                                            "{}{}",
+                                            target_ids::SUBAGENT_WORKTREE_DIFF_PREFIX,
+                                            diff_id
+                                        );
+                                        let merge_target_id = format!(
+                                            "{}{}",
+                                            target_ids::SUBAGENT_WORKTREE_MERGE_PREFIX,
+                                            merge_id
+                                        );
+                                        let cleanup_target_id = format!(
+                                            "{}{}",
+                                            target_ids::SUBAGENT_WORKTREE_CLEANUP_PREFIX,
+                                            cleanup_id
+                                        );
                                         widget(
-                                            ActionMenuItem::new("查看工作区变更")
-                                                .leading(tabler::FILE_DIFF),
+                                            ActionMenu::new()
+                                                .trigger_icon(tabler::DOTS, "工作树操作")
+                                                .bare_trigger(true)
+                                                .compact_trigger(true)
+                                                .placement(PopoverPlacement::Bottom)
+                                                .alignment(PopoverAlignment::End),
                                         )
-                                        .on_cx(
-                                            move |_, _: &Activate, cx| {
-                                                cx.dispatch_program_all(DesktopMessage::from(
-                                                    CodingMsg::InspectSubagentWorktreeDiff(
-                                                        diff_id.clone(),
-                                                    ),
-                                                ));
-                                            },
-                                        ),
-                                        diff_target_id,
-                                    ),
-                                    bind_target_dynamic(
-                                        widget(
-                                            ActionMenuItem::new("合并工作树")
-                                                .leading(tabler::GIT_BRANCH),
-                                        )
-                                        .on_cx(
-                                            move |_, _: &Activate, cx| {
-                                                cx.dispatch_program_all(DesktopMessage::from(
+                                        .children((
+                                            bind_target_dynamic(
+                                                widget(
+                                                    ActionMenuItem::new("查看工作区变更")
+                                                        .leading(tabler::FILE_DIFF),
+                                                )
+                                                .on_cx(move |_, _: &Activate, cx| {
+                                                    cx.dispatch_program_all(DesktopMessage::from(
+                                                        CodingMsg::InspectSubagentWorktreeDiff(
+                                                            diff_id.clone(),
+                                                        ),
+                                                    ));
+                                                }),
+                                                diff_target_id,
+                                            ),
+                                            bind_target_dynamic(
+                                                widget(
+                                                    ActionMenuItem::new("合并工作树")
+                                                        .leading(tabler::GIT_BRANCH),
+                                                )
+                                                .on_cx(move |_, _: &Activate, cx| {
+                                                    cx.dispatch_program_all(DesktopMessage::from(
                                                     ShellMsg::RequestConfirm(
                                                         PendingConfirmAction::MergeSubagentWorktree(
                                                             merge_id.clone(),
                                                         ),
                                                     ),
                                                 ));
-                                            },
-                                        ),
-                                        merge_target_id,
-                                    ),
-                                    bind_target_dynamic(
-                                        widget(
-                                            ActionMenuItem::new("清理工作树")
-                                                .leading(tabler::TRASH),
-                                        )
-                                        .on_cx(
-                                            move |_, _: &Activate, cx| {
-                                                cx.dispatch_program_all(DesktopMessage::from(
+                                                }),
+                                                merge_target_id,
+                                            ),
+                                            bind_target_dynamic(
+                                                widget(
+                                                    ActionMenuItem::new("清理工作树")
+                                                        .leading(tabler::TRASH),
+                                                )
+                                                .on_cx(move |_, _: &Activate, cx| {
+                                                    cx.dispatch_program_all(DesktopMessage::from(
                                                 ShellMsg::RequestConfirm(
                                                     PendingConfirmAction::CleanupSubagentWorktree(
                                                         cleanup_id.clone(),
                                                     ),
                                                 ),
                                             ));
-                                            },
-                                        ),
-                                        cleanup_target_id,
-                                    ),
-                                ))
-                            },
-                        ),
-                    ))
-                    .inline()
-                    .css(css! {
-                        flex-wrap: wrap;
-                    });
-
-                    let card_header = heading_row(header_title, header_tools).css(css! {
-                        flex-wrap: wrap;
-                    });
-
-                    let transcript_scroll = ScrollView::new(ScrollAxes::Vertical)
-                        .label("子代理对话与执行记录")
-                        .with_layout(|layout| {
-                            layout.width = Some(LengthSpec::Fill);
-                            layout.min_width = Some(LengthSpec::Px(0.0));
-                            layout.theme.max_height = Some(
-                                ThemeExpr::from(ThemeToken::Control(ControlSize::Large))
-                                    .scaled(6.0),
-                            );
-                        });
+                                                }),
+                                                cleanup_target_id,
+                                            ),
+                                        ))
+                                    },
+                                ),
+                            ))
+                            .inline(),
+                        );
+                    let progress = widget(
+                        Text::new("")
+                            .role(TypeRole::Hint)
+                            .color(SemanticColorRole::Muted),
+                    )
+                    .value(move || node.with(SubagentRow::progress_line))
+                    .visible(move || node.with(|row| !row.progress_line().is_empty()));
 
                     let wt_diff_sub_id = subagent_id.clone();
                     let worktree_diff_panel = when(
@@ -509,100 +430,44 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
                         },
                     );
 
-                    widget(surface_item_card(SpacingStep::Sm))
-                        .visible(move || {
-                            let focus = shell.activity_focus_id().get();
-                            focus.is_empty() || focus == subagent_id
-                        })
-                        .children((
-                            card_header,
-                            text(node.summary()).foreground(Some(SemanticColorRole::Muted)),
-                            worktree_diff_panel,
-                            when(
-                                move || {
-                                    tools.subagents().expanded_subagent_id().get()
-                                        == expanded_match_id
-                                },
-                                move || {
-                                    expansion_body(
-                                        space::MD,
-                                        widget(transcript_scroll.clone()).children((
-                                            when(
-                                                move || {
-                                                    tools
-                                                        .subagents()
-                                                        .active_subagent_transcript()
-                                                        .is_empty()
-                                                },
-                                                || {
-                                                    text("暂无详细对话与执行记录")
-                                                        .foreground(Some(SemanticColorRole::Muted))
-                                                },
-                                            ),
-                                            tools
-                                                .subagents()
-                                                .active_subagent_transcript()
-                                                .keyed(|row| row.id.clone())
-                                                .each(|row| {
-                                                    let initial = row.content().get_untracked();
-                                                    let mut last_source = initial.clone();
-                                                    let mut md_style = NodeStyle::default();
-                                                    {
-                                                        let layout = md_style.layout_mut();
-                                                        layout.width = Some(LengthSpec::Fill);
-                                                        layout.min_width =
-                                                            Some(LengthSpec::Px(0.0));
-                                                    }
-                                                    let md_view = widget(
-                                                        NativeMarkdown::parse(&initial)
-                                                            .style(md_style),
-                                                    )
-                                                    .bind(move |md| {
-                                                        let next = row.content().get();
-                                                        if next != last_source {
-                                                            *md = NativeMarkdown::parse(&next)
-                                                                .style(md.style.clone());
-                                                            last_source = next;
-                                                        }
-                                                    });
-
-                                                    widget(
-                                                        Stack::column(0.0)
-                                                            .gap_step(SpacingStep::Xxs)
-                                                            .min_width(LengthSpec::Px(0.0)),
-                                                    )
-                                                    .children((
-                                                        status_badge(move || {
-                                                            Arc::<str>::from(
-                                                                localize_transcript_role(
-                                                                    &row.role().get(),
-                                                                ),
-                                                            )
-                                                        })
-                                                        .tone(
-                                                            move || match localize_transcript_role(
-                                                                &row.role().get(),
-                                                            ) {
-                                                                "用户" => StatusTone::Info,
-                                                                "助手" => StatusTone::Success,
-                                                                "系统" => StatusTone::Warning,
-                                                                _ => StatusTone::Neutral,
-                                                            },
-                                                        )
-                                                        .compact(true),
-                                                        md_view,
-                                                    ))
-                                                })
-                                                .container(widget(
-                                                    Stack::column(0.0)
-                                                        .gap_step(SpacingStep::Sm)
-                                                        .min_width(LengthSpec::Px(0.0)),
-                                                )),
-                                        )),
-                                    )
-                                },
-                            ),
-                        ))
+                    widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )
+                    .visible(move || {
+                        let focus = shell.activity_focus_id().get();
+                        focus.is_empty() || focus == subagent_id
+                    })
+                    .children((
+                        when(
+                            move || {
+                                let is_filtered = !shell.activity_focus_id().get().is_empty();
+                                let id = node.subagent_id().get_untracked();
+                                let rows = tools.subagents().subagents();
+                                !is_filtered
+                                    && rows.with(|rows| {
+                                        rows.first().is_some_and(|row| row.subagent_id != id)
+                                    })
+                            },
+                            divider,
+                        ),
+                        title,
+                        progress,
+                        row_foot(store, node),
+                        when(
+                            move || {
+                                let asked = tools.subagents().continuing_subagent_id().get();
+                                asked == asked_id && node.with(SubagentRow::can_continue)
+                            },
+                            move || continue_question(store, node.subagent_id().get_untracked()),
+                        ),
+                        worktree_diff_panel,
+                        when(
+                            move || tools.subagents().expanded_subagent_id().get() == expanded_id,
+                            move || details(store, node),
+                        ),
+                    ))
                 })
                 .container(widget(
                     Stack::column(0.0)
@@ -662,39 +527,283 @@ pub fn build_subagents_view(store: Store<WorkbenchStore>) -> impl IntoView {
 }
 
 pub(super) fn subagent_display_label(store: Store<WorkbenchStore>, subagent_id: &str) -> String {
-    let labels = store.tools().subagents().subagent_labels();
-    let label_of = |role: String| {
-        let label = labels.with(|labels| labels.get(&role.to_ascii_lowercase()).cloned());
-        label.unwrap_or(role)
-    };
-    if let Some(role) = store
-        .tools()
-        .subagents()
-        .subagent_roles()
-        .with(|roles| roles.get(subagent_id).cloned())
-        && !role.trim().is_empty()
-    {
-        return label_of(role);
-    }
-    let found = store.tools().subagents().subagents().with(|rows| {
-        rows.iter()
-            .position(|r| r.subagent_id == subagent_id)
-            .map(|i| {
-                extract_subagent_role_from_summary(&rows[i].summary)
-                    .map(label_of)
-                    .unwrap_or_else(|| format!("子代理 #{}", i + 1))
-            })
+    let rows = store.tools().subagents().subagents();
+    let name = rows.with(|rows| {
+        let mut rows = rows.iter();
+        let row = rows.find(|row| row.subagent_id == subagent_id);
+        row.map(|row| row.name.clone())
     });
-    found.unwrap_or_else(|| String::from("子代理任务"))
+    name.unwrap_or_else(|| String::from("子代理任务"))
 }
 
-fn localize_transcript_role(role: &str) -> &'static str {
-    match role.trim().to_ascii_lowercase().as_str() {
-        "user" | "用户" => "用户",
-        "assistant" | "model" | "助手" => "助手",
-        "tool" | "工具" => "工具",
-        "system" | "系统" => "系统",
-        "reasoning" | "thinking" | "思考" => "思考",
-        _ => "消息",
+fn status_label(row: &SubagentRow) -> String {
+    let label = match row.status.as_str() {
+        _ if row.end_cause == Some(SubagentEndCause::Interrupted) => "已中断",
+        "completed" => "已完成",
+        "failed" => "失败",
+        "running" => "运行中",
+        "queued" => "排队中",
+        "cancelled" => "已取消",
+        other => other,
+    };
+    label.to_owned()
+}
+
+fn status_tone(row: &SubagentRow) -> StatusTone {
+    match row.status.as_str() {
+        _ if row.end_cause == Some(SubagentEndCause::Interrupted) => StatusTone::Warning,
+        "completed" => StatusTone::Success,
+        "failed" => StatusTone::Danger,
+        "running" | "queued" => StatusTone::Info,
+        "cancelled" => StatusTone::Warning,
+        _ => StatusTone::Neutral,
     }
+}
+
+/// Why it did not finish, and what can be done with it.
+fn row_foot(
+    store: Store<WorkbenchStore>,
+    node: impl SubagentRowStoreFields<Value = SubagentRow>,
+) -> impl IntoView {
+    let subagents = store.tools().subagents();
+    let id = node.subagent_id().get_untracked();
+    let (label_id, toggle_id) = (id.clone(), id.clone());
+    let (asked_id, starting_id) = (id.clone(), id.clone());
+    let toggle_target = target_ids::subagent_toggle_target_id(&id);
+    let is_starting = move |id: String| {
+        let starting = subagents.starting_subagent_ids();
+        starting.with(|starting| starting.contains(&id))
+    };
+    let send = |message: CodingMsg, cx: &mut nana_ui::runtime::ViewContext<'_, Button>| {
+        cx.dispatch_program_all(DesktopMessage::from(message));
+    };
+    let reasons = widget(
+        Stack::column(0.0)
+            .width(LengthSpec::FitContent)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .flex_shrink(1.0)
+    .children(dynamic(
+        move || node.with(SubagentRow::reasons),
+        |reasons| {
+            let line = |reason| widget(wrapped(reason, TypeRole::Hint, SemanticColorRole::Text));
+            reasons.iter().copied().map(line).collect::<Vec<_>>()
+        },
+    ));
+    let buttons = widget(
+        Stack::row(0.0)
+            .gap_step(SpacingRole::Buttons)
+            .align(AlignSpec::Center),
+    )
+    .flex_shrink(0.0)
+    .children((
+        bind_target(
+            subtle_small_button("查看详情")
+                .label(
+                    move || match subagents.expanded_subagent_id().get() == label_id {
+                        true => String::from("收起详情"),
+                        false => String::from("查看详情"),
+                    },
+                )
+                .on_cx(move |_, _: &Activate, cx| {
+                    send(CodingMsg::ToggleSubagentTranscript(toggle_id.clone()), cx);
+                }),
+            toggle_target,
+        ),
+        when(
+            move || node.with(|row| row.is_open() && !row.overview.is_of_other),
+            move || {
+                let id = node.subagent_id().get_untracked();
+                let target = target_ids::subagent_abort_target_id(&id);
+                let abort = danger_small_button("中止").on_cx(move |_, _: &Activate, cx| {
+                    send(CodingMsg::AbortSubagent(id.clone()), cx);
+                });
+                bind_target(abort, target)
+            },
+        ),
+        when(
+            move || is_starting(starting_id.clone()),
+            || subtle_small_button("正在继续…").disabled(true),
+        ),
+        when(
+            move || {
+                node.with(SubagentRow::can_continue)
+                    && subagents.continuing_subagent_id().get() != asked_id
+                    && !is_starting(asked_id.clone())
+            },
+            move || {
+                let id = node.subagent_id().get_untracked();
+                let target = target_ids::subagent_continue_target_id(&id);
+                let ask = subtle_small_button("继续").on_cx(move |_, _: &Activate, cx| {
+                    send(CodingMsg::AskToContinueSubagent(id.clone()), cx);
+                });
+                bind_target(ask, target)
+            },
+        ),
+    ));
+    widget(
+        Stack::row(0.0)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::End)
+            .justify(JustifySpec::SpaceBetween)
+            .wrap(true)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((reasons, buttons))
+}
+
+fn continue_question(store: Store<WorkbenchStore>, subagent_id: String) -> impl IntoView {
+    let mode = store.conversation().composer().permission_mode();
+    widget(surface_item_card(SpacingStep::Md)).children((
+        text(move || {
+            let asks = match mode.get() == "bypass" {
+                true => "",
+                false => "需要批准的操作仍会询问。",
+            };
+            format!("会接着已有的过程继续，已完成的步骤不会从头做。{asks}")
+        }),
+        widget(
+            Stack::bar(0.0)
+                .gap_step(SpacingRole::Buttons)
+                .align(AlignSpec::Center),
+        )
+        .children((
+            widget(Stack::spacer()),
+            bind_target(
+                ghost_small_button("取消").on_cx(|_, _: &Activate, cx| {
+                    let none = CodingMsg::AskToContinueSubagent(String::new());
+                    cx.dispatch_program_all(DesktopMessage::from(none));
+                }),
+                target_ids::SUBAGENT_CONTINUE_CANCEL,
+            ),
+            bind_target(
+                primary_small_button("继续").on_cx(move |_, _: &Activate, cx| {
+                    let id = subagent_id.clone();
+                    cx.dispatch_program_all(DesktopMessage::from(CodingMsg::ContinueSubagent(id)));
+                }),
+                target_ids::SUBAGENT_CONTINUE_CONFIRM,
+            ),
+        )),
+    ))
+}
+
+/// What the subagent said and did.
+fn details(
+    store: Store<WorkbenchStore>,
+    node: impl SubagentRowStoreFields<Value = SubagentRow>,
+) -> impl IntoView {
+    let subagents = store.tools().subagents();
+    let muted = |message| text(message).foreground(Some(SemanticColorRole::Muted));
+    let is_interrupted = move || node.end_cause().get() == Some(SubagentEndCause::Interrupted);
+    let scroll = ScrollView::new(ScrollAxes::Vertical)
+        .label("子代理的过程")
+        .with_layout(|layout| {
+            layout.width = Some(LengthSpec::Fill);
+            layout.min_width = Some(LengthSpec::Px(0.0));
+            layout.theme.max_height =
+                Some(ThemeExpr::from(ThemeToken::Control(ControlSize::Large)).scaled(6.0));
+        });
+    let error = move || node.with(|row| row.error_detail().unwrap_or_default().to_owned());
+    widget(surface_item_card(SpacingStep::Sm)).children((
+        when(
+            move || subagents.subagent_transcript_failed().get(),
+            move || {
+                widget(
+                    Stack::row(0.0)
+                        .gap_step(SpacingStep::Sm)
+                        .align(AlignSpec::Center)
+                        .justify(JustifySpec::SpaceBetween)
+                        .wrap(true)
+                        .width(LengthSpec::Fill),
+                )
+                .children((
+                    text("过程没有读取成功"),
+                    bind_target(
+                        subtle_small_button("再试一次").on_cx(|_, _: &Activate, cx| {
+                            let reload = CodingMsg::ReloadSubagentTranscript;
+                            cx.dispatch_program_all(DesktopMessage::from(reload));
+                        }),
+                        target_ids::SUBAGENT_DETAILS_RETRY,
+                    ),
+                ))
+            },
+        ),
+        when(
+            move || {
+                !subagents.subagent_transcript_failed().get()
+                    && subagents.active_subagent_transcript().is_empty()
+            },
+            move || muted("还没有过程"),
+        ),
+        when(
+            move || is_interrupted() && !subagents.active_subagent_transcript().is_empty(),
+            move || muted("应用退出前的过程"),
+        ),
+        widget(scroll)
+            .visible(move || !subagents.active_subagent_transcript().is_empty())
+            .children(
+                subagents
+                    .active_subagent_transcript()
+                    .keyed(|row| row.id.clone())
+                    .each(transcript_row)
+                    .container(widget(
+                        Stack::column(0.0)
+                            .gap_step(SpacingStep::Sm)
+                            .min_width(LengthSpec::Px(0.0)),
+                    )),
+            ),
+        widget(wrapped("", TypeRole::Hint, SemanticColorRole::Danger))
+            .value(error)
+            .visible(move || !error().is_empty()),
+    ))
+}
+
+fn transcript_row(
+    row: impl SubagentTranscriptRowStoreFields<Value = SubagentTranscriptRow>,
+) -> AnyView {
+    if row.step().get_untracked().is_none() {
+        let initial = row.text().get_untracked();
+        let mut last_source = initial.clone();
+        let mut style = NodeStyle::default();
+        let layout = style.layout_mut();
+        layout.width = Some(LengthSpec::Fill);
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        return widget(NativeMarkdown::parse(&initial).style(style))
+            .bind(move |markdown| {
+                let next = row.text().get();
+                if next != last_source {
+                    *markdown = NativeMarkdown::parse(&next).style(markdown.style.clone());
+                    last_source = next;
+                }
+            })
+            .into_any();
+    }
+    let outcome = dynamic(
+        move || row.step().get(),
+        |step| match step {
+            Some(SubagentStepState::Done) => icon(tabler::CHECK)
+                .foreground(Some(SemanticColorRole::Muted))
+                .into_any(),
+            Some(SubagentStepState::Failed) => step_note("失败", SemanticColorRole::Danger),
+            Some(SubagentStepState::Unknown) => step_note("结果不明", SemanticColorRole::Warning),
+            Some(SubagentStepState::Running) => step_note("进行中", SemanticColorRole::Accent),
+            None => ().into_any(),
+        },
+    );
+    widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::Center)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        truncating_text(move || row.text().get()).flex_grow(1.0),
+        outcome,
+    ))
+    .into_any()
+}
+
+fn step_note(label: &'static str, color: SemanticColorRole) -> AnyView {
+    nowrap_text(label).foreground(Some(color)).into_any()
 }

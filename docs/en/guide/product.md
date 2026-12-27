@@ -8,7 +8,7 @@ LiliaCode does not wrap official agent CLIs into a chat window. It organizes pro
 - A **task** is something to get done, with a status the user controls. It can have no conversation or several.
 - A **milestone** groups tasks under one goal and date.
 
-Tasks and conversations are separate records. Task dependencies, milestones, and parts of the review flow are in progress. See [feature status](features.md) for what works today and the [v1.0 product plan](../../design/v1-product-plan.md) (Chinese) for scope and order.
+Tasks and conversations are separate records. Parts of the review flow are in progress. See [feature status](features.md) for what works today and the [v1.0 product plan](../../design/v1-product-plan.md) (Chinese) for scope and order.
 
 ## The Lilia Family
 

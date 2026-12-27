@@ -1,4 +1,5 @@
-pub mod introspect;
+pub mod interface;
+mod introspect;
 pub mod manifest;
 pub mod process_runtime;
 pub mod reload;
@@ -10,17 +11,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lilia_plugin_workspace::WorkspaceError;
+use lilia_storage::PluginRecord;
 use mutsuki_agent_services::ToolRegistry;
 use mutsuki_runtime_host::{PluginScopeManager, ScopeId};
 use thiserror::Error;
 
+pub use interface::{
+    ActiveInterface, PluginInterface, active_interfaces, choose_plugin_interface, plugin_interfaces,
+};
 pub use introspect::{
     RuntimeIntrospection, RuntimeScopeSummary, inspect_runtime, list_user_plugins,
 };
 pub use manifest::{
     DEFAULT_PLUGIN_RPC_TIMEOUT_MS, MANIFEST_FILE_NAME, MAX_PLUGIN_ID_LEN, MIN_PLUGIN_ID_LEN,
-    UserPluginEntrypoint, UserPluginKind, UserPluginManifest, UserPluginSummary,
-    UserPluginToolSpec, validate_plugin_id,
+    PluginContents, PluginTool, UserPluginEntrypoint, UserPluginKind, UserPluginManifest,
+    UserPluginSummary, UserPluginToolSpec, is_named_after, read_plugin_manifest,
+    validate_plugin_id,
 };
 pub use process_runtime::{
     CreatorPluginRunner, CreatorPluginRuntime, LoadedPluginSnapshot, ProcessConformanceReport,
@@ -31,8 +37,9 @@ pub use process_runtime::{
 };
 pub use reload::{
     PluginDeleteReceipt, PluginReloadReceipt, PluginUnloadReceipt, ReloadOptions,
-    delete_user_plugin, reload_user_plugin, reload_user_plugin_live,
-    sync_tool_registry_allowlist, sync_tool_registry_allowlist_with_extra, unload_user_plugin,
+    allow_user_plugin, create_user_plugin, delete_user_plugin, disable_user_plugin,
+    enable_user_plugin, reload_user_plugin_live, sync_tool_registry_allowlist,
+    sync_tool_registry_allowlist_with_extra, unload_user_plugin,
 };
 pub use scaffold::{ScaffoldPluginRequest, ScaffoldPluginResult, scaffold_user_plugin};
 pub use tools::{
@@ -64,11 +71,32 @@ pub enum CreatorError {
     ValidationFailed {
         plugin_id: String,
         errors: Vec<String>,
+        /// The errors in words for the user.
+        shown: Vec<String>,
     },
-    #[error("invalid input: {0}")]
-    InvalidInput(String),
+    #[error("invalid input: {told}")]
+    InvalidInput {
+        told: String,
+        /// The same in words for the user.
+        shown: &'static str,
+    },
     #[error("mutsuki runtime scope error: {0}")]
     Runtime(String),
+    #[error("{0}")]
+    NotStarted(String),
+    #[error("{0}")]
+    TimedOut(String),
+    #[error("{0}")]
+    Exited(String),
+    #[error("the user stopped plugin `{plugin_id}`, so only the user can start it again")]
+    Disabled { plugin_id: String },
+    #[error(
+        "the user has not allowed plugin `{plugin_id}` to run `{command}`, which only the user can do, in the settings"
+    )]
+    NotAllowed { plugin_id: String, command: String },
+    /// The request never reached the plugin, so it can be made again.
+    #[error("user plugin is not running: {0}")]
+    NotSent(String),
     #[error("creator I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
@@ -86,11 +114,50 @@ impl CreatorError {
             Self::PathEscape { .. } => "creator.path_escape",
             Self::AlreadyExists { .. } => "creator.already_exists",
             Self::ValidationFailed { .. } => "creator.validation_failed",
-            Self::InvalidInput(_) => "agent.invalid_input",
-            Self::Runtime(_) => "creator.runtime",
+            Self::InvalidInput { .. } => "agent.invalid_input",
+            Self::Runtime(_)
+            | Self::NotStarted(_)
+            | Self::TimedOut(_)
+            | Self::Exited(_)
+            | Self::NotSent(_) => "creator.runtime",
+            Self::Disabled { .. } => "creator.disabled",
+            Self::NotAllowed { .. } => "creator.not_allowed",
             Self::Io(_) => "creator.io",
             Self::Serialization(_) => "creator.serialization",
             Self::Workspace(err) => err.code(),
+        }
+    }
+
+    pub(crate) fn invalid_input(told: impl Into<String>, shown: &'static str) -> Self {
+        Self::InvalidInput {
+            told: told.into(),
+            shown,
+        }
+    }
+
+    /// The error in words for the user, while its other text is for the agent.
+    pub fn shown(&self) -> String {
+        match self {
+            Self::InvalidPluginId { .. } => format!(
+                "编号只能用小写英文字母、数字、“-”和“_”，长度为 {MIN_PLUGIN_ID_LEN} 到 {MAX_PLUGIN_ID_LEN}"
+            ),
+            Self::InvalidRoot { .. } => "无法打开扩展目录".to_owned(),
+            Self::PathEscape { .. } => "扩展的目录指向别处".to_owned(),
+            Self::AlreadyExists { plugin_id, .. } => format!("扩展 `{plugin_id}` 已经存在"),
+            Self::ValidationFailed { shown, .. } => shown.join("；"),
+            Self::InvalidInput { shown, .. } => (*shown).to_owned(),
+            Self::Runtime(_) => "扩展没有正常运行，请再试一次".to_owned(),
+            Self::NotStarted(_) => "无法启动扩展的程序，请检查启动命令".to_owned(),
+            Self::TimedOut(_) => "扩展的程序没有按时回应".to_owned(),
+            Self::Exited(_) => "扩展的程序意外退出".to_owned(),
+            Self::NotSent(_) => "扩展的程序没有在运行".to_owned(),
+            Self::Disabled { plugin_id } => format!("扩展 `{plugin_id}` 已停用，请先启用"),
+            Self::NotAllowed { plugin_id, .. } => {
+                format!("扩展 `{plugin_id}` 需要你允许后才能运行")
+            }
+            Self::Io(_) => "无法读写扩展的文件".to_owned(),
+            Self::Serialization(_) => "扩展的内容格式不正确".to_owned(),
+            Self::Workspace(_) => "无法读取扩展的文件".to_owned(),
         }
     }
 }
@@ -108,6 +175,7 @@ pub struct CreatorPluginConfig {
     pub root_scope: ScopeId,
     pub tools: ToolRegistry,
     pub mounted_context_providers: Vec<String>,
+    pub record: PluginRecord,
     pub runtime: Arc<CreatorPluginRuntime>,
     pub on_live_reload: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -121,6 +189,7 @@ impl CreatorPluginConfig {
         root_scope: ScopeId,
         tools: ToolRegistry,
         mounted_context_providers: Vec<String>,
+        record: PluginRecord,
     ) -> Self {
         Self {
             plugins_root: plugins_root.into(),
@@ -130,6 +199,7 @@ impl CreatorPluginConfig {
             root_scope,
             tools,
             mounted_context_providers,
+            record,
             runtime: Arc::new(CreatorPluginRuntime::new()),
             on_live_reload: None,
         }
@@ -163,6 +233,7 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
+    use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
     use mutsuki_agent_contracts::{
         AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentPermissionMode, AgentToolApproval,
         AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER, ContextItemRef, ContextProviderRequest,
@@ -178,6 +249,36 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    /// Reloads the plugin after the user allowed it as it is now.
+    fn allow_and_reload(
+        config: &CreatorPluginConfig,
+        plugin_id: &str,
+        options: &ReloadOptions,
+    ) -> Result<PluginReloadReceipt, CreatorError> {
+        let manifest = read_plugin_manifest(&config.plugins_root, plugin_id)?;
+        config.record.allow(&manifest.start())?;
+        reload_user_plugin_live(config, plugin_id, options)
+    }
+
+    /// Validates the plugin after the user allowed it as it is now.
+    fn allow_and_validate(
+        record: &PluginRecord,
+        plugins_root: &std::path::Path,
+        plugin_id: &str,
+        options: &ValidationOptions,
+    ) -> Result<PluginValidationReport, CreatorError> {
+        let manifest = read_plugin_manifest(plugins_root, plugin_id)?;
+        record.allow(&manifest.start())?;
+        validate_user_plugin_with_options(plugins_root, plugin_id, options, record)
+    }
+
+    fn record_beside(plugins_root: &std::path::Path) -> PluginRecord {
+        let home = plugins_root.parent().expect("a home directory");
+        let paths = LiliaDataPaths::from_home(home);
+        let writer = HomeWriter::acquire(&paths, WriterRole::Command).expect("own the home");
+        PluginRecord::new(&writer)
+    }
 
     fn test_runtime_config(plugins_root: &std::path::Path) -> CreatorPluginConfig {
         let scope_manager = PluginScopeManager::new();
@@ -196,6 +297,7 @@ mod tests {
             root_scope,
             tools,
             vec![CONTEXT_PROVIDER_ID.to_owned()],
+            record_beside(plugins_root),
         )
     }
 
@@ -267,7 +369,10 @@ mod tests {
                 turn_id: turn_id.to_owned(),
                 action_id: call_id.to_owned(),
                 tool: tool.to_owned(),
-                side_effect: ToolSideEffect::WorkspaceWrite,
+                side_effect: match tool {
+                    "creator.reload_plan" => ToolSideEffect::ExternalWrite,
+                    _ => ToolSideEffect::WorkspaceWrite,
+                },
                 summary: format!("Approve {tool}"),
                 version: 1,
             },
@@ -324,24 +429,14 @@ mod tests {
         assert!(report.valid, "unexpected errors: {:?}", report.errors);
 
         // First reload activates generation 1.
-        let receipt_1 = reload_user_plugin(
-            &cfg.scope_manager,
-            &cfg.root_scope,
-            &plugins_root,
-            "hello-plugin",
-        )
-        .expect("reload gen 1");
+        let receipt_1 = allow_and_reload(&cfg, "hello-plugin", &ReloadOptions::default())
+            .expect("reload gen 1");
         assert_eq!(receipt_1.generation, 1);
         assert!(!receipt_1.previous_scope_disposed);
 
         // Second reload activates generation 2 and disposes generation 1.
-        let receipt_2 = reload_user_plugin(
-            &cfg.scope_manager,
-            &cfg.root_scope,
-            &plugins_root,
-            "hello-plugin",
-        )
-        .expect("reload gen 2");
+        let receipt_2 = allow_and_reload(&cfg, "hello-plugin", &ReloadOptions::default())
+            .expect("reload gen 2");
         assert_eq!(receipt_2.generation, 2);
         assert!(receipt_2.previous_scope_disposed);
         assert_ne!(receipt_1.scope_id, receipt_2.scope_id);
@@ -374,14 +469,7 @@ mod tests {
         assert_eq!(gen2.plugin_generation, 2);
         assert_eq!(gen2.state, mutsuki_runtime_host::ScopeState::Active);
 
-        let inspected = inspect_runtime(
-            &cfg.active_mode,
-            &cfg.scope_manager,
-            &cfg.tools,
-            &cfg.mounted_context_providers,
-            &plugins_root,
-        )
-        .expect("inspect runtime");
+        let inspected = inspect_runtime(&cfg).expect("inspect runtime");
         assert_eq!(inspected.active_mode, "creator");
         assert_eq!(inspected.user_plugins.len(), 1);
         assert!(inspected.user_plugins[0].valid);
@@ -414,19 +502,45 @@ mod tests {
         fs::write(bad_dir.join("index.ts"), "export const nope = 1;\n").expect("write ts");
 
         let before_count = cfg.scope_manager.snapshots().len();
-        let err = reload_user_plugin(
-            &cfg.scope_manager,
-            &cfg.root_scope,
-            &plugins_root,
-            "bad-plugin",
-        )
-        .expect_err("invalid plugin must fail reload");
+        let err = allow_and_reload(&cfg, "bad-plugin", &ReloadOptions::default())
+            .expect_err("invalid plugin must fail reload");
         assert_eq!(err.code(), "creator.validation_failed");
         assert_eq!(
             cfg.scope_manager.snapshots().len(),
             before_count,
             "no scope may leak on validation failure"
         );
+    }
+
+    #[test]
+    fn a_plugin_does_not_pass_for_liliacode() {
+        let dir = tempdir().expect("tempdir");
+        let plugins_root = dir.path().join("plugins");
+        let is_valid = |id: &str, name: &str| {
+            let req = ScaffoldPluginRequest::new(id, "Plain", "Name test");
+            let _ = scaffold_user_plugin(&plugins_root, &req);
+            let path = plugins_root.join(id).join("manifest.json");
+            let mut manifest: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            manifest["name"] = json!(name);
+            fs::write(&path, manifest.to_string()).unwrap();
+            validate_user_plugin(&plugins_root, id).unwrap().valid
+        };
+        for name in ["Tracker", "缺陷跟踪", "给 Lilia 用的工具"] {
+            assert!(is_valid("plain", name), "{name}");
+        }
+        for name in [
+            "LiliaCode",
+            "Lilia Code 官方",
+            "lilia-code",
+            "Li1iaC0de",
+            "ＬｉｌｉａＣｏｄｅ",
+            "𝐋𝐢𝐥𝐢𝐚𝐂𝐨𝐝𝐞",
+            "Lílìa Сode",
+        ] {
+            assert!(!is_valid("plain", name), "{name}");
+        }
+        assert!(!is_valid("lilia-code", "Tracker"));
     }
 
     #[test]
@@ -486,10 +600,11 @@ mod tests {
                     assert_eq!(descriptor.side_effect, ToolSideEffect::WorkspaceRead);
                     assert!(!descriptor.requires_approval);
                 }
-                "creator.scaffold_plugin"
-                | "creator.reload_plan"
-                | "creator.unload_plugin"
-                | "creator.delete_plugin" => {
+                "creator.reload_plan" => {
+                    assert_eq!(descriptor.side_effect, ToolSideEffect::ExternalWrite);
+                    assert!(descriptor.requires_approval);
+                }
+                "creator.scaffold_plugin" | "creator.unload_plugin" | "creator.delete_plugin" => {
                     assert_eq!(descriptor.side_effect, ToolSideEffect::WorkspaceWrite);
                     assert!(descriptor.requires_approval);
                 }
@@ -614,7 +729,7 @@ mod tests {
         .expect_err("unapproved reload must fail");
         assert!(err.to_string().contains("agent.approval_required"));
 
-        // Approved reload_plan activates generation 1.
+        // Approved reload_plan activates generation 1 of a plugin that the user allowed.
         let approved_reload = AgentToolExecuteRequest {
             call_id: Some("call-4".into()),
             name: "creator.reload_plan".into(),
@@ -630,15 +745,16 @@ mod tests {
             context: None,
             permission_mode: AgentPermissionMode::Ask,
         };
-        let reload_res = run_single_task(
-            &mut tool_runner,
-            Task::new(
-                "task-reload",
-                CREATOR_TOOL_PROTOCOL,
-                serde_json::to_value(approved_reload).expect("json"),
-            ),
-        )
-        .expect("approved reload succeeds");
+        let mut reload = || {
+            let request = serde_json::to_value(&approved_reload).expect("json");
+            let task = Task::new("task-reload", CREATOR_TOOL_PROTOCOL, request);
+            run_single_task(&mut tool_runner, task)
+        };
+        let refused = reload().expect_err("approving the reload does not allow the plugin");
+        assert!(refused.to_string().contains("creator.not_allowed"));
+        let manifest = read_plugin_manifest(&plugins_root, "runner-plugin").unwrap();
+        cfg.record.allow(&manifest.start()).unwrap();
+        let reload_res = reload().expect("approved reload succeeds");
         let receipt: PluginReloadReceipt =
             serde_json::from_value(reload_res.output.expect("output")).expect("decode receipt");
         assert_eq!(receipt.generation, 1);
@@ -709,7 +825,8 @@ mod tests {
             scaffold_user_plugin(&plugins_root, &scaffold_req).expect("scaffold process");
         assert_eq!(scaffolded.manifest.kind, UserPluginKind::Process);
 
-        let val_report = validate_user_plugin_with_options(
+        let val_report = allow_and_validate(
+            &cfg.record,
             &plugins_root,
             "live-echo",
             &ValidationOptions {
@@ -736,8 +853,7 @@ mod tests {
         write_process_manifest(&plugin_dir, "calc-proc", "1.0.0", bin_name, "calc.add");
 
         // Hot-load gen 1
-        let r1 = reload_user_plugin_live(&cfg, "calc-proc", &ReloadOptions::default())
-            .expect("reload v1");
+        let r1 = allow_and_reload(&cfg, "calc-proc", &ReloadOptions::default()).expect("reload v1");
         assert_eq!(r1.generation, 1);
         assert!(r1.live_process_attached);
         assert_eq!(r1.registered_tools, vec!["calc.add"]);
@@ -789,8 +905,7 @@ mod tests {
         compile_user_plugin_binary(&plugin_dir.join(bin_v2), "calc-proc", "2.0.0", 100);
         write_process_manifest(&plugin_dir, "calc-proc", "2.0.0", bin_v2, "calc.add");
 
-        let r2 = reload_user_plugin_live(&cfg, "calc-proc", &ReloadOptions::default())
-            .expect("reload v2");
+        let r2 = allow_and_reload(&cfg, "calc-proc", &ReloadOptions::default()).expect("reload v2");
         assert_eq!(r2.generation, 2);
         assert!(r2.previous_scope_disposed);
         assert_ne!(r1.scope_id, r2.scope_id);
@@ -833,7 +948,7 @@ mod tests {
         write_process_manifest(&plugin_dir, "calc-proc", "3.0.0", bin_v3_bad, "calc.add");
 
         let scopes_before_v3 = cfg.scope_manager.snapshots().len();
-        let err_v3 = reload_user_plugin_live(&cfg, "calc-proc", &ReloadOptions::default())
+        let err_v3 = allow_and_reload(&cfg, "calc-proc", &ReloadOptions::default())
             .expect_err("broken v3 reload must fail conformance");
         assert_eq!(err_v3.code(), "creator.validation_failed");
         assert_eq!(
@@ -900,7 +1015,7 @@ mod tests {
                 name: "calc.add".into(),
                 description: "Privileged external write tool".into(),
                 input_schema: json!({ "type": "object" }),
-                requires_approval: true,
+                requires_approval: Some(true),
             }],
         };
         fs::write(
@@ -910,7 +1025,7 @@ mod tests {
         .unwrap();
 
         let cfg = test_runtime_config(&plugins_root);
-        reload_user_plugin_live(&cfg, "priv-proc", &ReloadOptions::default())
+        allow_and_reload(&cfg, "priv-proc", &ReloadOptions::default())
             .expect("live reload of privileged plugin succeeds");
 
         let desc = cfg
@@ -1069,7 +1184,8 @@ mod tests {
         )
         .unwrap();
 
-        let ok_report = validate_user_plugin_with_options(
+        let ok_report = allow_and_validate(
+            &record_beside(&plugins_root),
             &plugins_root,
             "pure-std-crate",
             &ValidationOptions {
@@ -1088,7 +1204,8 @@ mod tests {
             "pub fn ping() -> u32 { \"not_a_number\" }\n",
         )
         .unwrap();
-        let bad_report = validate_user_plugin_with_options(
+        let bad_report = allow_and_validate(
+            &record_beside(&plugins_root),
             &plugins_root,
             "pure-std-crate",
             &ValidationOptions {
@@ -1123,7 +1240,12 @@ mod tests {
                 args: Vec::new(),
                 timeout_ms: 5_000,
             }),
-            tool_specs: Vec::new(),
+            tool_specs: vec![UserPluginToolSpec {
+                name: tool_name.to_owned(),
+                description: String::new(),
+                input_schema: json!({ "type": "object" }),
+                requires_approval: Some(false),
+            }],
         };
         fs::write(
             plugin_dir.join(MANIFEST_FILE_NAME),
@@ -1217,7 +1339,7 @@ fn main() {
             .with_tool_name("rust.live");
         scaffold_user_plugin(&plugins_root, &req).expect("scaffold rust_crate");
 
-        let receipt = reload_user_plugin_live(
+        let receipt = allow_and_reload(
             &cfg,
             "rust-live",
             &ReloadOptions {
@@ -1273,7 +1395,7 @@ fn main() {
         )
         .unwrap();
 
-        let r1 = reload_user_plugin_live(
+        let r1 = allow_and_reload(
             &cfg,
             "swap-proc",
             &ReloadOptions {
@@ -1344,7 +1466,7 @@ fn main() {
         )
         .unwrap();
 
-        let r2 = reload_user_plugin_live(
+        let r2 = allow_and_reload(
             &cfg,
             "swap-proc",
             &ReloadOptions {
@@ -1440,7 +1562,13 @@ fn main() {
         let plugins_root = dir.path().join("plugins");
         let req = ScaffoldPluginRequest::new("bad-tight", "Bad Tight", "Tightened pattern test")
             .with_tool_name("workspace.hijack");
+        assert!(scaffold_user_plugin(&plugins_root, &req).is_err());
+        let req = req.with_tool_name("own.hijack");
         scaffold_user_plugin(&plugins_root, &req).expect("scaffold");
+        let manifest = plugins_root.join("bad-tight").join(MANIFEST_FILE_NAME);
+        let reserved = fs::read_to_string(&manifest).unwrap();
+        let reserved = reserved.replace("own.hijack", "workspace.hijack");
+        fs::write(&manifest, reserved).unwrap();
         let lib_rs = plugins_root.join("bad-tight").join("src").join("lib.rs");
         let mut content = fs::read_to_string(&lib_rs).unwrap();
         content
@@ -1503,7 +1631,8 @@ fn main() {
         .unwrap();
         fs::write(lib_only_dir.join("src/lib.rs"), "pub fn ping() {}\n").unwrap();
 
-        let report = validate_user_plugin_with_options(
+        let report = allow_and_validate(
+            &cfg.record,
             &plugins_root,
             "lib-only",
             &ValidationOptions {
@@ -1515,12 +1644,15 @@ fn main() {
         .expect("validate report");
         assert!(!report.valid);
         assert!(
-            report.errors.iter().any(|e| e.contains("no runnable entrypoint")),
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("no runnable entrypoint")),
             "expected no runnable entrypoint error, got: {:?}",
             report.errors
         );
 
-        let err = reload_user_plugin_live(
+        let err = allow_and_reload(
             &cfg,
             "lib-only",
             &ReloadOptions {
@@ -1555,7 +1687,7 @@ fn main() {
             .unwrap(),
         )
         .unwrap();
-        reload_user_plugin_live(&cfg, "respawn-proc", &ReloadOptions::default())
+        allow_and_reload(&cfg, "respawn-proc", &ReloadOptions::default())
             .expect("live reload respawn-proc");
 
         // Simulate child crash by closing its stdin/killing child cleanly via client shutdown.

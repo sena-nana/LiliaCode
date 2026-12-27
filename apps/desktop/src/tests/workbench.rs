@@ -692,7 +692,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
         DesignPrinciple, MilestoneId, ProductArtifact, ProductEntity, ProductMilestone,
         ProductRevision, ProductWorkflow, ProjectAsset, ProjectAssetId, WorkflowId,
     };
-    use lilia_harness::{AgentRole, SubAgentRunStatus, SubagentNode};
+    use lilia_harness::AgentRole;
     use lilia_storage::ProductRepository as _;
 
     let home = tempfile::tempdir().expect("temp home");
@@ -790,19 +790,7 @@ fn desktop_syncs_subagents_terminal_records_and_domain_summary() {
 
     let _session = app.window_session(WindowId::PRIMARY).expect("session");
 
-    // Verify SubagentRow and TerminalRecordRow projection helpers cleanly.
-    let subagent_rows = crate::store::subagent_rows_from_nodes(&[SubagentNode {
-        subagent_id: String::from("sub-1"),
-        parent_event_id: Some(String::from("evt-root")),
-        child_session_id: None,
-        status: SubAgentRunStatus::Completed,
-        summary: String::from("Reviewed changes"),
-        event_count: 3,
-    }]);
-    assert_eq!(subagent_rows.len(), 1);
-    assert_eq!(subagent_rows[0].status, "completed");
-    assert_eq!(subagent_rows[0].event_count, 3);
-
+    // Verify TerminalRecordRow projection helpers cleanly.
     let term_msg = AgentMessage {
         role: AgentRole::Tool,
         content: serde_json::json!({
@@ -966,8 +954,14 @@ fn desktop_plugins_tab_scaffolds_validates_reloads_and_refreshes_runtime() {
             .contains("扩展 `demo-helper` 校验通过")
     );
 
-    app.reload_plugin(WindowId::PRIMARY, document.context_mut(), "demo-helper")
-        .expect("first reload");
+    let shown = {
+        let session = app.window_session(WindowId::PRIMARY).expect("session");
+        session.store.settings().user_plugins().get_untracked()
+    };
+    assert_eq!(shown[0].consent, lilia_harness::PluginConsent::Missing);
+    let seen = shown[0].start.clone().expect("the start command");
+    app.allow_plugin(WindowId::PRIMARY, document.context_mut(), seen)
+        .expect("allow the plugin");
     document.flush(viewport, &mut shaper).expect("layout flush");
     {
         let session = app.window_session(WindowId::PRIMARY).expect("session");
@@ -11062,7 +11056,6 @@ fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
                 rows: Vec::new(),
                 env_rows: Vec::new(),
                 provider_ready: true,
-                web_search_cfg: None,
             }),
             toast: None,
             reset_form: false,
@@ -11097,7 +11090,6 @@ fn p1_4_providers_synced_error_unblocks_and_queued_submit_runs_when_ready() {
                 rows: Vec::new(),
                 env_rows: Vec::new(),
                 provider_ready: false,
-                web_search_cfg: None,
             }),
             toast: Some(("error", String::from("模型服务初始化失败：boom"))),
             reset_form: false,
@@ -16227,8 +16219,8 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
     for message in [
-        SettingsMsg::SelectSettingsSection(SettingsSection::Memory),
-        SettingsMsg::OpenEditor(SettingsEditor::Memory),
+        SettingsMsg::SelectSettingsSection(SettingsSection::Advanced),
+        SettingsMsg::OpenEditor(SettingsEditor::Hook),
     ] {
         app.process_desktop_message(
             WindowId::PRIMARY,
@@ -16236,7 +16228,7 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
             None,
             message.into(),
         )
-        .expect("open memory editor");
+        .expect("open hook editor");
     }
     let store = app
         .window_session(WindowId::PRIMARY)
@@ -16244,7 +16236,7 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
         .store;
     assert_eq!(
         store.settings().active_editor().get_untracked(),
-        SettingsEditor::Memory
+        SettingsEditor::Hook
     );
 
     let mut press = |key: &str, primary: bool| {
@@ -16272,7 +16264,7 @@ fn open_settings_drawer_owns_the_keyboard_until_escape_closes_it() {
     assert!(!is_dock_pane_open_untracked(store, WorkbenchTab::Diff));
     assert_eq!(
         store.settings().active_editor().get_untracked(),
-        SettingsEditor::Memory
+        SettingsEditor::Hook
     );
 
     assert!(press("Escape", false));

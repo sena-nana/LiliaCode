@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use lilia_harness::{AutomationRunRecord, LiliaHarnessRuntime, LiliaProviderConfig};
+use lilia_contracts::{Actor, IdempotencyKey, MemoryContent, ProductCommandMeta, ProductMemory};
+use lilia_harness::{AutomationRunRecord, LiliaHarnessRuntime, LiliaProviderConfig, ReloadOptions};
+use lilia_product::{MemoryPlace, NewMemory, ProductCommand};
 use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
 use mutsuki_agent_adapter_api::{
     ModelAdapterFuture, ModelProtocolAdapter, ModelStreamFuture, ModelStreamSink,
@@ -210,4 +212,40 @@ pub fn forget_answering_models(home: &std::path::Path) {
         )
         .unwrap();
     }
+}
+
+/// Allows the plugin as the user would who sees it in the settings.
+pub fn allow_plugin(runtime: &LiliaHarnessRuntime, id: &str) {
+    let installed = runtime.list_user_plugins().unwrap();
+    let plugin = installed.into_iter().find(|it| it.plugin_id == id).unwrap();
+    runtime
+        .allow_user_plugin(&plugin.start.unwrap(), &ReloadOptions::default())
+        .unwrap();
+}
+
+/// A memory the user writes down.
+pub fn save_memory(
+    runtime: &LiliaHarnessRuntime,
+    place: MemoryPlace,
+    title: &str,
+    text: &str,
+) -> ProductMemory {
+    let key = uuid::Uuid::new_v4().to_string();
+    let mut meta =
+        ProductCommandMeta::create(key.clone(), IdempotencyKey::new(key).unwrap()).unwrap();
+    meta.actor = Some(Actor::User);
+    let new = NewMemory {
+        place,
+        content: MemoryContent {
+            title: title.into(),
+            text: text.into(),
+            tags: Vec::new(),
+        },
+        always: true,
+        source: None,
+        is_extracted: false,
+    };
+    let command = ProductCommand::CreateMemory(new);
+    let outcome = runtime.product_service().execute(&meta, &command).unwrap();
+    outcome.memory().unwrap().clone()
 }

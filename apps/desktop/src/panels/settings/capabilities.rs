@@ -21,17 +21,16 @@ use crate::panels::{single_line_segmented, surface_item_card, truncating_text};
 use crate::store::{
     HookRuleRowStoreFields, McpElicitationRowStoreFields, McpServerRowStoreFields, SettingsEditor,
     SettingsStoreStoreFields, ShellStoreStoreFields, SkillDetailRowStoreFields,
-    SkillParseWarningRowStoreFields, UserPluginRowStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, draft_hook_action_missing,
+    SkillParseWarningRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    draft_hook_action_missing,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
 use super::{
-    danger_small_button, drawer_form_section, ghost_small_button, is_http_url, is_valid_plugin_id,
-    list_section_column, primary_small_button, reactive_tag, scope_label_zh,
-    section_header_with_add, section_heading, settings_empty_action_card, settings_empty_card,
-    settings_footer_bar, settings_item_header, settings_row_actions_bar, settings_section_column,
-    subtle_small_button,
+    danger_small_button, drawer_form_section, ghost_small_button, is_http_url, list_section_column,
+    primary_small_button, reactive_tag, scope_label_zh, section_header_with_add, section_heading,
+    settings_empty_action_card, settings_footer_bar, settings_item_header,
+    settings_row_actions_bar, settings_section_column, subtle_small_button,
 };
 
 pub(crate) fn hook_event_label_zh(event: &str) -> &'static str {
@@ -2284,185 +2283,6 @@ pub(super) fn build_hook_editor_footer(store: Store<WorkbenchStore>) -> AnyView 
             }),
         ))
         .into_any()
-}
-
-pub(super) fn build_extensions_management_view(store: Store<WorkbenchStore>) -> impl IntoView {
-    let settings = store.settings();
-    let kind_pills = bind_target(
-        single_line_segmented("运行方式").children((
-            segmented_option("独立进程")
-                .selected(move || settings.draft_plugin_kind().get() != "rust_crate")
-                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                        SettingsMsg::SetDraftPluginKind("process"),
-                    ));
-                }),
-            segmented_option("原生模块")
-                .selected(move || settings.draft_plugin_kind().get() == "rust_crate")
-                .on_cx(|_, _: &SegmentedOptionChosen, cx| {
-                    cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                        SettingsMsg::SetDraftPluginKind("rust_crate"),
-                    ));
-                }),
-        )),
-        target_ids::PLUGINS_KIND,
-    );
-
-    let scaffold_card = settings_group(
-        Some(String::from("创建本地扩展")),
-        vec![
-            group_row_on_line(
-                settings_row("扩展标识")
-                    .hint("2~48 个字符，支持小写字母、数字、连字符和下划线")
-                    .stacked(true)
-                    .error(move || {
-                        let raw = settings.draft_plugin_id().get();
-                        let trimmed = raw.trim();
-                        (!trimmed.is_empty() && !is_valid_plugin_id(trimmed))
-                            .then(|| Arc::from("扩展标识需为 2~48 位小写字母、数字、- 或 _"))
-                    })
-                    .control(bind_target(
-                        text_input()
-                            .placeholder("如 my-custom-tool")
-                            .model(settings.draft_plugin_id())
-                            .bind(move |inp| {
-                                let raw = settings.draft_plugin_id().get();
-                                let trimmed = raw.trim();
-                                inp.invalid = !trimmed.is_empty() && !is_valid_plugin_id(trimmed);
-                            }),
-                        target_ids::PLUGINS_ID,
-                    )),
-            ),
-            group_row_on_line(
-                settings_row("扩展名称").stacked(true).control(bind_target(
-                    text_input()
-                        .placeholder("扩展显示名称")
-                        .model(settings.draft_plugin_name()),
-                    target_ids::PLUGINS_NAME,
-                )),
-            ),
-            group_row_on_line(
-                settings_row("扩展描述（可选）")
-                    .stacked(true)
-                    .control(bind_target(
-                        text_input()
-                            .placeholder("简要描述该扩展提供的能力")
-                            .model(settings.draft_plugin_description()),
-                        target_ids::PLUGINS_DESCRIPTION,
-                    )),
-            ),
-            group_row_on_line(settings_row("运行方式").control(kind_pills)),
-        ],
-    )
-    .footer(
-        widget(settings_footer_bar()).children(
-            bind_target(
-                primary_small_button("创建扩展模板"),
-                target_ids::PLUGINS_SCAFFOLD,
-            )
-            .disabled(move || {
-                !is_valid_plugin_id(&settings.draft_plugin_id().get())
-                    || settings.draft_plugin_name().get().trim().is_empty()
-            })
-            .on_cx(|_, _: &Activate, cx| {
-                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                    SettingsMsg::ScaffoldPlugin,
-                ));
-            }),
-        ),
-    );
-
-    let list_section = widget(list_section_column()).children((
-        section_heading("已安装的本地扩展"),
-        settings_empty_card(
-            move || settings.user_plugins().is_empty(),
-            "暂无本地扩展",
-            "可在上方创建扩展模板，或在主目录扩展目录下放置合规扩展包。",
-        ),
-        settings
-            .user_plugins()
-            .keyed(|plugin| plugin.plugin_id.clone())
-            .each(|plugin| {
-                let id_val = plugin.plugin_id().get_untracked();
-                let validate_id = id_val.clone();
-                let reload_id = id_val.clone();
-                let unload_id = id_val.clone();
-                let delete_id = id_val.clone();
-
-                let validate_target = format!("{}{}", target_ids::PLUGINS_VALIDATE_PREFIX, id_val);
-                let reload_target = format!("{}{}", target_ids::PLUGINS_RELOAD_PREFIX, id_val);
-                let unload_target = format!("{}{}", target_ids::PLUGINS_UNLOAD_PREFIX, id_val);
-                let delete_target = format!("{}{}", target_ids::PLUGINS_DELETE_PREFIX, id_val);
-
-                widget(surface_item_card(SpacingStep::Xs)).children((
-                    widget(settings_item_header()).children((
-                        truncating_text(plugin.name()).foreground(Some(SemanticColorRole::Text)),
-                        widget(Stack::spacer()),
-                        reactive_tag(move || format!("v{}", plugin.version().get())),
-                        status_badge(move || {
-                            if plugin.valid().get() {
-                                Arc::from("已就绪")
-                            } else {
-                                Arc::from("校验未通过")
-                            }
-                        })
-                        .tone(move || {
-                            if plugin.valid().get() {
-                                StatusTone::Success
-                            } else {
-                                StatusTone::Danger
-                            }
-                        })
-                        .compact(true),
-                    )),
-                    text(move || nana_ui::path::display_path(plugin.path().get(), false))
-                        .foreground(Some(SemanticColorRole::Muted)),
-                    when(
-                        move || !plugin.errors_summary().get().trim().is_empty(),
-                        move || {
-                            callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, move || {
-                                plugin.errors_summary().get()
-                            })
-                            .quiet()
-                        },
-                    ),
-                    widget(settings_row_actions_bar()).children((
-                        bind_target_dynamic(subtle_small_button("校验"), validate_target).on_cx(
-                            move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    SettingsMsg::ValidatePlugin(validate_id.clone()),
-                                ));
-                            },
-                        ),
-                        bind_target_dynamic(subtle_small_button("热重载"), reload_target).on_cx(
-                            move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    SettingsMsg::ReloadPlugin(reload_id.clone()),
-                                ));
-                            },
-                        ),
-                        bind_target_dynamic(subtle_small_button("仅停用"), unload_target).on_cx(
-                            move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    SettingsMsg::UnloadPlugin(unload_id.clone()),
-                                ));
-                            },
-                        ),
-                        bind_target_dynamic(danger_small_button("删除"), delete_target).on_cx(
-                            move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                                    ShellMsg::RequestConfirm(
-                                        PendingConfirmAction::DeleteUserPlugin(delete_id.clone()),
-                                    ),
-                                ));
-                            },
-                        ),
-                    )),
-                ))
-            }),
-    ));
-
-    widget(settings_section_column()).children((scaffold_card, list_section))
 }
 
 fn command_fields(store: Store<WorkbenchStore>) -> impl IntoView {

@@ -25,7 +25,7 @@ impl LiliaDesktopApp {
             let remote_bridge = std::sync::Arc::clone(&self.remote_bridge);
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                let res = (|| -> Result<(RemoteControlStatus, bool), String> {
+                let res = (|| -> Result<bool, String> {
                     let current = guard.remote_status().map_err(|e| e.to_string())?;
                     let next_enabled = !current.host_enabled;
                     let mut bridge_guard = remote_bridge.lock().unwrap_or_else(|e| e.into_inner());
@@ -33,21 +33,17 @@ impl LiliaDesktopApp {
                         *bridge_guard =
                             Some(guard.start_lan_remote_bridge().map_err(|e| e.to_string())?);
                     }
-                    let status = guard
+                    guard
                         .remote_set_host_enabled(next_enabled)
                         .map_err(|e| e.to_string())?;
                     if !next_enabled {
                         bridge_guard.take();
                     }
-                    Ok((status, next_enabled))
+                    Ok(next_enabled)
                 })();
-                let fallback_status = guard.remote_status().ok();
                 drop(guard);
                 let msg = match res {
-                    Ok((status, next_enabled)) => SettingsMsg::RemoteSynced {
-                        status: Some(status),
-                        keep_awake_changed: None,
-                        host_enabled_changed: Some(next_enabled),
+                    Ok(next_enabled) => SettingsMsg::RemoteSynced {
                         toast: Some((
                             "info",
                             if next_enabled {
@@ -59,9 +55,6 @@ impl LiliaDesktopApp {
                         error: None,
                     },
                     Err(err) => SettingsMsg::RemoteSynced {
-                        status: fallback_status,
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
                         toast: None,
                         error: Some(err),
                     },
@@ -111,24 +104,20 @@ impl LiliaDesktopApp {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                let res = (|| -> Result<(RemoteControlStatus, bool), String> {
+                let res = (|| -> Result<bool, String> {
                     let current = guard
                         .remote_status()
                         .map_err(|e| e.to_string())?
                         .keep_awake_enabled;
                     let next = !current;
-                    let status = guard
+                    guard
                         .remote_set_keep_awake_enabled(next)
                         .map_err(|e| e.to_string())?;
-                    Ok((status, next))
+                    Ok(next)
                 })();
-                let fallback = guard.remote_status().ok();
                 drop(guard);
                 let msg = match res {
-                    Ok((status, next)) => SettingsMsg::RemoteSynced {
-                        status: Some(status),
-                        keep_awake_changed: Some(next),
-                        host_enabled_changed: None,
+                    Ok(next) => SettingsMsg::RemoteSynced {
                         toast: Some((
                             "info",
                             String::from(if next {
@@ -140,9 +129,6 @@ impl LiliaDesktopApp {
                         error: None,
                     },
                     Err(err) => SettingsMsg::RemoteSynced {
-                        status: fallback,
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
                         toast: None,
                         error: Some(err),
                     },
@@ -184,7 +170,7 @@ impl LiliaDesktopApp {
             let remote_bridge = std::sync::Arc::clone(&self.remote_bridge);
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                let res = (|| -> Result<RemoteControlStatus, String> {
+                let res = (|| -> Result<(), String> {
                     let current = guard.remote_status().map_err(|e| e.to_string())?;
                     let mut bridge_guard = remote_bridge.lock().unwrap_or_else(|e| e.into_inner());
                     if current.host_enabled && bridge_guard.is_none() {
@@ -198,22 +184,15 @@ impl LiliaDesktopApp {
                     guard
                         .remote_start_pairing(&bridge_url)
                         .map_err(|e| e.to_string())?;
-                    guard.remote_status().map_err(|e| e.to_string())
+                    Ok(())
                 })();
-                let fallback = guard.remote_status().ok();
                 drop(guard);
                 let msg = match res {
-                    Ok(status) => SettingsMsg::RemoteSynced {
-                        status: Some(status),
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
+                    Ok(_) => SettingsMsg::RemoteSynced {
                         toast: Some(("info", String::from("已开启远程配对"))),
                         error: None,
                     },
                     Err(err) => SettingsMsg::RemoteSynced {
-                        status: fallback,
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
                         toast: None,
                         error: Some(err),
                     },
@@ -254,20 +233,13 @@ impl LiliaDesktopApp {
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
                 let res = guard.remote_cancel_pairing().map_err(|e| e.to_string());
-                let fallback = guard.remote_status().ok();
                 drop(guard);
                 let msg = match res {
-                    Ok(status) => SettingsMsg::RemoteSynced {
-                        status: Some(status),
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
+                    Ok(_) => SettingsMsg::RemoteSynced {
                         toast: Some(("info", String::from("已取消远程配对"))),
                         error: None,
                     },
                     Err(err) => SettingsMsg::RemoteSynced {
-                        status: fallback,
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
                         toast: None,
                         error: Some(err),
                     },
@@ -322,20 +294,13 @@ impl LiliaDesktopApp {
                 let res = guard
                     .remote_revoke_device(&device_owned)
                     .map_err(|e| e.to_string());
-                let fallback = guard.remote_status().ok();
                 drop(guard);
                 let msg = match res {
-                    Ok(status) => SettingsMsg::RemoteSynced {
-                        status: Some(status),
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
+                    Ok(_) => SettingsMsg::RemoteSynced {
                         toast: Some(("info", format!("已撤销设备 `{device_owned}`"))),
                         error: None,
                     },
                     Err(err) => SettingsMsg::RemoteSynced {
-                        status: fallback,
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
                         toast: None,
                         error: Some(err),
                     },
@@ -371,8 +336,7 @@ impl LiliaDesktopApp {
                 let actual = guard.remote_require_hmac();
                 drop(guard);
                 let msg = match res {
-                    Ok(()) => SettingsMsg::RemoteRequireHmacSynced {
-                        require_hmac: Some(actual),
+                    Ok(()) => SettingsMsg::RemoteSynced {
                         toast: Some((
                             "info",
                             String::from(if actual {
@@ -383,8 +347,7 @@ impl LiliaDesktopApp {
                         )),
                         error: None,
                     },
-                    Err(err) => SettingsMsg::RemoteRequireHmacSynced {
-                        require_hmac: Some(actual),
+                    Err(err) => SettingsMsg::RemoteSynced {
                         toast: None,
                         error: Some(err),
                     },
@@ -508,6 +471,7 @@ impl LiliaDesktopApp {
                 "主机名称不能为空",
             ))));
         }
+        store.settings().draft_remote_pc_name().set(name.clone());
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
@@ -515,20 +479,13 @@ impl LiliaDesktopApp {
                 let res = guard
                     .remote_set_pc_name(&name)
                     .map_err(|err| err.to_string());
-                let fallback = guard.remote_status().ok();
                 drop(guard);
                 let msg = match res {
-                    Ok(status) => SettingsMsg::RemoteSynced {
-                        status: Some(status),
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
+                    Ok(_) => SettingsMsg::RemoteSynced {
                         toast: Some(("success", format!("已更新远程主机名称为 `{name}`"))),
                         error: None,
                     },
                     Err(err) => SettingsMsg::RemoteSynced {
-                        status: fallback,
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
                         toast: None,
                         error: Some(err),
                     },
@@ -564,6 +521,7 @@ impl LiliaDesktopApp {
                     "远程端口必须为 1 到 65535 之间的整数",
                 )))
             })?;
+        store.settings().draft_remote_port().set(port.to_string());
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
             std::thread::spawn(move || {
@@ -571,20 +529,13 @@ impl LiliaDesktopApp {
                 let res = guard
                     .remote_set_configured_port(port)
                     .map_err(|err| err.to_string());
-                let fallback = guard.remote_status().ok();
                 drop(guard);
                 let msg = match res {
-                    Ok(status) => SettingsMsg::RemoteSynced {
-                        status: Some(status),
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
+                    Ok(_) => SettingsMsg::RemoteSynced {
                         toast: Some(("success", format!("已设置固定远控端口为 {port}"))),
                         error: None,
                     },
                     Err(err) => SettingsMsg::RemoteSynced {
-                        status: fallback,
-                        keep_awake_changed: None,
-                        host_enabled_changed: None,
                         toast: None,
                         error: Some(err),
                     },
@@ -961,7 +912,7 @@ fn show_configured_port(store: Store<WorkbenchStore>, port: u16) {
     if before == port {
         return;
     }
-    if settings.draft_remote_port().get_untracked().trim() == before.to_string() {
+    if settings.draft_remote_port().get_untracked() == before.to_string() {
         settings.draft_remote_port().set(port.to_string());
     }
     settings.remote_configured_port().set(port);

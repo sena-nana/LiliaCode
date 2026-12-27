@@ -67,7 +67,7 @@ flowchart TB
 | oh-my-pi session | 对应 **Mutsuki session**；Lilia **不把 session 当用户主对象** |
 | 历史 `provider.claude` / `provider.codex` | **废弃**；不得再写入 |
 | `ProviderRuntimeOptions` | Protocol 侧「本轮运行时选项」容器；`provider["native-agentkit"]` 为 Mutsuki 本轮字段，**不是** LLM Provider 品牌表 |
-| `chat-backends.json` 的 `native-agentkit` | 产品 **唯一 Agent 执行后端**，与「OpenAI/Anthropic Provider」正交 |
+| `native-agentkit` | 产品 **唯一 Agent 执行后端**，与「OpenAI/Anthropic Provider」正交 |
 | 用户说的「Codex / Claude / Grok」 | 指 **LLM 提供方/模型家族** 的连接与选型，**不是**官方 Agent CLI/App 产品路径 |
 
 ---

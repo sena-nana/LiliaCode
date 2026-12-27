@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use lilia_contracts::{Actor, ConversationId, ProductConversation};
 use lilia_harness::{
-    ConversationRunState, LiliaPermissionMode, PermissionDecisionKind, SaveAutomationInput,
-    SubagentApprovalBroker,
+    ConversationRunState, LiliaPermissionMode, LiliaProviderProfile, PermissionDecisionKind,
+    SaveAutomationInput, SubagentApprovalBroker,
 };
 use lilia_product::{NewTask, ProductCommand, TaskChange};
 use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
 use nana_ui::RuntimeProgramUpdate;
 use nana_ui::runtime::ActionId;
-use nana_ui::runtime::view::StorePath;
+use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::settings::AppearanceEvent;
 use nana_ui_platform::host::WindowCommand;
 use nana_ui_platform::{
@@ -34,9 +34,9 @@ use crate::store::{
     AutomationsStoreStoreFields, BrowserStoreStoreFields, ComposerStoreStoreFields,
     ConversationStoreStoreFields, FilesStoreStoreFields, GitStoreStoreFields,
     LiveStreamStoreStoreFields, ProjectPageStoreStoreFields, SessionStoreStoreFields,
-    SettingsStoreStoreFields, ShellStoreStoreFields, TerminalStoreStoreFields,
-    TimelineStoreStoreFields, ToolsStoreStoreFields, WorkbenchStoreStoreFields, WorkbenchTab,
-    WorkplaceStoreStoreFields, cents_text,
+    SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields, TerminalStoreStoreFields,
+    TimelineStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab, WorkplaceStoreStoreFields, cents_text,
 };
 use crate::target_ids;
 
@@ -287,6 +287,280 @@ fn what_the_user_types_in_the_settings_stays_until_it_is_saved() {
         .turn_until("the other window shows it", |_| {
             there.draft_flow_cost_limit().get_untracked() == "3.00"
         });
+}
+
+#[test]
+fn a_saved_host_name_and_port_are_shown_after_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let root = repository();
+    let adapter = ScriptedAdapter::with_script(|_| text("好的。"));
+    let app = open_app(home.path(), root.path(), &adapter, |_| {});
+    {
+        let harness = app.harness_arc();
+        let harness = harness.read().unwrap();
+        harness.remote_set_pc_name("工作站").unwrap();
+        harness.remote_set_configured_port(50_123).unwrap();
+    }
+    let mut running = Running::with(app, vec![home, root]);
+    let settings = running.store(MAIN).settings();
+    let shown = || {
+        let name = settings.draft_remote_pc_name().get_untracked();
+        (name, settings.draft_remote_port().get_untracked())
+    };
+    running.turn();
+    assert_eq!(shown(), ("工作站".into(), "50123".into()));
+}
+
+#[test]
+fn saved_settings_are_tidy_and_reach_the_other_window() {
+    let mut windows = TwoWindows::open();
+    let stores = [MAIN, windows.other].map(|window| windows.running.store(window));
+    let [here, there] = stores.map(|store| store.settings());
+    here.draft_isolation_writable_paths()
+        .set(" /srv/cache\n".into());
+    here.draft_remote_pc_name().set(" 工作站 ".into());
+    here.draft_remote_port().set("08080".into());
+    windows.dispatch(MAIN, SettingsMsg::SaveCommandIsolationPaths);
+    windows.dispatch(MAIN, SettingsMsg::SaveRemotePcName);
+    windows.dispatch(MAIN, SettingsMsg::SaveRemotePort);
+    windows
+        .running
+        .turn_until("both windows show what is saved", |running| {
+            [MAIN, windows.other].into_iter().all(|window| {
+                let settings = running.store(window).settings();
+                settings.draft_isolation_writable_paths().get_untracked() == "/srv/cache"
+                    && settings.draft_remote_pc_name().get_untracked() == "工作站"
+                    && settings.draft_remote_port().get_untracked() == "8080"
+            })
+        });
+
+    there.draft_remote_port().set("9".into());
+    here.draft_remote_port().set("8081".into());
+    windows.dispatch(MAIN, SettingsMsg::SaveRemotePort);
+    windows
+        .running
+        .turn_until("the other window knows the port", |_| {
+            there.remote_configured_port().get_untracked() == 8081
+        });
+    assert_eq!(there.draft_remote_port().get_untracked(), "9");
+}
+
+#[test]
+fn reading_the_model_services_leaves_the_web_search_form_alone() {
+    let mut windows = TwoWindows::open();
+    let stores = [MAIN, windows.other].map(|window| windows.running.store(window));
+    let here = stores[0].settings();
+    let form = |window: Store<WorkbenchStore>| {
+        let settings = window.settings();
+        [
+            settings.web_search_provider().get_untracked(),
+            settings.web_search_endpoint().get_untracked(),
+            settings.web_search_max_results().get_untracked(),
+            settings.web_search_api_key().get_untracked(),
+        ]
+    };
+    let harness = windows.running.host.program().state.inner.harness_arc();
+    let other = windows.other;
+    let read_again = |windows: &mut TwoWindows, window, id: &str| {
+        let profile = LiliaProviderProfile {
+            id: id.into(),
+            label: id.into(),
+            endpoint: "https://models.example/v1".into(),
+            model: "model".into(),
+            protocol_family: "openai.chat-completions".into(),
+            ..Default::default()
+        };
+        let saved = harness.read().unwrap().save_provider_profile(profile);
+        saved.unwrap();
+        let section = SettingsSection::Providers;
+        windows.dispatch(window, SettingsMsg::SelectSettingsSection(section));
+        let rows = windows.running.store(window).settings().providers();
+        windows.running.turn_until("the services are read", |_| {
+            rows.with(|rows| rows.iter().any(|row| row.id == id))
+        });
+    };
+
+    windows.dispatch(MAIN, SettingsMsg::SelectWebSearchProvider("tavily".into()));
+    windows.running.turn_until("the provider is chosen", |_| {
+        here.web_search_provider().get_untracked() == "tavily"
+    });
+    here.web_search_endpoint()
+        .set("https://search.example ".into());
+    here.web_search_max_results().set("7".into());
+    here.web_search_api_key().set("key".into());
+    let typed = form(stores[0]);
+    read_again(&mut windows, MAIN, "first");
+    assert_eq!(form(stores[0]), typed);
+
+    windows.dispatch(MAIN, SettingsMsg::SaveWebSearchConfig);
+    windows.running.turn_until("the key is saved", |_| {
+        here.web_search_has_key().get_untracked() == Some(true)
+    });
+    let saved = ["tavily", "https://search.example", "7", ""].map(String::from);
+    assert_eq!(form(stores[0]), saved);
+    read_again(&mut windows, other, "second");
+    assert_eq!(form(stores[1]), saved);
+
+    here.web_search_max_results().set("9".into());
+    windows.dispatch(MAIN, SettingsMsg::ClearWebSearchApiKey);
+    windows.running.turn_until("the key is gone", |_| {
+        here.web_search_has_key().get_untracked() == Some(false)
+    });
+    assert_eq!(form(stores[0])[2], "9");
+}
+
+#[test]
+fn the_web_search_form_keeps_what_is_typed_while_it_is_being_saved() {
+    let mut windows = TwoWindows::open();
+    let stores = [MAIN, windows.other].map(|window| windows.running.store(window));
+    let [here, there] = stores.map(|store| store.settings());
+    let choose = |windows: &mut TwoWindows, provider: &'static str| {
+        windows.dispatch(MAIN, SettingsMsg::SelectWebSearchProvider(provider.into()));
+        windows.running.turn_until("the provider is chosen", |_| {
+            here.web_search_provider().get_untracked() == provider
+        });
+    };
+    // Handled before this returns, but the answer waits for the next turn.
+    let press = |windows: &mut TwoWindows, message: SettingsMsg| {
+        windows.running.host.update(message.into());
+    };
+    choose(&mut windows, "exa");
+    here.web_search_api_key().set("first".into());
+    press(&mut windows, SettingsMsg::SaveWebSearchConfig);
+    here.web_search_max_results().set("9".into());
+    here.web_search_api_key().set("second".into());
+    windows
+        .running
+        .turn_until("both windows know the key", |_| {
+            [here, there].iter().all(|one| {
+                one.saved_web_search().get_untracked().provider == "exa"
+                    && one.web_search_has_key().get_untracked() == Some(true)
+            })
+        });
+    assert_eq!(here.web_search_max_results().get_untracked(), "9");
+    assert_eq!(here.web_search_api_key().get_untracked(), "second");
+
+    press(&mut windows, SettingsMsg::SaveWebSearchConfig);
+    windows.running.turn_until("the other window has it", |_| {
+        there.web_search_max_results().get_untracked() == "9"
+    });
+    choose(&mut windows, "brave");
+    here.web_search_api_key().set("another".into());
+    press(&mut windows, SettingsMsg::SaveWebSearchConfig);
+    windows
+        .running
+        .turn_until("the other provider is saved", |_| {
+            there.web_search_provider().get_untracked() == "brave"
+        });
+
+    // Back at what was saved before, while something else is being saved.
+    press(
+        &mut windows,
+        SettingsMsg::SetWebSearchMaxResults("5".into()),
+    );
+    press(&mut windows, SettingsMsg::SaveWebSearchConfig);
+    press(
+        &mut windows,
+        SettingsMsg::SetWebSearchMaxResults("9".into()),
+    );
+    windows.running.turn_until("the number is saved", |_| {
+        there.web_search_max_results().get_untracked() == "5"
+    });
+    assert_eq!(here.web_search_max_results().get_untracked(), "9");
+
+    choose(&mut windows, "exa");
+    press(&mut windows, SettingsMsg::ClearWebSearchApiKey);
+    choose(&mut windows, "brave");
+    let told = stores[0].shell().toast_message();
+    windows.running.turn_until("the key is deleted", |_| {
+        told.get_untracked().contains("已清除")
+    });
+    let has_key = |running: &Running| {
+        let settings = running.store(MAIN).settings();
+        settings.web_search_has_key().get_untracked()
+    };
+    windows
+        .running
+        .turn_until("the other key is still there", |running| {
+            has_key(running) == Some(true)
+        });
+    choose(&mut windows, "exa");
+    windows
+        .running
+        .turn_until("the key is known to be gone", |running| {
+            has_key(running) == Some(false)
+        });
+}
+
+#[test]
+fn saves_of_the_web_search_run_in_the_order_they_were_pressed() {
+    let mut windows = TwoWindows::open();
+    let there = windows.running.store(windows.other).settings();
+    for number in 1..=20 {
+        windows.dispatch(
+            MAIN,
+            SettingsMsg::SetWebSearchMaxResults(number.to_string()),
+        );
+        windows.dispatch(MAIN, SettingsMsg::SaveWebSearchConfig);
+    }
+    windows.dispatch(MAIN, SettingsMsg::SetWebSearchMaxResults("7".into()));
+    windows.dispatch(MAIN, SettingsMsg::SaveWebSearchConfig);
+    windows.running.turn_until("the last one is saved", |_| {
+        there.web_search_max_results().get_untracked() == "7"
+    });
+    windows.running.turn_for(Duration::from_millis(300));
+    let harness = windows.running.host.program().state.inner.harness_arc();
+    let saved = harness.read().unwrap().load_web_search_config().unwrap();
+    assert_eq!(saved.max_results, 7);
+    assert_eq!(there.web_search_max_results().get_untracked(), "7");
+}
+
+#[test]
+fn a_remote_control_setting_reaches_all_windows_and_outlives_its_own() {
+    let mut windows = TwoWindows::open();
+    let other = windows.other;
+    let stores = [MAIN, other].map(|window| windows.running.store(window));
+    let keep_awake = |on: bool| {
+        move |_: &Running| {
+            let shown = stores.map(|store| store.shell().remote_keep_awake().get_untracked());
+            shown == [on, on]
+        }
+    };
+    windows.dispatch(MAIN, ShellMsg::RemoteToggleKeepAwake);
+    let running = &mut windows.running;
+    running.turn_until("both windows show it", keep_awake(true));
+    let app = &mut running.host.program_mut().state.inner;
+    let toggle = crate::app::tray::TrayEvent::ToggleKeepAwake;
+    app.handle_tray_event(MAIN, &mut nana_ui::runtime::AppContext::new(), toggle)
+        .unwrap();
+    running.turn_until("the tray reaches both windows", keep_awake(false));
+
+    let hmac = stores[0].settings().remote_require_hmac();
+    let before = hmac.get_untracked();
+    windows.dispatch(other, SettingsMsg::RemoteToggleRequireHmac);
+    windows.running.turn();
+    windows.close(other);
+    windows.running.turn_until("the main window shows it", |_| {
+        hmac.get_untracked() != before
+    });
+}
+
+#[test]
+fn web_search_settings_reach_the_other_window_after_theirs_closed() {
+    let mut windows = TwoWindows::open();
+    let here = windows.running.store(MAIN).settings();
+    assert_ne!(here.web_search_max_results().get_untracked(), "7");
+    for message in [
+        SettingsMsg::SetWebSearchMaxResults("7".into()),
+        SettingsMsg::SaveWebSearchConfig,
+    ] {
+        windows.dispatch(windows.other, message);
+    }
+    windows.running.turn();
+    windows.close(windows.other);
+    windows.running.turn_until("the main window shows it", |_| {
+        here.web_search_max_results().get_untracked() == "7"
+    });
 }
 
 #[test]

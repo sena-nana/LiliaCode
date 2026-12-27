@@ -1689,7 +1689,7 @@ fn m9_dual_track_terminal_pty_spawn_echo_resize_close_and_agent_cancel() {
 }
 
 #[test]
-fn m10_memories_legacy_import_wizard_and_system_tray() {
+fn m10_legacy_import_wizard_and_system_tray() {
     let home = tempfile::tempdir().expect("temp home");
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
@@ -1700,54 +1700,7 @@ fn m10_memories_legacy_import_wizard_and_system_tray() {
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount");
 
-    // 1. Memories CRUD
-    app.select_settings_section(
-        WindowId::PRIMARY,
-        document.context_mut(),
-        crate::store::SettingsSection::Memory,
-    )
-    .expect("memories section");
-    {
-        let session = app.window_session(WindowId::PRIMARY).expect("session");
-        session
-            .store
-            .settings()
-            .draft_memory_title()
-            .set(String::from("UI 视觉规范"));
-        session
-            .store
-            .settings()
-            .draft_memory_content()
-            .set(String::from(
-                "所有边框必须使用 outline 或 border(role, width)",
-            ));
-        session
-            .store
-            .settings()
-            .draft_memory_tags()
-            .set(String::from("nanaui, layout"));
-    }
-    app.save_memory_action(WindowId::PRIMARY, document.context_mut())
-        .expect("save memory");
-    let mem_id = {
-        let session = app.window_session(WindowId::PRIMARY).expect("session");
-        let list = session.store.settings().memories().get_untracked();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].title, "UI 视觉规范");
-        list[0].id.clone()
-    };
-    app.delete_memory_action(WindowId::PRIMARY, document.context_mut(), &mem_id)
-        .expect("delete memory");
-    assert!(
-        app.window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store
-            .settings()
-            .memories()
-            .is_empty()
-    );
-
-    // 2. Explicit read-only Legacy DB Import Wizard (preview -> confirm -> migration_runs)
+    // 1. Explicit read-only Legacy DB Import Wizard (preview -> confirm -> migration_runs)
     let legacy_dir = tempfile::tempdir().expect("legacy dir");
     let legacy_db = legacy_dir.path().join("lilia.db");
     {
@@ -1850,7 +1803,7 @@ fn m10_memories_legacy_import_wizard_and_system_tray() {
         "legacy database file must remain strictly untouched"
     );
 
-    // 4. System Tray headless lifecycle + TrayEvent window command routing
+    // 3. System Tray headless lifecycle + TrayEvent window command routing
     app.start_system_tray(WindowId::PRIMARY, None, true);
     let hide_cmds = app
         .handle_tray_event(
@@ -1980,12 +1933,6 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
         assert!(
             shell.toast_visible().get_untracked(),
             "aborting a subagent must surface visible feedback toast"
-        );
-        assert!(
-            shell
-                .toast_message()
-                .get_untracked()
-                .contains("sub-nonexistent")
         );
     }
     document.flush(viewport, &mut shaper).expect("layout");
@@ -2392,152 +2339,6 @@ fn editing_a_custom_profile_keeps_what_the_form_does_not_show() {
     let renamed = load(&app, "renamed");
     assert_ne!(renamed.profile_id, expected.profile_id);
     assert_eq!(renamed.provider_instance_id, "other");
-}
-
-#[test]
-fn settings_wave2_memory_conversation_scope_and_project_filter() {
-    use lilia_harness::{MemoryScope, MemorySource, SaveMemoryInput};
-
-    for stored in ["conversation", "task"] {
-        assert_eq!(crate::panels::settings::scope_label_zh(stored), "任务");
-    }
-    assert_eq!(
-        crate::panels::settings::scope_label_zh("project"),
-        "当前项目"
-    );
-    assert_eq!(crate::panels::settings::scope_label_zh("global"), "全局");
-
-    let home = tempfile::tempdir().expect("temp home");
-    let workspace = tempfile::tempdir().expect("temp workspace");
-    let other_workspace = tempfile::tempdir().expect("other workspace");
-    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
-    let project_a = runtime
-        .create_project("Project A", Some(&workspace.path().to_string_lossy()))
-        .expect("project a");
-    let project_b = runtime
-        .create_project("Project B", Some(&other_workspace.path().to_string_lossy()))
-        .expect("project b");
-    let conversation_a = runtime
-        .create_conversation(Some(&project_a.id), "Task A")
-        .expect("task a");
-    runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
-
-    let global_mem = runtime
-        .save_memory(SaveMemoryInput {
-            id: None,
-            scope: MemoryScope::Global,
-            project_id: None,
-            conversation_id: None,
-            title: String::from("global note"),
-            content: String::from("global body"),
-            tags: Vec::new(),
-            source: MemorySource::default(),
-        })
-        .expect("global memory");
-    let proj_a_mem = runtime
-        .save_memory(SaveMemoryInput {
-            id: None,
-            scope: MemoryScope::Project,
-            project_id: Some(project_a.id.to_string()),
-            conversation_id: None,
-            title: String::from("proj a note"),
-            content: String::from("proj a body"),
-            tags: Vec::new(),
-            source: MemorySource::default(),
-        })
-        .expect("proj a memory");
-    let proj_b_mem = runtime
-        .save_memory(SaveMemoryInput {
-            id: None,
-            scope: MemoryScope::Project,
-            project_id: Some(project_b.id.to_string()),
-            conversation_id: None,
-            title: String::from("proj b note"),
-            content: String::from("proj b body"),
-            tags: Vec::new(),
-            source: MemorySource::default(),
-        })
-        .expect("proj b memory");
-
-    let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
-    let doc_id = DocumentId::new(1392).expect("valid doc id");
-    let mut document = RuntimeDocument::new(doc_id);
-    app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
-        .expect("mount window");
-
-    {
-        let store = app
-            .window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store;
-        store
-            .shell()
-            .active_project_id()
-            .set(project_a.id.to_string());
-        store
-            .shell()
-            .active_conversation_id()
-            .set(conversation_a.id.to_string());
-        store
-            .settings()
-            .draft_memory_scope()
-            .set(String::from("conversation"));
-        store
-            .settings()
-            .draft_memory_title()
-            .set(String::from("task note"));
-        store
-            .settings()
-            .draft_memory_content()
-            .set(String::from("remember current task constraint"));
-    }
-    app.save_memory_action(WindowId::PRIMARY, document.context_mut())
-        .expect("save task memory");
-    {
-        let store = app
-            .window_session(WindowId::PRIMARY)
-            .expect("session")
-            .store;
-        app.sync_active_project_memory_ids(store);
-        let active_ids = store.settings().active_project_memory_ids().get_untracked();
-        assert!(active_ids.contains(&proj_a_mem.id));
-        assert!(!active_ids.contains(&proj_b_mem.id));
-        assert!(!active_ids.contains(&global_mem.id));
-
-        let memories = store.settings().memories().get_untracked();
-        assert!(
-            memories
-                .iter()
-                .any(|m| m.title == "task note" && m.scope == "conversation")
-        );
-        let shown = |scope: MemoryScope, project: Option<&[String]>, search: &str| {
-            let mut titles = memories
-                .iter()
-                .filter(|row| {
-                    crate::panels::settings::memory_matches_filter(
-                        row,
-                        scope.as_str(),
-                        project,
-                        search,
-                    )
-                })
-                .map(|row| row.title.as_str())
-                .collect::<Vec<_>>();
-            titles.sort_unstable();
-            titles
-        };
-        let project = Some(&active_ids[..]);
-        assert_eq!(shown(MemoryScope::Conversation, project, ""), ["task note"]);
-        assert_eq!(shown(MemoryScope::Global, project, ""), ["global note"]);
-        assert!(shown(MemoryScope::Project, project, "").contains(&"proj a note"));
-        assert!(!shown(MemoryScope::Project, project, "").contains(&"proj b note"));
-        assert!(shown(MemoryScope::Project, None, "").is_empty());
-        assert_eq!(
-            shown(MemoryScope::Conversation, project, " CONSTRAINT "),
-            ["task note"]
-        );
-        assert!(shown(MemoryScope::Conversation, project, "body").is_empty());
-    }
 }
 
 #[test]

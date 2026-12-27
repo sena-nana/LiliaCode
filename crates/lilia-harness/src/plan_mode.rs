@@ -40,7 +40,7 @@ pub fn is_mutating_tool_blocked_in_plan_mode(
 ) -> bool {
     // Durable memory mutators declare `ToolSideEffect::None` so normal turns do not prompt
     // for workspace-write approval, yet read-only Plan Mode must block persistent memory writes.
-    if matches!(tool_name, "memory.save" | "memory.update" | "memory.delete") {
+    if tool_name == "memory.save" {
         return true;
     }
     match descriptor {

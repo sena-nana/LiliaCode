@@ -1,5 +1,6 @@
 //! The panel with what a task or a conversation left behind.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use lilia_contracts::ConversationId;
@@ -189,7 +190,7 @@ impl LiliaDesktopApp {
         self.run_task(cx, context, work)
     }
 
-    fn act_on_output(
+    pub(super) fn act_on_output(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
@@ -329,7 +330,10 @@ impl LiliaDesktopApp {
                 harness.conversation_trajectory(&conversation)?,
             )
         };
-        let Some(rows) = rows_leading_to(&messages, &trajectory, step) else {
+        let rows_with = |expanded: &HashSet<String>| {
+            self.timeline_rows_with(store, &messages, Some(&trajectory), expanded)
+        };
+        let Some(rows) = rows_leading_to(rows_with, step) else {
             return Ok(false);
         };
         self.composer.expanded_timeline_ids.extend(rows);

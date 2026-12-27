@@ -5,9 +5,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use lilia_contracts::{HIDDEN, visible};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+
+use crate::config_file;
 
 const FILE_NAME: &str = "project-commands.json";
 
@@ -75,7 +77,6 @@ impl ProjectCommand {
         runs: &Runs<'_>,
         definition: &Value,
     ) -> Self {
-        let digest = Sha256::digest(definition.to_string().as_bytes());
         Self {
             kind,
             id: id.into(),
@@ -90,7 +91,7 @@ impl ProjectCommand {
             details: Vec::new(),
             unasked: false,
             remembered: runs.render(false),
-            digest: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+            digest: config_file::digest(&definition.to_string()),
         }
     }
 }
@@ -115,7 +116,7 @@ pub enum Runs<'a> {
 
 impl Runs<'_> {
     /// Without the `values` of environment variables and headers it can be stored.
-    fn render(&self, values: bool) -> String {
+    pub(crate) fn render(&self, values: bool) -> String {
         match self {
             Self::Prompt(prompt) => visible(prompt),
             Self::Address {
@@ -174,9 +175,6 @@ impl Runs<'_> {
     }
 }
 
-/// Stands for a value that is not shown.
-pub const HIDDEN: &str = "•••";
-
 fn is_variable_name(name: &str) -> bool {
     !name.starts_with(|ch: char| ch.is_ascii_digit())
         && !name.is_empty()
@@ -196,42 +194,6 @@ fn quoted(arg: &str) -> String {
 
 fn in_quotes(arg: &str) -> String {
     format!("'{}'", visible(&arg.replace('\'', r"'\''")))
-}
-
-/// Spells out characters that would be invisible, change the order of the others or pass for the
-/// Latin letters around them.
-pub fn visible(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let looks_hidden = text.contains(HIDDEN);
-    for word in text.split_inclusive(|ch: char| !ch.is_alphanumeric()) {
-        let latin = word.contains(|ch: char| ch.is_ascii_alphabetic());
-        for ch in word.chars() {
-            match ch {
-                '\n' => out.push_str("\\n"),
-                '\t' => out.push_str("\\t"),
-                '•' if looks_hidden => out.push_str(&spelled(ch)),
-                // Greek and Cyrillic.
-                '\u{370}'..='\u{52f}' if latin => out.push_str(&spelled(ch)),
-                _ if is_unseen(ch) => out.push_str(&spelled(ch)),
-                _ => out.push(ch),
-            }
-        }
-    }
-    out
-}
-
-fn spelled(ch: char) -> String {
-    format!("\\u{{{:x}}}", u32::from(ch))
-}
-
-fn is_unseen(ch: char) -> bool {
-    ch.is_control()
-        || (ch.is_whitespace() && ch != ' ')
-        || matches!(ch,
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 fn canonical(path: PathBuf) -> PathBuf {
@@ -326,12 +288,7 @@ impl ProjectConsent {
                 command: command.remembered.clone(),
             });
         }
-        if let Some(parent) = self.file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = self.file.with_extension("json.tmp");
-        std::fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(&file)?))?;
-        std::fs::rename(&tmp, &self.file)
+        config_file::write(&self.file, &file)
     }
 
     fn answer(&self, command: &ProjectCommand) -> Option<Answer> {
@@ -352,12 +309,7 @@ impl ProjectConsent {
     }
 
     fn read(&self) -> io::Result<AnswersFile> {
-        match std::fs::read_to_string(&self.file) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(AnswersFile::default()),
-            Err(err) => Err(err),
-        }
+        config_file::read(&self.file)
     }
 }
 

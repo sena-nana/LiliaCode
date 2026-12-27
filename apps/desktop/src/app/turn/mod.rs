@@ -541,6 +541,7 @@ impl LiliaDesktopApp {
                 self.mark_artifact_preview_closed(window_id, cx)
             }
             ConversationMsg::DraftPromptChanged(next_text) => {
+                self.note_typing(window_id);
                 self.composer.prompt_history_cursor = None;
                 self.set_active_draft_prompt(window_id, cx, next_text);
                 self.timers.draft_persist_at = Some(Instant::now() + Duration::from_millis(800));
@@ -790,15 +791,19 @@ impl LiliaDesktopApp {
         if self.guard_conversation_writable(window_id, cx, &active_conversation)? {
             return Ok(());
         }
-        if Self::is_conversation_generating(store, &active_conversation) {
-            return self.enqueue_active_composer_prompt(window_id, cx);
-        }
         let prompt = store
             .conversation()
             .composer()
             .draft_prompt()
             .get_untracked();
         let trimmed_prompt = prompt.trim();
+        let is_beside = !store.shell().active_tab().get_untracked().is_full_page();
+        if is_beside && self.take_plugin_command(window_id, cx, store, trimmed_prompt)? {
+            return Ok(());
+        }
+        if Self::is_conversation_generating(store, &active_conversation) {
+            return self.enqueue_active_composer_prompt(window_id, cx);
+        }
         if trimmed_prompt.is_empty() {
             self.show_toast(store, "warning", "请先输入任务指令后再发送");
             self.sync_window_toast(window_id, cx)?;
@@ -811,7 +816,7 @@ impl LiliaDesktopApp {
             .composer_attachments()
             .get_untracked()
             .is_empty();
-        if attachments_empty && !store.shell().active_tab().get_untracked().is_full_page() {
+        if attachments_empty && is_beside {
             if self.execute_slash_command(window_id, cx, None, trimmed_prompt)? {
                 return Ok(());
             }

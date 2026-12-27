@@ -10,6 +10,7 @@ use crate::manifest::{
     DEFAULT_PLUGIN_RPC_TIMEOUT_MS, MANIFEST_FILE_NAME, UserPluginEntrypoint, UserPluginKind,
     UserPluginManifest, UserPluginToolSpec, contain_plugin_dir, validate_plugin_id,
 };
+use crate::validate::tool_name_problem;
 
 /// Request payload to scaffold a new Mutsuki-compatible Rust or Process user plugin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,14 +73,23 @@ pub fn scaffold_user_plugin(
     validate_plugin_id(&request.plugin_id)?;
     let name = request.name.trim();
     if name.is_empty() {
-        return Err(CreatorError::InvalidInput(
-            "plugin name must not be empty".to_owned(),
+        return Err(CreatorError::invalid_input(
+            "plugin name must not be empty",
+            "请填写名称",
         ));
     }
     let description = request.description.trim();
     if description.is_empty() {
-        return Err(CreatorError::InvalidInput(
-            "plugin description must not be empty".to_owned(),
+        return Err(CreatorError::invalid_input(
+            "plugin description must not be empty",
+            "请填写说明",
+        ));
+    }
+    // No Cargo.toml can hold these.
+    if [name, description].iter().any(|text| text.contains('\0')) {
+        return Err(CreatorError::invalid_input(
+            "plugin name and description must not contain NUL",
+            "名称和说明中有不能使用的字符",
         ));
     }
 
@@ -98,6 +108,17 @@ pub fn scaffold_user_plugin(
     let normalized_ident = normalize_rust_ident(&request.plugin_id);
     let protocol_id = format!("lilia.user.{normalized_ident}.tool/execute@1");
 
+    let tool_specs = vec![UserPluginToolSpec {
+        name: tool_name.clone(),
+        description: description.to_owned(),
+        input_schema: json!({
+            "type": "object",
+            "properties": { "input": { "type": "string" } },
+            "additionalProperties": true
+        }),
+        // What the tool will do is not known yet.
+        requires_approval: Some(true),
+    }];
     let (manifest, files): (UserPluginManifest, Vec<(&str, String)>) = match request.kind {
         UserPluginKind::RustCrate => {
             let manifest = UserPluginManifest {
@@ -110,7 +131,7 @@ pub fn scaffold_user_plugin(
                 context_providers: Vec::new(),
                 kind: UserPluginKind::RustCrate,
                 entrypoint: None,
-                tool_specs: Vec::new(),
+                tool_specs,
             };
             let manifest_json = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
             let cargo_toml = render_cargo_toml(&request.plugin_id, &normalized_ident, description);
@@ -143,16 +164,7 @@ pub fn scaffold_user_plugin(
                 context_providers: Vec::new(),
                 kind: UserPluginKind::Process,
                 entrypoint: Some(entrypoint),
-                tool_specs: vec![UserPluginToolSpec {
-                    name: tool_name.clone(),
-                    description: description.to_owned(),
-                    input_schema: json!({
-                        "type": "object",
-                        "properties": { "input": { "type": "string" } },
-                        "additionalProperties": true
-                    }),
-                    requires_approval: false,
-                }],
+                tool_specs,
             };
             let manifest_json = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
             (
@@ -191,6 +203,27 @@ pub fn scaffold_user_plugin(
     })
 }
 
+/// The answer of the script to `tools/list`. It has no character that ends a quoted string in a
+/// shell or PowerShell, which also takes curly quotes and may read the file in another encoding.
+fn scripted_tool(tool_name: &str, description: &str) -> String {
+    let tool = json!({
+        "name": tool_name,
+        "description": description,
+        "input_schema": { "type": "object", "additionalProperties": true }
+    })
+    .to_string();
+    let mut quoted = String::with_capacity(tool.len());
+    for unit in tool.encode_utf16() {
+        match u8::try_from(unit) {
+            Ok(byte) if (b' '..0x7f).contains(&byte) && byte != b'\'' => {
+                quoted.push(char::from(byte));
+            }
+            _ => quoted.push_str(&format!("\\u{unit:04x}")),
+        }
+    }
+    quoted
+}
+
 #[cfg(windows)]
 fn render_process_plugin_script(
     plugin_id: &str,
@@ -198,9 +231,10 @@ fn render_process_plugin_script(
     tool_name: &str,
     description: &str,
 ) -> (&'static str, UserPluginEntrypoint, String) {
-    let escaped_desc = description.replace('\'', "''");
+    let tool = scripted_tool(tool_name, description);
     let body = format!(
         r#"$ErrorActionPreference = 'Stop'
+$tool = '{tool}' | ConvertFrom-Json
 while ($true) {{
   $line = [Console]::In.ReadLine()
   if ($null -eq $line) {{ break }}
@@ -216,11 +250,7 @@ while ($true) {{
         plugin_id = '{plugin_id}'
         version = '0.1.0'
         protocol_id = '{protocol_id}'
-        tools = @(@{{
-          name = '{tool_name}'
-          description = '{escaped_desc}'
-          input_schema = @{{ type = 'object'; additionalProperties = $true }}
-        }})
+        tools = @($tool)
       }}
     }} | ConvertTo-Json -Depth 10 -Compress
     [Console]::Out.WriteLine($resp)
@@ -230,11 +260,7 @@ while ($true) {{
       jsonrpc = '2.0'
       id = $id
       result = @{{
-        tools = @(@{{
-          name = '{tool_name}'
-          description = '{escaped_desc}'
-          input_schema = @{{ type = 'object'; additionalProperties = $true }}
-        }})
+        tools = @($tool)
       }}
     }} | ConvertTo-Json -Depth 10 -Compress
     [Console]::Out.WriteLine($resp)
@@ -287,18 +313,19 @@ fn render_process_plugin_script(
     tool_name: &str,
     description: &str,
 ) -> (&'static str, UserPluginEntrypoint, String) {
-    let escaped_desc = description.replace('"', "\\\"");
+    let tool = scripted_tool(tool_name, description);
     let body = format!(
         r#"#!/bin/sh
+tool='{tool}'
 while IFS= read -r line; do
   [ -z "$line" ] && continue
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"plugin/handshake"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"plugin_id":"{plugin_id}","version":"0.1.0","protocol_id":"{protocol_id}","tools":[{{"name":"{tool_name}","description":"{escaped_desc}","input_schema":{{"type":"object"}}}}]}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"plugin_id":"{plugin_id}","version":"0.1.0","protocol_id":"{protocol_id}","tools":[%s]}}}}\n' "$id" "$tool"
       ;;
     *'"method":"tools/list"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"{tool_name}","description":"{escaped_desc}","input_schema":{{"type":"object"}}}}]}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[%s]}}}}\n' "$id" "$tool"
       ;;
     *'"method":"tools/call"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"output":{{"plugin_id":"{plugin_id}","version":"0.1.0","tool":"{tool_name}"}}}}}}\n' "$id"
@@ -329,23 +356,28 @@ fn write_scaffold_file(
 
 fn resolve_tool_name(plugin_id: &str, requested: Option<&str>) -> Result<String, CreatorError> {
     let normalized = normalize_rust_ident(plugin_id);
-    let Some(raw) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(format!("{normalized}.execute"));
-    };
+    let requested = requested.map(str::trim).filter(|value| !value.is_empty());
+    let own = format!("{normalized}.execute");
+    let raw = requested.unwrap_or(&own);
+    if let Some((told, _)) = tool_name_problem(raw) {
+        let shown = "这个工具名已由 LiliaCode 使用，请换一个编号或工具名";
+        return Err(CreatorError::invalid_input(told, shown));
+    }
     if !(2..=64).contains(&raw.len())
         || !raw
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
         || raw.contains("..")
     {
-        return Err(CreatorError::InvalidInput(format!(
-            "invalid tool_name `{raw}`: expected 2..=64 lowercase ASCII chars [a-z0-9._-]"
-        )));
+        return Err(CreatorError::invalid_input(
+            format!("invalid tool_name `{raw}`: expected 2..=64 lowercase ASCII chars [a-z0-9._-]"),
+            "工具名只能用小写英文字母、数字、“.”、“-”和“_”",
+        ));
     }
     Ok(raw.to_owned())
 }
 
-fn normalize_rust_ident(plugin_id: &str) -> String {
+pub(crate) fn normalize_rust_ident(plugin_id: &str) -> String {
     let mut ident: String = plugin_id
         .chars()
         .map(|ch| match ch {
@@ -360,14 +392,15 @@ fn normalize_rust_ident(plugin_id: &str) -> String {
 }
 
 fn render_cargo_toml(plugin_id: &str, lib_ident: &str, description: &str) -> String {
-    let escaped_desc = description.replace('\\', "\\\\").replace('"', "\\\"");
+    // The escapes of JSON are valid in TOML, which also needs one for this character.
+    let description = json!(description).to_string().replace('\u{7f}', "\\u007f");
     format!(
         r#"[package]
 name = "{plugin_id}"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "{escaped_desc}"
+description = {description}
 
 [lib]
 name = "{lib_ident}"

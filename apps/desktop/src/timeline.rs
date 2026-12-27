@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use lilia_contracts::{
     AgentSessionRef, ConversationId, TimelineDisplayPayload, TimelineProjectionEvent,
@@ -13,6 +14,8 @@ use nana_ui::Icon;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::SemanticColorRole;
 use nana_ui::runtime::view::Store;
+
+use crate::plugin_results::{PluginCard, PluginCards};
 
 pub fn timeline_step_icon(kind: StepKind) -> Icon {
     match kind {
@@ -100,6 +103,8 @@ pub struct TimelineEntryRow {
     pub recalled_memories: Vec<RecalledMemoryPill>,
     pub used_principles: Vec<TimelineUsedPrinciple>,
     pub attached_files: Vec<TimelineAttachedFile>,
+    /// How a plugin shows the result of this step.
+    pub plugin_card: Option<Arc<PluginCard>>,
 }
 
 impl TimelineEntryRow {
@@ -113,6 +118,11 @@ impl TimelineEntryRow {
 
     pub fn is_step(&self) -> bool {
         self.role.is_step()
+    }
+
+    /// Whether the line that connects steps leads through this row.
+    pub fn is_on_rail(&self) -> bool {
+        self.is_step() && self.plugin_card.is_none()
     }
 
     pub fn can_regenerate(&self) -> bool {
@@ -192,6 +202,7 @@ impl TimelineEntryRow {
             recalled_memories: Vec::new(),
             used_principles: Vec::new(),
             attached_files: Vec::new(),
+            plugin_card: None,
         }
     }
 
@@ -218,6 +229,7 @@ impl TimelineEntryRow {
             recalled_memories: Vec::new(),
             used_principles: Vec::new(),
             attached_files: Vec::new(),
+            plugin_card: None,
         }
     }
 
@@ -254,6 +266,7 @@ impl TimelineEntryRow {
             recalled_memories: Vec::new(),
             used_principles: Vec::new(),
             attached_files: Vec::new(),
+            plugin_card: None,
         }
     }
 }
@@ -262,9 +275,25 @@ pub fn timeline_entries_from_projection_events(
     events: &[TimelineProjectionEvent],
     expanded_ids: &HashSet<String>,
 ) -> Vec<TimelineEntryRow> {
+    timeline_entries_with_cards(events, expanded_ids, &PluginCards::new())
+}
+
+pub fn timeline_entries_with_cards(
+    events: &[TimelineProjectionEvent],
+    expanded_ids: &HashSet<String>,
+    cards: &PluginCards,
+) -> Vec<TimelineEntryRow> {
     let mut raw_entries: Vec<TimelineEntryRow> = events
         .iter()
-        .map(|event| timeline_entry_from_projection_event(event, expanded_ids))
+        .map(|event| {
+            let mut row = timeline_entry_from_projection_event(event, expanded_ids);
+            if let Some(card) = cards.get(&row.id) {
+                row.plugin_card = Some(card.clone());
+                row.can_expand = true;
+                row.expanded = expanded_ids.contains(&row.id);
+            }
+            row
+        })
         .collect();
     // If a user row originated from fallback messages without a turn_id, inherit the turn_id
     // from the first subsequent entry belonging to that turn.
@@ -282,7 +311,23 @@ pub fn timeline_entries_from_projection_events(
             }
         }
     }
+    keep_memories_at_the_end(&mut raw_entries);
     fold_consecutive_steps(raw_entries, expanded_ids)
+}
+
+/// Every reply of a turn names the memories that the turn was given. Only the last one shows them.
+fn keep_memories_at_the_end(entries: &mut [TimelineEntryRow]) {
+    let mut shown = HashSet::new();
+    for entry in entries.iter_mut().rev() {
+        let is_last = entry.role == TimelineRole::Reply
+            && entry
+                .turn_id
+                .as_ref()
+                .is_some_and(|turn| shown.insert(turn.clone()));
+        if !is_last {
+            entry.recalled_memories.clear();
+        }
+    }
 }
 
 /// The last row before the user's next message. Rows of steps do not all name their turn.
@@ -322,16 +367,13 @@ pub fn attach_checkpoints_to_timeline(
     }
 }
 
-pub fn timeline_entries_for_conversation(
-    conversation_id: &ConversationId,
-    agent_session: &AgentSessionRef,
+pub fn timeline_events(
     messages: &[AgentMessage],
     trajectory: Option<&LiliaTrajectoryView>,
-    expanded_ids: &HashSet<String>,
-) -> Vec<TimelineEntryRow> {
-    let events =
-        project_trajectory_to_timeline_events(conversation_id, agent_session, messages, trajectory);
-    timeline_entries_from_projection_events(&events, expanded_ids)
+) -> Vec<TimelineProjectionEvent> {
+    let conversation_id = ConversationId::new("timeline-view").expect("static valid task id");
+    let session_ref = AgentSessionRef::new("timeline-session").expect("static valid session ref");
+    project_trajectory_to_timeline_events(&conversation_id, &session_ref, messages, trajectory)
 }
 
 pub fn timeline_entries_from_harness(
@@ -339,32 +381,23 @@ pub fn timeline_entries_from_harness(
     trajectory: Option<&LiliaTrajectoryView>,
     expanded_ids: &HashSet<String>,
 ) -> Vec<TimelineEntryRow> {
-    let conversation_id = ConversationId::new("timeline-view").expect("static valid task id");
-    let session_ref = AgentSessionRef::new("timeline-session").expect("static valid session ref");
-    timeline_entries_for_conversation(
-        &conversation_id,
-        &session_ref,
-        messages,
-        trajectory,
-        expanded_ids,
-    )
+    timeline_entries_from_projection_events(&timeline_events(messages, trajectory), expanded_ids)
 }
 
 /// The rows that have to be expanded to see what the row `id` holds, itself included. `None` if the
-/// conversation has no such row.
+/// conversation has no such row. `rows_with` has the rows of the conversation with some expanded.
 pub fn rows_leading_to(
-    messages: &[AgentMessage],
-    trajectory: &LiliaTrajectoryView,
+    rows_with: impl Fn(&HashSet<String>) -> Vec<TimelineEntryRow>,
     id: &str,
 ) -> Option<Vec<String>> {
     let is_group = |row: &&TimelineEntryRow| row.role == TimelineRole::Group;
-    let folded = timeline_entries_from_harness(messages, Some(trajectory), &HashSet::new());
+    let folded = rows_with(&HashSet::new());
     let groups: HashSet<String> = folded
         .iter()
         .filter(is_group)
         .map(|row| row.id.clone())
         .collect();
-    let rows = timeline_entries_from_harness(messages, Some(trajectory), &groups);
+    let rows = rows_with(&groups);
     let at = rows.iter().position(|row| row.id == id)?;
     let group = rows[..at].iter().rfind(is_group).filter(|group| {
         rows[at..]
@@ -409,6 +442,7 @@ fn timeline_entry_from_projection_event(
         recalled_memories: display.recalled_memories,
         used_principles: display.used_principles,
         attached_files: display.attached_files,
+        plugin_card: None,
     }
 }
 
@@ -439,7 +473,8 @@ pub(crate) fn fold_consecutive_steps(
     for entry in entries {
         let foldable = match entry.role {
             TimelineRole::Step(kind) => {
-                kind.is_process()
+                entry.plugin_card.is_none()
+                    && kind.is_process()
                     && kind != StepKind::Thinking
                     && entry.tone != TimelineTone::Failed
             }
@@ -538,6 +573,7 @@ fn build_group_row(steps: &[TimelineEntryRow], expanded_ids: &HashSet<String>) -
         recalled_memories: Vec::new(),
         used_principles: Vec::new(),
         attached_files: Vec::new(),
+        plugin_card: None,
     }
 }
 

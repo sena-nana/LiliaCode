@@ -50,7 +50,7 @@ fn segment_connect_top(store: Store<WorkbenchStore>, seg_id: &str) -> bool {
             .conversation()
             .timeline()
             .timeline_entries()
-            .with(|rows| rows.last().is_some_and(|r| r.is_step())),
+            .with(|rows| rows.last().is_some_and(|r| r.is_on_rail())),
         _ => false,
     }
 }

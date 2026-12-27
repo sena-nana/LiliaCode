@@ -705,7 +705,7 @@ task_changed、限定项目与task_created、发布启用，然后离开自动�
 
 ### 记忆请求接线与任务完成入口
 
-新增跨边界`MemoryTurnInjection`契约，按任务与turn持久化注入决策（包含不注入结果）。全局／baseline／任务开关、条目启停、用户及当前项目范围、冷却控制进入真实Agent context；正文仅存在于typed memoryInjection一次，工作树additionalContext保持原义。同turn复用决策，不二次推进冷却；新turn在事务内取观察序号与已保存最高序号+1的较大值，防止compact后绑定变化使序号回退。
+新增跨边界`MemoryTurnInjection`契约（后由记忆的使用记录取代），按任务与turn持久化注入决策（包含不注入结果）。全局／baseline／任务开关、条目启停、用户及当前项目范围、冷却控制进入真实Agent context；正文仅存在于typed memoryInjection一次，工作树additionalContext保持原义。同turn复用决策，不二次推进冷却；新turn在事务内取观察序号与已保存最高序号+1的较大值，防止compact后绑定变化使序号回退。
 
 三项存储回归通过（`/tmp/lilia-memory-injection-store-tests.log`）；真实loopback四轮请求验证1注入、2冷却、3再注入、4关闭，并断言每次正文出现0或1次、重试checkpoint不变（`/tmp/lilia-memory-wire-test.log`）。普通UI连续发送回放正在执行，以上不是普通入口验收的替代。
 
@@ -823,7 +823,7 @@ NanaUI 控件字体测量第一轮真实字体测试通过，但进一步审查�
 
 冻结候选 `2b215d1062924acbb441abc5a0fcbfdc0b85d18bf202f930d35a494b29acdc05`（118文件）干净重放哈希一致；`maxlength-tests.log` 5项正常 adapter/clipboard/IME 测试和 `maxlength-runtime.log` 832项 runtime 通过。此为 resize 前候选，当前源码已继续推进。
 
-Memory 字段改为历史独立标签加6px间距，保留原输入实体和事件分派；标签与空组文案消费既有 task-statuses 产品契约。作用域 radio 恢复12px字号和8px组间距，正文初始高度162、最小148、纵向拖动接通。浏览器 UA 默认尺寸仍无同平台历史构建，不推断像素一致。
+Memory 字段改为历史独立标签加6px间距，保留原输入实体和事件分派；标签与空组文案消费当时的 task-statuses 产品契约。作用域 radio 恢复12px字号和8px组间距，正文初始高度162、最小148、纵向拖动接通。浏览器 UA 默认尺寸仍无同平台历史构建，不推断像素一致。
 
 新增 `ui-drag` 调试命令只接受真实挂载、可见、启用且实际命中的起点，经过正常 Pointer Down/Move/Up；失败发送 Cancel。正文 grip 的调试观察来自实际 ComponentGeometry 和窗口变换，不使用固定坐标或业务 resize helper。知识场景新增正常滚动、拖动48px、权威正文未改变及截图取证；真实窗口场景尚未执行。
 

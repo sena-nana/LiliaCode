@@ -45,4 +45,5 @@ product_id!(WorkflowRunId, "workflow_run_id");
 product_id!(AssignmentId, "assignment_id");
 product_id!(ArtifactId, "artifact_id");
 product_id!(ProjectAssetId, "project_asset_id");
+product_id!(MemoryId, "memory_id");
 product_id!(BindingId, "binding_id");

@@ -8,17 +8,16 @@ use nana_ui::runtime::view::{
     reveal_within, status_badge, use_context, when, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Button, Chip, ControlSize, DiffHunk, DiffLayout, DiffReviewActions,
-    DiffView, IconGlyph, JustifySpec, LengthSpec, NodeStyle, PositionSpec, ScrollAxes, ScrollView,
+    Activate, AlignSpec, Button, ControlSize, DiffHunk, DiffLayout, DiffReviewActions, DiffView,
+    IconGlyph, JustifySpec, LengthSpec, NodeStyle, PositionSpec, ScrollAxes, ScrollView,
     SemanticColorRole, Stack, StatusTone, Text,
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingRole, SpacingStep, ThemeToken, TypeRole, space};
 
-use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg};
-use crate::panels::horizontal_scroll_strip;
-use crate::panels::settings::scope_label_zh;
+use crate::messages::{ConversationMsg, DesktopMessage};
+use crate::panels::plugin_view::build_plugin_card;
 use crate::store::{
-    ConversationStoreStoreFields, SettingsSection, TimelineStoreStoreFields, WorkbenchStore,
+    ConversationStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore,
     WorkbenchStoreStoreFields, active_conversation_capabilities,
 };
 use crate::target_ids::{self, bind_target};
@@ -36,6 +35,7 @@ use super::timeline_primitives::{
 };
 use super::turn_result::build_turn_result;
 use super::undo_row::build_undo_rows;
+use super::used_memories::build_used_memories;
 
 /// Widest a user bubble grows before it wraps.
 pub(crate) const BUBBLE_MAX_WIDTH: f32 = 620.0;
@@ -53,7 +53,14 @@ where
     let inner = match role {
         TimelineRole::User => user_row(row).into_any(),
         TimelineRole::Reply => reply_row(row).into_any(),
-        TimelineRole::Step(_) | TimelineRole::Group => step_row(row, wb).into_any(),
+        TimelineRole::Step(_) | TimelineRole::Group => dynamic(
+            move || row.plugin_card().get(),
+            move |card| match card {
+                Some(card) => build_plugin_card(row, card),
+                None => step_row(row, wb).into_any(),
+            },
+        )
+        .into_any(),
     };
     let match_row_id = row_id.clone();
     let excerpt_source = row.markdown();
@@ -342,50 +349,10 @@ where
     )
     .children(markdown_view(row, TimelineRole::Reply));
 
-    let memory_pills = when(
-        move || !row.recalled_memories().get().is_empty(),
-        move || {
-            let dispatcher = use_context::<DesktopDispatcher>();
-            let items = row.recalled_memories().get();
-            let pills: Vec<_> = items
-                .into_iter()
-                .take(4)
-                .map(|mem| {
-                    let dispatcher = dispatcher.clone();
-                    let scope = scope_label_zh(&mem.scope);
-                    let label = format!("记忆引用：{} ({scope})", mem.title);
-                    let spoken = format!("在记忆设置中查看 {}（{scope}）", mem.title);
-                    widget(
-                        Chip::new(label)
-                            .size(ControlSize::Small)
-                            .accessible_name(spoken),
-                    )
-                    .on_cx(move |_, _: &Activate, _cx| {
-                        if let Some(d) = &dispatcher {
-                            d.dispatch(
-                                SettingsMsg::SelectSettingsSection(SettingsSection::Memory).into(),
-                            );
-                        }
-                    })
-                })
-                .collect();
-            widget(horizontal_scroll_strip("记忆标签"))
-                .children(
-                    widget(
-                        Stack::row(0.0)
-                            .gap_step(SpacingStep::Xs)
-                            .padding_step(SpacingStep::Xxs, SpacingStep::Xxs),
-                    )
-                    .children(pills),
-                )
-                .into_any()
-        },
-    );
-
     let actions = actions_row(row, reveal, false);
     let reply_body = reveal
         .listen(widget(timeline_body_column(SpacingStep::Xs).hittable()))
-        .children((body, memory_pills, actions));
+        .children((body, build_used_memories(row), actions));
 
     build_rail_row(
         AlignSpec::Baseline,
@@ -422,7 +389,7 @@ where
                 let Some(idx) = rows.iter().position(|r| r.id == top_row_id) else {
                     return false;
                 };
-                idx > 0 && rows[idx - 1].is_step()
+                idx > 0 && rows[idx - 1].is_on_rail()
             })
         })
     };
@@ -434,7 +401,7 @@ where
                     return Some(false);
                 };
                 if idx + 1 < rows.len() {
-                    Some(rows[idx + 1].is_step())
+                    Some(rows[idx + 1].is_on_rail())
                 } else {
                     None
                 }

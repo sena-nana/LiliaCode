@@ -7,12 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use lilia_contracts::{Actor, IdempotencyKey, MemoryAuthor, ProductCommandMeta};
 use lilia_harness::{
     LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaProfileSpec, LiliaProviderConfig,
-    MemoryScope, MemorySource, ProductWorkflowRunStatus, ReloadOptions, SaveAutomationInput,
-    SaveMemoryInput, ScaffoldPluginRequest, SubAgentRunStatus, SubagentExecutionMode,
-    SubagentSpawnRequest, SubagentTaskSpec, UserPluginKind,
+    ProductWorkflowRunStatus, ReloadOptions, SaveAutomationInput, ScaffoldPluginRequest,
+    SubAgentRunStatus, SubagentExecutionMode, SubagentSpawnRequest, SubagentTaskSpec,
+    UserPluginKind,
 };
+use lilia_product::{MemoryChange, MemoryPatch, MemoryPlace, ProductCommand};
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
 use mutsuki_agent_contracts::{AgentRunStatus, CredentialRef};
@@ -344,6 +346,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
                 tasks: vec![
                     SubagentTaskSpec {
                         prompt: "CHILD_PARALLEL_A".into(),
+                        title: None,
                         role: Some("analyst-a".into()),
                         allowed_tools: vec!["workspace.read_file".into()],
                         max_steps: Some(2),
@@ -354,6 +357,7 @@ fn m10_subagent_agent_as_tool_parallel_delegation_scope_and_abort() {
                     },
                     SubagentTaskSpec {
                         prompt: "CHILD_PARALLEL_B".into(),
+                        title: None,
                         role: Some("analyst-b".into()),
                         allowed_tools: vec!["workspace.read_file".into()],
                         max_steps: Some(2),
@@ -518,19 +522,12 @@ fn m10_memory_auto_extraction_crud_and_context_provider_injection() {
         .create_conversation(Some(&project.id), "Memory E2E")
         .expect("create task");
 
-    // Manual memory CRUD
-    let manual = runtime
-        .save_memory(SaveMemoryInput {
-            id: None,
-            scope: MemoryScope::Global,
-            project_id: None,
-            conversation_id: None,
-            title: "Coding Style".into(),
-            content: "MANUAL_MEMORY_TOKEN_RUST2024".into(),
-            tags: vec!["rust".into()],
-            source: MemorySource::Manual,
-        })
-        .expect("save manual memory");
+    support::save_memory(
+        &runtime,
+        MemoryPlace::Global,
+        "Coding Style",
+        "MANUAL_MEMORY_TOKEN_RUST2024",
+    );
 
     // Turn 1: explicit directive triggers post-turn auto-extraction into product.db
     let run1 = runtime
@@ -541,13 +538,20 @@ fn m10_memory_auto_extraction_crud_and_context_provider_injection() {
         .expect("turn 1");
     assert_eq!(run1.status, AgentRunStatus::Completed);
 
-    let all_memories = runtime.list_memories(None, None).expect("list memories");
-    assert!(
-        all_memories
-            .iter()
-            .any(|m| m.source == MemorySource::AutoExtracted
-                && m.content.contains("AUTO_MEMORY_TOKEN_NANAUI")),
-        "expected auto-extracted memory in product.db, got: {all_memories:?}"
+    let memories = runtime.product_service().memories().unwrap();
+    let found = memories
+        .iter()
+        .find(|memory| memory.content.text.contains("AUTO_MEMORY_TOKEN_NANAUI"))
+        .expect("a memory from the turn");
+    assert_eq!(found.origin, MemoryAuthor::AutoExtracted);
+    assert_eq!(found.project_id.as_ref(), Some(&project.id));
+    let versions = runtime
+        .product_service()
+        .memory_versions(&found.id, None, 10)
+        .unwrap();
+    assert_eq!(
+        versions.items[0].conversation_id.as_ref(),
+        Some(&conversation.id)
     );
 
     // Turn 2: `lilia.context.memory` must inject BOTH manual & auto-extracted memories into the HTTP model request!
@@ -572,14 +576,100 @@ fn m10_memory_auto_extraction_crud_and_context_provider_injection() {
         req2_text.contains("AUTO_MEMORY_TOKEN_NANAUI"),
         "expected auto-extracted memory injected into Turn 2 HTTP request: {req2_text}"
     );
+}
 
-    assert!(runtime.delete_memory(&manual.id).expect("delete manual"));
-    assert!(
-        runtime
-            .get_memory(&manual.id)
-            .expect("get deleted")
-            .is_none()
-    );
+/// Answers every request with a text of its own and returns the requests as they came in.
+fn answering_server(count: usize) -> (String, thread::JoinHandle<Vec<Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        (0..count)
+            .map(|number| {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let (_, body) = read_http_request(&mut stream);
+                let answer = json!({ "role": "assistant", "content": format!("Answer {number}") });
+                write_http_json_response(
+                    &mut stream,
+                    &json!({
+                        "id": format!("chatcmpl-{number}"),
+                        "object": "chat.completion",
+                        "model": "gpt-4o-mini",
+                        "choices": [{ "index": 0, "message": answer, "finish_reason": "stop" }],
+                        "usage": { "prompt_tokens": 18, "completion_tokens": 5, "total_tokens": 23 }
+                    }),
+                );
+                body
+            })
+            .collect()
+    });
+    (endpoint, server)
+}
+
+#[test]
+fn memories_are_sent_with_their_message_and_not_again() {
+    let home = tempfile::tempdir().expect("temp home");
+    let ws = tempfile::tempdir().expect("temp ws");
+    std::fs::write(ws.path().join("AGENTS.md"), "RULES_OF_THE_PROJECT").unwrap();
+    let (endpoint, server) = answering_server(3);
+    let runtime = LiliaHarnessRuntime::open_with_options(
+        support::writer(home.path()),
+        LiliaMode::Standard,
+        LiliaHarnessOptions {
+            workspace_root: Some(ws.path().to_path_buf()),
+            providers: vec![openai_provider(endpoint)],
+            default_provider_id: Some("m10-provider".into()),
+            ..Default::default()
+        },
+    )
+    .expect("open runtime");
+    let project = runtime
+        .create_project("P", Some(&ws.path().to_string_lossy()))
+        .unwrap();
+    let conversation = runtime.create_conversation(Some(&project.id), "C").unwrap();
+    for word in ["postgresql", "wgpu"] {
+        let memory =
+            support::save_memory(&runtime, MemoryPlace::Global, word, &format!("ON_{word}"));
+        let key = IdempotencyKey::new(word).unwrap();
+        let mut meta = ProductCommandMeta::create(word, key).unwrap();
+        meta.actor = Some(Actor::User);
+        meta.expected_revision = Some(memory.revision.into());
+        let patch = MemoryPatch {
+            always: Some(false),
+            ..MemoryPatch::default()
+        };
+        let change = MemoryChange::Edit(patch);
+        let command = ProductCommand::ChangeMemory {
+            id: memory.id,
+            change,
+        };
+        let service = runtime.product_service();
+        service.execute(&meta, &command).unwrap();
+    }
+    for prompt in ["first PostgreSQL", "second WGPU", "third"] {
+        let run = runtime.run_conversation_prompt(&conversation.id, prompt);
+        assert_eq!(run.unwrap().status, AgentRunStatus::Completed);
+    }
+    let requests = server.join().expect("server thread");
+    let given = |word: &str| -> Vec<bool> {
+        let texts = requests.iter().map(request_messages_text);
+        texts.map(|text| text.contains(word)).collect()
+    };
+    assert_eq!(given("ON_postgresql"), [true, false, false]);
+    assert_eq!(given("ON_wgpu"), [false, true, false]);
+
+    // Each request begins with the fixed context and all finished turns of the one before, so that
+    // the provider can reuse them.
+    let messages = |request: &Value| request["messages"].as_array().unwrap().clone();
+    for (number, pair) in requests.windows(2).enumerate() {
+        let (before, after) = (messages(&pair[0]), messages(&pair[1]));
+        let mut pairs = before.iter().zip(&after);
+        let first_changed = pairs.position(|(one, other)| one != other).unwrap();
+        let of_turns = before[..first_changed]
+            .iter()
+            .filter(|message| message["role"] != "system");
+        assert_eq!(of_turns.count(), number * 2);
+        assert_eq!(after[first_changed]["role"], "user");
+    }
 }
 
 #[test]
@@ -751,10 +841,11 @@ fn m10_legacy_import_custom_profiles_and_creator_live_reload_profile_sync() {
     runtime
         .scaffold_user_plugin(scaffold_req)
         .expect("scaffold process plugin");
+    support::allow_plugin(&runtime, "live-echo");
     let receipt = runtime
         .reload_user_plugin_live("live-echo", &ReloadOptions::default())
         .expect("live reload process plugin");
-    assert_eq!(receipt.generation, 1);
+    assert_eq!(receipt.generation, 2);
     assert!(receipt.live_process_attached);
 
     for profile_id in [
@@ -843,13 +934,16 @@ fn legacy_import_populates_memories_automations_and_hydrates_conversation_messag
     assert_eq!(report.imported.automations, 1);
     assert_eq!(report.imported.messages, 2);
 
-    // 1. Memory visible in MemoryService
-    let memories = runtime
-        .list_memories(Some(MemoryScope::Project), Some("proj-leg"))
-        .expect("list project memories");
+    // 1. Memory visible
+    let memories = runtime.product_service().memories().expect("list memories");
     assert_eq!(memories.len(), 1);
-    assert_eq!(memories[0].title, "conventions");
-    assert_eq!(memories[0].content, "Use strict clippy");
+    assert_eq!(memories[0].content.title, "conventions");
+    assert_eq!(memories[0].content.text, "Use strict clippy");
+    assert_eq!(memories[0].origin, MemoryAuthor::Imported);
+    assert_eq!(
+        memories[0].project_id.as_ref().map(|id| id.as_str()),
+        Some("proj-leg")
+    );
 
     // 2. Automation keeps interval_secs=300 and project_id='proj-leg'
     let automations = runtime.list_automations().expect("list automations");

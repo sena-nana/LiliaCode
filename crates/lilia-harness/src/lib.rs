@@ -1,3 +1,4 @@
+mod agent_catalog;
 mod answered_by;
 pub mod ask_user;
 pub mod attachments;
@@ -39,6 +40,7 @@ pub mod profile_store;
 mod project_commands;
 mod project_overview;
 pub mod prompt_engine;
+mod provided_memories;
 pub mod provider_config;
 pub mod proxy_bridge;
 pub mod remote_bridge;
@@ -50,6 +52,7 @@ mod session_digest;
 pub mod session_store;
 pub mod subagent;
 mod subagent_approval;
+mod subagent_run;
 mod taken_answers;
 mod task_outputs;
 pub mod terminal;
@@ -63,6 +66,7 @@ pub mod usage_stats;
 mod waiting_approval;
 mod workflow_runs;
 
+pub use agent_catalog::{AgentCatalog, AgentListing, AgentOrigin, AgentTools};
 pub use ask_user::{
     ASK_USER_TOOL_NAME, AskUserAnswer, AskUserForm, AskUserOption, AskUserQuestion,
     AskUserResponsePayload, ask_user_tool_descriptor, build_ask_user_resolution,
@@ -108,9 +112,7 @@ pub use conversation_workspace::{
     WorktreeRemoval, directory_size,
 };
 pub use directory_settings::{DirectorySettings, changed_hook};
-pub use domain_views::{
-    DomainItemSummary, DomainSummary, read_domain_summary, read_domain_summary_with_memories,
-};
+pub use domain_views::{DomainItemSummary, DomainSummary, read_domain_summary};
 pub use dropped_answers::{DroppedAnswers, DroppedFilesRestore};
 pub use editor_context::{EditorContext, EditorFile, EditorSelection, is_private_file};
 pub use engine::{
@@ -145,15 +147,15 @@ pub use lilia_plugin_coding::{
     LspCompletionItem, LspDiagnostic, LspFileDiagnostics, LspHoverResult, LspLocation, LspManager,
     LspPosition, LspRange, LspServerConfig, MergePreflight, PullRequest, PullRequestOutcome,
     PullRequestSupport, ShownHunk, SymbolEntry, SymbolKind, WorktreeInfo, WorktreeUnfinished,
-    extract_file_outline, file_uri_to_path, git_head_commit, git_moved_on_since,
-    git_show_commit,
+    extract_file_outline, file_uri_to_path, git_head_commit, git_moved_on_since, git_show_commit,
 };
 pub use lilia_plugin_creator::{
-    CreatorPluginRuntime, LoadedPluginSnapshot, PluginDeleteReceipt, PluginReloadReceipt,
-    PluginUnloadReceipt, PluginValidationReport, ProcessConformanceReport, ProcessHandshakeResult,
-    ReloadOptions, RuntimeIntrospection, RuntimeScopeSummary, ScaffoldPluginRequest,
-    ScaffoldPluginResult, UserPluginEntrypoint, UserPluginKind, UserPluginManifest,
-    UserPluginSummary, UserPluginToolSpec, ValidationOptions,
+    ActiveInterface, CreatorPluginRuntime, LoadedPluginSnapshot, PluginContents,
+    PluginDeleteReceipt, PluginReloadReceipt, PluginTool, PluginUnloadReceipt,
+    PluginValidationReport, ProcessConformanceReport, ProcessHandshakeResult, ReloadOptions,
+    RuntimeIntrospection, RuntimeScopeSummary, ScaffoldPluginRequest, ScaffoldPluginResult,
+    UserPluginEntrypoint, UserPluginKind, UserPluginManifest, UserPluginSummary,
+    UserPluginToolSpec, ValidationOptions,
 };
 pub use lilia_plugin_extensions::{
     DEFAULT_HOOK_TIMEOUT_MS, ExtensionsError, HookCommandDecision, HookConfigStore,
@@ -208,15 +210,14 @@ pub use lilia_storage::{
     LegacyImportCounts, LegacyImportPreview, LegacyImportReport, MigrationRunRecord,
 };
 pub use lilia_storage::{
-    ProjectCommand, ProjectCommandDetail, ProjectCommandForm, ProjectCommandKind, visible,
+    InterfaceChoice, PluginConsent, PluginStart, ProjectCommand, ProjectCommandDetail,
+    ProjectCommandForm, ProjectCommandKind, visible,
 };
 pub use mcp_directories::WindowWorkspace;
 pub use memory_service::{
-    ExtractedMemoryCandidate, MEMORY_CONTEXT_PLUGIN_ID, MEMORY_CONTEXT_PROVIDER_ID,
-    MEMORY_DELETE_TOOL_NAME, MEMORY_SAVE_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME,
-    MEMORY_TOOLS_PLUGIN_ID, MEMORY_UPDATE_TOOL_NAME, MemoryRecord, MemoryScope, MemoryService,
-    MemorySource, SaveMemoryInput, extract_memories_from_turn, memory_tool_descriptors,
-    memory_tools_plugin,
+    ExtractedMemoryCandidate, MEMORY_CONTEXT_PROVIDER_ID, MEMORY_SAVE_TOOL_NAME,
+    MEMORY_SEARCH_TOOL_NAME, MEMORY_TOOLS_PLUGIN_ID, MemoryService, extract_memories_from_turn,
+    memory_tool_descriptors, memory_tools_plugin,
 };
 pub use message_search::{Excerpt, FoundMessage, FoundMessages, MessageSearch, TextQuery};
 pub use mode::{
@@ -291,11 +292,14 @@ pub use subagent::{
     SUBAGENT_SPAWN_TOOL_NAME, SUBAGENT_TOOL_PROTOCOL, SessionWorkspaceOverrides,
     SubagentApprovalBroker, SubagentExecutionMode, SubagentExecutionResult,
     SubagentLiveSubscription, SubagentLiveUpdate, SubagentManager, SubagentNode, SubagentRecord,
-    SubagentRunOutcome, SubagentSpawnRequest, SubagentTaskSpec, SubagentTranscriptEntry,
-    SubagentWorktreeDiff, SubagentWorktreeMergeResult, discover_custom_agents,
-    intersect_delegation_policy, project_subagent_tree,
+    SubagentRunOutcome, SubagentSpawnRequest, SubagentTaskSpec, SubagentWorktreeDiff,
+    SubagentWorktreeMergeResult, discover_custom_agents, intersect_delegation_policy,
+    project_subagent_tree,
 };
 pub use subagent_approval::{PendingSubagentApproval, SubagentApprovalQueue};
+pub use subagent_run::{
+    SubagentOverview, SubagentProgress, SubagentStepState, SubagentTranscriptEntry,
+};
 pub use task_outputs::{
     OutputFile, OutputOrigin, OutputScreenshot, OutputTest, OutputsOf, TaskOutputs,
     TaskOutputsReader,
@@ -310,7 +314,7 @@ pub use timeline_projection::{
     TimelineStepKind, TimelineTone, project_trajectory_to_timeline_events,
 };
 pub use todo::{TODO_WRITE_TOOL_NAME, TodoItem, TodoStatus};
-pub use trajectory::{LiliaTrajectoryView, RecalledMemoryRef, pending_approvals_from_events};
+pub use trajectory::{LiliaTrajectoryView, pending_approvals_from_events};
 pub use turn_summary::{CheckKind, CheckOutcome, TestCount, TurnCheck, TurnSummary};
 pub use usage_stats::{
     DEFAULT_USAGE_HEATMAP_WEEKS, GlobalUsageStats, ModelUsageStats, UsageHeatmapDay,

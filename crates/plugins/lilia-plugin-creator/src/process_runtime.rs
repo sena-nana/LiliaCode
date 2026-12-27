@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use lilia_contracts::{PluginUi, UiRefusal, visible};
 use lilia_platform::process_tree::ProcessTreeGuard;
 use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentPermissionMode, AgentResult,
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::CreatorError;
-use crate::manifest::{UserPluginEntrypoint, UserPluginManifest, UserPluginToolSpec};
+use crate::manifest::{PluginTool, UserPluginEntrypoint, UserPluginManifest, UserPluginToolSpec};
 
 /// Mutsuki plugin ID hosting dynamically reloaded user plugins.
 pub const USER_PLUGINS_HOST_PLUGIN_ID: &str = "lilia.plugin.creator.user_plugins";
@@ -39,6 +40,8 @@ pub const USER_PLUGIN_TOOL_PROTOCOL: &str = "lilia.creator.user_plugin/execute@1
 
 const STDERR_BUFFER_LIMIT: usize = 16 * 1024;
 const SHUTDOWN_GRACE_MS: u64 = 300;
+/// What a plugin may take to answer while LiliaCode opens, whatever it says of its calls.
+const MAX_START_TIMEOUT: Duration = Duration::from_secs(30);
 const SECRET_SUBSTRINGS: &[&str] = &["API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"];
 const SECRET_PREFIXES: &[&str] = &[
     "AWS_",
@@ -90,19 +93,29 @@ pub struct LoadedPluginSnapshot {
     pub live_process: bool,
 }
 
-type PendingRpcMap = HashMap<u64, mpsc::Sender<Result<Value, CreatorError>>>;
+type Answer = Result<Value, CreatorError>;
+type PendingRpcMap = HashMap<u64, mpsc::Sender<Answer>>;
+
+struct Line {
+    text: String,
+    /// Learns that the line could not be written.
+    sender: mpsc::Sender<Answer>,
+}
 
 /// Real newline-delimited JSON-RPC 2.0 stdio client for a process-isolated user plugin.
 pub struct ProcessPluginClient {
     plugin_id: String,
     default_timeout: Duration,
     next_id: AtomicU64,
-    stdin: Mutex<Option<ChildStdin>>,
+    /// Written by a thread of its own, because a program that does not read lets the writer wait.
+    lines: Mutex<Option<mpsc::Sender<Line>>>,
     child: Mutex<Option<Child>>,
     tree_guard: Mutex<Option<ProcessTreeGuard>>,
     pending: Arc<Mutex<PendingRpcMap>>,
     stderr_buf: Arc<Mutex<String>>,
     closed: Arc<AtomicBool>,
+    /// A request timed out, and nothing came from the process since.
+    silent: Arc<AtomicBool>,
 }
 
 impl ProcessPluginClient {
@@ -129,12 +142,12 @@ impl ProcessPluginClient {
         ProcessTreeGuard::configure_command(&mut cmd, true);
 
         let mut child = cmd.spawn().map_err(|err| {
-            CreatorError::Runtime(format!(
+            CreatorError::NotStarted(format!(
                 "failed to spawn user plugin `{plugin_id}` (`{resolved_command}`): {err}"
             ))
         })?;
         let tree_guard = ProcessTreeGuard::attach(&child);
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| CreatorError::Runtime("failed to capture plugin stdin".into()))?;
@@ -147,6 +160,7 @@ impl ProcessPluginClient {
         let pending: Arc<Mutex<PendingRpcMap>> = Arc::new(Mutex::new(HashMap::new()));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let silent = Arc::new(AtomicBool::new(false));
 
         if let Some(mut err_pipe) = stderr {
             let stderr_ref = Arc::clone(&stderr_buf);
@@ -178,8 +192,8 @@ impl ProcessPluginClient {
 
         {
             let pending_ref = Arc::clone(&pending);
-            let stderr_ref = Arc::clone(&stderr_buf);
             let closed_ref = Arc::clone(&closed);
+            let silent_ref = Arc::clone(&silent);
             let plugin_id_owned = plugin_id.to_owned();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stdout);
@@ -199,6 +213,7 @@ impl ProcessPluginClient {
                             let Some(id) = val.get("id").and_then(Value::as_u64) else {
                                 continue;
                             };
+                            silent_ref.store(false, Ordering::Release);
                             let sender =
                                 pending_ref.lock().ok().and_then(|mut map| map.remove(&id));
                             if let Some(tx) = sender {
@@ -223,35 +238,40 @@ impl ProcessPluginClient {
                     }
                 }
                 closed_ref.store(true, Ordering::Release);
-                let stderr_snapshot = stderr_ref
-                    .lock()
-                    .map(|g| g.trim().to_owned())
-                    .unwrap_or_default();
                 if let Ok(mut map) = pending_ref.lock() {
-                    for (_, tx) in map.drain() {
-                        let _ = tx.send(Err(CreatorError::Runtime(format!(
-                            "plugin `{plugin_id_owned}` process exited: {stderr_snapshot}"
-                        ))));
-                    }
+                    map.clear();
                 }
             });
         }
+
+        let (lines, to_write) = mpsc::channel::<Line>();
+        std::thread::spawn(move || {
+            for Line { text, sender } in to_write {
+                let written = stdin.write_all(text.as_bytes()).and_then(|_| stdin.flush());
+                if let Err(err) = written {
+                    let _ = sender.send(Err(CreatorError::NotSent(format!(
+                        "failed writing to the plugin: {err}"
+                    ))));
+                }
+            }
+        });
 
         Ok(Self {
             plugin_id: plugin_id.to_owned(),
             default_timeout: Duration::from_millis(entrypoint.timeout_ms.max(500)),
             next_id: AtomicU64::new(1),
-            stdin: Mutex::new(Some(stdin)),
+            lines: Mutex::new(Some(lines)),
             child: Mutex::new(Some(child)),
             tree_guard: Mutex::new(Some(tree_guard)),
             pending,
             stderr_buf,
             closed,
+            silent,
         })
     }
 
     pub fn handshake(&self) -> Result<ProcessHandshakeResult, CreatorError> {
-        let result = self.send_request("plugin/handshake", json!({}))?;
+        let result = self.send_request("plugin/handshake", json!({}), self.start_timeout())?;
         serde_json::from_value(result).map_err(|err| {
             CreatorError::Runtime(format!(
                 "invalid `plugin/handshake` response from `{}`: {err}",
@@ -261,7 +281,7 @@ impl ProcessPluginClient {
     }
 
     pub fn list_tools(&self) -> Result<Vec<UserPluginToolSpec>, CreatorError> {
-        let result = self.send_request("tools/list", json!({}))?;
+        let result = self.send_request("tools/list", json!({}), self.start_timeout())?;
         let tools_val = result.get("tools").cloned().unwrap_or_else(|| json!([]));
         serde_json::from_value(tools_val).map_err(|err| {
             CreatorError::Runtime(format!(
@@ -272,12 +292,26 @@ impl ProcessPluginClient {
     }
 
     pub fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, CreatorError> {
+        self.call_tool_within(name, arguments, self.default_timeout)
+    }
+
+    fn start_timeout(&self) -> Duration {
+        self.default_timeout.min(MAX_START_TIMEOUT)
+    }
+
+    fn call_tool_within(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+    ) -> Result<Value, CreatorError> {
         let result = self.send_request(
             "tools/call",
             json!({
                 "name": name,
                 "arguments": arguments,
             }),
+            timeout,
         )?;
         Ok(result.get("output").cloned().unwrap_or(result))
     }
@@ -295,13 +329,14 @@ impl ProcessPluginClient {
                 "input": input,
                 "query": query,
             }),
+            self.default_timeout,
         )?;
         Ok(result.get("output").cloned().unwrap_or(result))
     }
 
     pub fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.stdin.lock() {
+        if let Ok(mut guard) = self.lines.lock() {
             guard.take();
         }
         if let Ok(mut guard) = self.child.lock()
@@ -334,15 +369,26 @@ impl ProcessPluginClient {
         }
     }
 
-    fn send_request(&self, method: &str, params: Value) -> Result<Value, CreatorError> {
+    fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CreatorError> {
         if self.closed.load(Ordering::Acquire) {
             let stderr = self
                 .stderr_buf
                 .lock()
                 .map(|g| g.trim().to_owned())
                 .unwrap_or_default();
-            return Err(CreatorError::Runtime(format!(
+            return Err(CreatorError::NotSent(format!(
                 "plugin `{}` process is closed: {stderr}",
+                self.plugin_id
+            )));
+        }
+        if self.silent.load(Ordering::Acquire) {
+            return Err(CreatorError::NotSent(format!(
+                "plugin `{}` has not answered since a request timed out",
                 self.plugin_id
             )));
         }
@@ -353,7 +399,17 @@ impl ProcessPluginClient {
                 .pending
                 .lock()
                 .map_err(|_| CreatorError::Runtime("plugin pending map poisoned".into()))?;
-            map.insert(id, tx);
+            map.insert(id, tx.clone());
+        }
+        // Those that wait when the process ends are told so once.
+        if self.closed.load(Ordering::Acquire) {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+            return Err(CreatorError::NotSent(format!(
+                "plugin `{}` process has ended",
+                self.plugin_id
+            )));
         }
         let mut encoded = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
@@ -363,50 +419,61 @@ impl ProcessPluginClient {
         }))?;
         encoded.push('\n');
 
-        {
-            let mut guard = self
-                .stdin
+        let line = Line {
+            text: encoded,
+            sender: tx,
+        };
+        let is_open = {
+            let lines = self
+                .lines
                 .lock()
                 .map_err(|_| CreatorError::Runtime("plugin stdin mutex poisoned".into()))?;
-            let Some(stdin) = guard.as_mut() else {
-                if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&id);
-                }
-                return Err(CreatorError::Runtime(format!(
-                    "plugin `{}` stdin closed",
-                    self.plugin_id
-                )));
-            };
-            if let Err(err) = stdin
-                .write_all(encoded.as_bytes())
-                .and_then(|_| stdin.flush())
-            {
-                if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&id);
-                }
-                return Err(CreatorError::Runtime(format!(
-                    "failed writing `{method}` to plugin `{}`: {err}",
-                    self.plugin_id
-                )));
+            lines.as_ref().is_some_and(|lines| lines.send(line).is_ok())
+        };
+        if !is_open {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
             }
+            return Err(CreatorError::NotSent(format!(
+                "plugin `{}` stdin closed",
+                self.plugin_id
+            )));
         }
 
-        match rx.recv_timeout(self.default_timeout) {
-            Ok(res) => res,
+        let effect = if method == "tools/call" {
+            "; whether the call took effect is not known, so check before repeating it"
+        } else {
+            ""
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(res) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&id);
+                }
+                res
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(mut map) = self.pending.lock() {
                     map.remove(&id);
                 }
-                Err(CreatorError::Runtime(format!(
-                    "plugin `{}` timed out on `{method}` after {}ms",
+                self.silent.store(true, Ordering::Release);
+                Err(CreatorError::TimedOut(format!(
+                    "plugin `{}` timed out on `{method}` after {}ms{effect}",
                     self.plugin_id,
-                    self.default_timeout.as_millis()
+                    timeout.as_millis()
                 )))
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CreatorError::Runtime(format!(
-                "plugin `{}` disconnected during `{method}`",
-                self.plugin_id
-            ))),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let stderr = self
+                    .stderr_buf
+                    .lock()
+                    .map(|g| g.trim().to_owned())
+                    .unwrap_or_default();
+                Err(CreatorError::Exited(format!(
+                    "plugin `{}` process exited during `{method}`{effect}: {stderr}",
+                    self.plugin_id
+                )))
+            }
         }
     }
 }
@@ -458,6 +525,61 @@ pub fn resolve_plugin_entrypoint(
     None
 }
 
+/// Starts the program of a plugin and learns its tools, with whether each asks.
+pub(crate) fn start_plugin(
+    plugin_dir: &Path,
+    manifest: &UserPluginManifest,
+    entrypoint: &UserPluginEntrypoint,
+) -> Result<
+    (
+        ProcessPluginClient,
+        ProcessHandshakeResult,
+        Vec<UserPluginToolSpec>,
+    ),
+    CreatorError,
+> {
+    let wrong = |error: String, shown: &str| CreatorError::ValidationFailed {
+        plugin_id: manifest.plugin_id.clone(),
+        errors: vec![error],
+        shown: vec![shown.to_owned()],
+    };
+    let client = ProcessPluginClient::spawn(&manifest.plugin_id, plugin_dir, entrypoint)?;
+    let handshake = client.handshake()?;
+    if handshake.plugin_id != manifest.plugin_id {
+        return Err(wrong(
+            format!(
+                "handshake plugin_id `{}` does not match manifest `{}`",
+                handshake.plugin_id, manifest.plugin_id
+            ),
+            "程序回应的编号与 manifest.json 中的不同",
+        ));
+    }
+    let mut listed_tools = client.list_tools()?;
+    for spec in &mut listed_tools {
+        spec.requires_approval = Some(manifest.asks(spec));
+        if !spec.input_schema.is_null() && !spec.input_schema.is_object() {
+            return Err(wrong(
+                format!(
+                    "conformance failure: tool `{}` input_schema must be a JSON object",
+                    spec.name
+                ),
+                &format!("工具“{}”的参数格式不正确", visible(&spec.name)),
+            ));
+        }
+    }
+    for expected in &manifest.tools {
+        if !listed_tools.iter().any(|t| &t.name == expected) {
+            return Err(wrong(
+                format!(
+                    "conformance failure: manifest tool `{expected}` missing from `tools/list`"
+                ),
+                &format!("程序没有提供工具“{}”", visible(expected)),
+            ));
+        }
+    }
+    Ok((client, handshake, listed_tools))
+}
+
 /// Runs a real spawn + handshake + `tools/list` schema conformance check (plus non-destructive
 /// probe when safe) against an executable user plugin and returns both the report and live client.
 pub fn run_process_conformance_and_keep_client(
@@ -468,66 +590,15 @@ pub fn run_process_conformance_and_keep_client(
         CreatorError::ValidationFailed {
             plugin_id: manifest.plugin_id.clone(),
             errors: vec!["plugin manifest has no runnable `entrypoint` or built binary".into()],
+            shown: vec!["没有可以启动的程序".to_owned()],
         }
     })?;
-
-    let client = ProcessPluginClient::spawn(&manifest.plugin_id, plugin_dir, &entrypoint)?;
-    let handshake = match client.handshake() {
-        Ok(h) => h,
-        Err(err) => {
-            client.shutdown();
-            return Err(err);
-        }
-    };
-    if handshake.plugin_id != manifest.plugin_id {
-        client.shutdown();
-        return Err(CreatorError::ValidationFailed {
-            plugin_id: manifest.plugin_id.clone(),
-            errors: vec![format!(
-                "handshake plugin_id `{}` does not match manifest `{}`",
-                handshake.plugin_id, manifest.plugin_id
-            )],
-        });
-    }
-
-    let mut listed_tools = match client.list_tools() {
-        Ok(tools) => tools,
-        Err(err) => {
-            client.shutdown();
-            return Err(err);
-        }
-    };
-    for spec in &mut listed_tools {
-        if let Some(manifest_spec) = manifest.tool_specs.iter().find(|s| s.name == spec.name) {
-            spec.requires_approval |= manifest_spec.requires_approval;
-        }
-        if !spec.input_schema.is_null() && !spec.input_schema.is_object() {
-            client.shutdown();
-            return Err(CreatorError::ValidationFailed {
-                plugin_id: manifest.plugin_id.clone(),
-                errors: vec![format!(
-                    "conformance failure: tool `{}` input_schema must be a JSON object",
-                    spec.name
-                )],
-            });
-        }
-    }
-    for expected in &manifest.tools {
-        if !listed_tools.iter().any(|t| &t.name == expected) {
-            client.shutdown();
-            return Err(CreatorError::ValidationFailed {
-                plugin_id: manifest.plugin_id.clone(),
-                errors: vec![format!(
-                    "conformance failure: manifest tool `{expected}` missing from `tools/list`"
-                )],
-            });
-        }
-    }
+    let (client, handshake, listed_tools) = start_plugin(plugin_dir, manifest, &entrypoint)?;
 
     // Only issue a `tools/call` probe when a tool is explicitly non-privileged and has no required
     // input fields, avoiding unintended side effects or schema rejection on arbitrary user tools.
     let probe_candidate = listed_tools.iter().find(|spec| {
-        !spec.requires_approval
+        !spec.asks()
             && spec
                 .input_schema
                 .get("required")
@@ -535,7 +606,7 @@ pub fn run_process_conformance_and_keep_client(
                 .is_none_or(Vec::is_empty)
     });
     let (probe_tool, probe_output) = if let Some(first) = probe_candidate {
-        match client.call_tool(&first.name, json!({})) {
+        match client.call_tool_within(&first.name, json!({}), client.start_timeout()) {
             Ok(output) => (Some(first.name.clone()), Some(output)),
             Err(err) => {
                 client.shutdown();
@@ -581,12 +652,12 @@ pub fn descriptor_for_user_tool(plugin_id: &str, spec: &UserPluginToolSpec) -> A
     };
     let mut descriptor = ToolBuilder::for_protocol::<UserPluginToolProtocol>(&spec.name, &desc)
         .input_schema(schema)
-        .side_effect(if spec.requires_approval {
+        .side_effect(if spec.asks() {
             ToolSideEffect::ExternalWrite
         } else {
             ToolSideEffect::None
         })
-        .requires_approval(spec.requires_approval)
+        .requires_approval(spec.asks())
         .build();
     descriptor.target_payload_mode = ToolTargetPayloadMode::ExecutionRequest;
     descriptor
@@ -594,6 +665,8 @@ pub fn descriptor_for_user_tool(plugin_id: &str, spec: &UserPluginToolSpec) -> A
 
 pub(crate) struct LoadedUserPlugin {
     pub plugin_id: String,
+    /// To be shown.
+    pub name: String,
     pub version: String,
     pub generation: u64,
     pub scope_id: String,
@@ -602,7 +675,17 @@ pub(crate) struct LoadedUserPlugin {
     pub client: Option<Arc<ProcessPluginClient>>,
     pub descriptors: Vec<AgentToolDescriptor>,
     pub context_providers: Vec<String>,
+    pub interface: Option<Result<PluginUi, UiRefusal>>,
 }
+
+/// What a loaded plugin offers to add to the interface.
+pub(crate) struct LoadedInterface {
+    pub plugin_id: String,
+    pub name: String,
+    pub ui: Result<PluginUi, UiRefusal>,
+}
+
+pub(crate) type LoadedContents = (Vec<PluginTool>, Option<Result<PluginUi, UiRefusal>>);
 
 /// Thread-safe runtime registry of live loaded user plugins and their tool routing table.
 #[derive(Default)]
@@ -613,6 +696,7 @@ pub struct CreatorPluginRuntime {
     retired_tools: Mutex<BTreeSet<String>>,
     allowlist_sync: Mutex<()>,
     respawning: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    changing: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 impl CreatorPluginRuntime {
@@ -706,18 +790,6 @@ impl CreatorPluginRuntime {
             .lock()
             .expect("creator runtime retired_tools mutex poisoned");
         let mut removed_tools = Vec::new();
-        if let Some(entry) = &removed_entry {
-            for desc in &entry.descriptors {
-                if routes
-                    .get(&desc.name)
-                    .is_some_and(|owner| owner == plugin_id)
-                {
-                    routes.remove(&desc.name);
-                }
-                retired.insert(desc.name.clone());
-                removed_tools.push(desc.name.clone());
-            }
-        }
         routes.retain(|tool, owner| {
             if owner == plugin_id {
                 retired.insert(tool.clone());
@@ -729,7 +801,6 @@ impl CreatorPluginRuntime {
         });
         ctx_routes.retain(|_, owner| owner != plugin_id);
         removed_tools.sort();
-        removed_tools.dedup();
         (removed_entry, removed_tools)
     }
 
@@ -775,8 +846,8 @@ impl CreatorPluginRuntime {
             .cloned()
     }
 
-    /// Executes a tool exposed by a dynamically loaded user plugin, auto-respawning the child
-    /// process once if its pipe/transport failed unexpectedly.
+    /// Executes a tool of a loaded user plugin. A process that had ended is started again, but a
+    /// request that reached it is never repeated, because it may have taken effect.
     pub fn execute_user_tool(
         &self,
         tool_name: &str,
@@ -788,23 +859,18 @@ impl CreatorPluginRuntime {
                 .lock()
                 .map_err(|_| CreatorError::Runtime("tool_routes mutex poisoned".into()))?;
             routes.get(tool_name).cloned().ok_or_else(|| {
-                CreatorError::InvalidInput(format!(
-                    "no loaded user plugin provides tool `{tool_name}`"
-                ))
+                CreatorError::invalid_input(
+                    format!("no loaded user plugin provides tool `{tool_name}`"),
+                    "扩展没有这个工具",
+                )
             })?
         };
         let client = self.get_plugin_client(&plugin_id)?;
         match client.call_tool(tool_name, arguments.clone()) {
-            Ok(val) => Ok(val),
-            Err(CreatorError::Runtime(_)) => {
-                if let Ok(fresh) = self.respawn_plugin_client(&plugin_id, &client) {
-                    return fresh.call_tool(tool_name, arguments);
-                }
-                Err(CreatorError::Runtime(format!(
-                    "user plugin `{plugin_id}` child process exited during `{tool_name}` and could not recover"
-                )))
-            }
-            Err(err) => Err(err),
+            Err(CreatorError::NotSent(_)) => self
+                .respawn_plugin_client(&plugin_id, &client)?
+                .call_tool(tool_name, arguments),
+            outcome => outcome,
         }
     }
 
@@ -906,15 +972,16 @@ impl CreatorPluginRuntime {
                 .lock()
                 .map_err(|_| CreatorError::Runtime("context_routes mutex poisoned".into()))?;
             routes.get(provider_id).cloned().ok_or_else(|| {
-                CreatorError::InvalidInput(format!(
-                    "no loaded user plugin provides context provider `{provider_id}`"
-                ))
+                CreatorError::invalid_input(
+                    format!("no loaded user plugin provides context provider `{provider_id}`"),
+                    "扩展没有提供这项背景信息",
+                )
             })?
         };
         let client = self.get_plugin_client(&plugin_id)?;
         let raw = match client.collect_context(provider_id, input.clone(), query) {
             Ok(val) => val,
-            Err(CreatorError::Runtime(_)) => {
+            Err(CreatorError::NotSent(_)) => {
                 let fresh = self.respawn_plugin_client(&plugin_id, &client)?;
                 fresh.collect_context(provider_id, input, query)?
             }
@@ -931,11 +998,11 @@ impl CreatorPluginRuntime {
         };
         let estimated_bytes = summary.len() as u64;
         let estimated_tokens = estimated_bytes.div_ceil(4).max(1);
-        let priority = raw
-            .get("priority")
-            .and_then(Value::as_i64)
-            .unwrap_or(0) as i32;
-        let required = raw.get("required").and_then(Value::as_bool).unwrap_or(false);
+        let priority = raw.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let required = raw
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Ok(ContextProviderResult {
             provider_id: provider_id.to_owned(),
             summary,
@@ -1008,6 +1075,55 @@ impl CreatorPluginRuntime {
             });
         }
         Ok(items)
+    }
+
+    /// Only one loads, unloads or deletes a plugin at a time, and the last one counts.
+    pub(crate) fn change_lock(&self, plugin_id: &str) -> Arc<Mutex<()>> {
+        self.changing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(plugin_id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// What the loaded plugins add to the interface, whether or not the user wants it.
+    pub(crate) fn interfaces(&self) -> Vec<LoadedInterface> {
+        let Ok(plugins) = self.plugins.lock() else {
+            return Vec::new();
+        };
+        let interface = |plugin: &LoadedUserPlugin| {
+            Some(LoadedInterface {
+                plugin_id: plugin.plugin_id.clone(),
+                name: plugin.name.clone(),
+                ui: plugin.interface.clone()?,
+            })
+        };
+        plugins.values().filter_map(interface).collect()
+    }
+
+    /// The tools and the interface of a loaded plugin, which may have changed on the disk since.
+    pub(crate) fn loaded_contents(&self, plugin_id: &str) -> Option<LoadedContents> {
+        let plugins = self.plugins.lock().ok()?;
+        let plugin = plugins.get(plugin_id)?;
+        let tools = plugin.descriptors.iter().map(|tool| PluginTool {
+            name: visible(&tool.name),
+            description: visible(&tool.description),
+            asks: tool.requires_approval,
+        });
+        Some((tools.collect(), plugin.interface.clone()))
+    }
+
+    /// The plugin that calls of `tool` go to.
+    pub fn plugin_of_tool(&self, tool: &str) -> Option<String> {
+        self.tool_routes.lock().ok()?.get(tool).cloned()
+    }
+
+    /// Whether calls of `tool` go to this plugin, rather than to one loaded later.
+    pub(crate) fn has_tool(&self, plugin_id: &str, tool: &str) -> bool {
+        self.tool_routes
+            .lock()
+            .is_ok_and(|routes| routes.get(tool).is_some_and(|owner| owner == plugin_id))
     }
 
     pub fn loaded_plugins(&self) -> Vec<LoadedPluginSnapshot> {
@@ -1368,7 +1484,8 @@ fn resolve_entrypoint_arg(plugin_dir: &Path, arg: &str) -> String {
     arg.to_owned()
 }
 
-fn filtered_plugin_env() -> BTreeMap<String, String> {
+/// The environment of LiliaCode without its keys.
+pub(crate) fn filtered_plugin_env() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for (k, v) in std::env::vars() {
         let upper = k.to_ascii_uppercase();

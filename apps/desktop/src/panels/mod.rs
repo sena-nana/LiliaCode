@@ -3,6 +3,7 @@ pub mod conversation;
 pub mod diff_view;
 pub mod files_view;
 pub mod left_rail;
+pub mod plugin_view;
 pub(crate) mod project_command;
 pub mod project_page;
 pub mod right_rail;
@@ -16,14 +17,15 @@ pub use conversation::{build_center_stage, build_timeline_row};
 pub use diff_view::build_diff_view;
 pub use files_view::build_files_view;
 pub use left_rail::{build_left_rail, build_settings_sidebar};
-use project_page::beside_outputs;
+pub use plugin_view::build_plugin_panel;
+use project_page::{beside_outputs, bring_into_view};
 pub use project_page::{
     build_automation_editor, build_complete_early_dialog, build_enlarged_diagram,
     build_new_milestone_dialog, build_new_task_dialog, build_project_page,
     build_start_early_dialog,
 };
 pub use right_rail::build_dock_tool_pane;
-pub use settings::build_settings_view;
+pub use settings::{build_merge_memories_dialog, build_settings_view};
 pub use status_bar::build_composer_footer_bar;
 pub use subagents_view::build_subagents_view;
 pub use terminal_view::{build_terminal_dock_view, build_terminal_view};
@@ -31,11 +33,14 @@ pub use terminal_view::{build_terminal_dock_view, build_terminal_view};
 use std::sync::Arc;
 
 use nana_ui::CardKind;
-use nana_ui::runtime::view::{AnyView, El, IntoProp, IntoView, status_badge, widget};
+use nana_ui::runtime::view::{
+    AnyView, El, IntoProp, IntoView, dynamic, node_ref, on_mount, signal, status_badge,
+    watch_effect, widget,
+};
 use nana_ui::runtime::{
-    AlignSpec, Card, ControlSize, ElevationRole, FlexDirection, JustifySpec, LengthSpec,
-    OverflowSpec, ScrollAxes, ScrollView, SegmentedControl, SemanticColorRole, Spinner, Stack,
-    StatusTone, Text, Toolbar,
+    AlignSpec, AppContext, Card, ControlSize, ElevationRole, Entity, FlexDirection, JustifySpec,
+    LengthSpec, OverflowSpec, ScrollAxes, ScrollView, SegmentedControl, SegmentedOption,
+    SemanticColorRole, SizeChanged, Spinner, StableNodeId, Stack, StatusTone, Text, Toolbar,
 };
 use nana_ui::theme::{
     HAIRLINE, RadiusTier, SpacingStep, SquareSize, ThemeToken, TypeRole, space, type_scale,
@@ -141,6 +146,49 @@ pub(crate) fn single_line_segmented(label: impl Into<Arc<str>>) -> El<SegmentedC
     widget(SegmentedControl::new().wrap(false).label(label))
 }
 
+/// Tabs that share a row and are scrolled where the row is too narrow for them. The selected one
+/// comes into view when `chosen` changes.
+pub(crate) fn scrolled_tabs<T: 'static>(
+    label: &'static str,
+    chosen: impl Fn() -> T + 'static,
+    tabs: impl IntoView,
+) -> impl IntoView {
+    let strip = node_ref();
+    let changes = signal(0_u32);
+    // The tabs hear of the choice at the same time, so they are only looked at after this.
+    watch_effect(move || {
+        chosen();
+        changes.update(|changes| *changes += 1);
+    });
+    let follow = dynamic(
+        move || changes.get(),
+        move |_| {
+            on_mount(move |cx| {
+                let tab = strip.get_untracked();
+                if let Some(tab) = tab.and_then(|strip| selected_option(cx, strip)) {
+                    bring_into_view(cx, tab);
+                }
+            });
+        },
+    );
+    widget(horizontal_scroll_strip(label))
+        .node_ref(strip)
+        .flex_shrink(1.0)
+        .on(move |_: &SizeChanged| changes.update(|changes| *changes += 1))
+        .children((tabs, follow))
+}
+
+fn selected_option(cx: &AppContext, node: StableNodeId) -> Option<StableNodeId> {
+    let option = Entity::<SegmentedOption>::from_stable_id(node);
+    if cx.read(option, SegmentedOption::selected).unwrap_or(false) {
+        return Some(node);
+    }
+    let children = cx.world().node(node)?.children;
+    children
+        .into_iter()
+        .find_map(|child| selected_option(cx, child))
+}
+
 pub(crate) fn compact_single_line_segmented(label: impl Into<Arc<str>>) -> El<SegmentedControl> {
     widget(
         SegmentedControl::new()
@@ -155,6 +203,19 @@ pub(crate) fn truncating_text(value: impl IntoProp<String>) -> El<Text> {
         .flex_shrink(1.0)
         .min_width(LengthSpec::Px(0.0))
         .value(value)
+}
+
+/// Whether the user is asked before a tool of a plugin runs.
+pub(crate) fn tool_consent(asks: bool) -> AnyView {
+    if asks {
+        return nowrap_text("使用前询问")
+            .foreground(Some(SemanticColorRole::Muted))
+            .into_any();
+    }
+    status_badge("使用时不询问")
+        .tone(StatusTone::Warning)
+        .compact(true)
+        .into_any()
 }
 
 /// The body of a dialog: `content` scrolls if it is too high, and `below` stays in view.

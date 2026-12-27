@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::ask_user::ASK_USER_TOOL_NAME;
 use crate::context_cache::LiliaContextPrefixOrder;
 use crate::memory_service::{
-    MEMORY_CONTEXT_PROVIDER_ID, MEMORY_DELETE_TOOL_NAME, MEMORY_SAVE_TOOL_NAME,
-    MEMORY_SEARCH_TOOL_NAME, MEMORY_TOOLS_PLUGIN_ID, MEMORY_UPDATE_TOOL_NAME,
+    MEMORY_CONTEXT_PROVIDER_ID, MEMORY_SAVE_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME,
+    MEMORY_TOOLS_PLUGIN_ID,
 };
 use crate::permission_mode::{LiliaPermissionMode, glob_matches};
 use crate::plan_mode::SUBMIT_PLAN_TOOL_NAME;
@@ -514,8 +514,6 @@ impl LiliaProfileSpec {
                 tools: sort_tool_ids(vec![
                     MEMORY_SAVE_TOOL_NAME.to_owned(),
                     MEMORY_SEARCH_TOOL_NAME.to_owned(),
-                    MEMORY_UPDATE_TOOL_NAME.to_owned(),
-                    MEMORY_DELETE_TOOL_NAME.to_owned(),
                 ]),
                 services: vec!["lilia.service.memory".to_owned()],
             });

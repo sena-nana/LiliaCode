@@ -2,8 +2,7 @@
 
 use lilia_contracts::{
     AgentDebugObservation, ArtifactProjection, BrowserTabRestoration, ChatContextUsage,
-    ChatConversationReference, MemoryTurnInjection, PendingProjection, TimelineProjectionEvent,
-    TodoProjection,
+    ChatConversationReference, PendingProjection, TimelineProjectionEvent, TodoProjection,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -45,16 +44,6 @@ fn conversation_scoped_contracts_keep_their_json() {
         "unavailableReason": "offline"
     }));
     assert_eq!(usage.conversation_id, "task-1");
-
-    let injection: MemoryTurnInjection = load(json!({
-        "taskId": "task-1",
-        "turnId": "turn-1",
-        "turnSequence": 3,
-        "memoryIds": ["memory-1"],
-        "baseline": "memory-0"
-    }));
-    assert_eq!(injection.conversation_id, "task-1");
-    assert_eq!(injection.turn_id, "turn-1");
 }
 
 #[test]

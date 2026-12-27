@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
 
-use crate::{AgentSessionRef, ConversationId};
+use crate::{AgentSessionRef, ConversationId, MemoryId};
 
 /// Checked-in timeline normalization & display contract.
 pub const TIMELINE_CONTRACT_JSON: &str = include_str!("../contracts/timeline-contract.json");
@@ -501,12 +501,33 @@ impl TimelineTone {
     }
 }
 
-/// Recalled memory metadata attached to a timeline reply.
+/// A memory that a turn was given, as it was then.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineRecalledMemory {
     pub scope: String,
     pub title: String,
+    /// `None` in logs of older versions, which do not name the memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provided: Option<ProvidedMemory>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvidedMemory {
+    pub id: MemoryId,
+    pub version: u32,
+    pub reason: MemoryReason,
+    pub text: String,
+}
+
+/// Why a turn was given a memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryReason {
+    Always,
+    /// It has words in common with the message.
+    Matched,
 }
 
 /// A design principle that a turn worked with, as it was then.
@@ -661,26 +682,10 @@ impl TimelineDisplayPayload {
         let recalled_memories = payload
             .and_then(|map| map.get("recalledMemories"))
             .and_then(|val| val.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        let obj = item.as_object()?;
-                        let title = obj.get("title")?.as_str()?.trim().to_owned();
-                        if title.is_empty() {
-                            return None;
-                        }
-                        let scope = obj
-                            .get("scope")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("global")
-                            .trim()
-                            .to_owned();
-                        Some(TimelineRecalledMemory { scope, title })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            .into_iter()
+            .flatten()
+            .filter_map(|item| serde_json::from_value(item.clone()).ok())
+            .collect();
         let used_principles = payload
             .and_then(|map| map.get("usedPrinciples"))
             .and_then(|val| serde_json::from_value(val.clone()).ok())

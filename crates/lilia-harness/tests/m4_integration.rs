@@ -9,7 +9,7 @@ use std::thread;
 
 use lilia_harness::{
     LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaProviderConfig, PtcExecutionResult,
-    ScaffoldPluginRequest,
+    ReloadOptions, ScaffoldPluginRequest,
 };
 use mutsuki_agent_adapter_api::{CredentialBroker, CredentialFuture, CredentialValue};
 use mutsuki_agent_contracts::{
@@ -485,7 +485,7 @@ fn m4_creator_mode_inspects_scaffolds_validates_and_reloads_scopes_with_approval
     let reload_approval = &waiting_reload.pending_approvals[0];
     assert_eq!(reload_approval.tool, "creator.reload_plan");
 
-    // 3. Approve reload -> completes with generation 1 active.
+    // 3. Approving the reload does not allow the new plugin to run.
     let completed = runtime
         .engine()
         .resolve_approval(
@@ -510,7 +510,8 @@ fn m4_creator_mode_inspects_scaffolds_validates_and_reloads_scopes_with_approval
     let validate_msg = tool_message_for_call(&requests[3], "call-validate");
     assert!(validate_msg.contains("\"valid\":true"));
     let reload_msg = tool_message_for_call(&requests[4], "call-reload");
-    assert!(reload_msg.contains("\"generation\":1"));
+    assert!(reload_msg.contains("has not allowed"), "{reload_msg}");
+    support::allow_plugin(&runtime, "demo-user-plugin");
 
     // Verify LiliaHarnessRuntime direct introspection and reload generation bump 1 -> 2.
     let listed = runtime.list_user_plugins().expect("list_user_plugins");
@@ -528,7 +529,7 @@ fn m4_creator_mode_inspects_scaffolds_validates_and_reloads_scopes_with_approval
         .to_owned();
 
     let receipt_2 = runtime
-        .reload_user_plugin("demo-user-plugin")
+        .reload_user_plugin_live("demo-user-plugin", &ReloadOptions::default())
         .expect("reload gen 2");
     assert_eq!(receipt_2.generation, 2);
     assert!(receipt_2.previous_scope_disposed);
@@ -592,7 +593,7 @@ fn m4_creator_mode_inspects_scaffolds_validates_and_reloads_scopes_with_approval
     assert!(!bad_report.valid);
     let before_scopes = runtime.scope_snapshots().len();
     let reload_err = runtime
-        .reload_user_plugin("bad-acl-plugin")
+        .reload_user_plugin_live("bad-acl-plugin", &ReloadOptions::default())
         .expect_err("invalid plugin must fail reload");
     assert!(reload_err.to_string().contains("validation failed"));
     assert_eq!(

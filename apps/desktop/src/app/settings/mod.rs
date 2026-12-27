@@ -1,5 +1,5 @@
 mod capabilities;
-mod memory;
+mod m10;
 mod providers;
 mod system;
 
@@ -9,7 +9,7 @@ use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
-use crate::messages::{DesktopMessage, SettingsMsg};
+use crate::messages::{DesktopMessage, PluginMsg, SettingsMsg};
 use crate::store::{
     ContextProviderRow, RuntimeScopeRow, RuntimeToolRow, SettingsEditor, SettingsSection,
     SettingsStoreStoreFields, ShellStoreStoreFields, TelemetrySnapshot, UserPluginRow,
@@ -24,9 +24,7 @@ use super::{DesktopError, LiliaDesktopApp};
 pub(in crate::app) use capabilities::{
     collect_mcp_elicitation_rows, collect_mcp_extras_and_elicitations, collect_mcp_server_rows,
 };
-pub(in crate::app) use memory::{
-    apply_m10_settings_payload, collect_m10_settings_payload, memory_row_from_record,
-};
+pub(in crate::app) use m10::{apply_m10_settings_payload, collect_m10_settings_payload};
 pub(in crate::app) use providers::{
     apply_providers_sync_payload, collect_providers_sync_payload, custom_profile_rows,
 };
@@ -77,10 +75,6 @@ impl LiliaDesktopApp {
                                 .active_editor()
                                 .set(SettingsEditor::PermissionRule);
                         }
-                        SettingsEditor::Memory => {
-                            Self::clear_memory_draft(store);
-                            store.settings().active_editor().set(SettingsEditor::Memory);
-                        }
                     }
                     let _ = cx.flush_reactive();
                 }
@@ -96,7 +90,6 @@ impl LiliaDesktopApp {
                         SettingsEditor::Hook => Self::reset_hook_form(store),
                         SettingsEditor::Profile => Self::reset_custom_profile_form(store),
                         SettingsEditor::PermissionRule => Self::reset_permission_rule_form(store),
-                        SettingsEditor::Memory => Self::clear_memory_draft(store),
                     }
                     store.settings().active_editor().set(SettingsEditor::None);
                     let _ = cx.flush_reactive();
@@ -110,7 +103,36 @@ impl LiliaDesktopApp {
                         .settings()
                         .capabilities_subtab()
                         .set(subtab.to_owned());
+                    self.read_agent_catalog(session.store);
                     let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ToggleAgent(key) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    let settings = session.store.settings();
+                    let was_open = settings.expanded_agent().get_untracked() == key;
+                    let expanded = if was_open { String::new() } else { key };
+                    settings.expanded_agent().set(expanded);
+                    settings.shows_all_agent_tools().set(false);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::ShowAllAgentTools => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    session.store.settings().shows_all_agent_tools().set(true);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::OpenAgentFile(path) => {
+                let Some(store) = self.windows.get(&window_id).map(|window| window.store) else {
+                    return Ok(());
+                };
+                if let Err(err) = lilia_platform::launcher::open_path(path) {
+                    self.show_toast(store, "error", format!("打开文件失败：{err}"));
+                    self.sync_window_toast(window_id, cx)?;
                 }
                 Ok(())
             }
@@ -162,6 +184,7 @@ impl LiliaDesktopApp {
                 self.validate_plugin(window_id, cx, &plugin_id)
             }
             SettingsMsg::ReloadPlugin(plugin_id) => self.reload_plugin(window_id, cx, &plugin_id),
+            SettingsMsg::AllowPlugin(seen) => self.allow_plugin(window_id, cx, seen),
             SettingsMsg::SaveProviderProfile => self.save_provider_profile(window_id, cx),
             SettingsMsg::EditProviderProfile(provider_id) => {
                 self.edit_provider_profile(window_id, cx, &provider_id)
@@ -252,6 +275,47 @@ impl LiliaDesktopApp {
             }
             SettingsMsg::SaveWebSearchConfig => self.save_web_search_config_action(window_id, cx),
             SettingsMsg::ClearWebSearchApiKey => self.clear_web_search_api_key(window_id, cx),
+            SettingsMsg::WebSearchRead(now) => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    providers::show_web_search(session.store, now);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::WebSearchKeyRead { provider, has_key } => {
+                if let Some(session) = self.windows.get(&window_id) {
+                    providers::show_web_search_key(session.store, &provider, has_key);
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::WebSearchSaved {
+                window,
+                sent,
+                result,
+            } => {
+                if let Some(store) = self.windows.get(&window_id).map(|session| session.store) {
+                    match result {
+                        Ok(now) => {
+                            self.web_search_saved(store, window, &sent, now);
+                            let _ = self.sync_runtime_introspection(store);
+                        }
+                        Err(err) => self.show_toast(store, "error", err),
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
+            SettingsMsg::WebSearchKeyCleared { provider, result } => {
+                if let Some(store) = self.windows.get(&window_id).map(|session| session.store) {
+                    match result {
+                        Ok(now) => self.web_search_key_cleared(store, &provider, now),
+                        Err(err) => self.show_toast(store, "error", err),
+                    }
+                    let _ = cx.flush_reactive();
+                }
+                Ok(())
+            }
             SettingsMsg::SetDraftPluginKind(kind) => {
                 if let Some(session) = self.windows.get(&window_id) {
                     session
@@ -263,20 +327,6 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
-            SettingsMsg::SetDraftMemoryScope(scope) => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session
-                        .store
-                        .settings()
-                        .draft_memory_scope()
-                        .set(scope.to_owned());
-                    let _ = cx.flush_reactive();
-                }
-                Ok(())
-            }
-            SettingsMsg::SaveMemory => self.save_memory_action(window_id, cx),
-            SettingsMsg::EditMemory(id) => self.edit_memory_action(window_id, cx, &id),
-            SettingsMsg::CancelEditMemory => self.cancel_edit_memory_action(window_id, cx),
             SettingsMsg::SetDraftProfileBaseMode(mode) => {
                 self.set_draft_profile_base_mode_action(window_id, cx, mode)
             }
@@ -328,8 +378,9 @@ impl LiliaDesktopApp {
             } => {
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;
-                    if let Some(intro) = introspection {
-                        Self::apply_runtime_introspection(store, &intro);
+                    match introspection {
+                        Some(intro) => Self::apply_runtime_introspection(store, &intro),
+                        None => store.settings().user_plugins_unread().set(true),
                     }
                     let _ = self.sync_extensions_config_lightweight(store);
                     if let Some(err) = error {
@@ -339,7 +390,7 @@ impl LiliaDesktopApp {
                     }
                     let _ = cx.flush_reactive();
                 }
-                Ok(())
+                self.refresh_plugin_interfaces(cx)
             }
             SettingsMsg::McpRowsLoaded {
                 rows,
@@ -355,6 +406,8 @@ impl LiliaDesktopApp {
                     if settings.mcp_servers().get_untracked() != rows {
                         settings.mcp_servers().set(rows);
                     }
+                    // Their tools decide what the agents can use.
+                    self.read_agent_catalog(store);
                     if let Some((tone, msg)) = toast {
                         self.show_toast(store, tone, msg);
                     }
@@ -433,7 +486,6 @@ impl LiliaDesktopApp {
             SettingsMsg::M10SettingsLoaded(payload) => {
                 if let Some(session) = self.windows.get(&window_id) {
                     apply_m10_settings_payload(session.store, *payload);
-                    self.sync_active_project_memory_ids(session.store);
                     let _ = cx.flush_reactive();
                 }
                 Ok(())
@@ -464,47 +516,18 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
-            SettingsMsg::M10OperationCompleted {
-                payload,
-                toast,
-                clear_memory_draft,
-                error,
-            } => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    let store = session.store;
-                    apply_m10_settings_payload(store, *payload);
-                    self.sync_active_project_memory_ids(store);
-                    if clear_memory_draft {
-                        Self::clear_memory_draft(store);
-                    }
-                    if let Some(err) = error {
-                        self.show_toast(store, "error", err);
-                    } else if let Some((tone, msg)) = toast {
-                        self.show_toast(store, tone, msg);
-                    }
-                    let _ = cx.flush_reactive();
+            SettingsMsg::RemoteSynced { toast, error } => {
+                let status = self.harness_read().remote_status();
+                if let Ok(status) = status {
+                    self.sync_tray_remote_host_enabled(status.host_enabled);
+                    self.set_keep_awake_active(status.keep_awake_enabled);
+                    self.sync_tray_keep_awake_checked(status.keep_awake_enabled);
                 }
-                Ok(())
-            }
-            SettingsMsg::RemoteSynced {
-                status,
-                keep_awake_changed,
-                host_enabled_changed,
-                toast,
-                error,
-            } => {
-                if let Some(next) = host_enabled_changed {
-                    self.sync_tray_remote_host_enabled(next);
-                }
-                if let Some(next) = keep_awake_changed {
-                    self.set_keep_awake_active(next);
-                    self.sync_tray_keep_awake_checked(next);
+                for session in self.windows.values() {
+                    let _ = self.sync_remote(session.store);
                 }
                 if let Some(session) = self.windows.get(&window_id) {
                     let store = session.store;
-                    if let Some(status) = status.as_ref() {
-                        Self::apply_remote_status(store, status);
-                    }
                     if let Some(err) = error {
                         self.show_toast(store, "error", err);
                     } else if let Some((tone, msg)) = toast {
@@ -516,26 +539,6 @@ impl LiliaDesktopApp {
             }
             SettingsMsg::CopyRemotePairingUri => self.copy_remote_pairing_uri(window_id, cx),
             SettingsMsg::RemoteToggleRequireHmac => self.remote_toggle_require_hmac(window_id, cx),
-            SettingsMsg::RemoteRequireHmacSynced {
-                require_hmac,
-                toast,
-                error,
-            } => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    let store = session.store;
-                    if let Some(val) = require_hmac {
-                        store.settings().remote_require_hmac().set(val);
-                    }
-                    if let Some(err) = error {
-                        self.show_toast(store, "error", err);
-                    } else if let Some((tone, msg)) = toast {
-                        self.show_toast(store, tone, msg);
-                    }
-                    let _ = cx.flush_reactive();
-                    let _ = self.sync_window_toast(window_id, cx);
-                }
-                Ok(())
-            }
             SettingsMsg::OpenLiliaHomeDir => self.open_lilia_home_dir(window_id, cx),
             SettingsMsg::AddDraftProviderModel(model) => {
                 self.add_draft_provider_model(window_id, cx, &model)
@@ -594,24 +597,6 @@ impl LiliaDesktopApp {
             }
             SettingsMsg::DeletePlugin(plugin_id) => {
                 self.delete_plugin_action(window_id, cx, &plugin_id)
-            }
-            SettingsMsg::SetMemoryFilterScope(scope) => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    let store = session.store;
-                    store.settings().memory_scope_filter().set(scope.to_owned());
-                    if scope == "project" {
-                        self.sync_active_project_memory_ids(store);
-                    }
-                    let _ = cx.flush_reactive();
-                }
-                Ok(())
-            }
-            SettingsMsg::SetMemorySearchQuery(query) => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    session.store.settings().memory_search_query().set(query);
-                    let _ = cx.flush_reactive();
-                }
-                Ok(())
             }
             SettingsMsg::EditPermissionRule(rule_id) => {
                 self.edit_permission_rule_action(window_id, cx, &rule_id)
@@ -966,6 +951,19 @@ impl LiliaDesktopApp {
         }
     }
 
+    /// If the list of agents is shown.
+    pub(in crate::app) fn read_agent_catalog(&self, store: Store<WorkbenchStore>) {
+        let settings = store.settings();
+        if settings.capabilities_subtab().get_untracked() != "agents" {
+            return;
+        }
+        let directory = self.active_workspace_root(store).ok().flatten();
+        let catalog = self.harness_read().agent_catalog(directory.as_deref());
+        if settings.agent_catalog().get_untracked().as_ref() != Some(&catalog) {
+            settings.agent_catalog().set(Some(catalog));
+        }
+    }
+
     fn sync_extensions_config_lightweight(
         &self,
         store: Store<WorkbenchStore>,
@@ -992,6 +990,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
+        self.read_agent_catalog(store);
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let workspace = self.use_window_workspace(store)?;
             let harness = self.harness_arc();
@@ -1026,6 +1025,7 @@ impl LiliaDesktopApp {
                     }
                     .into(),
                 );
+                dispatch_ctx.dispatch(PluginMsg::Refreshed.into());
             });
             return Ok(());
         }
@@ -1033,6 +1033,7 @@ impl LiliaDesktopApp {
         Self::apply_runtime_introspection(store, &introspection);
         self.sync_extensions_config(store)?;
         self.show_toast(store, "info", "已刷新运行环境与扩展配置");
+        self.offer_new_plugins(window_id, true);
         cx.flush_reactive()?;
         Ok(())
     }
@@ -1067,12 +1068,13 @@ impl LiliaDesktopApp {
             let _ = self.reload_provider_selection(store);
         }
         if section == SettingsSection::Memory {
-            self.sync_active_project_memory_ids(store);
+            self.load_memories(window_id, cx, None)?;
         }
         if section == SettingsSection::Advanced {
             self.sync_telemetry_extras(store);
             let _ = self.sync_system_diagnostics(window_id, cx);
         }
+        self.read_web_search(window_id, cx)?;
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             self.sync_remote(store)?;
             let needs_extensions = matches!(
@@ -1138,7 +1140,6 @@ impl LiliaDesktopApp {
         }
         self.sync_providers(store)?;
         self.sync_remote(store)?;
-        self.sync_web_search(store);
         self.sync_custom_profiles(store);
         self.sync_m10_settings_data(store);
         if matches!(
@@ -1238,6 +1239,9 @@ impl LiliaDesktopApp {
         introspection: &RuntimeIntrospection,
     ) {
         let settings = store.settings();
+        if settings.user_plugins_unread().get_untracked() {
+            settings.user_plugins_unread().set(false);
+        }
         if settings.runtime_active_mode().get_untracked() != introspection.active_mode {
             settings
                 .runtime_active_mode()

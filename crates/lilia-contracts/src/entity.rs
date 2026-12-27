@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentSessionBinding, ProductArtifact, ProductAssignment, ProductConversation, ProductMilestone,
-    ProductRevision, ProductTask, ProductWorkflow, Project, ProjectAsset,
+    AgentSessionBinding, ProductArtifact, ProductAssignment, ProductConversation, ProductMemory,
+    ProductMilestone, ProductRevision, ProductTask, ProductWorkflow, Project, ProjectAsset,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -17,10 +17,11 @@ pub enum ProductEntityKind {
     Assignment,
     Artifact,
     ProjectAsset,
+    Memory,
 }
 
 impl ProductEntityKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Project,
         Self::Task,
         Self::Conversation,
@@ -30,6 +31,7 @@ impl ProductEntityKind {
         Self::Assignment,
         Self::Artifact,
         Self::ProjectAsset,
+        Self::Memory,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -43,6 +45,7 @@ impl ProductEntityKind {
             Self::Assignment => "assignment",
             Self::Artifact => "artifact",
             Self::ProjectAsset => "project_asset",
+            Self::Memory => "memory",
         }
     }
 }
@@ -59,6 +62,7 @@ pub enum ProductEntity {
     Assignment(ProductAssignment),
     Artifact(ProductArtifact),
     ProjectAsset(ProjectAsset),
+    Memory(ProductMemory),
 }
 
 impl ProductEntity {
@@ -73,6 +77,7 @@ impl ProductEntity {
             Self::Assignment(_) => ProductEntityKind::Assignment,
             Self::Artifact(_) => ProductEntityKind::Artifact,
             Self::ProjectAsset(_) => ProductEntityKind::ProjectAsset,
+            Self::Memory(_) => ProductEntityKind::Memory,
         }
     }
 
@@ -87,6 +92,7 @@ impl ProductEntity {
             Self::Assignment(value) => value.id.as_str(),
             Self::Artifact(value) => value.id.as_str(),
             Self::ProjectAsset(value) => value.id.as_str(),
+            Self::Memory(value) => value.id.as_str(),
         }
     }
 
@@ -101,6 +107,7 @@ impl ProductEntity {
             Self::Assignment(value) => value.revision,
             Self::Artifact(value) => value.revision,
             Self::ProjectAsset(value) => value.revision,
+            Self::Memory(value) => value.revision,
         }
     }
 
@@ -115,6 +122,7 @@ impl ProductEntity {
             Self::Assignment(value) => value.revision = revision,
             Self::Artifact(value) => value.revision = revision,
             Self::ProjectAsset(value) => value.revision = revision,
+            Self::Memory(value) => value.revision = revision,
         }
     }
 }

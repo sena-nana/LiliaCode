@@ -1,12 +1,13 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::Hash;
 
-use lilia_contracts::{TimelineAttachedFile, TimelineUsedPrinciple};
+use lilia_contracts::{TimelineAttachedFile, TimelineRecalledMemory, TimelineUsedPrinciple};
 use lilia_plugin_project::{PRINCIPLE_SOURCE, used_principle};
 use mutsuki_agent_contracts::{
-    AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentUsage, PermissionRequest,
-    SessionTrajectory, SessionTrajectoryGroup, TrajectoryMetrics, derive_model_messages,
-    project_session_trajectory,
+    AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentUsage, ContextProvenance,
+    PermissionRequest, SessionTrajectory, SessionTrajectoryGroup, TrajectoryMetrics,
+    derive_model_messages, project_session_trajectory,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,16 +18,11 @@ use crate::pricing::{
     ResolvedModelLimits, estimate_usage_cost_usd_for_protocol,
     input_tokens_exclude_cache_for_protocol, resolve_model_limits,
 };
+use crate::provided_memories::provided_memories;
 use crate::sent_message::sent_message;
 use crate::session_digest::with_usage_increases;
 use crate::timeline_projection::started_input;
 use crate::waiting_approval::PendingApproval;
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RecalledMemoryRef {
-    pub scope: String,
-    pub title: String,
-}
 
 /// UI-friendly summary projection over Mutsuki's append-only [`SessionTrajectory`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,7 +54,7 @@ pub struct LiliaTrajectoryView {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub interrupted_turn_ids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub recalled_memories_by_turn: BTreeMap<String, Vec<RecalledMemoryRef>>,
+    pub recalled_memories_by_turn: BTreeMap<String, Vec<TimelineRecalledMemory>>,
     /// The design principles that each turn worked with, in the version of that time. Without a turn
     /// that the agent added on its own and that worked with the same as the one before.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -125,7 +121,7 @@ impl LiliaTrajectoryView {
             .map(PendingApproval::from)
             .collect();
         let (settled_turn_ids, interrupted_turn_ids) = turn_settlement_from_events(events);
-        let recalled_memories_by_turn = recalled_memories_from_events(events);
+        let recalled_memories_by_turn = given_by_turn(events, provided_memories);
         let approvals_not_run = (1..)
             .zip(events)
             .filter_map(|(next, envelope)| match &envelope.event {
@@ -154,7 +150,7 @@ impl LiliaTrajectoryView {
             settled_turn_ids,
             interrupted_turn_ids,
             recalled_memories_by_turn,
-            principles_by_turn: principles_from_events(events),
+            principles_by_turn: given_by_turn(events, principles_in),
             approvals_not_run,
             attached_files_by_turn: attached_files_from_events(events),
         }
@@ -489,10 +485,12 @@ fn attached_files_from_events(
         .collect()
 }
 
-fn principles_from_events(
+/// What the turns were given of one kind. `read` finds it in the text of a source.
+fn given_by_turn<T: Clone + Eq + Hash>(
     events: &[AgentEventEnvelope],
-) -> BTreeMap<String, Vec<TimelineUsedPrinciple>> {
-    let mut turns: Vec<(&str, bool, Vec<TimelineUsedPrinciple>)> = Vec::new();
+    read: impl Fn(&ContextProvenance, &str) -> Vec<T>,
+) -> BTreeMap<String, Vec<T>> {
+    let mut turns: Vec<(&str, bool, Vec<T>)> = Vec::new();
     // A turn that went on after an approval has them again.
     let mut known = HashSet::new();
     for envelope in events {
@@ -509,87 +507,40 @@ fn principles_from_events(
             provenance,
             ..
         } = &envelope.event
-            && provenance.source_kind == PRINCIPLE_SOURCE
-            && known.insert((turn_id, &provenance.source_id))
-            && let Some(used) = used_principle(&provenance.source_id, text)
         {
-            let used = TimelineUsedPrinciple {
-                title: used.title,
-                version: used.version,
-            };
+            let mut given = read(provenance, text);
+            given.retain(|one| known.insert((turn_id, &provenance.source_id, one.clone())));
+            if given.is_empty() {
+                continue;
+            }
             match turns.iter_mut().rev().find(|(turn, ..)| turn == turn_id) {
-                Some((.., all)) => all.push(used),
-                None => turns.push((turn_id, false, vec![used])),
+                Some((.., all)) => all.extend(given),
+                None => turns.push((turn_id, false, given)),
             }
         }
     }
     let mut by_turn = BTreeMap::new();
     let mut before = Vec::new();
-    for (turn, goes_on, used) in turns {
+    for (turn, goes_on, given) in turns {
         // The user sent nothing in between, so this would be the same line again.
-        if !used.is_empty() && !(goes_on && used == before) {
-            by_turn.insert(turn.to_owned(), used.clone());
+        if !given.is_empty() && !(goes_on && given == before) {
+            by_turn.insert(turn.to_owned(), given.clone());
         }
-        before = used;
+        before = given;
     }
     by_turn
 }
 
-fn recalled_memories_from_events(
-    events: &[AgentEventEnvelope],
-) -> BTreeMap<String, Vec<RecalledMemoryRef>> {
-    let mut by_turn: BTreeMap<String, Vec<RecalledMemoryRef>> = BTreeMap::new();
-    for env in events {
-        let AgentEvent::ContextInjected {
-            turn_id,
-            text,
-            provenance,
-            ..
-        } = &env.event
-        else {
-            continue;
-        };
-        if provenance.provider_id != "lilia.context.memory" && provenance.source_kind != "memory" {
-            continue;
-        }
-        let target_turn = if !turn_id.trim().is_empty() {
-            turn_id.trim().to_owned()
-        } else if let Some(tid) = env.meta.turn_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            tid.trim().to_owned()
-        } else {
-            continue;
-        };
-        let entry = by_turn.entry(target_turn).or_default();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            let Some(rest) = trimmed.strip_prefix("- [") else {
-                continue;
-            };
-            let Some((scope, tail)) = rest.split_once("] ") else {
-                continue;
-            };
-            let Some((title, _content)) = tail.split_once(':') else {
-                continue;
-            };
-            let scope = scope.trim().to_owned();
-            let title = title.trim().to_owned();
-            if scope.is_empty() || title.is_empty() {
-                continue;
-            }
-            let item = RecalledMemoryRef { scope, title };
-            if !entry.contains(&item) {
-                entry.push(item);
-            }
-        }
-        if entry.is_empty() {
-            by_turn.remove(&if !turn_id.trim().is_empty() {
-                turn_id.trim().to_owned()
-            } else {
-                env.meta.turn_id.clone().unwrap_or_default()
-            });
-        }
-    }
-    by_turn
+fn principles_in(provenance: &ContextProvenance, text: &str) -> Vec<TimelineUsedPrinciple> {
+    (provenance.source_kind == PRINCIPLE_SOURCE)
+        .then(|| used_principle(&provenance.source_id, text))
+        .flatten()
+        .map(|used| TimelineUsedPrinciple {
+            title: used.title,
+            version: used.version,
+        })
+        .into_iter()
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

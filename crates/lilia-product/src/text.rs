@@ -1,5 +1,7 @@
 //! Characters that cannot be seen or that change how the text around them is shown.
 
+use lilia_contracts::is_unseen_format;
+
 const JOINER: char = '\u{200d}';
 /// Persian and Indic scripts need it inside words.
 const NON_JOINER: char = '\u{200c}';
@@ -108,25 +110,7 @@ fn is_emoji(c: char) -> bool {
 }
 
 fn is_hidden(c: char) -> bool {
-    if c.is_control() {
-        return !matches!(c, '\n' | '\t');
-    }
-    matches!(
-        c,
-        // Direction marks, embeddings, overrides and isolates.
-        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-        // Line breaks that not everything shows as one.
-        | '\u{2028}' | '\u{2029}'
-        // No width.
-        | '\u{ad}' | '\u{34f}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200d}'
-        | '\u{2060}'..='\u{2065}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
-        | '\u{1d173}'..='\u{1d17a}'
-        // Width but nothing to see.
-        | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}'
-        // Tags and further selectors, which can carry a whole hidden text.
-        | '\u{e0000}'..='\u{e0fff}'
-    )
+    !matches!(c, '\n' | '\t') && (c.is_control() || is_unseen_format(c))
 }
 
 #[cfg(test)]

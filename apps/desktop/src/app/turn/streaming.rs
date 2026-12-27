@@ -595,6 +595,19 @@ impl LiliaDesktopApp {
         if self.guard_conversation_writable(window_id, cx, &active_conversation)? {
             return Ok(());
         }
+        let raw_prompt = override_prompt.clone().unwrap_or_else(|| {
+            store
+                .conversation()
+                .composer()
+                .draft_prompt()
+                .get_untracked()
+        });
+        let trimmed_raw = raw_prompt.trim().to_owned();
+        let is_own_draft =
+            clear_draft && !store.shell().active_tab().get_untracked().is_full_page();
+        if is_own_draft && self.take_plugin_command(window_id, cx, store, &trimmed_raw)? {
+            return Ok(());
+        }
         if Self::is_conversation_generating(store, &active_conversation) {
             if override_prompt.is_none() && clear_draft {
                 return self.enqueue_active_composer_prompt(window_id, cx);
@@ -611,13 +624,6 @@ impl LiliaDesktopApp {
             cx.flush_reactive()?;
             return Ok(());
         }
-        let raw_prompt = override_prompt.clone().unwrap_or_else(|| {
-            store
-                .conversation()
-                .composer()
-                .draft_prompt()
-                .get_untracked()
-        });
         let attachments = if clear_draft {
             store
                 .conversation()
@@ -628,12 +634,7 @@ impl LiliaDesktopApp {
             Vec::new()
         };
 
-        let trimmed_raw = raw_prompt.trim().to_owned();
-
-        if clear_draft
-            && attachments.is_empty()
-            && !store.shell().active_tab().get_untracked().is_full_page()
-        {
+        if is_own_draft && attachments.is_empty() {
             if self.execute_slash_command(window_id, cx, Some(context), &trimmed_raw)? {
                 return Ok(());
             }
@@ -1079,7 +1080,9 @@ impl LiliaDesktopApp {
             .or_insert_with(|| LiveConversationStreamState::empty(conversation_id.to_owned()));
         entry.status_label = note.to_owned();
         store.conversation().live().live_streams().set(streams);
-        let _ = self.sync_subagents_and_domain(store, conversation_id);
+        if store.shell().active_conversation_id().get_untracked() == conversation_id {
+            let _ = self.sync_subagents_and_domain(store, conversation_id);
+        }
         self.publish_desktop_remote_event(
             "turn.event",
             conversation_id,

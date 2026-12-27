@@ -9,9 +9,9 @@ use lilia_product::{TaskChange, TaskPatch, allowed_statuses, readiness, waiting_
 use nana_ui::runtime::view::{Store, StorePath, untrack};
 
 use super::{
-    AssetDraft, AssetsStore, AssetsStoreStoreFields, AutomationsStore, MilestoneDraft,
-    NewMilestoneDraft, OverviewAnswer, UsageAnswer, WorkbenchStore, WorkbenchStoreStoreFields,
-    has_unsaved_automation,
+    AssetDraft, AssetsStore, AssetsStoreStoreFields, AutomationsStore, MemoriesStoreStoreFields,
+    MemoryDraft, MilestoneDraft, NewMilestoneDraft, OverviewAnswer, UsageAnswer, WorkbenchStore,
+    WorkbenchStoreStoreFields, has_unsaved_automation,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -746,10 +746,15 @@ pub fn has_unsaved_text(store: Store<WorkbenchStore>) -> bool {
             || !page.milestone_drafts().with(BTreeMap::is_empty)
             || page.new_task().get().has_text()
             || page.new_milestone().get().has_text()
+            || super::is_merge_edited(store)
             || page
                 .assets()
                 .drafts()
                 .with(|drafts| drafts.values().any(AssetDraft::is_edited))
+            || store
+                .memories()
+                .drafts()
+                .with(|drafts| drafts.values().any(MemoryDraft::is_edited))
             || has_unsaved_automation(store)
     })
 }

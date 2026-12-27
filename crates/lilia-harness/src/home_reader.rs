@@ -10,7 +10,9 @@ use lilia_plugin_creator::{
     PluginValidationReport, UserPluginSummary, list_user_plugins, validate_user_plugin,
 };
 use lilia_plugin_remote::{RemoteControlManager, RemoteControlStatus};
-use lilia_storage::{LiliaDataPaths, MigrationRunRecord, SqliteProductStore, list_migration_runs};
+use lilia_storage::{
+    LiliaDataPaths, MigrationRunRecord, PluginRecord, SqliteProductStore, list_migration_runs,
+};
 use mutsuki_agent_contracts::AgentSession;
 use serde::Serialize;
 
@@ -178,7 +180,8 @@ impl LiliaHomeReader {
     }
 
     pub fn list_user_plugins(&self) -> Result<Vec<UserPluginSummary>, HarnessError> {
-        Ok(list_user_plugins(&self.plugins_dir())?)
+        let record = PluginRecord::read_only(&self.paths);
+        Ok(list_user_plugins(&self.plugins_dir(), &record)?)
     }
 
     pub fn validate_user_plugin(

@@ -1,3 +1,4 @@
+use lilia_storage::PluginConsent;
 use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AgentError, AgentPermissionMode, AgentResult,
     AgentToolDescriptor, AgentToolExecuteRequest, CONTEXT_SOURCE_PROVIDER,
@@ -20,10 +21,11 @@ use serde_json::{Map, Value, json};
 use crate::introspect::{RuntimeIntrospection, inspect_runtime};
 use crate::manifest::UserPluginKind;
 use crate::reload::{
-    ReloadOptions, delete_user_plugin, reload_user_plugin_live, unload_user_plugin,
+    ReloadOptions, create_user_plugin, delete_user_plugin, reload_user_plugin_live,
+    unload_user_plugin,
 };
-use crate::scaffold::{ScaffoldPluginRequest, scaffold_user_plugin};
-use crate::validate::{ValidationOptions, validate_user_plugin_with_options};
+use crate::scaffold::ScaffoldPluginRequest;
+use crate::validate::validate_user_plugin;
 use crate::{CreatorError, CreatorPluginConfig};
 
 /// Mutsuki plugin ID for LiliaCode creator tools.
@@ -63,23 +65,21 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         routed_tool(
             "creator.validate_plugin",
-            "Validate a user plugin under $LILIA_HOME/plugins/<plugin_id> (with optional build and conformance checks) before attempting a live reload.",
+            "Check the files of a user plugin under $LILIA_HOME/plugins/<plugin_id> without running it, before attempting a live reload. creator.reload_plan also builds and tries it.",
             ToolSideEffect::WorkspaceRead,
             false,
             json!({
                 "type": "object",
                 "required": ["plugin_id"],
                 "properties": {
-                    "plugin_id": { "type": "string" },
-                    "run_build_check": { "type": "boolean" },
-                    "run_conformance_check": { "type": "boolean" }
+                    "plugin_id": { "type": "string" }
                 },
                 "additionalProperties": false
             }),
         ),
         routed_tool(
             "creator.scaffold_plugin",
-            "Scaffold a Mutsuki Rust or runnable Process user plugin under $LILIA_HOME/plugins/<plugin_id> (requires approval)",
+            "Scaffold a Mutsuki Rust or runnable Process user plugin under $LILIA_HOME/plugins/<plugin_id> (requires approval). Nothing of it runs before the user allows it in the settings.",
             ToolSideEffect::WorkspaceWrite,
             true,
             json!({
@@ -97,8 +97,9 @@ pub fn tool_descriptors() -> Vec<AgentToolDescriptor> {
         ),
         routed_tool(
             "creator.reload_plan",
-            "Validate, run conformance checks, and atomically hot-reload a user plugin with rollback on failure (requires approval; validate first).",
-            ToolSideEffect::WorkspaceWrite,
+            "Validate, run conformance checks, and atomically hot-reload a user plugin with rollback on failure (requires approval; validate first). Fails for a plugin, or a changed start command, that the user has not allowed in the settings.",
+            // It builds and runs a program, like a command does.
+            ToolSideEffect::ExternalWrite,
             true,
             json!({
                 "type": "object",
@@ -227,32 +228,17 @@ pub fn execute_tool_request(
 
     match request.name.as_str() {
         "creator.inspect_runtime" => {
-            let active_mode = config.current_active_mode();
-            let introspection = inspect_runtime(
-                &active_mode,
-                &config.scope_manager,
-                &config.tools,
-                &config.mounted_context_providers,
-                &config.plugins_root,
-            )
-            .map_err(creator_to_agent_error)?;
+            let introspection = inspect_runtime(config).map_err(creator_to_agent_error)?;
             serialize_tool_output(introspection)
         }
         "creator.validate_plugin" => {
             let plugin_id = required_non_empty_string(input, "plugin_id")?;
-            let options = ValidationOptions {
-                run_build_check: optional_bool(input, "run_build_check")?.unwrap_or(false),
-                run_conformance_check: optional_bool(input, "run_conformance_check")?
-                    .unwrap_or(false),
-                ..ValidationOptions::default()
-            };
-            let report =
-                validate_user_plugin_with_options(&config.plugins_root, &plugin_id, &options)
-                    .map_err(creator_to_agent_error)?;
+            let report = validate_user_plugin(&config.plugins_root, &plugin_id)
+                .map_err(creator_to_agent_error)?;
             serialize_tool_output(report)
         }
         "creator.scaffold_plugin" => {
-            validate_write_approval(request)?;
+            validate_write_approval(request, ToolSideEffect::WorkspaceWrite)?;
             let plugin_id = required_non_empty_string(input, "plugin_id")?;
             let name = required_non_empty_string(input, "name")?;
             let description = required_non_empty_string(input, "description")?;
@@ -273,12 +259,12 @@ pub fn execute_tool_request(
                 tool_name,
                 kind,
             };
-            let result = scaffold_user_plugin(&config.plugins_root, &scaffold_req)
-                .map_err(creator_to_agent_error)?;
+            let result =
+                create_user_plugin(config, &scaffold_req).map_err(creator_to_agent_error)?;
             serialize_tool_output(result)
         }
         "creator.reload_plan" => {
-            validate_write_approval(request)?;
+            validate_write_approval(request, ToolSideEffect::ExternalWrite)?;
             let plugin_id = required_non_empty_string(input, "plugin_id")?;
             let options = ReloadOptions {
                 run_build_check: optional_bool(input, "run_build_check")?.unwrap_or(true),
@@ -293,7 +279,7 @@ pub fn execute_tool_request(
             serialize_tool_output(receipt)
         }
         "creator.unload_plugin" => {
-            validate_write_approval(request)?;
+            validate_write_approval(request, ToolSideEffect::WorkspaceWrite)?;
             let plugin_id = required_non_empty_string(input, "plugin_id")?;
             let receipt = unload_user_plugin(config, &plugin_id).map_err(creator_to_agent_error)?;
             if let Some(hook) = &config.on_live_reload {
@@ -302,7 +288,7 @@ pub fn execute_tool_request(
             serialize_tool_output(receipt)
         }
         "creator.delete_plugin" => {
-            validate_write_approval(request)?;
+            validate_write_approval(request, ToolSideEffect::WorkspaceWrite)?;
             let plugin_id = required_non_empty_string(input, "plugin_id")?;
             let receipt = delete_user_plugin(config, &plugin_id).map_err(creator_to_agent_error)?;
             if let Some(hook) = &config.on_live_reload {
@@ -321,14 +307,7 @@ pub fn collect_context_items(
     config: &CreatorPluginConfig,
     source_version: &str,
 ) -> Result<Vec<ContextItemRef>, CreatorError> {
-    let active_mode = config.current_active_mode();
-    let introspection = inspect_runtime(
-        &active_mode,
-        &config.scope_manager,
-        &config.tools,
-        &config.mounted_context_providers,
-        &config.plugins_root,
-    )?;
+    let introspection = inspect_runtime(config)?;
 
     let summary = format_introspection_summary(&introspection);
     let estimated_bytes = summary.len() as u64;
@@ -351,11 +330,8 @@ pub fn collect_context_items(
         required: false,
         placement: ContextInjectionPlacement::Trailing,
     }];
-    let mounted_set: std::collections::BTreeSet<String> = config
-        .mounted_context_providers
-        .iter()
-        .cloned()
-        .collect();
+    let mounted_set: std::collections::BTreeSet<String> =
+        config.mounted_context_providers.iter().cloned().collect();
     items.extend(config.runtime.try_collect_all_user_context_items(
         source_version,
         &json!({}),
@@ -392,7 +368,12 @@ fn format_introspection_summary(introspection: &RuntimeIntrospection) -> String 
             introspection.user_plugins.len()
         ));
         for plugin in &introspection.user_plugins {
-            let status = if plugin.valid { "valid" } else { "invalid" };
+            let status = match plugin {
+                plugin if plugin.disabled => "stopped by the user",
+                plugin if !plugin.valid => "invalid",
+                plugin if plugin.consent != PluginConsent::Allowed => "not allowed by the user yet",
+                _ => "valid",
+            };
             lines.push(format!(
                 "- {} ({}) [{}]",
                 plugin.plugin_id,
@@ -546,7 +527,10 @@ impl Runner for CreatorContextRunner {
     }
 }
 
-fn validate_write_approval(execution: &AgentToolExecuteRequest) -> AgentResult<()> {
+fn validate_write_approval(
+    execution: &AgentToolExecuteRequest,
+    side_effect: ToolSideEffect,
+) -> AgentResult<()> {
     if execution.permission_mode == AgentPermissionMode::ReadOnly {
         return Err(AgentError::new(
             "agent.permission.read_only",
@@ -576,7 +560,7 @@ fn validate_write_approval(execution: &AgentToolExecuteRequest) -> AgentResult<(
             "approval request must specify non-empty session_id and action_id",
         ));
     }
-    if req.tool != execution.name || req.side_effect != ToolSideEffect::WorkspaceWrite {
+    if req.tool != execution.name || req.side_effect != side_effect {
         return Err(AgentError::new(
             "agent.approval.invalid_binding",
             format!("approval request does not match `{}`", execution.name),

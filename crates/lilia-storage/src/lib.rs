@@ -9,11 +9,14 @@
 
 mod agentkit_registry;
 mod asset;
+mod config_file;
 mod conversation;
 mod db;
 mod legacy_import;
+mod memory;
 mod milestone_note;
 mod paths;
+mod plugin_record;
 mod product;
 mod product_schema;
 mod product_tx;
@@ -47,14 +50,16 @@ pub use paths::{
     PRODUCT_PROJECTIONS_DB_FILE,
 };
 pub use conversation::UnreadableConversation;
+pub use plugin_record::{InterfaceChoice, PluginConsent, PluginRecord, PluginStart};
 pub use product::{LegacySessionProvenance, SqliteProductStore};
 pub use product_schema::{PRODUCT_SCHEMA_VERSION, ensure_product_schema_supported};
 pub use product_tx::{
     ConversationLink, NewProductEvent, ProductTx, TaskDependencies, UnreadableTask, Unreferenced,
 };
+pub use lilia_contracts::{HIDDEN, visible};
 pub use project_consent::{
-    HIDDEN, ProjectCommand, ProjectCommandDetail, ProjectCommandForm, ProjectCommandKind,
-    ProjectConsent, Runs, visible,
+    ProjectCommand, ProjectCommandDetail, ProjectCommandForm, ProjectCommandKind, ProjectConsent,
+    Runs,
 };
 pub use repository::{ProductRepository, ensure_expected_revision};
 pub use runtime_state::SqliteAgentRuntimeStateStore;

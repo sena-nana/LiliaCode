@@ -25,6 +25,7 @@ pub fn dock_id_for_tab(tab: WorkbenchTab) -> Option<&'static str> {
         WorkbenchTab::Terminal => Some("terminal"),
         WorkbenchTab::Subagents => Some("subagents"),
         WorkbenchTab::Browser => Some("browser"),
+        WorkbenchTab::PluginPanel => Some("plugin_panel"),
         WorkbenchTab::Tasks | WorkbenchTab::Settings => None,
     }
 }
@@ -37,6 +38,7 @@ pub fn tab_for_dock_id(id: &str) -> Option<WorkbenchTab> {
         "terminal" => Some(WorkbenchTab::Terminal),
         "subagents" => Some(WorkbenchTab::Subagents),
         "browser" => Some(WorkbenchTab::Browser),
+        "plugin_panel" => Some(WorkbenchTab::PluginPanel),
         _ => None,
     }
 }
@@ -47,7 +49,14 @@ pub fn default_dock_root() -> DockNode {
         0.56,
         DockNode::item("conversation", None),
         DockNode::tabs(
-            ["diff", "files", "terminal", "browser", "subagents"],
+            [
+                "diff",
+                "files",
+                "terminal",
+                "browser",
+                "subagents",
+                "plugin_panel",
+            ],
             "diff",
             [
                 ("diff", None),
@@ -55,6 +64,7 @@ pub fn default_dock_root() -> DockNode {
                 ("terminal", None),
                 ("browser", None),
                 ("subagents", None),
+                ("plugin_panel", None),
             ],
         ),
     )
@@ -84,6 +94,7 @@ pub fn default_dock_hidden() -> Vec<String> {
         String::from("files"),
         String::from("browser"),
         String::from("subagents"),
+        String::from("plugin_panel"),
     ]
 }
 
@@ -171,6 +182,17 @@ pub struct ActiveConversationCapabilities {
     pub show_blocking_interactions: bool,
 }
 
+/// The project of the conversation that is shown.
+pub fn active_conversation_project_id(store: Store<WorkbenchStore>) -> String {
+    let shell = store.shell();
+    let conversation = shell.active_conversation_id().get();
+    let listed = shell.conversations().with(|conversations| {
+        let shown = conversations.iter().find(|one| one.id == conversation);
+        shown.map(|shown| shown.project_id.clone())
+    });
+    listed.unwrap_or_else(|| shell.active_project_id().get())
+}
+
 pub fn active_conversation_read_only_reason(
     store: Store<WorkbenchStore>,
 ) -> Option<lilia_harness::ConversationReadOnlyReason> {
@@ -187,13 +209,7 @@ pub fn active_conversation_read_only_reason(
     {
         return Some(lilia_harness::ConversationReadOnlyReason::ConversationArchived);
     }
-    let project_id = shell
-        .conversations()
-        .get()
-        .into_iter()
-        .find(|t| t.id == active_conversation)
-        .map(|t| t.project_id)
-        .unwrap_or_else(|| shell.active_project_id().get());
+    let project_id = active_conversation_project_id(store);
     if !project_id.is_empty()
         && shell
             .archived_project_ids()
@@ -291,6 +307,9 @@ pub struct WorkspaceLayoutPrefs {
     pub active_conversation_id: String,
     #[serde(default)]
     pub active_right_panel: String,
+    /// The panel shown as the panel of a plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_panel: Option<String>,
     #[serde(default)]
     pub inspector_width_px: Option<u32>,
     #[serde(default)]
@@ -332,6 +351,7 @@ impl Default for WorkspaceLayoutPrefs {
             conversation_sort_mode: default_conversation_sort_mode(),
             close_to_tray: false,
             browser_allow_localhost: false,
+            plugin_panel: None,
         }
     }
 }

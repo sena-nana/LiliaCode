@@ -15,7 +15,7 @@ use nana_ui::runtime::{
 use nana_ui::theme::{HAIRLINE, RadiusTier, TextWeight, ThemeToken, TypeRole};
 
 use super::send;
-use crate::messages::ProjectPageMsg;
+use crate::messages::{DesktopMessage, ProjectPageMsg};
 use crate::panels::truncating_text;
 use crate::target_ids::{self, bind_target};
 
@@ -32,32 +32,55 @@ pub(super) const TEXT_LINE_PX: f32 = 21.0;
 const REVEAL_MARGIN_PX: f32 = 8.0;
 const NOTE_ICON_PX: f32 = 16.0;
 
-pub(super) fn column(gap: f32) -> Stack {
+pub(in crate::panels) fn column(gap: f32) -> Stack {
     Stack::column(gap)
         .width(LengthSpec::Fill)
         .min_width(LengthSpec::Px(0.0))
 }
 
-pub(super) fn row(gap: f32) -> Stack {
+pub(in crate::panels) fn row(gap: f32) -> Stack {
     Stack::row(gap)
         .align(AlignSpec::Center)
         .width(LengthSpec::Fill)
         .min_width(LengthSpec::Px(0.0))
 }
 
-pub(super) fn hint() -> Text {
+pub(in crate::panels) fn hint() -> Text {
     Text::new("")
         .role(TypeRole::Hint)
         .color(SemanticColorRole::Muted)
         .nowrap(true)
 }
 
-pub(super) fn section_heading(text: impl Fn() -> String + Send + 'static) -> impl IntoView {
+pub(in crate::panels) fn section_heading(
+    text: impl Fn() -> String + Send + 'static,
+) -> impl IntoView {
     widget(hint().weight(TextWeight::Medium)).value(text)
 }
 
+/// Gives `node` the focus once it is there.
+pub(in crate::panels) fn focus_on_mount(node: NodeRef) {
+    on_mount(move |cx: &mut AppContext| {
+        if let Some(node) = node.get_untracked()
+            && let Some(document) = cx.world().document_of(node)
+        {
+            let _ = cx.focus_node(document, node);
+        }
+    });
+}
+
+pub(in crate::panels) fn name(text: impl Fn() -> String + Send + 'static) -> impl IntoView {
+    let text_view = Text::new("")
+        .role(TypeRole::Section)
+        .weight(TextWeight::Semibold);
+    widget(text_view)
+        .width(LengthSpec::Fill)
+        .min_width(LengthSpec::Px(0.0))
+        .value(text)
+}
+
 /// The top of a detail stays in view, `sections` scroll below it.
-pub(super) fn detail_frame(
+pub(in crate::panels) fn detail_frame(
     label: impl Into<Arc<str>>,
     top: impl IntoView,
     sections: impl IntoView,
@@ -94,7 +117,10 @@ pub(super) fn detail_frame(
 }
 
 /// `footer` stays in view below the detail.
-pub(super) fn with_footer(detail: impl IntoView, footer: impl IntoView) -> impl IntoView {
+pub(in crate::panels) fn with_footer(
+    detail: impl IntoView,
+    footer: impl IntoView,
+) -> impl IntoView {
     let part = |height| {
         Stack::column(0.0).with_layout(move |layout| {
             layout.width = Some(LengthSpec::Fill);
@@ -110,7 +136,7 @@ pub(super) fn with_footer(detail: impl IntoView, footer: impl IntoView) -> impl 
 }
 
 /// The look of what [`with_footer`] keeps below a detail.
-pub(super) fn footer(content: Stack) -> Stack {
+pub(in crate::panels) fn footer(content: Stack) -> Stack {
     content
         .width(LengthSpec::Fill)
         .shrink(0.0)
@@ -135,7 +161,7 @@ pub(super) fn link_row(label: String, height: f32, inset: f32) -> ListItem {
     item
 }
 
-pub(super) fn detail_top(
+pub(in crate::panels) fn detail_top(
     leading: impl IntoView,
     menu: impl IntoView,
     close: impl Fn(&mut ViewContext<'_, IconButton>) + Send + 'static,
@@ -163,11 +189,11 @@ pub(super) fn detail_top(
     ))
 }
 
-fn note_action(
+fn note_action<M: Into<DesktopMessage>>(
     label: &'static str,
     kind: ButtonKind,
     target: &'static str,
-    message: impl Fn() -> ProjectPageMsg + Send + 'static,
+    message: impl Fn() -> M + Send + 'static,
 ) -> impl IntoView {
     bind_target(
         button(label)
@@ -177,28 +203,28 @@ fn note_action(
     )
 }
 
-fn drop_edits(
+fn drop_edits<M: Into<DesktopMessage>>(
     kind: ButtonKind,
-    message: impl Fn() -> ProjectPageMsg + Send + 'static,
+    message: impl Fn() -> M + Send + 'static,
 ) -> impl IntoView {
     note_action("放弃我的修改", kind, target_ids::TASK_DROP_EDITS, message)
 }
 
-pub(super) fn conflict_note(
+pub(in crate::panels) fn conflict_note<M: Into<DesktopMessage>>(
     title: &str,
     text: String,
-    keep: impl Fn() -> ProjectPageMsg + Send + 'static,
-    drop: impl Fn() -> ProjectPageMsg + Send + 'static,
+    keep: impl Fn() -> M + Send + 'static,
+    drop: impl Fn() -> M + Send + 'static,
 ) -> impl IntoView {
     let label = "在新版本上保留我的修改";
     let keep = note_action(label, ButtonKind::Subtle, target_ids::TASK_KEEP_EDITS, keep);
     note_box(title, text, (keep, drop_edits(ButtonKind::Ghost, drop)))
 }
 
-pub(super) fn unsaved_note(
+pub(in crate::panels) fn unsaved_note<M: Into<DesktopMessage>>(
     text: String,
-    save: impl Fn() -> ProjectPageMsg + Send + 'static,
-    drop: impl Fn() -> ProjectPageMsg + Send + 'static,
+    save: impl Fn() -> M + Send + 'static,
+    drop: impl Fn() -> M + Send + 'static,
 ) -> impl IntoView {
     let save = note_action(
         "再试一次",
@@ -213,10 +239,10 @@ pub(super) fn unsaved_note(
     )
 }
 
-pub(super) fn lost_note(
+pub(super) fn lost_note<M: Into<DesktopMessage>>(
     text: String,
-    seen: impl Fn() -> ProjectPageMsg + Send + 'static,
-    drop: impl Fn() -> ProjectPageMsg + Send + 'static,
+    seen: impl Fn() -> M + Send + 'static,
+    drop: impl Fn() -> M + Send + 'static,
 ) -> impl IntoView {
     let kind = ButtonKind::Subtle;
     let seen = note_action("知道了", kind, target_ids::DIAGRAM_LOST_SEEN, seen);
@@ -224,9 +250,9 @@ pub(super) fn lost_note(
     note_box("别处的一部分修改没有保留", text, actions)
 }
 
-pub(super) fn deleted_note(
+pub(in crate::panels) fn deleted_note<M: Into<DesktopMessage>>(
     title: &str,
-    drop: impl Fn() -> ProjectPageMsg + Send + 'static,
+    drop: impl Fn() -> M + Send + 'static,
 ) -> impl IntoView {
     note_box(
         title,
@@ -358,7 +384,10 @@ pub(super) fn field_row(label: &'static str, content: impl IntoView) -> impl Int
 }
 
 /// The look of a button that opens a choice.
-pub(super) fn select_chip(leading: impl IntoView, label: impl IntoProp<String>) -> impl IntoView {
+pub(in crate::panels) fn select_chip(
+    leading: impl IntoView,
+    label: impl IntoProp<String>,
+) -> impl IntoView {
     widget(
         Stack::row(6.0)
             .align(AlignSpec::Center)

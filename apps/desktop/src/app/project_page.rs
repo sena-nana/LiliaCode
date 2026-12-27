@@ -30,8 +30,8 @@ use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use super::workbench::apply_project_defaults;
 use super::{DesktopError, LiliaDesktopApp};
 use crate::messages::{
-    DesktopMessage, NewTaskFrom, OwnChanges, PendingConfirmAction, ProjectPageMsg, TaskChangeDone,
-    TaskChangeResult, TasksLoaded,
+    ChangeResult, DesktopMessage, MemoryMsg, NewTaskFrom, OwnChanges, PendingConfirmAction,
+    ProjectPageMsg, TaskChangeDone, TaskChangeResult, TasksLoaded,
 };
 use crate::store::{
     Answer, AssetsStoreStoreFields, ComposerStoreStoreFields, ConversationStoreStoreFields,
@@ -43,7 +43,7 @@ use crate::store::{
 
 const GONE: &str = "任务已不存在";
 const CYCLE: &str = "它在等待当前任务，不能互相依赖";
-const SAVE_FAILED: &str = "没有保存成功，请重试";
+pub(super) const SAVE_FAILED: &str = "没有保存成功，请重试";
 /// How often to look again if others keep changing a task while something is added to it.
 const ADDING_TRIES: usize = 4;
 /// How long a closing window waits for its text before another request to close it counts.
@@ -52,11 +52,11 @@ const CLOSING_PATIENCE: Duration = Duration::from_secs(2);
 /// Held while a command runs, so whoever reads the tasks first and this afterwards knows of every
 /// own change in what was read.
 #[derive(Clone, Default)]
-struct OwnLog(Arc<Mutex<HashMap<WindowId, OwnChanges>>>);
+pub(super) struct OwnLog(Arc<Mutex<HashMap<WindowId, OwnChanges>>>);
 
 #[derive(Default)]
 pub(super) struct ProjectPage {
-    own: OwnLog,
+    pub(super) own: OwnLog,
     following: bool,
     /// The last text sent for each field, until its result is shown.
     saving: HashMap<(WindowId, String, TaskField), (u64, String)>,
@@ -147,6 +147,20 @@ impl Edit {
     }
 }
 
+/// What is changed at the revision the user saw.
+pub(super) trait Revised: Clone {
+    /// What the service calls it.
+    const ENTITY: &'static str;
+    fn key(&self) -> (&str, ProductRevision);
+    fn changed(outcome: &CommandOutcome) -> Option<&Self>;
+    /// How it is now, if that is why the command failed.
+    fn current(error: &CommandError) -> Option<&Self>;
+    /// Why the command failed otherwise, for the user.
+    fn refusal(_error: &CommandError) -> &'static str {
+        SAVE_FAILED
+    }
+}
+
 impl OwnLog {
     fn of(&self, window: WindowId) -> OwnChanges {
         let log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -199,7 +213,7 @@ impl OwnLog {
             CommandValue::Entity(entity) => {
                 own.insert(id.to_owned(), (first, entity.revision()));
             }
-            CommandValue::Entities(_) => {}
+            CommandValue::Entities(_) | CommandValue::MergeUndone { .. } => {}
             CommandValue::Deleted { .. } => {
                 own.remove(id);
                 // What referred to it changed along.
@@ -216,6 +230,43 @@ impl OwnLog {
             }
         }
         Ok(outcome)
+    }
+
+    /// Runs `command`, again if others changed `seen` meanwhile and it still `stands`.
+    pub(super) fn apply_to<T: Revised>(
+        &self,
+        window: WindowId,
+        service: &ProductService,
+        mut seen: T,
+        command: &ProductCommand,
+        stands: impl Fn(&T, &T) -> bool,
+    ) -> ChangeResult<T> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let (id, revision) = seen.key();
+            let error = match self.run_on(window, service, id, revision, command) {
+                Ok(outcome) => {
+                    let saved = T::changed(&outcome).cloned().map(Box::new);
+                    return saved.map_or(ChangeResult::Deleted, ChangeResult::Saved);
+                }
+                Err(error) => error,
+            };
+            let Some(current) = T::current(&error) else {
+                return match error {
+                    CommandError::Product(ProductError::NotFound { entity, .. })
+                        if entity == T::ENTITY =>
+                    {
+                        ChangeResult::Deleted
+                    }
+                    error => ChangeResult::Refused(T::refusal(&error).into()),
+                };
+            };
+            if !stands(&seen, current) || tries == ADDING_TRIES {
+                return ChangeResult::Late(Box::new(current.clone()));
+            }
+            seen = current.clone();
+        }
     }
 
     /// The task the edit was made to, what it became, and how that went.
@@ -489,7 +540,12 @@ impl LiliaDesktopApp {
             drop(service);
             tell(&|| ProjectPageMsg::Reload.into());
             while let Some(news) = subscription.next() {
-                if let Some(changed) = news.ok().and_then(|news| changed_by(news.events)) {
+                let Ok(news) = news else { continue };
+                let memory = ProductEntityKind::Memory.as_str();
+                if news.events.iter().any(|event| event.entity == memory) {
+                    tell(&|| MemoryMsg::Changed.into());
+                }
+                if let Some(changed) = changed_by(news.events) {
                     tell(&|| ProjectPageMsg::Changed(changed.clone()).into());
                 }
             }
@@ -515,6 +571,8 @@ impl LiliaDesktopApp {
                 self.load_automations(window_id, cx, context)?;
             }
             ProjectPageMsg::Reload => {
+                // The memories of a deleted project moved along with its tasks.
+                self.refresh_memories(window_id, cx, context)?;
                 self.load_tasks(window_id, cx, context)?;
                 self.load_automations(window_id, cx, context)?;
             }
@@ -984,6 +1042,7 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
         self.tell_other_windows(window_id, || ProjectPageMsg::Reload.into());
+        self.refresh_memories(window_id, cx, None)?;
         self.load_tasks(window_id, cx, None)
     }
 
@@ -1051,7 +1110,7 @@ impl LiliaDesktopApp {
     }
 
     /// Runs a change of the page, for which a closing window waits.
-    fn run_change(
+    pub(super) fn run_change(
         &mut self,
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,

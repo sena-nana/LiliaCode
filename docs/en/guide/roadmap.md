@@ -11,7 +11,8 @@ LiliaCode's roadmap is organized around one goal: letting one developer run seve
 - Milestones: managed on the project page, with task progress, overdue dates, and a hint once all tasks are done.
 - Plugin and toolchain integration: MCP, Skill, Plugin, and Hook management plus runtime injection are available.
 - Agent execution: long-running processes, command isolation, background subagents, todo lists, fallback providers, and cost limits.
-- Memory baseline: user-level and project-level memories can be saved manually and injected at session startup as the Layer 1 baseline.
+- Memory: global, project, and conversation memories provided by message, with earlier versions kept; they can be disabled, archived, merged, and tidied up.
+- Local extensions: run once you allow them, and can add commands, result cards, and a side panel.
 - Android remote beta: the current experimental path includes the PC HTTP bridge, pairing QR code, active PC, task inbox, task detail, timeline, composer, and key remote actions.
 
 ## v1.0 Review Flow And Task Planning
@@ -31,7 +32,6 @@ Scope, batches, and completion criteria are in the [v1.0 product plan](../../des
 `v2.0` lets several agents work on one task by role and moves multi-step flows forward automatically.
 
 - Sidebar artifacts: show Agent-produced files, reports, screenshots, build results, links, and follow-up actions.
-- Memory browsing and Layer 2: provide better Memory browsing, filtering, and session opportunity-window guidance.
 - Roles and assignment: assign agent roles such as implementation, review, and testing to tasks.
 - Multi-Agent writing and scheduling: support multiple Agents contributing to one goal through writing, review, verification, and integration flows.
 - Automation in the main conversation path: connect the automation framework to scheduling, failure handling, recovery, and degradation strategy.

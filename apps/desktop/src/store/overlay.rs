@@ -2,9 +2,10 @@ use nana_ui::runtime::view::{Store, StorePath};
 
 use super::{
     AutomationsStoreStoreFields, BrowserStoreStoreFields, ConversationOverlaysStoreStoreFields,
-    ConversationStoreStoreFields, MergeStoreStoreFields, ProjectPageStoreStoreFields,
-    SettingsEditor, SettingsStoreStoreFields, ShellStoreStoreFields, SubagentsStoreStoreFields,
-    ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields, WorkplaceStoreStoreFields,
+    ConversationStoreStoreFields, MemoriesStoreStoreFields, MergeStoreStoreFields,
+    PluginsStoreStoreFields, ProjectPageStoreStoreFields, SettingsEditor, SettingsStoreStoreFields,
+    ShellStoreStoreFields, SubagentsStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields, WorkplaceStoreStoreFields,
 };
 
 /// Every surface that takes the workbench out of keyboard and pointer reach while open.
@@ -13,6 +14,7 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ModalSurface {
     ProjectCommands,
+    PluginOffer,
     CommandPalette,
     WorkspaceSettings,
     MarkdownLightbox,
@@ -24,14 +26,16 @@ pub enum ModalSurface {
     MergeConversation,
     NewTask,
     AutomationEditor,
+    MergeMemories,
     Confirm,
     SettingsEditor,
 }
 
 impl ModalSurface {
     /// Front-most first: `Escape` closes the first open entry.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::ProjectCommands,
+        Self::PluginOffer,
         Self::CommandPalette,
         Self::WorkspaceSettings,
         Self::MarkdownLightbox,
@@ -43,6 +47,7 @@ impl ModalSurface {
         Self::MergeConversation,
         Self::NewTask,
         Self::AutomationEditor,
+        Self::MergeMemories,
         Self::Confirm,
         Self::SettingsEditor,
     ];
@@ -53,6 +58,7 @@ impl ModalSurface {
         let tools = store.tools();
         match self {
             Self::ProjectCommands => shell.project_commands().get_untracked().is_some(),
+            Self::PluginOffer => store.plugins().offer().get_untracked().is_some(),
             Self::CommandPalette => shell.command_palette_open().get_untracked(),
             Self::WorkspaceSettings => shell.workspace_settings_open().get_untracked(),
             Self::MarkdownLightbox => overlays.markdown_lightbox_open().get_untracked(),
@@ -81,6 +87,7 @@ impl ModalSurface {
                 .automations()
                 .editor_open()
                 .get_untracked(),
+            Self::MergeMemories => store.memories().merging_open().get_untracked(),
             Self::Confirm => shell.confirm_open().get_untracked(),
             Self::SettingsEditor => {
                 store.settings().active_editor().get_untracked() != SettingsEditor::None

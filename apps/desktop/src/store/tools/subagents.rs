@@ -1,6 +1,10 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
-use lilia_harness::{LiliaTrajectoryView, SubagentNode};
+use lilia_contracts::{ConversationId, SubagentEndCause};
+use lilia_harness::{
+    HarnessError, LiliaHarnessRuntime, LiliaTrajectoryView, SubagentNode, SubagentOverview,
+    SubagentStepState, SubagentTranscriptEntry,
+};
 use nana_ui::runtime::view::Store;
 
 use super::git::DiffFileRow;
@@ -8,29 +12,138 @@ use super::git::DiffFileRow;
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct SubagentRow {
     pub subagent_id: String,
-    pub parent_event_id: String,
+    pub name: String,
     pub status: String,
     pub summary: String,
-    pub event_count: usize,
+    pub end_cause: Option<SubagentEndCause>,
+    pub overview: SubagentOverview,
 }
 
 impl SubagentRow {
-    pub fn from_node(node: &SubagentNode) -> Self {
-        Self {
-            subagent_id: node.subagent_id.clone(),
-            parent_event_id: node.parent_event_id.clone().unwrap_or_default(),
-            status: node.status_label().to_owned(),
-            summary: node.summary.clone(),
-            event_count: node.event_count,
-        }
+    pub fn is_open(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "queued")
     }
+
+    pub fn is_unfinished(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "cancelled")
+    }
+
+    pub fn can_continue(&self) -> bool {
+        self.is_unfinished() && self.overview.refusal.is_none()
+    }
+
+    /// Empty where nothing is known.
+    pub fn progress_line(&self) -> String {
+        let progress = &self.overview.progress;
+        let step = progress.steps + u32::from(self.status == "running");
+        let mut parts = Vec::new();
+        match progress.max_steps {
+            _ if step == 0 => {}
+            Some(max) => parts.push(format!("第 {} 步，共 {max} 步", step.min(max))),
+            None => parts.push(format!("{step} 步")),
+        }
+        match progress.max_total_tokens {
+            _ if progress.tokens == 0 => {}
+            Some(max) => parts.push(format!(
+                "{} / {}词元",
+                short_count(progress.tokens).trim_end(),
+                short_count(max)
+            )),
+            None => parts.push(format!("{}词元", short_count(progress.tokens))),
+        }
+        parts.join(" · ")
+    }
+
+    /// Why it did not finish, and why it stays so.
+    pub fn reasons(&self) -> Vec<&'static str> {
+        if !self.is_unfinished() {
+            return Vec::new();
+        }
+        let cause = match (self.end_cause, self.status.as_str()) {
+            (Some(cause), _) => cause,
+            (None, "cancelled") => SubagentEndCause::Stopped,
+            (None, _) => SubagentEndCause::Other,
+        };
+        let refusal = self.overview.refusal.map(|refusal| refusal.user_message());
+        std::iter::once(cause.user_message())
+            .chain(refusal)
+            .collect()
+    }
+
+    /// What the program or the model said about the end, where the reason alone says too little.
+    pub fn error_detail(&self) -> Option<&str> {
+        let says_little = matches!(
+            self.end_cause,
+            None | Some(SubagentEndCause::ModelError | SubagentEndCause::Other)
+        );
+        let detail = self.summary.trim();
+        (self.status == "failed" && says_little && !detail.is_empty()).then_some(detail)
+    }
+}
+
+/// With the space that comes before the word that is counted.
+fn short_count(count: u64) -> String {
+    if count < 10_000 {
+        return format!("{count} ");
+    }
+    let tenths = count / 1_000;
+    match tenths % 10 {
+        0 => format!("{} 万", tenths / 10),
+        rest => format!("{}.{rest} 万", tenths / 10),
+    }
+}
+
+pub fn subagent_rows(
+    harness: &LiliaHarnessRuntime,
+    conversation_id: &ConversationId,
+) -> Result<Vec<SubagentRow>, HarnessError> {
+    let nodes = harness.conversation_subagents(conversation_id)?;
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let labels = harness.subagent_labels(conversation_id);
+    let mut overviews = harness.subagent_overviews(conversation_id, &nodes);
+    let row = |(index, node): (usize, SubagentNode)| {
+        let overview = overviews.remove(&node.subagent_id).unwrap_or_default();
+        let progress = &overview.progress;
+        let of_role = progress.role.as_ref().map(|role| {
+            let label = labels.get(&role.to_ascii_lowercase());
+            label.unwrap_or(role).clone()
+        });
+        let name = progress.title.clone().or(of_role);
+        SubagentRow {
+            name: name.unwrap_or_else(|| format!("子代理 #{}", index + 1)),
+            status: node.status_label().to_owned(),
+            subagent_id: node.subagent_id,
+            summary: node.summary,
+            end_cause: node.end_cause,
+            overview,
+        }
+    };
+    Ok(nodes.into_iter().enumerate().map(row).collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct SubagentTranscriptRow {
     pub id: String,
-    pub role: String,
-    pub content: String,
+    pub text: String,
+    /// `None` for what the subagent said.
+    pub step: Option<SubagentStepState>,
+}
+
+pub fn transcript_rows(entries: Vec<SubagentTranscriptEntry>) -> Vec<SubagentTranscriptRow> {
+    let row = |(index, entry): (usize, SubagentTranscriptEntry)| {
+        let (text, step) = match entry {
+            SubagentTranscriptEntry::Text(text) => (text, None),
+            SubagentTranscriptEntry::Step { text, state } => (text, Some(state)),
+        };
+        SubagentTranscriptRow {
+            id: index.to_string(),
+            text,
+            step,
+        }
+    };
+    entries.into_iter().enumerate().map(row).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
@@ -250,41 +363,13 @@ pub fn trajectory_rows_from_view(view: &LiliaTrajectoryView) -> Vec<TrajectoryRo
     rows
 }
 
-pub fn extract_subagent_role_from_summary(summary: &str) -> Option<String> {
-    let trimmed = summary.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("Queued ")
-        .or_else(|| trimmed.strip_prefix("Running "))
-        && let Some((role, _)) = rest.split_once(" subagent")
-    {
-        let r = role.trim();
-        if !r.is_empty() {
-            return Some(r.to_owned());
-        }
-    }
-    if let Some((role, _)) = trimmed.split_once(" subagent") {
-        let r = role.trim();
-        if !r.is_empty() && !r.contains(' ') {
-            return Some(r.to_owned());
-        }
-    }
-    None
-}
-
-pub fn subagent_rows_from_nodes(nodes: &[SubagentNode]) -> Vec<SubagentRow> {
-    nodes.iter().map(SubagentRow::from_node).collect()
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct SubagentsStore {
     pub subagents: Vec<SubagentRow>,
-    pub subagent_roles: BTreeMap<String, String>,
-    /// What to call the agents behind the roles, by role in lower case.
-    pub subagent_labels: BTreeMap<String, String>,
-    pub subagent_worktree_ids: Vec<String>,
+    /// The one that the user is asked about before it goes on.
+    pub continuing_subagent_id: String,
+    /// Those that the user let go on and that do not work yet.
+    pub starting_subagent_ids: Vec<String>,
     pub subagent_worktree_diff_open: bool,
     pub subagent_worktree_diff_title: String,
     pub subagent_worktree_diff_text: String,
@@ -293,6 +378,7 @@ pub struct SubagentsStore {
     pub subagents_subtab: String,
     pub expanded_subagent_id: String,
     pub active_subagent_transcript: Vec<SubagentTranscriptRow>,
+    pub subagent_transcript_failed: bool,
     pub subagent_worktree_diff_id: String,
     pub subagent_worktree_diff_files: Vec<DiffFileRow>,
 }
@@ -301,9 +387,8 @@ impl SubagentsStore {
     pub fn initial() -> Self {
         Self {
             subagents: Vec::new(),
-            subagent_roles: BTreeMap::new(),
-            subagent_labels: BTreeMap::new(),
-            subagent_worktree_ids: Vec::new(),
+            continuing_subagent_id: String::new(),
+            starting_subagent_ids: Vec::new(),
             subagent_worktree_diff_open: false,
             subagent_worktree_diff_title: String::new(),
             subagent_worktree_diff_text: String::new(),
@@ -312,6 +397,7 @@ impl SubagentsStore {
             subagents_subtab: String::from("subagents"),
             expanded_subagent_id: String::new(),
             active_subagent_transcript: Vec::new(),
+            subagent_transcript_failed: false,
             subagent_worktree_diff_id: String::new(),
             subagent_worktree_diff_files: Vec::new(),
         }
@@ -321,7 +407,48 @@ impl SubagentsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lilia_contracts::SubagentContinueRefusal;
+    use lilia_harness::SubagentProgress;
     use serde_json::json;
+
+    #[test]
+    fn a_row_says_how_far_a_subagent_is_and_why_it_stopped() {
+        let mut row = SubagentRow {
+            subagent_id: "sub".into(),
+            name: "审查".into(),
+            status: "running".into(),
+            summary: String::new(),
+            end_cause: None,
+            overview: SubagentOverview {
+                progress: SubagentProgress {
+                    steps: 7,
+                    max_steps: Some(24),
+                    tokens: 123_456,
+                    max_total_tokens: Some(4_000_000),
+                    ..SubagentProgress::default()
+                },
+                ..SubagentOverview::default()
+            },
+        };
+        assert_eq!(
+            row.progress_line(),
+            "第 8 步，共 24 步 · 12.3 万 / 400 万词元"
+        );
+        assert!(!row.can_continue());
+
+        row.status = "failed".into();
+        row.overview.progress.max_steps = None;
+        row.overview.progress.max_total_tokens = None;
+        row.overview.progress.tokens = 950;
+        assert_eq!(row.progress_line(), "7 步 · 950 词元");
+        assert_eq!(row.reasons(), ["没有完成，原因见详情"]);
+        assert!(row.can_continue());
+
+        row.end_cause = Some(SubagentEndCause::Interrupted);
+        row.overview.refusal = Some(SubagentContinueRefusal::WorktreeGone);
+        assert_eq!(row.reasons(), ["应用退出时没有做完", "独立工作树已不在"]);
+        assert!(!row.can_continue());
+    }
 
     #[test]
     fn trajectory_rows_compute_offsets_step_durations_and_ratios() {

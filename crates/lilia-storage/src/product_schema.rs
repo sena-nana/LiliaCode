@@ -11,7 +11,7 @@ use lilia_contracts::{
 
 use crate::{DbError, HomeWriter, open_owned_for_reading};
 
-pub const PRODUCT_SCHEMA_VERSION: i64 = 13;
+pub const PRODUCT_SCHEMA_VERSION: i64 = 14;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -499,6 +499,98 @@ CREATE TABLE milestone_note_tasks (
 );
 "#;
 
+/// Until version 13 the harness created the memories when it first opened a home, at first without
+/// the last two columns, and the import of a legacy database could create them before that.
+const MEMORIES_UNTIL_V13: &str = r#"
+CREATE TABLE IF NOT EXISTS product_memories (
+  id TEXT PRIMARY KEY NOT NULL,
+  scope TEXT NOT NULL,
+  project_id TEXT,
+  conversation_id TEXT,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  last_accessed_at INTEGER,
+  hit_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_product_memories_scope_project
+  ON product_memories(scope, project_id, updated_at_ms DESC);
+"#;
+
+/// What a memory said before is unknown, so its first version is what it says now. Those that were
+/// not extracted took part in every conversation and stay that way. `last_accessed_at` and
+/// `hit_count` counted mere searches as well and are no longer used.
+///
+/// Memories used to name the conversation they came from, whatever their scope. That belongs to the
+/// version; the memory itself only says where it applies.
+///
+/// The index holds the active memories and follows the table by itself.
+const MIGRATION_V14: &str = r#"
+ALTER TABLE product_memories ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE product_memories ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE product_memories ADD COLUMN state TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE product_memories ADD COLUMN always INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE product_memories ADD COLUMN feedback TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE product_memories ADD COLUMN merged_into TEXT;
+ALTER TABLE product_memories ADD COLUMN kept_apart_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE product_memories ADD COLUMN provided_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE product_memories ADD COLUMN last_provided_at INTEGER;
+ALTER TABLE product_memories ADD COLUMN counted_since INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE product_memories ADD COLUMN kept_at INTEGER;
+UPDATE product_memories SET
+  always = lower(trim(source)) NOT IN ('auto_extracted', 'auto'),
+  counted_since = CAST(strftime('%s', 'now') AS INTEGER) * 1000;
+UPDATE product_memories SET source = 'imported'
+WHERE always AND id IN (SELECT id FROM product_entities WHERE kind = 'legacy_memory');
+
+CREATE TABLE product_memory_versions (
+  memory_id TEXT NOT NULL REFERENCES product_memories(id) ON DELETE CASCADE,
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tags_json TEXT NOT NULL,
+  author TEXT NOT NULL,
+  conversation_id TEXT,
+  created_at INTEGER NOT NULL,
+  restored_from INTEGER,
+  merged_json TEXT NOT NULL DEFAULT '[]',
+  PRIMARY KEY (memory_id, number)
+);
+INSERT INTO product_memory_versions(
+  memory_id, number, title, content, tags_json, author, conversation_id, created_at
+)
+SELECT id, 1, title, content, tags_json, source, conversation_id, updated_at_ms
+FROM product_memories;
+UPDATE product_memories SET scope = CASE
+  WHEN lower(trim(scope)) = 'project' THEN 'project'
+  WHEN lower(trim(scope)) IN ('conversation', 'task') THEN 'conversation'
+  ELSE 'global' END;
+UPDATE product_memories SET conversation_id = NULL WHERE scope <> 'conversation';
+UPDATE product_memories SET project_id = NULL WHERE scope = 'global';
+
+CREATE VIRTUAL TABLE product_memory_index
+USING fts5(id UNINDEXED, title, content, tags, tokenize = 'unicode61');
+INSERT INTO product_memory_index(id, title, content, tags)
+SELECT id, title, content, tags_json FROM product_memories;
+CREATE TRIGGER product_memory_index_insert AFTER INSERT ON product_memories
+WHEN new.state = 'active' BEGIN
+  INSERT INTO product_memory_index(id, title, content, tags)
+  VALUES (new.id, new.title, new.content, new.tags_json);
+END;
+CREATE TRIGGER product_memory_index_update
+AFTER UPDATE OF id, title, content, tags_json, state ON product_memories BEGIN
+  DELETE FROM product_memory_index WHERE id = old.id;
+  INSERT INTO product_memory_index(id, title, content, tags)
+  SELECT new.id, new.title, new.content, new.tags_json WHERE new.state = 'active';
+END;
+CREATE TRIGGER product_memory_index_delete AFTER DELETE ON product_memories BEGIN
+  DELETE FROM product_memory_index WHERE id = old.id;
+END;
+"#;
+
 /// Fails when the product database of the home `writer` owns was written by a newer LiliaCode,
 /// without changing what it contains. A missing file is supported.
 pub fn ensure_product_schema_supported(writer: &HomeWriter) -> Result<(), DbError> {
@@ -553,6 +645,29 @@ pub(crate) fn upgrade(conn: &Connection, path: Option<&Path>) -> Result<(), DbEr
     upgraded.and(enforced)
 }
 
+/// Kept beside the version of the tables, which did not change with it.
+const PLUGIN_CONSENT: &str = "plugin-consent";
+
+/// Remembers that plugins of this home only run once the user allowed them.
+pub(crate) fn require_plugin_consent(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(crate::db::LEDGER)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO lilia_migrations (id, applied_at)
+         VALUES (?1, CAST(unixepoch('subsec') * 1000 AS INTEGER))",
+        [PLUGIN_CONSENT],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn plugin_consent_is_required(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.execute_batch(crate::db::LEDGER)?;
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lilia_migrations WHERE id = ?1)",
+        [PLUGIN_CONSENT],
+        |row| row.get(0),
+    )
+}
+
 fn upgrade_in_transaction(
     conn: &Connection,
     current: i64,
@@ -596,6 +711,13 @@ fn upgrade_in_transaction(
         if current < 13 {
             transaction.execute_batch(MIGRATION_V13)?;
             record_version(&transaction, 13)?;
+        }
+        if current < 14 {
+            keep_versions_of_memories(&transaction)?;
+            record_version(&transaction, 14)?;
+        }
+        if current == 0 {
+            require_plugin_consent(&transaction)?;
         }
         Ok(transaction)
     };
@@ -940,7 +1062,7 @@ fn rewrite_payloads(
     Ok(())
 }
 
-/// The memory and automation tables belong to other modules and may not exist yet.
+/// The harness created these tables when it first opened a home, so they may not exist yet.
 fn rename_task_columns(conn: &Connection) -> rusqlite::Result<()> {
     for table in ["product_memories", "automation_run_logs"] {
         if has_column(conn, table, "task_id")? {
@@ -979,6 +1101,23 @@ fn complete_automation_log(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn keep_versions_of_memories(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(MEMORIES_UNTIL_V13)?;
+    for (column, definition) in [
+        ("last_accessed_at", "INTEGER"),
+        ("hit_count", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !has_column(conn, "product_memories", column)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE product_memories ADD COLUMN {column} {definition};"
+            ))?;
+        }
+    }
+    // A damaged index cannot be dropped. It holds nothing of its own, so it may as well stay.
+    let _ = conn.execute_batch("DROP TABLE IF EXISTS product_memories_fts;");
+    conn.execute_batch(MIGRATION_V14)
+}
+
 fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -1000,8 +1139,8 @@ mod tests {
     use super::*;
     use crate::{LiliaDataPaths, ProductRepository, SqliteProductStore, WriterRole};
     use lilia_contracts::{
-        ConversationId, ProductConversation, ProductEntity, ProductEntityKind,
-        ProductWorkflowRunStatus, ProjectId,
+        ConversationId, MemoryAuthor, MemoryId, MemoryScope, MemoryState, ProductConversation,
+        ProductEntity, ProductEntityKind, ProductMemory, ProductWorkflowRunStatus, ProjectId,
     };
 
     const MIGRATIONS: [&str; 7] = [
@@ -1890,6 +2029,188 @@ mod tests {
         assert_eq!(contents(&paths.product_db()), upgraded);
         assert_eq!(backups(&paths).len(), 1);
         assert!(backups(&paths)[0].to_string_lossy().contains(".v12-"));
+    }
+
+    /// A home of version 13, whose memories the harness had created as `memories` says.
+    fn home_of_version_13(memories: &str) -> (tempfile::TempDir, LiliaDataPaths) {
+        let (home, paths) = home();
+        let conn = create(&paths, 7, "");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        separate_conversations_from_tasks(&conn).unwrap();
+        record_version(&conn, 8).unwrap();
+        complete_automation_log(&conn).unwrap();
+        for (version, sql) in [
+            (9, MIGRATION_V9),
+            (10, MIGRATION_V10),
+            (11, MIGRATION_V11),
+            (12, MIGRATION_V12),
+            (13, MIGRATION_V13),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            record_version(&conn, version).unwrap();
+        }
+        conn.execute_batch(memories).unwrap();
+        (home, paths)
+    }
+
+    /// As version 13 had them, with the index of that time.
+    const MEMORIES_OF_VERSION_13: &str = r#"
+        CREATE TABLE product_memories (
+          id TEXT PRIMARY KEY NOT NULL, scope TEXT NOT NULL, project_id TEXT,
+          conversation_id TEXT, title TEXT NOT NULL, content TEXT NOT NULL,
+          tags_json TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT 'manual',
+          created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+          last_accessed_at INTEGER, hit_count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX idx_product_memories_scope_project
+          ON product_memories(scope, project_id, updated_at_ms DESC);
+        CREATE VIRTUAL TABLE product_memories_fts
+          USING fts5(id UNINDEXED, title, content, tags, tokenize = 'unicode61');
+    "#;
+
+    fn memory(store: &SqliteProductStore, id: &str) -> ProductMemory {
+        store.get_memory(&MemoryId::new(id).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_home_of_version_13_keeps_every_memory_as_it_was() {
+        let long = "长".repeat(900);
+        let (_home, paths) = home_of_version_13(&format!(
+            r#"{MEMORIES_OF_VERSION_13}
+            INSERT INTO projects(id, name) VALUES ('p1', 'Demo');
+            INSERT INTO product_memories VALUES
+              ('manual', 'project', 'p1', 'c-old', 'Tabs', ' {long}
+ ', '["a","b"]', 'manual', 1, 20, 9, 7),
+              ('found', 'global', 'p1', 'c-old', 'Lint', 'Run clippy', '[]', 'auto_extracted', 2, 30, NULL, 0),
+              ('legacy', 'global', NULL, NULL, 'Old', 'From before', '[]', 'manual', 3, 40, NULL, 0),
+              ('orphan', 'project', 'gone', NULL, 'Lost', 'Its project is gone', '[]', 'manual', 4, 50, NULL, 0),
+              ('talk', 'conversation', 'p1', 'c-gone', 'Talk', 'Only there', '[]', 'manual', 5, 60, NULL, 0);
+            INSERT INTO product_memories_fts VALUES ('manual', 'Tabs', 'x', '');
+            INSERT INTO product_entities(kind, id, payload_json, revision)
+            VALUES ('legacy_memory', 'legacy', '{{}}', 1);"#
+        ));
+
+        let store = open(&paths).unwrap();
+
+        let manual = memory(&store, "manual");
+        assert_eq!(manual.scope, MemoryScope::Project);
+        assert_eq!(manual.project_id, Some(ProjectId::new("p1").unwrap()));
+        assert_eq!(manual.conversation_id, None);
+        assert_eq!(manual.content.title, "Tabs");
+        assert_eq!(manual.content.text, format!(" {long}\n "));
+        assert_eq!(manual.content.tags, ["a", "b"]);
+        assert_eq!((manual.created_at, manual.updated_at), (1, 20));
+        assert_eq!((manual.version, manual.revision.get()), (1, 1));
+        // Searches were counted, not uses.
+        assert_eq!((manual.provided_count, manual.last_provided_at), (0, None));
+        assert!(manual.counted_since > 0);
+
+        for (id, origin, always, time) in [
+            ("manual", MemoryAuthor::Manual, true, 20),
+            ("found", MemoryAuthor::AutoExtracted, false, 30),
+            ("legacy", MemoryAuthor::Imported, true, 40),
+            ("orphan", MemoryAuthor::Manual, true, 50),
+            ("talk", MemoryAuthor::Manual, true, 60),
+        ] {
+            let memory = memory(&store, id);
+            assert_eq!((memory.origin, memory.always), (origin, always), "{id}");
+            assert_eq!(memory.state, MemoryState::Active);
+            let (versions, has_older) = store.list_memory_versions(&memory.id, None, 9).unwrap();
+            assert!(!has_older);
+            assert_eq!(versions.len(), 1);
+            assert_eq!(versions[0].content, memory.content);
+            assert_eq!((versions[0].author, versions[0].created_at), (origin, time));
+        }
+        assert_eq!(memory(&store, "found").project_id, None);
+        let old = ConversationId::new("c-old").unwrap();
+        for id in ["manual", "found"] {
+            let (versions, _) = store
+                .list_memory_versions(&memory(&store, id).id, None, 9)
+                .unwrap();
+            assert_eq!(versions[0].conversation_id.as_ref(), Some(&old));
+        }
+        assert!(memory(&store, "talk").conversation_id.is_some());
+        let orphan = memory(&store, "orphan");
+        assert_eq!(orphan.project_id, Some(ProjectId::new("gone").unwrap()));
+        assert_eq!(store.list_memories().unwrap().len(), 5);
+        assert_eq!(store.search_memories(&["clippy"], 9).unwrap().len(), 1);
+        drop(store);
+
+        let upgraded = contents(&paths.product_db());
+        drop(open(&paths).unwrap());
+        assert_eq!(contents(&paths.product_db()), upgraded);
+        let backups = backups(&paths);
+        assert_eq!(backups.len(), 1);
+        assert!(backups[0].to_string_lossy().contains(".v13-"));
+        let kept = contents(&backups[0]);
+        let rows = |table: &str| kept.iter().filter(|row| row.starts_with(table)).count();
+        assert_eq!(rows("product_memories: ["), 5);
+        assert_eq!(rows("product_memories_fts: ["), 1);
+    }
+
+    #[test]
+    fn homes_that_never_had_memories_or_older_ones_upgrade_too() {
+        let (_home, paths) = home_of_version_13("");
+        assert!(open(&paths).unwrap().list_memories().unwrap().is_empty());
+
+        let (_home, paths) = home_of_version_13(
+            "CREATE TABLE product_memories (
+               id TEXT PRIMARY KEY NOT NULL, scope TEXT NOT NULL, project_id TEXT,
+               conversation_id TEXT, title TEXT NOT NULL, content TEXT NOT NULL,
+               tags_json TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT 'manual',
+               created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+             );
+             INSERT INTO product_memories
+             VALUES ('m', 'global', NULL, NULL, 'Tabs', 'Use tabs', '[]', 'manual', 1, 2);",
+        );
+        let store = open(&paths).unwrap();
+        assert_eq!(memory(&store, "m").content.text, "Use tabs");
+    }
+
+    #[test]
+    fn a_damaged_memory_neither_blocks_the_upgrade_nor_hides_others() {
+        let (_home, paths) = home_of_version_13(&format!(
+            "{MEMORIES_OF_VERSION_13}
+            INSERT INTO product_memories VALUES
+              ('good', 'global', NULL, NULL, 'Tabs', 'Use tabs', '[]', 'manual', 1, 2, NULL, 0),
+              ('tags', 'global', NULL, NULL, 'Tags', 'Bad tags', 'not json', 'manual', 1, 2, NULL, 0),
+              ('time', 'global', NULL, NULL, 'Time', 'Bad time', '[]', 'manual', 'x', 'y', NULL, 0),
+              ('word', 'planet', '', '', 'Word', 'Bad words', '[]', 'someone', 1, 2, NULL, 0),
+              ('byte', 'global', NULL, NULL, 'Byte', x'5573ff65', '[]', 'manual', 1, 2, NULL, 0),
+              ('', 'global', NULL, NULL, 'No id', 'Out of reach', '[]', 'manual', 1, 2, NULL, 0);"
+        ));
+        let store = open(&paths).unwrap();
+        let mut texts: Vec<_> = store
+            .list_memories()
+            .unwrap()
+            .into_iter()
+            .map(|memory| memory.content.text)
+            .collect();
+        texts.sort();
+        assert_eq!(
+            texts,
+            [
+                "Bad tags",
+                "Bad time",
+                "Bad words",
+                "Use tabs",
+                "Us\u{fffd}e"
+            ]
+        );
+        for memory in store.list_memories().unwrap() {
+            let (versions, _) = store.list_memory_versions(&memory.id, None, 9).unwrap();
+            assert_eq!(versions[0].content, memory.content);
+        }
+        assert_eq!(store.search_memories(&["tabs"], 9).unwrap().len(), 1);
+        drop(store);
+        // What cannot be shown is still there.
+        let stored = contents(&paths.product_db());
+        let is_there = |text: &str| {
+            let mut rows = stored.iter();
+            rows.any(|row| row.starts_with("product_memories: [") && row.contains(text))
+        };
+        assert!(is_there("Out of reach"));
+        assert!(is_there("not json"));
     }
 
     #[test]

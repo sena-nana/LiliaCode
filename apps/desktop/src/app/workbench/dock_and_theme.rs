@@ -374,19 +374,27 @@ impl LiliaDesktopApp {
             .into_iter()
             .map(Into::into)
             .collect();
+        let plugin_panel_title = self.plugin_panel_title(session.store);
         cx.update_component(toast_stack, |stack, _| {
             crate::view::place_toast_stack(stack, viewport);
         })?;
         if !full_page && let Some(dock) = find_dock_entity(cx, &roots) {
             let needs_update = cx
                 .read(dock, |d| {
-                    strip_dock_contents(&d.root) != desired_root || d.hidden != desired_hidden
+                    strip_dock_contents(&d.root) != desired_root
+                        || d.hidden != desired_hidden
+                        || plugin_panel_title.is_some()
+                            && dock_title(d, "plugin_panel") != plugin_panel_title.as_ref()
                 })
                 .unwrap_or(false);
             if needs_update {
                 cx.update_component(dock, |d, _| {
                     d.root = desired_root;
                     d.hidden = desired_hidden;
+                    if let Some(title) = plugin_panel_title {
+                        d.titles.retain(|(id, _)| id.as_ref() != "plugin_panel");
+                        d.titles.push((Arc::from("plugin_panel"), title));
+                    }
                 })?;
                 cx.assemble_dock_panels(dock)?;
             }
@@ -528,7 +536,7 @@ impl LiliaDesktopApp {
     pub(super) fn sync_tab_passive_data(
         &mut self,
         window_id: WindowId,
-        _cx: &mut AppContext,
+        cx: &mut AppContext,
         store: Store<WorkbenchStore>,
         tab: WorkbenchTab,
     ) -> Result<(), DesktopError> {
@@ -551,13 +559,17 @@ impl LiliaDesktopApp {
             WorkbenchTab::Settings => {
                 self.sync_providers(store)?;
                 self.sync_remote(store)?;
-                self.sync_web_search(store);
+                self.read_web_search(window_id, cx)?;
                 self.sync_custom_profiles(store);
                 self.sync_m10_settings_data(store);
                 self.sync_runtime_introspection(store)?;
                 self.sync_extensions_config(store)?;
+                self.read_agent_catalog(store);
             }
-            WorkbenchTab::Conversation | WorkbenchTab::Terminal | WorkbenchTab::Tasks => {}
+            WorkbenchTab::Conversation
+            | WorkbenchTab::Terminal
+            | WorkbenchTab::PluginPanel
+            | WorkbenchTab::Tasks => {}
         }
         Ok(())
     }
@@ -802,6 +814,7 @@ pub(in crate::app) fn parse_right_panel(value: &str) -> Option<WorkbenchTab> {
         "terminal" => Some(WorkbenchTab::Terminal),
         "subagents" => Some(WorkbenchTab::Subagents),
         "browser" => Some(WorkbenchTab::Browser),
+        "plugin_panel" => Some(WorkbenchTab::PluginPanel),
         _ => None,
     }
 }
@@ -826,6 +839,13 @@ pub(super) fn find_dock_entity(cx: &AppContext, roots: &[StableNodeId]) -> Optio
         }
     }
     None
+}
+
+fn dock_title<'a>(dock: &'a Dock, id: &str) -> Option<&'a Arc<str>> {
+    let mut titles = dock.titles.iter();
+    titles
+        .find(|(titled, _)| titled.as_ref() == id)
+        .map(|(_, title)| title)
 }
 
 pub(super) fn strip_dock_contents(node: &DockNode) -> DockNode {

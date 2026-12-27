@@ -2633,8 +2633,10 @@ dependencies = [
 name = "lilia-plugin-creator"
 version = "0.1.0"
 dependencies = [
+ "lilia-contracts",
  "lilia-platform",
  "lilia-plugin-workspace",
+ "lilia-storage",
  "mutsuki-agent-contracts",
  "mutsuki-agent-sdk",
  "mutsuki-agent-services",
@@ -2645,6 +2647,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
+ "unicode-normalization",
 ]
 
 [[package]]

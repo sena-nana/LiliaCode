@@ -557,6 +557,30 @@ impl ProductTx<'_> {
             .map_err(db_err)
     }
 
+    /// The keys and results that contain `id` as a JSON string.
+    pub fn command_results_that_name(&self, id: &str) -> ProductResult<Vec<(String, String)>> {
+        let read = || {
+            self.conn
+                .prepare(
+                    "SELECT idempotency_key, result_json FROM product_command_results
+                     WHERE instr(result_json, json_quote(?1)) > 0",
+                )?
+                .query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()
+        };
+        read().map_err(db_err)
+    }
+
+    pub fn replace_command_result(&self, key: &str, result_json: &str) -> ProductResult<()> {
+        self.conn
+            .execute(
+                "UPDATE product_command_results SET result_json = ?2 WHERE idempotency_key = ?1",
+                params![key, result_json],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     /// Stores what a command returned, after its events were appended. The row refers to the end of
     /// the event log, which for a command without events is an earlier one. Only the results of the
     /// last 4096 commands are kept; an older key counts as unused.

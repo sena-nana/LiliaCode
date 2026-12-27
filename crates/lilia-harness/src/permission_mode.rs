@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use lilia_contracts::{AgentStep, ConversationId, ProductWorkflowRun};
+use lilia_plugin_creator::{CreatorPluginRuntime, is_named_after};
 use lilia_plugin_terminal::{
     TERMINAL_EXEC_TOOL_NAME, TERMINAL_START_TOOL_NAME, TERMINAL_WRITE_TOOL_NAME,
 };
@@ -115,6 +116,33 @@ pub struct PermissionRule {
     pub enabled: bool,
 }
 
+/// A rule with the user plugin that had the tool when the rule was made. Another one may come to have
+/// a tool of the same name.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredRule {
+    #[serde(flatten)]
+    rule: PermissionRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin: Option<String>,
+}
+
+impl StoredRule {
+    /// Only what allows depends on whose tool it is.
+    fn is_meant_for(&self, tool: &str, owner: Option<&str>) -> bool {
+        if self.rule.action != PermissionRuleAction::Allow {
+            return true;
+        }
+        match (self.plugin.as_deref(), owner) {
+            (Some(plugin), owner) => owner == Some(plugin),
+            (None, None) => true,
+            (None, Some(owner)) => {
+                let space = self.rule.tool.split('.').next().unwrap_or_default();
+                space.contains(['*', '?']) || is_named_after(tool, owner)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedPermissionModes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,19 +152,31 @@ struct PersistedPermissionModes {
     conversations: BTreeMap<String, LiliaPermissionMode>,
 }
 
+/// The name of a tool with the user plugin that had it, `None` for one of LiliaCode.
+type ToolOfPlugin = (String, Option<String>);
+
 /// Durable global & per-conversation permission mode registry (`permission_modes.json`), durable rules
 /// (`permission_rules.json`), plus in-memory session-scoped tool allow-rules ("Allow for session").
 pub struct PermissionModeRegistry {
     path: Option<PathBuf>,
     rules_path: Option<PathBuf>,
     state: Mutex<PersistedPermissionModes>,
-    rules: Mutex<Vec<PermissionRule>>,
-    session_allowed_tools: Mutex<HashMap<String, BTreeSet<String>>>,
+    rules: Mutex<Vec<StoredRule>>,
+    /// By conversation.
+    session_allowed_tools: Mutex<HashMap<String, BTreeSet<ToolOfPlugin>>>,
+    user_plugins: RwLock<Weak<CreatorPluginRuntime>>,
     /// How the turns of workflow runs that are at work do it. That is never stored.
     run_modes: Mutex<HashMap<String, ModeOfRun>>,
-    /// By session of a subagent, the most it may do if such a turn started it, `None` if a turn of
-    /// the user did.
-    subagent_limits: Mutex<HashMap<String, Option<LiliaPermissionMode>>>,
+    /// By session of a subagent.
+    subagent_limits: Mutex<HashMap<String, SubagentLimits>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SubagentLimits {
+    /// The most it may do if such a turn started it, `None` if a turn of the user did.
+    of_run: Option<LiliaPermissionMode>,
+    /// What it was allowed when it was started first.
+    at_most: Option<LiliaPermissionMode>,
 }
 
 /// How a turn of a workflow run works. The mode of its conversation stays as it is.
@@ -202,6 +242,7 @@ impl PermissionModeRegistry {
             state: Mutex::new(PersistedPermissionModes::default()),
             rules: Mutex::new(Vec::new()),
             session_allowed_tools: Mutex::new(HashMap::new()),
+            user_plugins: RwLock::default(),
             run_modes: Mutex::default(),
             subagent_limits: Mutex::default(),
         }
@@ -230,7 +271,7 @@ impl PermissionModeRegistry {
         };
         let initial_rules = if rules_path.exists() {
             let raw = std::fs::read_to_string(&rules_path)?;
-            serde_json::from_str::<Vec<PermissionRule>>(&raw).unwrap_or_default()
+            serde_json::from_str::<Vec<StoredRule>>(&raw).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -240,9 +281,25 @@ impl PermissionModeRegistry {
             state: Mutex::new(initial),
             rules: Mutex::new(initial_rules),
             session_allowed_tools: Mutex::new(HashMap::new()),
+            user_plugins: RwLock::default(),
             run_modes: Mutex::default(),
             subagent_limits: Mutex::default(),
         })
+    }
+
+    /// Tells whose tools the user allows from now on.
+    pub(crate) fn set_user_plugins(&self, plugins: &Arc<CreatorPluginRuntime>) {
+        if let Ok(mut known) = self.user_plugins.write() {
+            *known = Arc::downgrade(plugins);
+        }
+    }
+
+    fn plugin_of_tool(&self, tool: &str) -> Option<String> {
+        self.user_plugins
+            .read()
+            .ok()?
+            .upgrade()?
+            .plugin_of_tool(tool)
     }
 
     pub fn global_default(&self) -> Option<LiliaPermissionMode> {
@@ -344,18 +401,26 @@ impl PermissionModeRegistry {
 
     /// Until [`Self::forget_subagent`], the subagent belongs to the turn that starts it now in the
     /// conversation, whatever becomes of that: it may do no more than a run allows, and a run that
-    /// comes later does not change what one of the user may do.
-    pub(crate) fn note_subagent(&self, session: &str, conversation: &ConversationId) {
-        let limit = self.mode_of_run(conversation);
+    /// comes later does not change what one of the user may do. Nor may it do more than `at_most`.
+    pub(crate) fn note_subagent(
+        &self,
+        session: &str,
+        conversation: &ConversationId,
+        at_most: Option<LiliaPermissionMode>,
+    ) {
+        let of_run = self.mode_of_run(conversation);
         if let Ok(mut limits) = self.subagent_limits.lock() {
-            limits.insert(session.to_owned(), limit);
+            limits.insert(session.to_owned(), SubagentLimits { of_run, at_most });
         }
     }
 
     /// Whether a turn of a workflow run started the subagent.
     pub(crate) fn is_subagent_of_run(&self, session: &str) -> bool {
         let limits = self.subagent_limits.lock();
-        limits.is_ok_and(|limits| matches!(limits.get(session), Some(Some(_))))
+        limits.is_ok_and(|limits| {
+            let limits = limits.get(session);
+            limits.is_some_and(|limits| limits.of_run.is_some())
+        })
     }
 
     pub(crate) fn forget_subagent(&self, session: &str) {
@@ -374,13 +439,16 @@ impl PermissionModeRegistry {
         let limits = self.subagent_limits.lock().ok();
         let subagent = limits.and_then(|limits| limits.get(session?).copied());
         let mode = conversation.and_then(|conversation| match subagent {
-            Some(None) => self.own_lilia_mode(conversation),
+            Some(SubagentLimits { of_run: None, .. }) => self.own_lilia_mode(conversation),
             _ => self.lilia_mode_for(conversation),
         });
-        match (mode.or_else(|| self.global_default()), subagent.flatten()) {
+        let of_run = subagent.and_then(|limits| limits.of_run);
+        let mode = match (mode.or_else(|| self.global_default()), of_run) {
             (Some(mode), Some(limit)) => Some(mode.at_most(limit)),
             (mode, limit) => mode.or(limit),
-        }
+        };
+        let at_most = subagent.and_then(|limits| limits.at_most);
+        mode.map(|mode| at_most.map_or(mode, |limit| mode.at_most(limit)))
     }
 
     /// A turn that no run wanted is to begin.
@@ -436,8 +504,54 @@ impl PermissionModeRegistry {
     pub fn list_rules(&self) -> Vec<PermissionRule> {
         self.rules
             .lock()
-            .map(|guard| guard.clone())
+            .map(|guard| guard.iter().map(|stored| stored.rule.clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// The tools whose every call the rules allow.
+    pub(crate) fn tools_always_allowed(&self) -> BTreeSet<String> {
+        let Ok(rules) = self.rules.lock() else {
+            return BTreeSet::new();
+        };
+        let covers_all = |stored: &&StoredRule| {
+            let rule = &stored.rule;
+            rule.enabled && rule.command_prefix.is_none() && rule.path_glob.is_none()
+        };
+        let (allowing, others): (Vec<_>, Vec<_>) = rules
+            .iter()
+            .filter(covers_all)
+            .partition(|stored| stored.rule.action == PermissionRuleAction::Allow);
+        allowing
+            .into_iter()
+            .filter(|stored| {
+                let tool = &stored.rule.tool;
+                !others.iter().any(|other| other.rule.tool == *tool)
+                    && stored.is_meant_for(tool, self.plugin_of_tool(tool).as_deref())
+            })
+            .map(|stored| stored.rule.tool.clone())
+            .collect()
+    }
+
+    /// Forgets what the user allowed the tools of a plugin. Another one may have its name now.
+    pub(crate) fn forget_plugin(&self, plugin_id: &str) -> Result<(), HarnessError> {
+        if let Ok(mut allowed) = self.session_allowed_tools.lock() {
+            for tools in allowed.values_mut() {
+                tools.retain(|(_, plugin)| plugin.as_deref() != Some(plugin_id));
+            }
+        }
+        let snapshot = {
+            let mut rules = self
+                .rules
+                .lock()
+                .map_err(|_| HarnessError::Runtime("permission rules mutex poisoned".into()))?;
+            let before = rules.len();
+            rules.retain(|stored| {
+                stored.rule.action != PermissionRuleAction::Allow
+                    || stored.plugin.as_deref() != Some(plugin_id)
+            });
+            (rules.len() < before).then(|| rules.clone())
+        };
+        snapshot.map_or(Ok(()), |rules| self.persist_rules(&rules))
     }
 
     pub fn upsert_rule(&self, mut rule: PermissionRule) -> Result<(), HarnessError> {
@@ -466,15 +580,23 @@ impl PermissionModeRegistry {
             .filter(|v| !v.is_empty())
             .map(ToOwned::to_owned);
 
+        let plugin = self.plugin_of_tool(&rule.tool);
         let snapshot = {
             let mut guard = self
                 .rules
                 .lock()
                 .map_err(|_| HarnessError::Runtime("permission rules mutex poisoned".into()))?;
-            if let Some(existing) = guard.iter_mut().find(|item| item.id == rule.id) {
-                *existing = rule;
+            if let Some(existing) = guard.iter_mut().find(|item| item.rule.id == rule.id) {
+                let switched = PermissionRule {
+                    enabled: !existing.rule.enabled,
+                    ..existing.rule.clone()
+                };
+                if switched != rule {
+                    existing.plugin = plugin;
+                }
+                existing.rule = rule;
             } else {
-                guard.push(rule);
+                guard.push(StoredRule { rule, plugin });
             }
             guard.clone()
         };
@@ -495,7 +617,7 @@ impl PermissionModeRegistry {
                 .lock()
                 .map_err(|_| HarnessError::Runtime("permission rules mutex poisoned".into()))?;
             let before = guard.len();
-            guard.retain(|rule| rule.id != target);
+            guard.retain(|stored| stored.rule.id != target);
             (guard.len() < before, guard.clone())
         };
         if removed {
@@ -532,11 +654,16 @@ impl PermissionModeRegistry {
         command: Option<&CommandLine>,
         path: Option<&str>,
     ) -> Option<PermissionRuleAction> {
+        let owner = self.plugin_of_tool(tool_name.trim());
         let rules = self.rules.lock().ok()?;
         let mut saw_ask = false;
         let mut saw_allow = false;
-        for rule in rules.iter() {
-            if !rule.enabled || !rule_matches(rule, tool_name, command, path) {
+        for stored in rules.iter() {
+            let rule = &stored.rule;
+            if !rule.enabled
+                || !stored.is_meant_for(tool_name.trim(), owner.as_deref())
+                || !rule_matches(rule, tool_name, command, path)
+            {
                 continue;
             }
             match rule.action {
@@ -592,6 +719,7 @@ impl PermissionModeRegistry {
             return Err(HarnessError::Agent("tool name must not be empty".into()));
         }
         ensure_grant_can_last(trimmed)?;
+        let plugin = self.plugin_of_tool(trimmed);
         let mut guard = self
             .session_allowed_tools
             .lock()
@@ -599,7 +727,7 @@ impl PermissionModeRegistry {
         guard
             .entry(conversation_id.as_str().to_owned())
             .or_default()
-            .insert(trimmed.to_owned());
+            .insert((trimmed.to_owned(), plugin));
         Ok(())
     }
 
@@ -612,15 +740,12 @@ impl PermissionModeRegistry {
         if trimmed.is_empty() {
             return false;
         }
-        self.session_allowed_tools
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard
-                    .get(conversation_id.as_str())
-                    .map(|set| set.contains(trimmed))
-            })
-            .unwrap_or(false)
+        let grant = (trimmed.to_owned(), self.plugin_of_tool(trimmed));
+        self.session_allowed_tools.lock().is_ok_and(|guard| {
+            guard
+                .get(conversation_id.as_str())
+                .is_some_and(|set| set.contains(&grant))
+        })
     }
 
     /// Whether the session grant for `tool_name` covers a call that runs `command`. Shell commands
@@ -677,9 +802,13 @@ impl PermissionModeRegistry {
             .and_then(|guard| {
                 guard
                     .get(conversation_id.as_str())
-                    .map(|set| set.iter().cloned().collect())
+                    .map(|set| set.iter().cloned().collect::<Vec<_>>())
             })
             .unwrap_or_default()
+            .into_iter()
+            .filter(|(tool, plugin)| self.plugin_of_tool(tool) == *plugin)
+            .map(|(tool, _)| tool)
+            .collect()
     }
 
     pub fn clear_session_allowed_tools(
@@ -706,7 +835,7 @@ impl PermissionModeRegistry {
         Ok(())
     }
 
-    fn persist_rules(&self, snapshot: &[PermissionRule]) -> Result<(), HarnessError> {
+    fn persist_rules(&self, snapshot: &[StoredRule]) -> Result<(), HarnessError> {
         let Some(path) = &self.rules_path else {
             return Ok(());
         };

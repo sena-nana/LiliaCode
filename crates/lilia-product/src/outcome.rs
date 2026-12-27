@@ -1,6 +1,6 @@
 use lilia_contracts::{
     ProductConversation, ProductEntity, ProductEntityKind, ProductError, ProductEvent,
-    ProductMilestone, ProductTask, ProjectAsset, TaskId,
+    ProductMemory, ProductMilestone, ProductTask, ProjectAsset, TaskId,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -23,7 +23,18 @@ pub struct CommandOutcome {
 pub enum CommandValue {
     Entity(Box<ProductEntity>),
     Entities(Vec<ProductEntity>),
-    Deleted { kind: ProductEntityKind, id: String },
+    Deleted {
+        kind: ProductEntityKind,
+        id: String,
+    },
+    /// What [`crate::ProductCommand::UndoMemoryMerge`] left.
+    MergeUndone {
+        kept: Box<ProductEntity>,
+        /// Without those that were deleted, or taken out of the archive by hand, since the merge.
+        restored: Vec<ProductEntity>,
+        /// The content of `kept` was not changed since the merge and is as before it.
+        content_restored: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Error)]
@@ -87,6 +98,17 @@ impl CommandOutcome {
         }
     }
 
+    /// The memory as the command left it, if it was about a memory that still exists. Of a merge it
+    /// is the one that stays.
+    pub fn memory(&self) -> Option<&ProductMemory> {
+        match &self.value {
+            CommandValue::Entity(entity) | CommandValue::MergeUndone { kept: entity, .. } => {
+                as_memory(entity)
+            }
+            _ => None,
+        }
+    }
+
     /// The conversation as the command left it, if it was about one.
     pub fn conversation(&self) -> Option<&ProductConversation> {
         match &self.value {
@@ -122,6 +144,21 @@ impl CommandError {
             Self::Stale { current } => as_asset(current),
             _ => None,
         }
+    }
+
+    /// The memory as it is now, if that is what made the command stale.
+    pub fn current_memory(&self) -> Option<&ProductMemory> {
+        match self {
+            Self::Stale { current } => as_memory(current),
+            _ => None,
+        }
+    }
+}
+
+fn as_memory(entity: &ProductEntity) -> Option<&ProductMemory> {
+    match entity {
+        ProductEntity::Memory(memory) => Some(memory),
+        _ => None,
     }
 }
 

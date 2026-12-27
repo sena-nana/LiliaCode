@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -259,13 +260,11 @@ pub fn save_web_search_config(
 ) -> Result<WebSearchConfig, WebError> {
     let normalized = config.normalized()?;
     let path = web_config_file_path(paths);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let encoded = serde_json::to_string_pretty(&normalized)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, format!("{encoded}\n"))?;
-    std::fs::rename(&tmp, &path)?;
+    let dir = path.parent().unwrap_or(paths.home());
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(file, "{}", serde_json::to_string_pretty(&normalized)?)?;
+    file.persist(&path).map_err(|failed| failed.error)?;
     Ok(normalized)
 }
 

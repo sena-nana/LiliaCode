@@ -19,6 +19,7 @@ use serde_json::{Value as JsonValue, json};
 use crate::editor_context::EditorContext;
 use crate::engine::LiliaAgentEngine;
 use crate::permission_mode::extract_command_and_paths_from_args;
+use crate::provided_memories::is_memory_source;
 use crate::trajectory::LiliaTrajectoryView;
 use crate::waiting_approval::calls_to_approve;
 
@@ -251,7 +252,7 @@ pub fn project_trajectory_to_timeline_events(
                 }
                 if !trimmed.is_empty() {
                     let seq = alloc_seq(None);
-                    let empty_memories: &[crate::RecalledMemoryRef] = &[];
+                    let empty_memories: &[TimelineRecalledMemory] = &[];
                     out.push(build_reply_projection(ReplyProjectionArgs {
                         id: format!("msg-reply-{index}"),
                         conversation_id,
@@ -359,6 +360,7 @@ pub fn project_trajectory_to_timeline_events(
 
 fn is_internal_context_assembly_group(source_kind: &str) -> bool {
     matches!(source_kind, "persona" | "context_provider" | "prompt")
+        || is_memory_source(source_kind)
 }
 
 fn ensure_user_leads_same_turn(events: &mut Vec<TimelineProjectionEvent>) {
@@ -456,7 +458,7 @@ struct ReplyProjectionArgs<'a> {
     turn_id: Option<String>,
     content: &'a str,
     projected: bool,
-    recalled_memories: &'a [crate::RecalledMemoryRef],
+    recalled_memories: &'a [TimelineRecalledMemory],
 }
 
 fn build_reply_projection(args: ReplyProjectionArgs<'_>) -> TimelineProjectionEvent {
@@ -485,13 +487,7 @@ fn build_reply_projection(args: ReplyProjectionArgs<'_>) -> TimelineProjectionEv
         can_branch: false,
         key_node: true,
         user_turn_index: None,
-        recalled_memories: recalled_memories
-            .iter()
-            .map(|mem| TimelineRecalledMemory {
-                scope: mem.scope.clone(),
-                title: mem.title.clone(),
-            })
-            .collect(),
+        recalled_memories: recalled_memories.to_vec(),
         used_principles: Vec::new(),
         attached_files: Vec::new(),
     };
@@ -622,7 +618,7 @@ fn project_assistant_group(
     agent_session: &AgentSessionRef,
     group_idx: usize,
     items: &[TrajItemView<'_>],
-    recalled_by_turn: Option<&std::collections::BTreeMap<String, Vec<crate::RecalledMemoryRef>>>,
+    recalled_by_turn: Option<&std::collections::BTreeMap<String, Vec<TimelineRecalledMemory>>>,
     covered_reply: &mut HashMap<String, usize>,
     alloc_seq: &mut impl FnMut(Option<u64>) -> u64,
 ) -> Vec<TimelineProjectionEvent> {
@@ -865,6 +861,10 @@ pub(crate) fn approval_line(
     {
         return described.title;
     }
+    tool_line(&request.tool, input)
+}
+
+pub(crate) fn tool_line(tool: &str, input: Option<&JsonValue>) -> String {
     let subject = input.and_then(|input| {
         let (command, paths) = extract_command_and_paths_from_args(input);
         let field = |key: &&str| Some(input.get(key)?.as_str()?.to_owned());
@@ -873,14 +873,14 @@ pub(crate) fn approval_line(
             .or_else(|| paths.into_iter().next())
             .or_else(|| ["query", "url", "pattern"].iter().find_map(field))
     });
-    let subject = subject.unwrap_or_else(|| request.tool.clone());
+    let subject = subject.unwrap_or_else(|| tool.to_owned());
     let subject: Vec<&str> = subject
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
     let subject = subject.join(" ⏎ ");
-    let label = TimelineStepKind::from_tool(&request.tool).label();
+    let label = TimelineStepKind::from_tool(tool).label();
     single_line_summary(
         &format!("{label} {}", show_hidden_characters(&subject)),
         timeline_contract().display_text_limits.summary,
@@ -1462,9 +1462,11 @@ mod tests {
         ];
         let view = LiliaTrajectoryView::from_events("sess-attach", &events);
         let messages = vec![
-            AgentMessage::user("").with_parts(vec![mutsuki_agent_contracts::AgentContentPart::Text {
-                text: "image".into(),
-            }]),
+            AgentMessage::user("").with_parts(vec![
+                mutsuki_agent_contracts::AgentContentPart::Text {
+                    text: "image".into(),
+                },
+            ]),
             AgentMessage::assistant("Done inspecting."),
         ];
         let projected = project_trajectory_to_timeline_events(
@@ -1537,10 +1539,7 @@ mod tests {
             Some(&view),
         );
         let kinds: Vec<&str> = projected.iter().map(|e| e.kind.as_str()).collect();
-        assert_eq!(
-            kinds,
-            vec!["note", "user_message", "context", "thinking"]
-        );
+        assert_eq!(kinds, vec!["note", "user_message", "context", "thinking"]);
         assert_eq!(projected[0].turn_id.as_deref(), Some("compact-origin"));
         assert_eq!(projected[1].turn_id.as_deref(), Some("t1"));
         assert_eq!(projected[2].turn_id.as_deref(), Some("t1"));

@@ -5,8 +5,8 @@ use std::time::Duration;
 use lilia_harness::{
     DEFAULT_HOOK_TIMEOUT_MS, HarnessError, HookEvent, HookHandler, HookMatcherKind, HookPayload,
     HookRule, HookScope, LiliaHarnessRuntime, McpConfigScope, McpOAuthConfig, McpServerConfig,
-    McpTransportConfig, ProjectCommand, ScaffoldPluginRequest, SkillDescriptor, SkillScope,
-    UserPluginKind, WindowWorkspace, WorkspaceSandbox,
+    McpTransportConfig, PluginStart, ProjectCommand, ReloadOptions, ScaffoldPluginRequest,
+    SkillDescriptor, SkillScope, UserPluginKind, WindowWorkspace, WorkspaceSandbox,
 };
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
@@ -101,7 +101,7 @@ impl LiliaDesktopApp {
                     Err(err) => SettingsMsg::PluginScaffoldCompleted {
                         toast_msg: String::new(),
                         introspection,
-                        error: Some(err.to_string()),
+                        error: Some(err.user_message()),
                     },
                 };
                 dispatch_ctx.dispatch(msg.into());
@@ -158,7 +158,7 @@ impl LiliaDesktopApp {
                         toast_tone: "error",
                         toast_msg: String::new(),
                         introspection,
-                        error: Some(err.to_string()),
+                        error: Some(err.user_message()),
                     },
                 };
                 dispatch_ctx.dispatch(msg.into());
@@ -187,51 +187,57 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         plugin_id: &str,
     ) -> Result<(), DesktopError> {
+        let plugin_id = plugin_id.to_owned();
+        self.start_plugin(window_id, cx, move |harness| {
+            let receipt = harness.reload_user_plugin_live(&plugin_id, &ReloadOptions::default())?;
+            Ok(format!("已重载扩展 `{}`", receipt.plugin_id))
+        })
+    }
+
+    pub fn allow_plugin(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        seen: PluginStart,
+    ) -> Result<(), DesktopError> {
+        self.allow_plugins(window_id, cx, vec![seen])
+    }
+
+    pub(in crate::app) fn start_plugin(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        start: impl FnOnce(&LiliaHarnessRuntime) -> Result<String, HarnessError> + Send + 'static,
+    ) -> Result<(), DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
         let store = session.store;
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, None) {
             let harness = self.harness_arc();
-            let plugin_id_owned = plugin_id.to_owned();
             std::thread::spawn(move || {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
-                let outcome = guard.reload_user_plugin_live(
-                    &plugin_id_owned,
-                    &lilia_harness::ReloadOptions::default(),
-                );
+                let outcome = start(&guard);
                 let introspection = guard.inspect_runtime().ok();
                 drop(guard);
-                let msg = match outcome {
-                    Ok(receipt) => SettingsMsg::PluginOperationCompleted {
-                        toast_tone: "success",
-                        toast_msg: format!("已重载扩展 `{}`", receipt.plugin_id),
-                        introspection,
-                        error: None,
-                    },
-                    Err(err) => SettingsMsg::PluginOperationCompleted {
-                        toast_tone: "error",
-                        toast_msg: String::new(),
-                        introspection,
-                        error: Some(err.to_string()),
-                    },
+                let (toast_tone, toast_msg, error) = match outcome {
+                    Ok(started) => ("success", started, None),
+                    Err(err) => ("error", String::new(), Some(err.user_message())),
+                };
+                let msg = SettingsMsg::PluginOperationCompleted {
+                    toast_tone,
+                    toast_msg,
+                    introspection,
+                    error,
                 };
                 dispatch_ctx.dispatch(msg.into());
             });
             return Ok(());
         }
-        let receipt = self
-            .harness_read()
-            .reload_user_plugin_live(plugin_id, &lilia_harness::ReloadOptions::default())?;
+        let started = start(&self.harness_read());
         self.sync_runtime_introspection(store)?;
-
-        self.show_toast(
-            store,
-            "success",
-            format!("已重载扩展 `{}`", receipt.plugin_id),
-        );
-        cx.flush_reactive()?;
-        Ok(())
+        self.show_toast(store, "success", started?);
+        self.refresh_plugin_interfaces(cx)
     }
 
     pub fn uninstall_plugin(
@@ -316,7 +322,7 @@ impl LiliaDesktopApp {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
                 let res = guard
                     .unload_user_plugin(&trimmed)
-                    .map_err(|err| err.to_string());
+                    .map_err(|err| err.user_message());
                 let introspection = guard.inspect_runtime().ok();
                 drop(guard);
                 let msg = match res {
@@ -355,8 +361,7 @@ impl LiliaDesktopApp {
             )
         };
         self.show_toast(store, "info", toast);
-        cx.flush_reactive()?;
-        Ok(())
+        self.refresh_plugin_interfaces(cx)
     }
 
     pub fn delete_plugin_action(
@@ -379,7 +384,7 @@ impl LiliaDesktopApp {
                 let guard = harness.read().unwrap_or_else(|e| e.into_inner());
                 let res = guard
                     .delete_user_plugin(&trimmed)
-                    .map_err(|err| err.to_string());
+                    .map_err(|err| err.user_message());
                 let introspection = guard.inspect_runtime().ok();
                 drop(guard);
                 let msg = match res {
@@ -403,8 +408,7 @@ impl LiliaDesktopApp {
         self.harness_read().delete_user_plugin(&trimmed)?;
         self.sync_runtime_introspection(store)?;
         self.show_toast(store, "info", format!("已删除扩展 `{trimmed}`"));
-        cx.flush_reactive()?;
-        Ok(())
+        self.refresh_plugin_interfaces(cx)
     }
 
     pub(in crate::app) fn load_mcp_server_rows(
@@ -2629,7 +2633,7 @@ fn uninstall_plugin_blocking(harness: &LiliaHarnessRuntime, trimmed: &str) -> Re
             let plugins_root = harness.plugins_dir();
             let target_dir = plugins_root.join(trimmed);
             if !target_dir.exists() {
-                return Err(format!("卸载扩展失败：{err}"));
+                return Err(format!("卸载扩展失败：{}", err.user_message()));
             }
         }
     }

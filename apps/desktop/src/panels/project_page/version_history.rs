@@ -1,14 +1,11 @@
-//! The versions of a design principle or diagram, and what changed since the chosen one.
+//! The versions of a principle, a diagram or a memory, and what changed since the chosen one.
 
-use std::sync::Arc;
-
-use lilia_contracts::{AssetKind, AssetVersion, LocalDate};
-use lilia_product::{AssetFieldChange, asset_changes};
+use lilia_contracts::LocalDate;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    Computed, IntoView, Store, StorePath, button, callout, computed, dynamic, each, node_ref,
-    on_mount, signal, status_badge, when, widget,
+    Computed, IntoView, StorePath, button, callout, computed, dynamic, each, node_ref, on_mount,
+    signal, status_badge, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, LengthSpec, ListItem, SemanticColorMix, SemanticColorRole, SizeChanged,
@@ -16,88 +13,117 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::RadiusTier;
 
-use super::asset_detail::{Shown, build_top, focus_on_mount, name, written};
 use super::date_field::{day_label, moment_label};
 use super::parts::{
-    bring_into_view, column, detail_frame, footer, hint, row, section_heading, with_footer,
+    bring_into_view, column, detail_frame, focus_on_mount, footer, hint, name, row,
+    section_heading, with_footer,
 };
 use super::send;
-use crate::messages::AssetMsg;
-use crate::store::{
-    AssetHistory, AssetsStoreStoreFields, ProjectPageStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, asset_field_name, local_date, this_asset, today,
-};
+use crate::messages::DesktopMessage;
+use crate::store::{Version, VersionHistory, local_date};
 use crate::target_ids::{self, bind_target};
 
 const ROW_HEIGHT_PX: f32 = 44.0;
 const ROW_INSET_PX: f32 = 10.0;
 const BOX_TINT: f32 = 0.14;
 
-#[derive(Clone, Copy)]
-struct History {
-    store: Store<WorkbenchStore>,
-    kind: AssetKind,
-    /// The version that holds now.
-    current: Computed<Option<AssetVersion>>,
+/// What a version says otherwise than the current one.
+#[derive(Clone, PartialEq)]
+pub(in crate::panels) struct FieldChange {
+    pub field: &'static str,
+    /// What the current version says.
+    pub before: String,
+    pub after: String,
 }
 
-impl History {
-    fn read<T: Default>(self, read: impl FnOnce(&AssetHistory) -> T) -> T {
-        let history = self.store.project_page().assets().history();
+/// What differs between the things that have versions.
+pub(in crate::panels) struct Kind<V> {
+    /// "这条原则"
+    pub this: &'static str,
+    /// Who wrote a version, and when.
+    pub written: fn(&V, &str) -> String,
+    /// What the second version says otherwise than the first.
+    pub changes: fn(&V, &V) -> Vec<FieldChange>,
+    pub read: fn() -> DesktopMessage,
+    pub close: fn() -> DesktopMessage,
+    pub restore: fn(String) -> DesktopMessage,
+}
+
+pub(in crate::panels) struct History<P, V: 'static> {
+    pub shown: P,
+    pub kind: Kind<V>,
+    /// The version that holds now.
+    pub current: Computed<Option<V>>,
+    pub today: Computed<LocalDate>,
+}
+
+impl<V> Clone for Kind<V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V> Copy for Kind<V> {}
+
+impl<P: Copy, V> Clone for History<P, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P: Copy, V> Copy for History<P, V> {}
+
+impl<V: Version, P: StorePath<Value = Option<VersionHistory<V>>>> History<P, V> {
+    fn read<T: Default>(self, read: impl FnOnce(&VersionHistory<V>) -> T) -> T {
+        let history = self.shown;
         history.with(|history| history.as_ref().map(read).unwrap_or_default())
     }
 
-    fn update(self, change: impl FnOnce(&mut AssetHistory)) {
-        let history = self.store.project_page().assets().history();
-        history.update(|history| {
+    fn update(self, change: impl FnOnce(&mut VersionHistory<V>)) {
+        self.shown.update(|history| {
             if let Some(history) = history {
                 change(history);
             }
         });
     }
 
-    /// What the chosen version says otherwise than the current one.
-    fn changes(self) -> Vec<AssetFieldChange> {
+    fn changes(self) -> Vec<FieldChange> {
         let chosen = self.read(|history| history.chosen.clone());
         match (self.current.get(), chosen) {
-            (Some(current), Some(chosen)) => asset_changes(&current.content, &chosen.content),
+            (Some(current), Some(chosen)) => (self.kind.changes)(&current, &chosen),
             _ => Vec::new(),
         }
     }
 }
 
-pub(super) fn build_history(shown: &Shown) -> impl IntoView + use<> {
-    let store = shown.store;
-    let asset = shown.asset;
-    let current = computed(move || asset.with(|asset| Some(asset.as_ref()?.current.clone())));
-    let kind = shown.kind;
-    let history = History {
-        store,
-        kind,
-        current,
-    };
-    let title = move || {
-        let title = asset.with(|asset| asset.as_ref().map(|asset| asset.title().to_owned()));
-        title.unwrap_or_default()
-    };
+pub(in crate::panels) fn build_history<V, P>(
+    history: History<P, V>,
+    top: impl IntoView,
+    title: impl Fn() -> String + Send + 'static,
+) -> impl IntoView
+where
+    V: Version,
+    P: StorePath<Value = Option<VersionHistory<V>>>,
+{
     with_footer(
         detail_frame(
             "版本历史",
-            build_top(shown, widget(hint()).value("版本历史")),
+            top,
             (name(title), build_versions(history), build_changes(history)),
         ),
-        build_footer(history, Arc::clone(&shown.key)),
+        build_footer(history),
     )
 }
 
-fn build_versions(history: History) -> impl IntoView {
-    let today: Computed<LocalDate> = computed(move || today(history.store));
+fn build_versions<V, P>(history: History<P, V>) -> impl IntoView
+where
+    V: Version,
+    P: StorePath<Value = Option<VersionHistory<V>>>,
+{
     let versions = computed(move || history.read(|history| history.versions.clone()));
-    let rows = each(
-        versions,
-        |version| version.number,
-        move |version| build_version(history, version, today),
-    );
+    let rows = each(versions, V::number, move |version| {
+        build_version(history, version)
+    });
     #[derive(Clone, Copy, PartialEq)]
     enum Below {
         Nothing,
@@ -118,6 +144,7 @@ fn build_versions(history: History) -> impl IntoView {
             })
         })
     };
+    let read = history.kind.read;
     let below = dynamic(below, move |below| match below {
         None | Some(Below::Nothing) => ().into_any(),
         Some(Below::Reading) => widget(hint()).value("正在读取…").into_any(),
@@ -128,8 +155,8 @@ fn build_versions(history: History) -> impl IntoView {
                 bind_target(
                     button("再试一次")
                         .kind(ButtonKind::Subtle)
-                        .on_cx(|_, _: &Activate, cx| send(cx, AssetMsg::ReadVersions)),
-                    target_ids::ASSET_HISTORY_RETRY,
+                        .on_cx(move |_, _: &Activate, cx| send(cx, read())),
+                    target_ids::VERSIONS_RETRY,
                 ),
             ))
             .into_any(),
@@ -138,8 +165,8 @@ fn build_versions(history: History) -> impl IntoView {
                 button("更早的版本")
                     .kind(ButtonKind::Ghost)
                     .disabled(move || history.read(|history| history.reading))
-                    .on_cx(|_, _: &Activate, cx| send(cx, AssetMsg::ReadVersions)),
-                target_ids::ASSET_HISTORY_OLDER,
+                    .on_cx(move |_, _: &Activate, cx| send(cx, read())),
+                target_ids::VERSIONS_OLDER,
             ))
             .into_any(),
     });
@@ -154,33 +181,32 @@ fn build_versions(history: History) -> impl IntoView {
     ))
 }
 
-fn build_version(
-    history: History,
-    version: AssetVersion,
-    today: Computed<LocalDate>,
-) -> impl IntoView {
-    let number = version.number;
+fn build_version<V, P>(history: History<P, V>, version: V) -> impl IntoView
+where
+    V: Version,
+    P: StorePath<Value = Option<VersionHistory<V>>>,
+{
+    let number = version.number();
+    let restored = version.restored_from();
     let is_current = move || {
         let current = history.current;
-        current.with(|current| current.as_ref().is_some_and(|one| one.number == number))
+        current.with(|current| current.as_ref().is_some_and(|one| one.number() == number))
     };
     let when_written = {
         let version = version.clone();
         move || {
-            let today = today.get();
-            let day = local_date(version.created_at);
+            let today = history.today.get();
+            let day = local_date(version.created_at());
             let is_recent = (-1..=0).contains(&today.days_until(day));
             let when = if is_recent {
-                moment_label(version.created_at, today)
+                moment_label(version.created_at(), today)
             } else {
                 day_label(day, today)
             };
-            written(&version, &when)
+            (history.kind.written)(&version, &when)
         }
     };
-    let restored = version
-        .restored_from
-        .map(|from| format!("恢复自版本 {from}"));
+    let restored = restored.map(|from| format!("恢复自版本 {from}"));
     let spoken = {
         let (when_written, restored) = (when_written.clone(), restored.clone());
         move || {
@@ -231,7 +257,7 @@ fn build_version(
                 item.label = spoken();
                 item.selected = history.read(|history| {
                     let chosen = history.chosen.as_ref();
-                    chosen.is_some_and(|chosen| chosen.number == number)
+                    chosen.is_some_and(|chosen| chosen.number() == number)
                 });
             })
             .content(content)
@@ -244,17 +270,21 @@ fn build_version(
                     }
                 });
             }),
-        target_ids::asset_version_target_id(number),
+        target_ids::version_target_id(number),
     )
     .node_ref(node)
 }
 
-fn build_changes(history: History) -> impl IntoView {
+fn build_changes<V, P>(history: History<P, V>) -> impl IntoView
+where
+    V: Version,
+    P: StorePath<Value = Option<VersionHistory<V>>>,
+{
     let shown = move || {
-        let chosen = history.read(|history| history.chosen.as_ref().map(|one| one.number));
+        let chosen = history.read(|history| history.chosen.as_ref().map(V::number));
         let current = history
             .current
-            .with(|current| current.as_ref().map(|current| current.number));
+            .with(|current| current.as_ref().map(V::number));
         Some((current?, chosen?, history.changes()))
     };
     dynamic(shown, move |shown| {
@@ -274,7 +304,7 @@ fn build_changes(history: History) -> impl IntoView {
                 callout(
                     tabler::ALERT_TRIANGLE,
                     StatusTone::Warning,
-                    format!("{}刚有新的修改，请再看一次", this_asset(history.kind)),
+                    format!("{}刚有新的修改，请再看一次", history.kind.this),
                 )
             },
         );
@@ -315,9 +345,9 @@ fn build_changes(history: History) -> impl IntoView {
     })
 }
 
-fn build_change(change: AssetFieldChange, current: u32, chosen: u32) -> impl IntoView {
+fn build_change(change: FieldChange, current: u32, chosen: u32) -> impl IntoView {
     widget(column(8.0)).children((
-        widget(hint()).value(asset_field_name(change.field)),
+        widget(hint()).value(change.field),
         text_box(current, change.before, SemanticColorRole::Danger),
         text_box(chosen, change.after, SemanticColorRole::Success),
     ))
@@ -344,7 +374,11 @@ fn text_box(number: u32, text: String, role: SemanticColorRole) -> impl IntoView
     ))
 }
 
-fn build_footer(history: History, id: Arc<str>) -> impl IntoView {
+fn build_footer<V, P>(history: History<P, V>) -> impl IntoView
+where
+    V: Version,
+    P: StorePath<Value = Option<VersionHistory<V>>>,
+{
     let can_restore = computed(move || !history.changes().is_empty());
     let state = move || {
         if history.read(|history| history.restoring) {
@@ -353,13 +387,14 @@ fn build_footer(history: History, id: Arc<str>) -> impl IntoView {
             String::from("没有恢复成功")
         } else if can_restore.get() {
             let current = history.current;
-            let number = current.with(|current| current.as_ref().map(|current| current.number));
+            let number = current.with(|current| current.as_ref().map(V::number));
             format!("恢复后成为版本 {}", number.unwrap_or_default() + 1)
         } else {
             String::new()
         }
     };
-    let restore = move || {
+    let Kind { close, restore, .. } = history.kind;
+    let label = move || {
         String::from(if history.read(|history| history.restore_failed) {
             "再试一次"
         } else {
@@ -372,17 +407,17 @@ fn build_footer(history: History, id: Arc<str>) -> impl IntoView {
         bind_target(
             button("返回")
                 .kind(ButtonKind::Ghost)
-                .on_cx(|_, _: &Activate, cx| send(cx, AssetMsg::CloseHistory)),
-            target_ids::ASSET_HISTORY_BACK,
+                .on_cx(move |_, _: &Activate, cx| send(cx, close())),
+            target_ids::VERSIONS_BACK,
         ),
         bind_target(
-            button(restore)
+            button(label)
                 .kind(ButtonKind::Primary)
                 .disabled(move || !can_restore.get() || history.read(|history| history.restoring))
                 .on_cx(move |_, _: &Activate, cx| {
-                    send(cx, AssetMsg::Restore(id.to_string()));
+                    send(cx, restore(history.read(|history| history.id.clone())));
                 }),
-            target_ids::ASSET_RESTORE,
+            target_ids::VERSIONS_RESTORE,
         ),
     ))
 }

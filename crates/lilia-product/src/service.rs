@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lilia_contracts::{
-    Actor, AssetVersion, ConflictKind, ConversationId, LocalDate, MilestoneId, MilestoneNote, Page,
-    PageRequest, ProductAssignment, ProductCommandMeta, ProductConversation, ProductEntity,
-    ProductEntityKind, ProductError, ProductEvent, ProductEventSequence, ProductMilestone,
-    ProductResult, ProductRevision, ProductRole, ProductTask, Project, ProjectAsset,
-    ProjectAssetId, ProjectId, TaskId, TaskSignal,
+    Actor, AssetVersion, ConflictKind, ConversationId, LocalDate, MemoryContent, MemoryId,
+    MemoryVersion, MilestoneId, MilestoneNote, Page, PageRequest, ProductAssignment,
+    ProductCommandMeta, ProductConversation, ProductEntity, ProductEntityKind, ProductError,
+    ProductEvent, ProductEventSequence, ProductMemory, ProductMilestone, ProductResult,
+    ProductRevision, ProductRole, ProductTask, Project, ProjectAsset, ProjectAssetId, ProjectId,
+    TaskId, TaskSignal,
 };
 use lilia_storage::{
     NewProductEvent, ProductRepository, ProductTx, SqliteProductStore, UnreadableTask,
@@ -18,8 +19,9 @@ use serde_json::Value;
 
 use crate::notify::Subscribers;
 use crate::{
-    AssetVersions, CommandError, CommandOutcome, CommandResult, CommandValue, MilestoneOverview,
-    ProductCommand, Subscription, asset, conversation, milestone, milestone_overview, task,
+    AssetVersions, CommandError, CommandOutcome, CommandResult, CommandValue, MemoryVersions,
+    MilestoneOverview, ProductCommand, Subscription, asset, conversation, memory, milestone,
+    milestone_overview, task,
 };
 
 /// Subscribers hear only of the commands of their own service, so a store must have one service.
@@ -54,6 +56,39 @@ struct StoredResult {
     request: Value,
     value: CommandValue,
     events: Vec<ProductEvent>,
+}
+
+/// Takes what a deleted memory said out of the stored results. A command that is repeated with one of
+/// their keys is refused from then on instead of being executed again.
+pub(crate) fn forget_memory(tx: &ProductTx<'_>, id: &MemoryId) -> Result<(), CommandError> {
+    fn clear(entity: &mut ProductEntity, id: &MemoryId) -> bool {
+        match entity {
+            ProductEntity::Memory(memory) if &memory.id == id => {
+                memory.content = MemoryContent::default();
+                true
+            }
+            _ => false,
+        }
+    }
+    for (key, json) in tx.command_results_that_name(id.as_str())? {
+        let Ok(mut stored) = serde_json::from_str::<StoredResult>(&json) else {
+            continue;
+        };
+        let is_in_it = match &mut stored.value {
+            CommandValue::Entity(entity) => clear(entity, id),
+            CommandValue::MergeUndone { kept, restored, .. } => {
+                let mut entities = std::iter::once(&mut **kept).chain(restored);
+                entities.any(|entity| clear(entity, id))
+            }
+            _ => false,
+        };
+        if is_in_it {
+            stored.request = Value::Null;
+            let json = serde_json::to_string(&stored).map_err(unusable)?;
+            tx.replace_command_result(&key, &json)?;
+        }
+    }
+    Ok(())
 }
 
 impl ProductService {
@@ -239,6 +274,51 @@ impl ProductService {
         self.store.get_asset_version(id, number)
     }
 
+    /// Of every scope and state, the last changed first.
+    pub fn memories(&self) -> ProductResult<Vec<ProductMemory>> {
+        self.store.list_memories()
+    }
+
+    pub fn memory(&self, id: &MemoryId) -> ProductResult<ProductMemory> {
+        self.store.get_memory(id)
+    }
+
+    /// As [`Self::asset_versions`].
+    pub fn memory_versions(
+        &self,
+        id: &MemoryId,
+        before: Option<u32>,
+        limit: u32,
+    ) -> ProductResult<MemoryVersions> {
+        let limit = limit.clamp(1, 500);
+        let (items, has_older) = self.store.list_memory_versions(id, before, limit)?;
+        Ok(MemoryVersions { items, has_older })
+    }
+
+    /// `None` if the memory has no such version or is gone.
+    pub fn memory_version(
+        &self,
+        id: &MemoryId,
+        number: u32,
+    ) -> ProductResult<Option<MemoryVersion>> {
+        self.store.get_memory_version(id, number)
+    }
+
+    /// The active memories that contain one of `words`, see
+    /// [`SqliteProductStore::search_memories`].
+    pub fn search_memories(
+        &self,
+        words: &[&str],
+        limit: usize,
+    ) -> ProductResult<Vec<(MemoryId, f64)>> {
+        self.store.search_memories(words, limit)
+    }
+
+    /// Counts that the agent was given these memories with a message, which is no change of them.
+    pub fn count_provided_memories(&self, ids: &[MemoryId]) -> ProductResult<()> {
+        self.store.count_provided_memories(ids, unix_ms())
+    }
+
     pub fn conversation(&self, id: &ConversationId) -> ProductResult<ProductConversation> {
         self.store.get_conversation(id)
     }
@@ -325,6 +405,20 @@ fn run(tx: &ProductTx<'_>, meta: &ProductCommandMeta, command: &ProductCommand) 
         }
         ProductCommand::ChangeAsset { id, change } => {
             asset::change(tx, context, id, meta.expected_revision, change)?
+        }
+        ProductCommand::CreateMemory(new) => {
+            expect_nothing(meta)?;
+            memory::create(tx, context, new)?
+        }
+        ProductCommand::ChangeMemory { id, change } => {
+            memory::change(tx, context, id, meta.expected_revision, change)?
+        }
+        ProductCommand::MergeMemories(merge) => {
+            memory::merge(tx, context, meta.expected_revision, merge)?
+        }
+        ProductCommand::UndoMemoryMerge { id, version } => {
+            expect_nothing(meta)?;
+            memory::undo_merge(tx, context, id, *version)?
         }
         ProductCommand::ChangeConversation { id, change } => {
             conversation::change(tx, id, meta.expected_revision, change)?
