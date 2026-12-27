@@ -12,13 +12,13 @@ use lilia_plugin_workspace::{WorkspaceResolver, WorkspaceSandbox};
 use mutsuki_agent_bundle::{AgentLoop, ModelGateway, SessionStore, ToolRegistry};
 use mutsuki_agent_contracts::{
     AgentError, AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage,
-    AgentModelGenerateRequest, AgentPermissionMode, AgentRole, AgentRuntimeProfile,
-    AgentSessionAppendRequest, AgentSessionCreateRequest, AgentSessionGetRequest,
-    AgentToolApproval, AgentToolDescriptor, AgentToolExecuteRequest, AgentToolListRequest,
-    AgentToolResultMetadata, AgentUsage, CONTEXT_SOURCE_PROVIDER, ContextInjectionPlacement,
-    DelegationBudget, DelegationScope, PermissionDecision, PermissionDecisionKind,
-    PermissionRequest, SubAgentRunStatus, SubAgentStatusUpdate, ToolSideEffect,
-    ToolTargetPayloadMode,
+    AgentModelGenerateRequest, AgentModelGenerateResult, AgentPermissionMode, AgentRole,
+    AgentRuntimeProfile, AgentSessionAppendRequest, AgentSessionCreateRequest,
+    AgentSessionGetRequest, AgentToolApproval, AgentToolDescriptor, AgentToolExecuteRequest,
+    AgentToolListRequest, AgentToolResultMetadata, AgentUsage, CONTEXT_SOURCE_PROVIDER,
+    ContextInjectionPlacement, DelegationBudget, DelegationScope, PermissionDecision,
+    PermissionDecisionKind, PermissionRequest, SubAgentRunStatus, SubAgentStatusUpdate,
+    ToolSideEffect, ToolTargetPayloadMode,
 };
 use mutsuki_agent_sdk::{
     ToolBuilder, orchestration_runner, result_event, runtime_failure, task_payload,
@@ -841,6 +841,75 @@ struct SpawnPlan {
 
 fn child_session_id(subagent_id: &str) -> String {
     format!("{CHILD_SESSION_PREFIX}{subagent_id}")
+}
+
+/// Without them, a model that is asked again refuses the results of its tool calls.
+fn note_calls_and_reasoning(generated: &mut AgentModelGenerateResult) {
+    let mut metadata = match generated.message.metadata.take() {
+        Some(Value::Object(metadata)) => metadata,
+        _ => serde_json::Map::new(),
+    };
+    let reasoning = generated.reasoning.as_deref();
+    if let Some(reasoning) = reasoning.filter(|reasoning| !reasoning.is_empty()) {
+        metadata
+            .entry("reasoning_content")
+            .or_insert_with(|| json!(reasoning));
+    }
+    if !generated.tool_calls.is_empty() {
+        metadata.insert("tool_calls".into(), json!(generated.tool_calls));
+    }
+    generated.message.metadata = (!metadata.is_empty()).then_some(Value::Object(metadata));
+}
+
+/// Gives every call one result, also those that were open when the sub-agent was stopped, so that a
+/// model accepts its messages when it goes on.
+fn with_open_calls_answered(messages: &[AgentMessage]) -> Vec<AgentMessage> {
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let mut answered = Vec::with_capacity(messages.len());
+    let mut open: Vec<(String, Option<String>)> = Vec::new();
+    let answer = |open: &mut Vec<(String, Option<String>)>, answered: &mut Vec<AgentMessage>| {
+        for (call_id, name) in open.drain(..) {
+            let error = AgentError::new("agent.interrupted", "stopped before a result was stored");
+            answered.push(AgentMessage {
+                role: AgentRole::Tool,
+                content: serde_json::to_string(&error).unwrap_or_default(),
+                name,
+                metadata: serde_json::to_value(AgentToolResultMetadata {
+                    call_id,
+                    output_ref: None,
+                    is_error: true,
+                    error: Some(error),
+                })
+                .ok(),
+                parts: Vec::new(),
+            });
+        }
+    };
+    for message in messages {
+        if message.role == AgentRole::Tool {
+            let result = message.metadata.as_ref();
+            let result = result.and_then(|metadata| metadata["call_id"].as_str());
+            let Some(at) = open.iter().position(|(id, _)| Some(id.as_str()) == result) else {
+                continue;
+            };
+            open.remove(at);
+        } else {
+            answer(&mut open, &mut answered);
+        }
+        answered.push(message.clone());
+        if message.role == AgentRole::Assistant {
+            let calls = message.metadata.as_ref();
+            let calls = calls.and_then(|metadata| metadata["tool_calls"].as_array());
+            open.extend(
+                calls
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|call| Some((text(&call["call_id"])?, text(&call["name"])))),
+            );
+        }
+    }
+    answer(&mut open, &mut answered);
+    answered
 }
 
 fn failed_outcome(
@@ -2777,6 +2846,7 @@ impl SubagentManager {
             cancel_notify,
         } = params;
         let turn_id = format!("turn-sub-{}", Uuid::new_v4());
+        let prior_messages = with_open_calls_answered(prior_messages);
         let mut messages: Vec<AgentMessage> = child_system_instructions
             .iter()
             .map(|inst| AgentMessage::system(inst.clone()))
@@ -2802,7 +2872,7 @@ impl SubagentManager {
                 metadata: None,
             },
         }];
-        let mut persisted_messages: Vec<AgentMessage> = prior_messages.to_vec();
+        let mut persisted_messages = prior_messages;
         persisted_messages.push(user_msg);
 
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -2904,7 +2974,7 @@ impl SubagentManager {
                 );
             }
 
-            let generated = match gen_outcome {
+            let mut generated = match gen_outcome {
                 Ok(res) => res,
                 Err(err) => {
                     self.persist_child_transcript(
@@ -2952,6 +3022,7 @@ impl SubagentManager {
                 },
             });
 
+            note_calls_and_reasoning(&mut generated);
             messages.push(generated.message.clone());
             persisted_messages.push(generated.message.clone());
 
