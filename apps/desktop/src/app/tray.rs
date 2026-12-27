@@ -14,7 +14,7 @@ use crate::store::{
 };
 
 use super::project_page::Closing;
-use super::{DesktopError, LiliaDesktopApp};
+use super::{DesktopError, LiliaDesktopApp, close_message};
 
 const TRAY_TOOLTIP: &str = "LiliaCode";
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../../assets/icons/32x32.png");
@@ -126,6 +126,10 @@ impl Drop for SystemTray {
     }
 }
 
+pub(super) fn main_last(windows: impl Iterator<Item = WindowId>) -> Option<WindowId> {
+    windows.max_by_key(|id| (*id != WindowId::PRIMARY, id.0))
+}
+
 impl LiliaDesktopApp {
     pub fn start_system_tray(
         &mut self,
@@ -234,7 +238,7 @@ impl LiliaDesktopApp {
                 Ok(Vec::new())
             }
             TrayEvent::Quit => {
-                self.ui.quitting = true;
+                self.ui.quitting.get_or_insert_default();
                 match self.next_to_quit().filter(|next| *next != window_id) {
                     Some(next) => {
                         self.tasks.dispatch(next, ShellMsg::CloseToQuit);
@@ -246,10 +250,8 @@ impl LiliaDesktopApp {
         }
     }
 
-    /// The main window goes last.
     pub(super) fn next_to_quit(&self) -> Option<WindowId> {
-        let windows = self.windows.keys().copied();
-        windows.max_by_key(|id| (*id != WindowId::PRIMARY, id.0))
+        main_last(self.windows.keys().copied())
     }
 
     pub(super) fn close_to_quit(
@@ -257,7 +259,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Vec<WindowCommand> {
-        if !self.ui.quitting {
+        if self.ui.quitting.is_none() {
             return Vec::new();
         }
         self.save_all_typed(window_id, cx);
@@ -273,7 +275,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Vec<WindowCommand> {
-        if !self.waits_for_others_to_quit(window_id)
+        if !self.agreed_to_quit(window_id)
             && self.window_has_active_work(window_id, Some(cx))
             && self
                 .request_confirm(
@@ -301,8 +303,10 @@ impl LiliaDesktopApp {
 
     /// A window opened while the main one was being asked still has to go first.
     pub(super) fn close_in_turn(&mut self, window_id: WindowId) -> Vec<WindowCommand> {
-        if self.waits_for_others_to_quit(window_id)
+        if self.ui.quitting.is_some()
+            && window_id == WindowId::PRIMARY
             && let Some(next) = self.next_to_quit()
+            && next != window_id
         {
             self.tasks.dispatch(next, ShellMsg::CloseToQuit);
             return Vec::new();
@@ -310,10 +314,12 @@ impl LiliaDesktopApp {
         vec![WindowCommand::Close(window_id)]
     }
 
-    fn waits_for_others_to_quit(&self, window_id: WindowId) -> bool {
-        self.ui.quitting
-            && window_id == WindowId::PRIMARY
-            && self.next_to_quit() != Some(WindowId::PRIMARY)
+    fn agreed_to_quit(&self, window_id: WindowId) -> bool {
+        let quitting = self.ui.quitting.as_ref();
+        let agreed = quitting.and_then(|quitting| quitting.agreed.as_ref());
+        let session = self.windows.get(&window_id);
+        window_id == WindowId::PRIMARY
+            && session.is_some_and(|session| agreed == Some(&close_message(session.store)))
     }
 
     pub(super) fn set_keep_awake_active(&mut self, active: bool) {

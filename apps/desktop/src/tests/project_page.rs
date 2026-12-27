@@ -16,7 +16,9 @@ use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui::{HeadlessInput, InputPayload};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, gpu_probe};
 use nana_ui_platform::host::WindowCommand;
-use nana_ui_platform::{InputModifiers, KeyInput, KeyState, LogicalKey, PhysicalKey, WindowId};
+use nana_ui_platform::{
+    InputModifiers, KeyInput, KeyState, LogicalKey, PhysicalKey, QuitReason, QuitReply, WindowId,
+};
 
 use super::desk::{Desk, snapshot};
 use super::support::{ScriptedAdapter, text};
@@ -221,6 +223,8 @@ impl Page {
                     .app
                     .process_desktop_message(WindowId::PRIMARY, cx, None, message);
             commands.append(&mut answer.unwrap());
+            let windows = [(WindowId::PRIMARY, self.desk.document.context_mut())];
+            self.desk.app.save_before_quit(windows.into_iter());
             self.handle_program_messages();
         }
         commands
@@ -442,6 +446,27 @@ fn closing_waits_until_what_was_typed_is_saved() {
     assert_eq!(commands, [WindowCommand::Close(WindowId::PRIMARY)]);
     assert!(!page.asks());
     assert_eq!(page.task(&task.id).title, "新标题");
+}
+
+#[test]
+fn the_end_of_the_session_waits_until_everything_typed_is_saved() {
+    let mut page = Page::open();
+    let task = page.add("旧标题", |_| {});
+    page.select(&task);
+    let inbox = page.desk.app.run_in_background();
+    let release = page.hold();
+
+    page.type_into(target_ids::TASK_TITLE, "新标题");
+    let windows = [(WindowId::PRIMARY, page.desk.document.context_mut())];
+    let app = &mut page.desk.app;
+    app.begin_quit(QuitReason::SessionEnd, windows.into_iter());
+    assert!(matches!(app.quit_answer(), QuitReply::Later { .. }));
+    page.type_into(target_ids::TASK_TITLE, "更新的标题");
+    drop(release);
+    assert_eq!(page.settle(&inbox), []);
+    assert!(!page.asks());
+    assert_eq!(page.desk.app.quit_answer(), QuitReply::Proceed);
+    assert_eq!(page.task(&task.id).title, "更新的标题");
 }
 
 #[test]

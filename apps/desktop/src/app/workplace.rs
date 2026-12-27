@@ -908,6 +908,7 @@ impl LiliaDesktopApp {
             told_unsaved: request.unsaved_files.clone(),
             kept_for: Vec::new(),
         };
+        let transfer = request.target != MergeTarget::BaseBranch;
         self.run_task(
             cx,
             context,
@@ -917,7 +918,8 @@ impl LiliaDesktopApp {
                     result: carry_out(&workspaces, &conversation, &request, &overview, removed),
                 })
             })
-            .slow(true),
+            .slow(true)
+            .transfer(transfer),
         )
     }
 

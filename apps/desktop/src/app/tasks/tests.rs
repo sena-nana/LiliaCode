@@ -5,14 +5,16 @@ use lilia_harness::LiliaMode;
 use nana_ui::runtime::DocumentId;
 use nana_ui::runtime::host::RuntimeDocument;
 use nana_ui::runtime::view::{Store, StorePath};
+use nana_ui_platform::{QuitReason, QuitReply};
 
 use super::*;
 use crate::app::coding::Lanes;
 use crate::messages::{CodingMsg, PendingConfirmAction, ShellMsg};
 use crate::store::{
-    FilesStoreStoreFields, GitStoreStoreFields, NewTaskDraftStoreFields,
-    ProjectPageStoreStoreFields, ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab,
+    ConversationStoreStoreFields, FilesStoreStoreFields, GitStoreStoreFields,
+    LiveStreamStoreStoreFields, NewTaskDraftStoreFields, ProjectPageStoreStoreFields,
+    ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    WorkbenchTab,
 };
 
 const SECOND: WindowId = WindowId(2);
@@ -967,7 +969,7 @@ fn quitting_asks_every_window_and_stops_when_the_user_cancels() {
     assert_eq!(turn(&mut host).0, SECOND);
     assert!(asks(&host, SECOND) && !asks(&host, WindowId::PRIMARY));
     answer(&mut host, SECOND, ShellMsg::CancelPendingAction);
-    assert!(!host.app.ui.quitting);
+    assert!(host.app.ui.quitting.is_none());
 
     quit(&mut host);
     assert_eq!(turn(&mut host).0, SECOND);
@@ -978,6 +980,144 @@ fn quitting_asks_every_window_and_stops_when_the_user_cancels() {
     assert!(asks(&host, WindowId::PRIMARY));
     let commands = answer(&mut host, WindowId::PRIMARY, ShellMsg::ConfirmPendingAction);
     assert_eq!(commands, [WindowCommand::Close(WindowId::PRIMARY)]);
+}
+
+fn request_quit(host: &mut Host, reason: QuitReason) -> QuitReply {
+    let windows = contexts(&mut host.documents);
+    host.app.begin_quit(reason, windows);
+    host.app.quit_answer()
+}
+
+fn contexts(
+    documents: &mut BTreeMap<WindowId, RuntimeDocument>,
+) -> impl Iterator<Item = (WindowId, &mut nana_ui::runtime::AppContext)> {
+    let documents = documents.iter_mut();
+    documents.map(|(id, document)| (*id, document.context_mut()))
+}
+
+fn is_called_off(reply: &QuitReply) -> bool {
+    matches!(reply, QuitReply::Cancel { .. })
+}
+
+#[test]
+fn a_quit_of_the_system_goes_the_way_of_the_tray_and_can_be_canceled() {
+    let main = WindowId::PRIMARY;
+    let mut host = Host::open(&[main, SECOND]);
+    new_task_title(&host, SECOND, "还没创建");
+    new_task_title(&host, main, "也没创建");
+    for _ in 0..2 {
+        assert!(is_called_off(&request_quit(&mut host, QuitReason::User)));
+        assert_eq!(turn(&mut host).0, SECOND);
+        assert!(asks(&host, SECOND) && !asks(&host, main));
+    }
+    answer(&mut host, SECOND, ShellMsg::CancelPendingAction);
+    assert!(!asks(&host, SECOND));
+
+    quit(&mut host);
+    assert_eq!(turn(&mut host).0, SECOND);
+    let commands = answer(&mut host, SECOND, ShellMsg::ConfirmPendingAction);
+    assert_eq!(commands, [WindowCommand::Close(SECOND)]);
+    host.close(SECOND);
+    let (window, commands) = turn(&mut host);
+    assert_eq!(window, main);
+    assert!(commands.contains(&WindowCommand::Focus(main)));
+    let commands = answer(&mut host, main, ShellMsg::ConfirmPendingAction);
+    assert_eq!(commands, [WindowCommand::Close(main)]);
+}
+
+#[test]
+fn a_quit_asks_in_a_window_that_was_hidden_in_the_tray() {
+    let main = WindowId::PRIMARY;
+    for reason in [QuitReason::User, QuitReason::SessionEnd] {
+        let mut host = Host::open(&[main]);
+        host.send(main, ShellMsg::SelectProject(host.project.clone()));
+        edit(&mut host, main, "edited\n");
+        let cx = host.documents.get_mut(&main).unwrap().context_mut();
+        let hide = crate::app::tray::TrayEvent::HideWindow;
+        host.app.handle_tray_event(main, cx, hide).expect("hide");
+
+        assert!(is_called_off(&request_quit(&mut host, reason)));
+        let (_, commands) = turn(&mut host);
+        let shown = WindowCommand::SetMinimized {
+            id: main,
+            minimized: false,
+        };
+        assert!(commands.contains(&shown) && commands.contains(&WindowCommand::Focus(main)));
+        assert!(!host.app.ui.hidden_windows.contains(&main));
+        let message = host.store(main).shell().confirm_message().get_untracked();
+        assert!(message.contains("a.txt"), "{message}");
+
+        answer(&mut host, main, ShellMsg::CancelPendingAction);
+        host.send(main, ShellMsg::SelectTab(WorkbenchTab::Files));
+        host.send(main, CodingMsg::SaveWorkspaceFile);
+        host.settle();
+        let saved = std::fs::read_to_string(host.repo.path().join("a.txt")).expect("a.txt");
+        assert_eq!(saved, "edited\n");
+        let reply = request_quit(&mut host, QuitReason::SessionEnd);
+        assert_eq!(reply, QuitReply::Proceed);
+    }
+}
+
+#[test]
+fn the_end_of_the_session_asks_only_where_a_file_is_unsaved() {
+    let main = WindowId::PRIMARY;
+    let mut host = Host::open(&[main, SECOND]);
+    host.send(main, ShellMsg::SelectProject(host.project.clone()));
+    edit(&mut host, main, "edited\n");
+    for cancels in [true, false] {
+        let reply = request_quit(&mut host, QuitReason::SessionEnd);
+        assert!(is_called_off(&reply));
+        let (window, commands) = turn(&mut host);
+        assert_eq!(window, main);
+        assert!(!commands.contains(&WindowCommand::Close(main)));
+        assert!(asks(&host, main) && !asks(&host, SECOND));
+        if cancels {
+            answer(&mut host, main, ShellMsg::CancelPendingAction);
+        }
+    }
+
+    assert_eq!(answer(&mut host, main, ShellMsg::ConfirmPendingAction), []);
+    assert_eq!(
+        turn(&mut host),
+        (SECOND, vec![WindowCommand::Close(SECOND)])
+    );
+    host.close(SECOND);
+    assert_eq!(turn(&mut host), (main, vec![WindowCommand::Close(main)]));
+}
+
+#[test]
+fn the_end_of_the_session_waits_for_writes_but_for_no_agent_or_transfer() {
+    let main = WindowId::PRIMARY;
+    let mut host = Host::open(&[main, SECOND]);
+    let live = host.store(SECOND).conversation().live();
+    live.generating_conversation_ids()
+        .update(|ids| ids.extend(["running".to_owned()]));
+    let (work, started, end_transfer) = gated(TaskOutcome::default);
+    let key = TaskKey::project(&host.project, "git.fetch");
+    host.submit(Task::new(main, key, Policy::Queue, work).transfer(true));
+    started.recv_timeout(TIMEOUT).expect("transfer");
+    let end_write = hold_index(&host);
+
+    let reply = request_quit(&mut host, QuitReason::SessionEnd);
+    assert!(matches!(reply, QuitReply::Later { .. }));
+    end_write.send(()).expect("release");
+    while host.app.tasks.is_saving() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    host.app.save_before_quit(contexts(&mut host.documents));
+    assert_eq!(host.app.quit_answer(), QuitReply::Proceed);
+    assert!(!asks(&host, SECOND));
+    let key = TaskKey::project(&host.project, "git.index").also("git.fetch");
+    host.submit(Task::new(main, key, Policy::Queue, |_| {
+        TaskOutcome::default()
+    }));
+    let reply = request_quit(&mut host, QuitReason::SessionEnd);
+    assert_eq!(reply, QuitReply::Proceed);
+
+    assert!(is_called_off(&request_quit(&mut host, QuitReason::User)));
+    assert_eq!(turn(&mut host).0, SECOND);
+    assert!(asks(&host, SECOND));
+    end_transfer.send(()).expect("release");
 }
 
 #[test]

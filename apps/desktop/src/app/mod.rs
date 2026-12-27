@@ -6,6 +6,7 @@ mod persistence;
 mod plugins;
 mod project_commands;
 mod project_page;
+mod quit;
 mod settings;
 mod tasks;
 mod terminal_browser;
@@ -41,7 +42,8 @@ use nana_ui::{
 };
 use nana_ui_platform::host::WindowCommand;
 use nana_ui_platform::{
-    FileDragKind, InputPayload, KeyState, PointerPhase, SystemAppearance, WindowEvent, WindowId,
+    FileDragKind, InputPayload, KeyState, PointerPhase, QuitReason, QuitReply, SystemAppearance,
+    WindowEvent, WindowId,
 };
 use thiserror::Error;
 
@@ -295,9 +297,19 @@ struct PendingToast {
     action: Option<PendingToastAction>,
 }
 
+#[derive(Default)]
+pub(in crate::app) struct Quitting {
+    /// What the user agreed to for the main window, which closes only after the others.
+    pub(super) agreed: Option<String>,
+}
+
 pub(in crate::app) struct WindowUiState {
     /// Windows close one after the other until none is left or the user stops it.
-    pub(super) quitting: bool,
+    pub(super) quitting: Option<Quitting>,
+    /// What the last quit request came from.
+    pub(super) quit_reason: QuitReason,
+    /// The end of the session still waits for what was typed.
+    pub(super) saves_before_quit: bool,
     pub(super) close_to_tray_toast_shown: bool,
     pub(super) content_zoom: f32,
     pub(super) pending_window_commands: Vec<WindowCommand>,
@@ -560,7 +572,9 @@ impl LiliaDesktopApp {
             notify_ipc_server: None,
             pending_provider_init_actions: Vec::new(),
             ui: WindowUiState {
-                quitting: false,
+                quitting: None,
+                quit_reason: QuitReason::User,
+                saves_before_quit: false,
                 close_to_tray_toast_shown: false,
                 content_zoom: 1.0,
                 pending_window_commands: Vec::new(),
@@ -1360,7 +1374,7 @@ impl LiliaDesktopApp {
         if let Some(session) = self.windows.get_mut(&window_id) {
             let canceled = session.pending_confirm.take().map(|asked| asked.action);
             if matches!(canceled, Some(PendingConfirmAction::ConfirmCloseWindow(_))) {
-                self.ui.quitting = false;
+                self.ui.quitting = None;
             }
             if session.store.shell().confirm_open().get_untracked() {
                 session.store.shell().confirm_open().set(false);
@@ -1485,6 +1499,13 @@ impl LiliaDesktopApp {
             }
             PendingConfirmAction::ConfirmCloseWindow(target_id) => {
                 cx.flush_reactive()?;
+                if target_id == WindowId::PRIMARY
+                    && let Some(quitting) = &mut self.ui.quitting
+                    && let Some(session) = self.windows.get(&target_id)
+                {
+                    let told = session.store.shell().confirm_message().get_untracked();
+                    quitting.agreed = Some(told);
+                }
                 return Ok(self.close_in_turn(target_id));
             }
             PendingConfirmAction::MergeSubagentWorktree(id) => {
@@ -2182,7 +2203,7 @@ impl ApplicationState for LiliaDesktopApp {
             self.shutdown_tray_and_keep_awake();
             lilia_platform::cleanup_desktop_notifications();
         }
-        if self.ui.quitting
+        if self.ui.quitting.is_some()
             && let Some(next) = self.next_to_quit()
         {
             self.tasks.dispatch(next, ShellMsg::CloseToQuit);
@@ -2759,11 +2780,49 @@ impl ApplicationState for LiliaDesktopApp {
         self.handle_close_requested(id, cx)
     }
 
+    fn handles_quit(&self) -> bool {
+        true
+    }
+
+    fn quit_requested(
+        &mut self,
+        reason: QuitReason,
+        windows: &mut HashMap<WindowId, ApplicationWindow>,
+        _context: &RuntimeProgramContext<Self::Message>,
+    ) -> RuntimeProgramUpdate {
+        self.begin_quit(reason, contexts(windows));
+        RuntimeProgramUpdate::redraw_all()
+    }
+
+    fn quit_reply(&self) -> QuitReply {
+        self.quit_answer()
+    }
+
     fn update(
         &mut self,
         message: Self::Message,
         windows: &mut HashMap<WindowId, ApplicationWindow>,
         context: &RuntimeProgramContext<Self::Message>,
+    ) -> RuntimeProgramUpdate {
+        let update = self.update_windows(message, windows, context);
+        self.save_before_quit(contexts(windows));
+        update
+    }
+}
+
+fn contexts(
+    windows: &mut HashMap<WindowId, ApplicationWindow>,
+) -> impl Iterator<Item = (WindowId, &mut AppContext)> {
+    let windows = windows.iter_mut();
+    windows.map(|(id, window)| (*id, window.document.context_mut()))
+}
+
+impl LiliaDesktopApp {
+    fn update_windows(
+        &mut self,
+        message: DesktopMessage,
+        windows: &mut HashMap<WindowId, ApplicationWindow>,
+        context: &RuntimeProgramContext<DesktopMessage>,
     ) -> RuntimeProgramUpdate {
         if let Some(news) = message.for_every_window() {
             let mut ids: Vec<WindowId> = windows.keys().copied().collect();
@@ -2787,9 +2846,7 @@ impl ApplicationState for LiliaDesktopApp {
             .map(|(id, message)| self.update_window(id, windows, context, message))
             .unwrap_or_default()
     }
-}
 
-impl LiliaDesktopApp {
     fn update_window(
         &mut self,
         window_id: WindowId,

@@ -419,7 +419,7 @@ impl LiliaDesktopApp {
         }
         let harness = self.harness_arc();
         let project = project_id.key();
-        let (change, slow) = (write.change, write.slow);
+        let (change, slow, transfer) = (write.change, write.slow, write.transfer);
         let work = move |_: &CancelToken| {
             let result = {
                 let guard = harness.read().expect("harness lock poisoned");
@@ -430,6 +430,7 @@ impl LiliaDesktopApp {
         };
         let task = Task::new(window_id, key, Policy::Queue, work)
             .slow(slow)
+            .transfer(transfer)
             .after(move |app, handled| {
                 app.refresh_git_after_write(window_id, &project, change, handled);
             });
@@ -890,7 +891,7 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         op: &'static str,
     ) -> Result<(), DesktopError> {
-        let write = GitWrite::new("success").slow();
+        let write = GitWrite::new("success").transfer();
         let write = match op {
             "fetch" => write.changes(GitChange::RemoteRefs).lanes(Lanes::Fetch),
             "pull" => write.lanes(Lanes::Pull),
@@ -1449,7 +1450,7 @@ impl LiliaDesktopApp {
         let write = GitWrite::new("success")
             .changes(GitChange::RemoteRefs)
             .lanes(Lanes::Refs)
-            .slow();
+            .transfer();
         self.run_git_write(window_id, cx, context, write, move |h, pid| {
             let pushed = h.workspace_git_push(pid, None, None, true)?;
             Ok(format!(
@@ -1726,6 +1727,7 @@ struct GitWrite {
     lanes: Lanes,
     toast_tone: &'static str,
     slow: bool,
+    transfer: bool,
     immediate: bool,
     commit_message: String,
     removed: Option<RemovedWorktree>,
@@ -1738,6 +1740,7 @@ impl GitWrite {
             lanes: Lanes::IndexAndRefs,
             toast_tone,
             slow: false,
+            transfer: false,
             immediate: false,
             commit_message: String::new(),
             removed: None,
@@ -1774,6 +1777,11 @@ impl GitWrite {
     fn slow(mut self) -> Self {
         self.slow = true;
         self
+    }
+
+    fn transfer(mut self) -> Self {
+        self.transfer = true;
+        self.slow()
     }
 }
 

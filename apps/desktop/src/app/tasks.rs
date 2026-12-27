@@ -163,6 +163,7 @@ pub(super) struct Task {
     key: TaskKey,
     policy: Policy,
     slow: bool,
+    transfer: bool,
     token: CancelToken,
     work: Work,
     after: Option<After>,
@@ -180,6 +181,7 @@ impl Task {
             key,
             policy,
             slow: false,
+            transfer: false,
             token: CancelToken::default(),
             work: Box::new(work),
             after: None,
@@ -189,6 +191,12 @@ impl Task {
     /// Network, model or hook-running work.
     pub(super) fn slow(mut self, slow: bool) -> Self {
         self.slow = slow;
+        self
+    }
+
+    /// Waits for another computer, so the end of the session does not wait for it.
+    pub(super) fn transfer(mut self, transfer: bool) -> Self {
+        self.transfer = transfer;
         self
     }
 
@@ -208,6 +216,7 @@ struct Entry {
     window: WindowId,
     key: TaskKey,
     slow: bool,
+    transfer: bool,
     policy: Policy,
     token: CancelToken,
 }
@@ -239,6 +248,12 @@ impl State {
             .map(|(entry, ..)| entry)
             .chain(&self.running)
             .chain(self.finished.iter().map(|finished| &finished.entry))
+    }
+
+    fn writes(&self) -> impl Iterator<Item = &Entry> {
+        let pending = self.pending.iter().map(|(entry, ..)| entry);
+        let unfinished = self.running.iter().chain(pending);
+        unfinished.filter(|entry| entry.policy == Policy::Queue && !entry.token.is_cancelled())
     }
 
     fn next_ready(&self) -> Option<usize> {
@@ -362,6 +377,7 @@ impl TaskExecutor {
                 window: task.window,
                 key: task.key,
                 slow: task.slow,
+                transfer: task.transfer,
                 policy: task.policy,
                 token: task.token,
             };
@@ -374,13 +390,20 @@ impl TaskExecutor {
     }
 
     pub(super) fn has_unfinished_writes(&self) -> bool {
+        lock(&self.0).writes().next().is_some()
+    }
+
+    /// Whether a write is unfinished that neither is a transfer nor waits for one.
+    pub(super) fn is_saving(&self) -> bool {
         let state = lock(&self.0);
-        let mut unfinished = state
-            .pending
-            .iter()
-            .map(|(entry, ..)| entry)
-            .chain(&state.running);
-        unfinished.any(|entry| entry.policy == Policy::Queue && !entry.token.is_cancelled())
+        let mut held: Vec<&TaskKey> = Vec::new();
+        for entry in state.writes() {
+            if !entry.transfer && !held.iter().any(|key| key.same_slot(&entry.key)) {
+                return true;
+            }
+            held.push(&entry.key);
+        }
+        false
     }
 
     /// Whether a queued task with `key` would have to wait, or has a result not yet shown.
