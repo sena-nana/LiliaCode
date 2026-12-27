@@ -697,10 +697,12 @@ fn a_fork_shows_how_a_subagent_that_was_at_work_ended() {
         let node = runtime.conversation_subagents(id).unwrap().remove(0);
         (node.status, node.end_cause)
     };
-    assert_eq!(
-        shown(&runtime, &conversation.id).0,
-        SubAgentRunStatus::Running
-    );
+    // A subagent is queued until its thread takes it up.
+    let begun = Instant::now();
+    while shown(&runtime, &conversation.id).0 == SubAgentRunStatus::Queued {
+        assert!(begun.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let fork = runtime.fork_conversation(&conversation.id, None).unwrap();
     assert_eq!(shown(&runtime, &fork.id).0, SubAgentRunStatus::Running);
     let id = runtime.conversation_subagents(&fork.id).unwrap()[0]
