@@ -4,9 +4,9 @@ use nana_ui::ButtonKind;
 use nana_ui::CardKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line,
-    segmented_option, select, settings_group, settings_row, status_badge, switch, tag, text,
-    text_input, when, widget,
+    AnyView, IntoView, SettingsRowElExt, Store, StoreList, StorePath, callout, dynamic,
+    group_row_on_line, segmented_option, select, settings_group, settings_row, status_badge,
+    switch, tag, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, InteractionRequestCard, LengthSpec,

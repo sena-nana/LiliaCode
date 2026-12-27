@@ -46,6 +46,13 @@ pub(super) fn use_in_memory_credentials() {
     });
 }
 
+/// A document as the real host prepares it for a window.
+pub(crate) fn open_document(id: nana_ui::runtime::DocumentId) -> nana_ui::runtime::RuntimeDocument {
+    let mut document = nana_ui::runtime::RuntimeDocument::new(id);
+    nana_ui::runtime::register_builtins(document.context_mut());
+    document
+}
+
 /// Opens a home that a just-dropped app used. Its background threads may keep the runtime, and with
 /// it the home, for a moment longer.
 pub(super) fn reopen_runtime(

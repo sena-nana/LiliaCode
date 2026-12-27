@@ -351,25 +351,21 @@ fn used_memories_fit_in_both_themes() {
         ] {
             let cx = answer.page.desk.document.context_mut();
             cx.set_theme_tokens(builtin_theme_arc(theme)).unwrap();
+            if let Some(memory) = menu {
+                answer.press(memory, "menu");
+            }
             for width in [1280, 560] {
                 answer.page.desk.viewport = Size::new(width, 800);
                 answer.page.desk.layout();
-                if let Some(memory) = menu {
-                    // A menu that was open at another width opens where it was then.
-                    let line = answer.line();
-                    answer.page.press_enter_at(&line);
-                    answer.page.press_enter_at(&line);
-                    answer.press(memory, "menu");
-                }
                 snapshot(
                     &mut answer.page.desk,
                     &mut snapshots,
                     "LILIA_PROJECT_PAGE_SNAPSHOT_DIR",
                     &format!("used-memories-{step}-{width}-{name}"),
                 );
-                if let Some(memory) = menu {
-                    answer.press(memory, "menu");
-                }
+            }
+            if let Some(memory) = menu {
+                answer.press(memory, "menu");
             }
         }
     };

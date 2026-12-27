@@ -11,9 +11,9 @@ use lilia_harness::{
 };
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
-    host_surface, inline_expansion, scroll_foot_fade, segmented_option, signal, status_badge, tag,
-    text, text_input, when, widget,
+    AnyView, IntoView, Signal, SplitPaneElExt, Store, StoreList, StorePath, callout, divider,
+    dynamic, empty_state, host_surface, inline_expansion, scroll_foot_fade, segmented_option,
+    signal, status_badge, tag, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
     AccessibilityRole, Activate, AlignSpec, Button, Checkbox, ContentFit, ControlSize, FileTab,

@@ -2,7 +2,6 @@ use lilia_harness::{AgentMessage, LiliaMode, LiliaPermissionMode, LiliaProfileSp
 use nana_ui::NanaTextShaper;
 use nana_ui::runtime::DocumentId;
 use nana_ui::runtime::LayoutViewport;
-use nana_ui::runtime::host::RuntimeDocument;
 use nana_ui::runtime::view::{StoreList, StorePath};
 use nana_ui_platform::WindowId;
 
@@ -52,7 +51,7 @@ fn m8_shell_shortcuts_resize_and_toast_auto_dismiss() {
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1302).expect("valid doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 800.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
@@ -380,7 +379,7 @@ fn m10_target_registry_and_split_inspector_targets() {
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1310).expect("valid doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 800.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
@@ -446,7 +445,7 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1303).expect("valid doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 800.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
@@ -668,7 +667,7 @@ fn part2_plan_mode_fork_compact_interactions_and_launch_request() {
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1304).expect("valid doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 800.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
@@ -942,7 +941,7 @@ fn part2_mcp_hooks_skills_and_web_search_management_cards() {
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1305).expect("valid doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 800.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
@@ -1293,7 +1292,7 @@ fn m9_files_editor_save_create_delete_and_ctrl_s() {
     let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1401).expect("doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 800.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
@@ -1457,7 +1456,7 @@ fn m9_diff_hunk_stage_unstage_revert_and_commit() {
     let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1402).expect("doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 800.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
@@ -1563,7 +1562,7 @@ fn m9_dual_track_terminal_pty_spawn_echo_resize_close_and_agent_cancel() {
     let runtime = super::open_runtime(home.path(), LiliaMode::Code).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1403).expect("doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 800.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
@@ -1694,7 +1693,7 @@ fn m10_legacy_import_wizard_and_system_tray() {
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1404).expect("doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 800.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
@@ -1867,7 +1866,7 @@ fn m9_browser_host_controls_and_m10_subagent_abort_route_cleanly() {
         .expect("create task");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1405).expect("doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 800.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
@@ -1944,7 +1943,7 @@ fn consolidation_custom_profiles_and_live_terminal_stream() {
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1490).expect("doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 820.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
@@ -2157,7 +2156,7 @@ fn settings_wave2_permissions_and_custom_profile_extended_fields() {
     runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1391).expect("valid doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
 
@@ -2309,7 +2308,7 @@ fn editing_a_custom_profile_keeps_what_the_form_does_not_show() {
     let stored = runtime.load_custom_profile("careful").unwrap();
     let mut app = LiliaDesktopApp::from_harness(runtime).unwrap();
     let id = DocumentId::new(1392).unwrap();
-    let mut document = RuntimeDocument::new(id);
+    let mut document = super::open_document(id);
     let window = WindowId::PRIMARY;
     app.mount_window(window, document.context_mut(), id)
         .unwrap();
@@ -2385,7 +2384,7 @@ fn settings_wave2_skills_toggle_warnings_scope_delete_and_frontmatter() {
 
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1393).expect("valid doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
 
@@ -2502,7 +2501,7 @@ fn settings_wave2_hooks_dry_run_and_scope_update_no_duplicate() {
     runtime.set_active_workspace_root(Some(workspace.path().to_path_buf()));
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1394).expect("valid doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
         .expect("mount window");
 
@@ -2601,7 +2600,7 @@ fn settings_wave2_remote_and_follow_system_theme_actions() {
     let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
     let mut app = LiliaDesktopApp::from_harness(runtime).expect("create app");
     let doc_id = DocumentId::new(1395).expect("valid doc id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     let mut shaper = NanaTextShaper::default();
     let viewport = LayoutViewport::new(1280.0, 800.0);
     app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)

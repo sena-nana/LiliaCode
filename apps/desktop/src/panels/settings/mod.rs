@@ -16,8 +16,8 @@ pub(crate) use editor_drawer::{
 use std::sync::Arc;
 
 use nana_ui::runtime::view::{
-    AnyView, El, IntoView, Store, StorePath, dynamic, empty_state, segmented_option, tag, when,
-    widget,
+    AnyView, El, IntoView, SettingsPageElExt, Store, StorePath, dynamic, empty_state,
+    segmented_option, tag, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, JustifySpec, LengthSpec, OverflowSpec,

@@ -87,11 +87,11 @@ impl<V, C> DateField<V, C> {
         )
         .children(widget(Text::new("").nowrap(true)).value(self.label()).bind(
             move |text| {
-                text.style.foreground = Some(if value.get().is_some() {
+                text.style.set_foreground(Some(if value.get().is_some() {
                     SemanticColorRole::Text
                 } else {
                     SemanticColorRole::Muted
-                });
+                }));
             },
         ))
     }
@@ -212,13 +212,13 @@ where
                 let Some(picker) = shown.get() else {
                     return;
                 };
-                let _ = cx.assemble_date_picker(picker);
+                let _ = DatePicker::assemble(cx, picker);
                 // The buttons are too narrow for two digits beside their own padding.
                 let days = cx.read(picker, |picker| picker.slots().days.clone());
                 for day in days.unwrap_or_default() {
                     let day = Entity::<Button>::from_stable_id(day);
                     let _ = cx.update_component(day, |day, _| {
-                        day.style.control_padding_x = None;
+                        day.style.set_control_padding_x(None);
                         let layout = day.style.layout_mut();
                         layout.padding_left = Some(LengthSpec::Px(0.0));
                         layout.padding_right = Some(LengthSpec::Px(0.0));

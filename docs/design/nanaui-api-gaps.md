@@ -1,6 +1,6 @@
 # NanaUI API 缺口提案
 
-对照：LiliaCode 桌面（当前正式 pin `b701d633a`，模块结构 `view.rs` / `panels/` / `app/`）与 IDE 工作台（VS Code / Cursor）。权威文档：该 pin 的 `docs/reference/rust-layout.md`、`docs/reference/l3-authoring.md`、`docs/guide/composition.md`、`docs/components/command-palette.md`。
+对照：LiliaCode 桌面（条目按各节注明的 NanaUI 版本核对，当前 pin 见仓库根 `Cargo.toml`；模块结构 `view.rs` / `panels/` / `app/`）与 IDE 工作台（VS Code / Cursor）。权威文档：当前 pin 的 `docs/reference/rust-layout.md`、`docs/reference/l3-authoring.md`、`docs/guide/composition.md`、`docs/components/command-palette.md`。
 
 不修改 cargo git checkout。下列「建议 API」是给 NanaUI 仓库的提案草稿。
 
@@ -76,12 +76,16 @@
 - `ScrollView` 原生标记：滚动地图留在应用侧，是可 Tab 的按钮。
 
 仍缺（NanaUI `b701d633a` 实测确认）：
-- `Dropdown` 宽度设为 `Shrink` 时只按文字测量，没算下拉箭头，文字会被截断。Composer 工具条里的模型和推理强度下拉只能定宽，文字和箭头之间留白偏大。
-- `SidebarRow` 在 pin `b701d633` 上默认使用 `RowToolsRest::Yield` 时，静止态 `visible_tools()` 返回 `None` 使传给 `ListItem` 的 `slots.trailing` 为 `None`，但 `tools` 节点仍留在 `node.children` 中，导致 `ListItem::has_body_children_with` 误判为自定义 body 并清空行标签。应用侧对带 `.tools(...)` 的 `SidebarRow` 显式传 `.tools_rest(RowToolsRest::Reserve)` 绕过。
 - **`DesktopShell` 缺失折叠动画时钟驱动**：`DesktopShell` 虽持有 `WorkspaceModel`，但内部不自动泵送 `WorkspaceModel::animation_sample`，调用 `WorkspaceMutation::SetRegionCollapsed` 不会推进折叠动画。当前应用继续使用 `SetRegionVisible(RegionId::*, visible)`。
-- **`ToastParts` 未暴露关闭按钮句柄**：`Toast` 在内部构造关闭按钮，但未提供公开句柄或 `.close_button(...)` slot，导致测试/调试无法将 `target_ids::TOAST_DISMISS` 直接绑定到 `Toast` 的关闭按钮实体。
 - **`HostTextureRegistry` 与运行时动态 PNG 截屏**：`HostTexture::new(&GpuTexture)` 要求调用方持有 NanaUI 内部 WGPU 设备创建的 `GpuTexture`，而 `ApplicationState` 不向应用暴露 `wgpu::Device` 或 CPU 像素/PNG 上传接口（如 `HostTexture::from_rgba`），且 `Thumbnail` 按列表行 `ControlSize` 固定高度。因此浏览器面板的动态 PNG 文件截屏预览（`panels/browser_view.rs`）继续使用 `SnapshotImagePainter` 配合缓存的 data URI 调用 `PaintContext::image`。
-- **`FindReplaceBar::new()` 未设 `DisplaySpec::Flex`**：`FindReplaceBar::new()` 在 `layout` 上仅设了 `direction = FlexDirection::Column` 而未设置 `display = DisplaySpec::Flex`，导致折叠态仅含“查找替换”按钮时容器仍处于 Block 布局并忽略 `align_items`，使窄宽度按钮被拉伸至全宽且文字居中。应用侧在构造 `FindReplaceBar` 后显式补齐 `layout.display = Some(DisplaySpec::Flex)` 与 `layout.align_items = AlignSpec::Start` 绕过。
+
+随 pin `55c0bb130` 已补齐，应用侧的绕过已删除或不再需要：
+
+- `Dropdown` 宽度设为 `Shrink` 时计入下拉箭头。
+- `SidebarRow` 默认的 `RowToolsRest::Yield` 不再清空行标签。项目行仍用 `Reserve`，因为两者的 Tab 顺序不同。
+- `Toast::close_button` 给出关闭按钮的句柄。
+- `FindReplaceBar` 的“查找替换”按钮不再被拉伸到整行。
+- 打开的菜单随触发按钮移动，关闭后不再停在旧位置。
 
 ## 下沉评审补充（NanaUI `d404e9314`）
 

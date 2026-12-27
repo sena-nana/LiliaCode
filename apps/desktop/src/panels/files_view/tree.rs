@@ -1,3 +1,4 @@
+use nana_ui::runtime::view::TreeViewElExt;
 use std::collections::BTreeMap;
 
 use super::*;

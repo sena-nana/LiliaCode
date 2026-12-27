@@ -9,8 +9,8 @@ use std::sync::Arc;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
-    segmented_option, status_badge, text_input, when, widget,
+    AnyView, IntoView, SplitPaneElExt, Store, StoreList, StorePath, callout, divider, dynamic,
+    empty_state, segmented_option, status_badge, text_input, when, widget,
 };
 use nana_ui::runtime::{
     ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Checkbox, ControlSize, DiffEvent,

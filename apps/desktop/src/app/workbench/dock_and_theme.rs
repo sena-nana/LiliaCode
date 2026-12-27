@@ -306,7 +306,7 @@ impl LiliaDesktopApp {
 
         let active_panel = session.store.shell().active_right_panel().get_untracked();
         let preferred_id = dock_id_for_tab(active_panel);
-        let close_buttons = cx.dock_close_buttons(dock);
+        let close_buttons = Dock::close_buttons(cx, dock);
         let chosen = preferred_id
             .and_then(|pref| {
                 close_buttons
@@ -396,7 +396,7 @@ impl LiliaDesktopApp {
                         d.titles.push((Arc::from("plugin_panel"), title));
                     }
                 })?;
-                cx.assemble_dock_panels(dock)?;
+                Dock::assemble_panels(cx, dock)?;
             }
         }
         self.sync_dock_targets(window_id, cx);
@@ -829,7 +829,7 @@ pub(super) fn store_mark_resized(store: Store<WorkbenchStore>, clamped: u32) -> 
 pub(super) fn find_dock_entity(cx: &AppContext, roots: &[StableNodeId]) -> Option<Entity<Dock>> {
     let mut queue = std::collections::VecDeque::from(roots.to_vec());
     while let Some(node) = queue.pop_front() {
-        if cx.is_dock(node) {
+        if Dock::is_dock(cx, node) {
             return Some(Entity::from_stable_id(node));
         }
         if let Some(snapshot) = cx.world().node(node) {

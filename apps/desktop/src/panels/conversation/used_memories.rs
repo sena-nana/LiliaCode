@@ -82,7 +82,7 @@ fn build_line(
                     tabler::CHEVRON_DOWN
                 });
                 line.expanded = Some(is_open);
-                line.style.foreground = Some(SemanticColorRole::Muted);
+                line.style.set_foreground(Some(SemanticColorRole::Muted));
             })
             .on_cx(move |_, _: &Activate, cx| {
                 cx.dispatch_program_all(DesktopMessage::from(MemoryMsg::ToggleUses(turn.clone())));

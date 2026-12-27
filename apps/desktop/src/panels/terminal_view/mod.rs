@@ -15,9 +15,9 @@ use nana_ui::runtime::view::{
     signal, status_badge, theme_signal, use_context, when, widget,
 };
 use nana_ui::runtime::{
-    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, DisplaySpec, Entity,
-    FileTab, FileTabEvent, FindReplaceBar, FindReplaceEvent, IconButton, IconGlyph, LengthSpec,
-    PathText, PopoverAlignment, PopoverPlacement, PositionSpec, ScrollAxes, ScrollView,
+    ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ControlSize, Entity, FileTab,
+    FileTabEvent, FindReplaceBar, FindReplaceEvent, IconButton, IconGlyph, LengthSpec, PathText,
+    PopoverAlignment, PopoverPlacement, PositionSpec, ScrollAxes, ScrollView,
     SegmentedOptionChosen, SemanticColorRole, StableNodeId, Stack, StatusBar, StatusTone,
     TerminalCell, TerminalCursor, TerminalCursorShape, TerminalEvent, TerminalPalette,
     TerminalPosition, TerminalScreen, TerminalView, Text, TextArea,
@@ -51,7 +51,7 @@ pub(super) fn terminal_log_area(role: SemanticColorRole) -> TextArea {
         .bare(true)
         .auto_grow(1, 14)
         .accessible_name("命令输出文本");
-    area.style.foreground = Some(role);
+    area.style.set_foreground(Some(role));
     {
         let layout = area.style.layout_mut();
         layout.width = Some(LengthSpec::Fill);

@@ -601,14 +601,8 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                 }
 
                 let mut last_find_open_seq = tools.files().files_find_open_seq().get_untracked();
-                let mut find_bar_widget = FindReplaceBar::new().read_only(is_readonly);
-                {
-                    let layout = find_bar_widget.style.layout_mut();
-                    layout.display = Some(DisplaySpec::Flex);
-                    layout.align_items = AlignSpec::Start;
-                }
                 let find_bar = bind_target(
-                    widget(find_bar_widget)
+                    widget(FindReplaceBar::new().read_only(is_readonly))
                         .bind(move |bar| {
                             let next_open_seq = tools.files().files_find_open_seq().get();
                             if next_open_seq != last_find_open_seq {

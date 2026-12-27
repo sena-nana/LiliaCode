@@ -9,12 +9,12 @@ pub use context_menu::build_sidebar_context_menu;
 
 use std::sync::{Arc, Mutex};
 
-use nana_ui::Icon as BuiltinIcon;
 use nana_ui::icons_tabler as tabler;
+use nana_ui::runtime::Icons;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, computed, divider, dynamic, each, empty_state,
-    inline_edit_field, node_ref, on_cleanup, on_mount, search_input, signal, use_context,
-    watch_effect, when, widget,
+    IntoView, SidebarFrameElExt, SidebarRowSlotsElExt, Store, StoreList, StorePath, computed,
+    divider, dynamic, each, empty_state, inline_edit_field, node_ref, on_cleanup, on_mount,
+    search_input, signal, use_context, watch_effect, when, widget,
 };
 use nana_ui::runtime::{
     ActionId, Activate, AlignSpec, ControlSize, Entity, IconButton, IconGlyph, LengthSpec,
@@ -190,7 +190,7 @@ fn build_workspace_top(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let new_chat = bind_target(
         widget(SidebarRow::new("新对话").size(ControlSize::Medium))
-            .leading(widget(SidebarRowIcon::new(BuiltinIcon::MessageSquarePlus)))
+            .leading(widget(SidebarRowIcon::new(Icons::MessageSquarePlus)))
             .on_cx(|_, _: &Activate, cx| {
                 cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                     ShellMsg::DispatchAction(ActionId::new(ACTION_NEW_CONVERSATION)),

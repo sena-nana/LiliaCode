@@ -212,7 +212,7 @@ fn timeline_markdown_style(role: TimelineRole) -> NodeStyle {
         });
     }
     if role.is_step() {
-        style.foreground = Some(SemanticColorRole::Muted);
+        style.set_foreground(Some(SemanticColorRole::Muted));
     }
     style
 }
@@ -243,12 +243,12 @@ where
         .min_width(LengthSpec::Px(0.0))
         .max_width(BUBBLE_MAX_WIDTH);
     let mut style = bubble.node_style();
-    style.corner_radii = Some([
+    style.set_corner_radii(Some([
         Some(RadiusTier::Lg),
         Some(RadiusTier::Lg),
         Some(RadiusTier::Xs),
         Some(RadiusTier::Lg),
-    ]);
+    ]));
     let bubble = bubble.style(style);
 
     let body = widget(
@@ -429,7 +429,9 @@ where
     .icon(move || timeline_role_icon(row.role().get()))
     .bind(move |glyph| {
         let tone = row.tone().get();
-        glyph.style.foreground = Some(timeline_tone_icon_role(tone));
+        glyph
+            .style
+            .set_foreground(Some(timeline_tone_icon_role(tone)));
     });
 
     let keep_inspect_visible = matches!(

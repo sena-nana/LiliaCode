@@ -27,8 +27,8 @@ use nana_ui::RuntimeProgramContext;
 use nana_ui::command::CONTEXT_SURFACE_INPUT;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
-    ActionId, AppContext, CONTEXT_MODAL, CONTEXT_TEXT_INPUT, CapturedStroke, Dock, DockAxis,
-    DockNode, Entity, KeyContext, KeymapMatch, OverlayHost, StableNodeId, TextInputState,
+    ActionId, AppContext, Breadcrumb, CONTEXT_MODAL, CONTEXT_TEXT_INPUT, CapturedStroke, Dock,
+    DockAxis, DockNode, Entity, KeyContext, KeymapMatch, OverlayHost, StableNodeId, TextInputState,
     apply_appearance_event,
 };
 use nana_ui::settings::AppearanceEvent;
@@ -2643,7 +2643,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let items = compute_breadcrumb_items(session.store);
-        cx.set_breadcrumb_items(session.breadcrumb, items)?;
+        Breadcrumb::set_items(cx, session.breadcrumb, items)?;
         Ok(())
     }
 

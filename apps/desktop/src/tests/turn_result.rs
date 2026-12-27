@@ -48,7 +48,7 @@ impl Desk {
         .expect("open runtime");
         let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
         let id = DocumentId::new(9_200).unwrap();
-        let mut document = RuntimeDocument::new(id);
+        let mut document = super::open_document(id);
         app.mount_window(WindowId::PRIMARY, document.context_mut(), id)
             .expect("mount");
         let mut desk = Self {

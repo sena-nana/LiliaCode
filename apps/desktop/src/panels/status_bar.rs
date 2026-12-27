@@ -167,10 +167,7 @@ fn build_project_control(store: Store<WorkbenchStore>) -> impl IntoView {
             };
             let trigger_label_for_menu = compute_label.clone();
 
-            let mut trigger_style = NodeStyle {
-                foreground: Some(SemanticColorRole::Muted),
-                ..Default::default()
-            };
+            let mut trigger_style = NodeStyle::default().foreground(SemanticColorRole::Muted);
             {
                 let layout = trigger_style.layout_mut();
                 layout.min_width = Some(LengthSpec::Px(0.0));
@@ -374,11 +371,11 @@ fn build_context_ring_popover(store: Store<WorkbenchStore>) -> impl IntoView {
                 .flex_shrink(0.0)
                 .bind(move |text| {
                     let pct = conv.timeline().telemetry_context_percent().get();
-                    text.style.foreground = Some(match pct {
+                    text.style.set_foreground(Some(match pct {
                         Some(p) if p >= 95 => SemanticColorRole::Danger,
                         Some(p) if p >= 80 => SemanticColorRole::Warning,
                         _ => SemanticColorRole::Muted,
-                    });
+                    }));
                 })
                 .value(move || {
                     match conv.timeline().telemetry_context_percent().get() {

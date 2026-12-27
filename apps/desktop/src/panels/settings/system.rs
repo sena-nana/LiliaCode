@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, callout, dynamic, group_row_on_line, settings_group,
-    settings_row, status_badge, switch, text, text_input, when, widget,
+    IntoView, SettingsRowElExt, Store, StoreList, StorePath, callout, dynamic, group_row_on_line,
+    settings_group, settings_row, status_badge, switch, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, BrowseRequested, LengthSpec, PathField, QrCode, SemanticColorRole, Stack,

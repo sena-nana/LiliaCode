@@ -5,7 +5,7 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 
 use lilia_product::same_label;
-use nana_ui::runtime::view::{Computed, untrack};
+use nana_ui::runtime::view::{Computed, SidebarRowSlotsElExt, untrack};
 
 use crate::messages::{DesktopMessage, ProjectPageMsg};
 use crate::store::{
@@ -205,7 +205,7 @@ fn build_project_branch(
                 )
                 .into_any()
             } else {
-                let leading = widget(SidebarRowIcon::new(BuiltinIcon::Folder));
+                let leading = widget(SidebarRowIcon::new(Icons::Folder));
 
                 let select_id = select_id.clone();
                 let active_check_id = active_check_id.clone();
@@ -350,7 +350,7 @@ fn build_project_branch(
                             0 => Arc::from("收起"),
                             hidden => Arc::from(format!("展开其余 {hidden} 个会话")),
                         };
-                        row.style.foreground = Some(SemanticColorRole::Muted);
+                        row.style.set_foreground(Some(SemanticColorRole::Muted));
                     })
                     .on(move |_: &Activate| {
                         if untrack(|| sidebar_is_filtered(store)) {

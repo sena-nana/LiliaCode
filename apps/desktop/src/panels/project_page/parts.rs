@@ -149,7 +149,7 @@ pub(in crate::panels) fn footer(content: Stack) -> Stack {
 pub(super) fn link_row(label: String, height: f32, inset: f32) -> ListItem {
     let mut item = ListItem::new(label).role(ListItemRole::Button);
     item.auto_height = false;
-    item.style.control_padding_x = None;
+    item.style.set_control_padding_x(None);
     item.style = item.style.clone().radius(RadiusTier::Md);
     let layout = item.style.layout_mut();
     layout.width = Some(LengthSpec::Fill);

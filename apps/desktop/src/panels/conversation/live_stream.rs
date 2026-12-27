@@ -189,12 +189,12 @@ fn build_live_user_bubble(store: Store<WorkbenchStore>, seg_id: &str) -> impl In
         .min_width(LengthSpec::Px(0.0))
         .max_width(BUBBLE_MAX_WIDTH);
     let mut bubble_style = bubble.node_style();
-    bubble_style.corner_radii = Some([
+    bubble_style.set_corner_radii(Some([
         Some(RadiusTier::Lg),
         Some(RadiusTier::Lg),
         Some(RadiusTier::Xs),
         Some(RadiusTier::Lg),
-    ]);
+    ]));
     let bubble = bubble.style(bubble_style);
 
     let mut md_style = NodeStyle::default();
@@ -280,7 +280,7 @@ fn build_live_thinking_step(
     )
     .bind(move |glyph| {
         let tone = tone_for_icon();
-        glyph.style.foreground = Some(timeline_tone_icon_role(tone));
+        glyph.style.set_foreground(Some(timeline_tone_icon_role(tone)));
     });
 
     let head = build_step_header(

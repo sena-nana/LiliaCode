@@ -37,7 +37,7 @@ impl Bench {
         let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
         let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
         let doc_id = DocumentId::new(id).expect("doc id");
-        let mut document = RuntimeDocument::new(doc_id);
+        let mut document = super::open_document(doc_id);
         app.mount_window(WindowId::PRIMARY, document.context_mut(), doc_id)
             .expect("mount");
         Self {

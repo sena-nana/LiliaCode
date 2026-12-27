@@ -235,7 +235,7 @@ fn build_row(
     ));
     let mut item = ListItem::new("");
     item.auto_height = false;
-    item.style.control_padding_x = None;
+    item.style.set_control_padding_x(None);
     item.style = item.style.clone().radius(RadiusTier::Md);
     let layout = item.style.layout_mut();
     layout.width = Some(LengthSpec::Fill);

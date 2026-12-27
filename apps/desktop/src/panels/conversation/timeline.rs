@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, computed, entity_ref, node_ref, on_cleanup, on_mount,
-    scroll_foot_fade, search_input, signal, use_context, virtual_list_ref, watch_effect, when,
-    widget,
+    IntoView, Item, Store, StoreList, StorePath, computed, each_virtual, entity_ref, node_ref,
+    on_cleanup, on_mount, scroll_foot_fade, search_input, signal, use_context, virtual_list_ref,
+    watch_effect, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, LengthSpec, PositionSpec, ScrollAxes, ScrollView,
@@ -52,7 +52,7 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
         }
         let idx = conv.timeline().search_active_index().get() % matches.len();
         if let Some(target_row_id) = matches.get(idx) {
-            let row_key = nana_ui::runtime::view::Item::id(&keyed_timeline.at(target_row_id));
+            let row_key = Item::id(&keyed_timeline.at(target_row_id));
             at_bottom.set_if_changed(false);
             scroll_list_ref.scroll_to(&row_key, VirtualAlignment::Center);
         }
@@ -66,7 +66,7 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
         };
         wanted.set(None);
         at_bottom.set_if_changed(false);
-        let row = nana_ui::runtime::view::Item::id(&keyed_timeline.at(&step));
+        let row = Item::id(&keyed_timeline.at(&step));
         step_list_ref.scroll_to(&row, VirtualAlignment::Center);
     });
 
@@ -75,12 +75,13 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
         let entries = conv.timeline().timeline_entries();
         entries.with(|rows| end_of_turn(rows, &turn).map(|row| row.id.clone()))
     });
-    let list = keyed_timeline
-        .each_virtual(64.0, move |row| build_timeline_row(row, fork_end))
-        .measured()
-        .gap(0.0)
-        .list_ref(list_ref)
-        .within(scroll_ref.node_ref());
+    let list = each_virtual(keyed_timeline, Item::id, 64.0, move |row| {
+        build_timeline_row(row, fork_end)
+    })
+    .measured()
+    .gap(0.0)
+    .list_ref(list_ref)
+    .within(scroll_ref.node_ref());
 
     let timeline_flow = widget(
         Stack::column(0.0)

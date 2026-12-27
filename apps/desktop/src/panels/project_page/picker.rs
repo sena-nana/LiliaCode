@@ -410,7 +410,7 @@ fn build_choice<I: Choice>(
     let mut item = ListItem::new(name).disabled(refused);
     item.auto_height = note.is_some();
     item.gap = 9.0;
-    item.style.control_padding_x = None;
+    item.style.set_control_padding_x(None);
     item.style = item.style.clone().radius(RadiusTier::Md);
     let layout = item.style.layout_mut();
     layout.width = Some(LengthSpec::Fill);

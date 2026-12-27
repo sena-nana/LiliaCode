@@ -4,9 +4,9 @@ use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
-    IntoView, Store, StorePath, chord, group_row_on_line, node_ref, on_cleanup, on_mount,
-    segmented_option, settings_group, settings_row, status_badge, switch, use_context, when,
-    widget,
+    IntoView, SettingsRowElExt, Store, StorePath, chord, group_row_on_line, node_ref, on_cleanup,
+    on_mount, segmented_option, settings_group, settings_row, status_badge, switch, use_context,
+    when, widget,
 };
 use nana_ui::runtime::{
     AboutMetadata, AboutSection, Activate, AlignSpec, AppearanceSection, Button, ControlSize,

@@ -136,8 +136,9 @@ fn build_content(shown: &Shown, note: MilestoneNote) -> impl IntoView + use<> {
     layout.line_height = Some(LineHeightSpec::Absolute(TEXT_LINE_PX));
     layout.theme.line_height = None;
     let text = widget(text).bind(move |text| {
-        text.style.foreground =
-            (state.get() != NoteState::Current).then_some(SemanticColorRole::Muted);
+        let outdated = state.get() != NoteState::Current;
+        text.style
+            .set_foreground(outdated.then_some(SemanticColorRole::Muted));
     });
     widget(column(8.0)).children((outdated, text, build_basis(shown, note)))
 }

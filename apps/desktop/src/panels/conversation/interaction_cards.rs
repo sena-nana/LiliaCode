@@ -3,7 +3,8 @@ use std::sync::Arc;
 use lilia_harness::{ApprovalChange, ApprovalDescription};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, Store, StoreList, StorePath, dynamic, status_badge, text_input, when, widget,
+    AnyView, ChipElExt, IntoView, Store, StoreList, StorePath, dynamic, status_badge, text_input,
+    when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, Checkbox, Chip, ControlSize, FormField, IconGlyph,

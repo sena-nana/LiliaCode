@@ -586,7 +586,7 @@ fn build_choice(
     let mut item = ListItem::new(format!("保留“{}”", memory.content.title))
         .role(ListItemRole::Button)
         .auto_height(true);
-    item.style.radius = Some(RadiusTier::Md);
+    item.style.set_radius(Some(RadiusTier::Md));
     let layout = item.style.layout_mut();
     layout.width = Some(LengthSpec::Px(CHOICE_MIN_WIDTH_PX));
     layout.flex_grow = Some(1.0);
@@ -597,11 +597,11 @@ fn build_choice(
             .content(content)
             .bind(move |item| {
                 item.selected = chosen();
-                item.style.border = Some(if chosen() {
+                item.style.set_border(Some(if chosen() {
                     SemanticColorRole::Accent
                 } else {
                     SemanticColorRole::Border
-                });
+                }));
             })
             .on_cx(move |_, _: &Activate, cx| {
                 cx.dispatch_program_all(DesktopMessage::from(MemoryMsg::KeepOfMerge(at)));

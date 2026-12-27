@@ -1,4 +1,5 @@
 use super::*;
+use nana_ui::runtime::view::ChipElExt;
 
 pub(super) fn build_workspace_content_search_pane(
     store: Store<WorkbenchStore>,

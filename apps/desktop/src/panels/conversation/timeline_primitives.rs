@@ -235,10 +235,8 @@ where
         .bind(move |text| {
             let weight = weight_src();
             let role = timeline_tone_title_role(title_tone_fn());
-            if text.style.type_weight != Some(weight) {
-                text.style = text.style.clone().type_weight(weight);
-            }
-            text.style.foreground = Some(role);
+            text.style.set_type_weight(Some(weight));
+            text.style.set_foreground(Some(role));
         });
 
     let mut detail_text = Text::new(detail_src())
@@ -276,7 +274,7 @@ where
     let mut item = ListItem::new("")
         .role(ListItemRole::Button)
         .size(ControlSize::Small);
-    item.style.control_padding_x = None;
+    item.style.set_control_padding_x(None);
     {
         let layout = item.style.layout_mut();
         layout.width = Some(LengthSpec::Fill);

@@ -6,8 +6,8 @@ use lilia_harness::{FoundMessage, FoundMessages};
 use lilia_product::same_label;
 use nana_ui::ButtonKind;
 use nana_ui::runtime::view::{
-    AnyView, Computed, IntoView, Store, StorePath, computed, dynamic, each, signal, use_context,
-    watch_effect, when, widget,
+    AnyView, ChipElExt, Computed, IntoView, Store, StorePath, computed, dynamic, each, signal,
+    use_context, watch_effect, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, Chip, ControlSize, LengthSpec, ListItem, ListItemRole,

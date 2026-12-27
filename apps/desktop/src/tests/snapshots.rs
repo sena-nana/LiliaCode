@@ -1,6 +1,5 @@
 use lilia_harness::LiliaMode;
 use nana_ui::NanaTextShaper;
-use nana_ui::runtime::host::RuntimeDocument;
 use nana_ui::runtime::{DocumentId, LayoutViewport};
 use nana_ui::theme::{ThemeAppearance, builtin_theme_arc};
 use nana_ui_devtools::offscreen::{OffscreenSnapshots, Size, gpu_probe};
@@ -28,7 +27,7 @@ fn offscreen_snapshots_render_workbench_in_light_and_dark_themes() {
         .enumerate()
     {
         let doc_id = DocumentId::new(1010 + index as u64).expect("valid document id");
-        let mut document = RuntimeDocument::new(doc_id);
+        let mut document = super::open_document(doc_id);
         document
             .context_mut()
             .set_theme_tokens(builtin_theme_arc(appearance))
@@ -92,7 +91,7 @@ fn offscreen_snapshots_render_diff_and_settings_tabs_in_light_and_dark_themes() 
             .enumerate()
         {
             let doc_id = DocumentId::new(1030 + (tab_idx * 10 + theme_idx) as u64).expect("doc id");
-            let mut document = RuntimeDocument::new(doc_id);
+            let mut document = super::open_document(doc_id);
             document
                 .context_mut()
                 .set_theme_tokens(builtin_theme_arc(appearance))
@@ -203,7 +202,7 @@ fn offscreen_snapshots_render_plugins_tab_in_light_and_dark_themes() {
         .enumerate()
     {
         let doc_id = DocumentId::new(1050 + theme_idx as u64).expect("doc id");
-        let mut document = RuntimeDocument::new(doc_id);
+        let mut document = super::open_document(doc_id);
         document
             .context_mut()
             .set_theme_tokens(builtin_theme_arc(appearance))
@@ -320,7 +319,7 @@ fn offscreen_snapshots_render_browser_and_remote_settings_in_light_and_dark_them
             .enumerate()
         {
             let doc_id = DocumentId::new(1070 + (tab_idx * 10 + theme_idx) as u64).expect("doc id");
-            let mut document = RuntimeDocument::new(doc_id);
+            let mut document = super::open_document(doc_id);
             document
                 .context_mut()
                 .set_theme_tokens(builtin_theme_arc(appearance))
@@ -428,7 +427,7 @@ fn product_shell_paints_offscreen() {
 
     let mut snapshots = OffscreenSnapshots::new().expect("create offscreen snapshots");
     let doc_id = DocumentId::new(1090).expect("valid document id");
-    let mut document = RuntimeDocument::new(doc_id);
+    let mut document = super::open_document(doc_id);
     document
         .context_mut()
         .set_theme_tokens(builtin_theme_arc(appearance))
@@ -542,7 +541,7 @@ fn offscreen_snapshots_render_signature_timeline_in_light_and_dark_themes() {
         themed_store.shell.theme_name = String::from(theme_name);
 
         let doc_id = DocumentId::new(1130 + index as u64).expect("valid document id");
-        let mut document = RuntimeDocument::new(doc_id);
+        let mut document = super::open_document(doc_id);
         document
             .context_mut()
             .set_theme_tokens(builtin_theme_arc(appearance))
@@ -754,7 +753,7 @@ fn offscreen_snapshots_render_activity_overview_and_detail_modes() {
         }
 
         let doc_id = DocumentId::new(1150 + idx as u64).expect("doc id");
-        let mut document = RuntimeDocument::new(doc_id);
+        let mut document = super::open_document(doc_id);
         document
             .context_mut()
             .set_theme_tokens(builtin_theme_arc(appearance))
@@ -1395,7 +1394,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
     let mut showcase_frames: Vec<Vec<u8>> = Vec::with_capacity(showcase_cases.len());
     for (idx, (filename, appearance, store)) in showcase_cases.iter().enumerate() {
         let doc_id = DocumentId::new(1170 + idx as u64).expect("doc id");
-        let mut document = RuntimeDocument::new(doc_id);
+        let mut document = super::open_document(doc_id);
         document
             .context_mut()
             .set_theme_tokens(builtin_theme_arc(*appearance))
@@ -1477,7 +1476,7 @@ fn offscreen_snapshots_render_whole_app_redesign_showcase() {
         store.shell.inspector_width_px = crate::view::default_detail_width_for_viewport(960.0);
 
         let doc_id = DocumentId::new(1190 + idx as u64).expect("doc id");
-        let mut document = RuntimeDocument::new(doc_id);
+        let mut document = super::open_document(doc_id);
         document
             .context_mut()
             .set_theme_tokens(builtin_theme_arc(appearance))
@@ -1724,7 +1723,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
         .enumerate()
         {
             let doc_id = DocumentId::new(1320 + (case_idx * 4 + theme_idx) as u64).expect("doc id");
-            let mut document = RuntimeDocument::new(doc_id);
+            let mut document = super::open_document(doc_id);
             document
                 .context_mut()
                 .set_theme_tokens(builtin_theme_arc(appearance))
@@ -2060,7 +2059,7 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         .enumerate()
         {
             let doc_id = DocumentId::new(1420 + (case_idx * 4 + theme_idx) as u64).expect("doc id");
-            let mut document = RuntimeDocument::new(doc_id);
+            let mut document = super::open_document(doc_id);
             document
                 .context_mut()
                 .set_theme_tokens(builtin_theme_arc(appearance))
@@ -2455,27 +2454,34 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         host.present(WindowId::PRIMARY);
     }
 
-    fn wait_for_project_and_files(
+    /// For what a background thread brings, however long it takes.
+    fn wait_until(
         host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+        what: &str,
+        ready: impl Fn(nana_ui::runtime::view::Store<WorkbenchStore>) -> bool,
     ) {
-        for _ in 0..200 {
-            let ready = host
-                .program()
-                .state
-                .inner
-                .window_session(WindowId::PRIMARY)
-                .is_some_and(|s| {
-                    let pid = s.store.shell().active_project_id().get_untracked();
-                    !pid.trim().is_empty()
-                        && !lilia_harness::is_default_workspace_project_id(&pid)
-                        && !s.store.tools().files().workspace_files().is_empty()
-                });
-            if ready {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let app = &host.program().state.inner;
+            let session = app.window_session(WindowId::PRIMARY);
+            if ready(session.expect("primary session").store) {
                 return;
             }
+            assert!(std::time::Instant::now() < deadline, "waited for {what}");
             std::thread::sleep(Duration::from_millis(10));
             settle_host(host, 4);
         }
+    }
+
+    fn wait_for_project_and_files(
+        host: &mut HeadlessHost<nana_ui::RuntimeApplication<IsolatedDesktopApp>>,
+    ) {
+        wait_until(host, "the files of the project", |store| {
+            let project = store.shell().active_project_id().get_untracked();
+            !project.trim().is_empty()
+                && !lilia_harness::is_default_workspace_project_id(&project)
+                && !store.tools().files().workspace_files().is_empty()
+        });
     }
 
     fn clear_color(
@@ -3225,24 +3231,11 @@ fn offscreen_interactive_operations_render_and_verify_ui() {
         },
     )
     .expect("click README.md in workspace tree");
+    wait_until(&mut host, "README.md to open", |store| {
+        let files = store.tools().files();
+        files.selected_file_path().get_untracked() == "README.md"
+    });
     settle_host(&mut host, 12);
-    {
-        let session = host
-            .program()
-            .state
-            .inner
-            .window_session(WindowId::PRIMARY)
-            .expect("session");
-        assert_eq!(
-            session
-                .store
-                .tools()
-                .files()
-                .selected_file_path()
-                .get_untracked(),
-            "README.md"
-        );
-    }
     let (_, _pixels_10, _) = capture_step(&mut host, &out_dir, "10-inspector-files-editor.png");
     host.validate_accessibility(WindowId::PRIMARY)
         .expect("accessibility tree on Files inspector must satisfy NanaUI contract");
@@ -3982,7 +3975,7 @@ fn offscreen_snapshots_stage1_components_in_light_and_dark_themes() {
         .enumerate()
         {
             let doc_id = DocumentId::new(1520 + (case_idx * 4 + theme_idx) as u64).expect("doc id");
-            let mut document = RuntimeDocument::new(doc_id);
+            let mut document = super::open_document(doc_id);
             document
                 .context_mut()
                 .set_theme_tokens(builtin_theme_arc(appearance))
@@ -4117,7 +4110,7 @@ fn stage2_offscreen_snapshots_light_and_dark_all_pass() {
         .enumerate()
         {
             let doc_id = DocumentId::new(1560 + (case_idx * 4 + theme_idx) as u64).expect("doc id");
-            let mut document = RuntimeDocument::new(doc_id);
+            let mut document = super::open_document(doc_id);
             document
                 .context_mut()
                 .set_theme_tokens(builtin_theme_arc(appearance))
@@ -4283,7 +4276,7 @@ fn stage3_offscreen_snapshots_light_and_dark_all_pass() {
         .enumerate()
         {
             let doc_id = DocumentId::new(1660 + (case_idx * 4 + theme_idx) as u64).expect("doc id");
-            let mut document = RuntimeDocument::new(doc_id);
+            let mut document = super::open_document(doc_id);
             document
                 .context_mut()
                 .set_theme_tokens(builtin_theme_arc(appearance))
@@ -4935,7 +4928,7 @@ fn offscreen_snapshots_render_empty_usage_overview_in_light_and_dark_themes() {
             .enumerate()
         {
             let doc_id = DocumentId::new(1090 + (frames.len() + theme_idx) as u64).expect("doc id");
-            let mut document = RuntimeDocument::new(doc_id);
+            let mut document = super::open_document(doc_id);
             let theme_def = crate::theme::build_lilia_theme_definition(
                 appearance,
                 nana_ui::settings::AppearanceSettings::default(),
@@ -5094,7 +5087,7 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
     .enumerate()
     {
         let doc_id = DocumentId::new(1700 + theme_idx as u64).expect("doc id");
-        let mut document = RuntimeDocument::new(doc_id);
+        let mut document = super::open_document(doc_id);
         let theme_def = crate::theme::build_lilia_theme_definition(
             appearance,
             nana_ui::settings::AppearanceSettings::default(),
@@ -5156,7 +5149,7 @@ fn offscreen_snapshots_render_footer_menus_and_context_ring() {
             .enumerate()
             {
                 let sub_doc_id = DocumentId::new(1720 + extra_idx as u64).expect("doc id");
-                let mut sub_doc = RuntimeDocument::new(sub_doc_id);
+                let mut sub_doc = super::open_document(sub_doc_id);
                 let sub_theme = crate::theme::build_lilia_theme_definition(
                     ThemeAppearance::Dark,
                     nana_ui::settings::AppearanceSettings::default(),

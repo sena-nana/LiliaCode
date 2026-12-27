@@ -235,10 +235,10 @@ pub(super) fn related_task_at(
     let mut item = ListItem::new(format!("{}，{state}", task.title)).role(ListItemRole::Button);
     item.read_only = task.status.is_none();
     item.gap = 9.0;
-    item.style.control_padding_x = None;
+    item.style.set_control_padding_x(None);
     item.style = item.style.clone().radius(RadiusTier::Md);
     if done || task.status.is_none() {
-        item.style.foreground = Some(SemanticColorRole::Muted);
+        item.style.set_foreground(Some(SemanticColorRole::Muted));
     }
     let layout = item.style.layout_mut();
     layout.width = Some(LengthSpec::Fill);
@@ -247,7 +247,10 @@ pub(super) fn related_task_at(
     layout.flex_shrink = Some(1.0);
     layout.padding_left = Some(LengthSpec::Px(0.0));
     layout.padding_right = Some(LengthSpec::Px(0.0));
-    let color = item.style.foreground.unwrap_or(SemanticColorRole::Text);
+    let color = item
+        .style
+        .foreground_role()
+        .unwrap_or(SemanticColorRole::Text);
     // The state stays readable beside a long title.
     let content = widget(row(9.0)).children((
         truncating_text(task.title).foreground(Some(color)),

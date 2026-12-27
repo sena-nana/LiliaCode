@@ -1,4 +1,5 @@
 use super::*;
+use nana_ui::runtime::view::SidebarRowSlotsElExt;
 
 use crate::panels::attention_mark;
 use crate::store::{ConversationAttention, conversation_attention};

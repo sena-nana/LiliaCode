@@ -1,4 +1,5 @@
 use super::*;
+use nana_ui::runtime::view::SidebarRowSlotsElExt;
 
 use crate::messages::ProjectPageMsg;
 use crate::panels::{attention_mark, truncating_text};

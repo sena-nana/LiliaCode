@@ -1059,7 +1059,7 @@ impl LiliaDesktopApp {
     }
 
     fn toast_action_button_id(cx: &AppContext, toast: Entity<Toast>) -> Option<StableNodeId> {
-        let close_id = cx.toast_close_button(toast);
+        let close_id = Toast::close_button(cx, toast);
         let node = cx.world().node(toast.stable_id())?;
         node.children.iter().copied().find(|&child| {
             Some(child) != close_id
@@ -1070,7 +1070,7 @@ impl LiliaDesktopApp {
     }
 
     fn unregister_toast_targets(session: &WindowSession, cx: &AppContext, entity: Entity<Toast>) {
-        if let Some(close_id) = cx.toast_close_button(entity) {
+        if let Some(close_id) = Toast::close_button(cx, entity) {
             session
                 .targets
                 .unregister(crate::target_ids::TOAST_DISMISS, close_id);
@@ -1086,7 +1086,7 @@ impl LiliaDesktopApp {
         if let Some(next_close) = session
             .active_toasts
             .last()
-            .and_then(|item| cx.toast_close_button(*item))
+            .and_then(|item| Toast::close_button(cx, *item))
         {
             session
                 .targets
@@ -1138,7 +1138,7 @@ impl LiliaDesktopApp {
                 let secs = if pending.action.is_some() { 6 } else { 4 };
                 toast = toast.timeout(Duration::from_secs(secs));
             }
-            let entity = cx.push_toast(session.toast_stack, toast)?;
+            let entity = ToastStack::push(cx, session.toast_stack, toast)?;
             let toast_id = entity.stable_id();
             cx.on(entity, move |_, _: &ToastDismissed, view_cx| {
                 view_cx.dispatch_program_all(crate::messages::DesktopMessage::from(
@@ -1181,7 +1181,7 @@ impl LiliaDesktopApp {
             for entity in std::mem::take(&mut session.active_toasts) {
                 Self::unregister_toast_targets(session, cx, entity);
             }
-            cx.clear_toasts(session.toast_stack)?;
+            ToastStack::clear(cx, session.toast_stack)?;
             if session.store.shell().toast_visible().get_untracked() {
                 session.store.shell().toast_visible().set(false);
             }
@@ -1204,7 +1204,7 @@ impl LiliaDesktopApp {
             {
                 let entity = session.active_toasts.remove(pos);
                 Self::unregister_toast_targets(session, cx, entity);
-                let _ = cx.remove_toast(session.toast_stack, entity)?;
+                let _ = ToastStack::remove(cx, session.toast_stack, entity)?;
                 Self::refresh_toast_targets(session, cx);
             }
             let has_toasts = !session.active_toasts.is_empty();

@@ -5,9 +5,9 @@ use lilia_product::visible_line;
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, El, IntoView, Store, StoreList, StorePath, callout, chip, divider, dynamic,
-    group_row_on_line, segmented_option, select, settings_group, settings_row, status_badge,
-    switch, tag, text, text_input, when, widget,
+    AnyView, ChipElExt, El, IntoView, NumberInputElExt, SettingsRowElExt, Store, StoreList,
+    StorePath, callout, chip, divider, dynamic, group_row_on_line, segmented_option, select,
+    settings_group, settings_row, status_badge, switch, tag, text, text_input, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, Checkbox, ControlSize, LengthSpec, ListItem, ListItemRole,

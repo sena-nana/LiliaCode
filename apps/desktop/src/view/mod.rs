@@ -10,7 +10,9 @@ mod titlebar;
 
 use std::time::Duration;
 
-use nana_ui::runtime::view::{Store, StorePath, entity_ref, provide, store, widget, with_refs};
+use nana_ui::runtime::view::{
+    DesktopShellElExt, Store, StorePath, entity_ref, provide, store, widget, with_refs,
+};
 use nana_ui::runtime::{
     AnchoredActionMenu, AppContext, Breadcrumb, BreadcrumbItem, BreadcrumbTone, CommandPalette,
     ConfirmDialog, DesktopShell, Dialog, DocumentId, Drawer, Entity, FrameworkError, ImageViewer,
@@ -766,7 +768,7 @@ pub fn mount_workbench_view_with_handles(
             }
         })?;
     }
-    cx.set_breadcrumb_items(breadcrumb, compute_breadcrumb_items(store))?;
+    Breadcrumb::set_items(cx, breadcrumb, compute_breadcrumb_items(store))?;
 
     Ok(MountedWorkbenchHandles {
         mounted,

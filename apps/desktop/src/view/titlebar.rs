@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
+use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
+use nana_ui::runtime::Icons;
 use nana_ui::runtime::view::{
     EntityRef, IntoView, Store, StoreList, StorePath, dynamic, node_ref, on_mount, status_badge,
     when, widget,
@@ -14,7 +16,6 @@ use nana_ui::runtime::{
 use nana_ui::theme::{
     ControlHeight, HAIRLINE, ShapeRole, SpacingRole, SpacingStep, TextWeight, TypeRole, space,
 };
-use nana_ui::{ButtonKind, Icon as BuiltinIcon};
 
 use super::{SIDEBAR_MAX_WIDTH_PX, SIDEBAR_MIN_WIDTH_PX};
 use crate::actions::{
@@ -63,7 +64,7 @@ pub(super) fn build_title_leading(
     let shell_store = store.shell();
 
     let sidebar_toggle = widget(
-        IconButton::new(BuiltinIcon::Sidebar, "")
+        IconButton::new(Icons::Sidebar, "")
             .kind(ButtonKind::Ghost)
             .size(ControlSize::Small),
     )
@@ -93,7 +94,7 @@ pub(super) fn build_title_leading(
         move || {
             target_ids::bind_target(
                 widget(
-                    IconButton::new(BuiltinIcon::MessageSquarePlus, "新建会话")
+                    IconButton::new(Icons::MessageSquarePlus, "新建会话")
                         .kind(ButtonKind::Ghost)
                         .size(ControlSize::Small)
                         .with_tooltip(label_with_shortcut("新建会话", ACTION_NEW_CONVERSATION)),
@@ -365,8 +366,9 @@ pub(super) fn build_title_trailing(store: Store<WorkbenchStore>) -> impl IntoVie
                             .role(ListItemRole::Button)
                             .size(ControlSize::Small);
                         pill.selected = open;
-                        pill.style.control_height = Some(ControlHeight::Exact(ControlSize::Small));
-                        pill.style.shape = Some(ShapeRole::Button);
+                        pill.style
+                            .set_control_height(Some(ControlHeight::Exact(ControlSize::Small)));
+                        pill.style.set_shape(Some(ShapeRole::Button));
                         pill.style.interaction.selected.background =
                             Some(SemanticColorRole::AccentSoft);
                         pill.style.interaction.selected_hovered.background =

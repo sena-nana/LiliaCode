@@ -518,7 +518,7 @@ pub(super) fn conversation_card(
     item.auto_height = true;
     item.trailing_align = Some(TrailingAlign::Center);
     item.gap = 10.0;
-    item.style.control_padding_x = None;
+    item.style.set_control_padding_x(None);
     let layout = item.style.layout_mut();
     layout.width = Some(LengthSpec::Fill);
     layout.min_width = Some(LengthSpec::Px(0.0));
@@ -945,8 +945,8 @@ fn build_criteria(shown: &Shown) -> impl IntoView + use<> {
             move || {
                 let mut row = ListItem::new("添加条件").role(ListItemRole::Button);
                 row.gap = 9.0;
-                row.style.control_padding_x = None;
-                row.style.foreground = Some(SemanticColorRole::Muted);
+                row.style.set_control_padding_x(None);
+                row.style.set_foreground(Some(SemanticColorRole::Muted));
                 let layout = row.style.layout_mut();
                 layout.width = Some(LengthSpec::Fill);
                 layout.min_height = Some(LengthSpec::Px(CRITERION_HEIGHT_PX));

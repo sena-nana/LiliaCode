@@ -177,7 +177,7 @@ fn quiet_line(text: &'static str) -> impl IntoView {
 fn link(height: f32) -> ListItem {
     let mut item = ListItem::new("");
     item.auto_height = false;
-    item.style.control_padding_x = None;
+    item.style.set_control_padding_x(None);
     item.style = item.style.clone().radius(RadiusTier::Md);
     let layout = item.style.layout_mut();
     layout.width = Some(LengthSpec::Fill);

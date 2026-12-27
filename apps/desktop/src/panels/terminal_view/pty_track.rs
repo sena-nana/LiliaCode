@@ -403,17 +403,12 @@ pub(super) fn build_interactive_pty_track(
                             }
                         });
                     }
-                    let mut find_bar = FindReplaceBar::new()
+                    let find_bar = FindReplaceBar::new()
                         .read_only(true)
                         .expanded(false)
                         .query(tools.terminal().pty_search_query().get_untracked())
                         .query_placeholder("在终端缓冲区中搜索...")
                         .label("终端搜索");
-                    {
-                        let layout = find_bar.style.layout_mut();
-                        layout.display = Some(DisplaySpec::Flex);
-                        layout.align_items = AlignSpec::Start;
-                    }
                     widget(find_bar)
                     .node_ref(bar_ref)
                     .bind(move |bar| {

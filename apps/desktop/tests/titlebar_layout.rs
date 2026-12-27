@@ -464,9 +464,7 @@ fn titlebar_offscreen_snapshots_render_expanded_collapsed_and_settings() {
             mount_workbench_view_with_handles(document.context_mut(), doc_id, store_state)
                 .expect("mount workbench");
         let items = compute_breadcrumb_items(handles.store);
-        document
-            .context_mut()
-            .set_breadcrumb_items(handles.breadcrumb, items)
+        Breadcrumb::set_items(document.context_mut(), handles.breadcrumb, items)
             .expect("sync breadcrumb");
 
         document.context_mut().flush_reactive().expect("flush");

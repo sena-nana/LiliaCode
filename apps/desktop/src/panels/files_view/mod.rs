@@ -9,20 +9,20 @@ use std::sync::Arc;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
-    IntoView, Signal, Store, StoreList, StorePath, callout, divider, dynamic, empty_state,
-    host_surface, node_ref, on_mount, search_input, segmented_option, signal, status_badge,
-    text_input, tree_view, use_context, when, widget,
+    IntoView, Signal, SplitPaneElExt, Store, StoreList, StorePath, callout, divider, dynamic,
+    empty_state, host_surface, node_ref, on_mount, search_input, segmented_option, signal,
+    status_badge, text_input, tree_view, use_context, when, widget,
 };
 use nana_ui::runtime::{
     AccessibilityRole, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Chip, CodeEditing,
-    ContentFit, ControlSize, DisplaySpec, Entity, FileTab, FileTabEvent, FindReplaceBar,
-    FindReplaceEvent, HighlightRequest, IconButton, JustifySpec, LengthSpec, ListItem,
-    ListItemRole, OverflowSpec, PathText, PopoverAlignment, PopoverPlacement, ScrollAxes,
-    ScrollView, SegmentedOptionChosen, SelectionGesture, SelectionState, SemanticColorRole,
-    SplitPane, SplitPaneModel, Stack, StatusTone, Text, TextArea, TextChanged, TextCompletion,
-    TextCompletionEdit, TextDiagnosticSeverity, TextDiagnosticSpan, TextMatchSpan,
-    TextSearchOptions, TextSelection, TextSubmitted, TextureSlotName, TreeNode,
-    TreeSelectionRequested, TreeViewEvent, find_matches, replace_all_matches,
+    ContentFit, ControlSize, Entity, FileTab, FileTabEvent, FindReplaceBar, FindReplaceEvent,
+    HighlightRequest, IconButton, JustifySpec, LengthSpec, ListItem, ListItemRole, OverflowSpec,
+    PathText, PopoverAlignment, PopoverPlacement, ScrollAxes, ScrollView, SegmentedOptionChosen,
+    SelectionGesture, SelectionState, SemanticColorRole, SplitPane, SplitPaneModel, Stack,
+    StatusTone, Text, TextArea, TextChanged, TextCompletion, TextCompletionEdit,
+    TextDiagnosticSeverity, TextDiagnosticSpan, TextMatchSpan, TextSearchOptions, TextSelection,
+    TextSubmitted, TextureSlotName, TreeNode, TreeSelectionRequested, TreeViewEvent, find_matches,
+    replace_all_matches,
 };
 use nana_ui::theme::{
     HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,

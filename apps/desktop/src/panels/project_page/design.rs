@@ -244,7 +244,7 @@ fn build_row(store: Store<WorkbenchStore>, shown: AssetRow) -> impl IntoView {
     spoken.extend(unsaved.then(|| String::from("未保存")));
     let mut item = ListItem::new(spoken.join("，"));
     item.auto_height = false;
-    item.style.control_padding_x = None;
+    item.style.set_control_padding_x(None);
     item.style = item.style.clone().radius(RadiusTier::Md);
     let layout = item.style.layout_mut();
     layout.width = Some(LengthSpec::Fill);

@@ -57,10 +57,7 @@ pub(crate) fn build_workplace_menu(store: Store<WorkbenchStore>) -> impl IntoVie
                     format!("{name} · {branch}")
                 }
             };
-            let mut trigger_style = NodeStyle {
-                foreground: Some(SemanticColorRole::Muted),
-                ..NodeStyle::default()
-            };
+            let mut trigger_style = NodeStyle::default().foreground(SemanticColorRole::Muted);
             {
                 let layout = trigger_style.layout_mut();
                 layout.min_width = Some(LengthSpec::Px(0.0));

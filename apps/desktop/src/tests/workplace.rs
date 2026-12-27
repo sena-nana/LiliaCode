@@ -810,7 +810,7 @@ fn a_worktree_does_not_go_with_unsaved_files_of_another_window_unless_told() {
         git(&worktree, &["commit", "-qam", "work"]);
 
         let id = DocumentId::new(9_101).unwrap();
-        let mut document = RuntimeDocument::new(id);
+        let mut document = super::open_document(id);
         desk.app
             .mount_window(other, document.context_mut(), id)
             .unwrap();
@@ -925,7 +925,7 @@ impl Beside {
 
     pub(super) fn open(desk: &mut Desk, show: ShellMsg) -> Self {
         let id = DocumentId::new(9_101).unwrap();
-        let mut document = RuntimeDocument::new(id);
+        let mut document = super::open_document(id);
         desk.app
             .mount_window(Self::WINDOW, document.context_mut(), id)
             .unwrap();

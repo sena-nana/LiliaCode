@@ -6,9 +6,9 @@ use lilia_contracts::{PluginUi, UiPart, UiProblem, UiProblemReason, UiRefusal};
 use lilia_harness::{InterfaceChoice, PluginConsent, PluginContents};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    AnyView, IntoView, Signal, Store, StoreList, StorePath, callout, dynamic, group_row_on_line,
-    inline_expansion, segmented_option, settings_group, settings_row, signal, status_badge, switch,
-    text_input, when, widget,
+    AnyView, IntoView, SettingsRowElExt, Signal, Store, StoreList, StorePath, callout, dynamic,
+    group_row_on_line, inline_expansion, segmented_option, settings_group, settings_row, signal,
+    status_badge, switch, text_input, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, JustifySpec, LengthSpec, SegmentedOptionChosen, SemanticColorRole, Stack,

@@ -264,7 +264,7 @@ fn option(
         .role(ListItemRole::Button)
         .auto_height(true);
     {
-        item.style.radius = Some(RadiusTier::Sm);
+        item.style.set_radius(Some(RadiusTier::Sm));
         let layout = item.style.layout_mut();
         layout.width = Some(LengthSpec::Fill);
         layout.min_width = Some(LengthSpec::Px(0.0));
@@ -275,11 +275,11 @@ fn option(
             .content(content)
             .bind(move |row| {
                 row.selected = chosen();
-                row.style.border = Some(if chosen() {
+                row.style.set_border(Some(if chosen() {
                     SemanticColorRole::Accent
                 } else {
                     SemanticColorRole::BorderSoft
-                });
+                }));
             })
             .on_cx(move |_, _: &Activate, cx| {
                 cx.dispatch_program_all(DesktopMessage::from(WorkplaceMsg::SetMergeTarget(target)));

@@ -412,11 +412,11 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         })
         .bind(move |card| {
             let active = composer_focused.get() || conv.composer().file_drag_hovering().get();
-            card.style.border = Some(if active {
+            card.style.set_border(Some(if active {
                 SemanticColorRole::BorderStrong
             } else {
                 SemanticColorRole::BorderSoft
-            });
+            }));
         })
         .children((
             drop_banner,
@@ -619,10 +619,7 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
         move || conv.composer().custom_profiles().get(),
         move |profiles| {
             let profiles = profiles.clone();
-            let mut trigger_style = NodeStyle {
-                foreground: Some(SemanticColorRole::Muted),
-                ..Default::default()
-            };
+            let mut trigger_style = NodeStyle::default().foreground(SemanticColorRole::Muted);
             {
                 let layout = trigger_style.layout_mut();
                 layout.min_width = Some(LengthSpec::Px(0.0));
@@ -645,7 +642,7 @@ fn build_mode_picker_menu(store: Store<WorkbenchStore>) -> impl IntoView {
                         SemanticColorRole::Muted
                     };
                     if let Some(style) = menu.popover.trigger_style.as_mut() {
-                        style.foreground = Some(role);
+                        style.set_foreground(Some(role));
                     }
                 })
                 .leading_icon(move || {
@@ -914,11 +911,11 @@ fn build_reasoning_effort_slider_section(store: Store<WorkbenchStore>) -> impl I
                 })
                 .bind(move |btn| {
                     let active = conv.composer().conversation_reasoning_effort().get() == key;
-                    btn.style.foreground = Some(if active {
+                    btn.style.set_foreground(Some(if active {
                         SemanticColorRole::Text
                     } else {
                         SemanticColorRole::Muted
-                    });
+                    }));
                     btn.style.layout_mut().theme.font_weight = Some(
                         nana_ui::theme::ThemeToken::Weight(if active {
                             TextWeight::Semibold
@@ -975,11 +972,12 @@ fn build_cost_limit_section(store: Store<WorkbenchStore>) -> impl IntoView {
                     btn
                 })
                 .bind(move |btn| {
-                    btn.style.foreground = Some(if session.cost_limit_cents().get() == cents {
-                        SemanticColorRole::Text
-                    } else {
-                        SemanticColorRole::Muted
-                    });
+                    btn.style
+                        .set_foreground(Some(if session.cost_limit_cents().get() == cents {
+                            SemanticColorRole::Text
+                        } else {
+                            SemanticColorRole::Muted
+                        }));
                 })
                 .on_cx(move |_, _: &Activate, cx| {
                     cx.dispatch_program_all(DesktopMessage::from(
@@ -1059,10 +1057,7 @@ fn build_model_picker_control(store: Store<WorkbenchStore>) -> impl IntoView {
                 )
                 .into_any()
             } else {
-                let mut trigger_style = NodeStyle {
-                    foreground: Some(SemanticColorRole::Muted),
-                    ..Default::default()
-                };
+                let mut trigger_style = NodeStyle::default().foreground(SemanticColorRole::Muted);
                 {
                     let layout = trigger_style.layout_mut();
                     layout.min_width = Some(LengthSpec::Px(0.0));

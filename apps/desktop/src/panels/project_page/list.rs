@@ -669,7 +669,7 @@ fn build_row(store: Store<WorkbenchStore>, row: TaskRow) -> impl IntoView {
     ));
     let mut item = ListItem::new(row.title.clone());
     item.auto_height = false;
-    item.style.control_padding_x = None;
+    item.style.set_control_padding_x(None);
     item.style = item.style.clone().radius(RadiusTier::Md);
     let layout = item.style.layout_mut();
     layout.width = Some(LengthSpec::Fill);

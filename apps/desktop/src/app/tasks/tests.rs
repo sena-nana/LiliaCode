@@ -76,7 +76,7 @@ impl Host {
 
     fn open_window(&mut self, window: WindowId) {
         let id = DocumentId::new(7_000 + window.0).expect("document id");
-        let mut document = RuntimeDocument::new(id);
+        let mut document = crate::tests::open_document(id);
         self.app
             .mount_window(window, document.context_mut(), id)
             .expect("mount");
