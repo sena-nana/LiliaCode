@@ -17,6 +17,7 @@ pub const READ_ONLY: &str = "read_only";
 const MOST_STEPS: usize = 30;
 const MOST_ROUNDS: u32 = 5;
 const MOST_RETRIES: u32 = 5;
+const LONGEST_RETRY_SECS: u32 = 60 * 60 * 24;
 const MOST_MINUTES: u32 = 60 * 24 * 30;
 
 /// Why a workflow cannot be used, in words for the user.
@@ -48,11 +49,11 @@ pub fn check_definition(definition: &WorkflowDefinition, has_task: bool) -> Resu
                     return refused("有对应任务的自动化按角色选择代理");
                 }
                 if let Some(retry) = agent.retry {
-                    if agent.permission_mode.as_deref() != Some(READ_ONLY) {
-                        return refused("只有只读的步骤可以自动重试");
-                    }
                     if !(1..=MOST_RETRIES).contains(&retry.times) {
                         return refused(&format!("自动重试的次数应为 1 到 {MOST_RETRIES}"));
+                    }
+                    if !(1..=LONGEST_RETRY_SECS).contains(&retry.after_secs) {
+                        return refused("自动重试的间隔应在一天以内");
                     }
                 }
             }

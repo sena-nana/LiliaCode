@@ -50,7 +50,30 @@ fn result(outcome: StepOutcome, summary: &str) -> StepResult {
         summary: summary.into(),
         error: None,
         cost: None,
+        retry_at_most: None,
     }
+}
+
+/// The model did not answer, and the agent had done nothing.
+fn passing_failure() -> StepResult {
+    StepResult {
+        error: Some("no answer".into()),
+        retry_at_most: Some("agent".into()),
+        ..result(StepOutcome::Failed, "")
+    }
+}
+
+/// Tries `one` again up to `times` times, 30 s after each failure.
+fn retried(times: u32) -> Vec<WorkflowStep> {
+    let mut one = agent("one");
+    let WorkflowAction::Agent(action) = &mut one.action else {
+        unreachable!()
+    };
+    action.retry = Some(StepRetry {
+        times,
+        after_secs: 30,
+    });
+    vec![one, agent("two")]
 }
 
 fn last(run: &ProductWorkflowRun) -> &WorkflowStepRun {
@@ -609,43 +632,153 @@ fn the_cost_of_all_attempts_counts_against_the_limit_of_the_run() {
     assert_eq!(at(&run), ("two", 3, Status::Waiting, wait));
 }
 
-#[test]
-fn only_a_read_only_step_is_tried_again_by_itself_and_not_forever() {
-    let bench = Bench::new();
-    let mut retried = agent("one");
-    let WorkflowAction::Agent(action) = &mut retried.action else {
-        unreachable!()
-    };
-    action.retry = Some(StepRetry {
-        times: 2,
-        after_secs: 30,
-    });
-    let definition = WorkflowDefinition {
-        steps: vec![retried.clone()],
-    };
-    assert!(workflow::check_definition(&definition, false).is_err());
-    let WorkflowAction::Agent(action) = &mut retried.action else {
-        unreachable!()
-    };
-    action.permission_mode = Some(workflow::READ_ONLY.into());
-    let mut bench = bench;
-    let mut run = bench.run(vec![retried], None);
+const RETRY: Option<StepWait> = Some(StepWait::Retry);
 
+#[test]
+fn a_failed_step_is_tried_again_by_itself_after_a_while_but_not_forever() {
+    let mut bench = Bench::new();
+    let mut run = bench.run(retried(2), None);
     for attempt in 1..=2 {
-        run = bench.end_with(&run, result(StepOutcome::Failed, ""));
-        let wait = Some(StepWait::Retry);
-        assert_eq!(at(&run), ("one", attempt + 1, Status::Waiting, wait));
+        run = bench.end_with(&run, passing_failure());
+        assert_eq!(at(&run), ("one", attempt + 1, Status::Waiting, RETRY));
+        assert_eq!(last(&run).at_most_mode.as_deref(), Some("agent"));
         assert_eq!(bench.wake(&run), None);
         bench.now += 30_000;
         run = bench.wake(&run).unwrap();
         assert_eq!(at(&run), ("one", attempt + 1, Status::Queued, None));
+        // Who comes second does not try it once more.
+        assert_eq!(bench.wake(&run), None);
+        assert!(bench.decide(&run, RunDecision::Retry).is_err());
     }
-    run = bench.end_with(&run, result(StepOutcome::Failed, ""));
+    run = bench.end_with(&run, passing_failure());
     assert_eq!((run.status, run.steps.len()), (Status::Failed, 3));
 
-    let again = bench.decide(&run, RunDecision::Retry).unwrap();
-    let interrupted = bench.end_with(&again, result(StepOutcome::Interrupted, ""));
+    // What the user has done again can fail as often as before.
+    run = bench.decide(&run, RunDecision::Retry).unwrap();
+    run = bench.end_with(&run, passing_failure());
+    assert_eq!(at(&run), ("one", 5, Status::Waiting, RETRY));
+    bench.now += 30_000;
+    run = bench.wake(&run).unwrap();
+    run = bench.answer(&run, "done");
+    assert_eq!(at(&run), ("two", 1, Status::Queued, None));
+}
+
+#[test]
+fn a_failure_is_left_to_the_user_unless_the_step_wants_and_may_have_another_try() {
+    let bench = Bench::new();
+    let not_wanted = bench.run(vec![agent("one")], None);
+    let did_something = StepResult {
+        retry_at_most: None,
+        ..passing_failure()
+    };
+    let wanted = |result| bench.end_with(&bench.run(retried(2), None), result);
+
+    for run in [
+        bench.end_with(&not_wanted, passing_failure()),
+        wanted(did_something),
+    ] {
+        assert_eq!(at(&run), ("one", 1, Status::Failed, None));
+        assert_eq!(run.status, Status::Failed);
+    }
+    let interrupted = wanted(result(StepOutcome::Interrupted, ""));
     assert_eq!(interrupted.status, Status::Interrupted);
+}
+
+#[test]
+fn the_user_can_have_the_planned_attempt_now() {
+    let bench = Bench::new();
+    let waiting = bench.end_with(&bench.run(retried(2), None), passing_failure());
+    let expected = [RunAction::Retry, RunAction::StopRetrying, RunAction::End];
+    assert_eq!(bench.actions(&waiting), expected);
+
+    let run = bench.decide(&waiting, RunDecision::Retry).unwrap();
+    assert_eq!(at(&run), ("one", 2, Status::Queued, None));
+    assert_eq!(run.steps.len(), 2);
+    assert_eq!(bench.stored(&run), run);
+    // It was one of the attempts, and there is one more.
+    let run = bench.end_with(&run, passing_failure());
+    assert_eq!(at(&run), ("one", 3, Status::Waiting, RETRY));
+    let run = bench.decide(&run, RunDecision::Retry).unwrap();
+    let run = bench.end_with(&run, passing_failure());
+    assert_eq!(at(&run), ("one", 3, Status::Failed, None));
+}
+
+#[test]
+fn the_user_can_leave_the_step_failed_instead_of_waiting() {
+    let mut bench = Bench::new();
+    let waiting = bench.end_with(&bench.run(retried(2), None), passing_failure());
+
+    let run = bench.decide(&waiting, RunDecision::StopRetrying).unwrap();
+
+    assert_eq!(at(&run), ("one", 1, Status::Failed, None));
+    assert_eq!(run.status, Status::Failed);
+    assert_eq!(last(&run).error.as_deref(), Some("no answer"));
+    assert_eq!(bench.stored(&run), run);
+    bench.now += 60_000;
+    assert_eq!(bench.wake(&run), None);
+    assert!(bench.decide(&waiting, RunDecision::Retry).is_err());
+    let expected = [RunAction::Retry, RunAction::Skip, RunAction::End];
+    assert_eq!(bench.actions(&run), expected);
+    let again = bench.decide(&run, RunDecision::Retry).unwrap();
+    assert_eq!(at(&again), ("one", 2, Status::Queued, None));
+    assert_eq!(bench.stored(&again), again);
+}
+
+#[test]
+fn a_run_that_was_ended_is_not_tried_again() {
+    let mut bench = Bench::new();
+    let waiting = bench.end_with(&bench.run(retried(2), None), passing_failure());
+    let (ended, at_work) = bench.cancel(&waiting).unwrap();
+    assert_eq!((ended.status, at_work), (Status::Cancelled, false));
+    bench.now += 60_000;
+    assert_eq!(bench.wake(&waiting), None);
+    assert!(bench.decide(&waiting, RunDecision::Retry).is_err());
+}
+
+#[test]
+fn another_try_needs_something_left_of_what_the_run_may_cost() {
+    let costs = |cost| StepResult {
+        cost: Some(cost),
+        ..passing_failure()
+    };
+    let mut bench = Bench::new();
+    let start = || bench.run_with(retried(2), None, |run| run.cost_limit_cents = Some(10));
+    let used_up = bench.end_with(&start(), costs(100_000));
+    assert_eq!(at(&used_up), ("one", 1, Status::Failed, None));
+
+    let (first, second) = (start(), start());
+    let limit = Some(StepWait::CostLimit);
+    for (run, by_user) in [(first, true), (second, false)] {
+        let waiting = bench.end_with(&run, costs(60_000));
+        assert_eq!(at(&waiting), ("one", 2, Status::Waiting, RETRY));
+        let lower = |tx: &ProductTx<'_>, _: &WorkflowClock<'_>| {
+            workflow::set_run_cost_limit(tx, &run.id, Some(5))
+        };
+        let lowered = bench.with_clock(lower).unwrap();
+        bench.now += 30_000;
+        let run = match by_user {
+            true => bench.decide(&lowered, RunDecision::Retry).unwrap(),
+            false => bench.wake(&lowered).unwrap(),
+        };
+        assert_eq!(at(&run), ("one", 2, Status::Waiting, limit));
+        assert!(last(&run).error.is_some());
+        assert_eq!(bench.begin(&run), None);
+    }
+}
+
+#[test]
+fn how_often_and_when_a_step_is_tried_again_has_limits() {
+    let accepts = |times, after_secs| {
+        let mut steps = retried(times);
+        let WorkflowAction::Agent(action) = &mut steps[0].action else {
+            unreachable!()
+        };
+        action.retry = Some(StepRetry { times, after_secs });
+        workflow::check_definition(&WorkflowDefinition { steps }, false).is_ok()
+    };
+    assert!(accepts(1, 1) && accepts(5, 86_400));
+    assert!(!accepts(0, 60) && !accepts(6, 60));
+    assert!(!accepts(1, 0) && !accepts(1, 86_401));
 }
 
 #[test]

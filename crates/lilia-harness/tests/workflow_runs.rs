@@ -14,12 +14,13 @@ use std::time::{Duration, Instant};
 use lilia_contracts::{
     Actor, AgentStep, ConditionOutcome, ConditionStep, ConfirmStep, ConversationId, IdempotencyKey,
     LocalDate, ProductCommandMeta, ProductRole, ProductTask, ProductTaskStatus, ProductWorkflowRun,
-    ProductWorkflowRunStatus as Status, ProjectId, StepCondition, StepWait, TaskEvent,
+    ProductWorkflowRunStatus as Status, ProjectId, StepCondition, StepRetry, StepWait, TaskEvent,
     WorkflowAction, WorkflowRunId, WorkflowStep,
 };
 use lilia_harness::{
-    AgentProblem, ConversationRunState, HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime,
-    LiliaMode, LiliaPermissionMode, LiliaProfileSpec, SaveAutomationInput, SubagentApprovalQueue,
+    AgentProblem, AutomationRunStatus, ConversationRunState, HarnessError, LiliaHarnessOptions,
+    LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, LiliaProfileSpec, SaveAutomationInput,
+    SubagentApprovalQueue,
 };
 use lilia_product::workflow::{self, RunAction, RunDecision, WorkflowClock};
 use lilia_product::{AttentionReason, AttentionSubject, NewTask, ProductCommand, TaskChange};
@@ -1942,6 +1943,7 @@ fn a_step_behind_a_turn_that_begins_to_wait_stays_due() {
                 false => {
                     let run = runtime.run_automation_now("waits").unwrap();
                     assert_eq!((run.status, run.error), (Status::Running, None));
+                    assert_eq!(run.run_status, AutomationRunStatus::Queued);
                 }
             });
             is_started.recv().unwrap();
@@ -2855,4 +2857,292 @@ fn a_finished_task_starts_the_automations_that_wait_for_it_once() {
         .collect();
     assert_eq!(steps, BTreeMap::from([(FLOW, 2)]));
     assert!(by_status.active.is_empty());
+}
+
+const RETRY_AFTER_SECS: u32 = 3_600;
+
+/// Tries a step again twice by itself, an hour after each failure.
+fn retried(mut step: WorkflowStep) -> WorkflowStep {
+    if let WorkflowAction::Agent(agent) = &mut step.action {
+        agent.retry = Some(StepRetry {
+            times: 2,
+            after_secs: RETRY_AFTER_SECS,
+        });
+    }
+    step
+}
+
+fn model_is_down(message: &str) -> Reply {
+    Err(ProtocolError {
+        code: "agent.adapter.http_status".into(),
+        class: ProtocolErrorClass::NonRetryable,
+        message: format!("{message} - retry in 100ms"),
+        retry_after_ms: Some(1),
+    })
+}
+
+/// Does what is due when the next attempt is, and waits until that ended or waits.
+fn run_due_after_the_interval(runtime: &LiliaHarnessRuntime) {
+    let due = only_run(runtime).steps.last().unwrap().due_at.unwrap() as u64;
+    run_due_at(runtime, due);
+}
+
+fn run_due_at(runtime: &LiliaHarnessRuntime, due: u64) {
+    let service = runtime.automation_service();
+    let (report, reports) = std::sync::mpsc::channel();
+    let executor = runtime.turn_executor();
+    service.start_due_automations(due, &executor, move |ended| {
+        let _ = report.send(ended);
+    });
+    assert!(reports.iter().all(|ended| ended.is_ok()));
+}
+
+fn has_tool_result(request: &ModelGenerateRequest) -> bool {
+    let mut messages = request.request.messages.iter();
+    messages.any(|message| message.role == AgentRole::Tool)
+}
+
+#[test]
+fn a_step_that_only_read_is_tried_again_once_the_model_can_be_back() {
+    let home = tempfile::tempdir().unwrap();
+    let mut asked = 0;
+    let runtime = open(home.path(), move |request| {
+        if has_tool_result(request) {
+            return model_is_down("http 500 internal server error");
+        }
+        asked += 1;
+        tool_call(
+            &format!("list-{asked}"),
+            "workspace.list_dir",
+            json!({ "path": "." }),
+        )
+    });
+    let steps = vec![retried(agent("one", None)), agent("two", None)];
+    runtime.save_automation(flow(steps)).unwrap();
+    runtime.run_automation_now(FLOW).unwrap();
+
+    let run = only_run(&runtime);
+    let expected = [("one", Status::Failed), ("one", Status::Waiting)];
+    assert_eq!(attempts(&run), expected, "{run:?}");
+    assert_eq!(run.steps[1].waits_for, Some(StepWait::Retry));
+    let due = run.steps[1].due_at.unwrap() - run.steps[0].finished_at.unwrap();
+    assert!((0..10_000).contains(&(due - i64::from(RETRY_AFTER_SECS) * 1_000)));
+    assert_eq!(support::run_due(&runtime), [], "it is not due yet");
+    assert_eq!(needs_user(&runtime), []);
+    let view = runtime.run_view(&run.id).unwrap().unwrap();
+    let planned = view.steps[0].attempt.clone().unwrap().planned_retry;
+    let planned = planned.unwrap();
+    assert_eq!(planned.failure, run.steps[0].error);
+    assert_eq!(planned.more, 1);
+
+    // It becomes due while the program is closed.
+    drop(runtime);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&requests);
+    let runtime = open(home.path(), move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        text("made it")
+    });
+    assert_eq!(attempts(&only_run(&runtime)), expected);
+    let due = run.steps[1].due_at.unwrap() as u64;
+    let service = runtime.automation_service();
+    assert_eq!(service.next_due_at(due).unwrap(), Some(due));
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| run_due_at(&runtime, due));
+        }
+    });
+    let run = eventually(|| Some(only_run(&runtime)).filter(|run| run.status != Status::Running));
+    assert_eq!(run.status, Status::Completed, "{run:?}");
+    let expected = [
+        ("one", Status::Failed),
+        ("one", Status::Completed),
+        ("two", Status::Completed),
+    ];
+    assert_eq!(attempts(&run), expected);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_step_that_may_have_changed_something_is_left_to_the_user() {
+    let written = json!({ "path": "made.txt", "content": "made" });
+    let remembered = json!({ "title": "one", "content": "made" });
+    let started = json!({ "program": "no-such-program", "args": [] });
+    for (tool, input) in [
+        ("workspace.write_file", written),
+        ("terminal.exec", started),
+        ("memory.save", remembered),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = open(home.path(), move |request| {
+            if has_tool_result(request) {
+                return model_is_down("http 503 service unavailable");
+            }
+            tool_call("call", tool, input.clone())
+        });
+        let step = agent("one", Some(LiliaPermissionMode::Bypass));
+        runtime.save_automation(flow(vec![retried(step)])).unwrap();
+        runtime.run_automation_now(FLOW).unwrap();
+        let run = only_run(&runtime);
+        assert_eq!(attempts(&run), [("one", Status::Failed)], "{tool}");
+        assert_eq!(run.status, Status::Failed);
+        // Not for another reason than the model.
+        assert_eq!(
+            run.steps[0].error.as_deref(),
+            Some("模型请求失败。"),
+            "{tool}: {run:?}"
+        );
+    }
+}
+
+#[test]
+fn what_a_step_did_before_its_turn_began_anew_counts() {
+    let home = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let asked = Arc::clone(&requests);
+    let runtime = open(home.path(), move |request| {
+        let mut asked = asked.lock().unwrap();
+        asked.push(has_tool_result(request));
+        match asked.len() {
+            1 => tool_call("call", "subagent.list", json!({})),
+            _ => model_is_down("http 503 service unavailable"),
+        }
+    });
+    let step = agent("one", Some(LiliaPermissionMode::Bypass));
+    runtime.save_automation(flow(vec![retried(step)])).unwrap();
+    runtime.run_automation_now(FLOW).unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[..3], [false, true, false], "its turn began anew");
+    assert_eq!(attempts(&only_run(&runtime)), [("one", Status::Failed)]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_step_during_which_a_hook_ran_is_left_to_the_user() {
+    let failed = ("one", Status::Failed);
+    let planned = ("one", Status::Waiting);
+    for (event, expected) in [
+        ("SessionStart", vec![failed]),
+        ("UserPromptSubmit", vec![failed]),
+        ("PostToolUse", vec![failed]),
+        ("Notification", vec![failed, planned]),
+        ("TurnEnd", vec![failed, planned]),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let log = home.path().join("ran");
+        let script = format!("echo ran >> {}", log.display());
+        let hook = json!({ "id": "own", "event": event, "command": "sh", "args": ["-c", script] });
+        let hooks = json!({ "hooks": [hook] }).to_string();
+        std::fs::write(config.join("hooks.json"), hooks).unwrap();
+        let runtime = open(home.path(), |request| {
+            if has_tool_result(request) {
+                return model_is_down("http 503 service unavailable");
+            }
+            tool_call("call", "workspace.list_dir", json!({ "path": "." }))
+        });
+        let steps = vec![retried(agent("one", None))];
+        runtime.save_automation(flow(steps)).unwrap();
+        runtime.run_automation_now(FLOW).unwrap();
+        assert_eq!(attempts(&only_run(&runtime)), expected, "{event}");
+        assert!(log.exists(), "{event}");
+    }
+}
+
+#[test]
+fn a_failure_that_does_not_go_away_by_itself_is_not_tried_again() {
+    for message in [
+        "http 401 unauthorized",
+        "http 400 invalid_request_error",
+        "http 429 insufficient_quota: you exceeded your current quota",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = open(home.path(), move |_| model_is_down(message));
+        let steps = vec![retried(agent("one", None))];
+        runtime.save_automation(flow(steps)).unwrap();
+        runtime.run_automation_now(FLOW).unwrap();
+        let run = only_run(&runtime);
+        assert_eq!(attempts(&run), [("one", Status::Failed)], "{message}");
+    }
+}
+
+#[test]
+fn another_try_by_itself_may_do_no_more_than_the_one_before() {
+    use LiliaPermissionMode::{Ask, Bypass, ReadOnly};
+    for is_lowered in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let is_down = Arc::new(AtomicBool::new(true));
+        let down = Arc::clone(&is_down);
+        let other = ScriptedAdapter::with_script(move |request| {
+            if down.load(Ordering::SeqCst) {
+                model_is_down("http 503 service unavailable")
+            } else if has_tool_result(request) {
+                text("made it")
+            } else {
+                touch()
+            }
+        });
+        let runtime = open(home.path(), |_| text("made it"));
+        runtime.set_global_lilia_permission_mode(Bypass).unwrap();
+        let mode = if is_lowered { Bypass } else { Ask };
+        other_agents(&runtime, &other, &[("first", Some(mode))]);
+        let steps = vec![retried(done_by("one", "first"))];
+        runtime.save_automation(flow(steps)).unwrap();
+        runtime.run_automation_now(FLOW).unwrap();
+        let run = only_run(&runtime);
+        assert_eq!(run.steps[1].waits_for, Some(StepWait::Retry), "{run:?}");
+
+        if is_lowered {
+            let set = |mode| {
+                let chat = conversation(&run);
+                let set = runtime.set_conversation_lilia_permission_mode(&chat, mode);
+                set.unwrap();
+            };
+            set(ReadOnly);
+            set(Bypass);
+        } else {
+            other_agents(&runtime, &other, &[("first", Some(Bypass))]);
+        }
+        is_down.store(false, Ordering::SeqCst);
+        run_due_after_the_interval(&runtime);
+
+        let run = only_run(&runtime);
+        let asks = run.steps[1].waits_for == Some(StepWait::Answer);
+        assert_eq!(asks, !is_lowered, "{run:?}");
+        assert_eq!(run.steps.len(), 2);
+        assert!(!home.path().join("workspace/made.txt").exists());
+    }
+}
+
+#[test]
+fn a_planned_attempt_is_begun_or_given_up_by_the_user() {
+    let home = tempfile::tempdir().unwrap();
+    let is_down = Arc::new(AtomicBool::new(true));
+    let down = Arc::clone(&is_down);
+    let runtime = open(home.path(), move |_| match down.load(Ordering::SeqCst) {
+        true => model_is_down("http 503 service unavailable"),
+        false => text("made it"),
+    });
+    let steps = vec![retried(agent("one", None)), agent("two", None)];
+    runtime.save_automation(flow(steps)).unwrap();
+    runtime.run_automation_now(FLOW).unwrap();
+
+    let waiting = only_run(&runtime);
+    let run = decide(&runtime, &waiting, RunDecision::Retry);
+    let failed = ("one", Status::Failed);
+    let expected = [failed, failed, ("one", Status::Waiting)];
+    assert_eq!(attempts(&run), expected);
+    let run = decide(&runtime, &run, RunDecision::StopRetrying);
+    assert_eq!(attempts(&run), [failed, failed]);
+    let id = run.id.clone();
+    let failure = matches!(
+        needs_user(&runtime).as_slice(),
+        [(AttentionSubject::Run(run), AttentionReason::Failed(_))] if *run == id
+    );
+    assert!(failure, "{:?}", needs_user(&runtime));
+
+    is_down.store(false, Ordering::SeqCst);
+    let run = decide(&runtime, &run, RunDecision::Retry);
+    assert_eq!(run.status, Status::Completed, "{run:?}");
 }

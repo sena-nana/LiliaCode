@@ -2055,7 +2055,11 @@ fn run_record(run: &ProductWorkflowRun) -> Option<AutomationRunRecord> {
             .as_ref()
             .map(|id| id.as_str().to_owned()),
         status,
-        run_status: AutomationRunStatus::from_product_status(status),
+        run_status: match last.status {
+            // It starts once its conversation is free.
+            ProductWorkflowRunStatus::Queued => AutomationRunStatus::Queued,
+            _ => AutomationRunStatus::from_product_status(status),
+        },
         started_at_ms: first.started_at.max(0) as u64,
         finished_at_ms: last.finished_at.map(|at| at.max(0) as u64),
         summary: last.summary.clone(),
@@ -3030,6 +3034,7 @@ mod tests {
             summary: summary.into(),
             error: None,
             cost: None,
+            retry_at_most: None,
         }
     }
 

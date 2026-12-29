@@ -205,12 +205,12 @@ pub struct AgentStep {
     /// The agent has to say whether it found problems. A condition on its result asks for that too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asks_for_problems: bool,
-    /// Only for steps that cannot change anything.
+    /// `None` leaves each failure to the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<StepRetry>,
 }
 
-/// How a failed step is tried again without the user.
+/// How a failed step is tried again without the user, if it did nothing and the failure may pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepRetry {

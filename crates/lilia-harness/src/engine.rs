@@ -93,7 +93,7 @@ use crate::context_cache::LiliaContextPrefixOrder;
 use crate::conversation_stops::ConversationStops;
 use crate::conversation_tools::{ConversationTools, is_task_over, lock, replace_descriptor};
 use crate::conversation_turns::ConversationTurns;
-use crate::extension_sources::{ExtensionSources, model_prompt_evaluator};
+use crate::extension_sources::{ExtensionSources, HookEffects, model_prompt_evaluator};
 use crate::gemini::{GEMINI_PROTOCOL, GeminiAdapter};
 use crate::mcp_directories::{McpDirectories, McpPlace, McpSources, McpUser, WindowWorkspace};
 use crate::memory_service::{
@@ -2029,6 +2029,7 @@ impl LiliaAgentEngine {
             )),
             projects,
             recorder: Arc::clone(&recorder),
+            hook_effects: Arc::default(),
         };
         let hook_bridge = Arc::new(HarnessPtcHookBridge {
             extensions: extensions.clone(),
@@ -3303,6 +3304,10 @@ impl LiliaAgentEngine {
             .resolve_effective_workspace(Some(session_id))
             .or_else(|| self.resolve_effective_workspace(None));
         Ok(self.extensions.hook_engine(workspace, Some(session_id))?)
+    }
+
+    pub(crate) fn hook_effects(&self) -> &HookEffects {
+        &self.extensions.hook_effects
     }
 
     pub(crate) fn resolve_effective_workspace(&self, session_id: Option<&str>) -> Option<PathBuf> {

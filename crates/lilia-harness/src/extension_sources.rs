@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lilia_plugin_extensions::{
-    ExtensionsError, HOOK_PROMPT_SYSTEM_PROMPT, HookConfigStore, HookEngine, HookPromptEvaluator,
-    HookPromptVerdict, SkillDiscoveryReport, SkillRegistry, SkillRoots,
+    ExtensionsError, HOOK_PROMPT_SYSTEM_PROMPT, HookConfigStore, HookEngine, HookEvent,
+    HookHandler, HookPromptEvaluator, HookPromptVerdict, SkillDiscoveryReport, SkillRegistry,
+    SkillRoots,
 };
 use lilia_storage::ProjectConsent;
 use mutsuki_agent_bundle::ModelGateway;
@@ -23,6 +24,24 @@ pub(crate) struct ExtensionSources {
     pub(crate) prompt_evaluator: Option<HookPromptEvaluator>,
     pub(crate) projects: Arc<SessionProjects>,
     pub(crate) recorder: Arc<ChangeRecorder>,
+    pub(crate) hook_effects: Arc<HookEffects>,
+}
+
+/// The sessions in which hooks did something nobody can tell the effect of.
+#[derive(Default)]
+pub(crate) struct HookEffects(Mutex<HashSet<String>>);
+
+impl HookEffects {
+    fn note(&self, session_id: &str) {
+        let mut sessions = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.insert(session_id.to_owned());
+    }
+
+    /// Whether there was one since the last call.
+    pub(crate) fn take(&self, session_id: &str) -> bool {
+        let mut sessions = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.remove(session_id)
+    }
 }
 
 impl ExtensionSources {
@@ -56,8 +75,19 @@ impl ExtensionSources {
             consent.as_ref(),
         )?;
         let recorder = Arc::clone(&self.recorder);
-        let engine = engine.with_observer(Arc::new(move |event, run| {
-            recorder.run_hook(event, run);
+        let effects = Arc::clone(&self.hook_effects);
+        let session = session_id.map(str::to_owned);
+        let engine = engine.with_observer(Arc::new(move |rule, event, run| {
+            // These two are told of each attempt that ends.
+            let tells_of_end = matches!(event.event, HookEvent::Notification | HookEvent::TurnEnd);
+            let only_judges = matches!(rule.handler, HookHandler::Prompt { .. });
+            if let Some(session) = session.as_deref().filter(|_| !tells_of_end && !only_judges) {
+                effects.note(session);
+            }
+            match rule.handler {
+                HookHandler::Command => recorder.run_hook(event, run),
+                _ => run(),
+            }
         }));
         Ok(match &self.prompt_evaluator {
             Some(evaluator) => engine.with_prompt_evaluator(Arc::clone(evaluator)),

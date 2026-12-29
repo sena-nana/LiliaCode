@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 
 use lilia_contracts::{ProductWorkflowRun, StepWait, TaskId, WorkflowRunId};
 use lilia_harness::{
-    AutomationRunRecord, AutomationSpec, LiliaPermissionMode, ProductWorkflowRunStatus, RunView,
-    SaveAutomationInput,
+    AutomationRunRecord, AutomationRunStatus, AutomationSpec, LiliaPermissionMode,
+    ProductWorkflowRunStatus, RunView, SaveAutomationInput,
 };
 use lilia_product::workflow::{RunDecision, run_cost};
 use lilia_product::{TaskName, visible_line};
@@ -344,7 +344,7 @@ impl LiliaDesktopApp {
                 });
                 match result {
                     // Another turn took the conversation first.
-                    Ok(Some(run)) if run.status == ProductWorkflowRunStatus::Running => {
+                    Ok(Some(run)) if run.run_status == AutomationRunStatus::Queued => {
                         let said = format!("“{name}”会在它所用的会话空闲后开始");
                         self.show_toast(store, "info", said);
                     }

@@ -167,7 +167,8 @@ impl ProductTx<'_> {
             .try_for_each(|step| self.put_step(run, step))
     }
 
-    /// Stores how a run stands and the steps that `stored` does not have or has differently.
+    /// Stores how a run stands and the steps that `stored` does not have or has differently. An
+    /// attempt at the end that never began can be missing.
     pub fn update_workflow_run(
         &self,
         stored: &ProductWorkflowRun,
@@ -187,6 +188,14 @@ impl ProductTx<'_> {
                 ],
             )
             .map_err(db_err)?;
+        for dropped in stored.steps.iter().skip(run.steps.len()) {
+            self.conn
+                .execute(
+                    "DELETE FROM workflow_steps WHERE run_id = ?1 AND step_id = ?2 AND attempt = ?3",
+                    params![run.id.as_str(), dropped.step_id, dropped.attempt],
+                )
+                .map_err(db_err)?;
+        }
         for (index, step) in run.steps.iter().enumerate() {
             if stored.steps.get(index) != Some(step) {
                 self.put_step(run, step)?;

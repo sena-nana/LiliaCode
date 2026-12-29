@@ -90,7 +90,7 @@ impl StepAgent for LiliaTurnExecutor {
             mode.as_deref().map(permission_mode).transpose()?;
         }
         let mode = mode_of_step(&self.engine, work.run, work.step, work.agent);
-        let result = self
+        let (result, retry_in) = self
             .conversation_bridge()
             .since(work.since)
             .run_unattended_prompt(
@@ -115,7 +115,10 @@ impl StepAgent for LiliaTurnExecutor {
                 error: cost_refusal(&error.to_string()).map(str::to_owned),
                 ..failed(String::new(), StepOutcome::CostLimit)
             },
-            Err(error) => failed(failure_of(&error), StepOutcome::Failed),
+            Err(error) => StepResult {
+                retry_at_most: retry_in.map(|mode| mode.as_str().into()),
+                ..failed(failure_of(&error), StepOutcome::Failed)
+            },
         };
         Ok(StepResult {
             agent_session: self.session_of(&conversation.id),
@@ -388,6 +391,7 @@ pub(crate) fn failed(error: String, outcome: StepOutcome) -> StepResult {
         summary: String::new(),
         error: Some(error),
         cost: None,
+        retry_at_most: None,
     }
 }
 
@@ -421,5 +425,6 @@ fn result_of(status: &AgentRunStatus, summary: String) -> StepResult {
         summary,
         error: error.map(str::to_owned),
         cost: None,
+        retry_at_most: None,
     }
 }

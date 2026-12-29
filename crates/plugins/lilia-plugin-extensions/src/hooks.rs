@@ -208,7 +208,11 @@ struct HookRuleWire {
     matcher: Option<String>,
     #[serde(default)]
     matcher_kind: HookMatcherKind,
-    #[serde(rename = "type", default, skip_serializing_if = "HookHandlerKind::is_command")]
+    #[serde(
+        rename = "type",
+        default,
+        skip_serializing_if = "HookHandlerKind::is_command"
+    )]
     kind: HookHandlerKind,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     command: String,
@@ -736,7 +740,10 @@ impl HookConfigStore {
         Ok(imported)
     }
 
-    fn load_external_claude_hooks(&self, scope: HookScope) -> Result<Vec<HookRule>, ExtensionsError> {
+    fn load_external_claude_hooks(
+        &self,
+        scope: HookScope,
+    ) -> Result<Vec<HookRule>, ExtensionsError> {
         let mut out = Vec::new();
         for claude_path in
             claude_settings_paths_for_scope(scope, &self.lilia_home, self.workspace_root.as_deref())
@@ -1282,8 +1289,8 @@ impl ScopedHookMessageBuffer {
     }
 }
 
-/// Gets the event and what runs the hook.
-pub type HookObserver = Arc<dyn Fn(&HookPayload, &mut dyn FnMut()) + Send + Sync>;
+/// Gets the hook, the event and what runs the hook.
+pub type HookObserver = Arc<dyn Fn(&HookRule, &HookPayload, &mut dyn FnMut()) + Send + Sync>;
 
 /// Executes matching lifecycle hooks (commands, HTTP endpoints or model prompts) with JSON event
 /// payloads, timeout enforcement, and structured JSON decision parsing.
@@ -1336,14 +1343,14 @@ impl HookEngine {
         })
     }
 
-    /// Supplies the model callback for `prompt` hooks; without it they fail like a command that
-    /// could not run.
-    /// `observer` runs every command hook.
+    /// `observer` runs every hook.
     pub fn with_observer(mut self, observer: HookObserver) -> Self {
         self.observer = Some(observer);
         self
     }
 
+    /// Supplies the model callback for `prompt` hooks; without it they fail like a command that
+    /// could not run.
     pub fn with_prompt_evaluator(mut self, evaluator: HookPromptEvaluator) -> Self {
         self.prompt_evaluator = Some(evaluator);
         self
@@ -1633,12 +1640,12 @@ impl HookEngine {
                 )
             };
             let single = match &self.observer {
-                Some(observer) if matches!(rule.handler, HookHandler::Command) => {
+                Some(observer) => {
                     let mut result = None;
-                    observer(&payload, &mut || result = Some(execute()));
+                    observer(rule, &payload, &mut || result = Some(execute()));
                     result.unwrap_or_else(execute)
                 }
-                _ => execute(),
+                None => execute(),
             }?;
             if let Some(msg) = single
                 .injected_message

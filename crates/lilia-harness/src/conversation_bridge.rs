@@ -1333,7 +1333,8 @@ impl<'a> LiliaConversationBridge<'a> {
     }
 
     /// Runs a prompt nobody is watching as the turn `turn_id`, in the mode and with the cost its
-    /// run allows.
+    /// run allows. If it fails, also returns the mode it worked in, unless it may have changed
+    /// something or would only fail again.
     pub(crate) fn run_unattended_prompt(
         &self,
         conversation_id: &ConversationId,
@@ -1341,9 +1342,43 @@ impl<'a> LiliaConversationBridge<'a> {
         turn_id: String,
         mode: ModeOfRun,
         cost_limit: Option<RunCostLimit>,
-    ) -> Result<AgentRunResult, HarnessError> {
+    ) -> (
+        Result<AgentRunResult, HarnessError>,
+        Option<LiliaPermissionMode>,
+    ) {
         // What follows is kept per conversation, so it must not reach the turn before.
-        let _place = self.enter(conversation_id, &turn_id);
+        let place = self.enter(conversation_id, &turn_id);
+        if let Some(session) = self.bound_session(conversation_id) {
+            self.engine.hook_effects().take(&session);
+        }
+        let mut worked_in = None;
+        let result = self.run_unattended_turn(
+            conversation_id,
+            prompt,
+            turn_id,
+            mode,
+            cost_limit,
+            &mut worked_in,
+        );
+        let can_pass = matches!(&result, Err(error) if is_passing_failure(error));
+        let retry_in = worked_in.filter(|_| {
+            can_pass && {
+                self.note_effects(conversation_id, None, &place.turn.id());
+                !self.engine.conversation_turns().has_effect(conversation_id)
+            }
+        });
+        (result, retry_in)
+    }
+
+    fn run_unattended_turn(
+        &self,
+        conversation_id: &ConversationId,
+        prompt: &str,
+        turn_id: String,
+        mode: ModeOfRun,
+        cost_limit: Option<RunCostLimit>,
+        worked_in: &mut Option<LiliaPermissionMode>,
+    ) -> Result<AgentRunResult, HarnessError> {
         self.unless_turn_over(conversation_id)?;
         let run = self.run_of_turn(conversation_id, &turn_id)?;
         let run = run.ok_or_else(stopped)?;
@@ -1363,6 +1398,7 @@ impl<'a> LiliaConversationBridge<'a> {
             Ok(result) => result.status == AgentRunStatus::Failed,
             Err(error) => !is_cost_refusal(&error.to_string()),
         };
+        *worked_in = self.engine.permission_modes().mode_of_run(conversation_id);
         // Being stopped can make it fail in many ways.
         if has_failed && self.is_turn_over(conversation_id) {
             return Err(stopped());
@@ -2176,6 +2212,11 @@ impl<'a> LiliaConversationBridge<'a> {
                         }
                         if let Some(feedback) = stop_feedback {
                             if stop_continuations < 3 {
+                                self.note_effects(
+                                    conversation_id,
+                                    Some(&active_session_id),
+                                    &turn_id,
+                                );
                                 stop_continuations += 1;
                                 effective_prompt = stop_feedback_prompt(&feedback);
                                 effective_parts.clear();
@@ -2195,6 +2236,7 @@ impl<'a> LiliaConversationBridge<'a> {
                         if let Some(prompt) =
                             self.background_results_prompt(conversation_id, &active_session_id)
                         {
+                            self.note_effects(conversation_id, Some(&active_session_id), &turn_id);
                             effective_prompt = prompt;
                             effective_parts.clear();
                             sent = None;
@@ -2239,6 +2281,7 @@ impl<'a> LiliaConversationBridge<'a> {
                     return Err(err);
                 }
                 Err(err) => {
+                    self.note_effects(conversation_id, Some(&active_session_id), &turn_id);
                     if overflow_compaction_attempts < MAX_OVERFLOW_COMPACTION_ATTEMPTS
                         && is_context_overflow_error(&err)
                     {
@@ -2524,6 +2567,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 Ok(result) => return Ok(result),
                 Err(err @ HarnessError::Cancelled { .. }) => return Err(err),
                 Err(err) => {
+                    self.note_effects(conversation_id, Some(active_session_id), turn_id);
                     if attempt >= MAX_TRANSIENT_TURN_RETRIES || !is_retryable_turn_error(&err) {
                         return Err(err);
                     }
@@ -3020,6 +3064,44 @@ impl<'a> LiliaConversationBridge<'a> {
                 .retain(|_| open.next().unwrap_or(true));
         }
         Ok(())
+    }
+
+    /// Has the run at work know it if a turn may have changed something, before anything takes back
+    /// what the log says about that.
+    fn note_effects(&self, conversation_id: &ConversationId, session: Option<&str>, turn_id: &str) {
+        let turns = self.engine.conversation_turns();
+        if turns.has_effect(conversation_id) {
+            return;
+        }
+        let session = session.map(str::to_owned);
+        let session = session.or_else(|| self.bound_session(conversation_id));
+        if session.is_none_or(|session| {
+            self.engine.hook_effects().take(&session) || !self.surely_did_nothing(&session, turn_id)
+        }) {
+            turns.note_effect(conversation_id);
+        }
+    }
+
+    /// Stricter than [`Self::turn_committed_side_effects`]: a call that did not end or failed can
+    /// have changed something, and so can a tool nobody knows.
+    fn surely_did_nothing(&self, session_id: &str, turn_id: &str) -> bool {
+        let checkpoints = self.engine.checkpoint_store();
+        let commands = checkpoints.commands_of_turn(session_id, turn_id);
+        let changes = self.engine.list_session_checkpoints(session_id);
+        let Ok(session) = self.engine.get_session(session_id) else {
+            return false;
+        };
+        commands.is_ok_and(|commands| commands.is_empty())
+            && checkpoints.can_read_turn(session_id, turn_id)
+            && changes.is_ok_and(|all| all.iter().all(|one| one.turn_id != turn_id))
+            && session.events.iter().all(|event| match &event.event {
+                AgentEvent::ToolCallStarted {
+                    turn_id: turn,
+                    name,
+                    ..
+                } => turn != turn_id || ONLY_READS.contains(&name.as_str()),
+                _ => true,
+            })
     }
 
     fn turn_committed_side_effects(
@@ -5005,6 +5087,51 @@ pub fn new_turn_id() -> String {
     format!("turn-{}", Uuid::new_v4())
 }
 
+/// Whether the same may work later although nobody changes anything.
+fn is_passing_failure(error: &HarnessError) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    let is_used_up = [
+        "insufficient_quota",
+        "exceeded your current quota",
+        "billing",
+    ]
+    .iter()
+    .any(|reason| text.contains(reason));
+    // The answer to what a server cannot take can be a plain 500 as well. If nothing was done, a
+    // vain attempt only costs its request.
+    let can_pass = error.is_provider_failure()
+        || error.http_status() == Some(500) && !error.is_about_the_message();
+    can_pass && is_retryable_turn_error(error) && !is_used_up
+}
+
+/// The tools of LiliaCode that change nothing but what the agent knows. What others say about
+/// themselves is not enough to have them called again without the user.
+const ONLY_READS: [&str; 23] = [
+    "workspace.read_file",
+    "workspace.list_dir",
+    "workspace.glob",
+    "workspace.search_text",
+    "coding.git_status",
+    "coding.git_diff",
+    "coding.git_worktree_list",
+    "coding.code_index",
+    "coding.lsp_diagnostics",
+    "coding.lsp_definition",
+    "coding.lsp_references",
+    "coding.lsp_hover",
+    "web_search",
+    "web_fetch",
+    "browser.observe",
+    "browser.console_logs",
+    "browser.network_logs",
+    "task.list",
+    "task.get",
+    "task.milestones",
+    "memory.search",
+    "skills.load",
+    "todo.write",
+];
+
 pub(crate) fn is_retryable_turn_error(err: &HarnessError) -> bool {
     if err.is_cancelled() {
         return false;
@@ -5078,14 +5205,10 @@ pub(crate) fn parse_retry_after_duration(message: &str) -> Option<Duration> {
 }
 
 impl HarnessError {
-    /// Whether the provider would have failed with any other message too. If that is not known, it
-    /// would not.
-    fn is_provider_failure(&self) -> bool {
-        let Self::Agent(text) = self else {
-            return false;
-        };
-        let text = text.to_ascii_lowercase();
-        let is_about_the_message = is_context_overflow_error(self)
+    /// Whether it says that the provider refuses what it was sent.
+    fn is_about_the_message(&self) -> bool {
+        let text = self.to_string().to_ascii_lowercase();
+        is_context_overflow_error(self)
             || [
                 "moderation",
                 "flagged",
@@ -5093,14 +5216,38 @@ impl HarnessError {
                 "extra usage is required",
             ]
             .iter()
-            .any(|reason| text.contains(reason));
-        if is_about_the_message {
+            .any(|reason| text.contains(reason))
+    }
+
+    /// The status a model provider answered with instead of a reply.
+    fn http_status(&self) -> Option<u16> {
+        let Self::Agent(text) = self else {
+            return None;
+        };
+        let text = text.to_ascii_lowercase();
+        let (code, message) = text.split_once(": ")?;
+        if !matches!(
+            code,
+            "agent.adapter.http_status" | "agent.adapter.http_error"
+        ) {
+            return None;
+        }
+        let (_, rest) = message.split_once("http ")?;
+        rest.get(..3)?.parse().ok()
+    }
+
+    /// Whether the provider would have failed with any other message too. If that is not known, it
+    /// would not.
+    fn is_provider_failure(&self) -> bool {
+        let Self::Agent(text) = self else {
+            return false;
+        };
+        if self.is_about_the_message() {
             return false;
         }
+        let text = text.to_ascii_lowercase();
         let (code, message) = text.split_once(": ").unwrap_or((&text, ""));
-        let status = message
-            .split_once("http ")
-            .and_then(|(_, rest)| rest.get(..3)?.parse().ok());
+        let status = self.http_status();
         match code {
             "agent.adapter.authentication"
             | "agent.adapter.rate_limited"

@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use lilia_contracts::{
-    ConditionOutcome, ProductRole, ProductTaskStatus, StepCondition, TaskEvent, WaitStep,
-    WorkflowAction, WorkflowStep,
+    ConditionOutcome, ProductRole, ProductTaskStatus, StepCondition, StepRetry, TaskEvent,
+    WaitStep, WorkflowAction, WorkflowStep,
 };
 use lilia_harness::{DEFAULT_AGENT_LABEL, StepKind};
 use nana_ui::icons_tabler as tabler;
@@ -27,11 +27,12 @@ use crate::messages::AutomationMsg;
 use crate::panels::truncating_text;
 use crate::store::{
     AutomationDraftStoreFields, AutomationsStoreStoreFields, ComposerStoreStoreFields,
-    ConversationStoreStoreFields, Deciding, PERMISSIONS, ProjectPageStoreStoreFields, ROUNDS,
-    Schedule, UnusedChoice, WAITS, WorkbenchStore, WorkbenchStoreStoreFields, agent_label,
-    agent_problem, agents_before, condition_on, free_step_id, keep_chosen_permission, minutes_text,
-    new_step, outcome_of, permission_label, step_kind, step_kind_label, step_permission,
-    step_permission_text, step_title, unset_permission_text, unused_choice,
+    ConversationStoreStoreFields, Deciding, PERMISSIONS, ProjectPageStoreStoreFields, RETRIES,
+    RETRY_AFTER, ROUNDS, Schedule, UnusedChoice, WAITS, WorkbenchStore, WorkbenchStoreStoreFields,
+    agent_label, agent_problem, agents_before, condition_on, free_step_id, keep_chosen_permission,
+    minutes_text, new_step, outcome_of, permission_label, retry_of, seconds_text, step_kind,
+    step_kind_label, step_permission, step_permission_text, step_title, unset_permission_text,
+    unused_choice,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -655,7 +656,89 @@ fn build_agent(step: &Step) -> impl IntoView + use<> {
             }),
         target_ids::AUTOMATION_PROMPT,
     );
-    widget(column(10.0)).children((widget(choices()).children((who, permission)), prompt))
+    widget(column(10.0)).children((
+        widget(choices()).children((who, permission)),
+        prompt,
+        build_retry(step),
+    ))
+}
+
+fn build_retry(step: &Step) -> impl IntoView + use<> {
+    let retry_of_step = |action: &WorkflowAction| match action {
+        WorkflowAction::Agent(agent) => agent.retry,
+        _ => None,
+    };
+    let times_of = move |action: &WorkflowAction| retry_of_step(action).map(|retry| retry.times);
+    let after_of =
+        move |action: &WorkflowAction| retry_of_step(action).map(|retry| retry.after_secs);
+    let change = |step: &Step, change: &dyn Fn(Option<StepRetry>) -> Option<StepRetry>| {
+        step.edit(|action| {
+            if let WorkflowAction::Agent(agent) = action {
+                agent.retry = change(agent.retry);
+            }
+        });
+    };
+    let (read, edited) = (step.clone(), step.clone());
+    let times = choice(
+        "失败后",
+        false,
+        target_ids::AUTOMATION_RETRIES,
+        || {
+            let mut offered = vec![(None, String::from("不自动重试"))];
+            offered.extend(RETRIES.map(|times| (Some(times), format!("自动重试 {times} 次"))));
+            offered
+        },
+        move || read.action(times_of),
+        move |times| change(&edited, &|before| retry_of(times, before)),
+    );
+    let is_on = {
+        let step = step.clone();
+        computed(move || step.action(times_of).is_some())
+    };
+    let after = {
+        let step = step.clone();
+        when(
+            move || is_on.get(),
+            move || {
+                let (listed, read, edited) = (step.clone(), step.clone(), step.clone());
+                choice(
+                    "间隔",
+                    false,
+                    target_ids::AUTOMATION_RETRY_AFTER,
+                    move || {
+                        let mut offered = RETRY_AFTER.to_vec();
+                        let chosen = listed.action(after_of);
+                        offered.extend(chosen.filter(|chosen| !offered.contains(chosen)));
+                        let offered = offered.into_iter();
+                        offered
+                            .map(|after| (Some(after), format!("间隔 {}", seconds_text(after))))
+                            .collect()
+                    },
+                    move || read.action(after_of),
+                    move |after| {
+                        change(&edited, &|before| {
+                            let after_secs = after?;
+                            before.map(|before| StepRetry {
+                                after_secs,
+                                ..before
+                            })
+                        });
+                    },
+                )
+            },
+        )
+    };
+    let note = when(
+        move || is_on.get(),
+        || {
+            widget(hint().nowrap(false))
+                .value("这一步改动过文件或运行过命令时，不会自动重试，由你决定。")
+        },
+    );
+    widget(column(6.0)).children((
+        widget(choices()).children((widget(hint()).value("失败后"), times, after)),
+        note,
+    ))
 }
 
 fn build_condition(step: &Step) -> impl IntoView + use<> {

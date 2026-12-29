@@ -1,16 +1,18 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lilia_contracts::{
     AgentStep, ConditionOutcome, ConditionStep, ConfirmStep, ConversationId, ProductRole,
-    StepCondition, StepWait, TaskEvent, WaitStep, WorkflowAction, WorkflowRunId, WorkflowStep,
+    StepCondition, StepRetry, StepWait, TaskEvent, WaitStep, WorkflowAction, WorkflowRunId,
+    WorkflowStep,
 };
 use lilia_harness::{
-    AttemptView, AutomationSpec, LiliaPermissionMode, ProductWorkflowRunStatus, RunView,
-    SaveAutomationInput, StepKind, StepView,
+    AttemptView, AutomationRunStatus, AutomationSpec, LiliaPermissionMode,
+    ProductWorkflowRunStatus, RunView, SaveAutomationInput, StepKind, StepView,
 };
 use lilia_product::workflow::{RunAction, RunDecision, WorkflowClock, begin_step};
 use mutsuki_agent_adapter_api::ModelGenerateRequest;
-use mutsuki_agent_contracts::AgentRole;
+use mutsuki_agent_contracts::{AgentRole, ProtocolError, ProtocolErrorClass};
 use nana_ui::runtime::SelectChanged;
 use serde_json::json;
 
@@ -223,6 +225,7 @@ fn step_of(id: &str, name: &str, status: ProductWorkflowRunStatus) -> StepView {
             error: None,
             comment: None,
             conversation_id: None,
+            planned_retry: None,
         }),
     }
 }
@@ -1018,11 +1021,162 @@ fn steps_are_put_together_in_the_editor() {
 }
 
 #[test]
+fn a_step_is_tried_again_as_often_and_as_late_as_the_user_chose() {
+    let mut page = Page::open_automations();
+    page.fill_editor("巡检");
+    assert_eq!(
+        page.name(target_ids::AUTOMATION_RETRIES),
+        "失败后：不自动重试"
+    );
+    assert!(!page.is_shown(target_ids::AUTOMATION_RETRY_AFTER));
+    page.pick(target_ids::AUTOMATION_RETRIES, "自动重试 2 次");
+    page.pick(target_ids::AUTOMATION_RETRY_AFTER, "间隔 10 分钟");
+    // The time stays when only the number changes.
+    page.pick(target_ids::AUTOMATION_RETRIES, "自动重试 3 次");
+    page.click(target_ids::AUTOMATION_SAVE);
+    let saved = page.saved_automations().remove(0);
+    let retry = StepRetry {
+        times: 3,
+        after_secs: 600,
+    };
+    assert_eq!(agent_of(&saved.steps[0]).retry, Some(retry));
+
+    page.edit(&saved);
+    page.pick(target_ids::AUTOMATION_RETRIES, "不自动重试");
+    assert!(!page.is_shown(target_ids::AUTOMATION_RETRY_AFTER));
+    page.click(target_ids::AUTOMATION_SAVE);
+    let saved = page.saved_automations().remove(0);
+    let steps = crate::store::automation_steps(&saved);
+    assert_eq!(agent_of(&steps[0]).retry, None);
+}
+
+/// An automation whose first step is tried again twice by itself, 5 minutes after each failure.
+fn retried(input: &mut SaveAutomationInput) {
+    let step = |id: &str, prompt: &str| {
+        let mode = Some(LiliaPermissionMode::Ask);
+        crate::store::agent_step(id.into(), prompt.into(), mode)
+    };
+    let mut first = step("find", "运行全部测试，找出失败的原因");
+    if let WorkflowAction::Agent(agent) = &mut first.action {
+        agent.retry = Some(StepRetry {
+            times: 2,
+            after_secs: 300,
+        });
+    }
+    input.steps = vec![first, step("fix", "修复失败的测试")];
+}
+
+/// Answers once `is_down` says that the model is back.
+fn unreliable(is_down: &Arc<AtomicBool>) -> Arc<ScriptedAdapter> {
+    let is_down = Arc::clone(is_down);
+    ScriptedAdapter::with_script(move |_| match is_down.load(Ordering::SeqCst) {
+        true => Err(ProtocolError {
+            code: "agent.adapter.timeout".into(),
+            class: ProtocolErrorClass::RateLimited,
+            message: "timed out - retry in 100ms".into(),
+            retry_after_ms: Some(1),
+        }),
+        false => text("看过了"),
+    })
+}
+
+/// Runs an automation whose model does not answer until its first step waits to be tried again.
+fn waiting_for_a_retry(page: &mut Page) -> RunView {
+    let project = page.project.as_str().to_owned();
+    let saved = page.automation("每天整理失败的测试", |input| {
+        input.project_id = Some(project);
+        retried(input);
+    });
+    page.desk.send(AutomationMsg::Run(saved.id.clone()));
+    page.handle_program_messages();
+    let store = page.desk.store();
+    assert!(store.shell().toast_message().get_untracked().is_empty());
+    let run = untrack(|| crate::store::last_run(store, &saved.id)).unwrap();
+    let id = run.id.as_str().to_owned();
+    page.desk.send(AutomationMsg::ShowRun(id));
+    page.handle_program_messages();
+    let run = page.shown_run();
+    let state = untrack(|| run_state(store, &run));
+    assert_eq!(state, RunState::Retries, "{run:?}");
+    run
+}
+
+#[test]
+fn a_run_that_waits_to_try_again_goes_on_when_the_user_wants_it() {
+    let is_down = Arc::new(AtomicBool::new(true));
+    let mut page = Page::open_first(&unreliable(&is_down));
+    page.show_tab(ProjectPageView::Automations);
+    waiting_for_a_retry(&mut page);
+    assert!(!page.is_shown(target_ids::RUN_SKIP));
+
+    is_down.store(false, Ordering::SeqCst);
+    page.click(target_ids::RUN_RETRY);
+    let run = page.shown_run();
+    assert_eq!(run.status, ProductWorkflowRunStatus::Completed);
+    assert_eq!(run.steps[0].attempt.clone().unwrap().number, 2);
+}
+
+#[test]
+fn a_run_that_waits_to_try_again_can_be_left_as_it_failed() {
+    let is_down = Arc::new(AtomicBool::new(true));
+    let mut page = Page::open_first(&unreliable(&is_down));
+    page.show_tab(ProjectPageView::Automations);
+    waiting_for_a_retry(&mut page);
+
+    page.click(target_ids::RUN_STOP_RETRYING);
+    let run = page.shown_run();
+    assert_eq!(run.status, ProductWorkflowRunStatus::Failed);
+    assert_eq!(run.steps[0].attempt.clone().unwrap().number, 1);
+    assert!(!page.is_shown(target_ids::RUN_STOP_RETRYING));
+    assert!(page.is_shown(target_ids::RUN_RETRY));
+    assert!(page.is_shown(target_ids::RUN_SKIP));
+}
+
+/// Set `LILIA_AUTOMATION_SNAPSHOT_DIR` to keep the images.
+#[test]
+fn trying_a_step_again_fits_in_both_themes() {
+    assert!(gpu_probe().available, "offscreen GPU adapter unavailable");
+    let is_down = Arc::new(AtomicBool::new(true));
+    let mut page = Page::open_first(&unreliable(&is_down));
+    let mut snapshots = OffscreenSnapshots::new().unwrap();
+    page.show_tab(ProjectPageView::Automations);
+    let run = waiting_for_a_retry(&mut page);
+    let automation = page.saved_automations().remove(0);
+    for (name, theme) in [
+        ("dark", ThemeAppearance::Dark),
+        ("light", ThemeAppearance::Light),
+    ] {
+        for (width, height) in [(1280, 800), (560, 800)] {
+            page.set_theme(theme);
+            page.desk.viewport = Size::new(width, height);
+            let mut shot = |page: &mut Page, step: &str| {
+                page.handle_program_messages();
+                page.desk.layout();
+                snapshot(
+                    &mut page.desk,
+                    &mut snapshots,
+                    "LILIA_AUTOMATION_SNAPSHOT_DIR",
+                    &format!("retry-{step}-{width}-{name}"),
+                );
+            };
+            page.desk
+                .send(AutomationMsg::ShowRun(run.id.as_str().to_owned()));
+            shot(&mut page, "run");
+            page.edit(&automation);
+            let draft = page.desk.store().project_page().automations().draft();
+            draft.open_step().set("find".into());
+            shot(&mut page, "edit");
+            page.desk.send(AutomationMsg::CancelEditor);
+        }
+    }
+}
+
+#[test]
 fn an_edit_keeps_what_the_editor_does_not_show() {
     let mut page = Page::open_automations();
-    let retry = lilia_contracts::StepRetry {
+    let retry = StepRetry {
         times: 2,
-        after_secs: 60,
+        after_secs: 45,
     };
     let saved = page.automation("巡检", |input| {
         input.skip_missed = true;
@@ -1316,6 +1470,7 @@ fn the_user_hears_that_a_run_starts_later() {
     let saved = page.automation("巡检", |_| {});
     let mut run = page.with_harness(|harness| harness.run_automation_now(&saved.id).unwrap());
     run.status = ProductWorkflowRunStatus::Running;
+    run.run_status = AutomationRunStatus::Queued;
     page.desk.send(AutomationMsg::RunFinished {
         id: saved.id,
         name: saved.name,

@@ -8,7 +8,7 @@ mod trigger;
 use lilia_contracts::{
     AgentSessionRef, AgentStep, ConditionOutcome, ConditionStep, ConversationId, ProductError,
     ProductResult, ProductTaskStatus, ProductWorkflowRun, ProductWorkflowRunStatus as Status,
-    StepCondition, StepWait, TaskEvent, WaitStep, WorkflowAction, WorkflowDefinition,
+    StepCondition, StepRetry, StepWait, TaskEvent, WaitStep, WorkflowAction, WorkflowDefinition,
     WorkflowRunId, WorkflowStep, WorkflowStepRun,
 };
 use lilia_storage::ProductTx;
@@ -43,6 +43,9 @@ pub struct StepResult {
     pub error: Option<String>,
     /// What the attempt cost, in millionths of a US dollar.
     pub cost: Option<u64>,
+    /// The mode of a failed attempt that surely did nothing and failed for a reason that may pass.
+    /// Without the user it is tried again in no more than that. `None` leaves it to the user.
+    pub retry_at_most: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +67,8 @@ pub enum RunDecision {
     /// With what is to be changed.
     SendBack(String),
     Retry,
+    /// Leaves the step failed instead of trying it again later.
+    StopRetrying,
     /// Goes on with the next step, or stops waiting.
     Skip,
 }
@@ -73,6 +78,7 @@ pub enum RunAction {
     Approve,
     SendBack,
     Retry,
+    StopRetrying,
     Skip,
     End,
 }
@@ -83,6 +89,7 @@ impl RunDecision {
             Self::Approve => RunAction::Approve,
             Self::SendBack(_) => RunAction::SendBack,
             Self::Retry => RunAction::Retry,
+            Self::StopRetrying => RunAction::StopRetrying,
             Self::Skip => RunAction::Skip,
         }
     }
@@ -93,7 +100,7 @@ pub fn run_actions(
     definition: Option<&WorkflowDefinition>,
     run: &ProductWorkflowRun,
 ) -> Vec<RunAction> {
-    use RunAction::{Approve, End, Retry, SendBack, Skip};
+    use RunAction::{Approve, End, Retry, SendBack, Skip, StopRetrying};
     let Some(last) = run.steps.last() else {
         return Vec::new();
     };
@@ -109,7 +116,8 @@ pub fn run_actions(
             actions.extend(can_send_back.then_some(SendBack));
             actions
         }
-        (Status::Waiting, Some(StepWait::Event | StepWait::Retry)) => vec![Skip],
+        (Status::Waiting, Some(StepWait::Event)) => vec![Skip],
+        (Status::Waiting, Some(StepWait::Retry)) => vec![Retry, StopRetrying],
         (Status::Waiting, Some(StepWait::Answer) | None)
         | (Status::Running | Status::Queued, _) => Vec::new(),
         (Status::Waiting | Status::Failed | Status::Interrupted, _) => vec![Retry, Skip],
@@ -121,6 +129,20 @@ pub fn run_actions(
     });
     actions.push(End);
     actions
+}
+
+/// How often a step will still be tried again without the user, not counting the attempt that is
+/// planned or at work.
+pub fn retries_left(run: &ProductWorkflowRun, step: &str, retry: StepRetry) -> u32 {
+    let last = run.steps.last();
+    let is_open = usize::from(last.is_some_and(|one| one.status != Status::Failed));
+    let failed = run.steps.iter().rev().skip(is_open).take_while(|one| {
+        // One the user wanted begins a new count.
+        one.step_id == step && one.status == Status::Failed && one.goes_to.is_none()
+    });
+    let used = failed.count() + is_open;
+    // The first of them was no retry.
+    (retry.times + 1).saturating_sub(used as u32)
 }
 
 /// What the finished attempts cost, in millionths of a US dollar.
@@ -357,8 +379,8 @@ pub fn finish_step(
         };
         if goes_on {
             walk.go_on_after(&attempt.1.step_id)?;
-        } else if let Some(step) = &step {
-            walk.retry_by_itself(step);
+        } else if let (Some(step), Some(mode)) = (&step, result.retry_at_most) {
+            walk.retry_by_itself(step, mode);
         }
         run = walk.run;
     }
@@ -391,6 +413,17 @@ pub fn decide(
         .ok_or_else(no_step)?
         .clone();
     let mut run = stored.clone();
+    if is_last_planned(&run) {
+        if matches!(decision, RunDecision::Retry) {
+            take_current_agent(tx, &mut run, &step)?;
+            begin_planned(&mut run, clock);
+        } else {
+            run.steps.pop();
+            run.status = Status::Failed;
+        }
+        tx.update_workflow_run(&stored, &run)?;
+        return Ok(run);
+    }
     let last = run.steps.last_mut().ok_or_else(no_step)?;
     let waited_for = last.waits_for.take();
     last.due_at = None;
@@ -399,6 +432,7 @@ pub fn decide(
     match decision {
         RunDecision::Approve => last.status = Status::Completed,
         RunDecision::Skip => last.status = Status::Skipped,
+        RunDecision::StopRetrying => return Err(no_step()),
         RunDecision::SendBack(comment) => {
             let comment = comment.trim();
             if comment.is_empty() {
@@ -547,15 +581,7 @@ pub fn wake_run(
     let is_due = last.due_at.is_some_and(|due| due <= clock.now);
     let mut run = stored.clone();
     match last.waits_for {
-        Some(StepWait::Retry) if is_due => {
-            if let Some(last) = run.steps.last_mut() {
-                last.status = Status::Queued;
-                last.waits_for = None;
-                last.due_at = None;
-                last.started_at = clock.now;
-            }
-            run.status = Status::Running;
-        }
+        Some(StepWait::Retry) if is_due => begin_planned(&mut run, clock),
         Some(StepWait::Event) => {
             let definition = tx.workflow_definition(&stored)?.ok_or_else(no_step)?;
             let step = definition.step(&last.step_id).ok_or_else(no_step)?;
@@ -581,6 +607,33 @@ pub fn wake_run(
     }
     tx.update_workflow_run(&stored, &run)?;
     Ok(Some(run))
+}
+
+fn is_last_planned(run: &ProductWorkflowRun) -> bool {
+    let last = run.steps.last();
+    last.is_some_and(|step| step.waits_for == Some(StepWait::Retry))
+}
+
+/// Makes the attempt that was planned for later the next one.
+fn begin_planned(run: &mut ProductWorkflowRun, clock: &WorkflowClock<'_>) {
+    let limit = is_out_of_budget(run).then(|| limit_reached(run));
+    let Some(last) = run.steps.last_mut() else {
+        return;
+    };
+    last.due_at = None;
+    last.started_at = clock.now;
+    match limit {
+        // It was lowered meanwhile.
+        Some(error) => {
+            last.waits_for = Some(StepWait::CostLimit);
+            last.error = error;
+        }
+        None => {
+            last.waits_for = None;
+            last.status = Status::Queued;
+            run.status = Status::Running;
+        }
+    }
 }
 
 /// Whether what a step waits for happened, or why it never will. `None` if it still can.
@@ -786,30 +839,25 @@ impl<'a> Walk<'a> {
         self.go_on_after(step)
     }
 
-    /// Plans another attempt at a step that failed, if it may be tried again without the user.
-    fn retry_by_itself(&mut self, step: &'a WorkflowStep) {
+    /// Plans another attempt at a step that failed, if the user wanted that.
+    fn retry_by_itself(&mut self, step: &'a WorkflowStep, at_most_mode: String) {
         let WorkflowAction::Agent(agent) = &step.action else {
             return;
         };
-        let Some(retry) = agent
-            .retry
-            .filter(|_| agent.permission_mode.as_deref() == Some(READ_ONLY))
-        else {
+        let Some(retry) = agent.retry.filter(|_| !is_out_of_budget(&self.run)) else {
             return;
         };
-        let failed = self.run.steps.iter().rev();
-        let failed =
-            failed.take_while(|one| one.step_id == step.id && one.status == Status::Failed);
-        let (failed, Some(last)) = (failed.count(), self.run.steps.last()) else {
-            return;
-        };
-        if failed > retry.times as usize {
+        if retries_left(&self.run, &step.id, retry) == 0 {
             return;
         }
+        let Some(last) = self.run.steps.last() else {
+            return;
+        };
         let next = WorkflowStepRun {
             attempt: last.attempt + 1,
             status: Status::Waiting,
             waits_for: Some(StepWait::Retry),
+            at_most_mode: Some(at_most_mode),
             due_at: Some(self.clock.now + i64::from(retry.after_secs) * 1_000),
             agent_session: None,
             turn_id: None,

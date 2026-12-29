@@ -1,7 +1,9 @@
 //! One run: its steps, what the user can decide, and what it costs.
 
 use lilia_contracts::StepWait;
-use lilia_harness::{AttemptView, ProductWorkflowRunStatus, RunView, StepKind, StepView};
+use lilia_harness::{
+    AttemptView, PlannedRetry, ProductWorkflowRunStatus, RunView, StepKind, StepView,
+};
 use lilia_product::workflow::{RunAction, RunDecision};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
@@ -26,7 +28,7 @@ use crate::store::{
     AutomationsStoreStoreFields, ProjectPageStoreStoreFields, RunState, WorkbenchStore,
     WorkbenchStoreStoreFields, agent_label, attempt_key, attempt_text, cents_text, current_step,
     find_automation, find_run, is_unfinished, last_run, listed_steps, parse_cost_limit_cents,
-    run_state, show_run, step_key, step_state, today, took_text,
+    run_error_text, run_state, show_run, step_key, step_state, today, took_text,
 };
 use crate::target_ids::{self, bind_target};
 
@@ -43,7 +45,7 @@ type Run = Computed<Option<RunView>>;
 
 pub(super) fn state_role(state: RunState) -> SemanticColorRole {
     match state {
-        RunState::Running => SemanticColorRole::Accent,
+        RunState::Running | RunState::Retries => SemanticColorRole::Accent,
         RunState::NeedsYou => SemanticColorRole::Warning,
         RunState::Failed | RunState::Interrupted => SemanticColorRole::Danger,
         RunState::Succeeded => SemanticColorRole::Success,
@@ -59,7 +61,7 @@ fn state_icon(state: RunState) -> Icon {
         RunState::NeedsYou => tabler::USER,
         RunState::Succeeded => tabler::CHECK,
         RunState::Failed | RunState::Interrupted => tabler::ALERT_TRIANGLE,
-        RunState::Pending | RunState::Waits => tabler::CLOCK,
+        RunState::Pending | RunState::Waits | RunState::Retries => tabler::CLOCK,
         RunState::Skipped => tabler::PLAYER_SKIP_FORWARD,
         RunState::Stopped => tabler::CIRCLE_X,
     }
@@ -275,12 +277,9 @@ fn step_text(
     }
     said.extend(match (state, step.kind, attempt.due_at) {
         (RunState::Succeeded, StepKind::Confirm, _) => Some(String::from("已通过")),
-        (RunState::Waits, _, Some(due)) => {
-            let due = moment_label(due, today(store));
-            Some(match attempt.waits_for {
-                Some(StepWait::Retry) => format!("{due} 自动重试"),
-                _ => format!("等到{due}"),
-            })
+        (RunState::Waits, _, Some(due)) => Some(format!("等到{}", moment_label(due, today(store)))),
+        (RunState::Retries, _, Some(due)) => {
+            Some(format!("{} 自动重试", moment_label(due, today(store))))
         }
         _ => attempt_text(state, attempt),
     });
@@ -390,6 +389,9 @@ fn note_of(
     if run.is_task_deleted {
         return Some(String::from("任务已删除，这次运行只能终止。"));
     }
+    if let Some(planned) = &attempt.planned_retry {
+        return Some(retry_note(planned));
+    }
     let has_conversation = attempt.conversation_id.is_some();
     let note = match (state, attempt.waits_for) {
         (RunState::NeedsYou, Some(StepWait::Confirmation)) => {
@@ -412,6 +414,20 @@ fn note_of(
         _ => return None,
     };
     Some(note.to_owned())
+}
+
+fn retry_note(planned: &PlannedRetry) -> String {
+    let why = planned.failure.as_deref().map(run_error_text);
+    let why = why.unwrap_or_default().trim_end_matches('。');
+    let failed = match why {
+        "" | "没有完成" => String::from("上一次没有完成。"),
+        why => format!("上一次没有完成：{why}。"),
+    };
+    let more = match planned.more {
+        0 => String::new(),
+        more => format!("这次之后还会再试 {more} 次。"),
+    };
+    format!("{failed}还没有改动文件，也没有运行命令。{more}")
 }
 
 fn build_controls(
@@ -504,6 +520,7 @@ fn build_controls(
         if can(RunAction::Retry) {
             let label = match waits_for {
                 Some(StepWait::TooManyRounds) => "再修改一次",
+                Some(StepWait::Retry) => "现在重试",
                 _ => "重试这一步",
             };
             buttons.push(
@@ -512,6 +529,17 @@ fn build_controls(
                     ButtonKind::Primary,
                     RunDecision::Retry,
                     target_ids::RUN_RETRY,
+                )
+                .into_any(),
+            );
+        }
+        if can(RunAction::StopRetrying) {
+            buttons.push(
+                deciding(
+                    "不再重试",
+                    ButtonKind::Subtle,
+                    RunDecision::StopRetrying,
+                    target_ids::RUN_STOP_RETRYING,
                 )
                 .into_any(),
             );

@@ -24,6 +24,8 @@ struct Turns {
 struct Place {
     ticket: u64,
     turn: String,
+    /// It, or one that it went on from, may have changed something.
+    did_something: bool,
 }
 
 impl Turns {
@@ -38,6 +40,7 @@ impl Turns {
         queue.push_back(Place {
             ticket,
             turn: turn.to_owned(),
+            did_something: false,
         });
         ticket
     }
@@ -114,6 +117,7 @@ impl ConversationTurns {
         let place = Place {
             ticket,
             turn: String::new(),
+            did_something: false,
         };
         queue.insert(1, place);
         drop(guard);
@@ -125,6 +129,22 @@ impl ConversationTurns {
         let turns = self.lock();
         let first = turns.at_work(conversation);
         first.is_some_and(|first| turns.ended.contains(&first.turn))
+    }
+
+    /// Notes that the run at work may have changed something.
+    pub(crate) fn note_effect(&self, conversation: &ConversationId) {
+        let mut turns = self.lock();
+        let queue = turns.queues.get_mut(conversation);
+        if let Some(first) = queue.and_then(|queue| queue.front_mut()) {
+            first.did_something = true;
+        }
+    }
+
+    /// Whether [`Self::note_effect`] was called for the run at work.
+    pub(crate) fn has_effect(&self, conversation: &ConversationId) -> bool {
+        let turns = self.lock();
+        let first = turns.at_work(conversation);
+        first.is_some_and(|first| first.did_something)
     }
 
     /// Whether no run of the conversation is at work.

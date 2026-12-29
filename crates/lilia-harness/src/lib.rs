@@ -324,7 +324,7 @@ pub use waiting_approval::{
     ApprovalAnswer, CriteriaOnly, PendingApproval, TaskApproval, describe_tool_input, shown_digest,
 };
 pub use workflow_runs::{
-    AttemptView, AutomationView, ProjectAutomations, RunView, StepKind, StepView,
+    AttemptView, AutomationView, PlannedRetry, ProjectAutomations, RunView, StepKind, StepView,
 };
 
 #[cfg(test)]

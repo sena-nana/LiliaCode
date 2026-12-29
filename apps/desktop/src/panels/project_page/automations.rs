@@ -31,7 +31,7 @@ const ROW_GAP_PX: f32 = 2.0;
 
 pub(super) const fn run_tone(state: RunState) -> StatusTone {
     match state {
-        RunState::Running => StatusTone::Info,
+        RunState::Running | RunState::Retries => StatusTone::Info,
         RunState::NeedsYou | RunState::Failed | RunState::Interrupted => StatusTone::Warning,
         RunState::Pending
         | RunState::Waits

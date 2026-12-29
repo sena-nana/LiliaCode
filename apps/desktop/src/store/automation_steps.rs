@@ -2,7 +2,7 @@
 
 use lilia_contracts::{
     AgentStep, ConditionOutcome, ConditionStep, ConfirmStep, ProductRole, ProductTaskStatus,
-    StepCondition, TaskEvent, WaitStep, WorkflowAction, WorkflowStep,
+    StepCondition, StepRetry, TaskEvent, WaitStep, WorkflowAction, WorkflowStep,
 };
 use lilia_harness::{AgentProblem, AutomationSpec, LiliaPermissionMode, StepKind};
 use nana_ui::runtime::view::{Store, StorePath};
@@ -17,6 +17,12 @@ pub const ROUNDS: [u32; 5] = [1, 2, 3, 4, 5];
 const DEFAULT_ROUNDS: u32 = 2;
 /// How long a step can wait, in minutes.
 pub const WAITS: [u32; 10] = [5, 15, 30, 60, 120, 360, 720, 1_440, 2_880, 10_080];
+
+/// How often a failed step can be tried again by itself.
+pub const RETRIES: [u32; 5] = [1, 2, 3, 4, 5];
+/// How long that waits after a failure, in seconds.
+pub const RETRY_AFTER: [u32; 6] = [60, 300, 600, 1_800, 3_600, 21_600];
+const DEFAULT_RETRY_AFTER: u32 = 300;
 
 pub const fn step_kind(step: &WorkflowStep) -> StepKind {
     match step.action {
@@ -233,6 +239,21 @@ pub fn outcome_of(target: Option<String>, times: Option<u32>) -> ConditionOutcom
             times: times.unwrap_or(DEFAULT_ROUNDS),
         },
         None => ConditionOutcome::End,
+    }
+}
+
+/// `None` leaves each failure to the user. The time between the attempts stays as it was.
+pub fn retry_of(times: Option<u32>, before: Option<StepRetry>) -> Option<StepRetry> {
+    Some(StepRetry {
+        times: times?,
+        after_secs: before.map_or(DEFAULT_RETRY_AFTER, |before| before.after_secs),
+    })
+}
+
+pub fn seconds_text(seconds: u32) -> String {
+    match seconds {
+        seconds if seconds.is_multiple_of(60) => minutes_text(seconds / 60),
+        seconds => format!("{seconds} 秒"),
     }
 }
 

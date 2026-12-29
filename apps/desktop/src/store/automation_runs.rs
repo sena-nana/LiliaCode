@@ -15,6 +15,8 @@ pub enum RunState {
     Running,
     /// It goes on by itself later.
     Waits,
+    /// A step failed and is tried again by itself later.
+    Retries,
     NeedsYou,
     Succeeded,
     Skipped,
@@ -25,7 +27,10 @@ pub enum RunState {
 
 impl RunState {
     pub const fn is_open(self) -> bool {
-        matches!(self, Self::Running | Self::Waits | Self::NeedsYou)
+        matches!(
+            self,
+            Self::Running | Self::Waits | Self::Retries | Self::NeedsYou
+        )
     }
 
     pub const fn label(self) -> &'static str {
@@ -33,6 +38,7 @@ impl RunState {
             Self::Pending => "还没有运行",
             Self::Running => "运行中",
             Self::Waits => "等待中",
+            Self::Retries => "等待重试",
             Self::NeedsYou => "等你处理",
             Self::Succeeded => "成功",
             Self::Skipped => "已跳过",
@@ -56,7 +62,8 @@ fn state_of(
         ProductWorkflowRunStatus::Interrupted => RunState::Interrupted,
         ProductWorkflowRunStatus::Cancelled => RunState::Stopped,
         ProductWorkflowRunStatus::Waiting => match attempt.and_then(|one| one.waits_for) {
-            Some(StepWait::Event | StepWait::Retry) => RunState::Waits,
+            Some(StepWait::Event) => RunState::Waits,
+            Some(StepWait::Retry) => RunState::Retries,
             // The answer was given, but the turn is not over.
             Some(StepWait::Answer) if is_answered(store, attempt) => RunState::Running,
             _ => RunState::NeedsYou,

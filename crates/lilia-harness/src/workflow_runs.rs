@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lilia_contracts::{
     ConversationId, ProductError, ProductResult, ProductRole, ProductWorkflowRun,
-    ProductWorkflowRunStatus as Status, ProjectId, StepWait, TaskId, WorkflowAction,
+    ProductWorkflowRunStatus as Status, ProjectId, StepRetry, StepWait, TaskId, WorkflowAction,
     WorkflowDefinition, WorkflowRunId, WorkflowStepRun,
 };
 use lilia_product::workflow::{self, RunAction, RunDecision, TEMPLATE_ID};
@@ -84,6 +84,16 @@ pub struct AttemptView {
     pub comment: Option<String>,
     /// `None` if there is no conversation, or no longer.
     pub conversation_id: Option<ConversationId>,
+    /// If it waits to begin by itself after one that failed.
+    pub planned_retry: Option<PlannedRetry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedRetry {
+    /// Why the attempt before failed, in words for the user.
+    pub failure: Option<String>,
+    /// How many more can follow by themselves after this one.
+    pub more: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -287,6 +297,11 @@ impl LiliaHarnessRuntime {
                     }))
                 }
                 (Status::Interrupted, _) => AttentionReason::Interrupted,
+                (Status::Waiting, Some(StepWait::Retry)) => {
+                    // Its conversation failed, but nobody has to do anything about that yet.
+                    said.extend(last.conversation_id.clone());
+                    continue;
+                }
                 // The conversation says what the agent asks.
                 _ => continue,
             };
@@ -458,10 +473,27 @@ fn steps_of(
             kind,
             role: agent.and_then(|agent| agent.role),
             agent: who.map(str::to_owned),
-            attempt: current.get(&at).map(|attempt| attempt_of(store, attempt)),
+            attempt: current.get(&at).map(|attempt| AttemptView {
+                planned_retry: (attempt.waits_for == Some(StepWait::Retry))
+                    .then(|| planned_retry(run, attempt, agent?.retry))
+                    .flatten(),
+                ..attempt_of(store, attempt)
+            }),
         }
     });
     views.collect()
+}
+
+fn planned_retry(
+    run: &ProductWorkflowRun,
+    planned: &WorkflowStepRun,
+    retry: Option<StepRetry>,
+) -> Option<PlannedRetry> {
+    let before = run.steps.iter().rev().nth(1);
+    Some(PlannedRetry {
+        failure: before.and_then(|failed| failed.error.clone()),
+        more: workflow::retries_left(run, &planned.step_id, retry?),
+    })
 }
 
 fn attempt_of(store: &SqliteProductStore, attempt: &WorkflowStepRun) -> AttemptView {
@@ -479,5 +511,6 @@ fn attempt_of(store: &SqliteProductStore, attempt: &WorkflowStepRun) -> AttemptV
         error: attempt.error.clone(),
         comment: attempt.comment.clone(),
         conversation_id: attempt.conversation_id.as_ref().filter(exists).cloned(),
+        planned_retry: None,
     }
 }
