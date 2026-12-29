@@ -772,9 +772,9 @@ fn the_window_stays_usable_while_an_interface_is_switched_on() {
     restart.join().unwrap();
 }
 
-/// Cards that are as full as they can be do not slow the conversation down.
+/// Cards that are as full as they can be open with a limited amount of work.
 #[test]
-fn full_cards_open_about_as_fast_as_ordinary_steps() {
+fn full_cards_take_a_limited_amount_of_work_to_open() {
     let (home, repository) = (tempfile::tempdir().unwrap(), repository());
     let column =
         |n: usize| json!({ "label": format!("{n}"), "path": "", "tones": { "1": "success" } });
@@ -793,26 +793,25 @@ fn full_cards_open_about_as_fast_as_ordinary_steps() {
     let names: Vec<String> = (0..20).map(|call| format!("call-{call}")).collect();
     let calls = names.iter().map(|id| (id.as_str(), "one.run", json!({})));
     let conversation = run(&mut desk, &adapter, None, "很多结果", calls.collect());
-    let fastest = |desk: &mut Desk| {
-        let times = (0..5).map(|_| {
-            let project = desk.store().shell().active_project_id().get_untracked();
-            desk.send(ShellMsg::NewConversationInProject(project));
-            let started = Instant::now();
-            let cx = desk.document.context_mut();
-            desk.app
-                .select_conversation(WindowId::PRIMARY, cx, &conversation)
-                .unwrap();
-            desk.layout();
-            started.elapsed()
-        });
-        times.min().unwrap()
+    // What takes the time. It is the same on a busy machine.
+    let open = |desk: &mut Desk| {
+        let project = desk.store().shell().active_project_id().get_untracked();
+        desk.send(ShellMsg::NewConversationInProject(project));
+        let cx = desk.document.context_mut();
+        desk.app
+            .select_conversation(WindowId::PRIMARY, cx, &conversation)
+            .unwrap();
+        desk.layout();
+        let work = desk.document.context().last_work_counters();
+        (work.entities_spawned, work.layout_measure_nodes)
     };
-    let ordinary = fastest(&mut desk);
+    let ordinary = open(&mut desk);
     switch_interface(&mut desk, "one", true);
-    let with_cards = fastest(&mut desk);
+    let with_cards = open(&mut desk);
     assert_eq!(cards(&desk).len(), 20);
-    println!("20 full cards: ordinary {ordinary:?}, cards {with_cards:?}");
-    assert!(with_cards < ordinary * 2 + Duration::from_millis(500));
+    println!("nodes and measurements: ordinary {ordinary:?}, cards {with_cards:?}");
+    assert!(with_cards.0 < ordinary.0 + 20 * 400);
+    assert!(with_cards.1 < ordinary.1 + 20 * 800);
 
     let last = cards(&desk).pop().unwrap();
     let toggle = target_ids::timeline_expand_target_id(&last);
