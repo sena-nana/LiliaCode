@@ -63,6 +63,8 @@ jobs:
       - uses: mozilla-actions/sccache-action@v0.0.10
       - uses: Swatinem/rust-cache@v2
       - run: cargo xtask verify
+      - name: Check that pinned commits are on the upstream main branch
+        run: cargo xtask pin-check --upstream
 
   native-agent-debug:
     name: Verify Native Agent Debug

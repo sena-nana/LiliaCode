@@ -26,6 +26,6 @@ cargo xtask agent-debug
 ```
 
 - `pin-check` 检查提交是否固定、一致并与锁文件相符，可离线运行，`verify` 已包含它。
-- `pin-check --upstream` 需要网络，另外检查每个 Git 依赖的提交是否在上游 `main` 上，不在时列出对应仓库和提交。
+- `pin-check --upstream` 需要网络，另外检查每个 Git 依赖的提交是否在上游 `main` 上，不在时列出对应仓库和提交。CI 会运行这项检查。
 - `agent-debug` 的截图要实际查看：NanaUI 的布局和绘制变化不一定使测试失败。
 - 渲染、滚动或动画路径有变化时，再运行 `cargo xtask performance`。
