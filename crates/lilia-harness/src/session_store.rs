@@ -27,6 +27,13 @@ struct ObservedSessionVersion {
     updated_at: i64,
 }
 
+pub(crate) struct StoredDigest {
+    pub(crate) session_id: String,
+    /// Unix epoch milliseconds.
+    pub(crate) updated_at_ms: i64,
+    pub(crate) digest: Arc<SessionDigest>,
+}
+
 pub(crate) enum SessionSince {
     Missing,
     Same,
@@ -135,31 +142,31 @@ impl SqliteSessionPersistence {
         Ok(ids)
     }
 
-    /// Lists all persisted sessions with their SQLite `updated_at` unix-ms timestamp without
-    /// mutating `observed_versions`. Malformed session payloads are skipped so one corrupted
-    /// row does not break global telemetry aggregation.
-    pub fn list_sessions_with_updated_at(&self) -> Result<Vec<(AgentSession, i64)>, HarnessError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| HarnessError::Persistence("session store mutex poisoned".into()))?;
-        let mut stmt = conn
-            .prepare("SELECT payload_json, updated_at FROM agent_sessions ORDER BY rowid ASC")
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (payload, updated_at) =
-                row.map_err(|err| HarnessError::Persistence(err.to_string()))?;
-            if let Ok(session) = serde_json::from_str::<AgentSession>(&payload) {
-                out.push((session, updated_at));
+    /// The digests of all sessions, the oldest first. Holds one log at a time. A session that
+    /// cannot be read is left out.
+    pub(crate) fn digests(&self) -> Result<Vec<StoredDigest>, HarnessError> {
+        let stored = {
+            let conn = lock(&self.conn);
+            let mut rows = conn
+                .prepare("SELECT session_id, updated_at FROM agent_sessions ORDER BY rowid ASC")
+                .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+            rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .and_then(|rows| rows.collect::<Result<Vec<(String, i64)>, _>>())
+                .map_err(|err| HarnessError::Persistence(err.to_string()))?
+        };
+        let mut digests = Vec::with_capacity(stored.len());
+        for (session_id, updated_at_ms) in stored {
+            match self.digest(&session_id) {
+                Ok(Some(digest)) => digests.push(StoredDigest {
+                    session_id,
+                    updated_at_ms,
+                    digest,
+                }),
+                Ok(None) | Err(HarnessError::Serialization(_)) => {}
+                Err(error) => return Err(error),
             }
         }
-        Ok(out)
+        Ok(digests)
     }
 
     /// Returns the local timezone offset from UTC in seconds, as reported by SQLite's localtime.

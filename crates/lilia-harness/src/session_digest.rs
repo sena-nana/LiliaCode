@@ -1,4 +1,4 @@
-//! The little that a project overview needs of a session, whose log can be megabytes.
+//! The little that overviews and statistics need of a session, whose log can be megabytes.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -21,9 +21,12 @@ pub(crate) struct SessionDigest {
     pub(crate) unreported: Vec<(String, i64)>,
     /// The turn the log ends in, if it did not end.
     pub(crate) open_turn: Option<String>,
-    /// The turns whose message is in the log, each with the time it was sent, 0 if that was not
-    /// recorded.
-    pub(crate) sent: Vec<(String, i64)>,
+    /// The messages of the user.
+    pub(crate) sent: Vec<RecordedMessage>,
+    /// The final answers.
+    pub(crate) answered: Vec<RecordedMessage>,
+    /// All that the model is given, with the results of tools.
+    pub(crate) message_count: usize,
     /// Each with the time it was started.
     pub(crate) subagent_sessions: Vec<(String, i64)>,
     /// The sessions whose earlier turns were summarized in this one.
@@ -36,6 +39,15 @@ pub(crate) struct SessionDigest {
 }
 
 /// Copies of an event in other sessions have the same ids and time.
+#[derive(Debug)]
+pub(crate) struct RecordedMessage {
+    pub(crate) turn_id: String,
+    pub(crate) event_id: String,
+    /// Unix epoch milliseconds, 0 if it was not recorded.
+    pub(crate) at_ms: i64,
+}
+
+/// Has the ids and the time of [`RecordedMessage`].
 #[derive(Debug)]
 pub(crate) struct RecordedUsage {
     pub(crate) turn_id: String,
@@ -124,6 +136,7 @@ impl SessionDigest {
         let mut digest = Self {
             profile_id: session.profile_id.clone(),
             subagent_model: SubagentModel::of(session),
+            message_count: session.messages.len(),
             compacted_from: compacted_from(&session.events).map(str::to_owned).collect(),
             ..Self::default()
         };
@@ -133,9 +146,15 @@ impl SessionDigest {
         for envelope in &session.events {
             let at_ms = i64::try_from(envelope.meta.timestamp_unix_ms).unwrap_or(0);
             digest.last_event_at = digest.last_event_at.max(at_ms);
+            let message = |turn_id: &String| RecordedMessage {
+                turn_id: turn_id.clone(),
+                event_id: envelope.meta.event_id.clone(),
+                at_ms,
+            };
             match &envelope.event {
-                AgentEvent::UserMessage { turn_id, .. } => {
-                    digest.sent.push((turn_id.clone(), at_ms));
+                AgentEvent::UserMessage { turn_id, .. } => digest.sent.push(message(turn_id)),
+                AgentEvent::FinalResponse { turn_id, .. } => {
+                    digest.answered.push(message(turn_id));
                 }
                 AgentEvent::Usage { turn_id, .. } => {
                     let usage = increases.next(envelope).unwrap_or_default();

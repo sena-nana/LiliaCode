@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use mutsuki_agent_contracts::{AgentEvent, AgentSession, AgentUsage};
+use mutsuki_agent_contracts::AgentUsage;
 use serde::{Deserialize, Serialize};
 
-use crate::answered_by::{AnsweredBy, PricedModel, by_answering_model, priced_model};
+use crate::answered_by::{PricedModel, priced_model};
 use crate::pricing::{
     estimate_usage_cost_usd_for_protocol, input_tokens_exclude_cache_for_protocol,
     lookup_model_spec,
 };
-use crate::session_digest::UsageIncreases;
+use crate::session_digest::SessionDigest;
 
 pub const DEFAULT_USAGE_HEATMAP_WEEKS: usize = 26;
 
@@ -82,7 +82,8 @@ pub struct GlobalUsageStats {
 }
 
 pub struct SessionUsageInput<'a> {
-    pub session: &'a AgentSession,
+    pub session_id: &'a str,
+    pub(crate) digest: &'a SessionDigest,
     pub updated_at_ms: i64,
     /// What answered where the log does not say it.
     pub model_id: Option<String>,
@@ -171,39 +172,22 @@ struct LogEntry {
 }
 
 fn session_logs<'a>(records: &'a [SessionUsageInput<'a>]) -> Vec<SessionLog<'a>> {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Kind {
+        Sent,
+        Answered,
+        Usage,
+    }
     let mut counted = HashSet::new();
     records
         .iter()
         .map(|input| {
-            let mut increases = UsageIncreases::default();
-            let mut log = SessionLog {
-                input,
-                entries: Vec::new(),
-                has_message_events: false,
-            };
+            let digest = input.digest;
             let otherwise = (input.model_id.clone(), input.protocol_family.clone());
-            for envelope in &input.session.events {
-                let usage = increases.next(envelope).map(|increase| {
-                    let shares = by_answering_model(envelope, increase).into_iter();
-                    let model = |by: Option<AnsweredBy>| {
-                        priced_model(by.as_ref(), &otherwise, input.protocol_of)
-                    };
-                    shares.map(|(by, usage)| (model(by), usage)).collect()
-                });
-                let turn_id = match &envelope.event {
-                    AgentEvent::UserMessage { turn_id, .. }
-                    | AgentEvent::FinalResponse { turn_id, .. } => {
-                        log.has_message_events = true;
-                        turn_id
-                    }
-                    AgentEvent::Usage { turn_id, .. } => turn_id,
-                    _ => continue,
-                };
-                let meta = &envelope.meta;
-                let kind = std::mem::discriminant(&envelope.event);
-                if counted.insert((kind, turn_id, &meta.event_id, meta.timestamp_unix_ms)) {
-                    let recorded_at = i64::try_from(meta.timestamp_unix_ms).unwrap_or(0);
-                    log.entries.push(LogEntry {
+            let mut entries = Vec::new();
+            let mut add = |kind, turn_id: &'a str, event_id: &'a str, recorded_at, usage| {
+                if counted.insert((kind, turn_id, event_id, recorded_at)) {
+                    entries.push(LogEntry {
                         at_ms: if recorded_at > 0 {
                             recorded_at
                         } else {
@@ -212,8 +196,40 @@ fn session_logs<'a>(records: &'a [SessionUsageInput<'a>]) -> Vec<SessionLog<'a>>
                         usage,
                     });
                 }
+            };
+            for (kind, messages) in [
+                (Kind::Sent, &digest.sent),
+                (Kind::Answered, &digest.answered),
+            ] {
+                for message in messages {
+                    add(
+                        kind,
+                        &message.turn_id,
+                        &message.event_id,
+                        message.at_ms,
+                        None,
+                    );
+                }
             }
-            log
+            for entry in &digest.usage {
+                let shares = entry.usage.iter().map(|(by, usage)| {
+                    let model = priced_model(by.as_ref(), &otherwise, input.protocol_of);
+                    (model, usage.clone())
+                });
+                let shares = Some(shares.collect());
+                add(
+                    Kind::Usage,
+                    &entry.turn_id,
+                    &entry.event_id,
+                    entry.at_ms,
+                    shares,
+                );
+            }
+            SessionLog {
+                input,
+                entries,
+                has_message_events: !digest.sent.is_empty() || !digest.answered.is_empty(),
+            }
         })
         .collect()
 }
@@ -300,7 +316,7 @@ fn compute_range_stats(
                         daily_sessions
                             .entry(day_idx)
                             .or_default()
-                            .insert(record.session.session_id.clone());
+                            .insert(record.session_id.to_owned());
 
                         let hour = usize::from(local_hour_from_unix_ms(raw_ts, tz_offset_secs));
                         hourly_tokens[hour] = hourly_tokens[hour].saturating_add(event_total);
@@ -309,14 +325,14 @@ fn compute_range_stats(
             }
         }
 
-        if !log.has_message_events && !record.session.messages.is_empty() {
+        if !log.has_message_events && record.digest.message_count > 0 {
             let fallback_in_range = if fallback_ts > 0 {
                 day_in_range(local_day_from_unix_ms(fallback_ts, tz_offset_secs))
             } else {
                 range_days.is_none()
             };
             if fallback_in_range {
-                session_messages = record.session.messages.len() as u64;
+                session_messages = record.digest.message_count as u64;
             }
         }
 
@@ -562,12 +578,12 @@ pub fn compute_global_usage_stats(
 
 #[cfg(test)]
 mod tests {
-    use mutsuki_agent_contracts::{AgentEventEnvelope, AgentEventMeta};
+    use mutsuki_agent_contracts::{AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentSession};
     use mutsuki_agent_sdk::{session_cell_ref, session_resource_ref};
 
     use super::*;
 
-    fn make_session_with_usage(id: &str, events: Vec<(u64, AgentUsage)>) -> AgentSession {
+    fn make_session_with_usage(id: &str, events: Vec<(u64, AgentUsage)>) -> SessionDigest {
         let mut session = AgentSession::new(
             id,
             "lilia.profile.standard",
@@ -605,7 +621,7 @@ mod tests {
                 event: AgentEvent::Usage { turn_id, usage },
             });
         }
-        session
+        SessionDigest::of(&session)
     }
 
     #[test]
@@ -674,21 +690,24 @@ mod tests {
 
         let inputs = vec![
             SessionUsageInput {
-                session: &s1,
+                session_id: "s1",
+                digest: &s1,
                 updated_at_ms: 0,
                 model_id: Some("deepseek-chat".into()),
                 protocol_family: Some("openai.chat-completions".into()),
                 protocol_of: &|_| None,
             },
             SessionUsageInput {
-                session: &s2,
+                session_id: "s2",
+                digest: &s2,
                 updated_at_ms: dec7_local_ms,
                 model_id: Some("claude-sonnet-4".into()),
                 protocol_family: Some("anthropic.messages".into()),
                 protocol_of: &|_| None,
             },
             SessionUsageInput {
-                session: &s3,
+                session_id: "s3",
+                digest: &s3,
                 updated_at_ms: old_ms as i64,
                 model_id: Some("deepseek-chat".into()),
                 protocol_family: Some("openai.chat-completions".into()),
@@ -754,7 +773,8 @@ mod tests {
             ],
         );
         let inputs = vec![SessionUsageInput {
-            session: &s,
+            session_id: "s-streak",
+            digest: &s,
             updated_at_ms: now_ms,
             model_id: None,
             protocol_family: None,

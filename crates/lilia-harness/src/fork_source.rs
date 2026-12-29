@@ -23,12 +23,12 @@ impl LiliaHarnessRuntime {
         let Some(digest) = persistence.digest(binding.agent_session.as_str())? else {
             return Ok(None);
         };
-        if digest.sent.iter().any(|(_, at_ms)| *at_ms == 0) {
+        if digest.sent.iter().any(|sent| sent.at_ms == 0) {
             return Ok(None);
         }
         // What was copied is older than the fork.
         let mut sent = digest.sent.iter().rev();
-        let copied = sent.find(|(_, at_ms)| *at_ms < conversation.created_at);
-        Ok(copied.map(|(turn_id, _)| turn_id.clone()))
+        let copied = sent.find(|sent| sent.at_ms < conversation.created_at);
+        Ok(copied.map(|sent| sent.turn_id.clone()))
     }
 }

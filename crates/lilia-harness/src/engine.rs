@@ -128,7 +128,7 @@ use crate::provider_config::LiliaModelLimits;
 use crate::proxy_bridge::{LocalProxyBridge, is_non_loopback_http_endpoint};
 use crate::sent_message::SentMessage;
 use crate::session_digest::UsageIncreases;
-use crate::session_store::SqliteSessionPersistence;
+use crate::session_store::{SqliteSessionPersistence, StoredDigest};
 use crate::subagent::{
     SessionWorkspaceOverrides, StartedBy, SubagentExecutionResult, SubagentHookDecision,
     SubagentManager, SubagentModel, SubagentNode, SubagentSpawnRequest, SubagentToolHook,
@@ -5415,59 +5415,61 @@ impl LiliaAgentEngine {
         &self,
         session_overrides: &HashMap<String, (Option<String>, Option<String>)>,
     ) -> Result<crate::usage_stats::GlobalUsageStats, HarnessError> {
-        let persisted = self.persistence.list_sessions_with_updated_at()?;
+        let stored = self.persistence.digests()?;
         let mut session_overrides = session_overrides.clone();
-        let compacted_from: HashMap<&str, Vec<&str>> = persisted
+        let compacted_from: HashMap<&str, &[String]> = stored
             .iter()
-            .map(|(session, _)| {
-                let sources = crate::compact::compacted_from(&session.events);
-                (session.session_id.as_str(), sources.collect())
+            .map(|session| {
+                let sources = session.digest.compacted_from.as_slice();
+                (session.session_id.as_str(), sources)
             })
             .collect();
         // The oldest log that names a compacted session belongs to its conversation, not a fork.
-        for (session, _) in &persisted {
+        for session in &stored {
             let Some(own) = session_overrides.get(&session.session_id).cloned() else {
                 continue;
             };
             let mut open = vec![session.session_id.as_str()];
             while let Some(current) = open.pop() {
-                for source in compacted_from.get(current).into_iter().flatten() {
-                    if !session_overrides.contains_key(*source) {
-                        session_overrides.insert((*source).to_owned(), own.clone());
+                for source in compacted_from.get(current).copied().into_iter().flatten() {
+                    if !session_overrides.contains_key(source) {
+                        session_overrides.insert(source.clone(), own.clone());
                         open.push(source);
                     }
                 }
             }
         }
-        let own_model = |session: &AgentSession| {
+        let own_model = |session: &StoredDigest| {
             let (model_override, provider_override) = session_overrides
                 .get(&session.session_id)
                 .cloned()
                 .unwrap_or_default();
-            self.priced_model(&session.profile_id, model_override, provider_override)
+            self.priced_model(
+                &session.digest.profile_id,
+                model_override,
+                provider_override,
+            )
         };
         // The oldest log that names a subagent is the one it was started in.
-        let mut parents: HashMap<String, &AgentSession> = HashMap::new();
-        for (session, _) in &persisted {
-            for node in project_subagent_tree(&session.events) {
-                if let Some(child) = node.child_session_id {
-                    parents.entry(child).or_insert(session);
-                }
+        let mut parents: HashMap<&str, &StoredDigest> = HashMap::new();
+        for session in &stored {
+            for (child, _) in &session.digest.subagent_sessions {
+                parents.entry(child).or_insert(session);
             }
         }
         let protocol_of = |provider: &str| self.protocol_for_provider(provider);
-        let inputs: Vec<crate::usage_stats::SessionUsageInput<'_>> = persisted
+        let inputs: Vec<crate::usage_stats::SessionUsageInput<'_>> = stored
             .iter()
-            .map(|(session, updated_at_ms)| {
-                let (model_id, protocol_family) = match parents.get(&session.session_id) {
-                    Some(parent) => {
-                        self.priced_subagent_model(&SubagentModel::of(session), own_model(parent))
-                    }
+            .map(|session| {
+                let (model_id, protocol_family) = match parents.get(session.session_id.as_str()) {
+                    Some(parent) => self
+                        .priced_subagent_model(&session.digest.subagent_model, own_model(parent)),
                     None => own_model(session),
                 };
                 crate::usage_stats::SessionUsageInput {
-                    session,
-                    updated_at_ms: *updated_at_ms,
+                    session_id: &session.session_id,
+                    digest: &session.digest,
+                    updated_at_ms: session.updated_at_ms,
                     model_id,
                     protocol_family,
                     protocol_of: &protocol_of,

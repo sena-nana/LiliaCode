@@ -28,8 +28,8 @@ impl LiliaHarnessRuntime {
             for undo in &mut undos {
                 let undone_at = i64::try_from(undo.at_unix_ms).unwrap_or(i64::MAX);
                 let mut sent = digest.sent.iter().rev();
-                let before = sent.find(|(_, at_ms)| *at_ms < undone_at);
-                undo.after_turn = before.map(|(turn, _)| turn.clone());
+                let before = sent.find(|sent| sent.at_ms < undone_at);
+                undo.after_turn = before.map(|sent| sent.turn_id.clone());
             }
         }
         Ok(undos)
