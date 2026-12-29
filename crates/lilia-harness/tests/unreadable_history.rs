@@ -10,7 +10,7 @@ use lilia_harness::{
 };
 use lilia_storage::LiliaDataPaths;
 use serde_json::json;
-use support::{FailingLogs, ScriptedAdapter, text};
+use support::{FailingLogs, ScriptedAdapter, damage_database, text};
 
 fn open(home: &Path, adapter: &Arc<ScriptedAdapter>) -> LiliaHarnessRuntime {
     let workspace = home.join("workspace");
@@ -61,13 +61,10 @@ fn stored(home: &Path, session: &str) -> String {
 
 /// Cuts the end off, as a write that was not finished does.
 fn damage(home: &Path, session: &str) -> String {
-    logs(home)
-        .execute(
-            "UPDATE agent_sessions SET payload_json = substr(payload_json, 1, 200)
-             WHERE session_id = ?1",
-            [session],
-        )
-        .unwrap();
+    let logs = logs(home);
+    let cut = "UPDATE agent_sessions SET payload_json = substr(payload_json, 1, 200)
+               WHERE session_id = ?1";
+    logs.execute(cut, [session]).unwrap();
     stored(home, session)
 }
 
@@ -124,6 +121,9 @@ fn a_history_that_cannot_be_read_is_kept_and_harms_no_other_conversation() {
     runtime.delete_conversation(&damaged).unwrap();
     let left = runtime.list_conversations().unwrap();
     assert_eq!(left.iter().map(|one| &one.id).collect::<Vec<_>>(), [&other]);
+    drop(runtime);
+    let runtime = open(home.path(), &adapter);
+    assert_eq!(runtime.conversation_recovery_diagnostics(), []);
 }
 
 #[test]
@@ -152,6 +152,34 @@ fn a_history_that_the_database_does_not_give_now_is_not_damaged() {
     drop(failing);
     runtime.run_conversation_prompt(&chat, "go on").unwrap();
     assert_eq!(runtime.conversation_messages(&chat).unwrap().len(), 4);
+}
+
+#[test]
+fn a_damaged_database_is_told_from_one_that_fails_for_a_while() {
+    let home = tempfile::tempdir().unwrap();
+    let long = "0123456789".repeat(5_000);
+    let adapter = ScriptedAdapter::with_script(|_| text("ok"));
+    let runtime = open(home.path(), &adapter);
+    let [chat, other] = [long.as_str(), "hi"].map(|prompt| {
+        let id = runtime.create_conversation(None, "Chat").unwrap().id;
+        runtime.run_conversation_prompt(&id, prompt).unwrap();
+        id
+    });
+    drop(runtime);
+    damage_database(home.path());
+
+    let runtime = open(home.path(), &adapter);
+
+    for refused in [
+        runtime.conversation_messages(&chat).err(),
+        runtime.run_conversation_prompt(&chat, "go on").err(),
+    ] {
+        assert!(
+            matches!(refused, Some(HarnessError::DatabaseDamaged)),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(runtime.conversation_messages(&other).unwrap().len(), 2);
 }
 
 #[test]

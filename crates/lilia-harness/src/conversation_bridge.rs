@@ -65,6 +65,7 @@ use crate::project_overview::spent_usd;
 use crate::prompt_engine::ResolvedPromptTarget;
 use crate::run_state::{ActiveRun, ConversationRunState};
 use crate::sent_message::{self, SentMessage};
+use crate::session_recovery::recover_missed;
 use crate::subagent::{
     StartedBy, SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
     SubagentWorktreeMergeResult, child_session_id,
@@ -318,7 +319,7 @@ impl<'a> LiliaConversationBridge<'a> {
         if is_waiting && let Err(stopped) = self.unless_turn_over(conversation_id) {
             let turns = [turn_id.to_owned()];
             let reason = "Tool execution was cancelled before completion.";
-            self.engine.close_turns(session_id, &turns, reason);
+            let _ = self.engine.close_turns(session_id, &turns, reason);
             return Err(stopped);
         }
         Ok(result)
@@ -752,6 +753,10 @@ impl<'a> LiliaConversationBridge<'a> {
         conversation_id: &ConversationId,
     ) -> Result<ConversationAccessState, HarnessError> {
         let conversation = self.product_store.get_conversation(conversation_id)?;
+        let session = self.bound_session(conversation_id)?;
+        if let Some(session) = session {
+            recover_missed(self.engine, self.product_store, conversation_id, &session)?;
+        }
         if conversation.archived {
             return Ok(ConversationAccessState::ReadOnly(
                 ConversationReadOnlyReason::ConversationArchived,
@@ -1917,8 +1922,9 @@ impl<'a> LiliaConversationBridge<'a> {
             waiting.retain(|one| turn_id.is_none_or(|turn| one == turn));
             let subagents = self.engine.subagent_manager();
             subagents.abort_for_parent(&session_id, StartedBy::Runs)?;
-            self.engine
-                .close_turns(&session_id, &waiting, "The user ended the workflow run.");
+            let _ =
+                self.engine
+                    .close_turns(&session_id, &waiting, "The user ended the workflow run.");
             self.engine
                 .permission_modes()
                 .end_mode_of_run(conversation_id);
@@ -1979,7 +1985,8 @@ impl<'a> LiliaConversationBridge<'a> {
             .is_ok()
         {
             let turns = [turn_id.to_owned()];
-            self.engine
+            let _ = self
+                .engine
                 .close_turns(session_id, &turns, "cancelled before the turn began");
         }
     }
@@ -3869,7 +3876,7 @@ impl<'a> LiliaConversationBridge<'a> {
             // The turn goes on in the source only.
             let open_turns = open_and_waiting_turns(&session);
             if !open_turns.is_empty() {
-                self.engine.close_turns(
+                let _ = self.engine.close_turns(
                     &session.session_id,
                     &open_turns,
                     "Not finished in this fork of the conversation.",
@@ -4599,10 +4606,9 @@ impl<'a> LiliaConversationBridge<'a> {
         let Some(binding) = bindings.first() else {
             return Ok(Vec::new());
         };
-        Ok(self
-            .engine
-            .get_session(binding.agent_session.as_str())?
-            .messages)
+        let session = binding.agent_session.as_str();
+        recover_missed(self.engine, self.product_store, conversation_id, session)?;
+        Ok(self.engine.get_session(session)?.messages)
     }
 
     pub fn conversation_trajectory(
@@ -4793,7 +4799,7 @@ impl<'a> LiliaConversationBridge<'a> {
         match self.engine.find_session(&log) {
             Ok(Some(session)) => {
                 let open = crate::session_store::detect_interrupted_turns(&session);
-                self.engine.close_turns_of_subagent(&log, &open);
+                self.engine.close_turns_of_subagent(&log, &open)?;
             }
             Err(error) if !error.is_log_lost() => return Err(error),
             // Refused below.

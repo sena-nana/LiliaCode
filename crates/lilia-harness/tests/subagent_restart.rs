@@ -24,7 +24,7 @@ use mutsuki_agent_contracts::{
     SubAgentRunStatus,
 };
 use serde_json::{Value, json};
-use support::{Reply, ScriptedAdapter, text, tool_call};
+use support::{FailingLogs, Reply, ScriptedAdapter, text, tool_call};
 
 const HOME: &str = "LILIA_TEST_SUBAGENT_HOME";
 const DIES: &str = "LILIA_TEST_SUBAGENT_DIES";
@@ -371,6 +371,59 @@ fn a_result_that_nobody_received_before_the_program_died_is_delivered_once() {
     let runtime = open(home.path(), &adapter);
     runtime.run_conversation_prompt(&chat, "still?").unwrap();
     assert_eq!(deliveries(), 1);
+}
+
+#[test]
+fn a_result_is_delivered_although_the_database_did_not_give_the_conversation_at_first() {
+    let home = tempfile::tempdir().unwrap();
+    let chat = kill(home.path(), "before the delivery", &json!({}));
+    let is_parent = "session_id NOT LIKE 'sess-subagent-%'";
+    let failing = FailingLogs::new(home.path(), "next_event_sequence", is_parent);
+    let adapter = ScriptedAdapter::new(vec![text("ok")]);
+    let runtime = open(home.path(), &adapter);
+    drop(failing);
+
+    for _ in 0..2 {
+        runtime.run_conversation_prompt(&chat, "go on").unwrap();
+    }
+
+    let requests = adapter.requests();
+    let told = requests.iter().map(last_user);
+    let deliveries = told.filter(|message| message.contains("CHILD FINDINGS"));
+    assert_eq!(deliveries.count(), 1);
+}
+
+#[test]
+fn a_result_whose_log_the_database_did_not_give_at_first_is_delivered_once() {
+    for starts_again in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let chat = kill(home.path(), "before the delivery", &json!({}));
+        let is_child = "session_id LIKE 'sess-subagent-%'";
+        let failing = FailingLogs::new(home.path(), "next_event_sequence", is_child);
+        let adapter = ScriptedAdapter::new(vec![text("ok")]);
+        let mut runtime = open(home.path(), &adapter);
+        for _ in 0..2 {
+            let refused = runtime.run_conversation_prompt(&chat, "go on");
+            assert!(matches!(refused, Err(HarnessError::Persistence(_))));
+        }
+        if starts_again {
+            drop((runtime, failing));
+            runtime = open(home.path(), &adapter);
+        } else {
+            drop(failing);
+        }
+
+        for _ in 0..2 {
+            runtime.run_conversation_prompt(&chat, "go on").unwrap();
+        }
+
+        let node = only_subagent(&runtime, &chat);
+        assert_eq!(node.status, SubAgentRunStatus::Completed);
+        let requests = adapter.requests();
+        let told = requests.iter().map(last_user);
+        let deliveries = told.filter(|message| message.contains("CHILD FINDINGS"));
+        assert_eq!(deliveries.count(), 1, "starts again: {starts_again}");
+    }
 }
 
 #[test]

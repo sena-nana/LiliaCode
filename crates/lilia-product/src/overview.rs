@@ -65,7 +65,7 @@ pub enum AttentionReason {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RunFailure {
     /// The kind of the error, such as `agent.adapter.timeout`.
     pub code: String,

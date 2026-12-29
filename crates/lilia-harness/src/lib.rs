@@ -49,6 +49,7 @@ mod run_state;
 pub mod runtime;
 mod sent_message;
 mod session_digest;
+mod session_recovery;
 pub mod session_store;
 pub mod subagent;
 mod subagent_approval;

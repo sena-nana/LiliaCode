@@ -121,6 +121,7 @@ use crate::provider_config::{
 };
 use crate::remote_bridge::{HarnessRemoteCommandHandler, RemoteBridgeServer, SharedHarnessMode};
 use crate::run_state::{ConversationRunState, ConversationRunStates};
+use crate::session_recovery::recover_session;
 use crate::session_store::ensure_session_schema_supported;
 use crate::subagent::{
     SessionWorkspaceOverrides, SubagentApprovalBroker, SubagentExecutionResult,
@@ -722,7 +723,7 @@ impl LiliaHarnessRuntime {
             *guard = boot_diagnostics;
         }
         let _ = runtime.sync_mcp_tools_into_profiles();
-        runtime.conversation_recovery_diagnostics = runtime.recover_conversations();
+        runtime.conversation_recovery_diagnostics = runtime.recover_conversations()?;
         runtime.continue_runs_after_answers();
         Ok(runtime)
     }
@@ -735,8 +736,29 @@ impl LiliaHarnessRuntime {
         let shared_mode = Arc::clone(&self.shared_mode);
         let automation_service = Arc::clone(&self.automation_service);
         let home = self.paths.home().to_path_buf();
+        let executor = move || {
+            let engine = engine.upgrade()?;
+            Some(LiliaTurnExecutor {
+                product_store: Arc::clone(&product_store),
+                product_service: Arc::clone(&product_service),
+                since: engine.conversation_stops().mark(),
+                engine,
+                shared_mode: Arc::clone(&shared_mode),
+                automation_service: Arc::clone(&automation_service),
+                home: home.clone(),
+            })
+        };
+        let of_recovered = executor.clone();
+        self.engine.on_recovered(Arc::new(move |conversation| {
+            of_recovered().map_or(Ok(()), |executor| {
+                let service = &executor.automation_service;
+                service.settle_missed(conversation, &executor)
+            })
+        }));
         self.automation_service
             .watch_conversations(self.engine.run_states());
+        let product_store = Arc::clone(&self.product_store);
+        let automation_service = Arc::clone(&self.automation_service);
         let on_settled = move |conversation: &ConversationId| {
             let _ = automation_service.conversation_is_free(conversation);
             let waits = product_store
@@ -745,18 +767,8 @@ impl LiliaHarnessRuntime {
                     let last = run.as_ref().and_then(|run| run.steps.last());
                     last.is_some_and(|step| step.waits_for == Some(StepWait::Answer))
                 });
-            let Some(engine) = engine.upgrade().filter(|_| waits) else {
+            let Some(executor) = waits.then(&executor).flatten() else {
                 return;
-            };
-            let since = engine.conversation_stops().mark();
-            let executor = LiliaTurnExecutor {
-                product_store: Arc::clone(&product_store),
-                product_service: Arc::clone(&product_service),
-                engine,
-                shared_mode: Arc::clone(&shared_mode),
-                automation_service: Arc::clone(&automation_service),
-                home: home.clone(),
-                since,
             };
             let conversation = conversation.clone();
             // What fails here is found again when the program starts.
@@ -788,7 +800,7 @@ impl LiliaHarnessRuntime {
     /// Fills the run states from the session logs, and remembers which conversations an unexpected
     /// exit cut off until the user continues them. A conversation that cannot be recovered does not
     /// keep the others from opening.
-    fn recover_conversations(&self) -> Vec<ConversationRecoveryDiagnostic> {
+    fn recover_conversations(&self) -> Result<Vec<ConversationRecoveryDiagnostic>, HarnessError> {
         let mut diagnostics = Vec::new();
         let mut report = |session_id: Option<&str>, error: String| {
             diagnostics.push(ConversationRecoveryDiagnostic {
@@ -796,63 +808,35 @@ impl LiliaHarnessRuntime {
                 error,
             });
         };
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let (sessions, unreadable) = self.engine.scan_sessions().unwrap_or_else(|err| {
-            report(None, err.to_string());
-            Default::default()
-        });
-        for session_id in &unreadable {
-            report(
-                Some(session_id),
-                HarnessError::HistoryUnreadable.to_string(),
-            );
+        let scan = self.engine.scan_sessions()?;
+        for (session_id, error) in &scan.failed {
+            let conversation_id = self.product_store.find_conversation_by_session(session_id);
+            // One that was deleted, or a subagent: that one keeps its parent waiting below.
+            if let Ok(None) = conversation_id {
+                continue;
+            }
+            report(Some(session_id), error.to_string());
             // Without a state it would count as one in which nothing was said yet.
-            if let Ok(Some(conversation_id)) =
-                self.product_store.find_conversation_by_session(session_id)
-            {
+            if let Ok(Some(conversation_id)) = conversation_id {
                 let failed = Some(ConversationRunState::Failed);
                 self.engine.run_states().settle(&conversation_id, failed);
             }
-        }
-        for session in &sessions {
-            let session_id = session.session_id.as_str();
-            let conversation_id = self
-                .product_store
-                .find_conversation_by_session(session_id)
-                .unwrap_or_else(|err| {
-                    report(Some(session_id), err.to_string());
-                    None
-                });
-            let interrupted = !session.open_turns.is_empty();
-            // Marked before the turns are closed, so that an exit in between loses nothing.
-            if interrupted
-                && let Some(conversation_id) = &conversation_id
-                && let Err(err) = self.mark_interrupted(conversation_id, now_ms)
-            {
-                report(Some(session_id), err.to_string());
-            }
-            let turns = &session.open_turns;
-            if session.subagents.own.is_some() {
-                self.engine.close_turns_of_subagent(session_id, turns);
-            } else {
-                let reason = "Interrupted by unexpected application exit.";
-                self.engine.close_turns(session_id, turns, reason);
-            }
-            if let Some(conversation_id) = &conversation_id {
-                let state = if interrupted {
-                    Some(ConversationRunState::Failed)
-                } else {
-                    session.state
-                };
-                self.engine.run_states().settle(conversation_id, state);
+            if !matches!(error, HarnessError::HistoryUnreadable) {
+                self.engine.missed_at_startup().insert(session_id.clone());
             }
         }
-        self.engine
-            .subagent_manager()
-            .settle_after_restart(&sessions);
+        for session in &scan.sessions {
+            recover_session(&self.engine, self.product_store.as_ref(), session, |err| {
+                report(Some(&session.session_id), err.to_string());
+            });
+        }
+        let subagents = self.engine.subagent_manager();
+        let waiting = subagents.waiting_for_logs(&scan);
+        let waiting = waiting.into_keys().map(str::to_owned);
+        self.engine.missed_at_startup().extend(waiting);
+        if let Err(err) = subagents.settle_after_restart(&scan, None) {
+            report(None, err.to_string());
+        }
         match self.product_store.list_unreadable_conversations() {
             Ok(unreadable) => {
                 for row in unreadable {
@@ -877,22 +861,7 @@ impl LiliaHarnessRuntime {
         for err in self.automation_service.recover(&self.turn_executor()) {
             report(None, err.to_string());
         }
-        diagnostics
-    }
-
-    fn mark_interrupted(
-        &self,
-        conversation_id: &ConversationId,
-        at_ms: i64,
-    ) -> Result<(), HarnessError> {
-        let mut conversation = self.product_store.get_conversation(conversation_id)?;
-        let expected = conversation.revision.into();
-        conversation.interrupted_at = Some(at_ms);
-        self.product_store
-            .update_conversation(conversation, expected)?;
-        self.product_store
-            .set_failure_seen(conversation_id, false)?;
-        Ok(())
+        Ok(diagnostics)
     }
 
     /// What went wrong while the conversations were recovered at startup.

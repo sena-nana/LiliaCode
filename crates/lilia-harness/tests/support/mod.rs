@@ -63,6 +63,26 @@ impl Drop for FailingLogs {
     }
 }
 
+/// Breaks the session database in the middle of a log that has a very long message of digits. No
+/// program may have it open.
+pub fn damage_database(home: &std::path::Path) {
+    let path = home.join("agent/sessions.sqlite3");
+    let logs = rusqlite::Connection::open(&path).unwrap();
+    logs.execute_batch("DELETE FROM session_summaries; PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    let page_size: i64 = logs
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    drop(logs);
+    // Each page of a long log begins with the number of the next one.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let pages = bytes.chunks_exact_mut(usize::try_from(page_size).unwrap());
+    let is_of_log = |page: &&mut [u8]| page[4..].iter().all(u8::is_ascii_digit);
+    // Some may not be in use any more.
+    pages.filter(is_of_log).for_each(|page| page[..4].fill(0));
+    std::fs::write(&path, bytes).unwrap();
+}
+
 /// Keeps tests away from the keyring of the machine. The store is shared by the whole test process.
 pub fn use_in_memory_credentials() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
@@ -258,6 +278,7 @@ pub fn forget_answering_models(home: &std::path::Path) {
         )
         .unwrap();
     }
+    db.execute("DELETE FROM session_summaries", []).unwrap();
 }
 
 /// Allows the plugin as the user would who sees it in the settings.

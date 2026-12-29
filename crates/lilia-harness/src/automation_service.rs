@@ -249,6 +249,10 @@ pub trait StepAgent {
     /// `cost` and `finished_at` of the result are not needed.
     fn run(&self, work: &StepWork<'_>) -> Result<StepResult, HarnessError>;
 
+    /// Fails as long as the database does not give the log of a conversation that it did not give
+    /// when the program started. The log says nothing reliable about a step until then.
+    fn recover(&self, conversation: &ConversationId) -> Result<(), HarnessError>;
+
     fn waits_for_user(&self, conversation: &ConversationId) -> bool;
 
     fn is_busy(&self, conversation: &ConversationId) -> bool;
@@ -289,6 +293,8 @@ pub struct AutomationService {
     rests_until: Arc<AtomicU64>,
     /// The runs that the exit before this start cut off.
     cut_off: Arc<Mutex<Vec<CutOff>>>,
+    /// The runs that wait until the log of their conversation can be read.
+    missed: Arc<Mutex<Vec<(WorkflowRunId, ConversationId)>>>,
     at_work: Arc<(Mutex<Vec<WorkingRun>>, Condvar)>,
     is_closed: Arc<AtomicBool>,
     run_states: Arc<OnceLock<Weak<ConversationRunStates>>>,
@@ -359,6 +365,7 @@ impl AutomationService {
             unwritten: Arc::default(),
             rests_until: Arc::default(),
             cut_off: Arc::default(),
+            missed: Arc::default(),
             at_work: Arc::default(),
             is_closed: Arc::default(),
             run_states: Arc::default(),
@@ -886,13 +893,14 @@ impl AutomationService {
         now_ms: u64,
         agent: &impl StepAgent,
     ) -> Result<(), HarnessError> {
+        self.retry_missed(agent);
         if self.product_store.has_unread_trigger_events()? {
             failures.extend(self.transact(read_events).err());
         }
         let mut active = self.product_store.list_active_workflow_runs()?;
         active.sort_by_key(|run| run.steps.last().map(|step| step.started_at));
         for run in active {
-            if self.is_at_work(&run.id) {
+            if self.is_at_work(&run.id) || self.is_missed(&run.id) {
                 continue;
             }
             let next = match run.steps.last().and_then(|step| step.waits_for) {
@@ -1491,14 +1499,15 @@ impl AutomationService {
         let cost = cost_of(step, agent);
         let result = StepResult {
             cost,
-            ..settled(agent.logged_result(step))
+            ..settled(agent.logged_result(step))?
         };
         self.finish_step(run, step, result)
     }
 
     /// Compares the steps that were at work when the program ended with their conversations, and
     /// passes over what was missed meanwhile where that is wanted. Nothing is executed. The logs of
-    /// the conversations must have been recovered.
+    /// the conversations must have been recovered; what depends on one that could not be read is
+    /// left to [`Self::settle_missed`].
     pub(crate) fn recover(&self, agent: &impl StepAgent) -> Vec<HarnessError> {
         let mut failures = Vec::new();
         let mut waiting = HashSet::new();
@@ -1511,37 +1520,21 @@ impl AutomationService {
                 continue;
             };
             let waits_for_answer = step.waits_for == Some(StepWait::Answer);
-            let still_waits = || {
-                let conversation = step.conversation_id.as_ref();
-                conversation.is_some_and(|id| agent.waits_for_user(id))
-            };
-            let settled = match step.status {
-                // Older versions left runs waiting; an answer is for the one that was started last.
-                _ if waits_for_answer && !waiting.insert(step.conversation_id.clone()) => {
-                    self.finish_step(&run, step, interrupted())
-                }
-                ProductWorkflowRunStatus::Running if step.turn_id.is_none() => {
-                    self.settle_old_step(&run, step, agent)
-                }
-                ProductWorkflowRunStatus::Running => {
-                    let settled = self.settle_step(&run, step, agent);
-                    if let Ok(Some(now)) = &settled
-                        && now.status == ProductWorkflowRunStatus::Interrupted
-                    {
-                        let definition = self.product_store.get_workflow_definition(now);
-                        lock(&self.cut_off).push(CutOff {
-                            run: run.id.clone(),
-                            conversation: step.conversation_id.clone(),
-                            is_single_step: !definition
-                                .is_ok_and(|it| it.is_some_and(|it| it.steps.len() > 1)),
-                        });
-                    }
-                    settled
-                }
-                _ if waits_for_answer && !still_waits() => self.settle_step(&run, step, agent),
-                _ => Ok(None),
-            };
-            failures.extend(settled.err());
+            // Older versions left runs waiting; an answer is for the one that was started last.
+            if waits_for_answer && !waiting.insert(step.conversation_id.clone()) {
+                failures.extend(self.finish_step(&run, step, interrupted()).err());
+                continue;
+            }
+            if !waits_for_answer && step.status != ProductWorkflowRunStatus::Running {
+                continue;
+            }
+            let conversation = step.conversation_id.as_ref();
+            let recovered = conversation.map_or(Ok(()), |id| agent.recover(id));
+            if let Err(error) = recovered.and_then(|()| self.settle_cut_off(&run, step, agent)) {
+                let missed = conversation.map(|id| (run.id.clone(), id.clone()));
+                lock(&self.missed).extend(missed);
+                failures.push(error);
+            }
         }
         failures.extend(self.close_turns_of_ended_steps(None, agent).err());
         let now_ms = now_unix_ms();
@@ -1555,6 +1548,73 @@ impl AutomationService {
             }
         }
         failures
+    }
+
+    /// Compares a step that was at work or waited for an answer when the program ended with the log
+    /// of its conversation.
+    fn settle_cut_off(
+        &self,
+        run: &ProductWorkflowRun,
+        step: &WorkflowStepRun,
+        agent: &impl StepAgent,
+    ) -> Result<(), HarnessError> {
+        if step.status != ProductWorkflowRunStatus::Running {
+            let conversation = step.conversation_id.as_ref();
+            if !conversation.is_some_and(|id| agent.waits_for_user(id)) {
+                self.settle_step(run, step, agent)?;
+            }
+            return Ok(());
+        }
+        if step.turn_id.is_none() {
+            self.settle_old_step(run, step, agent)?;
+            return Ok(());
+        }
+        if let Some(now) = self.settle_step(run, step, agent)?
+            && now.status == ProductWorkflowRunStatus::Interrupted
+        {
+            let definition = self.product_store.get_workflow_definition(&now);
+            lock(&self.cut_off).push(CutOff {
+                run: run.id.clone(),
+                conversation: step.conversation_id.clone(),
+                is_single_step: !definition.is_ok_and(|it| it.is_some_and(|it| it.steps.len() > 1)),
+            });
+        }
+        Ok(())
+    }
+
+    fn is_missed(&self, run: &WorkflowRunId) -> bool {
+        lock(&self.missed).iter().any(|(missed, _)| missed == run)
+    }
+
+    /// Settles the runs that [`Self::recover`] left because the log of `conversation` could not be
+    /// read. It must have been recovered by now, and nothing may have gone on there.
+    pub(crate) fn settle_missed(
+        &self,
+        conversation: &ConversationId,
+        agent: &impl StepAgent,
+    ) -> Result<(), HarnessError> {
+        let missed = lock(&self.missed).clone();
+        for (id, _) in missed.iter().filter(|(_, place)| place == conversation) {
+            let active = self.product_store.list_active_workflow_runs()?;
+            if let Some(run) = active.iter().find(|run| run.id == *id)
+                && let Some(step) = run.steps.last()
+            {
+                self.settle_cut_off(run, step, agent)?;
+            }
+            lock(&self.missed).retain(|(run, _)| run != id);
+        }
+        self.close_turns_of_ended_steps(None, agent)
+    }
+
+    fn retry_missed(&self, agent: &impl StepAgent) {
+        let missed = lock(&self.missed).clone();
+        for (_, conversation) in &missed {
+            let is_at_work = agent.is_busy(conversation) && !agent.waits_for_user(conversation);
+            if !is_at_work && agent.recover(conversation).is_ok() {
+                // What fails is tried again.
+                let _ = self.settle_missed(conversation, agent);
+            }
+        }
     }
 
     /// Nobody waits any more for the turns of steps that are over, also if the program ended before
@@ -1589,7 +1649,7 @@ impl AutomationService {
         let turns = match &step.conversation_id {
             Some(id) => match agent.turns_since(id, step.started_at) {
                 Ok(turns) => turns,
-                Err(error) => return self.finish_step(run, step, settled(Err(error))),
+                Err(error) => return self.finish_step(run, step, settled(Err(error))?),
             },
             // The conversation of a first run was recorded only at its end.
             None => None,
@@ -1609,7 +1669,7 @@ impl AutomationService {
                 ..step.clone()
             })
         });
-        self.finish_step(run, step, settled(result.unwrap_or(Ok(None))))
+        self.finish_step(run, step, settled(result.unwrap_or(Ok(None)))?)
     }
 
     fn skip_missed_run(&self, id: &str, now_ms: u64) -> Result<(), HarnessError> {
@@ -1719,10 +1779,12 @@ impl Drop for RunningStep<'_> {
 }
 
 /// The result of a step that nobody watched, by what its log says.
-fn settled(logged: Result<Option<StepResult>, HarnessError>) -> StepResult {
+/// Fails if the database may give the log later.
+fn settled(logged: Result<Option<StepResult>, HarnessError>) -> Result<StepResult, HarnessError> {
     match logged {
-        Ok(result) => result.unwrap_or_else(interrupted),
-        Err(error) => failed(failure_of(&error), StepOutcome::Failed),
+        Ok(result) => Ok(result.unwrap_or_else(interrupted)),
+        Err(error @ HarnessError::Persistence(_)) => Err(error),
+        Err(error) => Ok(failed(failure_of(&error), StepOutcome::Failed)),
     }
 }
 
@@ -2990,6 +3052,10 @@ mod tests {
             (self.0)(work)
         }
 
+        fn recover(&self, _: &ConversationId) -> Result<(), HarnessError> {
+            Ok(())
+        }
+
         fn waits_for_user(&self, _: &ConversationId) -> bool {
             false
         }
@@ -3452,6 +3518,10 @@ mod tests {
             let turn = turns.remove(place);
             drop(turns);
             turn.end.unwrap()()
+        }
+
+        fn recover(&self, _: &ConversationId) -> Result<(), HarnessError> {
+            Ok(())
         }
 
         fn waits_for_user(&self, _: &ConversationId) -> bool {

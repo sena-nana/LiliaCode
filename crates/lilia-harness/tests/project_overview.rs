@@ -133,6 +133,7 @@ fn edit_subagent_logs(home: &Path, edit: impl Fn(&mut serde_json::Value)) {
         )
         .unwrap();
     }
+    db.execute("DELETE FROM session_summaries", []).unwrap();
 }
 
 fn now_ms() -> i64 {

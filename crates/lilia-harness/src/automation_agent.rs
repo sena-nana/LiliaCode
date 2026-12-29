@@ -20,6 +20,7 @@ use crate::permission_mode::{LiliaPermissionMode, ModeOfRun};
 use crate::profile_store::{custom_profile_path, load_custom_profile};
 use crate::runtime::LiliaTurnExecutor;
 use crate::session_digest::TurnEnd;
+use crate::session_recovery::recover_missed;
 use crate::{ConversationRunState, HarnessError};
 
 const DEFAULT_PROVIDER: &str = "lilia.provider.default";
@@ -124,6 +125,18 @@ impl StepAgent for LiliaTurnExecutor {
             agent_session: self.session_of(&conversation.id).unwrap_or(None),
             ..result
         })
+    }
+
+    fn recover(&self, conversation: &ConversationId) -> Result<(), HarnessError> {
+        // Without a session, or if it is damaged, the step fails by itself.
+        let Ok(Some(session)) = self.session_of(conversation) else {
+            return Ok(());
+        };
+        let store = self.product_store.as_ref();
+        match recover_missed(&self.engine, store, conversation, session.as_str()) {
+            Err(error) if error.is_log_lost() => Ok(()),
+            recovered => recovered,
+        }
     }
 
     fn waits_for_user(&self, conversation: &ConversationId) -> bool {

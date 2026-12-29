@@ -14,6 +14,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::HarnessError;
+use crate::engine::ScannedSession;
 use crate::session_digest::SessionDigest;
 
 const AGENT_DIR_NAME: &str = "agent";
@@ -21,6 +22,12 @@ const SESSIONS_DB_FILE: &str = "sessions.sqlite3";
 /// `PRAGMA user_version` of `sessions.sqlite3`. Every database written so far carries 0; the first
 /// incompatible layout must raise it so that older programs refuse the file.
 const SESSION_SCHEMA_VERSION: i64 = 0;
+/// Has to be raised when a summary of the same log becomes another one. All are made again then.
+const SUMMARY_VERSION: i64 = 1;
+
+/// The event sequence and the time of a log.
+type StoredAs = (i64, i64);
+type Summary = (Arc<SessionDigest>, ScannedSession);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ObservedSessionVersion {
@@ -52,7 +59,7 @@ pub struct SqliteSessionPersistence {
     path: PathBuf,
     conn: Mutex<Connection>,
     observed_versions: Mutex<HashMap<String, ObservedSessionVersion>>,
-    digests: Mutex<HashMap<String, (i64, Arc<SessionDigest>)>>,
+    digests: Mutex<HashMap<String, (StoredAs, Arc<SessionDigest>)>>,
     /// Set when the database is writable. Declared last: the home is released after the file is
     /// closed.
     _writer: Option<HomeWriter>,
@@ -81,6 +88,13 @@ impl SqliteSessionPersistence {
                  next_event_sequence INTEGER NOT NULL DEFAULT 0,
                  payload_json TEXT NOT NULL,
                  updated_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS session_summaries (
+                 session_id TEXT PRIMARY KEY NOT NULL,
+                 version INTEGER NOT NULL,
+                 next_event_sequence INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 summary_json TEXT NOT NULL
              );",
         )
         .map_err(|err| HarnessError::Persistence(err.to_string()))?;
@@ -213,22 +227,88 @@ impl SqliteSessionPersistence {
         Ok(Some(session))
     }
 
-    /// What is counted from a session, `None` if it is not stored. Only a session that got events
-    /// since the last call is read again.
+    /// What is counted from a session, `None` if it is not stored. Only a session that was stored
+    /// again since the last call is read again.
     pub(crate) fn digest(
         &self,
         session_id: &str,
     ) -> Result<Option<Arc<SessionDigest>>, HarnessError> {
+        let stored_as: Option<StoredAs> = lock(&self.conn)
+            .query_row(
+                "SELECT next_event_sequence, updated_at FROM agent_sessions WHERE session_id = ?1",
+                [session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
         let known = lock(&self.digests).get(session_id).cloned();
-        let sequence = known.as_ref().map(|(sequence, _)| *sequence);
-        let (sequence, session) = match self.session_after(session_id, sequence)? {
-            SessionSince::Missing => return Ok(None),
-            SessionSince::Same => return Ok(known.map(|(_, digest)| digest)),
-            SessionSince::Changed { sequence, session } => (sequence, session),
+        if let Some((known_as, digest)) = known
+            && Some(known_as) == stored_as
+        {
+            return Ok(Some(digest));
+        }
+        Ok(self.summary(session_id)?.map(|(digest, _)| digest))
+    }
+
+    /// All that lists, states, statistics and limits need of a session, `None` if it is not
+    /// stored. The log is only read if it changed since its summary was stored.
+    pub(crate) fn summary(&self, session_id: &str) -> Result<Option<Summary>, HarnessError> {
+        self.summary_of_version(session_id, Some(SUMMARY_VERSION))
+    }
+
+    /// Reads the log if `version` is `None`.
+    fn summary_of_version(
+        &self,
+        session_id: &str,
+        version: Option<i64>,
+    ) -> Result<Option<Summary>, HarnessError> {
+        type Row = (i64, i64, Option<String>, Option<String>);
+        let row: Option<Row> = lock(&self.conn)
+            .query_row(
+                "SELECT log.next_event_sequence, log.updated_at, known.summary_json,
+                        CASE WHEN known.summary_json IS NULL THEN log.payload_json END
+                 FROM agent_sessions log LEFT JOIN session_summaries known
+                   ON known.session_id = log.session_id AND known.version = ?2
+                  AND known.next_event_sequence = log.next_event_sequence
+                  AND known.updated_at = log.updated_at
+                 WHERE log.session_id = ?1",
+                params![session_id, version],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(log_error)?;
+        let Some((sequence, updated_at, known, payload)) = row else {
+            return Ok(None);
         };
-        let digest = Arc::new(SessionDigest::of(&session));
-        lock(&self.digests).insert(session_id.to_owned(), (sequence, Arc::clone(&digest)));
-        Ok(Some(digest))
+        let (digest, scanned) = if let Some(known) = known {
+            match serde_json::from_str(&known) {
+                Ok(summary) => summary,
+                Err(_) => return self.summary_of_version(session_id, None),
+            }
+        } else {
+            let session = decode_session(session_id, &payload.unwrap_or_default())?;
+            let summary = (SessionDigest::of(&session), ScannedSession::of(&session));
+            // Without it the log is read again the next time.
+            let _ = lock(&self.conn).execute(
+                "INSERT OR REPLACE INTO session_summaries
+                     (session_id, version, next_event_sequence, updated_at, summary_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    session_id,
+                    SUMMARY_VERSION,
+                    sequence,
+                    updated_at,
+                    serde_json::to_string(&summary)?
+                ],
+            );
+            summary
+        };
+        let digest = Arc::new(digest);
+        lock(&self.digests).insert(
+            session_id.to_owned(),
+            ((sequence, updated_at), Arc::clone(&digest)),
+        );
+        Ok(Some((digest, scanned)))
     }
 
     /// The messages of a session, none if it is not stored. Leaves the sessions in memory alone.
@@ -335,6 +415,12 @@ pub(crate) fn history_error(error: AgentError) -> HarnessError {
         DAMAGED_DATABASE => HarnessError::DatabaseDamaged,
         _ => HarnessError::Persistence(error.message),
     }
+}
+
+/// `None` if the log was only not there or did not take what was to be added.
+pub(crate) fn storage_error(error: AgentError) -> Option<HarnessError> {
+    let is_of_storage = [INVALID_SESSION, DAMAGED_DATABASE, FAILED].contains(&error.code.as_str());
+    is_of_storage.then(|| history_error(error))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

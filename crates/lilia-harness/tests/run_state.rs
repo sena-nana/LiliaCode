@@ -5,15 +5,15 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use lilia_contracts::{ConversationWorkspace, ConversationWorktree, ExpectedRevision};
 use lilia_harness::{
-    AgentRunStatus, ConversationId, ConversationRunState, LiliaHarnessOptions, LiliaHarnessRuntime,
-    LiliaHomeReader, LiliaMode, PermissionDecision, PermissionDecisionKind, ProductConversation,
-    SubagentSpawnRequest,
+    AgentRunStatus, ConversationId, ConversationRunState, HarnessError, LiliaHarnessOptions,
+    LiliaHarnessRuntime, LiliaHomeReader, LiliaMode, PermissionDecision, PermissionDecisionKind,
+    ProductConversation, SubagentSpawnRequest,
 };
 use lilia_plugin_remote::RemoteCommandHandler;
 use lilia_storage::LiliaDataPaths;
 use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
 use serde_json::json;
-use support::{Reply, ScriptedAdapter, text, tool_call};
+use support::{FailingLogs, Reply, ScriptedAdapter, text, tool_call};
 
 fn open(home: &Path, workspace: &Path, adapter: &Arc<ScriptedAdapter>) -> LiliaHarnessRuntime {
     LiliaHarnessRuntime::open_with_options(
@@ -549,4 +549,46 @@ fn renaming_and_other_changes_at_the_same_time_do_not_conflict() {
     let changed = stored(&runtime, &id);
     assert_eq!(changed.title, "Title 49");
     assert_eq!(changed.revision.get(), 101);
+}
+
+#[test]
+fn a_turn_that_was_cut_off_is_marked_once_the_database_gives_its_history() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let adapter = ScriptedAdapter::with_script(|_| text("ok"));
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    let id = runtime.create_conversation(None, "Cut off").unwrap().id;
+    start_turn_and_crash(&runtime, &id);
+    drop(runtime);
+
+    let failing = FailingLogs::new(home.path(), "next_event_sequence", "TRUE");
+    let runtime = open(home.path(), workspace.path(), &adapter);
+    assert_eq!(runtime.conversation_recovery_diagnostics().len(), 1);
+    for _ in 0..2 {
+        let refused = runtime.run_conversation_prompt(&id, "go on");
+        assert!(matches!(refused, Err(HarnessError::Persistence(_))));
+    }
+    assert_eq!(runtime.list_interrupted_conversations().unwrap(), []);
+
+    drop(failing);
+    let logs = rusqlite::Connection::open(home.path().join("agent/sessions.sqlite3")).unwrap();
+    let full_disk = ["INSERT", "UPDATE"].map(|change| {
+        format!(
+            "CREATE TRIGGER full_{change} BEFORE {change} ON agent_sessions
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+        )
+    });
+    logs.execute_batch(&full_disk.concat()).unwrap();
+    for _ in 0..2 {
+        let refused = runtime.conversation_messages(&id);
+        assert!(matches!(refused, Err(HarnessError::Persistence(_))));
+    }
+    logs.execute_batch("DROP TRIGGER full_INSERT; DROP TRIGGER full_UPDATE;")
+        .unwrap();
+    runtime.conversation_messages(&id).unwrap();
+    let interrupted = runtime.list_interrupted_conversations().unwrap();
+    assert_eq!(interrupted.len(), 1);
+    assert_eq!(state(&runtime, &id), ConversationRunState::Failed);
+    runtime.run_conversation_prompt(&id, "go on").unwrap();
+    assert_eq!(state(&runtime, &id), ConversationRunState::Idle);
 }

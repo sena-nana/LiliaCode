@@ -22,7 +22,7 @@ use lilia_product::{AttentionReason, AttentionSubject};
 use lilia_storage::{HomeWriter, HomeWriterError, LiliaDataPaths, SqliteProductStore, WriterRole};
 use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
 use serde_json::json;
-use support::{Reply, ScriptedAdapter, text, tool_call};
+use support::{FailingLogs, Reply, ScriptedAdapter, text, tool_call};
 
 const HOME: &str = "LILIA_TEST_AUTOMATION_HOME";
 const DIES: &str = "LILIA_TEST_AUTOMATION_DIES";
@@ -408,6 +408,71 @@ fn a_run_killed_after_asking_still_waits_for_the_answer() {
         1
     );
     assert!(!home.path().join("workspace/made.txt").exists());
+}
+
+/// The run of an automation whose process died and whose log the database did not give when the
+/// program started. It gives it now, and the user opened the conversation or the program again.
+fn run_missed_at_first(
+    home: &Path,
+    dies: &str,
+    starts_again: bool,
+) -> (LiliaHarnessRuntime, AutomationRunRecord) {
+    let status = start(home, dies).wait().unwrap();
+    assert_eq!(status.code(), None, "the process ended by itself");
+    let failing = FailingLogs::new(home, "next_event_sequence", "TRUE");
+    let mut runtime = open(home, || panic!("nothing may run"));
+    let settings = runtime.window_settings();
+    settings.remove_hook(HookScope::Global, "kill").unwrap();
+    let run = only_run(&runtime);
+    assert_eq!(run.status, ProductWorkflowRunStatus::Running);
+    let chat = conversation(&run);
+    runtime.conversation_messages(&chat).unwrap_err();
+    if starts_again {
+        drop((runtime, failing));
+        runtime = open(home, || panic!("nothing may run"));
+    } else {
+        drop(failing);
+        runtime.conversation_messages(&chat).unwrap();
+    }
+    let mut runs = runtime.list_automation_runs(None).unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    (runtime, runs.remove(0))
+}
+
+#[test]
+fn a_completed_run_gets_its_result_once_the_database_gives_its_log() {
+    for starts_again in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let (_runtime, run) = run_missed_at_first(home.path(), "after the turn", starts_again);
+
+        assert_eq!(run.status, ProductWorkflowRunStatus::Completed);
+        assert_eq!((run.summary.as_str(), &run.error), ("all good", &None));
+    }
+}
+
+#[test]
+fn a_run_that_was_cut_off_is_interrupted_once_the_database_gives_its_log() {
+    for starts_again in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let (runtime, run) = run_missed_at_first(home.path(), "during the turn", starts_again);
+
+        assert_eq!(run.status, ProductWorkflowRunStatus::Interrupted);
+        let subject = AttentionSubject::Run(WorkflowRunId::new(run.run_id).unwrap());
+        assert_eq!(interrupted(&runtime), [subject]);
+    }
+}
+
+#[test]
+fn a_question_of_a_run_is_kept_until_the_database_gives_its_log() {
+    for starts_again in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let (runtime, run) = run_missed_at_first(home.path(), "after asking", starts_again);
+
+        assert_eq!(run.status, ProductWorkflowRunStatus::Waiting);
+        let chat = conversation(&run);
+        let asked = runtime.conversation_pending_approvals(&chat).unwrap();
+        assert_eq!(asked.len(), 1);
+    }
 }
 
 #[test]

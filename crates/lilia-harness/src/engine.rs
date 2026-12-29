@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use lilia_plugin_browser::{
@@ -51,8 +51,8 @@ use mutsuki_agent_contracts::{
     AGENT_CONTEXT_PROVIDER_COLLECT_PROTOCOL, AGENT_MESSAGE_CONTEXT_INJECTIONS_META,
     AGENT_RUN_PROTOCOL, AGENT_SESSION_APPEND_PROTOCOL, AGENT_TOOL_EXECUTE_PROTOCOL,
     AgentContentPart, AgentError, AgentEvent, AgentEventEnvelope, AgentEventMeta, AgentMessage,
-    AgentMessageContextInjection, AgentModelGenerateRequest, AgentPermissionMode, AgentRole,
-    AgentRunRequest, AgentRunResult, AgentRunStatus, AgentRuntimeProfile, AgentSession,
+    AgentMessageContextInjection, AgentModelGenerateRequest, AgentPermissionMode, AgentResult,
+    AgentRole, AgentRunRequest, AgentRunResult, AgentRunStatus, AgentRuntimeProfile, AgentSession,
     AgentSessionAppendRequest, AgentSessionCreateRequest, AgentSessionForkRequest,
     AgentSessionGetRequest, AgentToolDescriptor, AgentToolExecuteRequest, AgentToolExecuteResult,
     AgentToolListRequest, AgentToolResultMetadata, AgentWireError, ApprovalDenialPolicy,
@@ -1426,11 +1426,33 @@ impl PromptResolver {
     }
 }
 
+/// Stored in the summaries, whose version has to be raised when [`Self::of`] tells something else.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ScannedSession {
     pub session_id: String,
     pub open_turns: Vec<String>,
     pub state: Option<crate::ConversationRunState>,
     pub subagents: crate::subagent_run::ScannedSubagents,
+}
+
+impl ScannedSession {
+    pub(crate) fn of(session: &AgentSession) -> Self {
+        Self {
+            session_id: session.session_id.clone(),
+            open_turns: crate::session_store::detect_interrupted_turns(session),
+            state: crate::ConversationRunState::from_session(session),
+            subagents: crate::subagent_run::ScannedSubagents::of(session),
+        }
+    }
+}
+
+type RecoveryListener =
+    Arc<dyn Fn(&lilia_contracts::ConversationId) -> Result<(), HarnessError> + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct SessionScan {
+    pub sessions: Vec<ScannedSession>,
+    pub failed: Vec<(String, HarnessError)>,
 }
 
 /// More may work at the same time. Those that were not used last are read again.
@@ -1442,6 +1464,8 @@ pub struct LiliaAgentEngine {
     runtime: HostRuntime,
     bundle: AgentPluginBundle,
     persistence: Arc<SqliteSessionPersistence>,
+    missed_at_startup: Mutex<HashSet<String>>,
+    recovery_listener: Mutex<Option<RecoveryListener>>,
     scope_manager: PluginScopeManager,
     root_scope: ScopeId,
     extensions: ExtensionSources,
@@ -2741,6 +2765,8 @@ impl LiliaAgentEngine {
             runtime,
             bundle,
             persistence,
+            missed_at_startup: Mutex::default(),
+            recovery_listener: Mutex::default(),
             scope_manager,
             root_scope,
             extensions,
@@ -4469,7 +4495,27 @@ impl LiliaAgentEngine {
         live_partial: Option<String>,
         asked: Option<&AgentMessage>,
     ) -> Option<String> {
-        let sid = session_id?;
+        let (partial_output, _) = self.end_turn_in_log(
+            session_id?,
+            turn_id,
+            terminal_status,
+            open_calls,
+            live_partial,
+            asked,
+        );
+        partial_output
+    }
+
+    /// The answer so far, and whether the end is in the log.
+    fn end_turn_in_log(
+        &self,
+        sid: &str,
+        turn_id: &str,
+        terminal_status: &str,
+        open_calls: OpenCallResults<'_>,
+        live_partial: Option<String>,
+        asked: Option<&AgentMessage>,
+    ) -> (Option<String>, AgentResult<()>) {
         self.judged_calls
             .discard(|request| request.session_id == sid && request.turn_id == turn_id);
         // Nothing the agent loop still sends may come between or after.
@@ -4479,7 +4525,7 @@ impl LiliaAgentEngine {
         let answering_models = &self.adapter_middleware.answering_models;
         let mut report = None;
         let mut partial_output = None;
-        append_next(&self.bundle.sessions, sid, |session| {
+        let written = append_next(&self.bundle.sessions, sid, |session| {
             let asked = asked
                 .filter(|_| !has_message_of(session, turn_id))
                 .map(|message| AgentEventEnvelope {
@@ -4519,7 +4565,7 @@ impl LiliaAgentEngine {
             events.splice(0..0, asked);
             (messages, events)
         });
-        partial_output
+        (partial_output, written)
     }
 
     /// Ends a turn that failed without saying so in the log, because its last events were refused.
@@ -4563,7 +4609,7 @@ impl LiliaAgentEngine {
         let answering_models = &self.adapter_middleware.answering_models;
         for turn in turns.iter() {
             if let Some(report) = late_answers(answering_models, session_id, turn) {
-                append_next(&self.bundle.sessions, session_id, |_| {
+                let _ = append_next(&self.bundle.sessions, session_id, |_| {
                     (Vec::new(), vec![report.clone()])
                 });
             }
@@ -4851,41 +4897,67 @@ impl LiliaAgentEngine {
         (partial_output, appended_messages, appended_events)
     }
 
-    /// Loads every stored session once at startup and tells which of their turns an unexpected exit
-    /// left active or with dangling tool calls. Also returns the ids of those that cannot be read.
-    pub(crate) fn scan_sessions(&self) -> Result<(Vec<ScannedSession>, Vec<String>), HarnessError> {
-        let (mut scanned, mut unreadable) = (Vec::new(), Vec::new());
+    /// Tells at startup which turns of all sessions an unexpected exit left active or with dangling
+    /// tool calls.
+    pub(crate) fn scan_sessions(&self) -> Result<SessionScan, HarnessError> {
+        let mut scan = SessionScan::default();
         for session_id in self.persistence.list_session_ids()? {
-            let session = match self.persistence.load_session(&session_id) {
-                Ok(Some(session)) => session,
-                Ok(None) => continue,
-                Err(_) => {
-                    unreadable.push(session_id);
-                    continue;
-                }
-            };
-            scanned.push(ScannedSession {
-                session_id,
-                open_turns: crate::session_store::detect_interrupted_turns(&session),
-                state: crate::ConversationRunState::from_session(&session),
-                subagents: crate::subagent_run::ScannedSubagents::of(&session),
-            });
+            match self.persistence.summary(&session_id) {
+                Ok(summary) => scan.sessions.extend(summary.map(|(_, session)| session)),
+                Err(error) => scan.failed.push((session_id, error)),
+            }
         }
-        Ok((scanned, unreadable))
+        Ok(scan)
     }
 
-    /// Ends `turns`, which nothing works on, as cancelled.
-    pub(crate) fn close_turns(&self, session_id: &str, turns: &[String], reason: &str) {
-        self.close_turns_with(session_id, turns, OpenCallResults::all(reason));
+    /// The sessions that the database did not give at startup, or not the log of a subagent of them.
+    pub(crate) fn missed_at_startup(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.missed_at_startup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `listener` is called before a conversation that was missed at startup can go on, which it
+    /// cannot if that fails.
+    pub(crate) fn on_recovered(&self, listener: RecoveryListener) {
+        *self.recovery_listener() = Some(listener);
+    }
+
+    fn recovery_listener(&self) -> MutexGuard<'_, Option<RecoveryListener>> {
+        self.recovery_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn tell_recovered(
+        &self,
+        conversation_id: &lilia_contracts::ConversationId,
+    ) -> Result<(), HarnessError> {
+        let listener = self.recovery_listener().clone();
+        listener.map_or(Ok(()), |listener| listener(conversation_id))
+    }
+
+    /// Ends `turns`, which nothing works on, as cancelled. Fails if that could not be stored.
+    pub(crate) fn close_turns(
+        &self,
+        session_id: &str,
+        turns: &[String],
+        reason: &str,
+    ) -> Result<(), HarnessError> {
+        self.close_turns_with(session_id, turns, OpenCallResults::all(reason))
     }
 
     /// The log of a subagent says of each call without a result whether it was begun.
-    pub(crate) fn close_turns_of_subagent(&self, session_id: &str, turns: &[String]) {
+    pub(crate) fn close_turns_of_subagent(
+        &self,
+        session_id: &str,
+        turns: &[String],
+    ) -> Result<(), HarnessError> {
         let open_calls = OpenCallResults {
             begun: lilia_contracts::harness_subagent_unknown_result(),
             never_begun: lilia_contracts::harness_subagent_not_run(),
         };
-        self.close_turns_with(session_id, turns, open_calls);
+        self.close_turns_with(session_id, turns, open_calls)
     }
 
     fn close_turns_with(
@@ -4893,18 +4965,16 @@ impl LiliaAgentEngine {
         session_id: &str,
         turns: &[String],
         open_calls: OpenCallResults<'_>,
-    ) {
+    ) -> Result<(), HarnessError> {
+        let mut closed = Ok(());
         for turn_id in turns {
-            let session_id = Some(session_id);
-            self.finalize_interrupted_turn(
-                session_id,
-                turn_id,
-                "cancelled",
-                open_calls,
-                None,
-                None,
-            );
+            let (_, written) =
+                self.end_turn_in_log(session_id, turn_id, "cancelled", open_calls, None, None);
+            if let Some(error) = written.err().and_then(crate::session_store::storage_error) {
+                closed = Err(error);
+            }
         }
+        closed
     }
 
     /// Ends a turn that waits for the user, because it cannot go on.
@@ -7664,7 +7734,7 @@ fn append_between_turns(
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
     if let Some(report) = report() {
-        append_next(sessions, session_id, |_| (Vec::new(), vec![report.clone()]));
+        let _ = append_next(sessions, session_id, |_| (Vec::new(), vec![report.clone()]));
     }
 }
 
@@ -7684,18 +7754,16 @@ fn append_next(
     sessions: &SessionStore,
     session_id: &str,
     mut entries: impl FnMut(&AgentSession) -> (Vec<AgentMessage>, Vec<AgentEventEnvelope>),
-) {
+) -> AgentResult<()> {
     const ATTEMPTS: usize = 5;
-    for _ in 0..ATTEMPTS {
-        let current = sessions.get(AgentSessionGetRequest {
+    let mut attempt = 1;
+    loop {
+        let session = sessions.get(AgentSessionGetRequest {
             session_id: session_id.to_owned(),
-        });
-        let Ok(session) = current else {
-            return;
-        };
+        })?;
         let (messages, mut events) = entries(&session);
         if messages.is_empty() && events.is_empty() {
-            return;
+            return Ok(());
         }
         for (sequence, envelope) in (session.next_event_sequence + 1..).zip(&mut events) {
             envelope.sequence = sequence;
@@ -7707,8 +7775,11 @@ fn append_next(
             events,
             advance_turn: false,
         });
-        if !appended.is_err_and(|error| error.code == "agent.session.event_sequence") {
-            return;
+        match appended {
+            Err(error) if error.code == "agent.session.event_sequence" && attempt < ATTEMPTS => {
+                attempt += 1;
+            }
+            appended => return appended.map(drop),
         }
     }
 }
@@ -8723,7 +8794,7 @@ mod wave1_tests {
     }
 
     fn append(sessions: &SessionStore, session: &str, turn_id: &str, status: &str) {
-        append_next(sessions, session, |_| {
+        let _ = append_next(sessions, session, |_| {
             (Vec::new(), vec![state_event(session, 0, turn_id, status)])
         });
     }
@@ -8782,7 +8853,7 @@ mod wave1_tests {
         let sessions = &engine.bundle.sessions;
         append(sessions, &session, TURN, "running");
         let mut seen = Vec::new();
-        append_next(sessions, &session, |current| {
+        let _ = append_next(sessions, &session, |current| {
             seen.push(current.next_event_sequence);
             if seen.len() < 3 {
                 append(sessions, &session, "other", "running");

@@ -154,6 +154,7 @@ pub(crate) fn cause_in(details: Option<&ResourceRef>) -> Option<SubagentEndCause
     SubagentEndCause::parse(&details.resource_id.slot_id)
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct FinalAnswer {
     pub summary: String,
     pub output: String,
@@ -213,6 +214,7 @@ impl EndedRun {
 }
 
 /// What the log of a subagent says at startup.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct SubagentLog {
     pub run: Option<SubagentRun>,
     /// `None` if it did not get that far.
@@ -307,6 +309,7 @@ pub(crate) fn goes_on_from(
 }
 
 /// The last status of a subagent in the log of its parent.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct NamedSubagent {
     pub status: SubAgentRunStatus,
     pub summary: String,
@@ -315,6 +318,7 @@ pub(crate) struct NamedSubagent {
 }
 
 /// What a log says about the subagents of its session at startup, and about its own if it is one.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct ScannedSubagents {
     pub named: BTreeMap<String, NamedSubagent>,
     pub own: Option<SubagentLog>,

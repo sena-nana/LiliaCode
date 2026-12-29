@@ -300,7 +300,6 @@ fn spending_that_cannot_be_read_stops_only_runs_with_a_limit() {
     runtime.regenerate_last_reply(&id).unwrap();
     drop(runtime);
 
-    let runtime = open_expensive(home.path(), &adapter);
     let db = rusqlite::Connection::open(home.path().join("agent/sessions.sqlite3")).unwrap();
     let edit = |change: &str| {
         let update = format!(
@@ -308,12 +307,14 @@ fn spending_that_cannot_be_read_stops_only_runs_with_a_limit() {
         );
         assert_eq!(db.execute(&update, []).unwrap(), 1);
     };
+    edit("'?' || payload_json");
+    db.execute("DELETE FROM session_summaries", []).unwrap();
+    let runtime = open_expensive(home.path(), &adapter);
     let limit = |limit| {
         runtime
             .set_conversation_cost_limit_usd(&id, Some(limit))
             .unwrap();
     };
-    edit("'?' || payload_json");
     runtime
         .run_conversation_prompt(&id, "go")
         .expect("no limit is set");

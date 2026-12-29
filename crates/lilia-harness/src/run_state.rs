@@ -12,7 +12,9 @@ use mutsuki_agent_contracts::{AgentEvent, AgentRunResult, AgentRunStatus, AgentS
 use crate::HarnessError;
 use crate::conversation_bridge::now_unix_ms;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum ConversationRunState {
     Running,
     /// Waits for an approval or an answer.

@@ -5,13 +5,15 @@ use std::collections::HashMap;
 
 use lilia_product::RunFailure;
 use mutsuki_agent_contracts::{AgentEvent, AgentEventEnvelope, AgentSession, AgentUsage};
+use serde::{Deserialize, Serialize};
 
 use crate::answered_by::{AnsweredBy, USAGE_INCREASE, by_answering_model};
 use crate::compact::compacted_from;
 use crate::subagent::{SUBAGENT_PLUGIN_ID, SubagentModel, child_session_id};
 use crate::usage_stats::usage_tokens;
 
-#[derive(Debug, Default)]
+/// Stored in the summaries, whose version has to be raised when [`Self::of`] tells something else.
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct SessionDigest {
     pub(crate) profile_id: String,
     /// What the subagent of this session was started with.
@@ -39,7 +41,7 @@ pub(crate) struct SessionDigest {
 }
 
 /// Copies of an event in other sessions have the same ids and time.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct RecordedMessage {
     pub(crate) turn_id: String,
     pub(crate) event_id: String,
@@ -48,7 +50,7 @@ pub(crate) struct RecordedMessage {
 }
 
 /// Has the ids and the time of [`RecordedMessage`].
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct RecordedUsage {
     pub(crate) turn_id: String,
     pub(crate) event_id: String,
@@ -123,7 +125,7 @@ struct Unreported {
     resumed_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum TurnEnd {
     #[default]
     Other,
