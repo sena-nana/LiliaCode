@@ -255,12 +255,16 @@ fn only_subagent(runtime: &LiliaHarnessRuntime, chat: &ConversationId) -> Subage
     nodes.remove(0)
 }
 
-fn wait_for_end(runtime: &LiliaHarnessRuntime, chat: &ConversationId) -> SubagentNode {
+fn wait_until_idle(runtime: &LiliaHarnessRuntime, chat: &ConversationId) {
     let begun = Instant::now();
     while runtime.has_working_subagent(chat) {
         assert!(begun.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn wait_for_end(runtime: &LiliaHarnessRuntime, chat: &ConversationId) -> SubagentNode {
+    wait_until_idle(runtime, chat);
     only_subagent(runtime, chat)
 }
 
@@ -1161,6 +1165,7 @@ fn a_call_without_a_result_is_answered_for_the_model_but_not_in_the_log() {
 fn a_call_that_was_never_begun_is_not_a_step_of_the_subagent_that_goes_on() {
     let home = tempfile::tempdir().unwrap();
     let (runtime, chat, _) = stopped_before_its_call(home.path(), Some("go on"));
+    wait_until_idle(&runtime, &chat);
     let nodes = runtime.conversation_subagents(&chat).unwrap();
     let shown: Vec<_> = nodes
         .iter()
