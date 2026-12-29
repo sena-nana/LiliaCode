@@ -674,11 +674,49 @@ fn strip_xml_tags_to_text(xml: &str) -> String {
         }
         out.push(ch);
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    decode_xml_entities(&out)
+}
+
+fn decode_xml_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        // The longest entity is `&#1114111;`.
+        let decoded = rest
+            .bytes()
+            .take(12)
+            .position(|byte| byte == b';')
+            .and_then(|end| Some((xml_entity(&rest[1..end])?, end)));
+        if let Some((ch, end)) = decoded {
+            out.push(ch);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn xml_entity(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let code = name.strip_prefix('#')?;
+            let code = match code.strip_prefix('x') {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => code.parse(),
+            };
+            char::from_u32(code.ok()?).filter(|ch| *ch != '\0')
+        }
+    }
 }
 
 fn detect_png_dimensions(header: &[u8]) -> Option<(u32, u32)> {
@@ -949,10 +987,14 @@ mod tests {
             "a.xlsx",
             &[
                 ("xl/worksheets/sheet1.xml", "<row><c><v>42</v></c></row>"),
-                ("xl/sharedStrings.xml", "<si><t>名称</t></si>"),
+                (
+                    "xl/sharedStrings.xml",
+                    "<si><t>名称</t></si><si><t>&#34920;&#x683C; &amp;#65; &#0; a&b;</t></si>",
+                ),
             ],
         );
         assert!(xlsx.contains("42") && xlsx.contains("名称"));
+        assert!(xlsx.contains("表格 &#65; &#0; a&b;"), "{xlsx}");
         let pptx = text_of(
             "a.pptx",
             &[
