@@ -83,6 +83,9 @@ impl LiliaDesktopApp {
             let automations = session.store.project_page().automations();
             automations.default_permission().set(mode);
             self.read_permission_of_conversations(session.store);
+            // Those of workflow runs follow the global mode.
+            let shown = session.store.shell().active_conversation_id();
+            self.show_modes_of(&shown.get_untracked());
         }
         if was_plan {
             store

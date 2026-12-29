@@ -1437,7 +1437,8 @@ impl LiliaHarnessRuntime {
         &self,
         mode: LiliaPermissionMode,
     ) -> Result<(), HarnessError> {
-        self.engine.permission_modes().set_global_default(mode)
+        self.conversation_bridge()
+            .set_global_lilia_permission_mode(mode)
     }
 
     pub fn default_reasoning_effort(&self) -> ReasoningEffort {
@@ -3743,7 +3744,8 @@ impl LiliaTurnExecutor {
         &self,
         mode: LiliaPermissionMode,
     ) -> Result<(), HarnessError> {
-        self.engine.permission_modes().set_global_default(mode)
+        self.conversation_bridge()
+            .set_global_lilia_permission_mode(mode)
     }
 
     pub fn ensure_conversation_session(

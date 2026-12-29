@@ -6951,11 +6951,8 @@ fn markdown_link_lightbox_and_stale_conversation_selection_guard() {
                 conversations: Vec::new(),
                 project_id: project.id.as_str().to_owned(),
                 conversation_id: conversation_a.id.as_str().to_owned(),
-                plan_mode: false,
-                permission_mode: String::from("ask"),
                 conversation_provider_override: None,
                 conversation_model_override: None,
-                conversation_reasoning_effort: String::from("auto"),
                 messages: Vec::new(),
                 trajectory: None,
                 last_copied_turn: None,
@@ -7013,11 +7010,8 @@ fn a_selection_that_loads_is_only_replaced_by_a_later_one_of_its_own_window() {
             conversations: conversations.clone(),
             project_id: row.expect("row").project_id.as_str().to_owned(),
             conversation_id: conversation.to_owned(),
-            plan_mode: false,
-            permission_mode: String::from("ask"),
             conversation_provider_override: None,
             conversation_model_override: None,
-            conversation_reasoning_effort: String::from("auto"),
             messages: Vec::new(),
             trajectory: None,
             last_copied_turn: None,
@@ -7043,6 +7037,177 @@ fn a_selection_that_loads_is_only_replaced_by_a_later_one_of_its_own_window() {
     app.process_desktop_message(windows[0], cx, None, message)
         .expect("stale");
     assert_eq!(active(), third);
+}
+
+#[test]
+fn a_conversation_may_do_no_more_than_its_window_shows() {
+    use lilia_harness::LiliaPermissionMode::{Ask, Bypass, ReadOnly};
+
+    use crate::messages::{ConversationSelectionPayload, DesktopMessage, ShellMsg};
+
+    let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
+    runtime
+        .set_global_lilia_permission_mode(Ask)
+        .expect("global mode");
+    let [open, read_only, empty] = ["open", "read_only", "empty"].map(|name| {
+        let directory = root.path().join(name);
+        std::fs::create_dir(&directory).expect("directory");
+        let project = runtime.create_project(name, directory.to_str());
+        project.expect("project").id
+    });
+    let first = runtime.create_conversation(Some(&open), "一");
+    let first = first.expect("conversation").id;
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let windows = [WindowId::PRIMARY, WindowId(2)];
+    let mut documents = windows.map(|window| {
+        let id = DocumentId::new(9_600 + window.0).expect("doc id");
+        let mut document = super::open_document(id);
+        app.mount_window(window, document.context_mut(), id)
+            .expect("mount");
+        document
+    });
+    let [one, other] = documents.each_mut().map(|document| document.context_mut());
+    let store = app.window_session(windows[0]).expect("session").store;
+    let shown = move || {
+        let mode = store.conversation().composer().permission_mode();
+        mode.get_untracked()
+    };
+    let active = move || store.shell().active_conversation_id().get_untracked();
+    let harness = app.harness_arc();
+    let mode_of = |id: &str| {
+        let id = ConversationId::new(id).expect("id");
+        harness
+            .read()
+            .unwrap()
+            .conversation_lilia_permission_mode(&id)
+    };
+
+    for message in [
+        ShellMsg::OpenWorkspaceSettings(read_only.as_str().to_owned()),
+        ShellMsg::SetWorkspaceSettingsPermissionMode("read_only".into()),
+        ShellMsg::SaveWorkspaceSettings,
+    ] {
+        app.process_desktop_message(windows[1], other, None, DesktopMessage::from(message))
+            .expect("project defaults");
+    }
+    app.select_conversation(windows[0], one, first.as_str())
+        .expect("select");
+    app.select_project(windows[1], other, read_only.as_str())
+        .expect("select the project");
+    app.set_conversation_permission_mode(windows[1], other, "bypass")
+        .expect("raise");
+    assert_eq!(shown(), "ask");
+    assert_eq!(mode_of(first.as_str()), Ask);
+
+    let request_seq = app.begin_conversation_selection(store);
+    let loaded = ShellMsg::ConversationSelectionLoaded(Box::new(ConversationSelectionPayload {
+        request_seq,
+        projects: harness.read().unwrap().list_projects().expect("projects"),
+        conversations: harness.read().unwrap().list_conversations().expect("rows"),
+        project_id: open.as_str().to_owned(),
+        conversation_id: first.as_str().to_owned(),
+        conversation_provider_override: None,
+        conversation_model_override: None,
+        messages: Vec::new(),
+        trajectory: None,
+        last_copied_turn: None,
+        subagents: Vec::new(),
+        interactions: Vec::new(),
+        checkpoints: Vec::new(),
+    }));
+    app.set_conversation_permission_mode(windows[0], one, "bypass")
+        .expect("raise");
+    app.process_desktop_message(windows[0], one, None, DesktopMessage::from(loaded))
+        .expect("loaded");
+    assert_eq!(shown(), "bypass");
+
+    // Its project lets a conversation do less than the page shows.
+    app.select_project(windows[0], one, read_only.as_str())
+        .expect("select the project");
+    assert_eq!((active().as_str(), shown().as_str()), ("", "bypass"));
+    app.toggle_plan_mode(windows[0], one).expect("begin");
+    assert_eq!(mode_of(&active()), ReadOnly);
+    assert_eq!(shown(), "read_only");
+
+    // Another window raises the mode after the page was shown.
+    app.set_conversation_permission_mode(windows[1], other, "ask")
+        .expect("lower");
+    app.select_project(windows[0], one, empty.as_str())
+        .expect("select the project");
+    assert_eq!((active().as_str(), shown().as_str()), ("", "ask"));
+    app.set_conversation_permission_mode(windows[1], other, "bypass")
+        .expect("raise");
+    app.toggle_plan_mode(windows[0], one).expect("begin");
+    assert_eq!(mode_of(&active()), Ask);
+    assert_eq!(shown(), "ask");
+    assert_eq!(mode_of(first.as_str()), Bypass);
+}
+
+#[test]
+fn both_windows_of_a_conversation_show_its_modes() {
+    use lilia_harness::LiliaPermissionMode::{Ask, Bypass};
+
+    use crate::messages::{DesktopMessage, ShellMsg};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let runtime = super::open_runtime(home.path(), LiliaMode::Standard).expect("open");
+    runtime
+        .set_global_lilia_permission_mode(Ask)
+        .expect("global mode");
+    let project = runtime.create_project("open", None).expect("project").id;
+    let [blank, worked_on] = [lilia_harness::DEFAULT_CONVERSATION_TITLE, "另一个"].map(|title| {
+        let conversation = runtime.create_conversation(Some(&project), title);
+        conversation.expect("conversation").id.as_str().to_owned()
+    });
+    let mut app = LiliaDesktopApp::from_harness(runtime).expect("app");
+    let windows = [WindowId::PRIMARY, WindowId(2)];
+    let mut documents = windows.map(|window| {
+        let id = DocumentId::new(9_700 + window.0).expect("doc id");
+        let mut document = super::open_document(id);
+        app.mount_window(window, document.context_mut(), id)
+            .expect("mount");
+        document
+    });
+    let [one, other] = documents.each_mut().map(|document| document.context_mut());
+    let stores = windows.map(|window| app.window_session(window).expect("session").store);
+    let shown = move || {
+        stores.map(|store| {
+            let composer = store.conversation().composer().get_untracked();
+            let active = store.shell().active_conversation_id().get_untracked();
+            (active, composer.permission_mode, composer.plan_mode_enabled)
+        })
+    };
+    let both = |mode: &str, plan| [(); 2].map(|()| (blank.clone(), mode.to_owned(), plan));
+    let harness = app.harness_arc();
+    let id = ConversationId::new(&blank).expect("id");
+    let mode = || {
+        let harness = harness.read().unwrap();
+        harness.conversation_lilia_permission_mode(&id)
+    };
+
+    app.select_conversation(windows[1], other, &blank)
+        .expect("select");
+    app.select_conversation(windows[0], one, &worked_on)
+        .expect("select");
+    app.set_conversation_permission_mode(windows[0], one, "bypass")
+        .expect("raise");
+    assert_eq!(shown()[1], (blank.clone(), "ask".into(), false));
+    let new = ShellMsg::NewConversationInProject(project.as_str().to_owned());
+    app.process_desktop_message(windows[0], one, None, DesktopMessage::from(new))
+        .expect("take the blank one");
+    assert_eq!(mode(), Bypass);
+    assert_eq!(shown(), both("bypass", false));
+
+    app.toggle_plan_mode(windows[0], one).expect("plan");
+    assert_eq!(shown(), both("bypass", true));
+    app.toggle_plan_mode(windows[0], one).expect("leave");
+    assert_eq!(shown(), both("bypass", false));
+    app.toggle_plan_mode(windows[1], other).expect("plan");
+    app.set_conversation_permission_mode(windows[0], one, "ask")
+        .expect("lower");
+    assert_eq!(mode(), Ask);
+    assert_eq!(shown(), both("ask", false));
 }
 
 #[test]

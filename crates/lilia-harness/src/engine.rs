@@ -3327,29 +3327,22 @@ impl LiliaAgentEngine {
         profile_id: Option<&str>,
         fallback: LiliaPermissionMode,
     ) -> LiliaPermissionMode {
-        if let Some(explicit) =
-            conversation_id.and_then(|tid| self.permission_modes.lilia_mode_for(tid))
-        {
-            return explicit;
-        }
-        self.default_lilia_permission_mode(profile_id, fallback)
+        let chosen = match conversation_id {
+            Some(conversation) => self.permission_modes.lilia_mode_for(conversation),
+            None => self.permission_modes.global_default(),
+        };
+        chosen.unwrap_or_else(|| self.unchosen_lilia_permission_mode(profile_id, fallback))
     }
 
-    /// The mode of a conversation without one of its own.
-    pub(crate) fn default_lilia_permission_mode(
+    /// The mode of a conversation as long as none was chosen for it or globally.
+    pub(crate) fn unchosen_lilia_permission_mode(
         &self,
         profile_id: Option<&str>,
         fallback: LiliaPermissionMode,
     ) -> LiliaPermissionMode {
-        if let Some(global) = self.permission_modes.global_default() {
-            return global;
-        }
-        if let Some(profile_default) =
-            profile_id.and_then(|pid| self.effective_lilia_permission_for_profile(pid))
-        {
-            return profile_default;
-        }
-        fallback
+        profile_id
+            .and_then(|pid| self.effective_lilia_permission_for_profile(pid))
+            .unwrap_or(fallback)
     }
 
     pub fn conversation_overrides(&self) -> &Arc<ConversationModelSettingsRegistry> {

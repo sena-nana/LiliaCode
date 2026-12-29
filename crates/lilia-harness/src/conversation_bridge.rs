@@ -434,16 +434,40 @@ impl<'a> LiliaConversationBridge<'a> {
         &self,
         conversation_id: &ConversationId,
     ) -> LiliaPermissionMode {
-        let own = self
-            .engine
-            .permission_modes()
-            .own_lilia_mode(conversation_id);
-        own.unwrap_or_else(|| {
-            self.engine.default_lilia_permission_mode(
+        let chosen = self.engine.permission_modes().chosen_mode(conversation_id);
+        chosen.unwrap_or_else(|| {
+            self.engine.unchosen_lilia_permission_mode(
                 Some(&self.effective_profile_id_for_conversation(conversation_id)),
                 self.default_permission_mode,
             )
         })
+    }
+
+    /// For conversations from now on. Those there are keep the mode they show, except the ones of
+    /// workflow runs, which follow until the user goes on in them.
+    pub fn set_global_lilia_permission_mode(
+        &self,
+        mode: LiliaPermissionMode,
+    ) -> Result<(), HarnessError> {
+        let kept = self.product_store.list_conversations()?.into_iter();
+        let kept: Vec<_> = kept
+            .filter(|conversation| conversation.workflow_run_id.is_none())
+            .map(|conversation| {
+                let mode = self.conversation_lilia_permission_mode(&conversation.id);
+                (conversation.id, mode)
+            })
+            .collect();
+        self.engine
+            .permission_modes()
+            .set_global_default(mode, kept)
+    }
+
+    /// What `conversation_id` may do no longer changes with what is chosen elsewhere. As long as
+    /// nothing was chosen anywhere, its agent decides that.
+    fn pin_permission_mode(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
+        self.engine
+            .permission_modes()
+            .pin_mode(conversation_id, None)
     }
 
     pub fn set_conversation_permission_mode(
@@ -676,7 +700,9 @@ impl<'a> LiliaConversationBridge<'a> {
         project_id: Option<&ProjectId>,
         title: &str,
     ) -> Result<ProductConversation, HarnessError> {
-        create_conversation_in(self.product_store, project_id, title, None)
+        let made = create_conversation_in(self.product_store, project_id, title, None)?;
+        self.pin_permission_mode(&made.id)?;
+        Ok(made)
     }
 
     pub fn list_conversations(&self) -> Result<Vec<ProductConversation>, HarnessError> {
@@ -1502,6 +1528,11 @@ impl<'a> LiliaConversationBridge<'a> {
         self.require_mutable_conversation(conversation_id)?;
         if prompt.trim().is_empty() && parts.is_empty() {
             return Err(HarnessError::Agent("task prompt must not be empty".into()));
+        }
+        // A step of a workflow run works in the mode of its run.
+        let modes = self.engine.permission_modes();
+        if modes.mode_of_run(conversation_id).is_none() {
+            self.pin_permission_mode(conversation_id)?;
         }
         let mut session = self.ensure_conversation_session(conversation_id)?;
         let ws_for_prompt = self
@@ -3725,21 +3756,8 @@ impl<'a> LiliaConversationBridge<'a> {
                 .plan_modes()
                 .set_enabled(&new_conversation.id, true);
         }
-        if let Some(lilia_perm) = self
-            .engine
-            .permission_modes()
-            .own_lilia_mode(conversation_id)
-        {
-            let _ = self
-                .engine
-                .permission_modes()
-                .set_lilia_mode(&new_conversation.id, lilia_perm);
-        } else if let Some(source_perm) = self.engine.permission_modes().mode_for(conversation_id) {
-            let _ = self
-                .engine
-                .permission_modes()
-                .set_mode(&new_conversation.id, source_perm);
-        }
+        let modes = self.engine.permission_modes();
+        modes.pin_mode(&new_conversation.id, modes.own_lilia_mode(conversation_id))?;
         if let Some(provider_override) = self.conversation_provider_override(conversation_id) {
             let _ = self
                 .set_conversation_provider_override(&new_conversation.id, Some(&provider_override));

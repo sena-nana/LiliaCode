@@ -726,6 +726,7 @@ impl LiliaDesktopApp {
         let current_conversation = store.shell().active_conversation_id().get_untracked();
         let (project_id, conversation_id) = if current_conversation.is_empty() {
             let (pid, tid) = self.create_bound_conversation(&current_project)?;
+            self.hold_to_shown_permission(store, &tid)?;
             (pid, tid)
         } else {
             (current_project, current_conversation)

@@ -1019,7 +1019,9 @@ fn a_shared_conversation_keeps_its_mode_and_its_run_the_one_it_started_with() {
     runtime.run_automation_now(FLOW).unwrap();
     let run = only_run(&runtime);
     assert_eq!(run.steps[0].waits_for, Some(StepWait::CostLimit));
-    runtime.set_global_lilia_permission_mode(Bypass).unwrap();
+    runtime
+        .set_conversation_lilia_permission_mode(&chat, Bypass)
+        .unwrap();
     let executor = runtime.turn_executor();
     executor.set_run_cost_limit(&run.id, Some(500)).unwrap();
 

@@ -866,6 +866,7 @@ impl LiliaDesktopApp {
         }
         let (project_id, conversation_id) = if current_conversation.is_empty() {
             let (pid, tid) = self.create_bound_conversation(&current_project)?;
+            self.hold_to_shown_permission(store, &tid)?;
             (pid, tid)
         } else {
             (current_project, current_conversation)
@@ -1495,6 +1496,7 @@ impl LiliaDesktopApp {
         }
         let (project_id, conversation_id) = if current_conversation.is_empty() {
             let (pid, tid) = self.create_bound_conversation(&current_project)?;
+            self.hold_to_shown_permission(store, &tid)?;
             (pid, tid)
         } else {
             (current_project, current_conversation)
@@ -1509,11 +1511,7 @@ impl LiliaDesktopApp {
         for session in self.windows.values() {
             self.read_permission_of_conversations(session.store);
         }
-        store
-            .conversation()
-            .composer()
-            .plan_mode_enabled()
-            .set(next);
+        self.show_modes_of(&conversation_id);
         let msg = if next {
             "已开启计划模式（只读规划，批准后执行）"
         } else {

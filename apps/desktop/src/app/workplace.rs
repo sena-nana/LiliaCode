@@ -526,6 +526,7 @@ impl LiliaDesktopApp {
         }
         let project = store.shell().active_project_id().get_untracked();
         let (project, conversation) = self.create_bound_conversation(&project)?;
+        self.hold_to_shown_permission(store, &conversation)?;
         // Selecting another conversation replaces the draft with that conversation's own.
         let composer = store.conversation().composer();
         let prompt = composer.draft_prompt().get_untracked();
