@@ -33,7 +33,7 @@ cargo test --locked -p lilia-desktop
 cargo xtask verify
 ```
 
-Focused repository checks are available through `cargo xtask boundary-check` and `cargo xtask pin-check`.
+Focused repository checks are available through `cargo xtask boundary-check` and `cargo xtask pin-check`. `cargo xtask pin-check --upstream` needs the network and also checks that pinned commits are on the upstream `main` branch.
 
 ## Agent Debug and performance
 

@@ -7,28 +7,21 @@ LiliaCode 通过根 `Cargo.toml` 的 `[workspace.dependencies]` 统一 pin Host 
 
 ## 当前默认：GIT 模式
 
-根 `Cargo.toml` 当前为 **GIT pin**：
-
-- `git = "https://github.com/sena-nana/Mutsuki.git"`
-- `rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11"`（短写 `bb728d2`）
+当前 revision 以根 `Cargo.toml` 为准，本文不重复记录：
 
 ```toml
-mutsuki-agent-adapter-anthropic = {
-  git = "https://github.com/sena-nana/Mutsuki.git",
-  rev = "bb728d20e89ef65dffda882c70e5c9f70ee48b11",
-  package = "mutsuki-agent-adapter-anthropic",
-}
+mutsuki-agent-bundle = { git = "https://github.com/sena-nana/Mutsuki.git", rev = "<完整 40 位提交>", package = "mutsuki-agent-bundle" }
 # …其余 mutsuki-* 同一 git + rev…
 ```
 
 验证：
 
 ```bash
-cargo check -p lilia-agent --locked
-cargo test -p lilia-agent --locked
-cargo check -p lilia --locked
-bash scripts/check-rust-boundaries.sh
+cargo xtask pin-check --upstream
+cargo xtask verify
 ```
+
+`--upstream` 需要网络，检查 pin 的提交是否在上游 `main` 上；`verify` 不做这项检查，可离线运行。
 
 用途：可提交 / CI / Release；与远端 Mutsuki `main` 对齐。
 
@@ -62,6 +55,6 @@ mutsuki-agent-bundle = { path = "../MutsukiCore/kits/agent/crates/mutsuki-agent-
 
 - [ ] 全部 `mutsuki-*` 同一模式（全 path 或全同一 git rev）
 - [ ] 目标 crate 已在远端 `Mutsuki` revision 的 workspace 成员中
-- [ ] `rev` 与文档、`Cargo.toml` 注释一致
+- [ ] `cargo xtask pin-check --upstream` 通过
 - [ ] `cargo metadata --locked` / 相关 `cargo test` 通过
 - [ ] 未把本地 secret、临时 endpoint 写进提交

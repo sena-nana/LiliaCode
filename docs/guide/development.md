@@ -38,9 +38,10 @@ cargo test --locked -p lilia-desktop
 cargo xtask verify
 cargo xtask boundary-check
 cargo xtask pin-check
+cargo xtask pin-check --upstream
 ```
 
-`verify` 负责 Cargo metadata、依赖边界、immutable revision、定向测试和 workspace 编译检查。无需额外安装前端或文档工具链。
+`verify` 负责 Cargo metadata、依赖边界、immutable revision、定向测试和 workspace 编译检查，可离线运行。`pin-check --upstream` 需要网络，另外检查 Git 依赖的提交是否在上游 `main` 上；升级规则见 [NanaUI](../design/nanaui-dependency-pin.md) 与 [Mutsuki](../design/mutsuki-dependency-pin.md)。无需额外安装前端或文档工具链。
 
 ## Agent Debug 与性能
 

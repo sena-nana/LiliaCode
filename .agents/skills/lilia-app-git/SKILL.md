@@ -30,5 +30,5 @@ description: Git workflow for LiliaCode desktop changes. Use when staging, commi
 ## Dependency Updates
 
 - Keep dependency update commits dependency-only unless the user asked for extra work.
-- NanaUI is GIT-pinned in `apps/desktop/Cargo.toml`. Mutsuki pins live in the workspace `Cargo.toml` and must switch together; see `docs/design/mutsuki-dependency-pin.md`.
+- NanaUI and Mutsuki pins live in the workspace `Cargo.toml`, and those of one repository must switch together; see `docs/design/nanaui-dependency-pin.md` and `docs/design/mutsuki-dependency-pin.md`.
 - After changing pins or `Cargo.lock`, include the validation required by `$lilia-app-validation`.

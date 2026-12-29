@@ -1,6 +1,6 @@
 # NanaUI API 缺口提案
 
-对照：LiliaCode 桌面（条目按各节注明的 NanaUI 版本核对，当前 pin 见仓库根 `Cargo.toml`；模块结构 `view.rs` / `panels/` / `app/`）与 IDE 工作台（VS Code / Cursor）。权威文档：当前 pin 的 `docs/reference/rust-layout.md`、`docs/reference/l3-authoring.md`、`docs/guide/composition.md`、`docs/components/command-palette.md`。
+对照：LiliaCode 桌面（当前 pin 见仓库根 `Cargo.toml`，升级时按[升级规则](nanaui-dependency-pin.md)重新核对条目；模块结构 `view.rs` / `panels/` / `app/`）与 IDE 工作台（VS Code / Cursor）。权威文档：当前 pin 的 `docs/reference/rust-layout.md`、`docs/reference/l3-authoring.md`、`docs/guide/composition.md`、`docs/components/command-palette.md`。
 
 不修改 cargo git checkout。下列「建议 API」是给 NanaUI 仓库的提案草稿。
 
@@ -17,9 +17,9 @@
 | Flex 预设 | `Stack::{row,fill_row,column,fill_column,bar}` + `border(role, width)` | 已全面迁移 `Stack` 预设与 token `gap_step`/`padding_step`（`panels/mod.rs`） | 已完成；保持无手写像素布局。 |
 | 描边卡片 | `Card` + `CardKind::Outlined` | 已统一通过 `outlined_item_card()` 构造（`panels/mod.rs`） | 已完成。 |
 | 桌面壳分区 | `DesktopShell` title / navigation / primary / inspector / overlay / status | 已接入 `view.rs` | 继续。不要再手写四栏。 |
-| 工作区区域 | `Workspace` / `WorkspaceModel` | `DesktopShell.from_model` 已接 `WorkspaceModel`，使用 `SetRegionVisible` + `SetRegionSize` | 见下方 `b701d633a` 缺口 1。 |
+| 工作区区域 | `Workspace` / `WorkspaceModel` | `DesktopShell.from_model` 已接 `WorkspaceModel`，使用 `SetRegionVisible` + `SetRegionSize` | 见下方「仍缺」第 1 条。 |
 | 分栏与工作区停靠 | `SplitPane` / `Dock` | 壳层侧栏与检查器使用 `WorkspaceModel` 拖拽分隔线 | 保持。 |
-| 浮层与命令面板 | `ConfirmDialog` `Toast` `Popover` `ActionMenu` `ContextMenu` `CommandPalette` | 均已接入 `view.rs` / `panels/`：`ConfirmDialog` 与 `CommandPalette` 共用 `DesktopShell::overlay`（`OverlayHost`），`Toast` 走 `DesktopShell::status` | 见下方 `b701d633a` 缺口 2。 |
+| 浮层与命令面板 | `ConfirmDialog` `Toast` `Popover` `ActionMenu` `ContextMenu` `CommandPalette` | 均已接入 `view.rs` / `panels/`：`ConfirmDialog` 与 `CommandPalette` 共用 `DesktopShell::overlay`（`OverlayHost`），`Toast` 走 `DesktopShell::status` | 保持。 |
 | 提示与状态反馈 | `Tooltip` / `IconButton::with_tooltip` / `StatusBadge` / `EmptyState` / `Callout` | 已全面接入（含 `settings_view.rs` 状态横幅与空状态） | 保持。 |
 | 表单与选择控件 | `Select` `Dropdown` `NumberInput` `Switch` `SegmentedControl` `TextArea` `TextInput` | 已接入（`NumberInput::unit("秒")`、`TextArea::auto_grow`、只读代码与 LSP 诊断 `TextArea::diagnostics`） | 保持。 |
 | 代码差异与终端 | `DiffView` `TerminalView` | `diff_view.rs` 已直接承载 `DiffView`（去嵌套滚动与去手算高度）；`terminal_view.rs` 已接 `TerminalView` 与浅/深色 16 色调色板 | 保持。 |
@@ -52,7 +52,7 @@
 
 | 原生内容区域 | 本地联调已有 `NativeContent`、`NativeContentRegion`、`WindowsComposition` | 正式 pin 尚未发布裁剪、可见性、焦点和合成宿主合同 | 平台宿主暂依赖本地联调，正式构建仍阻塞 |
 
-## 视图层重做补齐的接口（NanaUI `150bd172e`）
+## 视图层重做补齐的接口
 
 | 接口 | 用途 |
 | --- | --- |
@@ -64,7 +64,7 @@
 | `Dropdown::bare_trigger(true)` | Composer 工具条里的模型、推理强度用无底色触发器 |
 | Markdown 代码块面板 | 围栏代码画成带内边距的面板，不再逐段洗色 |
 
-随后补齐（NanaUI `b57ccd92d`）：
+随后补齐：
 
 | 接口 | 用途 |
 | --- | --- |
@@ -75,11 +75,11 @@
 - 按光标锚定的补全弹层：Composer 补全改为贴着输入卡浮出，见 `desktop-interaction-redesign.md`。
 - `ScrollView` 原生标记：滚动地图留在应用侧，是可 Tab 的按钮。
 
-仍缺（NanaUI `b701d633a` 实测确认）：
+仍缺（实测确认）：
 - **`DesktopShell` 缺失折叠动画时钟驱动**：`DesktopShell` 虽持有 `WorkspaceModel`，但内部不自动泵送 `WorkspaceModel::animation_sample`，调用 `WorkspaceMutation::SetRegionCollapsed` 不会推进折叠动画。当前应用继续使用 `SetRegionVisible(RegionId::*, visible)`。
 - **`HostTextureRegistry` 与运行时动态 PNG 截屏**：`HostTexture::new(&GpuTexture)` 要求调用方持有 NanaUI 内部 WGPU 设备创建的 `GpuTexture`，而 `ApplicationState` 不向应用暴露 `wgpu::Device` 或 CPU 像素/PNG 上传接口（如 `HostTexture::from_rgba`），且 `Thumbnail` 按列表行 `ControlSize` 固定高度。因此浏览器面板的动态 PNG 文件截屏预览（`panels/browser_view.rs`）继续使用 `SnapshotImagePainter` 配合缓存的 data URI 调用 `PaintContext::image`。
 
-随 pin `55c0bb130` 已补齐，应用侧的绕过已删除或不再需要：
+升级 NanaUI 后已补齐，应用侧的绕过已删除或不再需要：
 
 - `Dropdown` 宽度设为 `Shrink` 时计入下拉箭头。
 - `SidebarRow` 默认的 `RowToolsRest::Yield` 不再清空行标签。项目行仍用 `Reserve`，因为两者的 Tab 顺序不同。
@@ -87,9 +87,9 @@
 - `FindReplaceBar` 的“查找替换”按钮不再被拉伸到整行。
 - 打开的菜单随触发按钮移动，关闭后不再停在旧位置。
 
-## 下沉评审补充（NanaUI `d404e9314`）
+## 下沉评审补充
 
-对照 `apps/desktop` 与 `crates/lilia-platform` 的自建实现后，下列能力不含产品语义，其他 NanaUI 应用会原样重写，应由 NanaUI 提供。依据是在该 pin 的源码与文档中检索不到对应入口。
+对照 `apps/desktop` 与 `crates/lilia-platform` 的自建实现后，下列能力不含产品语义，其他 NanaUI 应用会原样重写，应由 NanaUI 提供。依据是评审时在所用 NanaUI 的源码与文档中检索不到对应入口。
 
 | 优先 | 能力 | Lilia 现状 | NanaUI 现状 | 建议 API |
 | --- | --- | --- | --- | --- |
@@ -105,7 +105,7 @@
 平台层改用 NanaUI 托盘、文件对话框、剪贴板和窗口几何持久化后新暴露的缺口：
 
 - **应用拿不到窗口正在用的剪贴板实例**：`HostServices` 只传给输入路由，`AppContext` 与 `RuntimeProgramContext` 都没有入口。应用侧在 `apps/desktop/src/clipboard.rs` 另持一个 `native_shared_clipboard()`。建议 `RuntimeProgramContext::clipboard()`。
-- **Windows 剪贴板不读位图格式**：后端只在存在已注册的 `PNG` 格式时给出图片，不读 `CF_DIB` / `CF_DIBV5` / `CF_BITMAP`；macOS 同样跳过仅 TIFF 的内容。只放位图的来源无法粘贴为附件。Windows 一侧已由 NanaUI `bb5f3c74c` 补上位图转 `image/png` / `image/rgba8`，Lilia 已推进到该 pin；macOS 的 TIFF 仍缺。
+- **Windows 剪贴板不读位图格式**：后端只在存在已注册的 `PNG` 格式时给出图片，不读 `CF_DIB` / `CF_DIBV5` / `CF_BITMAP`；macOS 同样跳过仅 TIFF 的内容。只放位图的来源无法粘贴为附件。Windows 一侧已由 NanaUI 补上位图转 `image/png` / `image/rgba8`，Lilia 使用的版本已包含；macOS 的 TIFF 仍缺。
 - **托盘菜单选择没有专属回流通道**：选中的 id 进入与原生菜单栏共用的进程级队列，由 `take_menu_activations()` 取出。应用若同时有菜单栏，必须自己做统一分发。建议托盘事件走 `ApplicationState` 钩子或独立队列。
 - **最大化状态的恢复有前提**：窗口从未移动或缩放就最大化时，下次启动不会恢复最大化。
 
