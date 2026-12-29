@@ -986,6 +986,26 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn other_programs_get_no_access_to_an_open_terminal() {
+        let root = tempdir().expect("workspace tempdir");
+        let manager = PtySessionManager::new();
+        manager
+            .spawn_session(root.path(), Some("/bin/sh"), 80, 24)
+            .expect("spawn interactive PTY session");
+
+        let output = std::process::Command::new("ls")
+            .args(["-l", "/proc/self/fd"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .expect("list open files");
+        let open = String::from_utf8_lossy(&output.stdout);
+        assert!(open.contains("/dev/null"), "{open}");
+        assert!(!open.contains("ptmx") && !open.contains("/pts/"), "{open}");
+    }
+
     #[test]
     fn pty_session_manager_spawns_interactive_shell_echoes_resizes_and_closes_cleanly() {
         let root = tempdir().expect("workspace tempdir");

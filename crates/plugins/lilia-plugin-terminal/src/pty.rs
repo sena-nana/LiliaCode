@@ -1272,23 +1272,24 @@ mod platform {
 }
 
 // ============================================================================
-// Unix POSIX PTY Backend (posix_openpt + setsid/TIOCSCTTY + killpg)
+// Unix POSIX PTY Backend (/dev/ptmx + setsid/TIOCSCTTY + killpg)
 // ============================================================================
 #[cfg(unix)]
 mod platform {
-    use std::ffi::CStr;
+    use std::ffi::{CStr, OsStr};
     use std::fs::File;
     use std::io::{self, Read, Write};
-    use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::path::Path;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Command};
     use std::sync::{Arc, Mutex};
 
     use super::{PTY_READ_CHUNK_BYTES, SharedPtyState, SpawnedPlatformPty};
     use crate::TerminalError;
 
-    const O_RDWR: i32 = 2;
     #[cfg(target_os = "macos")]
     const O_NOCTTY: i32 = 0x20000;
     #[cfg(not(target_os = "macos"))]
@@ -1313,13 +1314,9 @@ mod platform {
     }
 
     unsafe extern "C" {
-        fn posix_openpt(flags: i32) -> i32;
         fn grantpt(fd: i32) -> i32;
         fn unlockpt(fd: i32) -> i32;
         fn ptsname(fd: i32) -> *const core::ffi::c_char;
-        fn open(path: *const core::ffi::c_char, oflag: i32) -> i32;
-        fn dup(fd: i32) -> i32;
-        fn close(fd: i32) -> i32;
         fn setsid() -> i32;
         fn ioctl(fd: i32, request: u64, ...) -> i32;
         fn kill(pid: i32, sig: i32) -> i32;
@@ -1394,34 +1391,25 @@ mod platform {
             cols: u16,
             rows: u16,
         ) -> Result<SpawnedPlatformPty, TerminalError> {
-            let master_fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
-            if master_fd < 0 {
+            // Handles that std opens or clones are not passed on to other programs.
+            let open_terminal = |path: &OsStr| {
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(O_NOCTTY)
+                    .open(path)
+            };
+            let master = open_terminal(OsStr::new("/dev/ptmx"))?;
+            let master_fd = master.as_raw_fd();
+            if unsafe { grantpt(master_fd) } != 0 || unsafe { unlockpt(master_fd) } != 0 {
                 return Err(TerminalError::Io(io::Error::last_os_error()));
             }
-            if unsafe { grantpt(master_fd) } != 0 || unsafe { unlockpt(master_fd) } != 0 {
-                let err = io::Error::last_os_error();
-                unsafe {
-                    close(master_fd);
-                }
-                return Err(TerminalError::Io(err));
+            let slave_name = unsafe { ptsname(master_fd) };
+            if slave_name.is_null() {
+                return Err(TerminalError::Io(io::Error::last_os_error()));
             }
-            let slave_name_ptr = unsafe { ptsname(master_fd) };
-            if slave_name_ptr.is_null() {
-                let err = io::Error::last_os_error();
-                unsafe {
-                    close(master_fd);
-                }
-                return Err(TerminalError::Io(err));
-            }
-            let slave_fd = unsafe { open(slave_name_ptr, O_RDWR | O_NOCTTY) };
-            if slave_fd < 0 {
-                let err = io::Error::last_os_error();
-                unsafe {
-                    close(master_fd);
-                }
-                return Err(TerminalError::Io(err));
-            }
-            let _ = unsafe { CStr::from_ptr(slave_name_ptr) };
+            let slave_name = unsafe { CStr::from_ptr(slave_name) };
+            let slave = open_terminal(OsStr::from_bytes(slave_name.to_bytes()))?;
 
             let ws = Winsize {
                 ws_row: rows,
@@ -1433,24 +1421,6 @@ mod platform {
                 ioctl(master_fd, TIOCSWINSZ, &ws);
             }
 
-            let stdin_fd = unsafe { dup(slave_fd) };
-            let stdout_fd = unsafe { dup(slave_fd) };
-            let stderr_fd = unsafe { dup(slave_fd) };
-            unsafe {
-                close(slave_fd);
-            }
-            if stdin_fd < 0 || stdout_fd < 0 || stderr_fd < 0 {
-                let err = io::Error::last_os_error();
-                for fd in [stdin_fd, stdout_fd, stderr_fd, master_fd] {
-                    if fd >= 0 {
-                        unsafe {
-                            close(fd);
-                        }
-                    }
-                }
-                return Err(TerminalError::Io(err));
-            }
-
             let filtered_env = crate::env::filtered_environment();
             let mut cmd = Command::new(shell);
             cmd.current_dir(cwd)
@@ -1458,9 +1428,9 @@ mod platform {
                 .envs(filtered_env)
                 .env("TERM", "xterm-256color")
                 .env("COLORTERM", "truecolor")
-                .stdin(unsafe { Stdio::from_raw_fd(stdin_fd) })
-                .stdout(unsafe { Stdio::from_raw_fd(stdout_fd) })
-                .stderr(unsafe { Stdio::from_raw_fd(stderr_fd) });
+                .stdin(slave.try_clone()?)
+                .stdout(slave.try_clone()?)
+                .stderr(slave);
             unsafe {
                 cmd.pre_exec(|| {
                     if setsid() == -1 {
@@ -1471,37 +1441,18 @@ mod platform {
                 });
             }
 
-            let child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(source) => {
-                    unsafe {
-                        close(master_fd);
-                    }
-                    return Err(TerminalError::Spawn {
-                        program: shell.to_owned(),
-                        source,
-                    });
-                }
-            };
-
-            let read_fd: RawFd = unsafe { dup(master_fd) };
-            if read_fd < 0 {
-                let err = io::Error::last_os_error();
-                unsafe {
-                    close(master_fd);
-                }
-                return Err(TerminalError::Io(err));
-            }
-
+            let master_read = master.try_clone()?;
+            let child = cmd.spawn().map_err(|source| TerminalError::Spawn {
+                program: shell.to_owned(),
+                source,
+            })?;
             let pid = child.id();
-            let master_write = unsafe { File::from_raw_fd(master_fd) };
-            let master_read = unsafe { File::from_raw_fd(read_fd) };
             let shared_child = Arc::new(Mutex::new(Some(child)));
 
             Ok(SpawnedPlatformPty {
                 pid,
                 backend: Self {
-                    master_write: Some(master_write),
+                    master_write: Some(master),
                     child: Arc::clone(&shared_child),
                     pgid: i32::try_from(pid).unwrap_or(0),
                     closed: false,
