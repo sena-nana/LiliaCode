@@ -273,6 +273,7 @@ fn build_file_detail(
             .review_actions(DiffReviewActions::HunkAndLine)
             .accept_label("留言")
             .allow_reject(false)
+            .line_actions_on_hover(true)
             .layout(if is_split {
                 DiffLayout::Split
             } else {
