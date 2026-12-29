@@ -26,6 +26,15 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 const REVOCATION_CHANNEL_CAPACITY: usize = 64;
 const LAST_SEEN_PERSIST_INTERVAL_MS: u64 = 30_000;
 
+/// What the headers of a request already prove.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientProof {
+    /// The token of a paired device.
+    Token,
+    /// Nothing before its signature is checked, which covers the body.
+    SignatureOnly,
+}
+
 struct RuntimeState {
     persisted: PersistedRemoteState,
     active_pairing: Option<PairingTicket>,
@@ -702,6 +711,28 @@ impl RemoteControlManager {
         Ok(status)
     }
 
+    /// Whether a request could come from a paired device, as far as its headers tell. Fails like
+    /// [`Self::authenticate_request`].
+    pub(crate) fn check_known_client(
+        &self,
+        auth: &RemoteAuthHeaders,
+    ) -> Result<ClientProof, RemoteError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
+        identify_client(&state, auth, None)?;
+        let has_token = auth
+            .bearer_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
+        Ok(if has_token {
+            ClientProof::Token
+        } else {
+            ClientProof::SignatureOnly
+        })
+    }
+
     /// Authenticates HTTP headers (`Authorization: Bearer <token>` and/or `X-Lilia-Signature`
     /// HMAC-SHA256 over `"{timestamp}.{body}"` with constant-time compare and replay window).
     ///
@@ -714,132 +745,17 @@ impl RemoteControlManager {
     ) -> Result<String, RemoteError> {
         let now = now_unix_ms();
         let replay_window = self.replay_window_ms.load(Ordering::Relaxed);
-        let expected_device = expected_device_id.map(str::trim).filter(|s| !s.is_empty());
-        let header_device = auth
-            .device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        if let (Some(exp), Some(hdr)) = (expected_device, header_device)
-            && exp != hdr
-        {
-            return Err(RemoteError::forbidden(
-                "X-Lilia-Device-Id header does not match request deviceId",
-            ));
-        }
-        let claimed_device = expected_device.or(header_device);
-
         let mut guard = self
             .state
             .lock()
             .map_err(|_| RemoteError::internal("remote control state lock poisoned"))?;
-        if !guard.persisted.host_enabled {
-            return Err(RemoteError::unavailable("remote control host is disabled"));
-        }
-
-        let bearer = auth
-            .bearer_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let (authenticated_device_id, signing_secret_bytes) =
+            identify_client(&guard, auth, expected_device_id)?;
         let signature = auth
             .signature
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-
-        if bearer.is_none() && signature.is_none() {
-            return Err(RemoteError::unauthorized(
-                "missing Authorization Bearer token or X-Lilia-Signature header",
-            ));
-        }
-
-        let (authenticated_device_id, signing_secret_bytes): (String, Vec<u8>) = if let Some(
-            token,
-        ) = bearer
-        {
-            let token_hash = hash_sha256_hex(token);
-            let matched = guard
-                .persisted
-                .paired_devices
-                .iter()
-                .find(|dev| {
-                    !dev.token_hash_sha256.is_empty()
-                        && constant_time_eq(&dev.token_hash_sha256, &token_hash)
-                })
-                .map(|dev| dev.device_id.clone());
-
-            if let Some(dev_id) = matched {
-                if let Some(claimed) = claimed_device
-                    && claimed != dev_id
-                {
-                    return Err(RemoteError::forbidden(
-                        "authentication token does not match deviceId",
-                    ));
-                }
-                (dev_id, token.as_bytes().to_vec())
-            } else {
-                let token_is_revoked = guard.persisted.revoked_devices.iter().any(|rev| {
-                    !rev.token_hash_sha256.is_empty()
-                        && constant_time_eq(&rev.token_hash_sha256, &token_hash)
-                });
-                let claimed_is_revoked = claimed_device.is_some_and(|claimed| {
-                    !guard
-                        .persisted
-                        .paired_devices
-                        .iter()
-                        .any(|dev| dev.device_id == claimed)
-                        && guard
-                            .persisted
-                            .revoked_devices
-                            .iter()
-                            .any(|rev| rev.device_id == claimed)
-                });
-                if token_is_revoked || claimed_is_revoked {
-                    return Err(RemoteError::forbidden("remote device has been revoked"));
-                }
-                return Err(RemoteError::unauthorized("invalid authentication token"));
-            }
-        } else {
-            // Standalone HMAC-SHA256 authentication using device_id + in-memory secret or
-            // persisted per-device HMAC signing key (survives host restarts).
-            let Some(dev_id) = claimed_device else {
-                return Err(RemoteError::unauthorized(
-                    "HMAC signature authentication requires X-Lilia-Device-Id",
-                ));
-            };
-            let active_dev = guard
-                .persisted
-                .paired_devices
-                .iter()
-                .find(|dev| dev.device_id == dev_id)
-                .cloned();
-            let Some(dev) = active_dev else {
-                let is_revoked = guard
-                    .persisted
-                    .revoked_devices
-                    .iter()
-                    .any(|rev| rev.device_id == dev_id);
-                if is_revoked {
-                    return Err(RemoteError::forbidden("remote device has been revoked"));
-                }
-                return Err(RemoteError::unauthorized("unknown remote device"));
-            };
-            let secret_bytes = if let Some(secret) = guard.ephemeral_device_secrets.get(dev_id) {
-                secret.as_bytes().to_vec()
-            } else {
-                let persisted_key_hex = if !dev.hmac_key_hex.is_empty() {
-                    dev.hmac_key_hex.as_str()
-                } else {
-                    dev.token_hash_sha256.as_str()
-                };
-                decode_hex(persisted_key_hex).ok_or_else(|| {
-                    RemoteError::unauthorized("Bearer authentication required after host restart")
-                })?
-            };
-            (dev_id.to_string(), secret_bytes)
-        };
 
         if guard.persisted.require_hmac && signature.is_none() {
             return Err(RemoteError::unauthorized(
@@ -1063,6 +979,134 @@ fn expire_stale_pairing(state: &mut RuntimeState, now: u64) {
 
 fn announced_name(state: &PersistedRemoteState) -> Option<String> {
     state.host_enabled.then(|| state.pc_name.clone())
+}
+
+/// The device that a request names and what signs its requests. Without a token only the signature
+/// can prove that it is this device.
+fn identify_client(
+    state: &RuntimeState,
+    auth: &RemoteAuthHeaders,
+    expected_device_id: Option<&str>,
+) -> Result<(String, Vec<u8>), RemoteError> {
+    let expected_device = expected_device_id.map(str::trim).filter(|s| !s.is_empty());
+    let header_device = auth
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let (Some(exp), Some(hdr)) = (expected_device, header_device)
+        && exp != hdr
+    {
+        return Err(RemoteError::forbidden(
+            "X-Lilia-Device-Id header does not match request deviceId",
+        ));
+    }
+    let claimed_device = expected_device.or(header_device);
+
+    if !state.persisted.host_enabled {
+        return Err(RemoteError::unavailable("remote control host is disabled"));
+    }
+
+    let bearer = auth
+        .bearer_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let signature = auth
+        .signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if bearer.is_none() && signature.is_none() {
+        return Err(RemoteError::unauthorized(
+            "missing Authorization Bearer token or X-Lilia-Signature header",
+        ));
+    }
+
+    if let Some(token) = bearer {
+        let token_hash = hash_sha256_hex(token);
+        let matched = state
+            .persisted
+            .paired_devices
+            .iter()
+            .find(|dev| {
+                !dev.token_hash_sha256.is_empty()
+                    && constant_time_eq(&dev.token_hash_sha256, &token_hash)
+            })
+            .map(|dev| dev.device_id.clone());
+
+        if let Some(dev_id) = matched {
+            if let Some(claimed) = claimed_device
+                && claimed != dev_id
+            {
+                return Err(RemoteError::forbidden(
+                    "authentication token does not match deviceId",
+                ));
+            }
+            Ok((dev_id, token.as_bytes().to_vec()))
+        } else {
+            let token_is_revoked = state.persisted.revoked_devices.iter().any(|rev| {
+                !rev.token_hash_sha256.is_empty()
+                    && constant_time_eq(&rev.token_hash_sha256, &token_hash)
+            });
+            let claimed_is_revoked = claimed_device.is_some_and(|claimed| {
+                !state
+                    .persisted
+                    .paired_devices
+                    .iter()
+                    .any(|dev| dev.device_id == claimed)
+                    && state
+                        .persisted
+                        .revoked_devices
+                        .iter()
+                        .any(|rev| rev.device_id == claimed)
+            });
+            if token_is_revoked || claimed_is_revoked {
+                return Err(RemoteError::forbidden("remote device has been revoked"));
+            }
+            Err(RemoteError::unauthorized("invalid authentication token"))
+        }
+    } else {
+        // Standalone HMAC-SHA256 authentication using device_id + in-memory secret or
+        // persisted per-device HMAC signing key (survives host restarts).
+        let Some(dev_id) = claimed_device else {
+            return Err(RemoteError::unauthorized(
+                "HMAC signature authentication requires X-Lilia-Device-Id",
+            ));
+        };
+        let active_dev = state
+            .persisted
+            .paired_devices
+            .iter()
+            .find(|dev| dev.device_id == dev_id)
+            .cloned();
+        let Some(dev) = active_dev else {
+            let is_revoked = state
+                .persisted
+                .revoked_devices
+                .iter()
+                .any(|rev| rev.device_id == dev_id);
+            if is_revoked {
+                return Err(RemoteError::forbidden("remote device has been revoked"));
+            }
+            return Err(RemoteError::unauthorized("unknown remote device"));
+        };
+        let secret_bytes = if let Some(secret) = state.ephemeral_device_secrets.get(dev_id) {
+            secret.as_bytes().to_vec()
+        } else {
+            let persisted_key_hex = if !dev.hmac_key_hex.is_empty() {
+                dev.hmac_key_hex.as_str()
+            } else {
+                dev.token_hash_sha256.as_str()
+            };
+            decode_hex(persisted_key_hex).ok_or_else(|| {
+                RemoteError::unauthorized("Bearer authentication required after host restart")
+            })?
+        };
+        Ok((dev_id.to_string(), secret_bytes))
+    }
 }
 
 fn build_status(state: &RuntimeState) -> RemoteControlStatus {

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lilia_plugin_remote::{
@@ -244,6 +245,166 @@ async fn a_body_nested_too_deep_is_refused_and_the_bridge_goes_on() {
     let body = dispatch_body("phone");
     let (status, reply) = send("/dispatch", signed_headers(token, &body), body).await;
     assert_eq!(status, 200, "{reply}");
+}
+
+#[tokio::test]
+async fn a_refused_request_is_answered_without_its_body() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = open_enabled(dir.path());
+    let bridge = start(&manager, Ipv4Addr::LOCALHOST).await;
+    let addr = bridge.local_addr();
+    for authorization in [
+        "",
+        "Authorization: Bearer unknown\r\n",
+        "Authorization: Bearer\u{e9}x\r\n",
+    ] {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let head =
+            format!("POST /dispatch HTTP/1.1\r\nContent-Length: 1000000\r\n{authorization}\r\n");
+        stream.write_all(head.as_bytes()).await.expect("send head");
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut answer))
+            .await
+            .expect("answered before the body arrives")
+            .expect("answer");
+        assert!(
+            answer.starts_with("HTTP/1.1 401"),
+            "{authorization}: {answer}"
+        );
+    }
+    // A client that sends everything first still gets its answer.
+    let stream = TcpStream::connect(addr).await.expect("connect");
+    let (status, _) = exchange(stream, "POST", "/pair", "", &vec![b' '; 900_000]).await;
+    assert_eq!(status, 413);
+}
+
+#[tokio::test]
+async fn idle_connections_do_not_keep_a_phone_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = open_enabled(dir.path());
+    let bridge = start(&manager, Ipv4Addr::UNSPECIFIED).await;
+    let addr = lan_addr(&bridge);
+    let ticket = manager
+        .start_pairing(&bridge.bridge_url())
+        .expect("start pairing");
+    let link = pairing_query(&ticket.pairing_uri);
+    let connect = async || connect_pinned(addr, &link["fp"]).await;
+    let stream = connect().await.expect("pinned TLS");
+    let (status, paired) = exchange(stream, "POST", "/pair", "", &pair_body(&link, "phone")).await;
+    assert_eq!(status, 200, "{paired}");
+    let token = paired["authToken"].as_str().expect("token");
+
+    // Streams of paired phones do not count.
+    let mut streams = Vec::new();
+    for _ in 0..80 {
+        let mut stream = connect().await.expect("pinned TLS");
+        let head = format!(
+            "GET /events HTTP/1.1\r\nHost: pc\r\n{}\r\n",
+            signed_headers(token, b"")
+        );
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .expect("open stream");
+        read_until(&mut stream, "event: connected").await;
+        streams.push(stream);
+        // The same signature at the same time would count as a replay.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    // The phone above comes from the network address of this computer.
+    let flooding = async || {
+        TcpStream::connect((Ipv4Addr::LOCALHOST, addr.port()))
+            .await
+            .expect("connect")
+    };
+    let mut idle = Vec::new();
+    for _ in 0..200 {
+        idle.push(flooding().await);
+    }
+    let still_open = async |idle: &mut Vec<TcpStream>| {
+        let mut open = 0;
+        for stream in idle {
+            let read = tokio::time::timeout(Duration::from_millis(5), stream.read_u8()).await;
+            open += usize::from(read.is_err());
+        }
+        open
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while still_open(&mut idle).await > 64 && Instant::now() < deadline {}
+    assert_eq!(still_open(&mut idle).await, 64);
+
+    let body = dispatch_body("phone");
+    let stream = connect().await.expect("another address is served");
+    let headers = signed_headers(token, &body);
+    let (status, reply) = exchange(stream, "POST", "/dispatch", &headers, &body).await;
+    assert_eq!(status, 200, "{reply}");
+    manager.publish_event("task.updated", None, None, json!({ "status": "running" }));
+    for stream in &mut streams {
+        read_until(stream, "event: task.updated").await;
+    }
+
+    drop(idle);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bridge.active_connections() > streams.len() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (status, _) = exchange(flooding().await, "GET", "/status", "", b"").await;
+    assert_eq!(status, 200, "places are free again");
+}
+
+/// Only reading their bodies is limited, not how long the commands take.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_commands_with_only_a_signature_run_at_the_same_time() {
+    const COMMANDS: usize = 12;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = open_enabled(dir.path());
+    let running = Arc::new(AtomicUsize::new(0));
+    let handler: Arc<dyn RemoteCommandHandler> = Arc::new({
+        let running = Arc::clone(&running);
+        move |_: &str, _: Value| {
+            running.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while running.load(Ordering::SeqCst) < COMMANDS && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(json!({ "together": running.load(Ordering::SeqCst) }))
+        }
+    });
+    let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+    let bridge = start_bridge(local, Arc::clone(&manager), handler)
+        .await
+        .expect("start bridge");
+    let addr = bridge.local_addr();
+    let ticket = manager
+        .start_pairing(&bridge.bridge_url())
+        .expect("start pairing");
+    let link = pairing_query(&ticket.pairing_uri);
+    let stream = TcpStream::connect(addr).await.expect("connect");
+    let (status, paired) = exchange(stream, "POST", "/pair", "", &pair_body(&link, "phone")).await;
+    assert_eq!(status, 200, "{paired}");
+    let token = paired["authToken"].as_str().expect("token");
+
+    let mut commands = tokio::task::JoinSet::new();
+    for started in 1..=COMMANDS {
+        let body = dispatch_body("phone");
+        let headers = signed_headers(token, &body);
+        let (_, signature_only) = headers.split_once("\r\n").expect("token comes first");
+        let signature_only = format!("X-Lilia-Device-Id: phone\r\n{signature_only}");
+        commands.spawn(async move {
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            exchange(stream, "POST", "/dispatch", &signature_only, &body).await
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running.load(Ordering::SeqCst) < started && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    while let Some(answer) = commands.join_next().await {
+        let (status, reply) = answer.expect("answer");
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["payload"]["together"], COMMANDS, "{reply}");
+    }
 }
 
 #[tokio::test]

@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use url::form_urlencoded;
 
 use crate::discovery::LanAnnouncer;
-use crate::manager::RemoteControlManager;
+use crate::manager::{ClientProof, RemoteControlManager};
 use crate::protocol::{
     BridgePublicStatus, DEFAULT_SSE_HEARTBEAT_MS, HEADER_AUTHORIZATION, HEADER_DEVICE_ID,
     HEADER_LAST_EVENT_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP, PairDeviceInput, PairedDeviceSummary,
@@ -35,6 +35,18 @@ pub const DEFAULT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 /// Default grace window for draining active connections on `RemoteBridgeHandle::shutdown`.
 pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// Connections served at the same time.
+const MAX_CONNECTIONS: usize = 512;
+/// How many of these may belong to someone who has not logged in.
+const MAX_OPEN_CONNECTIONS: usize = 256;
+/// The same for one address, behind which several phones may be.
+const MAX_OPEN_CONNECTIONS_PER_ADDRESS: usize = 64;
+/// Dispatch bodies read at the same time although only their signature will prove the login.
+const MAX_UNPROVEN_BODIES: usize = 8;
+/// How long the rest of a refused request is thrown away, so that the answer is not lost.
+const DISCARD_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long no connection is accepted after the system could not provide one.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(250);
 /// First byte of every TLS connection (`ContentType::handshake`); never valid in an HTTP method.
 const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 
@@ -235,6 +247,53 @@ impl SlidingWindowRateLimiter {
     }
 }
 
+#[derive(Default)]
+struct OpenConnections {
+    total: usize,
+    per_address: HashMap<IpAddr, usize>,
+}
+
+/// The place of a connection whose client has not logged in.
+struct OpenConnection {
+    open: Arc<Mutex<OpenConnections>>,
+    address: IpAddr,
+}
+
+impl OpenConnection {
+    fn admit(
+        open: &Arc<Mutex<OpenConnections>>,
+        address: IpAddr,
+        address_limit: usize,
+    ) -> Option<Self> {
+        let mut state = open.lock().ok()?;
+        let of_address = state.per_address.get(&address).copied().unwrap_or(0);
+        if state.total >= MAX_OPEN_CONNECTIONS || of_address >= address_limit {
+            return None;
+        }
+        state.total += 1;
+        state.per_address.insert(address, of_address + 1);
+        Some(Self {
+            open: Arc::clone(open),
+            address,
+        })
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.open.lock() else {
+            return;
+        };
+        state.total -= 1;
+        if let Some(count) = state.per_address.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                state.per_address.remove(&self.address);
+            }
+        }
+    }
+}
+
 /// Running local HTTP/1.1 JSON + SSE bridge handle.
 pub struct RemoteBridgeHandle {
     local_addr: SocketAddr,
@@ -335,9 +394,18 @@ pub async fn start_bridge_with_config(
     let active_connections = Arc::new(AtomicUsize::new(0));
     let task_active = Arc::clone(&active_connections);
     let drain_timeout = config.shutdown_drain_timeout;
+    let open_connections = Arc::new(Mutex::new(OpenConnections::default()));
+    let unproven_bodies = Arc::new(Semaphore::new(MAX_UNPROVEN_BODIES));
+    // Every client of a proxy has the address of the proxy.
+    let address_limit = if behind_tls_proxy {
+        MAX_OPEN_CONNECTIONS
+    } else {
+        MAX_OPEN_CONNECTIONS_PER_ADDRESS
+    };
 
     let task = tokio::spawn(async move {
         let mut conns: JoinSet<()> = JoinSet::new();
+        let mut paused_until = None;
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
@@ -346,9 +414,22 @@ pub async fn start_bridge_with_config(
                     }
                 }
                 Some(_) = conns.join_next(), if !conns.is_empty() => {}
-                accepted = listener.accept() => {
+                () = tokio::time::sleep_until(
+                    paused_until.unwrap_or_else(tokio::time::Instant::now),
+                ), if paused_until.is_some() => paused_until = None,
+                accepted = listener.accept(), if paused_until.is_none() => {
                     match accepted {
                         Ok((stream, peer)) => {
+                            let peer_ip = peer.ip().to_canonical();
+                            if task_active.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                                continue;
+                            }
+                            let Some(open) =
+                                OpenConnection::admit(&open_connections, peer_ip, address_limit)
+                            else {
+                                continue;
+                            };
+                            let conn_unproven = Arc::clone(&unproven_bodies);
                             let mgr = Arc::clone(&manager);
                             let cmd_handler = Arc::clone(&handler);
                             let conn_shutdown = shutdown_rx.clone();
@@ -369,7 +450,9 @@ pub async fn start_bridge_with_config(
                                     stream,
                                     conn_tls,
                                     ConnectionContext {
-                                        peer_ip: peer.ip().to_canonical(),
+                                        peer_ip,
+                                        open,
+                                        unproven_bodies: conn_unproven,
                                         manager: mgr,
                                         handler: cmd_handler,
                                         config: conn_config,
@@ -384,6 +467,7 @@ pub async fn start_bridge_with_config(
                             if *shutdown_rx.borrow() {
                                 break;
                             }
+                            paused_until = Some(tokio::time::Instant::now() + ACCEPT_PAUSE);
                         }
                     }
                 }
@@ -410,6 +494,8 @@ pub async fn start_bridge_with_config(
 
 struct ConnectionContext {
     peer_ip: IpAddr,
+    open: OpenConnection,
+    unproven_bodies: Arc<Semaphore>,
     manager: Arc<RemoteControlManager>,
     handler: Arc<dyn RemoteCommandHandler>,
     config: RemoteBridgeConfig,
@@ -441,11 +527,8 @@ async fn accept_connection(
 
     let exposed = !context.peer_ip.is_loopback() && !context.config.behind_tls_proxy;
     if exposed && !context.manager.allows_plaintext_lan() {
-        // Read the request first: closing with unread data would reset the connection and lose
-        // the response.
-        let _ = read_http_request(&mut stream).await;
-        let (status, reason, body) = plaintext_refused();
-        let _ = write_json_response(&mut stream, status, reason, &body).await;
+        let _ = read_request_head(&mut stream, DEFAULT_REQUEST_READ_TIMEOUT).await;
+        refuse_unread(&mut stream, plaintext_refused()).await;
         return;
     }
     handle_connection(stream, exposed, context).await;
@@ -471,17 +554,63 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         config,
         rate_limiter,
         shutdown_rx,
+        open,
+        unproven_bodies,
     } = context;
-    let req = match read_http_request(&mut stream).await {
+    let mut open = Some(open);
+    let head = match read_request_head(&mut stream, DEFAULT_REQUEST_READ_TIMEOUT).await {
+        Ok(head) => head,
+        Err((status, reason, err)) => {
+            refuse_unread(&mut stream, (status, reason, err.to_error_json())).await;
+            return;
+        }
+    };
+    let mut unproven_body = None;
+    if head.request.is_dispatch() {
+        if !rate_limiter.allow(peer_ip, RateLimitBucket::Dispatch) {
+            let refused =
+                RemoteError::rate_limited("too many dispatch requests; please retry shortly");
+            refuse_unread(&mut stream, error_response(refused)).await;
+            return;
+        }
+        let auth = head.request.auth_headers();
+        let auth_mgr = Arc::clone(&manager);
+        let known = tokio::task::spawn_blocking(move || auth_mgr.check_known_client(&auth))
+            .await
+            .unwrap_or_else(|err| {
+                Err(RemoteError::internal(format!(
+                    "bridge auth task failed: {err}"
+                )))
+            });
+        let refused = match known {
+            Ok(ClientProof::Token) => {
+                open = None;
+                None
+            }
+            Ok(ClientProof::SignatureOnly) => {
+                unproven_body = unproven_bodies.try_acquire_owned().ok();
+                unproven_body.is_none().then(|| {
+                    RemoteError::rate_limited("too many requests at once; please retry shortly")
+                })
+            }
+            Err(err) => Some(err),
+        };
+        if let Some(refused) = refused {
+            refuse_unread(&mut stream, error_response(refused)).await;
+            return;
+        }
+    }
+    let req = match head.read_body(&mut stream).await {
         Ok(req) => req,
         Err((status, reason, err)) => {
             let _ = write_json_response(&mut stream, status, reason, &err.to_error_json()).await;
             return;
         }
     };
+    drop(unproven_body);
 
     if req.method == "GET" && req.path == "/events" {
-        handle_sse_events(stream, req, manager, config, shutdown_rx).await;
+        handle_sse_events(stream, req, manager, config, shutdown_rx, open).await;
         return;
     }
 
@@ -491,6 +620,32 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         route_request(req, peer_ip, manager, handler, rate_limiter).await
     };
     let _ = write_json_response(&mut stream, status, reason, &body).await;
+    drop(open);
+}
+
+/// Answers a request without having read all of it. Closing with unread data would reset the
+/// connection and lose the answer, so the rest is thrown away.
+async fn refuse_unread<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    (status, reason, body): (u16, &'static str, serde_json::Value),
+) {
+    if write_json_response(stream, status, reason, &body)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let discard = async {
+        let mut chunk = [0u8; 2048];
+        let mut discarded = 0;
+        while discarded < 2 * MAX_BODY_BYTES {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => discarded += read,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DISCARD_TIMEOUT, discard).await;
 }
 
 struct ParsedHttpRequest {
@@ -502,6 +657,10 @@ struct ParsedHttpRequest {
 }
 
 impl ParsedHttpRequest {
+    fn is_dispatch(&self) -> bool {
+        self.method == "POST" && self.path == "/dispatch"
+    }
+
     fn auth_headers(&self) -> RemoteAuthHeaders {
         let bearer_token = self
             .headers
@@ -525,10 +684,7 @@ impl ParsedHttpRequest {
 
 fn parse_bearer_token(header_value: &str) -> Option<String> {
     let trimmed = header_value.trim();
-    if trimmed.len() < 7 {
-        return None;
-    }
-    let (scheme, rest) = trimmed.split_at(7);
+    let (scheme, rest) = trimmed.split_at_checked(7)?;
     if !scheme.eq_ignore_ascii_case("bearer ") {
         return None;
     }
@@ -540,16 +696,55 @@ fn parse_bearer_token(header_value: &str) -> Option<String> {
     }
 }
 
-async fn read_http_request<S: AsyncRead + Unpin>(
-    stream: &mut S,
-) -> Result<ParsedHttpRequest, (u16, &'static str, RemoteError)> {
-    read_http_request_with_timeout(stream, DEFAULT_REQUEST_READ_TIMEOUT).await
+type RequestError = (u16, &'static str, RemoteError);
+
+/// A request whose body holds only what arrived together with the headers.
+struct RequestHead {
+    request: ParsedHttpRequest,
+    missing_body_bytes: usize,
+    deadline: tokio::time::Instant,
 }
 
-async fn read_http_request_with_timeout<S: AsyncRead + Unpin>(
+impl RequestHead {
+    async fn read_body<S: AsyncRead + Unpin>(
+        self,
+        stream: &mut S,
+    ) -> Result<ParsedHttpRequest, RequestError> {
+        let Self {
+            mut request,
+            missing_body_bytes,
+            deadline,
+        } = self;
+        if missing_body_bytes > 0 {
+            let read = request.body.len();
+            request.body.resize(read + missing_body_bytes, 0);
+            tokio::time::timeout_at(deadline, stream.read_exact(&mut request.body[read..]))
+                .await
+                .map_err(|_| {
+                    (
+                        408,
+                        "Request Timeout",
+                        RemoteError::invalid_request("HTTP request body read timed out"),
+                    )
+                })?
+                .map_err(|err| {
+                    (
+                        400,
+                        "Bad Request",
+                        RemoteError::invalid_request(format!(
+                            "incomplete HTTP request body: {err}"
+                        )),
+                    )
+                })?;
+        }
+        Ok(request)
+    }
+}
+
+async fn read_request_head<S: AsyncRead + Unpin>(
     stream: &mut S,
     timeout: Duration,
-) -> Result<ParsedHttpRequest, (u16, &'static str, RemoteError)> {
+) -> Result<RequestHead, RequestError> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
@@ -671,7 +866,14 @@ async fn read_http_request_with_timeout<S: AsyncRead + Unpin>(
         ));
     }
 
-    let max_body_bytes = if path == "/dispatch" {
+    let mut request = ParsedHttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body: Vec::new(),
+    };
+    let max_body_bytes = if request.is_dispatch() {
         MAX_BODY_BYTES
     } else {
         MAX_OPEN_BODY_BYTES
@@ -686,49 +888,13 @@ async fn read_http_request_with_timeout<S: AsyncRead + Unpin>(
         ));
     }
 
-    let body_start = header_end + 4;
-    let already_read = buf.len().saturating_sub(body_start);
-    if already_read > content_length {
-        let body = buf[body_start..body_start + content_length].to_vec();
-        return Ok(ParsedHttpRequest {
-            method,
-            path,
-            query,
-            headers,
-            body,
-        });
-    }
-
-    let mut body = Vec::with_capacity(content_length);
-    body.extend_from_slice(&buf[body_start..]);
-    let remaining = content_length - already_read;
-    if remaining > 0 {
-        let mut tail = vec![0u8; remaining];
-        tokio::time::timeout_at(deadline, stream.read_exact(&mut tail))
-            .await
-            .map_err(|_| {
-                (
-                    408,
-                    "Request Timeout",
-                    RemoteError::invalid_request("HTTP request body read timed out"),
-                )
-            })?
-            .map_err(|err| {
-                (
-                    400,
-                    "Bad Request",
-                    RemoteError::invalid_request(format!("incomplete HTTP request body: {err}")),
-                )
-            })?;
-        body.extend_from_slice(&tail);
-    }
-
-    Ok(ParsedHttpRequest {
-        method,
-        path,
-        query,
-        headers,
-        body,
+    let arrived = &buf[header_end + 4..];
+    let arrived = &arrived[..arrived.len().min(content_length)];
+    request.body.extend_from_slice(arrived);
+    Ok(RequestHead {
+        missing_body_bytes: content_length - arrived.len(),
+        request,
+        deadline,
     })
 }
 
@@ -738,6 +904,7 @@ async fn handle_sse_events<S: AsyncRead + AsyncWrite + Unpin>(
     manager: Arc<RemoteControlManager>,
     config: RemoteBridgeConfig,
     mut shutdown_rx: watch::Receiver<bool>,
+    open: Option<OpenConnection>,
 ) {
     let auth = req.auth_headers();
     let query_device_id = req.query.get("deviceId").cloned();
@@ -769,6 +936,8 @@ async fn handle_sse_events<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
     };
+
+    drop(open);
 
     // Subscribe BEFORE fetching missed events and sending headers so no live events are lost.
     let mut event_rx = manager.subscribe_events();
@@ -995,11 +1164,6 @@ async fn route_request(
             }
         }
         ("POST", "/dispatch") => {
-            if !rate_limiter.allow(peer_ip, RateLimitBucket::Dispatch) {
-                return error_response(RemoteError::rate_limited(
-                    "too many dispatch requests; please retry shortly",
-                ));
-            }
             let auth = req.auth_headers();
             let raw_body = req.body;
             let res = tokio::task::spawn_blocking(move || {
@@ -1089,7 +1253,7 @@ mod tests {
         });
 
         let (mut server_stream, _) = listener.accept().await.expect("accept");
-        let err = read_http_request_with_timeout(&mut server_stream, Duration::from_millis(80))
+        let err = read_request_head(&mut server_stream, Duration::from_millis(80))
             .await
             .err()
             .expect("stalled request must time out");
@@ -1246,8 +1410,18 @@ mod tests {
             .unwrap();
         let bearer = pair_json["authToken"].as_str().unwrap().to_owned();
 
-        let ev1 = manager.publish_event("task.updated", Some("t1".into()), None, serde_json::json!({ "seq": 1 }));
-        let _ev2 = manager.publish_event("turn.completed", Some("t1".into()), None, serde_json::json!({ "seq": 2 }));
+        let ev1 = manager.publish_event(
+            "task.updated",
+            Some("t1".into()),
+            None,
+            serde_json::json!({ "seq": 1 }),
+        );
+        let _ev2 = manager.publish_event(
+            "turn.completed",
+            Some("t1".into()),
+            None,
+            serde_json::json!({ "seq": 2 }),
+        );
 
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let timestamp = unix_ms();
@@ -1262,7 +1436,9 @@ mod tests {
         let mut parsed = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && parsed.is_empty() {
-            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(250), stream.read(&mut raw_buf)).await {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(250), stream.read(&mut raw_buf)).await
+            {
                 if n == 0 {
                     break;
                 }
