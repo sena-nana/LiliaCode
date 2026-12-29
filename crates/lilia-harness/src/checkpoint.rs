@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::HarnessError;
 
+mod authorship;
 mod command_snapshot;
 #[cfg(test)]
 mod conversation_tests;
@@ -1478,6 +1479,11 @@ impl WorkspaceCheckpointStore {
         plan.untold = changed.untold;
         plan.wanted = is_told.then_some(changed.wanted);
         plan.moved_by_commands = changed.moved_by_commands;
+        plan.known = changed.known;
+        // Otherwise it may be what they wrote.
+        if is_told {
+            plan.found = changed.found;
+        }
         // The moves in the order of undoing them, and which incomplete undo did that already.
         let mut records: Vec<(&TurnCheckpointManifest, &MoveRecord)> = Vec::new();
         for manifest in &left {
@@ -1788,6 +1794,8 @@ struct Changed {
     wanted: BTreeSet<String>,
     moved_by_commands: BTreeMap<String, String>,
     returns: Vec<Return>,
+    known: BTreeSet<String>,
+    found: HashSet<String>,
 }
 
 /// What of the turns in `left` somebody else has changed. `cascade` are these turns and those
@@ -1863,7 +1871,9 @@ fn find_changed(
         untold,
         wanted: trail.wanted(),
         moved_by_commands: trail.moved_by_commands(),
+        known: trail.known(),
         returns: trail.returns,
+        found: trail.authorship.into_found_contents(),
     }
 }
 

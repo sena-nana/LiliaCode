@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use super::authorship::Authorship;
 use super::command_snapshot::{EntryKind, Seen};
 use super::entries::{
     exists, file_state, files_in, fingerprint_at, is_in, is_real_dir, link_fingerprint, place,
@@ -18,7 +19,7 @@ use super::{
     sha256_hex,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum EntryState {
     /// Nothing, or a directory.
@@ -98,7 +99,7 @@ impl EntryState {
         }
     }
 
-    fn fingerprint(&self) -> Option<String> {
+    pub(super) fn fingerprint(&self) -> Option<String> {
         match self {
             Self::File { state, sha256 } => Some(sha256.as_ref().unwrap_or(state).clone()),
             Self::Link { target } => Some(link_fingerprint(target)),
@@ -141,7 +142,7 @@ pub(super) struct Touch {
 /// By path, in the order in which they happened.
 pub(super) type Touches = BTreeMap<String, Vec<Touch>>;
 
-fn in_order(touches: &Touches) -> impl Iterator<Item = (&String, &Touch)> {
+pub(super) fn in_order(touches: &Touches) -> impl Iterator<Item = (&String, &Touch)> {
     let by_path = touches.iter();
     by_path.flat_map(|(path, touches)| touches.iter().map(move |touch| (path, touch)))
 }
@@ -240,6 +241,7 @@ pub(super) struct Trail<'a> {
     /// In the order in which that happened.
     moved: Vec<Moved<'a>>,
     pub(super) returns: Vec<Return>,
+    pub(super) authorship: Authorship,
 }
 
 impl<'a> Trail<'a> {
@@ -252,8 +254,13 @@ impl<'a> Trail<'a> {
 
     pub(super) fn turn(&mut self, turn: &'a TurnCheckpointManifest, plan: TurnPlan) {
         let by = matches!(plan, TurnPlan::Undo).then_some(turn.turn_id.as_str());
+        let is_undone = !matches!(plan, TurnPlan::Keep);
         for (number, record) in turn.moves.iter().enumerate() {
+            self.find_authors(&record.earlier_touches, is_undone);
             self.touch(&record.earlier_touches, by);
+            let expected = self.paths.get(&record.from);
+            self.authorship
+                .move_away(record, expected.map(|expected| &expected.state));
             let key = (turn.created_at_unix_ms, turn.sequence, number);
             self.find_returns(Some((key, record)));
             // It does not go back to where it was.
@@ -305,10 +312,18 @@ impl<'a> Trail<'a> {
                 });
             }
         }
+        self.find_authors(&turn.touches, is_undone);
         self.touch(&turn.touches, by);
     }
 
+    fn find_authors(&mut self, touches: &Touches, is_undone: bool) {
+        let paths = &self.paths;
+        let expected = |path: &str| paths.get(path).map(|expected| &expected.state);
+        self.authorship.touch(touches, is_undone, expected);
+    }
+
     pub(super) fn undo(&mut self, undone: &Undone) {
+        self.authorship.restore(&undone.left);
         for (from, to) in &undone.moved {
             self.follow((from, to), None, None);
             let is_undone = |moved: &Moved<'_>| moved.from == *to && moved.to == *to;
@@ -650,6 +665,10 @@ impl<'a> Trail<'a> {
         moved
             .flat_map(|(path, origins)| origins.iter().map(|origin| (origin.clone(), path.clone())))
             .collect()
+    }
+
+    pub(super) fn known(&self) -> BTreeSet<String> {
+        self.paths.keys().cloned().collect()
     }
 
     pub(super) fn knows(&self, path: &str) -> bool {

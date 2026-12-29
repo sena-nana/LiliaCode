@@ -994,3 +994,89 @@ fn an_old_checkpoint_takes_a_folder_for_moved_back_only_if_its_files_are_the_sam
     assert_eq!(shared.undo(A), []);
     shared.assert_files(&old);
 }
+
+#[test]
+fn what_the_user_put_where_a_moved_folder_was_stays_after_a_command_moved_it() {
+    let shared = Shared::new(&[]);
+    shared.write(A, "d/f", "by A");
+    shared.rename(A, "d", "e");
+    shared.put("d/f", "by the user");
+    shared.command(A, || {
+        fs::rename(shared.path("d/f"), shared.path("c")).expect("rename");
+    });
+    shared.put("d/g", "by the user, too");
+    let before = shared.files();
+
+    let kept = shared.preview(A).kept;
+    let is_told = |path: &str| {
+        let mut told = kept.iter().flat_map(|kept| &kept.names);
+        told.any(|name| name == path)
+    };
+    assert!(is_told("c"), "{kept:?}");
+    shared.restore(A, &[]).expect("restore");
+    assert_eq!(shared.files(), before);
+
+    let all: Vec<_> = kept.iter().map(anyway).collect();
+    let result = shared.restore(A, &all).expect("restore anyway");
+    assert_eq!(result.kept, []);
+    shared.assert_files(&[]);
+    assert!(shared.take_back("a").is_empty());
+    assert_eq!(shared.files(), before);
+}
+
+#[test]
+fn what_somebody_else_wrote_and_a_command_moved_stays_if_its_old_place_is_taken() {
+    for by in [B, ("the user", "")] {
+        let shared = Shared::new(&[("c", "old c")]);
+        let put = |path: &str, content: &str| {
+            if by == B {
+                shared.write(B, path, content);
+            } else {
+                shared.put(path, content);
+            }
+        };
+        put("p", "by somebody else");
+        shared.command(A, || {
+            fs::rename(shared.path("p"), shared.path("c")).expect("rename");
+        });
+        put("p/f", "later");
+        let before = shared.files();
+
+        let kept = shared.preview(A).kept;
+        assert!(kept.iter().any(|kept| kept.path == "c"), "{kept:?}");
+        shared.restore(A, &[]).expect("restore");
+        assert_eq!(shared.files(), before);
+        let all: Vec<_> = kept.iter().map(anyway).collect();
+        shared.restore(A, &all).expect("restore anyway");
+        assert_eq!(shared.files()["c"], "old c");
+        assert!(shared.take_back("a").is_empty());
+        assert_eq!(shared.files(), before);
+    }
+}
+
+#[test]
+fn a_folder_of_the_user_that_has_the_name_of_a_removed_file_is_not_moved() {
+    let shared = Shared::new(&[("f", "old")]);
+    shared.rename(A, "f", "g");
+    shared.command(A, || shared.remove("g"));
+    shared.put("g/x", "by the user");
+    assert_eq!(shared.undo(A), []);
+    shared.assert_files(&[("f", "old"), ("g/x", "by the user")]);
+}
+
+#[test]
+fn what_the_turn_wrote_is_undone_wherever_its_commands_moved_it() {
+    let shared = Shared::new(&[("x", "same")]);
+    shared.write(A, "d/f", "by A");
+    shared.write(A, "d/s/f", "same");
+    shared.rename(A, "d", "e");
+    shared.command(A, || {
+        fs::rename(shared.path("e/f"), shared.path("c")).expect("rename");
+        fs::rename(shared.path("e/s"), shared.path("d")).expect("rename");
+    });
+    shared.command(A, || {
+        fs::rename(shared.path("c"), shared.path("d/c")).expect("rename");
+    });
+    assert_eq!(shared.undo(A), []);
+    shared.assert_files(&[("x", "same")]);
+}

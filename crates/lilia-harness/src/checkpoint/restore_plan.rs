@@ -44,6 +44,10 @@ pub(super) struct RestorePlan {
     pub(super) replaced: HashSet<String>,
     /// What the turns are known to have changed, by its present name. Older checkpoints do not tell.
     pub(super) wanted: Option<BTreeSet<String>>,
+    /// The present names of what the conversation changed or moved.
+    pub(super) known: BTreeSet<String>,
+    /// Fingerprints of what the turns had found and did not write.
+    pub(super) found: HashSet<String>,
     /// By their old names, the present ones of the files that commands have moved. In the finished
     /// plan, both as they are after the moves.
     pub(super) moved_by_commands: BTreeMap<String, String>,
@@ -372,6 +376,12 @@ impl RestorePlan {
         let (from, to) = (record.from.as_str(), record.to.as_str());
         let old_place = self.existing(root, from);
         let new_place = self.existing(root, to);
+        // A folder where a file was moved to, or the other way round, came there later.
+        let is_other = new_place.as_ref().is_some_and(|place| match &record.state {
+            Some(_) => is_real_dir(place),
+            None => record.moved_at > 0 && !is_real_dir(place),
+        });
+        let new_place = new_place.filter(|_| !is_other);
         let kept = self.kept.iter().flat_map(|kept| &kept.targets);
         let comes_back = self
             .files
@@ -409,7 +419,10 @@ impl RestorePlan {
             .any(|kept| kept.overlaps(from) || kept.overlaps(to));
         let in_old_place = old_place.as_deref().filter(|_| !is_forced);
         let is_free = is_same
-            || !is_held && !self.is_cut_off(root, from) && self.is_free(root, from, in_old_place);
+            || !is_held
+                && !self.is_cut_off(root, from)
+                && (is_forced || self.is_restored_empty(from))
+                && self.is_free(root, from, in_old_place);
         if is_kept || !is_free || !is_forced && self.holds_others(root, to) {
             self.block(root, record);
             return;
@@ -444,7 +457,16 @@ impl RestorePlan {
             }
             self.dir_removals.retain(|path| !is_in(path, from));
         }
+        let is_file = record.state.is_some();
+        let is_apart = |path: &String| is_other && is_in(path, to) && (path == to) != is_file;
+        let files: Vec<_> = self
+            .files
+            .extract_if(.., |path, _| is_apart(path))
+            .collect();
+        let dirs: Vec<_> = self.dir_removals.extract_if(.., is_apart).collect();
         self.rename(to, from);
+        self.files.extend(files);
+        self.dir_removals.extend(dirs);
         if new_place.is_some() {
             self.moves.push((to.to_owned(), from.to_owned()));
         }
@@ -465,7 +487,11 @@ impl RestorePlan {
 
     /// What would be cleared away although a file with another target would stay in its place.
     pub(super) fn cleared_to_hold(&self, root: &Path) -> BTreeMap<String, Option<String>> {
-        let originals = self.originals();
+        if self.clear.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut originals = self.originals();
+        originals.extend(self.last_copies(root));
         let held = self.clear.iter().filter_map(|now| {
             let is_forced = self.forced.iter().any(|forced| is_in(now, forced));
             let content = fingerprint_at(&place(root, now)?).filter(|_| !is_forced)?;
@@ -491,6 +517,49 @@ impl RestorePlan {
         originals
     }
 
+    /// Whether the turns wrote it. Older checkpoints do not tell.
+    fn is_own(&self, content: &str) -> bool {
+        self.wanted.is_some() && !self.found.contains(content)
+    }
+
+    /// Fingerprints of what the turns had found that would not be anywhere after this plan.
+    fn last_copies(&self, root: &Path) -> HashSet<String> {
+        if self.found.is_empty() {
+            return HashSet::new();
+        }
+        let content_at = |path: &String| fingerprint_at(&place(root, path)?);
+        let replaced = self.files.iter().filter_map(|(path, target)| {
+            let content = content_at(&self.now_at(path)?)?;
+            let is_same = target
+                .as_ref()
+                .is_some_and(|target| target.fingerprint() == content);
+            (!is_same).then_some(content)
+        });
+        let mut last: HashSet<String> = replaced
+            .chain(self.clear.iter().filter_map(content_at))
+            .filter(|content| self.found.contains(content))
+            .collect();
+        for target in self.files.values().flatten() {
+            last.remove(&target.fingerprint());
+        }
+        if last.is_empty() {
+            return last;
+        }
+        let kept = self.kept.iter().flat_map(|kept| &kept.places);
+        let kept = kept.filter_map(|path| files_in(&self.existing(root, path)?).ok());
+        let kept = kept
+            .flatten()
+            .filter_map(|file| slashed(file.strip_prefix(root).ok()?));
+        let mut staying: BTreeSet<String> = kept.chain(self.known.iter().cloned()).collect();
+        staying.retain(|now| {
+            !self.clear.contains(now) && !self.files.contains_key(&self.then_at(now))
+        });
+        for content in staying.iter().filter_map(content_at) {
+            last.remove(&content);
+        }
+        last
+    }
+
     /// Finds what is no longer in a folder that was moved and is called `dir` at this point.
     fn name_missing(&mut self, root: &Path, record: &MoveRecord, dir: &str) {
         let is_file = |state: &PreTurnFileState| {
@@ -513,18 +582,19 @@ impl RestorePlan {
         self.gone.extend(missing);
     }
 
+    /// Whether this plan brings no file back to `path`.
+    fn is_restored_empty(&self, path: &str) -> bool {
+        let mut files = self.files.iter();
+        files.all(|(file, target)| target.is_none() || !is_in(file, path))
+    }
+
     /// Whether `path` holds nothing but files that this plan removes.
     fn is_free(&self, root: &Path, path: &str, place: Option<&Path>) -> bool {
         let is_removed = |path: &str| matches!(self.files.get(path), Some(None));
-        self.files
-            .keys()
-            .filter(|file| is_in(file, path))
-            .all(|file| is_removed(file))
-            && self
-                .moves
-                .iter()
-                .filter(|(_, dst)| is_in(dst, path))
-                .all(|(_, dst)| is_removed(dst))
+        self.moves
+            .iter()
+            .filter(|(_, dst)| is_in(dst, path))
+            .all(|(_, dst)| is_removed(dst))
             && place.is_none_or(|place| {
                 self.files_after(root, place).is_some_and(|files| {
                     files
@@ -535,14 +605,16 @@ impl RestorePlan {
             })
     }
 
-    /// The files that are at or in `place` now, as they are called after the moves. `None` if they
-    /// cannot be listed.
+    /// The files that are at or in `place` now and are not cleared away, as they are called after the
+    /// moves. `None` if they cannot be listed.
     fn files_after(&self, root: &Path, place: &Path) -> Option<Vec<String>> {
-        files_in(place)
-            .ok()?
+        let names = files_in(place).ok()?;
+        let names: Option<Vec<String>> = names
             .iter()
-            .map(|file| Some(self.then_at(&slashed(file.strip_prefix(root).ok()?)?)))
-            .collect()
+            .map(|file| slashed(file.strip_prefix(root).ok()?))
+            .collect();
+        let staying = names?.into_iter().filter(|now| !self.clear.contains(now));
+        Some(staying.map(|now| self.then_at(&now)).collect())
     }
 
     /// Whether the file may be a copy of one whose content is lost otherwise.
@@ -662,6 +734,15 @@ impl RestorePlan {
         Ok(())
     }
 
+    /// Whether this plan makes a file or link where a directory above `path` was.
+    fn is_below_file(&self, path: &str) -> bool {
+        let mut dirs = Path::new(path).ancestors().skip(1);
+        dirs.any(|dir| {
+            let target = dir.to_str().and_then(|dir| self.files.get(dir));
+            matches!(target, Some(Some(_)))
+        })
+    }
+
     /// Whether a link or file stays that is where a directory above `path` was.
     fn is_cut_off(&self, root: &Path, path: &str) -> bool {
         Path::new(path)
@@ -710,22 +791,7 @@ impl RestorePlan {
                 self.not_undone.insert(path);
             }
         }
-        let cut_off: Vec<String> = self
-            .files
-            .keys()
-            .filter(|path| self.is_cut_off(root, path))
-            .cloned()
-            .collect();
-        for path in cut_off {
-            let is_there = exists(&root.join(&path));
-            let target = self.files.remove(&path).flatten();
-            self.not_written
-                .extend(target.as_ref().map(Content::fingerprint));
-            if target.is_some() || is_there {
-                self.not_undone.insert(path);
-            }
-        }
-        self.keep_only_copies(root);
+        self.hold_back(root);
         for path in std::mem::take(&mut self.gone) {
             if !matches!(self.files.get(&path), Some(Some(_))) {
                 self.not_undone.insert(path);
@@ -758,6 +824,68 @@ impl RestorePlan {
                 self.not_undone.insert(dir);
             }
         }
+        self.hold_back(root);
+        let moved = self.moved_by_commands.iter();
+        self.moved_by_commands = moved
+            .map(|(old, now)| (self.then_at(old), self.then_at(now)))
+            .collect();
+    }
+
+    /// How many files are to change, and how many of them are to have content.
+    fn planned(&self) -> (usize, usize) {
+        let restored = self.files.values().flatten().count();
+        (self.files.len(), restored)
+    }
+
+    /// Holds back what cannot be done where folders or files stay, and the only copies of what thus
+    /// is not written. Each may be the reason for more of the others.
+    fn hold_back(&mut self, root: &Path) {
+        loop {
+            let before = self.planned();
+            self.hold_back_at_folders(root);
+            self.hold_back_below_files(root);
+            self.keep_only_copies(root);
+            if self.planned() == before {
+                return;
+            }
+        }
+    }
+
+    fn hold_back_below_files(&mut self, root: &Path) {
+        let cut_off: Vec<String> = self
+            .files
+            .keys()
+            .filter(|path| self.is_cut_off(root, path))
+            .cloned()
+            .collect();
+        for path in cut_off {
+            let is_there = exists(&root.join(&path));
+            let target = self.files.remove(&path).flatten();
+            self.not_written
+                .extend(target.as_ref().map(Content::fingerprint));
+            if target.is_some() || is_there {
+                self.not_undone.insert(path);
+            }
+        }
+        let below_files: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(path, target)| target.is_some() && self.is_below_file(path))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in below_files {
+            let target = self.files.insert(path.clone(), None).flatten();
+            let content = target.as_ref().map(Content::fingerprint);
+            // There is no need to bring back what the turns wrote themselves.
+            if let Some(content) = content.filter(|content| !self.is_own(content)) {
+                self.not_written.insert(content);
+                self.not_undone.insert(path);
+            }
+        }
+    }
+
+    /// Where folders stay there is no place for a file.
+    fn hold_back_at_folders(&mut self, root: &Path) {
         let taken: Vec<String> = self
             .files
             .iter()
@@ -783,11 +911,6 @@ impl RestorePlan {
                 .extend(target.as_ref().map(Content::fingerprint));
             self.not_undone.insert(path);
         }
-        self.keep_only_copies(root);
-        let moved = self.moved_by_commands.iter();
-        self.moved_by_commands = moved
-            .map(|(old, now)| (self.then_at(old), self.then_at(now)))
-            .collect();
     }
 
     /// Nothing is written or removed where something is that the turns are not known to have left.
@@ -953,9 +1076,14 @@ impl RestorePlan {
     /// Does not remove what a turn moved away from a place to which it cannot go back.
     fn keep_only_copies(&mut self, root: &Path) {
         let originals = self.originals();
-        if self.not_written.is_empty() && originals.is_empty() {
+        let last_copies = self.last_copies(root);
+        if self.not_written.is_empty() && originals.is_empty() && last_copies.is_empty() {
             return;
         }
+        let is_forced = |path: &String| {
+            let is_in_forced = |path: &String| self.forced.iter().any(|forced| is_in(path, forced));
+            is_in_forced(path) || self.now_at(path).is_some_and(|now| is_in_forced(&now))
+        };
         let copies: Vec<(String, String)> = self
             .files
             .iter()
@@ -964,27 +1092,26 @@ impl RestorePlan {
                 let is_wanted = match target {
                     Some(target) => originals.contains(&content) && target.fingerprint() != content,
                     None => originals.contains(&content) || self.not_written.contains(&content),
-                };
+                } || last_copies.contains(&content) && !is_forced(path);
                 is_wanted.then(|| (path.clone(), content))
             })
             .collect();
-        let mut is_done = true;
         for (path, content) in copies {
             let held_back = self.files.remove(&path).flatten();
-            is_done &= held_back.is_none();
-            let not_written = held_back.map(|target| target.fingerprint());
+            let not_written = held_back.as_ref().map(Content::fingerprint);
             self.replaced.extend(not_written.clone());
             let kept = self.kept.iter_mut().find(|kept| kept.is_of(&content));
             if let Some(kept) = kept {
                 // Without it nothing would hold the copy back.
                 kept.places.insert(path.clone());
                 kept.found.extend(not_written);
+            } else if last_copies.contains(&content) {
+                let reason = KeptReason::ChangedSince;
+                let mut kept = KeptGroup::new(path.clone(), reason, BTreeSet::new());
+                kept.targets.insert(path.clone(), held_back);
+                self.kept.push(kept);
             }
             self.not_undone.insert(path);
-        }
-        if !is_done {
-            // What these would have brought back may be in the others.
-            self.keep_only_copies(root);
         }
     }
 
