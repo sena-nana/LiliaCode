@@ -94,7 +94,6 @@ class RemoteEnvelopeAdapterTest {
         endpointId = "pc-endpoint",
         displayName = "Lilia PC",
         protocolVersion = 1,
-        pairingUri = "lilia-remote://pair?v=1",
         bridgeUrl = "http://192.168.1.12:41478",
         lastActiveAt = 1710000000000,
     )

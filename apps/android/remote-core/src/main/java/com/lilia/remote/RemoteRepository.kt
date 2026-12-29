@@ -93,6 +93,24 @@ class RemoteRepository internal constructor(
         AndroidKeystoreTokenCipher(),
     )
 
+    init {
+        forgetPairingLinks()
+    }
+
+    /** Earlier versions kept the link, with its one-time code, that a PC was paired with. */
+    private fun forgetPairingLinks() {
+        if (prefs.getString("active.pairingUri", null) != null) {
+            prefs.edit { remove("active.pairingUri") }
+        }
+        val raw = prefs.getString("saved.pcs", null)?.takeIf { "\"pairingUri\"" in it } ?: return
+        // The rest stays as it is: a token that cannot be decrypted right now must not be lost.
+        runCatching {
+            val pcs = JSONArray(raw)
+            for (index in 0 until pcs.length()) pcs.optJSONObject(index)?.remove("pairingUri")
+            prefs.edit { putString("saved.pcs", pcs.toString()) }
+        }
+    }
+
     override fun deviceEndpointId(): String {
         val existing = prefs.getString("device.endpointId", null)
         if (!existing.isNullOrBlank()) return existing
@@ -131,7 +149,6 @@ class RemoteRepository internal constructor(
             endpointId = ticket.endpointId,
             displayName = ticket.pcName,
             protocolVersion = ticket.protocolVersion,
-            pairingUri = ticket.rawUri,
             bridgeUrl = ticket.bridgeUrl,
             lastActiveAt = System.currentTimeMillis(),
             authToken = authToken,
@@ -215,7 +232,6 @@ class RemoteRepository internal constructor(
     private fun readActivePcFromPrefs(): SavedPc? {
         val endpointId = prefs.getString("active.endpointId", null) ?: return null
         val displayName = prefs.getString("active.displayName", null) ?: DEFAULT_PC_DISPLAY_NAME
-        val pairingUri = prefs.getString("active.pairingUri", null) ?: ""
         val bridgeUrl = prefs.getString("active.bridgeUrl", null)?.takeIf { it.isNotBlank() }
             ?: run {
                 clearActivePc()
@@ -228,7 +244,6 @@ class RemoteRepository internal constructor(
             endpointId = endpointId,
             displayName = displayName,
             protocolVersion = protocolVersion,
-            pairingUri = pairingUri,
             bridgeUrl = bridgeUrl,
             lastActiveAt = lastActiveAt,
             authToken = authToken,
@@ -250,7 +265,6 @@ class RemoteRepository internal constructor(
                             endpointId = endpointId,
                             displayName = item.optString("displayName", DEFAULT_PC_DISPLAY_NAME),
                             protocolVersion = item.optInt("protocolVersion", 1),
-                            pairingUri = item.optString("pairingUri", ""),
                             bridgeUrl = bridgeUrl,
                             lastActiveAt = item.optLong("lastActiveAt", 0L),
                             authToken = tokenCipher.decrypt(item.optString("authToken", "")),
@@ -273,7 +287,6 @@ private fun upsertSavedPc(savedPcs: List<SavedPc>, pc: SavedPc): List<SavedPc> =
 private fun RemotePreferencesEditor.putActivePc(pc: SavedPc, tokenCipher: TokenCipher) {
     putString("active.endpointId", pc.endpointId)
     putString("active.displayName", pc.displayName)
-    putString("active.pairingUri", pc.pairingUri)
     putString("active.bridgeUrl", pc.bridgeUrl)
     putInt("active.protocolVersion", pc.protocolVersion)
     putLong("active.lastActiveAt", pc.lastActiveAt)
@@ -284,7 +297,6 @@ private fun RemotePreferencesEditor.putActivePc(pc: SavedPc, tokenCipher: TokenC
 private fun RemotePreferencesEditor.clearActivePcFields() {
     remove("active.endpointId")
     remove("active.displayName")
-    remove("active.pairingUri")
     remove("active.bridgeUrl")
     remove("active.protocolVersion")
     remove("active.lastActiveAt")
@@ -303,7 +315,6 @@ private fun RemotePreferencesEditor.putSavedPcList(
                 .put("endpointId", pc.endpointId)
                 .put("displayName", pc.displayName)
                 .put("protocolVersion", pc.protocolVersion)
-                .put("pairingUri", pc.pairingUri)
                 .put("bridgeUrl", pc.bridgeUrl)
                 .put("lastActiveAt", pc.lastActiveAt)
                 .put("authToken", tokenCipher.encrypt(pc.authToken))

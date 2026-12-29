@@ -73,7 +73,6 @@ class PcDiscoveryTest {
         endpointId = "pc-1",
         displayName = "书房",
         protocolVersion = 1,
-        pairingUri = "",
         bridgeUrl = "https://10.0.0.2:41478",
         lastActiveAt = 1,
         certificateFingerprint = fingerprint,

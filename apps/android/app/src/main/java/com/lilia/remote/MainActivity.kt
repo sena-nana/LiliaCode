@@ -212,7 +212,6 @@ fun LiliaRemoteApp(
                     endpointId = ticket.endpointId,
                     displayName = ticket.pcName,
                     protocolVersion = ticket.protocolVersion,
-                    pairingUri = ticket.rawUri,
                     bridgeUrl = ticket.bridgeUrl,
                     lastActiveAt = System.currentTimeMillis(),
                 ),

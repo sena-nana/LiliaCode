@@ -266,7 +266,6 @@ class MainActivityStateTest {
             endpointId = endpointId,
             displayName = displayName,
             protocolVersion = 1,
-            pairingUri = "lilia-remote://pair?v=1",
             bridgeUrl = bridgeUrl,
             lastActiveAt = 1710000000000,
         )

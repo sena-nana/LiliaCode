@@ -1179,7 +1179,6 @@ class RemoteHttpClientTest {
         endpointId = "pc-endpoint",
         displayName = "Desk",
         protocolVersion = 1,
-        pairingUri = "lilia-remote://pair?v=1",
         bridgeUrl = bridgeUrl(server),
         lastActiveAt = 1710000000000,
     )
@@ -1203,7 +1202,6 @@ class RemoteHttpClientTest {
             endpointId = ticket.endpointId,
             displayName = ticket.pcName,
             protocolVersion = ticket.protocolVersion,
-            pairingUri = ticket.rawUri,
             bridgeUrl = ticket.bridgeUrl,
             lastActiveAt = 1710000000000,
             authToken = authToken,

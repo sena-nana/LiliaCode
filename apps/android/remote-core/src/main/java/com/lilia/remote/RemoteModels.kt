@@ -22,7 +22,6 @@ data class SavedPc(
     val endpointId: String,
     val displayName: String,
     val protocolVersion: Int,
-    val pairingUri: String,
     val bridgeUrl: String,
     val lastActiveAt: Long,
     val authToken: String = "",

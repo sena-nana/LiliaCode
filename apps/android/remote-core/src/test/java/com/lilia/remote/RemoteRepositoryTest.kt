@@ -31,7 +31,6 @@ class RemoteRepositoryTest {
         assertEquals("pc-endpoint", restored?.endpointId)
         assertEquals("Desk", restored?.displayName)
         assertEquals(1, restored?.protocolVersion)
-        assertEquals("lilia-remote://pair?v=1", restored?.pairingUri)
         assertEquals("http://192.168.1.12:41478", restored?.bridgeUrl)
         assertEquals("tok-abc", restored?.authToken)
         assertTrue((restored?.lastActiveAt ?: 0L) > 0L)
@@ -200,6 +199,30 @@ class RemoteRepositoryTest {
 
         assertNull(RemoteRepository(preferences).activePc())
         assertEquals(endpointId, RemoteRepository(preferences).deviceEndpointId())
+    }
+
+    @Test
+    fun pairingLinksAreNotKeptNotEvenThoseOfEarlierVersions() {
+        val link = "lilia-remote://pair?v=1&challenge=one-time-code"
+        val preferences = InMemoryRemotePreferences()
+        RemoteRepository(preferences).savePairing(ticket(rawUri = link), authToken = "token")
+        val written = preferences.getString("saved.pcs", null).orEmpty()
+        assertTrue("one-time-code" !in written)
+        assertNull(preferences.getString("active.pairingUri", null))
+
+        preferences.edit {
+            putString("active.pairingUri", link)
+            putString("saved.pcs", written.replaceFirst("{", "{\"pairingUri\":\"$link\","))
+        }
+        val unreadable = object : TokenCipher {
+            override fun encrypt(plain: String): String = plain
+            override fun decrypt(stored: String): String = ""
+        }
+        RemoteRepository(preferences, unreadable)
+
+        assertNull(preferences.getString("active.pairingUri", null))
+        assertTrue("one-time-code" !in preferences.getString("saved.pcs", null).orEmpty())
+        assertEquals("token", RemoteRepository(preferences).savedPcs().single().authToken)
     }
 
     @Test

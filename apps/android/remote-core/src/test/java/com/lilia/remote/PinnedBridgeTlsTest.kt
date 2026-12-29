@@ -119,7 +119,6 @@ class PinnedBridgeTlsTest {
         endpointId = "pc-1",
         displayName = "Desk",
         protocolVersion = 1,
-        pairingUri = "",
         bridgeUrl = bridgeUrl,
         lastActiveAt = 1,
         authToken = "lilia_rt_token",
