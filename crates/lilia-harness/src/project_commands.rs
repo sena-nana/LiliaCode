@@ -14,6 +14,7 @@ use crate::conversation_workspace::load_workspace;
 use crate::engine::resolve_conversation_id_for_session;
 use crate::mcp_directories::WindowWorkspace;
 use crate::runtime::project_workspace_sandbox_for_store;
+use crate::subagent::SessionWorkspaceOverrides;
 
 /// A command that does not run until the user answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +75,8 @@ pub(crate) struct SessionProjects {
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) store: Option<Arc<SqliteProductStore>>,
     pub(crate) parent_sessions: Option<Arc<RwLock<HashMap<String, String>>>>,
+    /// Where subagents work apart from their conversation.
+    pub(crate) overrides: SessionWorkspaceOverrides,
 }
 
 impl SessionProjects {
@@ -82,6 +85,36 @@ impl SessionProjects {
             Some(conversation) => self.of_conversation(&conversation),
             None => self.workspace_root.clone(),
         }
+    }
+
+    /// The project whose directory or worktree this is.
+    pub(crate) fn of_directory(&self, directory: &Path) -> Option<PathBuf> {
+        let is_here = |path: &Path| path.canonicalize().is_ok_and(|path| path == directory);
+        let is_project = self.workspace_root.as_deref().is_some_and(is_here)
+            || self.store.as_deref().is_some_and(|store| {
+                let projects = store.list_projects().unwrap_or_default();
+                projects.iter().any(|project| {
+                    project_workspace_sandbox_for_store(store, &project.id)
+                        .is_ok_and(|sandbox| is_here(sandbox.root()))
+                })
+            });
+        if is_project {
+            return Some(directory.to_path_buf());
+        }
+        if let Some(session) = self.overrides.session_in(is_here) {
+            return self.of_session(Some(&session));
+        }
+        let conversations = self.store.as_deref()?.list_conversations().ok()?;
+        conversations
+            .into_iter()
+            .find_map(|conversation| match conversation.workspace {
+                ConversationWorkspace::Worktree(worktree)
+                    if is_here(Path::new(&worktree.directory)) =>
+                {
+                    Some(worktree.project_directory.into())
+                }
+                _ => None,
+            })
     }
 
     pub(crate) fn conversation(&self, session_id: &str) -> Option<ConversationId> {

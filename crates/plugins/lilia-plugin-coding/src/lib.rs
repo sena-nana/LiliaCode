@@ -119,6 +119,13 @@ pub enum CodingError {
     },
     #[error("LSP error: {0}")]
     Lsp(String),
+    #[error("the language server `{0}` is not installed on this computer")]
+    LspServerMissing(String),
+    #[error(
+        "code hints are off for this project, so no language server runs. Go on without them; only the \
+         user can turn them on, with 代码提示 next to an open file"
+    )]
+    CodeHintsOff,
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("coding I/O error: {0}")]
@@ -156,7 +163,8 @@ impl CodingError {
             Self::NothingToPush => "coding.nothing_to_push",
             Self::GhMissing => "coding.gh_missing",
             Self::GhFailed { .. } => "coding.gh_failed",
-            Self::Lsp(_) => "coding.lsp_error",
+            Self::Lsp(_) | Self::LspServerMissing(_) => "coding.lsp_error",
+            Self::CodeHintsOff => "coding.code_hints_off",
             Self::InvalidInput(_) => "agent.invalid_input",
             Self::Io(_) => "coding.io",
         }
@@ -1324,7 +1332,8 @@ pub async fn start_engine() {}
             .expect("save lsp.json");
         assert!(store.config_path().exists());
 
-        let lsp_manager = Arc::new(LspManager::from_lilia_home(home.path()).expect("load lsp mgr"));
+        let lsp_manager = LspManager::from_lilia_home(home.path()).expect("load lsp mgr");
+        let lsp_manager = Arc::new(lsp_manager.with_permission(|_| true));
         let config =
             CodingPluginConfig::new(workspace.path()).with_lsp_manager(Arc::clone(&lsp_manager));
         let mut loaded = tools_plugin(config).build();

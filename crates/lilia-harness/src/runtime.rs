@@ -1393,6 +1393,25 @@ impl LiliaHarnessRuntime {
             .map_err(|err| HarnessError::Agent(format!("无法保存选择：{err}")))
     }
 
+    /// Whether language services may run in a project, or `None` as long as nobody answered. They
+    /// stay off until then.
+    pub fn code_hints(&self, project: &Path) -> Option<bool> {
+        ProjectConsent::new(self.paths.home(), project).code_hints()
+    }
+
+    /// Services start when a file needs them. Turned off, those of the project and of its
+    /// worktrees stop in the background.
+    pub fn set_code_hints(&self, project: &Path, allowed: bool) -> Result<(), HarnessError> {
+        ProjectConsent::new(self.paths.home(), project)
+            .set_code_hints(allowed)
+            .map_err(|err| HarnessError::Agent(format!("无法保存选择：{err}")))?;
+        if !allowed {
+            let lsp_manager = self.engine.lsp_manager();
+            std::thread::spawn(move || lsp_manager.stop_refused());
+        }
+        Ok(())
+    }
+
     pub fn import_claude_settings_hooks(
         &self,
         settings_path: &Path,
@@ -1927,7 +1946,40 @@ impl LiliaHarnessRuntime {
     }
 
     pub fn delete_project(&self, project_id: &ProjectId) -> Result<(), HarnessError> {
-        self.conversation_bridge().delete_project(project_id)
+        let deleted = self.product_store.get_project(project_id)?;
+        let conversations = self.product_store.list_conversations().unwrap_or_default();
+        let worktrees: Vec<PathBuf> = conversations
+            .into_iter()
+            .filter(|conversation| conversation.project_id == *project_id)
+            .filter_map(|conversation| match conversation.workspace {
+                ConversationWorkspace::Worktree(worktree) => {
+                    Path::new(&worktree.directory).canonicalize().ok()
+                }
+                _ => None,
+            })
+            .collect();
+        self.conversation_bridge().delete_project(project_id)?;
+
+        let consent = |project: &Project| {
+            let directory = project_directory(project)?;
+            Some(ProjectConsent::new(self.paths.home(), directory))
+        };
+        let projects = self.product_store.list_projects().unwrap_or_default();
+        if let Some(deleted) = consent(&deleted)
+            && !projects.iter().any(|project| {
+                consent(project).is_some_and(|other| other.project() == deleted.project())
+            })
+        {
+            // Another project that is opened there later is asked again. The project is gone
+            // either way.
+            let _ = deleted.forget_code_hints();
+        }
+        let lsp_manager = self.engine.lsp_manager();
+        std::thread::spawn(move || {
+            lsp_manager.stop_in(&worktrees);
+            lsp_manager.stop_refused();
+        });
+        Ok(())
     }
 
     pub fn rename_conversation(
@@ -4723,30 +4775,29 @@ impl LiliaTurnExecutor {
     }
 }
 
+fn project_directory(project: &Project) -> Option<&str> {
+    let git = project.git_workspace.as_ref();
+    [
+        project.workspace_path.as_deref(),
+        git.and_then(|git| git.worktree_path.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|path| !path.is_empty())
+}
+
 pub(crate) fn project_workspace_sandbox_for_store(
     product_store: &SqliteProductStore,
     project_id: &ProjectId,
 ) -> Result<WorkspaceSandbox, HarnessError> {
     let project = product_store.get_project(project_id)?;
-    let workspace_path = project
-        .workspace_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .or_else(|| {
-            project
-                .git_workspace
-                .as_ref()
-                .and_then(|git| git.worktree_path.as_deref())
-                .map(str::trim)
-                .filter(|path| !path.is_empty())
-        })
-        .ok_or_else(|| {
-            HarnessError::Agent(format!(
-                "project `{}` does not define a workspace_path",
-                project.id.as_str()
-            ))
-        })?;
+    let workspace_path = project_directory(&project).ok_or_else(|| {
+        HarnessError::Agent(format!(
+            "project `{}` does not define a workspace_path",
+            project.id.as_str()
+        ))
+    })?;
     WorkspaceSandbox::new(workspace_path).map_err(|err| HarnessError::Agent(err.to_string()))
 }
 

@@ -128,6 +128,15 @@ impl SessionWorkspaceOverrides {
             .ok()
             .and_then(|guard| guard.get(session_id).cloned())
     }
+
+    /// A session that works in the directory `is_wanted` accepts.
+    pub(crate) fn session_in(&self, is_wanted: impl Fn(&Path) -> bool) -> Option<String> {
+        let overrides = self.overrides.read().ok()?;
+        overrides
+            .iter()
+            .find(|(_, path)| is_wanted(path))
+            .map(|(session, _)| session.clone())
+    }
 }
 
 #[derive(Clone, Debug)]

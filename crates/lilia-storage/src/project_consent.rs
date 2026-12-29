@@ -204,6 +204,9 @@ fn canonical(path: PathBuf) -> PathBuf {
 struct AnswersFile {
     #[serde(default)]
     projects: BTreeMap<String, Vec<Answer>>,
+    /// Whether language services may run in a project, once the user answered.
+    #[serde(default)]
+    code_hints: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -271,23 +274,49 @@ impl ProjectConsent {
         if commands.peek().is_none() {
             return Ok(());
         }
+        self.change(|file| {
+            let answers = file.projects.entry(self.key()).or_default();
+            for command in commands {
+                answers.retain(|answer| !answer.is_for(command));
+                answers.push(Answer {
+                    kind: command.kind,
+                    id: command.id.clone(),
+                    digest: command.digest.clone(),
+                    allowed,
+                    command: command.remembered.clone(),
+                });
+            }
+        })
+    }
+
+    /// Whether language services may run, or `None` as long as nobody answered.
+    pub fn code_hints(&self) -> Option<bool> {
+        self.read().ok()?.code_hints.get(&self.key()).copied()
+    }
+
+    pub fn set_code_hints(&self, allowed: bool) -> io::Result<()> {
+        self.change(|file| {
+            file.code_hints.insert(self.key(), allowed);
+        })
+    }
+
+    pub fn forget_code_hints(&self) -> io::Result<()> {
+        if self.code_hints().is_none() {
+            return Ok(());
+        }
+        self.change(|file| {
+            file.code_hints.remove(&self.key());
+        })
+    }
+
+    fn change(&self, edit: impl FnOnce(&mut AnswersFile)) -> io::Result<()> {
         let _writing = FILE_LOCK.lock();
         // A damaged file allows nothing, so all that starting over costs is being asked again.
         let mut file = match self.read() {
             Err(err) if err.kind() == io::ErrorKind::InvalidData => AnswersFile::default(),
             file => file?,
         };
-        let answers = file.projects.entry(self.key()).or_default();
-        for command in commands {
-            answers.retain(|answer| !answer.is_for(command));
-            answers.push(Answer {
-                kind: command.kind,
-                id: command.id.clone(),
-                digest: command.digest.clone(),
-                allowed,
-                command: command.remembered.clone(),
-            });
-        }
+        edit(&mut file);
         config_file::write(&self.file, &file)
     }
 
@@ -369,6 +398,22 @@ mod tests {
         assert!(!consent.allows(&first));
         consent.record([&next], true).unwrap();
         assert!(consent.allows(&next));
+    }
+
+    #[test]
+    fn code_hints_are_answered_apart_from_commands() {
+        let home = tempfile::tempdir().unwrap();
+        let consent = ProjectConsent::new(home.path(), "/project");
+        let command = server("db", &[]);
+        assert_eq!(consent.code_hints(), None);
+        consent.set_code_hints(true).unwrap();
+        consent.record([&command], false).unwrap();
+        assert_eq!(consent.code_hints(), Some(true));
+        assert!(consent.is_answered(&command) && !consent.allows(&command));
+        consent.set_code_hints(false).unwrap();
+        assert_eq!(consent.code_hints(), Some(false));
+        let other = ProjectConsent::new(home.path(), "/other");
+        assert_eq!(other.code_hints(), None);
     }
 
     #[test]

@@ -1159,8 +1159,12 @@ impl Drop for LspClient {
     }
 }
 
+/// Whether language servers may run in a directory. They run code of the project in it.
+type Permission = Box<dyn Fn(&Path) -> bool + Send + Sync>;
+
 /// Manages lazily-started [`LspClient`] instances across workspaces and languages.
 pub struct LspManager {
+    permission: Permission,
     configs: Mutex<Vec<LspServerConfig>>,
     clients: Mutex<BTreeMap<(PathBuf, String), Arc<LspClient>>>,
     start_lock: Mutex<()>,
@@ -1170,11 +1174,52 @@ pub struct LspManager {
 impl LspManager {
     pub fn new(configs: Vec<LspServerConfig>) -> Self {
         Self {
+            permission: Box::new(|_| false),
             configs: Mutex::new(configs),
             clients: Mutex::new(BTreeMap::new()),
             start_lock: Mutex::new(()),
             diagnostics_callback: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Without one, no server starts anywhere.
+    pub fn with_permission(
+        mut self,
+        permission: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.permission = Box::new(permission);
+        self
+    }
+
+    /// Stops the servers in directories where they may not run any more.
+    pub fn stop_refused(&self) {
+        self.stop_where(|root| !(self.permission)(root));
+    }
+
+    /// Stops the servers in these directories.
+    pub fn stop_in(&self, directories: &[PathBuf]) {
+        self.stop_where(|root| directories.iter().any(|directory| directory == root));
+    }
+
+    fn stop_where(&self, is_over: impl Fn(&Path) -> bool) {
+        let Ok(running) = self.clients.lock().map(|clients| clients.clone()) else {
+            return;
+        };
+        // The answer can take a while, and others wait for the lock.
+        for (key, client) in running {
+            if is_over(&key.0) {
+                self.stop(&key, &client);
+            }
+        }
+    }
+
+    fn stop(&self, key: &(PathBuf, String), client: &Arc<LspClient>) {
+        if let Ok(mut clients) = self.clients.lock()
+            && clients.get(key).is_some_and(|it| Arc::ptr_eq(it, client))
+        {
+            clients.remove(key);
+        }
+        let _ = client.shutdown();
     }
 
     pub fn set_diagnostics_callback(&self, cb: Option<DiagnosticsCallback>) {
@@ -1300,6 +1345,9 @@ impl LspManager {
 
         // Collect all diagnostics from currently active clients for this workspace root.
         let root_key = sandbox.root().to_path_buf();
+        if !(self.permission)(&root_key) {
+            return Err(CodingError::CodeHintsOff);
+        }
         let active: Vec<Arc<LspClient>> = self
             .clients
             .lock()
@@ -1559,6 +1607,9 @@ impl LspManager {
             }
         }
 
+        if !(self.permission)(workspace_root) {
+            return Err(CodingError::CodeHintsOff);
+        }
         let _start_guard = self
             .start_lock
             .lock()
@@ -1576,17 +1627,25 @@ impl LspManager {
             }
         }
 
-        let started = Arc::new(LspClient::start_with_callback(
-            &cfg,
-            workspace_root,
-            Arc::clone(&self.diagnostics_callback),
-        )?);
-        let mut guard = self
-            .clients
+        let callback = Arc::clone(&self.diagnostics_callback);
+        let started = LspClient::start_with_callback(&cfg, workspace_root, callback);
+        let started = Arc::new(started.map_err(|err| {
+            if is_server_missing(&cfg) {
+                CodingError::LspServerMissing(cfg.command.clone())
+            } else {
+                err
+            }
+        })?);
+        self.clients
             .lock()
-            .map_err(|_| CodingError::Lsp("LSP clients mutex poisoned".into()))?;
-        let entry = guard.entry(key).or_insert_with(|| Arc::clone(&started));
-        Ok((Arc::clone(entry), cfg.language_id, true))
+            .map_err(|_| CodingError::Lsp("LSP clients mutex poisoned".into()))?
+            .insert(key.clone(), Arc::clone(&started));
+        // Refused while it started, when `stop_refused` could not see it.
+        if !(self.permission)(workspace_root) {
+            self.stop(&key, &started);
+            return Err(CodingError::CodeHintsOff);
+        }
+        Ok((started, cfg.language_id, true))
     }
 }
 
@@ -1637,30 +1696,35 @@ fn resolve_lsp_command_with_fallbacks(config: &LspServerConfig) -> (String, Vec<
     (config.command.clone(), config.args.clone())
 }
 
+/// Whether a server did not start because it is not there.
+fn is_server_missing(config: &LspServerConfig) -> bool {
+    let (command, _) = resolve_lsp_command_with_fallbacks(config);
+    let Some(directory) = command_directory(&command) else {
+        return true;
+    };
+    // rustup puts a stand-in next to itself, whether the component is installed or not.
+    command == "rust-analyzer"
+        && command_directory("rustup") == Some(directory)
+        && rustup_which_rust_analyzer().is_none()
+}
+
 fn is_command_available(command: &str) -> bool {
+    command_directory(command).is_some()
+}
+
+/// Where a program is found.
+fn command_directory(command: &str) -> Option<PathBuf> {
     let cmd_path = Path::new(command);
     if cmd_path.components().count() > 1 || cmd_path.is_absolute() {
-        return cmd_path.is_file();
+        let directory = cmd_path.parent().unwrap_or(cmd_path);
+        return cmd_path.is_file().then(|| directory.to_path_buf());
     }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        if dir.join(command).is_file() {
-            return true;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if cmd_path.extension().is_none() {
-                for ext in ["exe", "com", "cmd", "bat"] {
-                    if dir.join(format!("{command}.{ext}")).is_file() {
-                        return true;
-                    }
-                }
-            }
-        }
+    let mut names = vec![command.to_owned()];
+    if cfg!(windows) && cmd_path.extension().is_none() {
+        names.extend(["exe", "com", "cmd", "bat"].map(|ext| format!("{command}.{ext}")));
     }
-    false
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .find(|dir| names.iter().any(|name| dir.join(name).is_file()))
 }
 
 fn rustup_which_rust_analyzer() -> Option<String> {

@@ -38,7 +38,7 @@ use lilia_plugin_workspace::{
     WorkspaceResolver, WorkspaceSandbox, WorkspaceToolRunner, collect_static_rules_context_items,
 };
 use lilia_product::ProductService;
-use lilia_storage::{HomeWriter, LiliaDataPaths, PluginRecord, SqliteProductStore};
+use lilia_storage::{HomeWriter, LiliaDataPaths, PluginRecord, ProjectConsent, SqliteProductStore};
 use mutsuki_agent_adapter_anthropic::AnthropicMessagesAdapter;
 use mutsuki_agent_adapter_api::{CredentialBroker, ModelProtocolAdapter};
 use mutsuki_agent_adapter_openai::{OpenAiCompatibleAdapter, OpenAiResponsesAdapter};
@@ -1664,16 +1664,24 @@ impl LiliaAgentEngine {
             workspace_root: config.workspace_root.clone(),
             store: config.product_store.clone(),
             parent_sessions: config.subagent_parent_sessions.clone(),
+            overrides: session_workspace_overrides.clone(),
         });
         let mcp = McpDirectories::new(McpSources {
             lilia_home: lilia_home.clone(),
             resolver: effective_workspace_resolver.clone(),
             projects: Arc::clone(&projects),
         });
-        let lsp_manager = Arc::new(
-            LspManager::from_lilia_home(&lilia_home)
-                .unwrap_or_else(|_| LspManager::with_defaults()),
-        );
+        let lsp_manager = LspManager::from_lilia_home(&lilia_home)
+            .unwrap_or_else(|_| LspManager::with_defaults())
+            .with_permission({
+                let (lilia_home, projects) = (lilia_home.clone(), Arc::clone(&projects));
+                move |directory| {
+                    projects.of_directory(directory).is_some_and(|project| {
+                        ProjectConsent::new(&lilia_home, project).code_hints() == Some(true)
+                    })
+                }
+            });
+        let lsp_manager = Arc::new(lsp_manager);
         let terminal_execution_tracker = Arc::new(TerminalExecutionTracker::new());
         let agent_processes = AgentProcessManager::new();
         let command_isolation = Arc::new(CommandIsolationStore::open(&lilia_home)?);

@@ -1,4 +1,5 @@
-//! A language server for tests. A definition is where the text it last received has `fn helper`.
+//! A language server for tests. A definition is where the text it last received has `fn helper`. A
+//! file given as an argument gets a line with its directory when it starts and when it ends.
 
 use std::io::{self, BufRead, BufReader, Write};
 
@@ -57,7 +58,19 @@ fn extract_str(msg: &str, field: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
+fn log(event: &str) {
+    let Some(path) = std::env::args_os().nth(1) else {
+        return;
+    };
+    let directory = std::env::current_dir().unwrap();
+    let mut file = std::fs::OpenOptions::new();
+    let mut file = file.create(true).append(true).open(path).unwrap();
+    let line = format!("{event} {}\n", directory.display());
+    file.write_all(line.as_bytes()).unwrap();
+}
+
 fn main() {
+    log("started");
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let mut stdout = io::stdout();
@@ -164,4 +177,5 @@ fn main() {
             break;
         }
     }
+    log("ended");
 }

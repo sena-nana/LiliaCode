@@ -7,12 +7,14 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use lilia_contracts::{ConversationId, ConversationWorkspace, ProjectId};
 use lilia_harness::{
     HookEvent, HookRule, HookScope, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode,
-    ProjectCommandRequest, WindowWorkspace,
+    LiliaPermissionMode, LspServerConfig, ProjectCommandRequest, WindowWorkspace, WorkspaceRef,
 };
+use mutsuki_agent_contracts::{AgentRole, ModelGenerateRequest};
 use serde_json::{Value, json};
 use support::ScriptedAdapter;
 
@@ -27,7 +29,7 @@ struct Fixture {
 fn open(home: &Path, adapter: &Arc<ScriptedAdapter>) -> LiliaHarnessRuntime {
     LiliaHarnessRuntime::open_with_options(
         support::writer(home),
-        LiliaMode::Standard,
+        LiliaMode::Code,
         LiliaHarnessOptions {
             providers: vec![adapter.config("scripted", "scripted-model")],
             default_provider_id: Some("scripted".into()),
@@ -131,6 +133,14 @@ fn git(root: &Path, args: &[&str]) {
     assert!(output.status.success(), "git {args:?}: {output:?}");
 }
 
+fn commit(root: &Path) {
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "Test"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+}
+
 #[test]
 fn hooks_of_a_project_run_after_consent_and_changes_ask_again() {
     let mut fixture = Fixture::new();
@@ -218,11 +228,7 @@ fn a_worktree_asks_only_about_what_differs_from_the_project() {
     let fixture = Fixture::new();
     let root = fixture.repository.path().to_path_buf();
     fixture.hook(&root, "greet", "same");
-    git(&root, &["init", "-q", "-b", "main"]);
-    git(&root, &["config", "user.name", "Test"]);
-    git(&root, &["config", "user.email", "test@example.com"]);
-    git(&root, &["add", "."]);
-    git(&root, &["commit", "-qm", "base"]);
+    commit(&root);
     fixture.answer(&root, true);
 
     let conversation = fixture.conversation();
@@ -242,4 +248,217 @@ fn a_worktree_asks_only_about_what_differs_from_the_project() {
     assert!(fixture.asked(&root).is_empty());
     fixture.answer(&worktree, true);
     assert_eq!(fixture.say(&conversation), ["other"]);
+}
+
+/// What the tools of the current turn answered.
+fn told(request: &ModelGenerateRequest) -> String {
+    let messages = request.request.messages.iter().rev();
+    messages
+        .take_while(|message| message.role != AgentRole::User)
+        .map(|message| format!("{}\n", message.content))
+        .collect()
+}
+
+/// Sets up a language server that leaves a line in the home when it starts and when it ends.
+fn language_server(fixture: &Fixture) {
+    let program = fixture.home.path().join("language-server");
+    let source = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../plugins/lilia-plugin-coding/tests/fixtures/lsp_server.rs"
+    );
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = Command::new(compiler)
+        .arg(source)
+        .arg("-o")
+        .arg(&program)
+        .status();
+    assert!(compiled.unwrap().success());
+    let server = LspServerConfig {
+        language_id: "rust".into(),
+        command: program.display().to_string(),
+        args: vec![fixture.log().display().to_string()],
+        extensions: vec!["rs".into()],
+        enabled: true,
+        timeout_ms: 20_000,
+        initialization_options: None,
+    };
+    let config = json!({ "servers": [server] });
+    fixture.write(fixture.home.path(), "config/lsp.json", &config);
+}
+
+#[test]
+fn language_servers_run_for_a_project_and_its_worktrees_only_while_the_user_allows_it() {
+    let mut fixture = Fixture::new();
+    language_server(&fixture);
+    let root = fixture.repository.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.rs"), "fn helper() {}\n").unwrap();
+    commit(&root);
+    let elsewhere = tempfile::tempdir().unwrap();
+    fixture.runtime = open(elsewhere.path(), &fixture.adapter);
+    fixture.runtime = open(fixture.home.path(), &fixture.adapter);
+
+    let conversation = |worktree: bool| {
+        let id = fixture.conversation();
+        let runtime = &fixture.runtime;
+        runtime
+            .set_conversation_lilia_permission_mode(&id, LiliaPermissionMode::Bypass)
+            .unwrap();
+        runtime
+            .choose_conversation_workspace(&id, worktree)
+            .unwrap();
+        id
+    };
+    let (plain, isolated) = (conversation(false), conversation(true));
+    // Looks up a definition in the conversation, or in a subagent with a worktree of its own.
+    let look_up = |conversation: &ConversationId, delegate: bool| {
+        let mut calls = vec![
+            (
+                "coding.lsp_definition",
+                json!({ "path": "a.rs", "line": 0, "character": 3 }),
+            ),
+            ("coding.lsp_diagnostics", json!({})),
+            (
+                "workspace.write_file",
+                json!({ "path": "a.rs", "content": "fn helper() {}\n\n" }),
+            ),
+        ]
+        .into_iter();
+        let mut spawned = !delegate;
+        fixture.adapter.set_script(move |request| {
+            let is_child = request
+                .request
+                .messages
+                .iter()
+                .any(|message| message.content.contains("child subagent"));
+            if !spawned {
+                spawned = true;
+                let input = json!({ "prompt": "look it up", "isolate_worktree": true });
+                return support::tool_call("spawn", "subagent.spawn", input);
+            }
+            match calls.next().filter(|_| is_child == delegate) {
+                Some((name, input)) => support::tool_call(name, name, input),
+                None => support::text("done"),
+            }
+        });
+        let before = fixture.adapter.requests().len();
+        fixture
+            .runtime
+            .run_conversation_prompt(conversation, "go")
+            .unwrap();
+        let requests = fixture.adapter.requests();
+        requests[before..].iter().map(told).collect::<String>()
+    };
+    let everywhere = || {
+        [
+            look_up(&plain, false),
+            look_up(&isolated, false),
+            look_up(&plain, true),
+        ]
+    };
+    let save = || {
+        let saved = fixture
+            .runtime
+            .notify_project_file_saved(&fixture.project, "a.rs");
+        saved.is_ok()
+    };
+
+    for answer in [None, Some(false)] {
+        if let Some(answer) = answer {
+            fixture.runtime.set_code_hints(&root, answer).unwrap();
+        }
+        assert_eq!(fixture.runtime.code_hints(&root), answer);
+        for told in everywhere() {
+            assert!(told.contains("coding.code_hints_off"), "{told}");
+        }
+        assert!(!save());
+        assert_eq!(fixture.ran(), Vec::<String>::new());
+    }
+
+    fixture.runtime.set_code_hints(&root, true).unwrap();
+    for told in everywhere() {
+        assert!(!told.contains("coding.code_hints_off"), "{told}");
+    }
+    assert!(save());
+    let started = fixture.ran();
+    let started: Vec<&str> = started
+        .iter()
+        .filter_map(|line| line.strip_prefix("started "))
+        .collect();
+    assert_eq!(started.len(), 3, "{started:?}");
+    assert_eq!(started[0], root.display().to_string());
+
+    // Another project has not been answered for, nor has the next one in its directory.
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("a.rs"), "").unwrap();
+    let path = directory.path().display().to_string();
+    let runtime = &fixture.runtime;
+    let create = || runtime.create_project("other", Some(&path)).unwrap().id;
+    let other = create();
+    assert!(runtime.notify_project_file_saved(&other, "a.rs").is_err());
+    assert!(fixture.ran().is_empty());
+    runtime.set_code_hints(directory.path(), true).unwrap();
+    let beside = create();
+    runtime.delete_project(&other).unwrap();
+    assert_eq!(runtime.code_hints(directory.path()), Some(true));
+    runtime.delete_project(&beside).unwrap();
+    create();
+    assert_eq!(runtime.code_hints(directory.path()), None);
+    assert_eq!(runtime.code_hints(&root), Some(true));
+
+    fixture.runtime.set_code_hints(&root, false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let log = || std::fs::read_to_string(fixture.log()).unwrap_or_default();
+    while log().lines().count() < started.len() {
+        assert!(Instant::now() < deadline, "still running: {}", log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ended = fixture.ran();
+    for directory in started {
+        assert!(ended.contains(&format!("ended {directory}")), "{ended:?}");
+    }
+    assert!(!save());
+    assert!(fixture.ran().is_empty());
+}
+
+#[test]
+fn a_language_server_of_a_removed_project_stops_where_another_project_goes_on() {
+    let mut fixture = Fixture::new();
+    language_server(&fixture);
+    let root = fixture.repository.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.rs"), "fn helper() {}\n").unwrap();
+    commit(&root);
+    let elsewhere = tempfile::tempdir().unwrap();
+    fixture.runtime = open(elsewhere.path(), &fixture.adapter);
+    fixture.runtime = open(fixture.home.path(), &fixture.adapter);
+    let runtime = &fixture.runtime;
+    runtime.set_code_hints(&root, true).unwrap();
+
+    let path = root.display().to_string();
+    let twin = runtime.create_project("twin", Some(&path)).unwrap().id;
+    let talk = runtime.create_conversation(Some(&twin), "talk").unwrap().id;
+    runtime.choose_conversation_workspace(&talk, true).unwrap();
+    runtime.run_conversation_prompt(&talk, "hello").unwrap();
+    let worktree = match runtime.conversation_workspace(&talk) {
+        Ok(ConversationWorkspace::Worktree(worktree)) => PathBuf::from(worktree.directory),
+        other => panic!("no worktree: {other:?}"),
+    };
+    let worktree = worktree.canonicalize().unwrap().display().to_string();
+    let talk = WorkspaceRef::Conversation(talk);
+    runtime.notify_project_file_saved(&talk, "a.rs").unwrap();
+    runtime
+        .notify_project_file_saved(&fixture.project, "a.rs")
+        .unwrap();
+    assert_eq!(
+        fixture.ran(),
+        [format!("started {worktree}"), format!("started {path}")]
+    );
+    runtime.delete_project(&twin).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let log = || std::fs::read_to_string(fixture.log()).unwrap_or_default();
+    while !log().ends_with('\n') {
+        assert!(Instant::now() < deadline, "still running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fixture.ran(), [format!("ended {worktree}")]);
+    assert_eq!(runtime.code_hints(&root), Some(true));
 }
