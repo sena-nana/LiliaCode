@@ -211,6 +211,9 @@ pub enum HarnessError {
     WorktreeInUse,
     #[error("会话正在运行，请先停止")]
     ConversationRunning,
+    /// A session is stored but cannot be read. Nothing may take its place.
+    #[error("无法读取这个会话的历史，数据没有被修改")]
+    HistoryUnreadable,
 }
 
 impl From<SubagentContinueRefusal> for HarnessError {
@@ -789,10 +792,23 @@ impl LiliaHarnessRuntime {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let sessions = self.engine.scan_sessions().unwrap_or_else(|err| {
+        let (sessions, unreadable) = self.engine.scan_sessions().unwrap_or_else(|err| {
             report(None, err.to_string());
-            Vec::new()
+            Default::default()
         });
+        for session_id in &unreadable {
+            report(
+                Some(session_id),
+                HarnessError::HistoryUnreadable.to_string(),
+            );
+            // Without a state it would count as one in which nothing was said yet.
+            if let Ok(Some(conversation_id)) =
+                self.product_store.find_conversation_by_session(session_id)
+            {
+                let failed = Some(ConversationRunState::Failed);
+                self.engine.run_states().settle(&conversation_id, failed);
+            }
+        }
         for session in &sessions {
             let session_id = session.session_id.as_str();
             let conversation_id = self

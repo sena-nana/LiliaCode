@@ -4048,12 +4048,25 @@ impl LiliaAgentEngine {
     }
 
     pub fn get_session(&self, session_id: &str) -> Result<AgentSession, HarnessError> {
-        self.bundle
-            .sessions
-            .get(AgentSessionGetRequest {
-                session_id: session_id.to_owned(),
-            })
-            .map_err(|err| HarnessError::Agent(err.to_string()))
+        self.find_session(session_id)?
+            .ok_or_else(|| HarnessError::Agent(format!("session `{session_id}` not found")))
+    }
+
+    /// `None` if there is no such session, which is not the same as one that cannot be read.
+    pub(crate) fn find_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<AgentSession>, HarnessError> {
+        let request = AgentSessionGetRequest {
+            session_id: session_id.to_owned(),
+        };
+        match self.bundle.sessions.get(request) {
+            Ok(session) => Ok(Some(session)),
+            Err(_) if self.persistence.is_stored(session_id)? => {
+                Err(HarnessError::HistoryUnreadable)
+            }
+            Err(_) => Ok(None),
+        }
     }
 
     fn acquire_session_turn_lock(&self, session_id: Option<&str>) -> Option<Arc<Mutex<()>>> {
@@ -4840,22 +4853,22 @@ impl LiliaAgentEngine {
     }
 
     /// Loads every stored session once at startup and tells which of their turns an unexpected exit
-    /// left active or with dangling tool calls.
-    pub(crate) fn scan_sessions(&self) -> Result<Vec<ScannedSession>, HarnessError> {
-        Ok(self
-            .persistence
-            .list_session_ids()?
-            .into_iter()
-            .filter_map(|session_id| {
-                let session = self.get_session(&session_id).ok()?;
-                Some(ScannedSession {
-                    session_id,
-                    open_turns: crate::session_store::detect_interrupted_turns(&session),
-                    state: crate::ConversationRunState::from_session(&session),
-                    subagents: crate::subagent_run::ScannedSubagents::of(&session),
-                })
-            })
-            .collect())
+    /// left active or with dangling tool calls. Also returns the ids of those that cannot be read.
+    pub(crate) fn scan_sessions(&self) -> Result<(Vec<ScannedSession>, Vec<String>), HarnessError> {
+        let (mut scanned, mut unreadable) = (Vec::new(), Vec::new());
+        for session_id in self.persistence.list_session_ids()? {
+            let Ok(session) = self.get_session(&session_id) else {
+                unreadable.push(session_id);
+                continue;
+            };
+            scanned.push(ScannedSession {
+                session_id,
+                open_turns: crate::session_store::detect_interrupted_turns(&session),
+                state: crate::ConversationRunState::from_session(&session),
+                subagents: crate::subagent_run::ScannedSubagents::of(&session),
+            });
+        }
+        Ok((scanned, unreadable))
     }
 
     /// Ends `turns`, which nothing works on, as cancelled.
@@ -5393,8 +5406,13 @@ impl LiliaAgentEngine {
         let mut saw_any_usage = false;
 
         for child_sid in child_ids {
-            let Ok(child) = self.get_session(&child_sid) else {
-                continue;
+            let child = match self.find_session(&child_sid) {
+                Ok(Some(child)) => child,
+                Ok(None) => continue,
+                Err(_) => {
+                    total_cost = None;
+                    continue;
+                }
             };
             let model =
                 self.priced_subagent_model(&SubagentModel::of(&child), parent_model.clone());

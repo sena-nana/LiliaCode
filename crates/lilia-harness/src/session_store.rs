@@ -259,6 +259,16 @@ impl SqliteSessionPersistence {
         })
     }
 
+    pub(crate) fn is_stored(&self, session_id: &str) -> Result<bool, HarnessError> {
+        lock(&self.conn)
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM agent_sessions WHERE session_id = ?1)",
+                [session_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| HarnessError::Persistence(err.to_string()))
+    }
+
     /// Returns `true` when SQLite has a newer version of `session` written by another process.
     pub fn is_session_stale(&self, session: &AgentSession) -> Result<bool, HarnessError> {
         let conn = self

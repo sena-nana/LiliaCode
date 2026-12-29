@@ -11,7 +11,7 @@ use mutsuki_agent_contracts::{
     AgentEvent, AgentEventEnvelope, AgentMessage, AgentRole, AgentRunStatus,
 };
 
-use crate::automation_service::{StepAgent, StepWork};
+use crate::automation_service::{StepAgent, StepWork, Turns};
 use crate::conversation_bridge::now_unix_ms;
 use crate::conversation_stops::StopMark;
 use crate::engine::LiliaAgentEngine;
@@ -134,11 +134,11 @@ impl StepAgent for LiliaTurnExecutor {
         self.engine.run_states().is_busy(conversation)
     }
 
-    fn turns_since(&self, conversation: &ConversationId, at: i64) -> Option<Vec<(String, String)>> {
+    fn turns_since(&self, conversation: &ConversationId, at: i64) -> Turns {
         let Some(session) = self.session_of(conversation) else {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         };
-        let session = self.engine.get_session(session.as_str()).ok()?;
+        let session = self.engine.get_session(session.as_str())?;
         let events = session.events.into_iter();
         let turns = events
             .filter(|event| logged_at(event) >= at)
@@ -148,21 +148,30 @@ impl StepAgent for LiliaTurnExecutor {
                 } => Some((turn_id, content)),
                 _ => None,
             });
-        Some(turns.collect())
+        Ok(turns.collect())
     }
 
-    fn logged_result(&self, step: &WorkflowStepRun) -> Option<StepResult> {
-        let conversation_id = step.conversation_id.as_ref()?;
+    fn logged_result(&self, step: &WorkflowStepRun) -> Result<Option<StepResult>, HarnessError> {
+        let Some(conversation_id) = &step.conversation_id else {
+            return Ok(None);
+        };
         let wanted = match &step.turn_id {
             Some(turn) => turn.clone(),
             // Older versions did not record it. The one that asked is the last one.
             None => {
                 let turns = self.turns_since(conversation_id, step.started_at.max(1))?;
-                turns.into_iter().last()?.0
+                let Some((turn, _)) = turns.into_iter().last() else {
+                    return Ok(None);
+                };
+                turn
             }
         };
-        let session_id = self.session_of(conversation_id)?;
-        let session = self.engine.get_session(session_id.as_str()).ok()?;
+        let Some(session_id) = self.session_of(conversation_id) else {
+            return Ok(None);
+        };
+        let Some(session) = self.engine.find_session(session_id.as_str())? else {
+            return Ok(None);
+        };
         let (mut status, mut answer) = (None, String::new());
         for event in &session.events {
             match &event.event {
@@ -178,7 +187,9 @@ impl StepAgent for LiliaTurnExecutor {
                 _ => {}
             }
         }
-        let (status, ended_at) = status?;
+        let Some((status, ended_at)) = status else {
+            return Ok(None);
+        };
         let was_cut_off = || {
             self.product_store
                 .get_conversation(conversation_id)
@@ -189,11 +200,11 @@ impl StepAgent for LiliaTurnExecutor {
             "waiting_approval" => AgentRunStatus::WaitingApproval,
             "waiting_interaction" => AgentRunStatus::WaitingInteraction,
             // Turns that the program did not end are closed in the same way.
-            "cancelled" if was_cut_off() => return None,
+            "cancelled" if was_cut_off() => return Ok(None),
             "cancelled" => AgentRunStatus::Cancelled,
             "failed" => AgentRunStatus::Failed,
             "budget_exceeded" => AgentRunStatus::BudgetExceeded,
-            _ => return None,
+            _ => return Ok(None),
         };
         let mut result = result_of(&status, answer);
         let digest = self.engine.persistence().digest(session_id.as_str());
@@ -215,11 +226,11 @@ impl StepAgent for LiliaTurnExecutor {
                 _ => {}
             }
         }
-        Some(StepResult {
+        Ok(Some(StepResult {
             agent_session: Some(session_id),
             finished_at: Some(ended_at.max(step.started_at)),
             ..result
-        })
+        }))
     }
 
     fn end_turn(&self, step: &WorkflowStepRun) -> Result<(), HarnessError> {

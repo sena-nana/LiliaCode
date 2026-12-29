@@ -1867,13 +1867,15 @@ impl SubagentManager {
             }
             (entry.spec.clone(), entry.record.child_session_id.clone())
         };
-        let transcript = self
-            .sessions
-            .get(AgentSessionGetRequest {
-                session_id: child_session_id,
-            })
-            .map(|session| session.messages)
-            .unwrap_or_default();
+        let log = self.sessions.get(AgentSessionGetRequest {
+            session_id: child_session_id,
+        });
+        let transcript = match log {
+            Ok(session) => session.messages,
+            // It ended before it began.
+            Err(err) if err.code == "agent.not_found" => Vec::new(),
+            Err(err) => return Err(HarnessError::Agent(err.to_string())),
+        };
         let request = SubagentSpawnRequest {
             background: true,
             tasks: vec![SubagentTaskSpec {
@@ -3982,12 +3984,13 @@ impl SubagentManager {
         let user_msg = AgentMessage::user(child_prompt.to_owned());
         messages.push(user_msg.clone());
 
-        let mut child_seq = self
-            .sessions
-            .get(AgentSessionGetRequest {
-                session_id: child_session_id.to_owned(),
-            })
-            .map_or(1, |session| session.next_event_sequence + 1);
+        let child_log = self.sessions.get(AgentSessionGetRequest {
+            session_id: child_session_id.to_owned(),
+        });
+        let mut child_seq = match child_log {
+            Ok(session) => session.next_event_sequence + 1,
+            Err(err) => return ChildEnd::failed(SubagentEndCause::Other, err.to_string()),
+        };
         let mut persisted_events = vec![AgentEventEnvelope {
             session_id: child_session_id.to_owned(),
             sequence: child_seq,

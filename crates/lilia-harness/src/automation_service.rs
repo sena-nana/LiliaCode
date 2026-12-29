@@ -225,6 +225,9 @@ pub struct StepWork<'a> {
     pub since: StopMark,
 }
 
+/// The ids of turns, each with what it was asked.
+pub(crate) type Turns = Result<Vec<(String, String)>, HarnessError>;
+
 /// Executes the agent steps of workflows.
 pub trait StepAgent {
     /// The stops of the user until now, which do not concern a step that begins afterwards.
@@ -250,13 +253,12 @@ pub trait StepAgent {
 
     fn is_busy(&self, conversation: &ConversationId) -> bool;
 
-    /// The turns that started in the conversation since `at`, each with what it was asked. `None`
-    /// if that cannot be read.
-    fn turns_since(&self, conversation: &ConversationId, at: i64) -> Option<Vec<(String, String)>>;
+    /// The turns that started in the conversation since `at`, each with what it was asked.
+    fn turns_since(&self, conversation: &ConversationId, at: i64) -> Turns;
 
     /// How the turn of `step` ended, or that it waits for the user, and when. `None` if
     /// it did not start or was cut off.
-    fn logged_result(&self, step: &WorkflowStepRun) -> Option<StepResult>;
+    fn logged_result(&self, step: &WorkflowStepRun) -> Result<Option<StepResult>, HarnessError>;
 
     /// Stops the turn that `step` wanted, also if it did not begin yet, but no other one.
     fn end_turn(&self, step: &WorkflowStepRun) -> Result<(), HarnessError>;
@@ -1486,12 +1488,9 @@ impl AutomationService {
         agent: &impl StepAgent,
     ) -> Result<Option<ProductWorkflowRun>, HarnessError> {
         let cost = cost_of(step, agent);
-        let result = match agent.logged_result(step) {
-            Some(result) => StepResult { cost, ..result },
-            None => StepResult {
-                cost,
-                ..interrupted()
-            },
+        let result = StepResult {
+            cost,
+            ..settled(agent.logged_result(step))
         };
         self.finish_step(run, step, result)
     }
@@ -1587,7 +1586,10 @@ impl AutomationService {
         agent: &impl StepAgent,
     ) -> Result<Option<ProductWorkflowRun>, HarnessError> {
         let turns = match &step.conversation_id {
-            Some(id) => agent.turns_since(id, step.started_at),
+            Some(id) => match agent.turns_since(id, step.started_at) {
+                Ok(turns) => Some(turns),
+                Err(error) => return self.finish_step(run, step, settled(Err(error))),
+            },
             // The conversation of a first run was recorded only at its end.
             None => None,
         };
@@ -1600,13 +1602,13 @@ impl AutomationService {
         let prompt = automation.map(|automation| automation.prompt);
         let mut turns = turns.into_iter().flatten();
         let turn = turns.find(|(_, asked)| Some(asked) == prompt.as_ref());
-        let result = turn.and_then(|(turn_id, _)| {
+        let result = turn.map(|(turn_id, _)| {
             agent.logged_result(&WorkflowStepRun {
                 turn_id: Some(turn_id),
                 ..step.clone()
             })
         });
-        self.finish_step(run, step, result.unwrap_or_else(interrupted))
+        self.finish_step(run, step, settled(result.unwrap_or(Ok(None))))
     }
 
     fn skip_missed_run(&self, id: &str, now_ms: u64) -> Result<(), HarnessError> {
@@ -1712,6 +1714,14 @@ impl Drop for RunningStep<'_> {
         if !self.finished {
             let _ = self.service.finish_step(self.run, self.step, interrupted());
         }
+    }
+}
+
+/// The result of a step that nobody watched, by what its log says.
+fn settled(logged: Result<Option<StepResult>, HarnessError>) -> StepResult {
+    match logged {
+        Ok(result) => result.unwrap_or_else(interrupted),
+        Err(error) => failed(failure_of(&error), StepOutcome::Failed),
     }
 }
 
@@ -2987,12 +2997,12 @@ mod tests {
             false
         }
 
-        fn turns_since(&self, _: &ConversationId, _: i64) -> Option<Vec<(String, String)>> {
-            Some(Vec::new())
+        fn turns_since(&self, _: &ConversationId, _: i64) -> Turns {
+            Ok(Vec::new())
         }
 
-        fn logged_result(&self, _: &WorkflowStepRun) -> Option<StepResult> {
-            None
+        fn logged_result(&self, _: &WorkflowStepRun) -> Result<Option<StepResult>, HarnessError> {
+            Ok(None)
         }
 
         fn end_turn(&self, _: &WorkflowStepRun) -> Result<(), HarnessError> {
@@ -3452,12 +3462,12 @@ mod tests {
             turns.iter().any(|turn| turn.conversation == *conversation)
         }
 
-        fn turns_since(&self, _: &ConversationId, _: i64) -> Option<Vec<(String, String)>> {
-            Some(Vec::new())
+        fn turns_since(&self, _: &ConversationId, _: i64) -> Turns {
+            Ok(Vec::new())
         }
 
-        fn logged_result(&self, _: &WorkflowStepRun) -> Option<StepResult> {
-            None
+        fn logged_result(&self, _: &WorkflowStepRun) -> Result<Option<StepResult>, HarnessError> {
+            Ok(None)
         }
 
         fn end_turn(&self, step: &WorkflowStepRun) -> Result<(), HarnessError> {

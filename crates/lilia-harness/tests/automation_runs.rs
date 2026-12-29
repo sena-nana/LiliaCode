@@ -15,8 +15,9 @@ use lilia_contracts::{
     WorkflowAction, WorkflowDefinition, WorkflowId, WorkflowRunId, WorkflowStep, WorkflowStepRun,
 };
 use lilia_harness::{
-    AutomationRunRecord, AutomationService, ConversationRunState, HookEvent, HookRule, HookScope,
-    LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode, SaveAutomationInput,
+    AutomationRunRecord, AutomationService, ConversationRunState, HarnessError, HookEvent,
+    HookRule, HookScope, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode,
+    SaveAutomationInput,
 };
 use lilia_product::{AttentionReason, AttentionSubject};
 use lilia_storage::{HomeWriter, HomeWriterError, LiliaDataPaths, SqliteProductStore, WriterRole};
@@ -348,6 +349,38 @@ fn a_run_killed_after_its_turn_gets_the_result_from_the_conversation() {
     assert_eq!(requests(home.path()), 1);
     let planned = runtime.get_automation(AUTOMATION).unwrap().unwrap();
     assert_eq!(planned.last_run_at_ms, run.finished_at_ms);
+}
+
+#[test]
+fn a_run_whose_conversation_cannot_be_read_says_so_and_is_not_repeated() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = open(home.path(), || text("answer"));
+    let chat = runtime.create_conversation(None, "chat").unwrap().id;
+    let mut input = automation("go");
+    input.conversation_id = Some(chat.as_str().to_owned());
+    runtime.save_automation(input).unwrap();
+    runtime.run_conversation_prompt(&chat, "earlier").unwrap();
+    record_start(&runtime, AUTOMATION, &chat, now_ms());
+    drop(runtime);
+    // The start skips only sessions of subagents that cannot be read.
+    let logs = home.path().join("agent/sessions.sqlite3");
+    sql(
+        home.path(),
+        &format!(
+            "UPDATE agent_session_bindings SET agent_session = 'sess-subagent-damaged';
+             ATTACH '{}' AS logs;
+             UPDATE logs.agent_sessions
+             SET session_id = 'sess-subagent-damaged', payload_json = '{{';",
+            logs.display()
+        ),
+    );
+
+    let runtime = open(home.path(), || panic!("nothing may run"));
+
+    let run = only_run(&runtime);
+    assert_eq!(run.status, ProductWorkflowRunStatus::Failed);
+    let why = HarnessError::HistoryUnreadable.to_string();
+    assert_eq!(run.error, Some(why));
 }
 
 #[test]
