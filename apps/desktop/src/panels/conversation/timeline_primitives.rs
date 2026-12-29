@@ -14,8 +14,8 @@ use nana_ui::theme::{
 
 use crate::panels::timeline_icon_disc;
 use crate::store::{
-    ConversationStoreStoreFields, TimelineStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields,
+    ConversationStoreStoreFields, MessageTextSize, ShellStoreStoreFields, TimelineStoreStoreFields,
+    WorkbenchStore, WorkbenchStoreStoreFields,
 };
 use crate::timeline::{TimelineRole, TimelineTone, timeline_tone_title_role};
 
@@ -43,6 +43,19 @@ pub(super) fn apply_inline_images_to_md(
     }
 }
 
+pub(crate) fn message_markdown(
+    source: &str,
+    size: MessageTextSize,
+    style: NodeStyle,
+) -> NativeMarkdown {
+    NativeMarkdown::parse(source)
+        .text_size(size.px())
+        .code_actions(true)
+        .copy_label("复制")
+        .preview_label("预览")
+        .style(style)
+}
+
 pub(super) fn render_markdown_content<S>(
     source: S,
     style: NodeStyle,
@@ -61,11 +74,14 @@ where
                 .get_untracked()
         })
         .unwrap_or_default();
-    let mut initial_md = NativeMarkdown::parse(&initial)
-        .code_actions(true)
-        .copy_label("复制")
-        .preview_label("预览")
-        .style(style);
+    let text_size = move || {
+        wb.map(|w| w.shell().message_text_size().get())
+            .unwrap_or_default()
+    };
+    let mut last_size = wb
+        .map(|w| w.shell().message_text_size().get_untracked())
+        .unwrap_or_default();
+    let mut initial_md = message_markdown(&initial, last_size, style);
     apply_inline_images_to_md(&mut initial_md, &last_images);
     widget(initial_md)
         .bind(move |md| {
@@ -73,12 +89,10 @@ where
             let imgs = wb
                 .map(|w| w.conversation().timeline().inline_markdown_images().get())
                 .unwrap_or_default();
-            if next != last_source {
-                let mut parsed = NativeMarkdown::parse(&next)
-                    .code_actions(true)
-                    .copy_label("复制")
-                    .preview_label("预览")
-                    .style(md.style.clone());
+            let size = text_size();
+            if next != last_source || size != last_size {
+                let mut parsed = message_markdown(&next, size, md.style.clone());
+                last_size = size;
                 apply_inline_images_to_md(&mut parsed, &imgs);
                 *md = parsed;
                 last_source = next;

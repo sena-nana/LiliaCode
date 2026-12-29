@@ -25,11 +25,16 @@ fn view_state_files_keep_their_json() {
         "active_mode": "code",
         "task_sort_mode": "title",
         "close_to_tray": true,
-        "browser_allow_localhost": true
+        "browser_allow_localhost": true,
+        "message_text_size": "large"
     }));
     assert_eq!(prefs.active_project_id, "project-1");
     assert_eq!(prefs.active_conversation_id, "task-1");
     assert_eq!(prefs.conversation_sort_mode, "title");
+    let newer = json!({ "active_task_id": "task-1", "message_text_size": "huge" });
+    let prefs: WorkspaceLayoutPrefs = serde_json::from_value(newer).expect("the rest is kept");
+    assert_eq!(prefs.active_conversation_id, "task-1");
+    assert_eq!(prefs.message_text_size, Default::default());
 
     let drafts: PersistedDraftsState = load(json!({
         "task_drafts": { "task-1": ["Unsent text", []] },

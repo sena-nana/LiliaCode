@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::MessageTextSize;
 
 impl LiliaDesktopApp {
     pub fn dispatch_window_action(
@@ -628,6 +629,23 @@ impl LiliaDesktopApp {
         Ok(())
     }
 
+    pub(in crate::app) fn set_message_text_size(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        size: MessageTextSize,
+    ) -> Result<(), DesktopError> {
+        let async_write = self.dispatch_context_for(window_id, None).is_some();
+        self.persistence.update_layout_prefs(
+            |prefs| prefs.message_text_size = size,
+            true,
+            async_write,
+        );
+        self.show_appearance(window_id, cx)?;
+        self.tasks.dispatch(window_id, ShellMsg::AppearanceChosen);
+        Ok(())
+    }
+
     pub fn apply_appearance_event_action(
         &mut self,
         window_id: WindowId,
@@ -638,12 +656,23 @@ impl LiliaDesktopApp {
             ThemeAppearance::Light => ThemeId::new("nana.light"),
             ThemeAppearance::Dark | ThemeAppearance::Custom => ThemeId::new("nana.dark"),
         };
+        let is_reset = matches!(event, AppearanceEvent::Reset);
         let is_theme_event = matches!(event, AppearanceEvent::Theme(_));
-        if !apply_appearance_event(&mut theme_id, &mut self.ui.appearance_settings, event) {
+        if is_reset {
+            self.ui.appearance_settings.reset();
+            let async_write = self.dispatch_context_for(window_id, None).is_some();
+            self.persistence.update_layout_prefs(
+                |prefs| prefs.message_text_size = MessageTextSize::default(),
+                true,
+                async_write,
+            );
+        } else if !apply_appearance_event(&mut theme_id, &mut self.ui.appearance_settings, event) {
             return Ok(());
         }
-        if is_theme_event {
-            let next_pref = if theme_id.as_str() == "nana.light" {
+        if is_reset || is_theme_event {
+            let next_pref = if is_reset {
+                ThemePreference::default()
+            } else if theme_id.as_str() == "nana.light" {
                 ThemePreference::Light
             } else {
                 ThemePreference::Dark
@@ -692,6 +721,8 @@ impl LiliaDesktopApp {
         if !same_settings {
             shell.appearance_settings().set(settings);
         }
+        let text_size = self.persistence.layout_prefs().message_text_size;
+        shell.message_text_size().set_if_changed(text_size);
         if shell.theme_preference().get_untracked() != preference {
             shell.theme_preference().set(preference.to_owned());
         }

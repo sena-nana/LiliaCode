@@ -446,6 +446,9 @@ impl LiliaDesktopApp {
                 self.ui.appearance = self.ui.theme_preference.resolve(Some(sys));
                 self.show_appearance(window_id, cx)?;
             }
+            ShellMsg::SetMessageTextSize(size) => {
+                self.set_message_text_size(window_id, cx, size)?;
+            }
             ShellMsg::AppearanceChosen => self.show_appearance(window_id, cx)?,
             ShellMsg::TogglePinProject(project_id) => {
                 self.toggle_pin_project(window_id, cx, &project_id)?;
@@ -1149,6 +1152,7 @@ impl LiliaDesktopApp {
         initial.shell.theme_name = appearance_name(self.ui.appearance).to_owned();
         initial.shell.theme_preference = self.ui.theme_preference.as_str().to_owned();
         initial.shell.appearance_settings = self.ui.appearance_settings;
+        initial.shell.message_text_size = layout_prefs.message_text_size;
         initial.shell.sidebar_visible = layout_prefs.sidebar_visible;
         initial.shell.inspector_visible = layout_prefs.inspector_visible;
         initial.shell.diff_split_layout = layout_prefs.diff_split_layout;

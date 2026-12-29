@@ -9,7 +9,7 @@ use nana_ui::runtime::view::{
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, LengthSpec, PositionSpec, ScrollAxes, ScrollView,
-    SemanticColorRole, StableNodeId, Stack, Text, UserScroll, VirtualAlignment,
+    SemanticColorRole, SizeChanged, StableNodeId, Stack, Text, UserScroll, VirtualAlignment,
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, ThemeToken, TypeRole, space};
 
@@ -27,19 +27,75 @@ use crate::view::DesktopDispatcher;
 use super::live_stream::build_live_streaming_row;
 use super::undo_row::build_undo_rows;
 
+/// Where the user was reading when another page took the place of the conversation.
+#[derive(Clone, PartialEq)]
+struct ReadingPlace {
+    conversation_id: String,
+    /// The entry at the top, as the list of the timeline knows it.
+    entry: u64,
+    inset: f32,
+}
+
+/// Kept by what shows the pages of the window.
+#[derive(Clone, Default)]
+pub(super) struct LeftAt(Arc<Mutex<Option<ReadingPlace>>>);
+
+impl LeftAt {
+    fn take(&self) -> Option<ReadingPlace> {
+        self.0.lock().unwrap().take()
+    }
+
+    fn set(&self, place: ReadingPlace) {
+        *self.0.lock().unwrap() = Some(place);
+    }
+}
+
 pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let conv = store.conversation();
-    let at_bottom = signal(true);
+    let active = shell.active_conversation_id();
+    let left_at = use_context::<LeftAt>().unwrap_or_default();
+    let going_back = signal(
+        left_at
+            .take()
+            .filter(|place| place.conversation_id == active.get_untracked()),
+    );
+    let at_bottom = signal(going_back.get_untracked().is_none());
     let scroll_ref = entity_ref::<ScrollView>();
     let list_ref = virtual_list_ref::<u64>();
     let keyed_timeline = conv
         .timeline()
         .timeline_entries()
         .keyed(|row| row.id.clone());
+    let mut shown = active.get_untracked();
     let _reset_scroll_on_conversation = watch_effect(move || {
-        let _ = shell.active_conversation_id().get();
-        at_bottom.set_if_changed(true);
+        let next = active.get();
+        if shown != next {
+            shown = next;
+            going_back.set_if_changed(None);
+            at_bottom.set_if_changed(true);
+        }
+    });
+    let left_list_ref = list_ref.clone();
+    let back_list_ref = list_ref.clone();
+    // Signals are gone by the time of the cleanup.
+    let away_in = Arc::new(Mutex::new(None));
+    let is_away = Arc::clone(&away_in);
+    let _follow_the_place = watch_effect(move || {
+        let away = (!at_bottom.get()).then(|| active.get());
+        *is_away.lock().unwrap() = away;
+    });
+    on_cleanup(move || {
+        let Some(conversation_id) = away_in.lock().unwrap().take() else {
+            return;
+        };
+        if let Some((entry, inset)) = left_list_ref.first_visible() {
+            left_at.set(ReadingPlace {
+                conversation_id,
+                entry,
+                inset,
+            });
+        }
     });
     let scroll_list_ref = list_ref.clone();
     let _scroll_to_search_match = watch_effect(move || {
@@ -53,6 +109,7 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
         let idx = conv.timeline().search_active_index().get() % matches.len();
         if let Some(target_row_id) = matches.get(idx) {
             let row_key = Item::id(&keyed_timeline.at(target_row_id));
+            going_back.set_if_changed(None);
             at_bottom.set_if_changed(false);
             scroll_list_ref.scroll_to(&row_key, VirtualAlignment::Center);
         }
@@ -65,6 +122,7 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
             return;
         };
         wanted.set(None);
+        going_back.set_if_changed(None);
         at_bottom.set_if_changed(false);
         let row = Item::id(&keyed_timeline.at(&step));
         step_list_ref.scroll_to(&row, VirtualAlignment::Center);
@@ -89,6 +147,20 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
             .width(LengthSpec::Fill)
             .min_width(LengthSpec::Px(0.0)),
     )
+    // How far into an entry the place is only counts once the entry was measured.
+    .on(move |_: &SizeChanged| {
+        let Some(place) = going_back.get_untracked() else {
+            return;
+        };
+        let is_there = back_list_ref.first_visible().is_some_and(|(entry, inset)| {
+            entry == place.entry && (inset - place.inset).abs() < 1.0
+        });
+        if is_there {
+            going_back.set(None);
+        } else {
+            back_list_ref.scroll_to_inset(&place.entry, place.inset);
+        }
+    })
     .children((
         build_undo_rows(store, None),
         list,
@@ -106,6 +178,7 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
         sv.follow_end = at_bottom.get();
     })
     .on(move |ev: &UserScroll| {
+        going_back.set_if_changed(None);
         at_bottom.set_if_changed(ev.at_end);
     })
     .children(timeline_flow);
@@ -134,6 +207,7 @@ pub(super) fn build_message_timeline(store: Store<WorkbenchStore>) -> impl IntoV
             }))
             .children(bind_target(
                 widget(btn).on(move |_: &Activate| {
+                    going_back.set_if_changed(None);
                     at_bottom.set(true);
                 }),
                 target_ids::TIMELINE_JUMP_BOTTOM,

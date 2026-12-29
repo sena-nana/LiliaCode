@@ -334,6 +334,7 @@ pub enum ShellMsg {
     DismissToastNode(StableNodeId),
     SetTheme(ThemeAppearance),
     ApplyAppearanceEvent(AppearanceEvent),
+    SetMessageTextSize(crate::store::MessageTextSize),
     ToggleSidebar,
     ToggleInspector,
     SetInspectorWidth(u32),
@@ -399,7 +400,8 @@ pub enum ShellMsg {
     AnswerProjectCommands(bool),
     /// A conversation started or stopped working, possibly from the phone or an automation.
     RunStatesChanged,
-    /// The light or dark or the appearance settings of the app were chosen in one of its windows.
+    /// The light or dark, the text size or the appearance settings of the app were chosen in one of
+    /// its windows.
     AppearanceChosen,
     GlobalPendingRefreshed(Vec<crate::store::GlobalPendingInteractionRow>),
     OpenSidebarContextMenu {

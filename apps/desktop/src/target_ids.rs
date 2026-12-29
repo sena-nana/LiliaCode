@@ -548,6 +548,7 @@ pub const SETTINGS_BACK: &str = "lilia.settings.back";
 pub const SETTINGS_SECTION_PREFIX: &str = "lilia.settings.section.";
 pub const SETTINGS_APPEARANCE_SECTION: &str = "lilia.settings.appearance.section";
 pub const SETTINGS_APPEARANCE_THEME: &str = "lilia.settings.appearance.theme";
+pub const SETTINGS_APPEARANCE_TEXT_SIZE: &str = "lilia.settings.appearance.text-size";
 pub const SETTINGS_APPEARANCE_MATERIAL: &str = "lilia.settings.appearance.material";
 pub const SETTINGS_APPEARANCE_TARGET: &str = "lilia.settings.appearance.target";
 pub const SETTINGS_APPEARANCE_TITLEBAR_FOLLOWS: &str = "lilia.settings.appearance.titlebar-follows";

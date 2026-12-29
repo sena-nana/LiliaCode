@@ -28,6 +28,7 @@ use lilia_harness::{
 };
 use lilia_product::{AssetChange, MemoryChange, MilestoneChange, TaskChange};
 use lilia_storage::{HomeWriter, LiliaDataPaths, WriterRole};
+use nana_ui::core::FrameworkStrings;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui::runtime::{
     ActionRegistry, AppContext, Breadcrumb, Button, CommandPalette, ConfirmDialog, DesktopShell,
@@ -180,9 +181,10 @@ pub(super) const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 pub(super) const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_PROMPT_HISTORY_ITEMS: usize = 100;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemePreference {
     Light,
+    #[default]
     Dark,
     System,
 }
@@ -1017,6 +1019,7 @@ impl LiliaDesktopApp {
         defer_heavy_io: bool,
     ) -> Result<(), DesktopError> {
         install_theme_definition(cx, &self.theme_definition())?;
+        cx.set_framework_strings(framework_strings())?;
         let explicit_selection = self.pending_window_initial_selection.remove(&window_id);
         let mut initial_state = self.build_initial_store_for_selection(
             window_id,
@@ -2039,6 +2042,13 @@ pub(crate) fn appearance_name(appearance: ThemeAppearance) -> &'static str {
     match appearance {
         ThemeAppearance::Light => "light",
         ThemeAppearance::Dark | ThemeAppearance::Custom => "dark",
+    }
+}
+
+fn framework_strings() -> FrameworkStrings {
+    FrameworkStrings {
+        settings_defaults_hint: Arc::from("恢复主题、文字大小、材质与圆角默认值"),
+        ..FrameworkStrings::default()
     }
 }
 

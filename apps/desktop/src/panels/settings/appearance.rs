@@ -10,17 +10,22 @@ use nana_ui::runtime::view::{
 };
 use nana_ui::runtime::{
     AboutMetadata, AboutSection, Activate, AlignSpec, AppearanceSection, Button, ControlSize,
-    Entity, LengthSpec, PathText, SegmentedOptionChosen, SemanticColorRole, StableNodeId, Stack,
-    StatusTone, Text, ToggleChanged,
+    Entity, LengthSpec, NodeStyle, PathText, SegmentedOptionChosen, SemanticColorRole, SettingsRow,
+    StableNodeId, Stack, StatusTone, Text, ToggleChanged,
 };
 use nana_ui::settings::{AppearanceEvent, hosted_window_material_modes};
-use nana_ui::theme::{SpacingRole, SpacingStep, ThemeAppearance, ThemeChoice, ThemeId, TypeRole};
+use nana_ui::theme::{
+    HAIRLINE, RadiusTier, SpacingRole, SpacingStep, ThemeAppearance, ThemeChoice, ThemeId,
+    ThemeToken, TypeRole,
+};
 
 use crate::actions::shortcut_reference;
-use crate::messages::{SettingsMsg, ShellMsg};
+use crate::messages::{DesktopMessage, SettingsMsg, ShellMsg};
+use crate::panels::conversation::message_markdown;
 use crate::panels::single_line_segmented;
 use crate::store::{
-    SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    MessageTextSize, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
+    WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, TargetRegistry, bind_target};
 
@@ -71,6 +76,88 @@ fn theme_choices() -> Vec<ThemeChoice> {
     ]
 }
 
+fn build_theme_and_text_card(store: Store<WorkbenchStore>) -> impl IntoView {
+    let shell = store.shell();
+    let themes =
+        [("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")].map(|(id, label)| {
+            segmented_option(label)
+                .selected(move || shell.theme_preference().get() == id)
+                .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
+                    if shell.theme_preference().get_untracked() != id {
+                        cx.dispatch_program_all(DesktopMessage::from(
+                            ShellMsg::SetThemePreference(String::from(id)),
+                        ));
+                    }
+                })
+        });
+    let size = shell.message_text_size();
+    let sizes = MessageTextSize::ALL.map(|offered| {
+        segmented_option(offered.label_zh())
+            .selected(move || size.get() == offered)
+            .on_cx(move |_, _: &SegmentedOptionChosen, cx| {
+                if size.get_untracked() != offered {
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::SetMessageTextSize(
+                        offered,
+                    )));
+                }
+            })
+    });
+    let example = move |size: MessageTextSize| {
+        let mut style = NodeStyle::default();
+        let layout = style.layout_mut();
+        layout.width = Some(LengthSpec::Fill);
+        layout.min_width = Some(LengthSpec::Px(0.0));
+        message_markdown(
+            "全部测试通过，共 84 项。需要再看一次时，运行 `cargo test`。",
+            size,
+            style,
+        )
+    };
+    let preview = widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0))
+            .padding_step(SpacingStep::Lg, SpacingStep::Lg)
+            .surface(SemanticColorRole::Background)
+            .border(SemanticColorRole::BorderSoft, HAIRLINE)
+            .radius(RadiusTier::Md),
+    )
+    .children(
+        widget(example(size.get_untracked())).bind(move |shown| *shown = example(size.get())),
+    );
+    settings_group(
+        None,
+        vec![
+            group_row_on_line(settings_row("主题").hint("选择应用配色，立即生效").control(
+                bind_target(
+                    single_line_segmented("主题").children(Vec::from(themes)),
+                    target_ids::SETTINGS_APPEARANCE_THEME,
+                ),
+            )),
+            group_row_on_line(
+                widget(
+                    Stack::column(0.0)
+                        .width(LengthSpec::Fill)
+                        .min_width(LengthSpec::Px(0.0))
+                        .with_layout(|layout| {
+                            layout.theme.padding_bottom =
+                                Some(ThemeToken::Space(SpacingStep::Md).into());
+                        }),
+                )
+                .children((
+                    settings_row("会话文字大小")
+                        .hint("只影响会话中的消息")
+                        .control(bind_target(
+                            single_line_segmented("会话文字大小").children(Vec::from(sizes)),
+                            target_ids::SETTINGS_APPEARANCE_TEXT_SIZE,
+                        )),
+                    preview,
+                )),
+            ),
+        ],
+    )
+}
+
 pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoView {
     let shell = store.shell();
     let settings = store.settings();
@@ -94,8 +181,18 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
                         sec.assembly.clone()
                     })
                 {
-                    if let Some(id) = asm.theme_control {
-                        items.push((target_ids::SETTINGS_APPEARANCE_THEME, id));
+                    // The theme is chosen in the card above, together with the text size.
+                    let row = |id| Entity::<SettingsRow>::from_stable_id(id);
+                    if let Some(id) = asm.theme_row {
+                        let _ = cx.update_component(row(id), |row, _| {
+                            row.style.layout_mut().hidden = true;
+                        });
+                    }
+                    if let Some(id) = asm.material_row {
+                        let _ = cx.update_component(row(id), |row, _| {
+                            row.style.layout_mut().theme.padding_top =
+                                Some(ThemeToken::Space(SpacingStep::Xs).into());
+                        });
                     }
                     if let Some(id) = asm.material_control {
                         items.push((target_ids::SETTINGS_APPEARANCE_MATERIAL, id));
@@ -152,16 +249,7 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
         section.appearance = shell.appearance_settings().get();
     })
     .on_cx(|_, event: &AppearanceEvent, cx| match event {
-        AppearanceEvent::Theme(id) => {
-            let pref = match id.as_str() {
-                "lilia.system" => "system",
-                "nana.light" => "light",
-                _ => "dark",
-            };
-            cx.dispatch_program_all(crate::messages::DesktopMessage::from(
-                ShellMsg::SetThemePreference(String::from(pref)),
-            ));
-        }
+        AppearanceEvent::Theme(_) => {}
         _ => {
             cx.dispatch_program_all(crate::messages::DesktopMessage::from(
                 ShellMsg::ApplyAppearanceEvent(event.clone()),
@@ -451,6 +539,7 @@ pub(super) fn build_appearance_card(store: Store<WorkbenchStore>) -> impl IntoVi
     );
 
     widget(settings_section_column()).children((
+        build_theme_and_text_card(store),
         appearance_section,
         layout_card,
         system_and_updates_card,

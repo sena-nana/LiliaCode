@@ -6,6 +6,7 @@ mod editor;
 mod found_messages;
 mod git_entries;
 mod m8_m10;
+mod message_text_size;
 mod persisted_json;
 mod plugin_interface;
 mod project_commands;

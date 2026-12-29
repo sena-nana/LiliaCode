@@ -15,6 +15,7 @@ mod workplace;
 
 #[cfg(test)]
 pub(crate) use composer::{reasoning_effort_to_step, step_to_reasoning_effort};
+pub(crate) use timeline_primitives::message_markdown;
 pub use timeline_row::build_timeline_row;
 pub(crate) use workplace::build_workplace_menu;
 
@@ -22,7 +23,7 @@ use lilia_harness::{ConversationReadOnlyReason, ConversationRunState};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
-    IntoView, Store, StoreList, StorePath, callout, dynamic, when, widget,
+    IntoView, Store, StoreList, StorePath, callout, dynamic, provide, when, widget,
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, ControlSize, Dock, DockEvent, JustifySpec, LengthSpec,
@@ -50,7 +51,7 @@ use self::home::build_home;
 use self::interaction_cards::{
     build_approval_section, build_ask_user_section, build_plan_review_section,
 };
-use self::timeline::build_message_timeline;
+use self::timeline::{LeftAt, build_message_timeline};
 
 pub(crate) fn is_active_conversation_generating(store: Store<WorkbenchStore>) -> bool {
     let active_conversation = store.shell().active_conversation_id().get();
@@ -178,6 +179,7 @@ pub(crate) fn dispatch_markdown_event(
 }
 
 pub fn build_center_stage(store: Store<WorkbenchStore>) -> impl IntoView {
+    provide(LeftAt::default());
     dynamic(
         move || {
             let tab = store.shell().active_tab().get();

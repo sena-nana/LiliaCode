@@ -8,9 +8,9 @@ use nana_ui::runtime::view::{
 };
 use nana_ui::runtime::{
     Activate, AlignSpec, Button, Checkbox, Chip, ControlSize, FormField, IconGlyph,
-    InteractionRequestCard, JustifySpec, LengthSpec, NativeMarkdown, NodeStyle, RichTextEvent,
-    ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone, Text, TextChanged, TextInput,
-    TextSubmitted, ToggleChanged, WhiteSpaceSpec,
+    InteractionRequestCard, JustifySpec, LengthSpec, NodeStyle, RichTextEvent, ScrollAxes,
+    ScrollView, SemanticColorRole, Stack, StatusTone, Text, TextChanged, TextInput, TextSubmitted,
+    ToggleChanged, WhiteSpaceSpec,
 };
 use nana_ui::theme::{
     HAIRLINE, RadiusTier, SemanticColorMix, SpacingStep, TextWeight, TypeRole, space,
@@ -22,11 +22,13 @@ use crate::panels::{horizontal_scroll_strip, truncating_text};
 use crate::store::{
     ApprovalRow, ApprovalRowStoreFields, AskUserCardRowStoreFields, AskUserOptionRowStoreFields,
     AskUserQuestionRowStoreFields, ConversationStoreStoreFields, InteractionsStoreStoreFields,
-    PlanReviewCardRowStoreFields, TaskCard, WorkbenchStore, WorkbenchStoreStoreFields,
+    PlanReviewCardRowStoreFields, ShellStoreStoreFields, TaskCard, WorkbenchStore,
+    WorkbenchStoreStoreFields,
 };
 use crate::target_ids::{self, bind_target};
 
 use super::dispatch_markdown_event;
+use super::timeline_primitives::message_markdown;
 
 /// How strongly old and new text are tinted, as in a diff.
 const WASH: f32 = 0.14;
@@ -618,6 +620,8 @@ pub(super) fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl In
                             }
                             let initial_md = plan.plan_markdown().get_untracked();
                             let mut last_md = initial_md.clone();
+                            let text_size = store.shell().message_text_size();
+                            let mut last_size = text_size.get_untracked();
                             widget(
                                 Stack::fill_column(0.0)
                                     .grow(0.0)
@@ -632,29 +636,23 @@ pub(super) fn build_plan_review_section(store: Store<WorkbenchStore>) -> impl In
                             .children(
                                 widget(ScrollView::fill(ScrollAxes::Vertical).label("计划内容"))
                                     .children(
-                                        widget(
-                                            NativeMarkdown::parse(&initial_md)
-                                                .code_actions(true)
-                                                .copy_label("复制")
-                                                .preview_label("预览")
-                                                .style(md_style),
-                                        )
-                                        .bind(move |md| {
-                                            let next = plan.plan_markdown().get();
-                                            if next != last_md {
-                                                *md = NativeMarkdown::parse(&next)
-                                                    .code_actions(true)
-                                                    .copy_label("复制")
-                                                    .preview_label("预览")
-                                                    .style(md.style.clone());
-                                                last_md = next;
-                                            }
-                                        })
-                                        .on_cx(
-                                            |_, ev: &RichTextEvent, cx| {
+                                        widget(message_markdown(&initial_md, last_size, md_style))
+                                            .bind(move |md| {
+                                                let next = plan.plan_markdown().get();
+                                                let size = text_size.get();
+                                                if next != last_md || size != last_size {
+                                                    *md = message_markdown(
+                                                        &next,
+                                                        size,
+                                                        md.style.clone(),
+                                                    );
+                                                    last_md = next;
+                                                    last_size = size;
+                                                }
+                                            })
+                                            .on_cx(|_, ev: &RichTextEvent, cx| {
                                                 dispatch_markdown_event(ev, cx)
-                                            },
-                                        ),
+                                            }),
                                     ),
                             )
                         },

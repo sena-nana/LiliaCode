@@ -162,6 +162,7 @@ impl AppPersistence {
             conversation_sort_mode: initial.shell.conversation_sort_mode.clone(),
             close_to_tray: initial.shell.close_to_tray,
             browser_allow_localhost,
+            message_text_size: initial.shell.message_text_size,
         };
         self.layout_prefs_dirty = false;
     }

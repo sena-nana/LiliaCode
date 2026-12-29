@@ -10,7 +10,7 @@ use lilia_product::{same_label, sort_labels};
 use nana_ui::runtime::view::{Store, StoreList, StorePath};
 use nana_ui::runtime::{DockAxis, DockNode};
 use nana_ui::settings::AppearanceSettings;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
     ConversationStoreStoreFields, SettingsStoreStoreFields, TimelineStoreStoreFields,
@@ -312,6 +312,39 @@ pub struct GlobalPendingInteractionRow {
     pub count: usize,
 }
 
+/// How large the text of the messages in a conversation is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageTextSize {
+    Small,
+    #[default]
+    Standard,
+    Large,
+    ExtraLarge,
+}
+
+impl MessageTextSize {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Standard, Self::Large, Self::ExtraLarge];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Small => "小",
+            Self::Standard => "标准",
+            Self::Large => "大",
+            Self::ExtraLarge => "特大",
+        }
+    }
+
+    pub fn px(self) -> f32 {
+        match self {
+            Self::Small => 12.0,
+            Self::Standard => 13.0,
+            Self::Large => 15.0,
+            Self::ExtraLarge => 17.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceLayoutPrefs {
     #[serde(default = "default_true")]
@@ -345,6 +378,14 @@ pub struct WorkspaceLayoutPrefs {
     pub close_to_tray: bool,
     #[serde(default)]
     pub browser_allow_localhost: bool,
+    #[serde(default, deserialize_with = "known_text_size")]
+    pub message_text_size: MessageTextSize,
+}
+
+/// A size only a newer version knows does not cost the user the rest of the file.
+fn known_text_size<'de, D: Deserializer<'de>>(stored: D) -> Result<MessageTextSize, D::Error> {
+    let stored = serde_json::Value::deserialize(stored)?;
+    Ok(serde_json::from_value(stored).unwrap_or_default())
 }
 
 fn default_true() -> bool {
@@ -372,6 +413,7 @@ impl Default for WorkspaceLayoutPrefs {
             close_to_tray: false,
             browser_allow_localhost: false,
             plugin_panel: None,
+            message_text_size: MessageTextSize::default(),
         }
     }
 }
@@ -518,6 +560,7 @@ pub struct ShellStore {
     pub active_tab: WorkbenchTab,
     pub theme_name: String,
     pub appearance_settings: AppearanceSettings,
+    pub message_text_size: MessageTextSize,
     pub sidebar_visible: bool,
     pub sidebar_search: String,
     pub pinned_conversation_ids: Vec<String>,
@@ -600,6 +643,7 @@ impl ShellStore {
             project_commands: None,
             theme_name: String::from("dark"),
             appearance_settings: AppearanceSettings::default(),
+            message_text_size: MessageTextSize::default(),
             sidebar_visible: true,
             sidebar_search: String::new(),
             pinned_conversation_ids: Vec::new(),
