@@ -45,9 +45,9 @@ pub use index::{
 pub use integration::{
     GhCli, MergeKind, MergeOutcome, MergePreflight, MergeRejection, MergeRequest, PullRequest,
     PullRequestDraft, PullRequestOutcome, PullRequestSupport, SessionWorktree, SessionWorktreeBase,
-    WorktreeUnavailable, WorktreeUnfinished, create_session_worktree, merge_execute,
-    merge_preflight, session_worktree_base, suggest_branch_name, unpublished_base_commits,
-    worktree_unfinished,
+    WorktreeUnavailable, WorktreeUnfinished, create_session_worktree, git_checked_out_submodules,
+    merge_execute, merge_preflight, session_worktree_base, suggest_branch_name,
+    unpublished_base_commits, worktree_unfinished,
 };
 pub use lsp::{
     DEFAULT_LSP_TIMEOUT_MS, DiagnosticsCallback, LSP_CONFIG_FILE_NAME, LspClient,

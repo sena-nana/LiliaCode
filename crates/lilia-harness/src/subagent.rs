@@ -6,9 +6,10 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use lilia_contracts::{SubagentContinueRefusal, SubagentEndCause};
+use lilia_platform::git_read::{PLAIN_PATCH, READABLE_OUTPUT, read_only_git};
 use lilia_plugin_coding::{
-    GitWorktreeCreated, git_diff_bounded, git_status, git_worktree_add, git_worktree_add_at,
-    git_worktree_list, git_worktree_remove,
+    GitWorktreeCreated, git_checked_out_submodules, git_diff_bounded, git_status, git_worktree_add,
+    git_worktree_add_at, git_worktree_list, git_worktree_remove,
 };
 use lilia_plugin_extensions::HookDecisionKind;
 use lilia_plugin_project::{
@@ -2831,25 +2832,17 @@ impl SubagentManager {
                     &derived_base
                 }
             };
-            let changed_tracked = git_changed_files_against(&preserved.worktree_path, base_ref);
+            let changed_tracked = split_paths(&git_diff_to_apply(
+                &preserved.worktree_path,
+                &["--name-only", "-z", "--no-renames", base_ref],
+            )?);
             let mut applied = BTreeSet::new();
 
             let diff_bytes = if !changed_tracked.is_empty()
                 || !status.staged.is_empty()
                 || !status.unstaged.is_empty()
             {
-                let diff_out = std::process::Command::new("git")
-                    .args(["diff", "--binary", base_ref])
-                    .current_dir(&preserved.worktree_path)
-                    .output()
-                    .map_err(HarnessError::Io)?;
-                if !diff_out.status.success() {
-                    return Err(HarnessError::Agent(format!(
-                        "git diff in worktree failed: {}",
-                        String::from_utf8_lossy(&diff_out.stderr).trim()
-                    )));
-                }
-                diff_out.stdout
+                git_diff_to_apply(&preserved.worktree_path, &["--binary", base_ref])?
             } else {
                 Vec::new()
             };
@@ -5512,10 +5505,8 @@ fn derive_worktree_merge_base(
     parent_root: &Path,
     worktree_path: &Path,
 ) -> Result<String, HarnessError> {
-    let parent_head_out = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(parent_root)
-        .output()
+    let parent_head_out = read_only_git(parent_root, ["rev-parse", "HEAD"])
+        .and_then(|mut git| git.output())
         .map_err(HarnessError::Io)?;
     if !parent_head_out.status.success() {
         return Err(HarnessError::Agent(
@@ -5530,10 +5521,8 @@ fn derive_worktree_merge_base(
             "cannot merge legacy subagent worktree without `base_commit`: empty parent HEAD".into(),
         ));
     }
-    let mb_out = std::process::Command::new("git")
-        .args(["merge-base", "HEAD", &parent_head])
-        .current_dir(worktree_path)
-        .output()
+    let mb_out = read_only_git(worktree_path, ["merge-base", "HEAD", &parent_head])
+        .and_then(|mut git| git.output())
         .map_err(HarnessError::Io)?;
     if !mb_out.status.success() {
         return Err(HarnessError::Agent(format!(
@@ -5586,17 +5575,38 @@ fn collect_untracked_files_recursive(
 }
 
 fn git_changed_files_against(worktree_path: &Path, revspec: &str) -> Vec<String> {
-    let Ok(out) = std::process::Command::new("git")
-        .args(["diff", "--name-only", "-z", "--no-renames", revspec])
-        .current_dir(worktree_path)
-        .output()
-    else {
+    let args = ["diff", "--name-only", "-z", "--no-renames", revspec];
+    let Ok(out) = read_only_git(worktree_path, args).and_then(|mut git| git.output()) else {
         return Vec::new();
     };
     if !out.status.success() {
         return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
+    split_paths(&out.stdout)
+}
+
+/// Compares a worktree for changes that go into the parent with `git apply`, which passes them
+/// through the filters of the repository. So does this.
+fn git_diff_to_apply(worktree_path: &Path, args: &[&str]) -> Result<Vec<u8>, HarnessError> {
+    let diff_out = std::process::Command::new("git")
+        .args(READABLE_OUTPUT)
+        .args(["-c", "core.fsmonitor=", "diff"])
+        .args(PLAIN_PATCH)
+        .args(args)
+        .current_dir(worktree_path)
+        .output()
+        .map_err(HarnessError::Io)?;
+    if !diff_out.status.success() {
+        return Err(HarnessError::Agent(format!(
+            "git diff in worktree failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        )));
+    }
+    Ok(diff_out.stdout)
+}
+
+fn split_paths(listed: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(listed)
         .split_terminator('\0')
         .map(ToOwned::to_owned)
         .collect()
@@ -5607,10 +5617,7 @@ fn git_diff_against_bounded(
     base_ref: &str,
     max_bytes: usize,
 ) -> (String, bool) {
-    let Ok(out) = std::process::Command::new("git")
-        .args(["diff", base_ref])
-        .current_dir(worktree_path)
-        .output()
+    let Ok(out) = read_only_git(worktree_path, ["diff", base_ref]).and_then(|mut git| git.output())
     else {
         return (String::new(), false);
     };
@@ -5810,7 +5817,11 @@ fn inspect_worktree_changes(
     let committed_files = base_commit
         .map(|base| git_changed_files_against(worktree_path, &format!("{base}..HEAD")))
         .unwrap_or_default();
+    let Ok(submodules) = git_checked_out_submodules(&sandbox) else {
+        return Some(lines.remove(0));
+    };
     let has_changes = !committed_files.is_empty()
+        || !submodules.is_empty()
         || !status.staged.is_empty()
         || !status.unstaged.is_empty()
         || !status.untracked.is_empty();
@@ -5829,6 +5840,12 @@ fn inspect_worktree_changes(
     }
     if !status.untracked.is_empty() {
         lines.push(format!("Untracked files: {}", status.untracked.join(", ")));
+    }
+    if !submodules.is_empty() {
+        lines.push(format!(
+            "Checked out submodules, whose uncommitted files are not listed: {}",
+            submodules.join(", ")
+        ));
     }
     if let Some(base) = base_commit {
         let (raw_diff, truncated) =
@@ -6080,6 +6097,89 @@ mod tests {
             vec!["workspace.read_file", "terminal.exec"]
         );
         assert_eq!(builder.system_prompt, "Build and test changes.");
+    }
+
+    #[test]
+    fn comparing_a_worktree_runs_no_diff_program_of_the_repository() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).expect("create repo");
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgSign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("run git");
+            assert!(done.status.success(), "git {args:?}: {done:?}");
+            done.stdout
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("notes.txt"), "plain\n").expect("write base");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let mark = temp.path().join("ran").display().to_string();
+        let mark = mark.replace('\\', "/");
+        let command = |rest: &str| format!("echo ran >>'{mark}'; {rest}");
+        git(&["config", "diff.external", &command("true")]);
+        git(&["config", "diff.d.textconv", &command("cat")]);
+        git(&["config", "filter.f.clean", &command("tr a-z A-Z")]);
+        std::fs::write(
+            repo.join(".git/info/attributes"),
+            "notes.txt diff=d filter=f\n",
+        )
+        .expect("write attributes");
+        std::fs::write(repo.join("notes.txt"), "changed\n").expect("change file");
+
+        assert_eq!(git_changed_files_against(&repo, "HEAD"), ["notes.txt"]);
+        let (shown, _) = git_diff_against_bounded(&repo, "HEAD", 4096);
+        assert!(shown.contains("\n-plain\n+changed\n"), "{shown}");
+        assert!(!temp.path().join("ran").exists());
+
+        // What goes into the parent holds what the filter makes of the file, as a commit would.
+        let applied = git_diff_to_apply(&repo, &["--binary", "HEAD"]).expect("diff to apply");
+        let applied = String::from_utf8_lossy(&applied).into_owned();
+        assert!(applied.contains("\n-plain\n+CHANGED\n"), "{applied}");
+    }
+
+    #[test]
+    fn a_worktree_with_edits_in_a_submodule_counts_as_changed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let git = |root: &Path, args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args([
+                    "-c",
+                    "commit.gpgSign=false",
+                    "-c",
+                    "protocol.file.allow=always",
+                ])
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("run git");
+            assert!(done.status.success(), "git {args:?}: {done:?}");
+        };
+        let [inner, repo] = ["inner", "repo"].map(|name| temp.path().join(name));
+        for root in [&inner, &repo] {
+            std::fs::create_dir(root).expect("create repo");
+            git(root, &["init", "-q"]);
+            std::fs::write(root.join("notes.txt"), "plain\n").expect("write base");
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "base"]);
+        }
+        let source = inner.display().to_string();
+        git(&repo, &["submodule", "--quiet", "add", &source, "module"]);
+        git(&repo, &["commit", "-qm", "module"]);
+        let worktree = temp.path().join("worktree");
+        let place = worktree.display().to_string();
+        git(&repo, &["worktree", "add", "-q", &place]);
+        assert_eq!(inspect_worktree_changes(&worktree, Some("HEAD")), None);
+
+        git(&worktree, &["submodule", "--quiet", "update", "--init"]);
+        std::fs::write(worktree.join("module/notes.txt"), "changed\n").expect("change file");
+        assert!(inspect_worktree_changes(&worktree, Some("HEAD")).is_some());
     }
 
     #[test]

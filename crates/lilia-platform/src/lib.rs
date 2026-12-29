@@ -7,6 +7,7 @@
 pub mod alert;
 pub mod autostart;
 pub mod credential;
+pub mod git_read;
 pub mod launcher;
 pub mod notification;
 pub mod power;

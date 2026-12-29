@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lilia_platform::credential::{
     DEFAULT_CREDENTIAL_SERVICE, delete_secret, has_secret, read_secret, store_secret,
 };
+use lilia_platform::git_read::read_only_git;
 use lilia_storage::{
     LiliaDataPaths, ProjectCommand, ProjectCommandDetail, ProjectCommandKind, Runs, visible,
 };
@@ -1862,7 +1864,7 @@ impl McpConfigStore {
             return Some(stores);
         };
         let git = |args: &[&str]| -> Option<String> {
-            let output = git_in(project).args(args).output().ok()?;
+            let output = read_only_git(project, args).ok()?.output().ok()?;
             let text = String::from_utf8(output.stdout).ok()?;
             // Not a repository: there are no worktrees.
             Some(if output.status.success() {
@@ -2109,20 +2111,10 @@ impl McpConfigStore {
     }
 }
 
-fn git_in(repository: &Path) -> std::process::Command {
-    let mut git = std::process::Command::new("git");
-    git.args(["-c", "core.fsmonitor=false"])
-        .current_dir(repository)
-        .stdin(std::process::Stdio::null());
-    lilia_platform::process_tree::ProcessTreeGuard::configure_command(&mut git, true);
-    git
-}
-
 fn is_untracked(repository: &Path, file: &Path) -> bool {
-    git_in(repository)
-        .args(["ls-files", "--error-unmatch", "--"])
-        .arg(file)
-        .output()
+    let args = ["ls-files", "--error-unmatch", "--"].map(OsStr::new);
+    read_only_git(repository, args.into_iter().chain([file.as_os_str()]))
+        .and_then(|mut git| git.output())
         .is_ok_and(|output| output.status.code() == Some(1))
 }
 

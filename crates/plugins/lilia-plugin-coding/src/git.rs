@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use lilia_platform::git_read::{PLAIN_PATCH, READABLE_OUTPUT, read_only_git};
 use lilia_platform::process_tree::ProcessTreeGuard;
 use lilia_plugin_workspace::{WorkspaceError, WorkspaceSandbox};
 use serde::{Deserialize, Serialize};
@@ -173,7 +174,7 @@ pub(crate) struct BoundedProcessOutput {
 
 /// Inspects git status inside `sandbox.root()` using direct `Command::new("git")`.
 pub fn git_status(sandbox: &WorkspaceSandbox) -> Result<GitStatusSnapshot, CodingError> {
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &["status", "--porcelain=v1", "-b", "-uall", "-z"],
         DEFAULT_MAX_GIT_OUTPUT_BYTES,
@@ -208,7 +209,7 @@ pub fn git_status(sandbox: &WorkspaceSandbox) -> Result<GitStatusSnapshot, Codin
 pub fn git_status_detailed(
     sandbox: &WorkspaceSandbox,
 ) -> Result<GitDetailedStatusSnapshot, CodingError> {
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &["status", "--porcelain=v2", "--branch", "-uall", "-z"],
         DEFAULT_MAX_GIT_OUTPUT_BYTES,
@@ -258,7 +259,7 @@ pub fn git_uncommitted_paths(sandbox: &WorkspaceSandbox) -> Result<UncommittedPa
         return Ok(UncommittedPaths::default());
     }
     let list = |args: &[&str]| -> Result<BTreeSet<String>, CodingError> {
-        let output = run_git_bounded(sandbox, args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+        let output = read_git(sandbox, args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
         if output.stdout_truncated {
             return Err(CodingError::OutputTooLarge {
                 limit: DEFAULT_MAX_GIT_OUTPUT_BYTES,
@@ -272,7 +273,7 @@ pub fn git_uncommitted_paths(sandbox: &WorkspaceSandbox) -> Result<UncommittedPa
             .map(|path| String::from_utf8_lossy(path).into_owned())
             .collect())
     };
-    let head = run_git_bounded(sandbox, &["rev-parse", "--verify", "--quiet", "HEAD"], 4096)?;
+    let head = read_git(sandbox, &["rev-parse", "--verify", "--quiet", "HEAD"], 4096)?;
     Ok(UncommittedPaths {
         tracked: if head.status.success() {
             list(&[
@@ -302,7 +303,7 @@ pub fn git_diff_since(
     if commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(CodingError::InvalidInput("not a commit id".into()));
     }
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &[
             "diff",
@@ -347,10 +348,10 @@ pub fn git_diff_bounded(
         });
     }
 
-    let head_check = run_git_bounded(sandbox, &["rev-parse", "--verify", "--quiet", "HEAD"], 4096)?;
+    let head_check = read_git(sandbox, &["rev-parse", "--verify", "--quiet", "HEAD"], 4096)?;
 
     let (mut raw_bytes, truncated) = if head_check.status.success() {
-        let diff_out = run_git_bounded(
+        let diff_out = read_git(
             sandbox,
             &["diff", "--no-color", "--no-ext-diff", "HEAD"],
             max_bytes,
@@ -365,7 +366,7 @@ pub fn git_diff_bounded(
         (diff_out.stdout, diff_out.stdout_truncated)
     } else {
         // Unborn branch (no commits yet): combine staged (`--cached`) and unstaged diffs.
-        let cached = run_git_bounded(
+        let cached = read_git(
             sandbox,
             &["diff", "--no-color", "--no-ext-diff", "--cached"],
             max_bytes,
@@ -383,7 +384,7 @@ pub fn git_diff_bounded(
             let remaining = max_bytes.saturating_sub(combined.len());
             if remaining > 0 {
                 let unstaged =
-                    run_git_bounded(sandbox, &["diff", "--no-color", "--no-ext-diff"], remaining)?;
+                    read_git(sandbox, &["diff", "--no-color", "--no-ext-diff"], remaining)?;
                 if !unstaged.status.success() && !unstaged.stdout_truncated {
                     return Err(CodingError::GitFailed {
                         command: "git diff --no-color --no-ext-diff".to_owned(),
@@ -421,7 +422,7 @@ pub fn git_worktree_list(sandbox: &WorkspaceSandbox) -> Result<Vec<WorktreeInfo>
         return Ok(Vec::new());
     }
 
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &["worktree", "list", "--porcelain"],
         DEFAULT_MAX_GIT_OUTPUT_BYTES,
@@ -521,7 +522,7 @@ fn git_worktree_add_internal(
     let mut args: Vec<OsString> = vec![OsString::from("worktree"), OsString::from("add")];
     let cmd_label = if let Some(ref branch) = validated_branch {
         let local_ref = format!("refs/heads/{branch}");
-        let branch_exists = run_git_bounded(
+        let branch_exists = read_git(
             sandbox,
             &["show-ref", "--verify", "--quiet", local_ref.as_str()],
             1024,
@@ -550,7 +551,7 @@ fn git_worktree_add_internal(
     check_git_success(&output, &cmd_label)?;
 
     let wt_sandbox = WorkspaceSandbox::new(&clean_path)?;
-    let head = run_git_bounded(&wt_sandbox, &["rev-parse", "HEAD"], 1024)?;
+    let head = read_git(&wt_sandbox, &["rev-parse", "HEAD"], 1024)?;
     check_git_success(&head, "git rev-parse HEAD")?;
     let head_commit = String::from_utf8_lossy(&head.stdout).trim().to_owned();
 
@@ -653,7 +654,7 @@ pub fn git_unstage_file(
 ) -> Result<GitStatusSnapshot, CodingError> {
     ensure_git_repo(sandbox)?;
     let rel = normalize_sandbox_git_path(sandbox, path)?;
-    let has_head = run_git_bounded(sandbox, &["rev-parse", "--verify", "--quiet", "HEAD"], 4096)?
+    let has_head = read_git(sandbox, &["rev-parse", "--verify", "--quiet", "HEAD"], 4096)?
         .status
         .success();
     let (args, cmd_label) = if has_head {
@@ -680,7 +681,7 @@ pub fn git_discard_file(
 ) -> Result<GitStatusSnapshot, CodingError> {
     ensure_git_repo(sandbox)?;
     let rel = normalize_sandbox_git_path(sandbox, path)?;
-    let tracked = run_git_bounded(sandbox, &["ls-files", "--error-unmatch", "--", &rel], 4096)?
+    let tracked = read_git(sandbox, &["ls-files", "--error-unmatch", "--", &rel], 4096)?
         .status
         .success();
 
@@ -800,7 +801,7 @@ pub fn git_commit_with_options(
             "git commit"
         },
     )?;
-    let head = run_git_bounded(sandbox, &["rev-parse", "HEAD"], 1024)?;
+    let head = read_git(sandbox, &["rev-parse", "HEAD"], 1024)?;
     check_git_success(&head, "git rev-parse HEAD")?;
     let commit_hash = String::from_utf8_lossy(&head.stdout).trim().to_owned();
     let summary = String::from_utf8_lossy(&output.stdout)
@@ -848,7 +849,7 @@ pub fn git_commit_paths(
         run_git_with_stdin_timeout(sandbox, &args, &input, COMMIT_TIMEOUT)
     };
 
-    let listed = run_git_bounded(sandbox, &["ls-files", "-z"], 64 * 1024 * 1024)?;
+    let listed = read_git(sandbox, &["ls-files", "-z"], 64 * 1024 * 1024)?;
     check_git_success(&listed, "git ls-files")?;
     let tracked: BTreeSet<&[u8]> = listed.stdout.split(|byte| *byte == 0).collect();
     let on_disk = |path: &String| sandbox.root().join(path).symlink_metadata().is_ok();
@@ -859,7 +860,7 @@ pub fn git_commit_paths(
         .partition(on_disk);
     // A deletion that is already staged is only known to the last commit.
     if !removed.is_empty() {
-        let head = run_git_bounded(
+        let head = read_git(
             sandbox,
             &["ls-tree", "-r", "-z", "--name-only", "HEAD"],
             64 * 1024 * 1024,
@@ -887,7 +888,7 @@ pub fn git_commit_paths(
         let _ = run(&["--literal-pathspecs", "reset", "-q"], &new_files);
     }
     let committed = committed?;
-    let head = run_git_bounded(sandbox, &["rev-parse", "HEAD"], 1024)?;
+    let head = read_git(sandbox, &["rev-parse", "HEAD"], 1024)?;
     check_git_success(&head, "git rev-parse HEAD")?;
     Ok(GitCommitResult {
         commit_hash: String::from_utf8_lossy(&head.stdout).trim().to_owned(),
@@ -911,7 +912,7 @@ pub fn git_stage_all(sandbox: &WorkspaceSandbox) -> Result<GitStatusSnapshot, Co
 /// Unstages all staged changes inside `sandbox` (`git reset HEAD`, or `git rm -r --cached .` on unborn HEAD).
 pub fn git_unstage_all(sandbox: &WorkspaceSandbox) -> Result<GitStatusSnapshot, CodingError> {
     ensure_git_repo(sandbox)?;
-    let has_head = run_git_bounded(sandbox, &["rev-parse", "--verify", "--quiet", "HEAD"], 4096)?
+    let has_head = read_git(sandbox, &["rev-parse", "--verify", "--quiet", "HEAD"], 4096)?
         .status
         .success();
     if has_head {
@@ -936,7 +937,7 @@ pub fn git_list_branches(sandbox: &WorkspaceSandbox) -> Result<Vec<GitBranchInfo
     if !is_inside_work_tree(sandbox)? {
         return Ok(Vec::new());
     }
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &[
             "for-each-ref",
@@ -985,7 +986,7 @@ pub fn git_list_branch_details(
     if !is_inside_work_tree(sandbox)? {
         return Ok(Vec::new());
     }
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &[
             "for-each-ref",
@@ -1065,7 +1066,7 @@ fn default_remote(remotes: &[String]) -> Option<&str> {
 }
 
 fn git_remotes(sandbox: &WorkspaceSandbox) -> Result<Vec<String>, CodingError> {
-    let output = run_git_bounded(sandbox, &["remote"], DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    let output = read_git(sandbox, &["remote"], DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
     check_git_success(&output, "git remote")?;
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -1091,7 +1092,7 @@ pub fn git_list_remote_branches(
         Some(r) => format!("refs/remotes/{r}"),
         None => "refs/remotes".to_owned(),
     };
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &[
             "for-each-ref",
@@ -1387,7 +1388,7 @@ pub fn git_push(
 }
 
 fn current_branch(sandbox: &WorkspaceSandbox) -> Result<String, CodingError> {
-    let head = run_git_bounded(sandbox, &["symbolic-ref", "-q", "HEAD"], 4096)?;
+    let head = read_git(sandbox, &["symbolic-ref", "-q", "HEAD"], 4096)?;
     String::from_utf8_lossy(&head.stdout)
         .trim()
         .strip_prefix("refs/heads/")
@@ -1448,7 +1449,7 @@ fn keeps_its_upstream(
 
 /// The last value of `key`, which is the one that counts.
 fn git_setting(sandbox: &WorkspaceSandbox, key: &str) -> Result<Option<String>, CodingError> {
-    let output = run_git_bounded(sandbox, &["config", "--get", key], 4096)?;
+    let output = read_git(sandbox, &["config", "--get", key], 4096)?;
     if output.status.code() == Some(1) {
         return Ok(None);
     }
@@ -1518,7 +1519,7 @@ pub fn git_moved_on_since(sandbox: &WorkspaceSandbox, commit: &str) -> Option<bo
     }
     let range = format!("{commit}..HEAD");
     let args = ["rev-list", "--max-count=1", &range, "--"];
-    let output = run_git_bounded(sandbox, &args, 1024).ok()?;
+    let output = read_git(sandbox, &args, 1024).ok()?;
     let is_known = output.status.success();
     is_known.then(|| !output.stdout.trim_ascii().is_empty())
 }
@@ -1637,7 +1638,7 @@ pub fn git_stash_list(sandbox: &WorkspaceSandbox) -> Result<Vec<GitStashEntry>, 
     if !is_inside_work_tree(sandbox)? {
         return Ok(Vec::new());
     }
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &["stash", "list", "--format=%gd%x09%H%x09%s"],
         DEFAULT_MAX_GIT_OUTPUT_BYTES,
@@ -1708,7 +1709,7 @@ pub fn git_log(
     if let Some(ref b) = validated_branch {
         args.push(b.as_str());
     }
-    let output = run_git_bounded(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
+    let output = read_git(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let lower = stderr.to_ascii_lowercase();
@@ -1770,7 +1771,7 @@ pub fn git_show_commit(
     if !is_inside_work_tree(sandbox)? {
         return Ok((String::new(), false));
     }
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &["show", "--stat", "--patch", trimmed],
         max_bytes.max(1024),
@@ -1802,7 +1803,7 @@ pub fn git_ignored_paths<'a>(
     if input.is_empty() || !is_inside_work_tree(sandbox)? {
         return Ok(BTreeSet::new());
     }
-    let output = run_git_with_stdin(sandbox, &["check-ignore", "-z", "--stdin"], &input)?;
+    let output = read_git_with_stdin(sandbox, &["check-ignore", "-z", "--stdin"], &input)?;
     // Exit code 1 means that no path is ignored.
     if output.status.code() != Some(1) {
         check_git_success(&output, "check-ignore")?;
@@ -2027,7 +2028,7 @@ fn git_diff_with_args(
             truncated: false,
         });
     }
-    let mut out = run_git_bounded(sandbox, args, max_bytes)?;
+    let mut out = read_git(sandbox, args, max_bytes)?;
     if !out.status.success() && !out.stdout_truncated {
         return Err(CodingError::GitFailed {
             command: format!("git {}", args.join(" ")),
@@ -2054,18 +2055,14 @@ fn extract_file_hunk_patch(
     staged: bool,
     hunk: &ShownHunk,
 ) -> Result<String, CodingError> {
-    let args: Vec<&str> = if staged {
-        vec![
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--cached",
-            "--",
-            rel_path,
-        ]
-    } else {
-        vec!["diff", "--no-color", "--no-ext-diff", "--", rel_path]
-    };
+    // The patch goes into `git apply`, so it has what the repository's filters make of the file, as
+    // `git add` does. A hunk that was shown without them does not match then.
+    let mut args = vec!["diff", "--no-color"];
+    args.extend(PLAIN_PATCH);
+    if staged {
+        args.push("--cached");
+    }
+    args.extend(["--", rel_path]);
     let diff_out = run_git_bounded(sandbox, &args, DEFAULT_MAX_GIT_OUTPUT_BYTES)?;
     check_git_success(&diff_out, &format!("git {}", args.join(" ")))?;
     if diff_out.stdout_truncated {
@@ -2172,33 +2169,81 @@ fn normalize_sandbox_git_path(
     Ok(rel.to_owned())
 }
 
-fn git_command<I, S>(sandbox: &WorkspaceSandbox, args: I) -> Command
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    let mut command = Command::new("git");
+/// Whether a git call may run commands that the repository's settings name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// Only looks, so it must not.
+    Read,
+    /// The user or the agent wants a change, and git makes it the way the repository is set up.
+    Write,
+}
+
+fn git_command(
+    sandbox: &WorkspaceSandbox,
+    access: Access,
+    args: &[OsString],
+) -> Result<Command, CodingError> {
+    let mut command = match access {
+        Access::Read => {
+            read_only_git(sandbox.root(), args).map_err(|error| match error.kind() {
+                ErrorKind::Other | ErrorKind::TimedOut => CodingError::GitFailed {
+                    command: "git config --list".to_owned(),
+                    code: None,
+                    stderr: error.to_string(),
+                },
+                _ => CodingError::GitSpawn(error),
+            })?
+        }
+        Access::Write => {
+            let mut command = Command::new("git");
+            command
+                .current_dir(sandbox.root())
+                .args(READABLE_OUTPUT)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_OPTIONAL_LOCKS", "0");
+            ProcessTreeGuard::configure_command(&mut command, true);
+            command
+        }
+    };
     command
-        .current_dir(sandbox.root())
-        // Paths are read back from the output, whatever the user configured for display.
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.noprefix=false",
-        ])
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        // Reads must not take `index.lock` from a write running next to them.
-        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    ProcessTreeGuard::configure_command(&mut command, true);
-    command
+    Ok(command)
+}
+
+/// Runs a git command that only reads.
+pub(crate) fn read_git(
+    sandbox: &WorkspaceSandbox,
+    args: &[&str],
+    max_stdout_bytes: usize,
+) -> Result<BoundedProcessOutput, CodingError> {
+    git_with_access(sandbox, Access::Read, args, max_stdout_bytes)
+}
+
+pub(crate) fn git_with_access<I, S>(
+    sandbox: &WorkspaceSandbox,
+    access: Access,
+    args: I,
+    max_stdout_bytes: usize,
+) -> Result<BoundedProcessOutput, CodingError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let timeout = Duration::from_millis(DEFAULT_GIT_TIMEOUT_MS);
+    run_git_concealed(sandbox, access, args, &[], max_stdout_bytes, timeout)
+}
+
+pub(crate) fn read_git_with_stdin(
+    sandbox: &WorkspaceSandbox,
+    args: &[&str],
+    stdin_bytes: &[u8],
+) -> Result<BoundedProcessOutput, CodingError> {
+    let timeout = Duration::from_millis(DEFAULT_GIT_TIMEOUT_MS);
+    git_with_stdin(sandbox, Access::Read, args, stdin_bytes, timeout)
 }
 
 pub(crate) fn run_git_with_stdin(
@@ -2220,8 +2265,19 @@ pub(crate) fn run_git_with_stdin_timeout(
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Result<BoundedProcessOutput, CodingError> {
+    git_with_stdin(sandbox, Access::Write, args, stdin_bytes, timeout)
+}
+
+fn git_with_stdin(
+    sandbox: &WorkspaceSandbox,
+    access: Access,
+    args: &[&str],
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Result<BoundedProcessOutput, CodingError> {
     const MAX_STDERR_BYTES: usize = 64 * 1024;
-    let mut command = git_command(sandbox, args);
+    let collected_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let mut command = git_command(sandbox, access, &collected_args)?;
     command.stdin(Stdio::piped());
 
     let mut child = command.spawn().map_err(CodingError::GitSpawn)?;
@@ -2278,7 +2334,7 @@ pub(crate) fn run_git_with_stdin_timeout(
 }
 
 pub(crate) fn is_inside_work_tree(sandbox: &WorkspaceSandbox) -> Result<bool, CodingError> {
-    let output = run_git_bounded(sandbox, &["rev-parse", "--is-inside-work-tree"], 1024)?;
+    let output = read_git(sandbox, &["rev-parse", "--is-inside-work-tree"], 1024)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         if is_not_git_repo_error(&stderr) {
@@ -2312,8 +2368,9 @@ pub(crate) fn run_git_bounded_with_env(
     envs: &[(&str, &str)],
     max_stdout_bytes: usize,
 ) -> Result<BoundedProcessOutput, CodingError> {
-    run_git_bounded_with_timeout_and_env(
+    run_git_concealed(
         sandbox,
+        Access::Write,
         args,
         envs,
         max_stdout_bytes,
@@ -2331,11 +2388,12 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_bounded_with_timeout_and_env(sandbox, args, &[], max_stdout_bytes, timeout)
+    run_git_concealed(sandbox, Access::Write, args, &[], max_stdout_bytes, timeout)
 }
 
-fn run_git_bounded_with_timeout_and_env<I, S>(
+fn run_git_concealed<I, S>(
     sandbox: &WorkspaceSandbox,
+    access: Access,
     args: I,
     envs: &[(&str, &str)],
     max_stdout_bytes: usize,
@@ -2345,7 +2403,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut output = run_git_unfiltered(sandbox, args, envs, max_stdout_bytes, timeout)?;
+    let mut output = run_git_unfiltered(sandbox, access, args, envs, max_stdout_bytes, timeout)?;
     output.stderr = without_credentials(sandbox, &output.stderr).into_bytes();
     Ok(output)
 }
@@ -2353,6 +2411,7 @@ where
 /// Leaves the credentials of remotes in what git printed.
 fn run_git_unfiltered<I, S>(
     sandbox: &WorkspaceSandbox,
+    access: Access,
     args: I,
     envs: &[(&str, &str)],
     max_stdout_bytes: usize,
@@ -2368,7 +2427,7 @@ where
         .map(|s| s.as_ref().to_os_string())
         .collect();
 
-    let mut command = git_command(sandbox, &collected_args);
+    let mut command = git_command(sandbox, access, &collected_args)?;
     for (k, v) in envs {
         command.env(k, v);
     }
@@ -2454,6 +2513,7 @@ pub(crate) fn without_credentials(sandbox: &WorkspaceSandbox, said: &[u8]) -> St
     }
     let configured = run_git_unfiltered(
         sandbox,
+        Access::Read,
         ["config", "--list", "-z"],
         &[],
         DEFAULT_MAX_GIT_OUTPUT_BYTES,

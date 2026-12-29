@@ -20,10 +20,11 @@ use thiserror::Error;
 
 use crate::CodingError;
 use crate::git::{
-    BoundedProcessOutput, DEFAULT_GIT_TIMEOUT_MS, DEFAULT_MAX_GIT_OUTPUT_BYTES, check_git_success,
-    ensure_git_repo, git_worktree_add_under, is_inside_work_tree, read_bounded, run_git_bounded,
-    run_git_bounded_with_env, run_git_bounded_with_timeout, run_git_hook, run_git_with_stdin,
-    run_git_with_stdin_timeout, validate_branch_name, validate_remote_name, without_credentials,
+    Access, BoundedProcessOutput, DEFAULT_MAX_GIT_OUTPUT_BYTES, check_git_success, ensure_git_repo,
+    git_with_access, git_worktree_add_under, is_inside_work_tree, read_bounded, read_git,
+    read_git_with_stdin, run_git_bounded, run_git_bounded_with_env, run_git_bounded_with_timeout,
+    run_git_hook, run_git_with_stdin, run_git_with_stdin_timeout, validate_branch_name,
+    validate_remote_name, without_credentials,
 };
 
 const MAX_PATH_LIST_BYTES: usize = 32 * 1024 * 1024;
@@ -261,7 +262,7 @@ pub fn suggest_branch_name(sandbox: &WorkspaceSandbox, title: &str) -> Result<St
     if !is_inside_work_tree(sandbox)? {
         return Err(WorktreeUnavailable::NotRepository.into());
     }
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &["for-each-ref", "--format=%(refname)", "refs/heads/"],
         MAX_PATH_LIST_BYTES,
@@ -362,7 +363,7 @@ pub fn create_session_worktree(
             }
             .into());
         };
-        let shared = run_git_bounded(
+        let shared = read_git(
             sandbox,
             &["merge-base", &base.commit, &commit],
             DEFAULT_MAX_GIT_OUTPUT_BYTES,
@@ -450,7 +451,7 @@ fn free_worktree_path(
     worktrees_dir: &Path,
     branch: &str,
 ) -> Result<PathBuf, CodingError> {
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &["worktree", "list", "--porcelain"],
         MAX_PATH_LIST_BYTES,
@@ -505,7 +506,7 @@ pub fn worktree_unfinished(
     }
     let branch = checked_branch_name(worktree, branch)?;
     let base_branch = checked_branch_name(worktree, base_branch)?;
-    let uncommitted_files = changed_paths(worktree, "--untracked-files=normal")?
+    let uncommitted_files = changed_paths(worktree, Access::Read, "--untracked-files=normal")?
         .iter()
         .map(display_path)
         .collect();
@@ -580,7 +581,7 @@ pub fn merge_preflight(
     base_branch: &str,
     source_branch: &str,
 ) -> Result<MergePreflight, CodingError> {
-    Ok(inspect_merge(target, base_branch, source_branch)?.report)
+    Ok(inspect_merge(target, Access::Read, base_branch, source_branch)?.report)
 }
 
 struct MergeInspection {
@@ -594,8 +595,11 @@ struct MergeInspection {
     changes: TreeChanges,
 }
 
+/// Finds out what a merge does. The one that is then carried out uses the merge drivers and filters of
+/// the repository.
 fn inspect_merge(
     target: &WorkspaceSandbox,
+    access: Access,
     base_branch: &str,
     source_branch: &str,
 ) -> Result<MergeInspection, CodingError> {
@@ -616,7 +620,7 @@ fn inspect_merge(
     if operation_in_progress(&root)? {
         return Err(MergeRejection::OperationInProgress.into());
     }
-    if let Some(rejection) = MergeScratch::left_behind(&root)? {
+    if let Some(rejection) = MergeScratch::left_behind(&root, access)? {
         return Err(rejection.into());
     }
     let base_ref = format!("refs/heads/{base_branch}");
@@ -670,6 +674,7 @@ fn inspect_merge(
         let merged_tree;
         (merged_tree, report.conflicts) = merge_trees(
             &inspection.root,
+            access,
             &report.target_commit,
             &report.source_commit,
         )?;
@@ -680,7 +685,7 @@ fn inspect_merge(
         };
         inspection.changes =
             TreeChanges::between(&inspection.root, &report.target_commit, &inspection.merged)?;
-        report.blocking_files = blocking_files(&inspection.root, &inspection.changes)?;
+        report.blocking_files = blocking_files(&inspection.root, access, &inspection.changes)?;
         if report.can_merge() {
             // Only worth a remark, so a failure to find out does not stop the merge.
             report.changed_hooks = changed_hooks(
@@ -710,7 +715,12 @@ pub fn merge_execute(
     target: &WorkspaceSandbox,
     request: &MergeRequest,
 ) -> Result<MergeOutcome, CodingError> {
-    let inspection = inspect_merge(target, &request.base_branch, &request.source_branch)?;
+    let inspection = inspect_merge(
+        target,
+        Access::Write,
+        &request.base_branch,
+        &request.source_branch,
+    )?;
     let MergeInspection {
         root,
         base_ref,
@@ -886,7 +896,10 @@ impl<'a> MergeScratch<'a> {
 
     /// Why another merge has to wait for an earlier one, if it does. An earlier one whose files were
     /// committed or restored since is no reason.
-    fn left_behind(root: &WorkspaceSandbox) -> Result<Option<MergeRejection>, CodingError> {
+    fn left_behind(
+        root: &WorkspaceSandbox,
+        access: Access,
+    ) -> Result<Option<MergeRejection>, CodingError> {
         let dir = git_dir_path(root, "lilia-merge")?;
         let running = File::open(dir.join("lock"))
             .is_ok_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
@@ -906,7 +919,7 @@ impl<'a> MergeScratch<'a> {
         ) else {
             return Ok(None);
         };
-        let output = run_git_bounded(
+        let output = read_git(
             root,
             &[
                 "diff-index",
@@ -922,7 +935,7 @@ impl<'a> MergeScratch<'a> {
         let raw = complete_stdout(output, "git diff-index", MAX_PATH_LIST_BYTES)?;
         let differs: BTreeSet<&[u8]> = raw.split(|byte| *byte == 0).collect();
         // Git writes the index after the files, so it does not know of a checkout that was cut off.
-        let changed: BTreeSet<Vec<u8>> = changed_paths(root, "--untracked-files=no")?
+        let changed: BTreeSet<Vec<u8>> = changed_paths(root, access, "--untracked-files=no")?
             .into_iter()
             .collect();
         let in_place = |path: &Vec<u8>| {
@@ -934,7 +947,7 @@ impl<'a> MergeScratch<'a> {
                     && std::fs::symlink_metadata(disk_path(root, path)).is_err();
             }
             (merged.added.contains(path) || changed.contains(path))
-                && written_by_merge(root, new, path, Checkout::Interrupted)
+                && written_by_merge(root, access, new, path, Checkout::Interrupted)
         };
         let files: Vec<String> = merged
             .paths()
@@ -1129,7 +1142,7 @@ struct Followed<'a> {
 
 impl<'a> MergedTree<'a> {
     fn read(root: &'a WorkspaceSandbox, old: &str, merged: &'a str) -> Result<Self, CodingError> {
-        let output = run_git_bounded(
+        let output = read_git(
             root,
             &[
                 "diff-tree",
@@ -1242,7 +1255,7 @@ fn is_executable(meta: &std::fs::Metadata) -> bool {
 
 /// Where git keeps `name` for this checkout.
 fn git_dir_path(root: &WorkspaceSandbox, name: &str) -> Result<PathBuf, CodingError> {
-    let output = run_git_bounded(root, &["rev-parse", "--git-path", name], 64 * 1024)?;
+    let output = read_git(root, &["rev-parse", "--git-path", name], 64 * 1024)?;
     check_git_success(&output, "git rev-parse --git-path")?;
     Ok(root.root().join(stdout_line(&output)))
 }
@@ -1383,7 +1396,7 @@ struct TreeChanges {
 
 impl TreeChanges {
     fn between(root: &WorkspaceSandbox, old: &str, new: &str) -> Result<Self, CodingError> {
-        let output = run_git_bounded(
+        let output = read_git(
             root,
             &[
                 "diff-tree",
@@ -1449,9 +1462,10 @@ fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 fn blocking_files(
     root: &WorkspaceSandbox,
+    access: Access,
     changes: &TreeChanges,
 ) -> Result<Vec<String>, CodingError> {
-    let mut blocked: BTreeSet<Vec<u8>> = changed_paths(root, "--untracked-files=no")?
+    let mut blocked: BTreeSet<Vec<u8>> = changed_paths(root, access, "--untracked-files=no")?
         .into_iter()
         .filter(|path| changes.touches(path))
         .collect();
@@ -1623,7 +1637,7 @@ fn undo_partial_checkout(
         let disk = disk_path(root, path);
         match std::fs::symlink_metadata(&disk) {
             Ok(meta) if !meta.is_dir() => {
-                let undone = written_by_merge(root, new, path, checkout)
+                let undone = written_by_merge(root, Access::Write, new, path, checkout)
                     && std::fs::remove_file(&disk).is_ok();
                 if !undone {
                     kept.insert(path.clone());
@@ -1638,7 +1652,7 @@ fn undo_partial_checkout(
     }
 
     let dirty = |root| {
-        changed_paths(root, "--untracked-files=no").map(|paths| {
+        changed_paths(root, Access::Write, "--untracked-files=no").map(|paths| {
             paths
                 .into_iter()
                 .filter(|path| before.present.contains(path))
@@ -1649,7 +1663,7 @@ fn undo_partial_checkout(
     let mut batches: BTreeMap<bool, Vec<u8>> = BTreeMap::new();
     for path in dirty(root).unwrap_or_else(|_| before.present.clone()) {
         let missing = std::fs::symlink_metadata(disk_path(root, &path)).is_err();
-        if missing || written_by_merge(root, new, &path, checkout) {
+        if missing || written_by_merge(root, Access::Write, new, &path, checkout) {
             let batch = batches
                 .entry(!path.ends_with(b".gitattributes"))
                 .or_default();
@@ -1673,7 +1687,13 @@ fn undo_partial_checkout(
     }
 }
 
-fn written_by_merge(root: &WorkspaceSandbox, new: &str, path: &[u8], checkout: Checkout) -> bool {
+fn written_by_merge(
+    root: &WorkspaceSandbox,
+    access: Access,
+    new: &str,
+    path: &[u8],
+    checkout: Checkout,
+) -> bool {
     let disk = disk_path(root, path);
     let Ok(meta) = std::fs::symlink_metadata(&disk) else {
         return false;
@@ -1686,11 +1706,11 @@ fn written_by_merge(root: &WorkspaceSandbox, new: &str, path: &[u8], checkout: C
     };
     let mut object = OsString::from(format!("{new}:"));
     object.push(git_path(path));
-    let expected = run_git_bounded_with_timeout(
+    let expected = git_with_access(
         root,
+        access,
         [OsString::from("cat-file"), OsString::from(mode), object],
         MAX_FILE_COMPARE_BYTES,
-        Duration::from_millis(DEFAULT_GIT_TIMEOUT_MS),
     );
     match (current, expected) {
         (Ok(current), Ok(expected)) => {
@@ -1706,12 +1726,14 @@ fn written_by_merge(root: &WorkspaceSandbox, new: &str, path: &[u8], checkout: C
 
 fn merge_trees(
     root: &WorkspaceSandbox,
+    access: Access,
     target: &str,
     source: &str,
 ) -> Result<(String, Vec<String>), CodingError> {
-    let output = run_git_bounded(
+    let output = git_with_access(
         root,
-        &[
+        access,
+        [
             "merge-tree",
             "--write-tree",
             "--name-only",
@@ -1751,7 +1773,7 @@ fn merge_trees(
 }
 
 fn require_merge_tree(sandbox: &WorkspaceSandbox) -> Result<(), CodingError> {
-    let output = run_git_bounded(sandbox, &["version"], 1024)?;
+    let output = read_git(sandbox, &["version"], 1024)?;
     check_git_success(&output, "git version")?;
     let found = stdout_line(&output);
     if supports_merge_tree(&found) {
@@ -1771,19 +1793,19 @@ fn supports_merge_tree(version: &str) -> bool {
 
 fn operation_in_progress(root: &WorkspaceSandbox) -> Result<bool, CodingError> {
     for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
-        let output = run_git_bounded(root, &["rev-parse", "--git-path", name], 64 * 1024)?;
+        let output = read_git(root, &["rev-parse", "--git-path", name], 64 * 1024)?;
         check_git_success(&output, "git rev-parse --git-path")?;
         if root.root().join(stdout_line(&output)).exists() {
             return Ok(true);
         }
     }
-    let unmerged = run_git_bounded(root, &["ls-files", "--unmerged", "-z"], MAX_PATH_LIST_BYTES)?;
+    let unmerged = read_git(root, &["ls-files", "--unmerged", "-z"], MAX_PATH_LIST_BYTES)?;
     check_git_success(&unmerged, "git ls-files --unmerged")?;
     Ok(!unmerged.stdout.is_empty())
 }
 
 fn repository_root(sandbox: &WorkspaceSandbox) -> Result<WorkspaceSandbox, CodingError> {
-    let output = run_git_bounded(sandbox, &["rev-parse", "--show-toplevel"], 64 * 1024)?;
+    let output = read_git(sandbox, &["rev-parse", "--show-toplevel"], 64 * 1024)?;
     check_git_success(&output, "git rev-parse --show-toplevel")?;
     let raw = output
         .stdout
@@ -1794,7 +1816,7 @@ fn repository_root(sandbox: &WorkspaceSandbox) -> Result<WorkspaceSandbox, Codin
 
 /// `None` when `HEAD` is detached.
 fn current_branch(sandbox: &WorkspaceSandbox) -> Result<Option<String>, CodingError> {
-    let output = run_git_bounded(sandbox, &["symbolic-ref", "--quiet", "HEAD"], 64 * 1024)?;
+    let output = read_git(sandbox, &["symbolic-ref", "--quiet", "HEAD"], 64 * 1024)?;
     if output.status.code() == Some(1) {
         return Ok(None);
     }
@@ -1810,7 +1832,7 @@ pub(crate) fn resolve_commit(
     revision: &str,
 ) -> Result<Option<String>, CodingError> {
     let spec = format!("{revision}^{{commit}}");
-    let output = run_git_bounded(
+    let output = read_git(
         sandbox,
         &[
             "rev-parse",
@@ -1831,7 +1853,7 @@ pub(crate) fn resolve_commit(
 fn checked_branch_name(sandbox: &WorkspaceSandbox, branch: &str) -> Result<String, CodingError> {
     let name = validate_branch_name(branch)?;
     let full = format!("refs/heads/{name}");
-    let output = run_git_bounded(sandbox, &["check-ref-format", &full], 1024)?;
+    let output = read_git(sandbox, &["check-ref-format", &full], 1024)?;
     if !output.status.success() || name == "HEAD" {
         return Err(CodingError::InvalidInput(format!(
             "invalid git branch name `{branch}`"
@@ -1841,7 +1863,7 @@ fn checked_branch_name(sandbox: &WorkspaceSandbox, branch: &str) -> Result<Strin
 }
 
 fn count_commits(sandbox: &WorkspaceSandbox, args: &[&str]) -> Result<usize, CodingError> {
-    let output = run_git_bounded(sandbox, args, 1024)?;
+    let output = read_git(sandbox, args, 1024)?;
     check_git_success(&output, "git rev-list --count")?;
     let text = stdout_line(&output);
     text.parse().map_err(|_| CodingError::GitFailed {
@@ -1852,15 +1874,20 @@ fn count_commits(sandbox: &WorkspaceSandbox, args: &[&str]) -> Result<usize, Cod
 }
 
 fn config_enabled(sandbox: &WorkspaceSandbox, key: &str) -> Result<bool, CodingError> {
-    let output = run_git_bounded(sandbox, &["config", "--type=bool", "--get", key], 1024)?;
+    let output = read_git(sandbox, &["config", "--type=bool", "--get", key], 1024)?;
     Ok(output.status.success() && stdout_line(&output) == "true")
 }
 
 /// Repository-relative paths that differ from `HEAD`, a rename counting as both of its paths.
-fn changed_paths(root: &WorkspaceSandbox, untracked: &str) -> Result<Vec<Vec<u8>>, CodingError> {
-    let output = run_git_bounded(
+fn changed_paths(
+    root: &WorkspaceSandbox,
+    access: Access,
+    untracked: &str,
+) -> Result<Vec<Vec<u8>>, CodingError> {
+    let output = git_with_access(
         root,
-        &["status", "--porcelain=v1", "-z", "--no-renames", untracked],
+        access,
+        ["status", "--porcelain=v1", "-z", "--no-renames", untracked],
         MAX_PATH_LIST_BYTES,
     )?;
     let raw = complete_stdout(output, "git status --porcelain=v1 -z", MAX_PATH_LIST_BYTES)?;
@@ -1872,7 +1899,7 @@ fn changed_paths(root: &WorkspaceSandbox, untracked: &str) -> Result<Vec<Vec<u8>
 }
 
 fn ignored_files(root: &WorkspaceSandbox) -> Result<Vec<String>, CodingError> {
-    let output = run_git_bounded(
+    let output = read_git(
         root,
         &[
             "ls-files",
@@ -1893,10 +1920,28 @@ fn ignored_files(root: &WorkspaceSandbox) -> Result<Vec<String>, CodingError> {
         .collect())
 }
 
+fn has_repository(root: &WorkspaceSandbox, submodule: &[u8]) -> bool {
+    std::fs::symlink_metadata(disk_path(root, submodule).join(".git")).is_ok()
+}
+
+/// Submodules of the worktree `root` with a repository of their own. Uncommitted files in them show in
+/// no status or diff of the worktree.
+pub fn git_checked_out_submodules(root: &WorkspaceSandbox) -> Result<Vec<String>, CodingError> {
+    let output = read_git(root, &["ls-files", "-s", "-z"], MAX_INDEX_LIST_BYTES)?;
+    let raw = complete_stdout(output, "git ls-files -s", MAX_INDEX_LIST_BYTES)?;
+    Ok(raw
+        .split(|byte| *byte == 0)
+        .filter(|entry| entry.starts_with(b"160000 "))
+        .filter_map(|entry| entry.splitn(2, |byte| *byte == b'\t').nth(1))
+        .filter(|path| has_repository(root, path))
+        .map(display_path)
+        .collect())
+}
+
 /// Submodules with a repository of their own, and files that differ from the index although Git was
 /// told not to look at them (`assume-unchanged` and `skip-worktree`).
 fn overlooked_content(root: &WorkspaceSandbox) -> Result<Vec<String>, CodingError> {
-    let output = run_git_bounded(root, &["ls-files", "-v", "-s", "-z"], MAX_INDEX_LIST_BYTES)?;
+    let output = read_git(root, &["ls-files", "-v", "-s", "-z"], MAX_INDEX_LIST_BYTES)?;
     let raw = complete_stdout(output, "git ls-files -v -s", MAX_INDEX_LIST_BYTES)?;
     let mut found = Vec::new();
     let mut to_hash = Vec::new();
@@ -1911,7 +1956,7 @@ fn overlooked_content(root: &WorkspaceSandbox) -> Result<Vec<String>, CodingErro
             continue;
         };
         if mode == "160000" {
-            if std::fs::symlink_metadata(disk_path(root, path).join(".git")).is_ok() {
+            if has_repository(root, path) {
                 found.push(format!("{}/", display_path(path)));
             }
             continue;
@@ -1942,7 +1987,7 @@ fn overlooked_content(root: &WorkspaceSandbox) -> Result<Vec<String>, CodingErro
         input.extend_from_slice(path);
         input.push(b'\n');
     }
-    let output = run_git_with_stdin(root, &["hash-object", "--stdin-paths"], &input)?;
+    let output = read_git_with_stdin(root, &["hash-object", "--stdin-paths"], &input)?;
     check_git_success(&output, "git hash-object --stdin-paths")?;
     let hashes = String::from_utf8_lossy(&output.stdout).into_owned();
     let mut hashes = hashes.lines();
@@ -2226,7 +2271,7 @@ fn hosted_remote(
 ) -> Result<Option<HostedRepository>, CodingError> {
     ensure_git_repo(sandbox)?;
     let remote = validate_remote_name(remote)?;
-    let output = run_git_bounded(sandbox, &["remote", "get-url", "--", &remote], 64 * 1024)?;
+    let output = read_git(sandbox, &["remote", "get-url", "--", &remote], 64 * 1024)?;
     if !output.status.success() {
         return Ok(None);
     }
