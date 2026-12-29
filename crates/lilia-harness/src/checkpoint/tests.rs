@@ -5,7 +5,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use serde_json::json;
 
 use super::command_snapshot::WorkspaceExecSnapshot;
-use super::entries::{Transfer, faults, files_in, fingerprint_at, overlap};
+use super::entries::{
+    Contents, Transfer, faults, files_in, fingerprint_at, is_same_entry, overlap,
+};
 use super::*;
 
 fn owner(session: &str, turn: &str) -> CallOwner {
@@ -1918,4 +1920,34 @@ fn any_sequence_of_changes_is_undone_and_taken_back() {
             changes.assert_round_trip(&before, &context);
         }
     }
+}
+
+#[test]
+fn two_spellings_are_one_entry_only_where_the_file_system_says_so() {
+    let dir = tempfile::tempdir().expect("dir");
+    for (one, other) in [("\u{e9}", "e\u{301}"), ("a", "A"), ("x", "y")] {
+        let [one, other] = [one, other].map(|name| dir.path().join(name));
+        fs::write(&one, "").expect("write");
+        assert!(is_same_entry(&one, &one));
+        assert_eq!(is_same_entry(&one, &other), other.exists());
+        if !other.exists() {
+            fs::hard_link(&one, &other).expect("link");
+            assert!(!is_same_entry(&one, &other));
+        }
+    }
+}
+
+#[test]
+fn two_files_are_compared_once() {
+    let dir = tempfile::tempdir().expect("dir");
+    let [a, b, c] = ["a", "b", "c"].map(|name| dir.path().join(name));
+    for (path, content) in [(&a, "same"), (&b, "same"), (&c, "else")] {
+        fs::write(path, content).expect("write");
+    }
+    let contents = Contents::default();
+    assert!(contents.are_equal(&a, &b));
+    assert!(!contents.are_equal(&a, &c));
+    fs::remove_file(&b).expect("remove");
+    assert!(contents.are_equal(&b, &a));
+    assert!(!contents.are_equal(&c, &a));
 }

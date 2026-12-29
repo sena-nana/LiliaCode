@@ -905,6 +905,7 @@ fn snapshots_of_the_dialog_and_the_rows() {
             files,
             folders: 0,
             not_undone: owned(not_undone),
+            later_lost: Vec::new(),
             is_rewound,
             not_taken_back: owned(not_taken_back),
             other_folder: None,

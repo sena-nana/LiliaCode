@@ -78,12 +78,17 @@ fn message(undo: &StoredUndo) -> String {
         (files, 0) => format!("已还原 {files} 个文件"),
         (files, folders) => format!("已还原 {} 项", files + folders),
     };
-    if undo.not_undone.is_empty() {
-        done
-    } else {
-        let left = &undo.not_undone;
-        format!("{done}，保留 {} 个：{}", left.len(), names(left))
+    let is_kept = |path: &&String| !undo.later_lost.contains(path);
+    let left: Vec<String> = undo.not_undone.iter().filter(is_kept).cloned().collect();
+    let mut message = done;
+    if !left.is_empty() {
+        message.push_str(&format!("，保留 {} 个：{}", left.len(), names(&left)));
     }
+    if !undo.later_lost.is_empty() {
+        let lost = names(&undo.later_lost);
+        message.push_str(&format!("，后来写入的内容没有找回：{lost}"));
+    }
+    message
 }
 
 fn notes(undo: &StoredUndo) -> Vec<String> {

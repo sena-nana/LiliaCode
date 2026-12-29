@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::entries::{
-    Content, Contents, Now, exists, file_state, files_in, fingerprint_at, have_same_content, is_in,
-    is_in_any, is_real_dir, is_same_entry, overlap, place, rebase, renamed, slashed,
+    Content, Contents, Now, exists, file_state, files_in, fingerprint_at, is_in, is_in_any,
+    is_real_dir, is_same_entry, overlap, place, rebase, renamed, slashed,
 };
 use super::ownership::{EntryState, OthersWork, Return};
 use super::{
@@ -49,7 +49,8 @@ pub(super) struct RestorePlan {
     pub(super) known: BTreeSet<String>,
     /// Fingerprints of what the turns had found and did not write.
     pub(super) found: HashSet<String>,
-    /// Where something of others would come back that something else takes the place of.
+    /// Where something of others would come back that something else takes the place of. In the
+    /// finished plan, only what then is nowhere any more.
     pub(super) superseded: BTreeMap<String, Content>,
     pub(super) contents: Rc<Contents>,
     /// By their old names, the present ones of the files that commands have moved. In the finished
@@ -585,7 +586,7 @@ impl RestorePlan {
         for target in self.files.values().flatten() {
             let content = target.fingerprint();
             let is_same = |(_, places): &(u64, Vec<PathBuf>)| match target {
-                Content::Kept(copy) => is_copy_of(copy, places),
+                Content::Kept(copy) => self.is_copy_of(copy, places),
                 Content::File(..) | Content::Link(_) => true,
                 Content::Lost(_) => false,
             };
@@ -617,11 +618,18 @@ impl RestorePlan {
                 && let Some(now) = self.contents.at(&path)
                 && let Some((_, places)) = sought.get(&now.content)
                 && !places.iter().any(|place| is_same_entry(place, &path))
-                && (now.len <= MAX_CHECKPOINT_FILE_BYTES || is_copy_of(&path, places))
+                && (now.len <= MAX_CHECKPOINT_FILE_BYTES || self.is_copy_of(&path, places))
             {
                 sought.remove(&now.content);
             }
         }
+    }
+
+    /// Whether the large file `path` holds the same as all of `places`. Their fingerprints only tell
+    /// size and time.
+    fn is_copy_of(&self, path: &Path, places: &[PathBuf]) -> bool {
+        let mut places = places.iter();
+        places.all(|place| self.contents.are_equal(path, place))
     }
 
     /// Finds what is no longer in a folder that was moved and is called `dir` at this point.
@@ -857,11 +865,10 @@ impl RestorePlan {
             }
         }
         self.hold_back(root);
-        for (path, target) in std::mem::take(&mut self.superseded) {
-            if self.is_last_copy(root, &target) {
-                self.not_undone.insert(path);
-            }
-        }
+        let mut superseded = std::mem::take(&mut self.superseded);
+        superseded.retain(|_, target| self.is_last_copy(root, target));
+        self.not_undone.extend(superseded.keys().cloned());
+        self.superseded = superseded;
         for path in std::mem::take(&mut self.gone) {
             if !matches!(self.files.get(&path), Some(Some(_))) {
                 self.not_undone.insert(path);
@@ -1220,13 +1227,6 @@ impl RestorePlan {
 
 /// Contents by their fingerprints, each with its size and the places in which a copy does not count.
 type Sought = BTreeMap<String, (u64, Vec<PathBuf>)>;
-
-/// Whether the large file `path` holds the same as all of `places`. Their fingerprints only tell
-/// size and time.
-fn is_copy_of(path: &Path, places: &[PathBuf]) -> bool {
-    let mut places = places.iter();
-    places.all(|place| have_same_content(path, place).unwrap_or(false))
-}
 
 /// What `path` was called before `moves`. `None` if it was moved away.
 fn path_before(moves: &[(String, String)], path: &str) -> Option<String> {

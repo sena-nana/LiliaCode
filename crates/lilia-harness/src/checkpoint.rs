@@ -83,6 +83,10 @@ pub struct CheckpointRestoreResult {
     /// Those of `not_undone` that stay because somebody else changed them.
     #[serde(default)]
     pub kept: Vec<KeptPath>,
+    /// Those of `not_undone` where the user had something older restored anyway, and what others
+    /// made there later could not be brought back.
+    #[serde(default)]
+    pub later_lost: Vec<String>,
     /// The messages stay because the user was not told that all of `not_undone` would.
     #[serde(default)]
     pub rewind_skipped: bool,
@@ -1141,6 +1145,7 @@ impl WorkspaceCheckpointStore {
             affected_files: Vec::new(),
             not_undone: Vec::new(),
             kept: kept.collect(),
+            later_lost: plan.superseded.keys().cloned().collect(),
             rewind_skipped: false,
         };
         not_undone.append(&mut plan.not_undone);
@@ -1152,7 +1157,8 @@ impl WorkspaceCheckpointStore {
             let not_before = self.load_sorted_session_manifests(session_id)?;
             let not_before = not_before.last().map_or(0, |turn| turn.created_at_unix_ms);
             let owner = (conversation_id, &parts[..]);
-            let mut store = UndoStore::begin(&undo_dir, root, owner, not_before)?;
+            let mut store =
+                UndoStore::begin(&undo_dir, root, owner, not_before, &result.later_lost)?;
             let mut names: BTreeSet<String> = plan.files.keys().cloned().collect();
             names.extend(plan.moves.iter().flat_map(|(from, to)| [from, to]).cloned());
             let changed = plan.changed_now(root).into_iter().chain(names.clone());
@@ -1237,6 +1243,7 @@ impl WorkspaceCheckpointStore {
             reverted_turns: Vec::new(),
             not_undone: taken.not_done.into_iter().collect(),
             kept: Vec::new(),
+            later_lost: Vec::new(),
             rewind_skipped: false,
         })
     }

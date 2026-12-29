@@ -981,6 +981,17 @@ fn checkpoint_restored_notice(
     rewind_conversation: bool,
 ) -> (&'static str, String) {
     let is_unchanged = restored.affected_files.is_empty();
+    if let Some(lost) = named_paths(&restored.later_lost) {
+        let mut rest = restored.clone();
+        rest.not_undone
+            .retain(|path| !restored.later_lost.contains(path));
+        rest.later_lost.clear();
+        let (_, message) = checkpoint_restored_notice(&rest, rewind_conversation);
+        return (
+            "warning",
+            format!("{message}。这些文件后来写入的内容没有找回：{lost}"),
+        );
+    }
     let Some(left) = named_paths(&restored.not_undone) else {
         return if is_unchanged && rewind_conversation {
             ("success", String::from("已回退对话"))

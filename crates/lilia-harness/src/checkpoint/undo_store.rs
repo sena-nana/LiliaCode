@@ -91,6 +91,9 @@ pub(super) struct UndoHeader {
     pub(super) at_unix_ms: u64,
     /// Part of all temporary names in the workspace.
     pub(super) tag: String,
+    /// See [`super::CheckpointRestoreResult::later_lost`].
+    #[serde(default)]
+    later_lost: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -290,6 +293,8 @@ pub struct StoredUndo {
     pub folders: usize,
     /// What could not be undone.
     pub not_undone: Vec<String>,
+    /// See [`super::CheckpointRestoreResult::later_lost`].
+    pub later_lost: Vec<String>,
     /// The messages of the turns are gone too.
     pub is_rewound: bool,
     /// What stayed undone when it was taken back.
@@ -430,6 +435,7 @@ impl StoredUndo {
                 Vec::new()
             },
             not_undone: log.not_undone.clone().unwrap_or_default(),
+            later_lost: header.later_lost,
             other_folder: None,
             newer_in_other_folder: None,
         })
@@ -516,6 +522,7 @@ impl UndoStore {
         root: &Path,
         (conversation_id, turns): (&str, &[String]),
         not_before_unix_ms: u64,
+        later_lost: &[String],
     ) -> Result<Self, HarnessError> {
         let last = undos_in(dir).pop();
         let last_at = last.as_deref().and_then(header_of);
@@ -537,6 +544,7 @@ impl UndoStore {
             turns: turns.iter().cloned().collect(),
             at_unix_ms: now_unix_ms().max(not_before_unix_ms).max(last_at),
             tag: uuid::Uuid::new_v4().simple().to_string(),
+            later_lost: later_lost.to_vec(),
         };
         let mut store = Self {
             dir,

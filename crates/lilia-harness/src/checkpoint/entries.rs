@@ -98,7 +98,30 @@ pub(super) fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
+/// Whether both are names of one entry, as `a` and `A` or two spellings of `é` are on some systems.
+#[cfg(unix)]
+pub(super) fn is_same_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |meta: &fs::Metadata| (meta.dev(), meta.ino());
+    let (Ok(a_meta), Ok(b_meta)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    let dir_id = |path: &Path| Some(id(&fs::metadata(path.parent()?).ok()?));
+    if id(&a_meta) != id(&b_meta) || dir_id(a).is_none() || dir_id(a) != dir_id(b) {
+        return false;
+    }
+    let (Some(a_name), Some(b_name)) = (a.file_name(), b.file_name()) else {
+        return false;
+    };
+    // Hard links are entries of their own.
+    a_name == b_name
+        || a_meta.nlink() == 1
+        || a.parent()
+            .is_some_and(|dir| !lists_both(dir, a_name, b_name))
+}
+
 /// Whether both are names of one entry, as `a` and `A` are on some systems.
+#[cfg(not(unix))]
 pub(super) fn is_same_entry(a: &Path, b: &Path) -> bool {
     let (Some(a_name), Some(b_name)) = (a.file_name(), b.file_name()) else {
         return false;
@@ -111,14 +134,16 @@ pub(super) fn is_same_entry(a: &Path, b: &Path) -> bool {
     let (Some(a_dir), Some(b_dir)) = (dir(a), dir(b)) else {
         return false;
     };
-    let names = |entries: fs::ReadDir| -> HashSet<OsString> {
-        entries.flatten().map(|entry| entry.file_name()).collect()
+    a_dir == b_dir && (a_name == b_name || !lists_both(&a_dir, a_name, b_name))
+}
+
+/// `true` if `dir` cannot be read.
+fn lists_both(dir: &Path, a: &OsStr, b: &OsStr) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
     };
-    a_dir == b_dir
-        && (a_name == b_name
-            || fs::read_dir(a_dir)
-                .map(names)
-                .is_ok_and(|names| !(names.contains(a_name) && names.contains(b_name))))
+    let names: HashSet<OsString> = entries.flatten().map(|entry| entry.file_name()).collect();
+    names.contains(a) && names.contains(b)
 }
 
 /// Everything at or in `path` that is not a directory.
@@ -361,7 +386,7 @@ pub(super) fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-pub(super) fn have_same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+fn have_same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
     let (mut a, mut b) = (File::open(a)?, File::open(b)?);
     let (mut from_a, mut from_b) = (vec![0; 1 << 16], vec![0; 1 << 16]);
     loop {
@@ -482,9 +507,12 @@ impl Now {
     }
 }
 
-/// Looks at each file once, and reads it only for its content.
+/// Looks at each file once, and reads it only for its content. Compares two files only once.
 #[derive(Default)]
-pub(super) struct Contents(RefCell<HashMap<PathBuf, Option<Seen>>>);
+pub(super) struct Contents {
+    seen: RefCell<HashMap<PathBuf, Option<Seen>>>,
+    compared: RefCell<HashMap<[PathBuf; 2], bool>>,
+}
 
 struct Seen {
     meta: fs::Metadata,
@@ -509,8 +537,18 @@ impl Contents {
         self.see(path, |seen| seen.meta.len())
     }
 
+    /// Whether both files are known to hold the same bytes.
+    pub(super) fn are_equal(&self, a: &Path, b: &Path) -> bool {
+        let mut pair = [a.to_path_buf(), b.to_path_buf()];
+        pair.sort();
+        let mut compared = self.compared.borrow_mut();
+        *compared
+            .entry(pair)
+            .or_insert_with(|| have_same_content(a, b).unwrap_or(false))
+    }
+
     fn see<T>(&self, path: &Path, look: impl FnOnce(&Seen) -> T) -> Option<T> {
-        if let Some(seen) = self.0.borrow().get(path) {
+        if let Some(seen) = self.seen.borrow().get(path) {
             return seen.as_ref().map(look);
         }
         let seen = fs::symlink_metadata(path).ok().map(|meta| Seen {
@@ -518,7 +556,7 @@ impl Contents {
             now: OnceCell::new(),
         });
         let out = seen.as_ref().map(look);
-        self.0.borrow_mut().insert(path.to_path_buf(), seen);
+        self.seen.borrow_mut().insert(path.to_path_buf(), seen);
         out
     }
 }

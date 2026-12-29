@@ -1143,6 +1143,9 @@ fn what_is_restored_anyway_tells_what_it_could_not_bring_back() {
     let result = shared.restore(A, &all).expect("restore anyway");
     shared.assert_files(&[("f", "old")]);
     assert_eq!(result.not_undone, ["f"]);
+    assert_eq!(result.later_lost, ["f"]);
+    let undo = shared.store.undos("a", None).pop().expect("an undo");
+    assert_eq!(undo.later_lost, ["f"]);
     assert_eq!(shared.take_back("a"), Vec::<String>::new());
     assert_eq!(shared.files(), before);
 }
