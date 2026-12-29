@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use url::Url;
 
+use crate::address;
 use crate::callers::Callers;
 use crate::config::{
     KeyringCredentialResolver, McpCredentialResolver, McpOAuthConfig, expand_env_vars, moved,
@@ -777,7 +778,9 @@ impl StreamableHttpTransport {
     }
 
     fn effective_endpoint(&self) -> Result<String, McpError> {
-        expand_runtime_template(&self.endpoint, self.credentials.as_ref())
+        let endpoint = expand_runtime_template(&self.endpoint, self.credentials.as_ref())?;
+        address::check(&endpoint)?;
+        Ok(endpoint)
     }
 
     pub fn with_legacy_sse(mut self, legacy_sse: bool) -> Self {
@@ -1220,7 +1223,7 @@ impl StreamableHttpTransport {
     /// Redirects to other addresses lose the usual authorization header, but no other one.
     fn client_builder(&self) -> reqwest::blocking::ClientBuilder {
         let usual = |name: &str| name.eq_ignore_ascii_case("authorization");
-        let client = reqwest::blocking::Client::builder().referer(false);
+        let client = address::client();
         if self.headers.keys().all(|name| usual(name))
             && (self.auth_credential_key.is_none() || usual(&self.auth_header))
         {

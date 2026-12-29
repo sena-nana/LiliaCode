@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,9 +12,10 @@ use lilia_plugin_mcp::{
     McpConfigStore, McpCredentialResolver, McpElicitationRequest, McpError, McpManager,
     McpOAuthConfig, McpOAuthTokenSet, McpServerConfig, McpTransportConfig, PLUGIN_ID,
     StdioTransport, TOOL_GET_PROMPT, TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE,
-    build_oauth_authorize_url, exchange_oauth_authorization_code, generate_pkce_challenge,
-    import_claude_desktop_config, parse_sse_jsonrpc_response, refresh_oauth_token_if_needed,
-    resolve_oauth_access_token, run_oauth_pkce_login, tool_descriptors, tools_plugin,
+    build_oauth_authorize_url, discover_oauth_metadata, exchange_oauth_authorization_code,
+    generate_pkce_challenge, import_claude_desktop_config, parse_sse_jsonrpc_response,
+    refresh_oauth_token_if_needed, resolve_oauth_access_token, run_oauth_pkce_login,
+    tool_descriptors, tools_plugin,
 };
 use lilia_storage::ProjectCommandDetail;
 use mutsuki_agent_contracts::{
@@ -2580,7 +2581,14 @@ fn renaming_credentials_reaches_every_place_that_names_one() {
 fn serve(
     answer: impl Fn(&str, &BTreeMap<String, String>, &str) -> String + Send + 'static,
 ) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    serve_at(IpAddr::V4(Ipv4Addr::LOCALHOST), answer)
+}
+
+fn serve_at(
+    address: IpAddr,
+    answer: impl Fn(&str, &BTreeMap<String, String>, &str) -> String + Send + 'static,
+) -> String {
+    let listener = TcpListener::bind((address, 0)).unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -2741,9 +2749,25 @@ fn only_a_refused_renewal_asks_to_sign_in_again() {
 
 #[test]
 fn signing_in_leaves_the_project_alone_and_counts_in_its_worktrees() {
+    sign_in_to_a_server_of_a_project(IpAddr::V4(Ipv4Addr::LOCALHOST));
+}
+
+/// Such servers are common in local networks and often not encrypted.
+#[test]
+fn a_server_of_the_local_network_can_be_signed_in_to_unencrypted() {
+    // Finds the address of this computer; nothing is sent.
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    if socket.connect("192.0.2.1:9").is_err() {
+        eprintln!("this computer is in no network");
+        return;
+    }
+    sign_in_to_a_server_of_a_project(socket.local_addr().unwrap().ip());
+}
+
+fn sign_in_to_a_server_of_a_project(address: IpAddr) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let own_origin = Arc::new(Mutex::new(String::new()));
-    let origin = serve({
+    let origin = serve_at(address, {
         let seen = Arc::clone(&seen);
         let own_origin = Arc::clone(&own_origin);
         move |request, headers, body| {
@@ -2860,4 +2884,40 @@ fn a_project_path_need_not_be_text() {
             .key("a")
     };
     assert_ne!(key(b"\xff"), key(b"\xfe"));
+}
+
+#[test]
+fn a_server_cannot_lead_requests_to_reserved_or_unencrypted_addresses() {
+    let redirect = |to: &'static str| {
+        serve(move |_, _, _| reply("302 Found", &format!("Location: {to}\r\n"), &json!({})))
+    };
+    let reserved = redirect("http://169.254.169.254/latest");
+    assert!(matches!(
+        discover_oauth_metadata(&reserved),
+        Err(McpError::AddressRefused(_))
+    ));
+    assert!(matches!(
+        discover_oauth_metadata(&redirect("http://192.0.2.1/")),
+        Err(McpError::NotEncrypted(_))
+    ));
+    let named = serve(|request, _, _| {
+        let answer = match request {
+            "GET /.well-known/oauth-authorization-server" => {
+                json!({ "authorization_endpoint": "https://login.test/",
+                    "token_endpoint": "http://192.0.2.1/token" })
+            }
+            _ => json!({}),
+        };
+        reply("200 OK", "", &answer)
+    });
+    assert!(matches!(
+        discover_oauth_metadata(&named),
+        Err(McpError::NotEncrypted(_))
+    ));
+
+    let project = Project::new();
+    for url in [reserved.as_str(), "http://169.254.169.254/mcp"] {
+        project.allow(&json!({ "url": url }));
+        assert!(matches!(project.connect(), Err(McpError::AddressRefused(_))));
+    }
 }

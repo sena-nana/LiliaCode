@@ -24,6 +24,12 @@ pub enum McpError {
     Moved { what: &'static str, address: String },
     #[error("服务要求把消息发送到另一个地址 {0}，已停止连接")]
     EndpointElsewhere(String),
+    #[error("不能连接 {0}，这类地址只供设备和云主机内部使用")]
+    AddressRefused(String),
+    #[error(
+        "服务给出的登录地址 {0} 没有加密，因此没有自动使用。如果信任这个地址，可以在该服务的设置中填写 OAuth 授权地址和令牌地址"
+    )]
+    NotEncrypted(String),
     #[error("这个请求已经处理过了")]
     AlreadyAnswered,
     #[error("MCP server `{0}` is not connected")]
@@ -65,6 +71,8 @@ impl McpError {
             Self::SignInUnavailable => "mcp.sign_in_unavailable",
             Self::Moved { .. } => "mcp.moved",
             Self::EndpointElsewhere(_) => "mcp.endpoint_elsewhere",
+            Self::AddressRefused(_) => "mcp.address_refused",
+            Self::NotEncrypted(_) => "mcp.not_encrypted",
             Self::AlreadyAnswered => "mcp.already_answered",
             Self::ServerNotConnected(_) => "mcp.server_not_connected",
             Self::SessionExpired { .. } => "mcp.session_expired",

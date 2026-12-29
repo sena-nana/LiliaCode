@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
+use crate::address::{self, Refused, SignInAddresses};
 use crate::error::McpError;
 
 /// OS keyring service identity matching LiliaCode's canonical credential namespace.
@@ -236,7 +237,10 @@ pub fn discover_oauth_metadata(endpoint: &str) -> Result<McpOAuthDiscovery, McpE
         McpError::InvalidConfig(format!("invalid MCP endpoint URL for OAuth discovery: {err}"))
     })?;
     let origin = base.origin().ascii_serialization();
-    let client = reqwest::blocking::Client::builder()
+    let allowed = SignInAddresses::named_by(&base);
+    allowed.check(&base)?;
+    let client = allowed
+        .client()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|err| {
@@ -260,8 +264,13 @@ pub fn discover_oauth_metadata(endpoint: &str) -> Result<McpOAuthDiscovery, McpE
     }
 
     let as_url = format!("{auth_server_origin}/.well-known/oauth-authorization-server");
+    allowed.check(&Url::parse(&as_url).map_err(|err| {
+        McpError::Protocol(format!("invalid OAuth server address `{as_url}`: {err}"))
+    })?)?;
     let resp = client.get(&as_url).send().map_err(|err| {
-        McpError::Transport(format!("OAuth metadata discovery failed for `{as_url}`: {err}"))
+        moved(&err, SIGN_IN_SERVICE).unwrap_or_else(|| {
+            McpError::Transport(format!("OAuth metadata discovery failed for `{as_url}`: {err}"))
+        })
     })?;
     if !resp.status().is_success() {
         return Err(McpError::Transport(format!(
@@ -272,19 +281,24 @@ pub fn discover_oauth_metadata(endpoint: &str) -> Result<McpOAuthDiscovery, McpE
     let payload: serde_json::Value = resp.json().map_err(|err| {
         McpError::Protocol(format!("invalid OAuth metadata JSON from `{as_url}`: {err}"))
     })?;
+    let endpoint = |name: &str| {
+        payload
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|address| {
+                let url = Url::parse(address).map_err(|err| {
+                    McpError::Protocol(format!("invalid `{name}` in OAuth metadata: {err}"))
+                })?;
+                allowed.check(&url)?;
+                Ok::<_, McpError>(address.to_owned())
+            })
+            .transpose()
+    };
     Ok(McpOAuthDiscovery {
-        authorization_endpoint: payload
-            .get("authorization_endpoint")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        token_endpoint: payload
-            .get("token_endpoint")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        authorization_endpoint: endpoint("authorization_endpoint")?,
+        token_endpoint: endpoint("token_endpoint")?,
         scopes_supported: payload
             .get("scopes_supported")
             .and_then(serde_json::Value::as_array)
@@ -468,7 +482,10 @@ pub fn refresh_oauth_token_if_needed(
     )
     .map_err(|err| match err {
         // Signing in again would not help.
-        McpError::Transport(_) | McpError::Moved { .. } | McpError::SignInUnavailable => err,
+        McpError::Transport(_)
+        | McpError::Moved { .. }
+        | McpError::AddressRefused(_)
+        | McpError::SignInUnavailable => err,
         _ => McpError::SignInExpired,
     })?;
     refreshed.token_url = current.token_url;
@@ -599,7 +616,8 @@ pub fn exchange_oauth_authorization_code(
         ));
     }
 
-    let client = same_origin(reqwest::blocking::Client::builder())
+    address::check(token_url)?;
+    let client = same_origin(address::client())
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|err| McpError::Transport(format!("failed building OAuth HTTP client: {err}")))?;
@@ -843,12 +861,19 @@ pub fn sign_in(
     let token_url_given = oauth.token_url.is_some();
     if (oauth.auth_url.is_none() || oauth.token_url.is_none())
         && let McpTransportConfig::Http { url, .. } = &config.transport
-        && let Ok(found) = discover_oauth_metadata(url)
     {
-        oauth.auth_url = oauth.auth_url.or(found.authorization_endpoint);
-        oauth.token_url = oauth.token_url.or(found.token_endpoint);
-        if oauth.scopes.is_empty() {
-            oauth.scopes = found.scopes_supported;
+        match discover_oauth_metadata(url) {
+            Ok(found) => {
+                oauth.auth_url = oauth.auth_url.or(found.authorization_endpoint);
+                oauth.token_url = oauth.token_url.or(found.token_endpoint);
+                if oauth.scopes.is_empty() {
+                    oauth.scopes = found.scopes_supported;
+                }
+            }
+            Err(err @ (McpError::AddressRefused(_) | McpError::NotEncrypted(_))) => {
+                return Err(err);
+            }
+            Err(_) => {}
         }
     }
     if oauth_label(&oauth).is_none() {
@@ -884,10 +909,13 @@ const SIGN_IN_SERVICE: &str = "登录服务";
 #[error("redirected to another address")]
 struct Redirected(Url);
 
-/// Says where the service went if that is why the request failed.
+/// Says where the service went, or which address is refused, if that is why the request failed.
 pub(crate) fn moved(err: &reqwest::Error, what: &'static str) -> Option<McpError> {
     let mut source = std::error::Error::source(err);
     while let Some(err) = source {
+        if let Some(refused) = err.downcast_ref::<Refused>() {
+            return Some(refused.clone().into());
+        }
         if let Some(Redirected(url)) = err.downcast_ref() {
             // It may repeat a secret of the address that was asked.
             let mut url = url.clone();
@@ -917,9 +945,7 @@ pub(crate) fn same_service(from: &Url, to: &Url) -> bool {
 pub(crate) fn same_origin(
     client: reqwest::blocking::ClientBuilder,
 ) -> reqwest::blocking::ClientBuilder {
-    client
-        .referer(false)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+    client.redirect(reqwest::redirect::Policy::custom(|attempt| {
             let from = attempt.previous().last();
             if !from.is_some_and(|from| same_service(from, attempt.url())) {
                 let to = attempt.url().clone();
@@ -939,7 +965,8 @@ fn exchange_refresh_token(
     scopes: &[String],
     now_unix_ms: u64,
 ) -> Result<McpOAuthTokenSet, McpError> {
-    let client = same_origin(reqwest::blocking::Client::builder())
+    address::check(token_url)?;
+    let client = same_origin(address::client())
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|err| McpError::Transport(format!("failed building OAuth HTTP client: {err}")))?;

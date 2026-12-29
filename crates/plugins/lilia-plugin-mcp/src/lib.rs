@@ -1,3 +1,4 @@
+mod address;
 mod callers;
 pub mod client;
 pub mod config;
