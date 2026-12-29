@@ -17,7 +17,7 @@ mod workplace;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -147,6 +147,9 @@ pub struct WindowSession {
     pub toast_viewport_size: (f32, f32),
     pub confirm_dialog: Entity<ConfirmDialog>,
     pending_confirm: Option<PendingConfirm>,
+    /// The conversation that the last page of a new one became. Files still being read for that
+    /// page belong to it.
+    begun_conversation: Option<String>,
     pub command_palette: Entity<CommandPalette>,
     pub image_viewer: Entity<ImageViewer>,
     pub markdown_image_viewer: Entity<ImageViewer>,
@@ -344,7 +347,16 @@ pub(in crate::app) struct ComposerRuntimeState {
     pub(super) sent_from_queue: BTreeMap<String, (crate::store::QueuedPromptItem, String)>,
     pub(super) submitted_drafts: BTreeMap<String, SubmittedDraft>,
     pub(super) pending_cli_prompts: VecDeque<String>,
+    pub(super) file_drag: Option<HeldFiles>,
     pub(super) interrupted_banner_dismissed: bool,
+}
+
+/// The files the user holds over a window.
+pub(in crate::app) struct HeldFiles {
+    pub(super) paths: Vec<PathBuf>,
+    /// How many of them are folders, once a look at the disk has told.
+    pub(super) folders: Option<usize>,
+    pub(super) over_composer: bool,
 }
 
 /// What a message was made of, to put it back in the composer when it fails.
@@ -616,6 +628,7 @@ impl LiliaDesktopApp {
                 sent_from_queue: BTreeMap::new(),
                 submitted_drafts: BTreeMap::new(),
                 pending_cli_prompts: VecDeque::new(),
+                file_drag: None,
                 interrupted_banner_dismissed: false,
             },
             timers: StreamingAndTimersState {
@@ -1047,6 +1060,7 @@ impl LiliaDesktopApp {
                 toast_viewport_size,
                 confirm_dialog: handles.confirm_dialog,
                 pending_confirm: None,
+                begun_conversation: None,
                 command_palette: handles.command_palette,
                 image_viewer: handles.image_viewer,
                 markdown_image_viewer: handles.markdown_image_viewer,
@@ -2383,61 +2397,66 @@ impl ApplicationState for LiliaDesktopApp {
                 let Some(session) = self.windows.get(&id) else {
                     return Ok(RuntimeProgramUpdate::default());
                 };
-                let shell_store = session.store.shell();
-                let conv = session.store.conversation();
-                let modal_blocking = crate::store::active_modal_untracked(session.store).is_some();
-                if shell_store.active_tab().get_untracked().is_full_page() || modal_blocking {
-                    if conv.composer().file_drag_hovering().get_untracked() {
-                        conv.composer().file_drag_hovering().set(false);
-                        let _ = cx.flush_reactive();
-                        return Ok(RuntimeProgramUpdate::redraw(id));
-                    }
-                    return Ok(RuntimeProgramUpdate::default());
+                let store = session.store;
+                let modal_blocking = crate::store::active_modal_untracked(store).is_some();
+                if store.shell().active_tab().get_untracked().is_full_page() || modal_blocking {
+                    self.composer.file_drag = None;
+                    let hidden = self.show_file_drag(id, cx);
+                    return Ok(if hidden {
+                        RuntimeProgramUpdate::redraw(id)
+                    } else {
+                        RuntimeProgramUpdate::default()
+                    });
                 }
-                let over_chat_drop_zone = input.pointer_hit.is_some_and(|hit| {
+                // The input only says what was hit for the drop targets of NanaUI, which
+                // tint all of the conversation.
+                let over_chat_drop_zone = drag.position.is_some_and(|(x, y)| {
+                    let zone = crate::target_ids::CHAT_DROP_ZONE;
                     session
                         .targets
-                        .mounted_node_id(cx.world(), crate::target_ids::CHAT_DROP_ZONE)
-                        .is_some_and(|zone| workbench::is_same_or_descendant(cx.world(), hit, zone))
+                        .mounted_node_id(cx.world(), zone)
+                        .and_then(|zone| cx.world().node_viewport_bounds(zone))
+                        .is_some_and(|zone| {
+                            (zone.x..zone.right()).contains(&x)
+                                && (zone.y..zone.bottom()).contains(&y)
+                        })
                 });
                 match drag.kind {
                     FileDragKind::Hover => {
-                        let next_hover = over_chat_drop_zone;
-                        if conv.composer().file_drag_hovering().get_untracked() != next_hover {
-                            conv.composer().file_drag_hovering().set(next_hover);
-                            let _ = cx.flush_reactive();
+                        self.hold_files(context, &drag.paths, over_chat_drop_zone);
+                        if self.show_file_drag(id, cx) {
                             return Ok(RuntimeProgramUpdate::redraw(id));
                         }
                     }
                     FileDragKind::Cancel => {
-                        if conv.composer().file_drag_hovering().get_untracked() {
-                            conv.composer().file_drag_hovering().set(false);
-                            let _ = cx.flush_reactive();
+                        self.composer.file_drag = None;
+                        if self.show_file_drag(id, cx) {
                             return Ok(RuntimeProgramUpdate::redraw(id));
                         }
                     }
                     FileDragKind::Drop => {
-                        if conv.composer().file_drag_hovering().get_untracked() {
-                            conv.composer().file_drag_hovering().set(false);
-                        }
-                        if !drag.paths.is_empty() {
-                            let (dirs, files): (Vec<_>, Vec<_>) =
-                                drag.paths.iter().cloned().partition(|p| p.is_dir());
-                            for dir in dirs {
-                                let dir_str = dir.to_string_lossy().into_owned();
-                                if let Err(err) = self.open_project_folder(id, cx, &dir_str) {
-                                    self.record_error_status(id, cx, &err);
-                                }
-                            }
-                            if !files.is_empty() && over_chat_drop_zone {
-                                if let Err(err) = self.attach_composer_files(id, cx, files) {
-                                    self.record_error_status(id, cx, &err);
-                                }
-                            } else {
-                                let _ = cx.flush_reactive();
-                            }
+                        self.composer.file_drag = None;
+                        self.show_file_drag(id, cx);
+                        let composer = if over_chat_drop_zone {
+                            self.composer_target(id)
                         } else {
-                            let _ = cx.flush_reactive();
+                            Ok(None)
+                        };
+                        match composer {
+                            Ok(composer) => {
+                                let (context, paths) = (context.clone(), drag.paths.clone());
+                                std::thread::spawn(move || {
+                                    let (folders, files) =
+                                        paths.into_iter().partition(|path| path.is_dir());
+                                    let dropped = crate::messages::ConversationMsg::FilesDropped {
+                                        composer,
+                                        files,
+                                        folders,
+                                    };
+                                    context.dispatch(dropped.into());
+                                });
+                            }
+                            Err(err) => self.record_error_status(id, cx, &err),
                         }
                         return Ok(RuntimeProgramUpdate::redraw(id));
                     }

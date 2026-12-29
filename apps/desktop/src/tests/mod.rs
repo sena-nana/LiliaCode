@@ -1,3 +1,4 @@
+mod added_files;
 mod approvals;
 mod code_hints;
 mod desk;

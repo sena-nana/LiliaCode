@@ -43,10 +43,9 @@ use crate::actions::{
     ACTION_TOGGLE_INSPECTOR, ACTION_TOGGLE_PLAN_MODE, ACTION_TOGGLE_SIDEBAR,
     ACTION_TOGGLE_TERMINAL, ACTION_TOGGLE_THEME, mode_for_action_id, tab_for_action_id,
 };
-use crate::clipboard::ClipboardAttachments;
 use crate::composer::{
-    ParsedSlashCommand, apply_mention_selection, parse_slash_command, pasted_image_toast,
-    persist_clipboard_image, persist_file_attachment, skill_rows_from_descriptors,
+    AddedFiles, ParsedSlashCommand, add_files, add_from_clipboard, append_mention,
+    apply_mention_selection, parse_slash_command, skill_rows_from_descriptors,
     unrecognized_slash_command,
 };
 use crate::messages::{
@@ -56,7 +55,7 @@ use crate::messages::{
 };
 use crate::store::{
     ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields,
-    ConversationOverlaysStoreStoreFields, ConversationRow, ConversationStoreStoreFields,
+    ConversationOverlaysStoreStoreFields, ConversationRow, ConversationStoreStoreFields, FileDrag,
     FilesStoreStoreFields, GitStoreStoreFields, InteractionsStoreStoreFields,
     LiveStreamStoreStoreFields, ModalSurface, OutputsStoreStoreFields, ProjectRow, SelectionLoad,
     SessionStoreStoreFields, SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields,
@@ -1031,6 +1030,27 @@ impl LiliaDesktopApp {
                 composer.plan_mode_enabled().set_if_changed(plan);
             }
         }
+    }
+
+    /// Makes the page of a new conversation in `window_id` a real one.
+    pub(in crate::app) fn begin_conversation(
+        &mut self,
+        window_id: WindowId,
+        project_id: &str,
+    ) -> Result<(String, String), DesktopError> {
+        let (project, conversation) = self.create_bound_conversation(project_id)?;
+        if let Some(session) = self.windows.get_mut(&window_id) {
+            session.begun_conversation = Some(conversation.clone());
+            let refused = session.store.conversation().composer().refused_files();
+            refused.update(|refused| {
+                if let Some(files) = refused.remove("") {
+                    refused.insert(conversation.clone(), files);
+                }
+            });
+            let store = session.store;
+            self.hold_to_shown_permission(store, &conversation)?;
+        }
+        Ok((project, conversation))
     }
 
     pub(in crate::app) fn apply_project_defaults_to_conversation(

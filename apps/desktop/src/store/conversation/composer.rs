@@ -84,6 +84,19 @@ pub struct ComposerSkillRow {
     pub path: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileDrag {
+    /// Not known to every platform before the release.
+    pub files: Option<usize>,
+    pub folders: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedFile {
+    pub name: String,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct ComposerStore {
     pub active_mode: String,
@@ -95,7 +108,10 @@ pub struct ComposerStore {
     pub queued_prompts: Vec<QueuedPromptItem>,
     /// Files of the editor the user took off the next message, by conversation.
     pub skipped_editor_files: BTreeMap<String, BTreeSet<String>>,
-    pub file_drag_hovering: bool,
+    /// What would be taken of the files the user holds over the window.
+    pub file_drag: Option<FileDrag>,
+    /// The files the composer did not take, by conversation, until the user puts the note away.
+    pub refused_files: BTreeMap<String, Vec<RefusedFile>>,
     pub discovered_skills: Vec<ComposerSkillRow>,
     pub plan_mode_enabled: bool,
     pub editing_user_turn_index: Option<usize>,
@@ -120,7 +136,8 @@ impl ComposerStore {
             composer_attachment_slots: BTreeMap::new(),
             queued_prompts: Vec::new(),
             skipped_editor_files: BTreeMap::new(),
-            file_drag_hovering: false,
+            file_drag: None,
+            refused_files: BTreeMap::new(),
             discovered_skills: Vec::new(),
             plan_mode_enabled: false,
             editing_user_turn_index: None,

@@ -94,24 +94,33 @@ impl LiliaDesktopApp {
             ConversationMsg::PasteClipboardAttachments => self
                 .paste_clipboard_attachments_with_ctx(window_id, cx, context)
                 .map(|_| ()),
-            ConversationMsg::AttachmentsPrepared { rows, toast } => {
+            ConversationMsg::FilesDropped {
+                composer,
+                files,
+                folders,
+            } => self.take_dropped(window_id, cx, context, composer, files, folders),
+            ConversationMsg::DraggedFoldersCounted { paths, folders } => {
+                if let Some(drag) = &mut self.composer.file_drag
+                    && drag.paths == paths
+                {
+                    drag.folders = Some(folders);
+                    self.show_file_drag(window_id, cx);
+                }
+                Ok(())
+            }
+            ConversationMsg::FilesAdded {
+                conversation,
+                added,
+            } => self.take_added_files(window_id, cx, context, &conversation, *added),
+            ConversationMsg::CloseRefusedFiles => {
                 if let Some(store) = self.live_store(window_id, cx) {
-                    if !rows.is_empty() {
-                        let mut attachments = store
-                            .conversation()
-                            .composer()
-                            .composer_attachments()
-                            .get_untracked();
-                        attachments.extend(rows.iter().cloned());
-                        self.set_active_draft_attachments(window_id, cx, attachments);
-                        self.persist_drafts_sync();
-                        self.schedule_attachment_thumbnails(window_id, context, &rows);
-                    }
-                    if let Some((tone, msg)) = toast {
-                        self.show_toast(store, tone, msg);
-                    }
+                    let refused = store.conversation().composer().refused_files();
+                    let active = store.shell().active_conversation_id().get_untracked();
+                    refused.update(|refused| {
+                        refused.remove(&active);
+                    });
                     cx.flush_reactive()?;
-                    self.sync_window_toast(window_id, cx)?;
+                    self.focus_composer(window_id, cx);
                 }
                 Ok(())
             }
@@ -865,8 +874,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let (project_id, conversation_id) = if current_conversation.is_empty() {
-            let (pid, tid) = self.create_bound_conversation(&current_project)?;
-            self.hold_to_shown_permission(store, &tid)?;
+            let (pid, tid) = self.begin_conversation(window_id, &current_project)?;
             (pid, tid)
         } else {
             (current_project, current_conversation)
@@ -1495,8 +1503,7 @@ impl LiliaDesktopApp {
             return Ok(());
         }
         let (project_id, conversation_id) = if current_conversation.is_empty() {
-            let (pid, tid) = self.create_bound_conversation(&current_project)?;
-            self.hold_to_shown_permission(store, &tid)?;
+            let (pid, tid) = self.begin_conversation(window_id, &current_project)?;
             (pid, tid)
         } else {
             (current_project, current_conversation)

@@ -9,15 +9,18 @@ use nana_ui::runtime::view::{
 };
 use nana_ui::runtime::{
     ActionId, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, ContentFit, ControlSize,
-    FocusWithinChanged, Icon, IconButton, IconGlyph, JustifySpec, LengthSpec, MenuItemMark,
-    NodeStyle, PopoverAlignment, PopoverPlacement, RangeChanged, RangeField, RangeTick, ScrollAxes,
-    ScrollView, SemanticColorRole, Stack, StatusTone, Text, TextArea, TextChanged,
-    TextCompletionAccepted, TextSelection, TextSubmitted, Thumbnail, ThumbnailPick,
+    FocusWithinChanged, HighlightRequest, Icon, IconButton, IconGlyph, JustifySpec, LengthSpec,
+    MenuItemMark, NodeStyle, PopoverAlignment, PopoverPlacement, RangeChanged, RangeField,
+    RangeTick, ScrollAxes, ScrollView, SemanticColorRole, Stack, StatusTone, Text, TextArea,
+    TextChanged, TextCompletionAccepted, TextMatchSpan, TextSelection, TextSpan, TextSubmitted,
+    Thumbnail, ThumbnailPick,
 };
-use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole, space};
+use nana_ui::theme::{
+    HAIRLINE, LineRole, RadiusTier, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole, space,
+};
 
 use crate::actions::action_id_for_mode;
-use crate::composer::{build_composer_completions, format_attachment_size};
+use crate::composer::{build_composer_completions, file_mentions, format_attachment_size};
 use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
 use crate::panels::{build_composer_footer_bar, composer_card_with_focus, horizontal_scroll_strip};
 use crate::store::PluginsStoreStoreFields;
@@ -168,9 +171,108 @@ fn build_archived_composer_bar(store: Store<WorkbenchStore>, of_project: bool) -
             .shrink(0.0),
     )
     .children((
+        build_drop_note(store, false),
         card,
         build_composer_footer_bar(store, widget(Stack::row(0.0)).into_any()),
     ))
+}
+
+/// What a release would do with the files held over the window.
+fn build_drop_note(store: Store<WorkbenchStore>, takes_files: bool) -> impl IntoView {
+    dynamic(
+        move || store.conversation().composer().file_drag().get(),
+        move |drag| {
+            let drag = drag.as_ref()?;
+            let folders = match drag.folders {
+                0 => String::new(),
+                1 => String::from("把文件夹作为项目打开"),
+                many => format!("把 {many} 个文件夹作为项目打开"),
+            };
+            let (tone, note) = match drag.files {
+                Some(0) if drag.folders == 1 => {
+                    (StatusTone::Info, String::from("松开后作为项目打开"))
+                }
+                Some(0) => (StatusTone::Info, format!("松开后{folders}")),
+                _ if !takes_files && drag.folders == 0 => (
+                    StatusTone::Warning,
+                    String::from("已归档的对话不能添加文件"),
+                ),
+                _ if !takes_files => (
+                    StatusTone::Warning,
+                    format!("松开后{folders}，已归档的对话不能添加文件"),
+                ),
+                files => {
+                    let files = files.map_or_else(
+                        || String::from("添加文件"),
+                        |files| format!("添加 {files} 个文件"),
+                    );
+                    let separator = if folders.is_empty() { "" } else { "，并" };
+                    (
+                        StatusTone::Info,
+                        format!("松开后{files}{separator}{folders}"),
+                    )
+                }
+            };
+            Some(callout(tabler::UPLOAD, tone, note))
+        },
+    )
+}
+
+fn build_refused_files(store: Store<WorkbenchStore>) -> impl IntoView {
+    const LISTED: usize = 5;
+    let refused = store.conversation().composer().refused_files();
+    dynamic(
+        move || {
+            let active = store.shell().active_conversation_id().get();
+            refused.with(|refused| refused.get(&active).cloned().unwrap_or_default())
+        },
+        move |files| {
+            if files.is_empty() {
+                return None;
+            }
+            let line = |text: String| {
+                widget(
+                    Text::new(text)
+                        .role(TypeRole::Meta)
+                        .color(SemanticColorRole::Muted),
+                )
+            };
+            let mut lines: Vec<_> = files
+                .iter()
+                .take(LISTED)
+                .map(|file| line(format!("{}　{}", file.name, file.reason)))
+                .collect();
+            if files.len() > LISTED {
+                lines.push(line(format!("还有 {} 个", files.len() - LISTED)));
+            }
+            let close = bind_target(
+                widget(IconButton::tool(tabler::X, "关闭提示")).on_cx(|_, _: &Activate, cx| {
+                    cx.dispatch_program_all(DesktopMessage::from(
+                        ConversationMsg::CloseRefusedFiles,
+                    ));
+                }),
+                target_ids::COMPOSER_REFUSED_FILES_CLOSE,
+            );
+            let title = format!("{} 个文件没有添加", files.len());
+            let names = widget(
+                Stack::column(0.0)
+                    .width(LengthSpec::Fill)
+                    .min_width(LengthSpec::Px(0.0))
+                    // Under the title, which stands behind the icon.
+                    .with_layout(|layout| {
+                        let icon = ThemeExpr::from(ThemeToken::Line(LineRole::Line));
+                        layout.theme.padding_left =
+                            Some(icon.plus(ThemeToken::Space(SpacingStep::Md).into()));
+                    }),
+            )
+            .children(lines);
+            Some(
+                callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, title)
+                    .trailing(close)
+                    .actions(names),
+            )
+        },
+    )
 }
 
 /// Whether not all of `draft` may be in sight in the composer.
@@ -187,17 +289,6 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     let tools = store.tools();
     let composer_focused = signal(false);
-
-    let drop_banner = when(
-        move || conv.composer().file_drag_hovering().get(),
-        move || {
-            callout(
-                tabler::UPLOAD,
-                StatusTone::Info,
-                "松开鼠标以添加文件或图片附件",
-            )
-        },
-    );
 
     let edit_banner = when(
         move || conv.composer().editing_user_turn_index().get().is_some(),
@@ -260,6 +351,21 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             } else {
                 (Arc::from(draft.as_str()), TextSelection::caret(draft.len()))
             };
+            let mentions = tools
+                .files()
+                .workspace_files()
+                .with(|files| file_mentions(&source, files));
+            ta.match_spans = mentions
+                .iter()
+                .map(|range| TextMatchSpan::new(range.start, range.len()))
+                .collect();
+            let colored = mentions.into_iter().map(|range| TextSpan {
+                start: range.start,
+                end: range.end,
+                color: SemanticColorRole::AccentOnSoft,
+            });
+            ta.highlight =
+                Some(HighlightRequest::highlight("plaintext").with_overlay(colored.collect()));
             ta.completions = tools.files().workspace_files().with(|files| {
                 build_composer_completions(
                     &source,
@@ -409,15 +515,17 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
             }
         })
         .bind(move |card| {
-            let active = composer_focused.get() || conv.composer().file_drag_hovering().get();
-            card.style.set_border(Some(if active {
+            let would_take = conv.composer().file_drag().get();
+            let would_take = would_take.is_some_and(|drag| drag.files != Some(0));
+            card.style.set_border(Some(if would_take {
+                SemanticColorRole::Accent
+            } else if composer_focused.get() {
                 SemanticColorRole::BorderStrong
             } else {
                 SemanticColorRole::BorderSoft
             }));
         })
         .children((
-            drop_banner,
             edit_banner,
             blocking_banner,
             attachments_row,
@@ -438,6 +546,8 @@ fn build_active_composer_block(store: Store<WorkbenchStore>) -> impl IntoView {
         build_queued_prompts_strip(store),
         super::workplace::build_planned_worktree_strip(store),
         super::workplace::build_parallel_card(store),
+        build_drop_note(store, true),
+        build_refused_files(store),
         card,
         build_composer_footer_bar(store, picker_controls.into_any()),
     ))

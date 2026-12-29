@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,14 +9,15 @@ use lilia_harness::{
     ActiveInterface, AgentContentPart, WorkspaceSandbox,
     attachments_dir as harness_attachments_dir,
     attachments_to_content_parts as harness_attachments_to_content_parts,
-    format_attachment_size as harness_format_attachment_size,
+    detect_mime_type_from_header, format_attachment_size as harness_format_attachment_size,
     format_prompt_with_attachments as harness_format_prompt_with_attachments,
-    prepare_clipboard_image_attachment, prepare_file_attachment,
+    prepare_clipboard_image_attachment, prepare_file_attachment, read_header_magic_bytes,
 };
 use nana_ui::runtime::{TextCompletion, TextCompletionEdit, TextSelection};
 
+use crate::clipboard::ClipboardAttachments;
 use crate::store::{
-    ComposerAttachmentRow, ComposerSkillRow, McpServerExtra, WorkspaceFileEntryRow,
+    ComposerAttachmentRow, ComposerSkillRow, McpServerExtra, RefusedFile, WorkspaceFileEntryRow,
 };
 
 pub use lilia_harness::MAX_ATTACHMENT_BYTES;
@@ -77,25 +79,123 @@ pub fn attachments_dir(home: &Path) -> PathBuf {
     harness_attachments_dir(home)
 }
 
-pub fn persist_file_attachment(
-    home: &Path,
-    source_path: &Path,
-) -> Result<ComposerAttachmentRow, String> {
-    prepare_file_attachment(home, source_path)
-        .map(|prepared| ComposerAttachmentRow::from_prepared(&prepared))
-        .map_err(|err| err.to_string())
+/// What came of files the user gave to the composer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddedFiles {
+    /// Paths in the workspace, which the message refers to instead of carrying a copy.
+    pub mentions: Vec<String>,
+    pub attachments: Vec<ComposerAttachmentRow>,
+    pub refused: Vec<RefusedFile>,
+    pub note: Option<(&'static str, String)>,
 }
 
-pub fn persist_clipboard_image(
-    home: &Path,
-    png_bytes: &[u8],
-) -> Result<ComposerAttachmentRow, String> {
-    prepare_clipboard_image_attachment(home, png_bytes)
-        .map(|prepared| ComposerAttachmentRow::from_prepared(&prepared))
-        .map_err(|err| err.to_string())
+pub fn add_files(home: &Path, workspace: Option<&Path>, paths: &[PathBuf]) -> AddedFiles {
+    let mut added = AddedFiles::default();
+    for path in paths {
+        match add_file(home, workspace, path) {
+            Ok(AddedFile::Mention(path)) => added.mentions.push(path),
+            Ok(AddedFile::Attachment(row)) => added.attachments.push(row),
+            Err(reason) => added.refused.push(RefusedFile {
+                name: path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned(),
+                reason: reason.to_owned(),
+            }),
+        }
+    }
+    let count = added.mentions.len() + added.attachments.len();
+    if count > 0 {
+        added.note = Some(("success", format!("已添加 {count} 个文件")));
+    }
+    added
 }
 
-pub fn pasted_image_toast(row: &ComposerAttachmentRow) -> String {
+enum AddedFile {
+    Mention(String),
+    Attachment(ComposerAttachmentRow),
+}
+
+fn add_file(home: &Path, workspace: Option<&Path>, path: &Path) -> Result<AddedFile, &'static str> {
+    const UNREADABLE: &str = "无法读取";
+    let metadata = fs::metadata(path).map_err(|_| UNREADABLE)?;
+    if metadata.is_dir() {
+        return Err("这是文件夹");
+    }
+    // Reading a pipe would wait for whoever writes to it.
+    if !metadata.is_file() {
+        return Err(UNREADABLE);
+    }
+    let header = read_header_magic_bytes(path).map_err(|_| UNREADABLE)?;
+    let own_path = workspace
+        .and_then(|root| path_within(root, path))
+        .filter(|own| reads_back(own) && !is_sent_as_a_copy(path, &header));
+    if let Some(own) = own_path {
+        return Ok(AddedFile::Mention(own));
+    }
+    if metadata.len() > MAX_ATTACHMENT_BYTES {
+        return Err("超过 20 MB");
+    }
+    prepare_file_attachment(home, path)
+        .map(|prepared| AddedFile::Attachment(ComposerAttachmentRow::from_prepared(&prepared)))
+        .map_err(|_| "无法读取内容")
+}
+
+/// Whether the model gets something from an attached copy that the path in the message would not
+/// give it.
+fn is_sent_as_a_copy(path: &Path, header: &[u8]) -> bool {
+    let mime = detect_mime_type_from_header(path, header);
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    (mime.starts_with("image/") && mime != "image/svg+xml")
+        || mime == "application/pdf"
+        || extension.is_some_and(|extension| {
+            ["docx", "xlsx", "pptx"]
+                .iter()
+                .any(|office| extension.eq_ignore_ascii_case(office))
+        })
+}
+
+/// `location` as a path in the workspace at `root`, if it is there.
+pub fn path_within(root: &Path, location: &Path) -> Option<String> {
+    let root = fs::canonicalize(root).ok()?;
+    let location = fs::canonicalize(location).ok()?;
+    let path = location.strip_prefix(root).ok()?;
+    let names: Option<Vec<_>> = path.iter().map(|name| name.to_str()).collect();
+    Some(names?.join("/"))
+}
+
+/// Whether a mention of `own_path` is taken for that path again when the message is sent.
+fn reads_back(own_path: &str) -> bool {
+    let mention = format_mention_token(own_path);
+    !own_path.contains('\\') && mention_tokens(&mention) == [(0..mention.len(), own_path)]
+}
+
+pub fn add_from_clipboard(
+    home: &Path,
+    workspace: Option<&Path>,
+    found: &ClipboardAttachments,
+) -> AddedFiles {
+    match found {
+        ClipboardAttachments::Files(paths) => add_files(home, workspace, paths),
+        ClipboardAttachments::Png(png) => match prepare_clipboard_image_attachment(home, png) {
+            Ok(prepared) => {
+                let row = ComposerAttachmentRow::from_prepared(&prepared);
+                AddedFiles {
+                    note: Some(("success", pasted_image_toast(&row))),
+                    attachments: vec![row],
+                    ..AddedFiles::default()
+                }
+            }
+            Err(err) => AddedFiles {
+                note: Some(("warning", err.to_string())),
+                ..AddedFiles::default()
+            },
+        },
+    }
+}
+
+fn pasted_image_toast(row: &ComposerAttachmentRow) -> String {
     match (row.width, row.height) {
         (Some(width), Some(height)) => format!("已粘贴剪贴板图片 ({width}×{height})"),
         _ => String::from("已粘贴剪贴板图片"),
@@ -136,58 +236,53 @@ pub fn format_mention_token(rel_path: &str) -> String {
     }
 }
 
-fn extract_mention_tokens(text: &str) -> Vec<String> {
+/// The names behind an `@`, and where each stands with its `@` and quotes.
+fn mention_tokens(text: &str) -> Vec<(Range<usize>, &str)> {
     let mut tokens = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let valid_boundary = if i == 0 {
-                true
-            } else if let Some(prev) = text[..i].chars().next_back() {
-                prev.is_whitespace() || matches!(prev, '(' | '[' | '{' | ',' | ';')
-            } else {
-                false
-            };
-            if valid_boundary {
-                let after_idx = i + 1;
-                if after_idx < bytes.len()
-                    && (bytes[after_idx] == b'"' || bytes[after_idx] == b'\'')
-                {
-                    let quote = bytes[after_idx];
-                    let start = after_idx + 1;
-                    if let Some(rel_end) = bytes[start..].iter().position(|&b| b == quote) {
-                        let rel = text[start..start + rel_end].trim();
-                        if !rel.is_empty() {
-                            tokens.push(rel.to_owned());
-                        }
-                        i = start + rel_end + 1;
-                        continue;
-                    }
-                } else {
-                    let rest = &text[after_idx..];
-                    let end_offset = rest
-                        .char_indices()
-                        .find(|(_, ch)| ch.is_whitespace())
-                        .map(|(idx, _)| idx)
-                        .unwrap_or(rest.len());
-                    let rel =
-                        rest[..end_offset].trim_end_matches([',', '.', ';', ':', ')', ']', '}']);
-                    if !rel.is_empty() {
-                        tokens.push(rel.to_owned());
-                    }
-                    i = after_idx + end_offset;
-                    continue;
-                }
-            }
+    let mut from = 0usize;
+    while let Some(at) = text[from..].find('@').map(|found| from + found) {
+        let after = at + 1;
+        from = after;
+        let opens = text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| prev.is_whitespace() || matches!(prev, '(' | '[' | '{' | ',' | ';'));
+        if !opens {
+            continue;
         }
-        if let Some(ch) = text[i..].chars().next() {
-            i += ch.len_utf8();
+        let rest = &text[after..];
+        if let Some(quote) = rest.chars().next().filter(|ch| matches!(ch, '"' | '\'')) {
+            let Some(length) = rest[1..].find(quote) else {
+                continue;
+            };
+            let end = after + length + 2;
+            tokens.push((at..end, rest[1..=length].trim()));
+            from = end;
         } else {
-            break;
+            let length = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let name = rest[..length].trim_end_matches([',', '.', ';', ':', ')', ']', '}']);
+            tokens.push((at..after + name.len(), name));
+            from = after + length;
         }
     }
+    tokens.retain(|(_, name)| !name.is_empty());
     tokens
+}
+
+fn extract_mention_tokens(text: &str) -> Vec<String> {
+    mention_tokens(text)
+        .into_iter()
+        .map(|(_, name)| name.to_owned())
+        .collect()
+}
+
+/// Where `draft` mentions one of `files`.
+pub fn file_mentions(draft: &str, files: &[WorkspaceFileEntryRow]) -> Vec<Range<usize>> {
+    mention_tokens(draft)
+        .into_iter()
+        .filter(|(_, name)| files.iter().any(|file| !file.is_dir && file.path == *name))
+        .map(|(range, _)| range)
+        .collect()
 }
 
 /// Resolves `@rel_path` and `@"rel path with spaces"` tokens referencing UTF-8 workspace files

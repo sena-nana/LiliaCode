@@ -356,6 +356,7 @@ pub const COMPOSER_REASONING_PREFIX: &str = "lilia.task-session.composer.reasoni
 pub const COMPOSER_PLAN_TOGGLE: &str = "lilia.task-session.composer.plan-toggle";
 pub const COMPOSER_PERMISSION_PREFIX: &str = "lilia.task-session.composer.permission.";
 pub const COMPOSER_EDIT_CANCEL: &str = "lilia.task-session.composer.edit-cancel";
+pub const COMPOSER_REFUSED_FILES_CLOSE: &str = "lilia.task-session.composer.refused-files-close";
 pub const COMPOSER_EDITOR_FILE_SKIP_PREFIX: &str = "lilia.task-session.composer.editor-file-skip.";
 pub const COMPOSER_ATTACHMENT_REMOVE_PREFIX: &str =
     "lilia.task-session.composer.attachment-remove.";

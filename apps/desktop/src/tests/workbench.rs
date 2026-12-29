@@ -6171,7 +6171,8 @@ fn b3_contracts_timeline_attachments_agent_debug_and_automation_wakeup() {
     let temp = tempfile::tempdir().expect("temp dir");
     let png_path = temp.path().join("clip.png");
     super::write_sample_png(&png_path, 2, 2, &[200u8; 16]);
-    let row = crate::composer::persist_file_attachment(temp.path(), &png_path).expect("attach png");
+    let added = crate::composer::add_files(temp.path(), None, &[png_path]);
+    let row = &added.attachments[0];
     let chat_att = row.to_chat_attachment();
     assert_eq!(chat_att.kind, ChatAttachmentKind::File);
     assert_eq!(chat_att.mime.as_deref(), Some("image/png"));

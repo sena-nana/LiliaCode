@@ -458,6 +458,14 @@ impl From<&lilia_harness::HarnessError> for TurnError {
     }
 }
 
+/// The composer that files are meant for, whatever is open by the time they were read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerTarget {
+    /// Empty for a conversation that does not exist yet.
+    pub conversation: String,
+    pub workspace: Option<PathBuf>,
+}
+
 #[derive(Debug)]
 pub enum ConversationMsg {
     PickComposerAttachments,
@@ -679,10 +687,22 @@ pub enum ConversationMsg {
         skill_name: String,
         prompt: String,
     },
-    AttachmentsPrepared {
-        rows: Vec<crate::store::ComposerAttachmentRow>,
-        toast: Option<(&'static str, String)>,
+    /// Files and folders the user let go over a window; without a composer if not over that.
+    FilesDropped {
+        composer: Option<ComposerTarget>,
+        files: Vec<PathBuf>,
+        folders: Vec<PathBuf>,
     },
+    /// How many of the files held over a window are folders.
+    DraggedFoldersCounted {
+        paths: Vec<PathBuf>,
+        folders: usize,
+    },
+    FilesAdded {
+        conversation: String,
+        added: Box<crate::composer::AddedFiles>,
+    },
+    CloseRefusedFiles,
     // --- desktop-chat Wave 2 ConversationMsg additions ---
     SetApprovalRejectionReason {
         action_id: String,
@@ -773,8 +793,7 @@ impl ConversationMsg {
             | Self::ApproveAllPending
             | Self::SetApprovalRejectionReason { .. }
             | Self::UseSkillInComposer(_)
-            | Self::SkillPromptLoaded { .. }
-            | Self::AttachmentsPrepared { .. } => {
+            | Self::SkillPromptLoaded { .. } => {
                 ConversationMutationPolicy::RequiresWritableActiveConversation
             }
             Self::ExecuteSlashCommand(_) => ConversationMutationPolicy::SlashCommand,
@@ -784,6 +803,10 @@ impl ConversationMsg {
             | Self::StreamToolCallStarted { .. }
             | Self::StreamToolCallFinished { .. }
             | Self::TurnFinished { .. }
+            | Self::FilesDropped { .. }
+            | Self::DraggedFoldersCounted { .. }
+            | Self::FilesAdded { .. }
+            | Self::CloseRefusedFiles
             | Self::ComposerFocused
             | Self::StopGeneration
             | Self::StopConversationGeneration(_)

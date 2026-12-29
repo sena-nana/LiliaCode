@@ -14,7 +14,7 @@ use super::tasks::{Policy, Task, TaskKey, TaskOutcome};
 use super::turn::decode_image_rgba8_bytes;
 use super::workbench::hide_all_dock_panes_in_store;
 use super::{DesktopError, LiliaDesktopApp};
-use crate::composer::append_mention;
+use crate::composer::{append_mention, path_within};
 use crate::messages::{ConversationMsg, DesktopMessage, OutputsMsg};
 use crate::store::{
     Answer, ComposerStoreStoreFields, ConversationStoreStoreFields, OutputAct,
@@ -24,13 +24,6 @@ use crate::store::{
 use crate::timeline::rows_leading_to;
 
 const FILE_GONE: &str = "文件已不在";
-
-fn within(root: &Path, location: &Path) -> Option<String> {
-    let root = std::fs::canonicalize(root).ok()?;
-    let location = std::fs::canonicalize(location).ok()?;
-    let path = location.strip_prefix(root).ok()?;
-    Some(path.to_str()?.replace('\\', "/"))
-}
 
 impl LiliaDesktopApp {
     pub(super) fn handle_outputs_message(
@@ -269,7 +262,7 @@ impl LiliaDesktopApp {
     ) -> Result<bool, DesktopError> {
         let own_path = |app: &Self, location: &Path| -> Result<Option<String>, DesktopError> {
             let root = app.active_workspace_root(store)?;
-            Ok(root.and_then(|root| within(&root, location)))
+            Ok(root.and_then(|root| path_within(&root, location)))
         };
         match act {
             OutputAct::ShowStep(step) => {

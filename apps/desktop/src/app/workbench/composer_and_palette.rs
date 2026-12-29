@@ -1,10 +1,12 @@
 use super::*;
 
-use crate::messages::{AutomationMsg, MemoryMsg, PluginMsg, ProjectPageMsg};
+use crate::app::{HeldFiles, NEW_CONVERSATION_DRAFT_KEY};
+use crate::messages::{AutomationMsg, ComposerTarget, MemoryMsg, PluginMsg, ProjectPageMsg};
 use crate::plugin_results::PanelKey;
 use crate::store::PluginsStoreStoreFields;
 
 impl LiliaDesktopApp {
+    /// How many of `paths` the composer took.
     pub fn attach_composer_files(
         &mut self,
         window_id: WindowId,
@@ -21,96 +23,197 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         paths: Vec<PathBuf>,
     ) -> Result<usize, DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(target) = self.composer_target(window_id)? else {
             return Ok(0);
         };
-        let store = session.store;
-        let active_conversation = store.shell().active_conversation_id().get_untracked();
-        if self.guard_conversation_writable(window_id, cx, &active_conversation)? {
-            return Ok(0);
-        }
-        let home = self.harness_read().paths().home().to_path_buf();
-        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
-            let count_hint = paths.len();
-            std::thread::spawn(move || {
-                let mut rows = Vec::new();
-                let mut last_error: Option<String> = None;
-                for path in paths {
-                    match persist_file_attachment(&home, &path) {
-                        Ok(row) => rows.push(row),
-                        Err(err) => last_error = Some(err),
-                    }
-                }
-                let toast = if !rows.is_empty() {
-                    let added = rows.len();
-                    Some((
-                        "success",
-                        if added == 1 {
-                            String::from("已添加 1 个附件")
-                        } else {
-                            format!("已添加 {added} 个附件")
-                        },
-                    ))
-                } else {
-                    last_error.map(|err| ("warning", err))
-                };
-                dispatch_ctx.dispatch(ConversationMsg::AttachmentsPrepared { rows, toast }.into());
-            });
-            return Ok(count_hint);
-        }
-        let mut attachments = store
-            .conversation()
-            .composer()
-            .composer_attachments()
-            .get_untracked();
-        let mut added = 0usize;
-        let mut last_error: Option<String> = None;
-
-        for path in paths {
-            match persist_file_attachment(&home, &path) {
-                Ok(row) => {
-                    attachments.push(row);
-                    added += 1;
-                }
-                Err(err) => {
-                    last_error = Some(err);
-                }
-            }
-        }
-
-        if added > 0 {
-            self.set_active_draft_attachments(window_id, cx, attachments);
-            let msg = if added == 1 {
-                String::from("已添加 1 个附件")
-            } else {
-                format!("已添加 {added} 个附件")
-            };
-            self.show_toast(store, "success", msg);
-            cx.flush_reactive()?;
-            self.sync_window_toast(window_id, cx)?;
-        } else if let Some(err) = last_error {
-            self.show_toast(store, "warning", err);
-            cx.flush_reactive()?;
-            self.sync_window_toast(window_id, cx)?;
-        } else {
-            cx.flush_reactive()?;
-        }
-        Ok(added)
+        self.attach_files_to(window_id, cx, context, target, paths)
     }
 
-    /// Non-destructively inspects the clipboard for image/file attachments during `Ctrl+V`.
-    /// If the clipboard only holds plain text (or is empty), returns `Ok(false)` silently
-    /// without showing any toast so standard text paste proceeds unimpeded.
+    /// The composer of what is open now, for files that take a while to read.
+    pub(in crate::app) fn composer_target(
+        &mut self,
+        window_id: WindowId,
+    ) -> Result<Option<ComposerTarget>, DesktopError> {
+        let Some(session) = self.windows.get_mut(&window_id) else {
+            return Ok(None);
+        };
+        let store = session.store;
+        let conversation = store.shell().active_conversation_id().get_untracked();
+        if conversation.is_empty() {
+            session.begun_conversation = None;
+        }
+        let workspace = self.active_workspace_root(store)?;
+        Ok(Some(ComposerTarget {
+            conversation,
+            workspace,
+        }))
+    }
+
+    fn attach_files_to(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        target: ComposerTarget,
+        paths: Vec<PathBuf>,
+    ) -> Result<usize, DesktopError> {
+        if self.guard_conversation_writable(window_id, cx, &target.conversation)? {
+            return Ok(0);
+        }
+        let count = paths.len();
+        let added =
+            self.add_to_composer(window_id, cx, context, target, move |home, workspace| {
+                add_files(home, workspace, &paths)
+            })?;
+        Ok(added.unwrap_or(count))
+    }
+
+    pub(in crate::app) fn take_dropped(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        composer: Option<ComposerTarget>,
+        files: Vec<PathBuf>,
+        folders: Vec<PathBuf>,
+    ) -> Result<(), DesktopError> {
+        if let Some(target) = composer.filter(|_| !files.is_empty()) {
+            let is_open = self.live_store(window_id, cx).is_some_and(|store| {
+                store.shell().active_conversation_id().get_untracked() == target.conversation
+            });
+            match self.attach_files_to(window_id, cx, context, target, files) {
+                Ok(_) if is_open => self.focus_composer(window_id, cx),
+                Ok(_) => {}
+                Err(err) => self.record_error_status(window_id, cx, &err),
+            }
+        }
+        for folder in folders {
+            if let Err(err) = self.open_project_folder(window_id, cx, &folder.to_string_lossy()) {
+                self.record_error_status(window_id, cx, &err);
+            }
+        }
+        cx.flush_reactive()?;
+        Ok(())
+    }
+
+    /// Runs `add`, in the background where there is one, and gives what it found to `target`.
+    fn add_to_composer(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        target: ComposerTarget,
+        add: impl FnOnce(&Path, Option<&Path>) -> AddedFiles + Send + 'static,
+    ) -> Result<Option<usize>, DesktopError> {
+        let ComposerTarget {
+            conversation,
+            workspace,
+        } = target;
+        let home = self.harness_read().paths().home().to_path_buf();
+        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+            std::thread::spawn(move || {
+                let added = Box::new(add(&home, workspace.as_deref()));
+                dispatch_ctx.dispatch(
+                    ConversationMsg::FilesAdded {
+                        conversation,
+                        added,
+                    }
+                    .into(),
+                );
+            });
+            return Ok(None);
+        }
+        let added = add(&home, workspace.as_deref());
+        let count = added.mentions.len() + added.attachments.len();
+        self.take_added_files(window_id, cx, None, &conversation, added)?;
+        Ok(Some(count))
+    }
+
+    pub(in crate::app) fn take_added_files(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        context: Option<&RuntimeProgramContext<DesktopMessage>>,
+        conversation: &str,
+        added: AddedFiles,
+    ) -> Result<(), DesktopError> {
+        let Some(session) = self.windows.get(&window_id) else {
+            return Ok(());
+        };
+        let store = session.store;
+        let begun = session.begun_conversation.clone().unwrap_or_default();
+        let conversation = if conversation.is_empty() {
+            begun
+        } else {
+            conversation.to_owned()
+        };
+        let AddedFiles {
+            mentions,
+            attachments: rows,
+            refused,
+            note,
+        } = added;
+        let is_open = store.shell().active_conversation_id().get_untracked() == conversation;
+        let composer = store.conversation().composer();
+        let key = match conversation.as_str() {
+            "" => NEW_CONVERSATION_DRAFT_KEY,
+            conversation => conversation,
+        };
+        if !(mentions.is_empty() && rows.is_empty()) {
+            let (draft, mut attachments) = if is_open {
+                (
+                    composer.draft_prompt().get_untracked(),
+                    composer.composer_attachments().get_untracked(),
+                )
+            } else {
+                let kept = self.persistence.conversation_draft(key).cloned();
+                kept.unwrap_or_default()
+            };
+            let draft = mentions
+                .iter()
+                .fold(draft, |draft, path| append_mention(&draft, path));
+            attachments.extend(rows.iter().cloned());
+            if is_open {
+                composer.draft_prompt().set_if_changed(draft.clone());
+                composer
+                    .composer_attachments()
+                    .set_if_changed(attachments.clone());
+                self.schedule_attachment_thumbnails(window_id, context, &rows);
+            }
+            // An edit of a sent message is not the draft of the conversation.
+            let is_edit = is_open && self.composer.pre_edit_drafts.contains_key(&conversation);
+            if !is_edit {
+                self.persistence
+                    .set_conversation_draft(key, draft, attachments);
+                self.persist_drafts_sync();
+            }
+        }
+        if let Some((tone, note)) = note.filter(|_| is_open) {
+            self.show_toast(store, tone, note);
+        }
+        composer.refused_files().update(|shown| {
+            if refused.is_empty() {
+                shown.remove(&conversation);
+            } else {
+                shown.insert(conversation, refused);
+            }
+        });
+        cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
+        Ok(())
+    }
+
+    /// Adds the image or the files of the clipboard during `Ctrl+V`. If it holds only text or is
+    /// empty, returns `Ok(false)` silently, so that pasting text goes on.
     pub(super) fn try_paste_clipboard_attachments_for_shortcut(
         &mut self,
         window_id: WindowId,
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<bool, DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(false);
         };
-        let store = session.store;
         let active_conversation = store.shell().active_conversation_id().get_untracked();
         if self
             .conversation_read_only_reason(store, &active_conversation)
@@ -118,46 +221,16 @@ impl LiliaDesktopApp {
         {
             return Ok(false);
         }
-        let clipboard = crate::clipboard::host();
-        let Some(found) = crate::clipboard::read_attachments(&clipboard) else {
+        let Some(found) = crate::clipboard::read_attachments(&crate::clipboard::host()) else {
             return Ok(false);
         };
-        let home = self.harness_read().paths().home().to_path_buf();
-        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
-            std::thread::spawn(move || {
-                let (rows, toast) = persist_clipboard_attachments_blocking(&home, found);
-                dispatch_ctx.dispatch(ConversationMsg::AttachmentsPrepared { rows, toast }.into());
-            });
-            return Ok(true);
-        }
-        match found {
-            ClipboardAttachments::Png(png) => match persist_clipboard_image(&home, &png) {
-                Ok(row) => {
-                    let msg = pasted_image_toast(&row);
-                    let mut attachments = store
-                        .conversation()
-                        .composer()
-                        .composer_attachments()
-                        .get_untracked();
-                    attachments.push(row);
-                    self.set_active_draft_attachments(window_id, cx, attachments);
-                    self.show_toast(store, "success", msg);
-                    cx.flush_reactive()?;
-                    self.sync_window_toast(window_id, cx)?;
-                    Ok(true)
-                }
-                Err(err) => {
-                    self.show_toast(store, "warning", err);
-                    cx.flush_reactive()?;
-                    self.sync_window_toast(window_id, cx)?;
-                    Ok(false)
-                }
-            },
-            ClipboardAttachments::Files(paths) => {
-                let added = self.attach_composer_files(window_id, cx, paths)?;
-                Ok(added > 0)
-            }
-        }
+        let Some(target) = self.composer_target(window_id)? else {
+            return Ok(false);
+        };
+        self.add_to_composer(window_id, cx, context, target, move |home, workspace| {
+            add_from_clipboard(home, workspace, &found)
+        })?;
+        Ok(true)
     }
 
     pub fn paste_clipboard_attachments(
@@ -174,94 +247,80 @@ impl LiliaDesktopApp {
         cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<bool, DesktopError> {
-        let Some(session) = self.windows.get(&window_id) else {
+        let Some(store) = self.live_store(window_id, cx) else {
             return Ok(false);
         };
-        let store = session.store;
         let active_conversation = store.shell().active_conversation_id().get_untracked();
         if self.guard_conversation_writable(window_id, cx, &active_conversation)? {
             return Ok(false);
         }
-        let home = self.harness_read().paths().home().to_path_buf();
+        let Some(target) = self.composer_target(window_id)? else {
+            return Ok(false);
+        };
         let clipboard = crate::clipboard::host();
-        if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
+        let added =
+            self.add_to_composer(window_id, cx, context, target, move |home, workspace| {
+                match crate::clipboard::read_attachments(&clipboard) {
+                    Some(found) => add_from_clipboard(home, workspace, &found),
+                    None => AddedFiles {
+                        note: Some(("info", String::from("剪贴板中没有可粘贴的图片或文件"))),
+                        ..AddedFiles::default()
+                    },
+                }
+            })?;
+        Ok(added != Some(0))
+    }
+
+    /// Notes what the user holds over a window. Which of it are folders is looked up once, and not
+    /// here: a network drive that is gone answers late.
+    pub(in crate::app) fn hold_files(
+        &mut self,
+        context: &RuntimeProgramContext<DesktopMessage>,
+        paths: &[PathBuf],
+        over_composer: bool,
+    ) {
+        let held = self.composer.file_drag.as_mut();
+        if let Some(held) = held.filter(|held| held.paths == paths) {
+            held.over_composer = over_composer;
+            return;
+        }
+        let paths = paths.to_vec();
+        self.composer.file_drag = Some(HeldFiles {
+            paths: paths.clone(),
+            folders: paths.is_empty().then_some(0),
+            over_composer,
+        });
+        if !paths.is_empty() {
+            let context = context.clone();
             std::thread::spawn(move || {
-                let (rows, toast) = match crate::clipboard::read_attachments(&clipboard) {
-                    Some(ClipboardAttachments::Png(png)) => {
-                        match persist_clipboard_image(&home, &png) {
-                            Ok(row) => {
-                                let toast = pasted_image_toast(&row);
-                                (vec![row], Some(("success", toast)))
-                            }
-                            Err(err) => (Vec::new(), Some(("warning", err))),
-                        }
-                    }
-                    Some(ClipboardAttachments::Files(paths)) => {
-                        let mut rows = Vec::new();
-                        let mut last_error: Option<String> = None;
-                        for path in paths {
-                            match persist_file_attachment(&home, &path) {
-                                Ok(row) => rows.push(row),
-                                Err(err) => last_error = Some(err),
-                            }
-                        }
-                        let toast = if !rows.is_empty() {
-                            let added = rows.len();
-                            Some((
-                                "success",
-                                if added == 1 {
-                                    String::from("已添加 1 个附件")
-                                } else {
-                                    format!("已添加 {added} 个附件")
-                                },
-                            ))
-                        } else {
-                            last_error.map(|err| ("warning", err))
-                        };
-                        (rows, toast)
-                    }
-                    None => (
-                        Vec::new(),
-                        Some(("info", String::from("剪贴板中没有可粘贴的图片或文件"))),
-                    ),
-                };
-                dispatch_ctx.dispatch(ConversationMsg::AttachmentsPrepared { rows, toast }.into());
+                let folders = paths.iter().filter(|path| path.is_dir()).count();
+                context.dispatch(ConversationMsg::DraggedFoldersCounted { paths, folders }.into());
             });
-            return Ok(true);
         }
-        match crate::clipboard::read_attachments(&clipboard) {
-            Some(ClipboardAttachments::Png(png)) => match persist_clipboard_image(&home, &png) {
-                Ok(row) => {
-                    let msg = pasted_image_toast(&row);
-                    let mut attachments = store
-                        .conversation()
-                        .composer()
-                        .composer_attachments()
-                        .get_untracked();
-                    attachments.push(row);
-                    self.set_active_draft_attachments(window_id, cx, attachments);
-                    self.show_toast(store, "success", msg);
-                    cx.flush_reactive()?;
-                    self.sync_window_toast(window_id, cx)?;
-                    Ok(true)
-                }
-                Err(err) => {
-                    self.show_toast(store, "warning", err);
-                    cx.flush_reactive()?;
-                    self.sync_window_toast(window_id, cx)?;
-                    Ok(false)
-                }
-            },
-            Some(ClipboardAttachments::Files(paths)) => {
-                let added = self.attach_composer_files(window_id, cx, paths)?;
-                Ok(added > 0)
-            }
-            None => {
-                self.show_toast(store, "info", "剪贴板中没有可粘贴的图片或文件");
-                let _ = cx.flush_reactive();
-                Ok(false)
-            }
+    }
+
+    /// Tells what a release would do with the files held over the window.
+    pub(in crate::app) fn show_file_drag(&self, window_id: WindowId, cx: &mut AppContext) -> bool {
+        let Some(session) = self.windows.get(&window_id) else {
+            return false;
+        };
+        let drag = self.composer.file_drag.as_ref().and_then(|held| {
+            let folders = held.folders?;
+            let files = match held.paths.len() {
+                _ if !held.over_composer => Some(0),
+                0 => None,
+                all => Some(all - folders),
+            };
+            let is_taken = files != Some(0) || folders > 0;
+            is_taken.then_some(FileDrag { files, folders })
+        });
+        let shown = session.store.conversation().composer().file_drag();
+        if shown.get_untracked() == drag {
+            return false;
         }
+        shown.set(drag);
+        let _ = cx.flush_reactive();
+        true
     }
 
     pub fn remove_composer_attachment(
@@ -1835,48 +1894,6 @@ impl LiliaDesktopApp {
             }
             cx.flush_reactive()?;
             Ok(true)
-        }
-    }
-}
-
-pub(super) fn persist_clipboard_attachments_blocking(
-    home: &Path,
-    found: ClipboardAttachments,
-) -> (
-    Vec<crate::store::ComposerAttachmentRow>,
-    Option<(&'static str, String)>,
-) {
-    match found {
-        ClipboardAttachments::Png(png) => match persist_clipboard_image(home, &png) {
-            Ok(row) => {
-                let toast = pasted_image_toast(&row);
-                (vec![row], Some(("success", toast)))
-            }
-            Err(err) => (Vec::new(), Some(("warning", err))),
-        },
-        ClipboardAttachments::Files(paths) => {
-            let mut rows = Vec::new();
-            let mut last_error: Option<String> = None;
-            for path in paths {
-                match persist_file_attachment(home, &path) {
-                    Ok(row) => rows.push(row),
-                    Err(err) => last_error = Some(err),
-                }
-            }
-            let toast = if !rows.is_empty() {
-                let added = rows.len();
-                Some((
-                    "success",
-                    if added == 1 {
-                        String::from("已添加 1 个附件")
-                    } else {
-                        format!("已添加 {added} 个附件")
-                    },
-                ))
-            } else {
-                last_error.map(|err| ("warning", err))
-            };
-            (rows, toast)
         }
     }
 }

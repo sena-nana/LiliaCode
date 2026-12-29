@@ -473,11 +473,14 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
     }
 
     // 2. File attachment persistence under $LILIA_HOME/artifacts/attachments/
+    let outside = tempfile::tempdir().expect("temp dir");
+    let readme = outside.path().join("README.md");
+    std::fs::write(&readme, "# outside").expect("write README.md");
     let added = app
         .attach_composer_files(
             WindowId::PRIMARY,
             document.context_mut(),
-            vec![workspace.path().join("README.md")],
+            vec![readme.clone()],
         )
         .expect("attach README.md");
     assert_eq!(added, 1);
@@ -551,7 +554,7 @@ fn m8_composer_attachments_png_clipboard_mentions_and_slash_commands() {
 
     let file_transfer = nana_ui_platform::DataTransfer::from_files(
         nana_ui_platform::TransferOrigin::External,
-        &[workspace.path().join("README.md")],
+        &[readme],
     );
     nana_ui_platform::write_shared_clipboard_transfer(&clipboard, &file_transfer)
         .expect("seed clipboard files");
