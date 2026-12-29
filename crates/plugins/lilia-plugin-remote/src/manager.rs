@@ -806,7 +806,7 @@ impl RemoteControlManager {
             // persisted per-device HMAC signing key (survives host restarts).
             let Some(dev_id) = claimed_device else {
                 return Err(RemoteError::unauthorized(
-                    "HMAC signature authentication requires X-Lilia-Device-Id or envelope deviceId",
+                    "HMAC signature authentication requires X-Lilia-Device-Id",
                 ));
             };
             let active_dev = guard
@@ -902,18 +902,26 @@ impl RemoteControlManager {
         Ok(authenticated_device_id)
     }
 
-    /// Authenticates an HTTP `/dispatch` request (Bearer token and/or HMAC-SHA256 signature)
-    /// and executes the validated envelope via `handler`.
-    pub fn dispatch_authenticated_envelope(
+    /// Authenticates an HTTP `/dispatch` request by its headers (Bearer token and/or HMAC-SHA256
+    /// signature) and executes the envelope in `raw_body` via `handler`.
+    ///
+    /// The body is not parsed for anyone who has not logged in.
+    pub fn dispatch_authenticated(
         &self,
         auth: &RemoteAuthHeaders,
         raw_body: &[u8],
-        envelope: RemoteDispatchEnvelope,
         handler: &dyn RemoteCommandHandler,
     ) -> Result<Value, RemoteError> {
+        let device_id = self.authenticate_request(auth, raw_body, None)?;
+        let envelope: RemoteDispatchEnvelope = serde_json::from_slice(raw_body).map_err(|err| {
+            RemoteError::invalid_request(format!("invalid /dispatch JSON body: {err}"))
+        })?;
         validate_dispatch_envelope(&envelope)?;
-        let device_id =
-            self.authenticate_request(auth, raw_body, Some(envelope.device_id.trim()))?;
+        if envelope.device_id.trim() != device_id {
+            return Err(RemoteError::forbidden(
+                "authentication does not match deviceId",
+            ));
+        }
         handler.handle(&device_id, envelope.request)
     }
 

@@ -190,6 +190,62 @@ fn signed_headers(token: &str, body: &[u8]) -> String {
     )
 }
 
+/// A body nested far beyond the depth a JSON parser may follow.
+fn too_deep_body(device: &str, layers: usize) -> Vec<u8> {
+    let mut request = String::from("1");
+    for _ in 0..layers {
+        let text = format!("{}{request}{}", "[".repeat(120), "]".repeat(120));
+        let text = text.replace('\\', "\\u005c").replace('"', "\\u0022");
+        request = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    format!(
+        r#"{{"id":"1","protocolVersion":1,"sentAt":1,"deviceId":"{device}","request":{request}}}"#
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn a_body_nested_too_deep_is_refused_and_the_bridge_goes_on() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = open_enabled(dir.path());
+    let bridge = start(&manager, Ipv4Addr::UNSPECIFIED).await;
+    let addr = lan_addr(&bridge);
+    let ticket = manager
+        .start_pairing(&bridge.bridge_url())
+        .expect("start pairing");
+    let link = pairing_query(&ticket.pairing_uri);
+    let send = async |path, headers: String, body: Vec<u8>| {
+        let stream = connect_pinned(addr, &link["fp"]).await.expect("pinned TLS");
+        exchange(stream, "POST", path, &headers, &body).await
+    };
+
+    let deep = too_deep_body("phone", 100);
+    let (status, reply) = send("/dispatch", String::new(), deep.clone()).await;
+    assert_eq!(status, 401, "{reply}");
+    let unknown = String::from("Authorization: Bearer unknown\r\n");
+    let (status, reply) = send("/dispatch", unknown.clone(), deep.clone()).await;
+    assert_eq!(status, 401, "{reply}");
+    // Whoever has not logged in learns nothing about the body, not even that it is no JSON.
+    let (status, reply) = send("/dispatch", unknown, b"no JSON".to_vec()).await;
+    assert_eq!(status, 401, "{reply}");
+    // `/pair` takes far smaller bodies.
+    let (status, reply) = send("/pair", String::new(), too_deep_body("phone", 20)).await;
+    assert_eq!(status, 400, "{reply}");
+
+    let (status, paired) = send("/pair", String::new(), pair_body(&link, "phone")).await;
+    assert_eq!(status, 200, "{paired}");
+    let token = paired["authToken"].as_str().expect("token");
+    let (status, reply) = send("/dispatch", signed_headers(token, &deep), deep).await;
+    assert_eq!(status, 400, "{reply}");
+
+    let other = dispatch_body("other");
+    let (status, reply) = send("/dispatch", signed_headers(token, &other), other).await;
+    assert_eq!(status, 403, "{reply}");
+    let body = dispatch_body("phone");
+    let (status, reply) = send("/dispatch", signed_headers(token, &body), body).await;
+    assert_eq!(status, 200, "{reply}");
+}
+
 #[tokio::test]
 async fn pairing_link_pins_tls_and_only_signed_requests_are_served() {
     let dir = tempfile::tempdir().expect("tempdir");

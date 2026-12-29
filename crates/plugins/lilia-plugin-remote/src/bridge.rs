@@ -17,12 +17,13 @@ use crate::manager::RemoteControlManager;
 use crate::protocol::{
     BridgePublicStatus, DEFAULT_SSE_HEARTBEAT_MS, HEADER_AUTHORIZATION, HEADER_DEVICE_ID,
     HEADER_LAST_EVENT_ID, HEADER_SIGNATURE, HEADER_TIMESTAMP, PairDeviceInput, PairedDeviceSummary,
-    RemoteAuthHeaders, RemoteBridgeEvent, RemoteCommandHandler, RemoteDispatchEnvelope,
-    RemoteError,
+    RemoteAuthHeaders, RemoteBridgeEvent, RemoteCommandHandler, RemoteError,
 };
 
 /// Maximum HTTP request body size accepted by the local bridge (1 MiB).
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum body size of every route that is served without a login.
+const MAX_OPEN_BODY_BYTES: usize = 16 * 1024;
 /// Default overall socket read timeout for incoming HTTP requests (prevents Slowloris hangs).
 pub const DEFAULT_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default sliding-window rate limit for `POST /pair` (requests per minute).
@@ -670,12 +671,17 @@ async fn read_http_request_with_timeout<S: AsyncRead + Unpin>(
         ));
     }
 
-    if content_length > MAX_BODY_BYTES {
+    let max_body_bytes = if path == "/dispatch" {
+        MAX_BODY_BYTES
+    } else {
+        MAX_OPEN_BODY_BYTES
+    };
+    if content_length > max_body_bytes {
         return Err((
             413,
             "Payload Too Large",
             RemoteError::invalid_request(format!(
-                "request body exceeds {MAX_BODY_BYTES} byte limit"
+                "request body exceeds {max_body_bytes} byte limit"
             )),
         ));
     }
@@ -996,21 +1002,8 @@ async fn route_request(
             }
             let auth = req.auth_headers();
             let raw_body = req.body;
-            let envelope: RemoteDispatchEnvelope = match serde_json::from_slice(&raw_body) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    return error_response(RemoteError::invalid_request(format!(
-                        "invalid /dispatch JSON body: {err}"
-                    )));
-                }
-            };
             let res = tokio::task::spawn_blocking(move || {
-                manager.dispatch_authenticated_envelope(
-                    &auth,
-                    &raw_body,
-                    envelope,
-                    handler.as_ref(),
-                )
+                manager.dispatch_authenticated(&auth, &raw_body, handler.as_ref())
             })
             .await;
             match res {
