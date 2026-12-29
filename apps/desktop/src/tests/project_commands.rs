@@ -8,7 +8,7 @@ use nana_ui_devtools::offscreen::{OffscreenSnapshots, gpu_probe};
 use nana_ui_platform::WindowId;
 use serde_json::{Value, json};
 
-use super::desk::{Desk, repository, snapshot};
+use super::desk::{Desk, VIEWPORT, repository, snapshot};
 use super::support::{ScriptedAdapter, text};
 use super::workplace::Beside;
 use crate::messages::{CodingMsg, SettingsMsg, ShellMsg};
@@ -23,7 +23,7 @@ fn open(home: &Path, root: &Path) -> Desk {
     Desk::open(home, root, &adapter)
 }
 
-fn asked(desk: &Desk) -> Option<ProjectCommandsPrompt> {
+pub(super) fn asked(desk: &Desk) -> Option<ProjectCommandsPrompt> {
     desk.store().shell().project_commands().get_untracked()
 }
 
@@ -286,6 +286,9 @@ fn the_question_fits_in_both_themes() {
             );
         };
         shot(&mut desk, "first");
+        desk.viewport.width = 720;
+        shot(&mut desk, "first-narrow");
+        desk.viewport = VIEWPORT;
         let prompt = asked(&desk).unwrap();
         {
             let harness = desk.app.harness_arc();
@@ -294,6 +297,7 @@ fn the_question_fits_in_both_themes() {
             harness
                 .answer_project_commands(&root, commands, true)
                 .unwrap();
+            harness.set_code_hints(&root, true).unwrap();
         }
         desk.store().shell().project_commands().set(None);
         let mut changed = postgres.clone();

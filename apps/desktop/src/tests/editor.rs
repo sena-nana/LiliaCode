@@ -20,7 +20,7 @@ use crate::store::{
 use crate::target_ids;
 
 /// Shows `path` in the editor of the conversation on screen.
-fn open_file(desk: &mut Desk, path: &str) {
+pub(super) fn open_file(desk: &mut Desk, path: &str) {
     let cx = desk.document.context_mut();
     desk.app
         .open_activity_detail(WindowId::PRIMARY, cx, WorkbenchTab::Files, None)
@@ -30,7 +30,39 @@ fn open_file(desk: &mut Desk, path: &str) {
         .expect("open file");
 }
 
-fn type_text(desk: &mut Desk, content: &str) {
+/// Sets up a language server for Rust that leaves a line in `language-server.log` when it starts and
+/// when it ends.
+pub(super) fn language_server(home: &Path) {
+    let server = home.join(if cfg!(windows) { "lsp.exe" } else { "lsp" });
+    let compiled =
+        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../crates/plugins/lilia-plugin-coding/tests/fixtures/lsp_server.rs"
+            ))
+            .arg("-o")
+            .arg(&server)
+            .status()
+            .unwrap();
+    assert!(compiled.success());
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::write(
+        home.join("config/lsp.json"),
+        json!({ "servers": [LspServerConfig {
+            language_id: String::from("rust"),
+            command: server.to_string_lossy().into_owned(),
+            args: vec![home.join("language-server.log").to_string_lossy().into_owned()],
+            extensions: vec![String::from("rs")],
+            enabled: true,
+            timeout_ms: 20_000,
+            initialization_options: None,
+        }] })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+pub(super) fn type_text(desk: &mut Desk, content: &str) {
     desk.send(CodingMsg::ReplaceSelectedFileContent(content.to_owned()));
 }
 
@@ -92,39 +124,12 @@ fn text_typed_during_a_save_stays_unsaved() {
 fn a_definition_is_looked_up_in_the_text_of_the_editor() {
     let home = tempfile::tempdir().unwrap();
     let workspace = repository();
-    let server = home
-        .path()
-        .join(if cfg!(windows) { "lsp.exe" } else { "lsp" });
-    let compiled =
-        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../crates/plugins/lilia-plugin-coding/tests/fixtures/lsp_server.rs"
-            ))
-            .arg("-o")
-            .arg(&server)
-            .status()
-            .unwrap();
-    assert!(compiled.success());
-    std::fs::create_dir(home.path().join("config")).unwrap();
-    std::fs::write(
-        home.path().join("config/lsp.json"),
-        json!({ "servers": [LspServerConfig {
-            language_id: String::from("rust"),
-            command: server.to_string_lossy().into_owned(),
-            args: Vec::new(),
-            extensions: vec![String::from("rs")],
-            enabled: true,
-            timeout_ms: 5_000,
-            initialization_options: None,
-        }] })
-        .to_string(),
-    )
-    .unwrap();
+    language_server(home.path());
     std::fs::write(workspace.path().join("src/a.rs"), "fn helper() {}\n").unwrap();
     let adapter = ScriptedAdapter::new(vec![text("完成")]);
     let mut desk = Desk::open(home.path(), workspace.path(), &adapter);
     desk.conversation(&adapter, "one", &[]);
+    desk.send(CodingMsg::SetCodeHints(true));
     open_file(&mut desk, "src/a.rs");
     type_text(&mut desk, "// new\n// lines\nfn helper() {}\n");
 

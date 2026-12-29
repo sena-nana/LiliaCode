@@ -165,7 +165,6 @@ impl LiliaDesktopApp {
                                     rel_path: trimmed,
                                     mtime_nanos,
                                     content_hash,
-                                    lsp_status: String::from("语言服务：不适用"),
                                     is_image: true,
                                     image_width: width,
                                     image_height: height,
@@ -187,30 +186,16 @@ impl LiliaDesktopApp {
                         let (mtime_nanos, content_hash) =
                             compute_workspace_file_mtime_and_hash(&root, &trimmed)
                                 .unwrap_or((0, 0));
-                        let (diagnostics, lsp_status) = if !active_project.is_empty() {
-                            WorkspaceSandbox::new(&root)
-                                .ok()
-                                .map(|sandbox| {
-                                    let _ = lsp_manager
-                                        .sync_open_document(&sandbox, &trimmed, &content);
-                                    let status =
-                                        describe_lsp_status(&lsp_manager, &sandbox, &trimmed);
-                                    let diags = if !readonly {
-                                        collect_lsp_diagnostic_rows(
-                                            &lsp_manager,
-                                            &sandbox,
-                                            &trimmed,
-                                            false,
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                    (diags, status)
-                                })
-                                .unwrap_or((None, String::from("语言服务：未配置")))
-                        } else {
-                            (None, String::from("语言服务：未配置"))
-                        };
+                        let sandbox = (!active_project.is_empty())
+                            .then(|| WorkspaceSandbox::new(&root).ok())
+                            .flatten();
+                        let diagnostics = sandbox.and_then(|sandbox| {
+                            let _ = lsp_manager.sync_open_document(&sandbox, &trimmed, &content);
+                            if readonly {
+                                return None;
+                            }
+                            collect_lsp_diagnostic_rows(&lsp_manager, &sandbox, &trimmed, false)
+                        });
                         dispatch_ctx.dispatch(
                             CodingMsg::WorkspaceFileLoaded {
                                 project_id: active_project.clone(),
@@ -230,7 +215,6 @@ impl LiliaDesktopApp {
                                 rel_path: trimmed,
                                 mtime_nanos,
                                 content_hash,
-                                lsp_status,
                                 is_image: false,
                                 image_width: 0,
                                 image_height: 0,
@@ -281,11 +265,6 @@ impl LiliaDesktopApp {
                 .open_files_project_id()
                 .set(active_project);
             Self::load_tab_into_selected_fields(store, &tab);
-            store
-                .tools()
-                .files()
-                .lsp_status_label()
-                .set(String::from("语言服务：不适用"));
             cx.flush_reactive()?;
             return Ok(());
         }
@@ -321,11 +300,6 @@ impl LiliaDesktopApp {
             .open_files_project_id()
             .set(active_project);
         Self::load_tab_into_selected_fields(store, &tab);
-        if let Ok(sandbox) = WorkspaceSandbox::new(&root) {
-            let lsp_manager = self.harness_read().lsp_manager();
-            let status = describe_lsp_status(&lsp_manager, &sandbox, &tab.path);
-            store.tools().files().lsp_status_label().set(status);
-        }
         cx.flush_reactive()?;
         Ok(())
     }
@@ -668,14 +642,12 @@ impl LiliaDesktopApp {
                 );
                 if let Ok(sandbox) = sandbox
                     && saved
+                    && let Some(diagnostics) =
+                        collect_lsp_diagnostic_rows(&lsp_manager, &sandbox, &rel_path, true)
                 {
-                    let diagnostics =
-                        collect_lsp_diagnostic_rows(&lsp_manager, &sandbox, &rel_path, true);
                     dispatch_ctx.dispatch(
-                        CodingMsg::LspStatusUpdated {
+                        CodingMsg::LspDiagnosticsUpdated {
                             project_id: active_project,
-                            status_label: describe_lsp_status(&lsp_manager, &sandbox, &rel_path),
-                            rel_path,
                             diagnostics,
                         }
                         .into(),
@@ -1970,18 +1942,14 @@ impl LiliaDesktopApp {
                         );
                     }
                 }
-                if let Ok(sandbox) = WorkspaceSandbox::new(&root) {
-                    let status_label = describe_lsp_status(&lsp_manager, &sandbox, &rel_owned);
-                    let diagnostics = if !readonly {
+                if !readonly
+                    && let Ok(sandbox) = WorkspaceSandbox::new(&root)
+                    && let Some(diagnostics) =
                         collect_lsp_diagnostic_rows(&lsp_manager, &sandbox, &rel_owned, false)
-                    } else {
-                        None
-                    };
+                {
                     dispatch_ctx.dispatch(
-                        CodingMsg::LspStatusUpdated {
+                        CodingMsg::LspDiagnosticsUpdated {
                             project_id: active_project,
-                            rel_path: rel_owned,
-                            status_label,
                             diagnostics,
                         }
                         .into(),
@@ -1992,20 +1960,6 @@ impl LiliaDesktopApp {
             && let Some(root) = self.active_workspace_root(store)?
         {
             self.check_open_tabs_disk_conflicts_sync(store, &root);
-            if let Ok(sandbox) = WorkspaceSandbox::new(&root) {
-                let lsp_manager = self.harness_read().lsp_manager();
-                store
-                    .tools()
-                    .files()
-                    .lsp_status_label()
-                    .set(describe_lsp_status(&lsp_manager, &sandbox, &tab.path));
-            }
-        } else if tab.is_image {
-            store
-                .tools()
-                .files()
-                .lsp_status_label()
-                .set(String::from("语言服务：不适用"));
         }
         cx.flush_reactive()?;
         Ok(())
@@ -2069,6 +2023,7 @@ impl LiliaDesktopApp {
             .files()
             .pending_close_dirty_tab()
             .set(String::new());
+        let mut is_saved = false;
         if save {
             let tabs = store.tools().files().open_files().get_untracked();
             if let Some(tab) = tabs.iter().find(|t| t.path == rel_path) {
@@ -2085,11 +2040,7 @@ impl LiliaDesktopApp {
                         )))
                     },
                 )?;
-                if let Ok(project_id) = self.active_workspace_ref(store) {
-                    let _ = self
-                        .harness_read()
-                        .notify_project_file_saved(&project_id, rel_path);
-                }
+                is_saved = true;
                 self.show_toast(store, "success", format!("已保存并关闭：{rel_path}"));
                 let _ = self.refresh_diff_with_ctx(window_id, cx, context);
             }
@@ -2100,6 +2051,9 @@ impl LiliaDesktopApp {
             let rel_owned = rel_path.trim().replace('\\', "/");
             std::thread::spawn(move || {
                 if let Ok(sandbox) = WorkspaceSandbox::new(&root) {
+                    if is_saved && lsp_manager.has_active_client_for_path(&sandbox, &rel_owned) {
+                        let _ = lsp_manager.notify_document_saved(&sandbox, &rel_owned);
+                    }
                     let _ = lsp_manager.close_document(&sandbox, &rel_owned);
                 }
             });
@@ -2250,7 +2204,6 @@ impl LiliaDesktopApp {
         private: bool,
         mtime_nanos: u128,
         content_hash: u64,
-        lsp_status: String,
         is_image: bool,
         image_width: u32,
         image_height: u32,
@@ -2282,7 +2235,6 @@ impl LiliaDesktopApp {
             store.tools().files().open_files().set(tabs);
         }
         if store.tools().files().selected_file_path().get_untracked() == rel_path {
-            store.tools().files().lsp_status_label().set(lsp_status);
             store.tools().files().selected_file_is_image().set(is_image);
             store
                 .tools()

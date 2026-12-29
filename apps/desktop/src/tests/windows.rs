@@ -615,6 +615,9 @@ fn each_window_lists_filters_and_compares_the_files_of_its_project() {
 fn diagnostics_are_listed_where_their_project_is_shown() {
     let mut windows = TwoWindows::open();
     let other = windows.other;
+    for window in [MAIN, other] {
+        windows.dispatch(window, CodingMsg::SetCodeHints(true));
+    }
     for root in [&windows.main_root, &windows.other_root] {
         let path = root.display().to_string().replace('\\', "/");
         let diagnostics = serde_json::from_value(json!({

@@ -1,4 +1,5 @@
 mod approvals;
+mod code_hints;
 mod desk;
 mod editor;
 mod found_messages;

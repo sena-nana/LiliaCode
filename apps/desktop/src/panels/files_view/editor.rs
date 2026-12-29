@@ -270,20 +270,24 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             let delete_target = selected_path.clone();
             let rename_target = selected_path.clone();
             let reveal_target = selected_path.clone();
-            let lsp_def_path = selected_path.clone();
-            let lsp_hover_path = selected_path.clone();
-            let lsp_refs_path = selected_path.clone();
-            let lsp_diag_path = selected_path.clone();
             let editor_ref = node_ref();
             let lang_label = language.clone();
-            let can_lsp = !*is_image && !*truncated;
+            let extension = selected_path.rsplit('.').next().unwrap_or("");
+            let has_code_hints = !*is_image
+                && !*truncated
+                && tools
+                    .files()
+                    .code_hint_extensions()
+                    .get_untracked()
+                    .contains(&extension.to_ascii_lowercase());
             let file_identity_group = widget(
-                Stack::bar(0.0)
+                Stack::row(0.0)
                     .gap_step(SpacingStep::Xs)
                     .align(AlignSpec::Center)
                     .grow(1.0)
                     .shrink(1.0)
-                    .min_width(LengthSpec::Px(140.0)),
+                    .min_width(LengthSpec::Px(140.0))
+                    .with_layout(|layout| layout.flex_basis = Some(LengthSpec::Px(140.0))),
             )
             .children((
                 widget(PathText::new(display_path(selected_path, false)))
@@ -313,88 +317,17 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             ));
 
             let file_tools_group = widget(
-                Stack::bar(0.0)
+                Stack::row(0.0)
                     .gap_step(SpacingStep::Xs)
-                    .align(AlignSpec::Center)
-                    .min_width(LengthSpec::Px(0.0)),
+                    .align(AlignSpec::Center),
             )
             .children((
-                bind_target(
-                    status_badge(move || Arc::<str>::from(tools.files().lsp_status_label().get()))
-                        .tone(move || {
-                            let s = tools.files().lsp_status_label().get();
-                            if s.contains("已连接") {
-                                StatusTone::Success
-                            } else if s.contains("就绪") {
-                                StatusTone::Info
-                            } else {
-                                StatusTone::Neutral
-                            }
-                        })
-                        .compact(true),
-                    target_ids::FILES_LSP_STATUS,
-                ),
-                can_lsp.then(|| {
-                    widget(
-                        ActionMenu::new()
-                            .trigger_tool(tabler::CODE, "LSP", ButtonKind::Subtle)
-                            .accessible_name("代码智能辅助操作 (LSP)")
-                            .placement(PopoverPlacement::Bottom)
-                            .alignment(PopoverAlignment::End),
+                has_code_hints.then(|| {
+                    let path = selected_path.clone();
+                    dynamic(
+                        move || tools.files().code_hints().get(),
+                        move |state| code_hints_menu(*state, &path),
                     )
-                    .children((
-                        bind_target(
-                            widget(
-                                ActionMenuItem::new("转到定义 (F12)").leading(tabler::ARROW_RIGHT),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    CodingMsg::LspGotoDefinition {
-                                        path: lsp_def_path.clone(),
-                                        cursor: None,
-                                    },
-                                ));
-                            }),
-                            target_ids::FILES_LSP_DEFINITION,
-                        ),
-                        bind_target(
-                            widget(
-                                ActionMenuItem::new("类型悬停信息").leading(tabler::INFO_CIRCLE),
-                            )
-                            .on_cx(move |_, _: &Activate, cx| {
-                                cx.dispatch_program_all(DesktopMessage::from(
-                                    CodingMsg::LspHover {
-                                        path: lsp_hover_path.clone(),
-                                        cursor: None,
-                                    },
-                                ));
-                            }),
-                            target_ids::FILES_LSP_HOVER,
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("查找引用").leading(tabler::SEARCH)).on_cx(
-                                move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        CodingMsg::LspFindReferences {
-                                            path: lsp_refs_path.clone(),
-                                            cursor: None,
-                                        },
-                                    ));
-                                },
-                            ),
-                            target_ids::FILES_LSP_REFERENCES,
-                        ),
-                        bind_target(
-                            widget(ActionMenuItem::new("刷新诊断").leading(tabler::REFRESH)).on_cx(
-                                move |_, _: &Activate, cx| {
-                                    cx.dispatch_program_all(DesktopMessage::from(
-                                        CodingMsg::LspRefreshDiagnostics(lsp_diag_path.clone()),
-                                    ));
-                                },
-                            ),
-                            target_ids::FILES_LSP_REFRESH_DIAGS,
-                        ),
-                    ))
                 }),
                 (!*readonly && !*truncated).then(|| {
                     bind_target(
@@ -468,12 +401,18 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
                     .min_width(LengthSpec::Px(0.0))
                     .with_layout(|layout| {
                         layout.overflow_x = OverflowSpec::Hidden;
+                        layout.flex_wrap = FlexWrap::Wrap;
                     }),
             )
             .children((file_identity_group, file_tools_group));
 
-            let ext = selected_path.rsplit('.').next().unwrap_or("");
-            let code_editing = CodeEditing::for_extension(ext);
+            let code_editing = CodeEditing::for_extension(extension);
+            let code_hints_strip = has_code_hints.then(|| {
+                when(
+                    move || tools.files().code_hints().get() == CodeHints::Unanswered,
+                    code_hints_question,
+                )
+            });
             let outline_strip = when(
                 move || !tools.files().selected_file_outline().is_empty(),
                 move || {
@@ -1327,6 +1266,7 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             .children((
                 editor_header,
                 divider(),
+                code_hints_strip,
                 outline_strip,
                 content_body,
                 diagnostics_section,

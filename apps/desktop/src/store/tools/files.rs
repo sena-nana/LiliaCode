@@ -121,6 +121,16 @@ pub struct LspDiagnosticRow {
     pub message: String,
 }
 
+/// Whether language services may run in the shown project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Store)]
+pub enum CodeHints {
+    /// The user has not answered yet. They are off.
+    Unanswered,
+    #[default]
+    Off,
+    On,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct FilesStore {
     pub workspace_files: Vec<WorkspaceFileEntryRow>,
@@ -162,7 +172,9 @@ pub struct FilesStore {
     pub workspace_search_use_regex: bool,
     pub workspace_search_file_glob: String,
     pub files_find_open_seq: u64,
-    pub lsp_status_label: String,
+    pub code_hints: CodeHints,
+    /// Extensions of the files a language service is set up for.
+    pub code_hint_extensions: Vec<String>,
     pub selected_file_outline: Vec<FileOutlineRow>,
     pub lsp_completions_path: String,
     pub lsp_completions: Vec<LspCompletionOptionRow>,
@@ -219,7 +231,8 @@ impl FilesStore {
             workspace_search_use_regex: false,
             workspace_search_file_glob: String::new(),
             files_find_open_seq: 0,
-            lsp_status_label: String::from("语言服务：未检测"),
+            code_hints: CodeHints::Off,
+            code_hint_extensions: Vec::new(),
             selected_file_outline: Vec::new(),
             lsp_completions_path: String::new(),
             lsp_completions: Vec::new(),

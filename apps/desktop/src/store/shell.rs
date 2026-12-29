@@ -507,6 +507,8 @@ pub enum SidebarMenuKind {
 pub struct ProjectCommandsPrompt {
     pub workspace: WindowWorkspace,
     pub requests: Vec<ProjectCommandRequest>,
+    /// Whether code hints wait for the same answer.
+    pub code_hints: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Store)]

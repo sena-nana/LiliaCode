@@ -4,11 +4,15 @@ use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
 use nana_ui_platform::WindowId;
 
-use super::{DesktopError, LiliaDesktopApp};
+use lilia_harness::{HarnessError, WindowWorkspace};
+
+use super::coding::project_workspace_root;
+use super::{DesktopError, LiliaDesktopApp, active_workspace_id};
 use crate::messages::ShellMsg;
 use crate::store::{
-    ProjectCommandsPrompt, SettingsStoreStoreFields, ShellStoreStoreFields, WorkbenchStore,
-    WorkbenchStoreStoreFields, put_off_plugin_offer,
+    CodeHints, FilesStoreStoreFields, ProjectCommandsPrompt, SettingsStoreStoreFields,
+    ShellStoreStoreFields, ToolsStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+    put_off_plugin_offer,
 };
 
 impl LiliaDesktopApp {
@@ -19,6 +23,7 @@ impl LiliaDesktopApp {
         let Ok(workspace) = self.window_workspace(store) else {
             return;
         };
+        self.show_code_hints(store, &workspace);
         let shown = store.shell().project_commands();
         if shown
             .get_untracked()
@@ -45,7 +50,10 @@ impl LiliaDesktopApp {
                 ShellMsg::RefreshProjectCommands.into()
             });
         }
-        let next = (!requests.is_empty()).then_some(ProjectCommandsPrompt {
+        let files = store.tools().files();
+        let next = (!requests.is_empty()).then(|| ProjectCommandsPrompt {
+            code_hints: files.code_hints().get_untracked() == CodeHints::Unanswered
+                && !files.code_hint_extensions().get_untracked().is_empty(),
             workspace,
             requests,
         });
@@ -55,6 +63,74 @@ impl LiliaDesktopApp {
             }
             shown.set(next);
         }
+    }
+
+    fn show_code_hints(&self, store: Store<WorkbenchStore>, workspace: &WindowWorkspace) {
+        let harness = self.harness_read();
+        let project = workspace.project.as_deref();
+        let next = match project.map(|project| harness.code_hints(project)) {
+            Some(None) => CodeHints::Unanswered,
+            Some(Some(true)) => CodeHints::On,
+            Some(Some(false)) | None => CodeHints::Off,
+        };
+        let configs = harness.lsp_manager().configs();
+        drop(harness);
+        let extensions: Vec<String> = configs
+            .into_iter()
+            .filter(|config| config.enabled)
+            .flat_map(|config| config.extensions)
+            .map(|extension| extension.trim_start_matches('.').to_ascii_lowercase())
+            .collect();
+        let files = store.tools().files();
+        if files.code_hint_extensions().get_untracked() != extensions {
+            files.code_hint_extensions().set(extensions);
+        }
+        if files.code_hints().get_untracked() == next {
+            return;
+        }
+        files.code_hints().set(next);
+        if next == CodeHints::On {
+            // The files of another project may still be open.
+            if files.open_files_project_id().get_untracked() == active_workspace_id(store) {
+                let _ = self.sync_active_buffer_to_lsp(WindowId(workspace.window), None);
+            }
+        } else {
+            files.lsp_diagnostics().set(Vec::new());
+            files.lsp_completions().set(Vec::new());
+            files.lsp_references().set(Vec::new());
+            files.lsp_hover_contents().set(String::new());
+        }
+    }
+
+    pub(super) fn shows_code_hints(&self, window_id: WindowId) -> bool {
+        self.windows.get(&window_id).is_some_and(|session| {
+            session.store.tools().files().code_hints().get_untracked() == CodeHints::On
+        })
+    }
+
+    pub(super) fn set_code_hints(
+        &mut self,
+        window_id: WindowId,
+        cx: &mut AppContext,
+        allowed: bool,
+    ) -> Result<(), DesktopError> {
+        let Some(store) = self.windows.get(&window_id).map(|session| session.store) else {
+            return Ok(());
+        };
+        let Some(project) = self.window_workspace(store)?.project else {
+            return Ok(());
+        };
+        let saved = self.harness_read().set_code_hints(&project, allowed);
+        match saved {
+            Ok(()) => {
+                self.refresh_project_commands(store);
+                self.tell_other_windows(window_id, || ShellMsg::RefreshProjectCommands.into());
+            }
+            Err(err) => self.show_toast(store, "error", err.to_string()),
+        }
+        cx.flush_reactive()?;
+        self.sync_window_toast(window_id, cx)?;
+        Ok(())
     }
 
     pub(super) fn answer_project_commands(
@@ -70,15 +146,29 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         store.shell().project_commands().set(None);
-        let saved = prompt
-            .workspace
-            .project
-            .as_deref()
-            .map_or(Ok(()), |project| {
-                let commands = prompt.requests.iter().map(|request| &request.command);
-                self.harness_read()
-                    .answer_project_commands(project, commands, allowed)
-            });
+        let saved: Result<(), HarnessError> =
+            prompt
+                .workspace
+                .project
+                .as_deref()
+                .map_or(Ok(()), |project| {
+                    let commands = prompt.requests.iter().map(|request| &request.command);
+                    let harness = self.harness_read();
+                    // It may have been removed since.
+                    let projects = harness.list_projects()?;
+                    if !projects
+                        .iter()
+                        .any(|it| project_workspace_root(it).as_deref() == Some(project))
+                    {
+                        return Ok(());
+                    }
+                    harness.answer_project_commands(project, commands, allowed)?;
+                    // The user may have answered in another window since.
+                    if prompt.code_hints && harness.code_hints(project).is_none() {
+                        harness.set_code_hints(project, allowed)?;
+                    }
+                    Ok(())
+                });
         match saved {
             Ok(()) => {
                 // The window may show something else by now.

@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 
 use lilia_contracts::ConversationWorkspace;
 use lilia_harness::{
-    ConversationId, ConversationRunState, GitConflictSide, GitDiffResult, HarnessError,
-    LiliaHarnessRuntime, Project, ShownHunk, WindowWorkspace, WorkspaceRef, WorkspaceSandbox,
-    WorkspaceSearchOptions, file_uri_to_path, is_private_file,
+    CodingError, ConversationId, ConversationRunState, GitConflictSide, GitDiffResult,
+    HarnessError, LiliaHarnessRuntime, LspLocation, Project, ShownHunk, WindowWorkspace,
+    WorkspaceRef, WorkspaceSandbox, WorkspaceSearchOptions, file_uri_to_path, is_private_file,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::AppContext;
@@ -46,8 +46,7 @@ pub(super) use files::{
 };
 pub(super) use git::{GitTarget, Lanes, compute_git_refresh_payload, repository_dir};
 pub(super) use lsp::{
-    collect_lsp_diagnostic_rows, compute_file_outline_rows, describe_lsp_status,
-    lsp_file_diagnostics_to_rows,
+    collect_lsp_diagnostic_rows, compute_file_outline_rows, lsp_file_diagnostics_to_rows,
 };
 pub(super) use tree_controller::{
     WorkspaceTreeController, affected_dirs_for_paths, build_root_tree_snapshot_sync,
@@ -1378,6 +1377,19 @@ impl LiliaDesktopApp {
                 }
                 Ok(())
             }
+            CodingMsg::SetCodeHints(allowed) => self.set_code_hints(window_id, cx, allowed),
+            CodingMsg::LspGotoDefinition { .. }
+            | CodingMsg::LspHover { .. }
+            | CodingMsg::LspFindReferences { .. }
+                if !self.shows_code_hints(window_id) =>
+            {
+                if let Some(store) = self.windows.get(&window_id).map(|session| session.store) {
+                    self.show_toast(store, "info", "代码提示没有开启");
+                    cx.flush_reactive()?;
+                    self.sync_window_toast(window_id, cx)?;
+                }
+                Ok(())
+            }
             CodingMsg::LspGotoDefinition { path, cursor } => {
                 let (line, character) =
                     cursor.unwrap_or_else(|| self.resolve_live_editor_cursor(window_id, cx));
@@ -1396,9 +1408,7 @@ impl LiliaDesktopApp {
             CodingMsg::LspRefreshDiagnostics(path) => {
                 self.lsp_refresh_diagnostics_with_ctx(window_id, cx, context, &path)
             }
-            CodingMsg::LspSyncUnsavedBuffer => {
-                self.sync_active_buffer_to_lsp(window_id, cx, context)
-            }
+            CodingMsg::LspSyncUnsavedBuffer => self.sync_active_buffer_to_lsp(window_id, context),
             CodingMsg::LspRequestCompletion { path, cursor } => {
                 let (line, character) =
                     cursor.unwrap_or_else(|| self.resolve_live_editor_cursor(window_id, cx));
@@ -1612,7 +1622,6 @@ impl LiliaDesktopApp {
                 rel_path,
                 mtime_nanos,
                 content_hash,
-                lsp_status,
                 is_image,
                 image_width,
                 image_height,
@@ -1625,7 +1634,6 @@ impl LiliaDesktopApp {
                 private,
                 mtime_nanos,
                 content_hash,
-                lsp_status,
                 is_image,
                 image_width,
                 image_height,
@@ -1648,26 +1656,6 @@ impl LiliaDesktopApp {
                 disk_hash,
                 from_save,
             ),
-            CodingMsg::LspStatusUpdated {
-                project_id,
-                rel_path: _,
-                status_label,
-                diagnostics,
-            } => {
-                if let Some(session) = self.windows.get(&window_id) {
-                    let store = session.store;
-                    if active_workspace_id(store) == project_id {
-                        store.tools().files().lsp_status_label().set(status_label);
-                        if let Some(rows) = diagnostics
-                            && store.tools().files().lsp_diagnostics().get_untracked() != rows
-                        {
-                            store.tools().files().lsp_diagnostics().set(rows);
-                        }
-                        cx.flush_reactive()?;
-                    }
-                }
-                Ok(())
-            }
             CodingMsg::ToggleGitCommitAmend => {
                 if let Some(session) = self.windows.get(&window_id) {
                     let next = !session

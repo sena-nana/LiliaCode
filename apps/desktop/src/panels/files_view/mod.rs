@@ -1,3 +1,4 @@
+mod code_hints;
 mod editor;
 mod lsp;
 mod search;
@@ -9,26 +10,27 @@ use std::sync::Arc;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::path::display_path;
 use nana_ui::runtime::view::{
-    IntoView, Signal, SplitPaneElExt, Store, StoreList, StorePath, callout, divider, dynamic,
-    empty_state, host_surface, node_ref, on_mount, search_input, segmented_option, signal,
+    AnyView, IntoView, Signal, SplitPaneElExt, Store, StoreList, StorePath, callout, divider,
+    dynamic, empty_state, host_surface, node_ref, on_mount, search_input, segmented_option, signal,
     status_badge, text_input, tree_view, use_context, when, widget,
 };
 use nana_ui::runtime::{
     AccessibilityRole, ActionMenu, ActionMenuItem, Activate, AlignSpec, Button, Chip, CodeEditing,
     ContentFit, ControlSize, Entity, FileTab, FileTabEvent, FindReplaceBar, FindReplaceEvent,
-    HighlightRequest, IconButton, JustifySpec, LengthSpec, ListItem, ListItemRole, OverflowSpec,
-    PathText, PopoverAlignment, PopoverPlacement, ScrollAxes, ScrollView, SegmentedOptionChosen,
-    SelectionGesture, SelectionState, SemanticColorRole, SplitPane, SplitPaneModel, Stack,
-    StatusTone, Text, TextArea, TextChanged, TextCompletion, TextCompletionEdit,
-    TextDiagnosticSeverity, TextDiagnosticSpan, TextMatchSpan, TextSearchOptions, TextSelection,
-    TextSubmitted, TextureSlotName, TreeNode, TreeSelectionRequested, TreeViewEvent, find_matches,
-    replace_all_matches,
+    HighlightRequest, IconButton, IconGlyph, JustifySpec, LengthSpec, ListItem, ListItemRole,
+    OverflowSpec, PathText, PopoverAlignment, PopoverPlacement, ScrollAxes, ScrollView,
+    SegmentedOptionChosen, SelectionGesture, SelectionState, SemanticColorRole, SplitPane,
+    SplitPaneModel, Stack, StatusTone, Text, TextArea, TextChanged, TextCompletion,
+    TextCompletionEdit, TextDiagnosticSeverity, TextDiagnosticSpan, TextMatchSpan,
+    TextSearchOptions, TextSelection, TextSubmitted, TextureSlotName, TreeNode,
+    TreeSelectionRequested, TreeViewEvent, find_matches, replace_all_matches,
 };
 use nana_ui::theme::{
-    HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken, TypeRole,
-    space,
+    HAIRLINE, LineRole, RadiusTier, SpacingRole, SpacingStep, TextWeight, ThemeExpr, ThemeToken,
+    TypeRole, space,
 };
-use nana_ui::{ButtonKind, KeyInput, KeyState, SplitAxis};
+use nana_ui::{ButtonKind, Icon, KeyInput, KeyState, SplitAxis};
+use nana_ui_core::FlexWrap;
 
 use crate::messages::{CodingMsg, DesktopMessage, PendingConfirmAction, ShellMsg};
 use crate::panels::{
@@ -36,7 +38,7 @@ use crate::panels::{
     panel_toolbar, surface_item_card,
 };
 use crate::store::{
-    FilesStoreStoreFields, LspDiagnosticRow, LspDiagnosticRowStoreFields,
+    CodeHints, FilesStoreStoreFields, LspDiagnosticRow, LspDiagnosticRowStoreFields,
     LspLocationRowStoreFields, OpenFileTabStoreFields, ShellStoreStoreFields,
     ToolsStoreStoreFields, WORKSPACE_SEARCH_PAGE_SIZE, WorkbenchStore, WorkbenchStoreStoreFields,
     WorkspaceFileEntryRow, WorkspaceSearchHitRowStoreFields,
@@ -48,6 +50,7 @@ pub(super) const WIDE_FILES_THRESHOLD_PX: u32 = 520;
 pub(super) const WIDE_TREE_WIDTH_PX: f32 = 224.0;
 pub(super) const COMPACT_TREE_HEIGHT_PX: f32 = 210.0;
 
+use code_hints::{code_hints_menu, code_hints_question};
 use editor::build_file_editor;
 pub use lsp::{
     byte_offset_to_lsp_position, language_for_path, lsp_position_to_byte_span,

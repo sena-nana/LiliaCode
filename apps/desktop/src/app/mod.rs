@@ -2619,9 +2619,8 @@ impl ApplicationState for LiliaDesktopApp {
             .timers
             .lsp_sync_at
             .take_if(|(_, deadline)| now >= *deadline)
-            && let Some(window) = windows.get_mut(&window_id)
         {
-            let _ = self.sync_active_buffer_to_lsp(window_id, window.document.context_mut(), None);
+            let _ = self.sync_active_buffer_to_lsp(window_id, None);
         }
         for (&id, window) in windows.iter_mut() {
             if self.poll_workspace_tree_timers(now, id, window.document.context_mut()) {

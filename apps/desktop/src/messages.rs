@@ -1099,6 +1099,8 @@ pub enum CodingMsg {
     ToggleWorkspaceSearchCaseSensitive,
     ToggleWorkspaceSearchUseRegex,
     SetWorkspaceSearchFileGlob(String),
+    /// Turns code hints of the shown project on or off.
+    SetCodeHints(bool),
     LspGotoDefinition {
         path: String,
         cursor: Option<(u32, u32)>,
@@ -1222,7 +1224,6 @@ pub enum CodingMsg {
         rel_path: String,
         mtime_nanos: u128,
         content_hash: u64,
-        lsp_status: String,
         is_image: bool,
         image_width: u32,
         image_height: u32,
@@ -1235,12 +1236,6 @@ pub enum CodingMsg {
         disk_mtime_nanos: u128,
         disk_hash: u64,
         from_save: bool,
-    },
-    LspStatusUpdated {
-        project_id: String,
-        rel_path: String,
-        status_label: String,
-        diagnostics: Option<Vec<crate::store::LspDiagnosticRow>>,
     },
     OpenWorkspaceFileAt {
         path: String,

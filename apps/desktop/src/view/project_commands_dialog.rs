@@ -1,12 +1,10 @@
-use std::sync::Arc;
-
 use lilia_harness::{ProjectCommandKind, ProjectCommandRequest, visible};
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
     AnyView, EntityRef, IntoView, Store, StorePath, button, dynamic, tag, widget,
 };
 use nana_ui::runtime::{
-    Activate, AlignSpec, Dialog, DialogToggled, IconButton, JustifySpec, LengthSpec,
+    Activate, AlignSpec, Card, Dialog, DialogToggled, IconButton, JustifySpec, LengthSpec,
     ModalInitialFocus, ScrollAxes, ScrollView, SemanticColorRole, Stack, Text,
 };
 use nana_ui::theme::{HAIRLINE, SpacingRole, SpacingStep, TypeRole};
@@ -15,7 +13,9 @@ use nana_ui::{ButtonKind, DialogSize};
 use crate::messages::{DesktopMessage, ShellMsg};
 use crate::panels::project_command::{command_text, kind_label, monospace, title as name, wrapped};
 use crate::panels::surface_item_card;
-use crate::store::{ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields};
+use crate::store::{
+    ProjectCommandsPrompt, ShellStoreStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
+};
 use crate::target_ids::{self, bind_target};
 
 const COMMANDS_MAX_HEIGHT_PX: f32 = 380.0;
@@ -27,18 +27,64 @@ fn column() -> Stack {
         .min_width(LengthSpec::Px(0.0))
 }
 
-fn title(requests: &[ProjectCommandRequest]) -> String {
-    match requests {
-        [only] if only.changed => format!("{} 的启动命令有改动", name(&only.command)),
-        _ => String::from("运行这个项目自带的命令？"),
+/// The command whose change is all there is to ask about.
+fn only_change(prompt: &ProjectCommandsPrompt) -> Option<&ProjectCommandRequest> {
+    match prompt.requests.as_slice() {
+        [only] if only.changed && !prompt.code_hints => Some(only),
+        _ => None,
     }
 }
 
-fn explanation(requests: &[ProjectCommandRequest]) -> &'static str {
-    match requests {
-        [only] if only.changed => "允许后才会运行新的命令。",
-        _ => "打开项目后，下面的命令会在你的电脑上自动运行。请只允许你信任的项目。",
+fn title(prompt: &ProjectCommandsPrompt) -> String {
+    match only_change(prompt) {
+        Some(only) => format!("{} 的启动命令有改动", name(&only.command)),
+        None => String::from("运行这个项目自带的命令？"),
     }
+}
+
+fn explanation(prompt: &ProjectCommandsPrompt) -> &'static str {
+    match only_change(prompt) {
+        Some(_) => "允许后才会运行新的命令。",
+        None => "打开项目后，下面的命令会在你的电脑上自动运行。请只允许你信任的项目。",
+    }
+}
+
+fn frame() -> Card {
+    let mut frame = surface_item_card(SpacingStep::Xs);
+    frame.style = frame
+        .style
+        .clone()
+        .border(SemanticColorRole::Border, HAIRLINE);
+    frame
+}
+
+fn heading(name: impl Into<String>, label: &'static str) -> impl IntoView {
+    widget(
+        Stack::bar(0.0)
+            .gap_step(SpacingStep::Sm)
+            .align(AlignSpec::Center)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(wrapped(name, TypeRole::Body, SemanticColorRole::Text))
+            .flex_shrink(1.0)
+            .min_width(LengthSpec::Px(0.0)),
+        widget(Stack::spacer()),
+        tag(label),
+    ))
+}
+
+fn code_hints_card() -> AnyView {
+    widget(frame())
+        .children((
+            heading("代码提示", "打开代码文件时"),
+            widget(wrapped(
+                "运行这个项目里的构建脚本，用来显示错误和跳转到定义",
+                TypeRole::Hint,
+                SemanticColorRole::Muted,
+            )),
+        ))
+        .into_any()
 }
 
 fn card(request: &ProjectCommandRequest) -> AnyView {
@@ -58,31 +104,10 @@ fn card(request: &ProjectCommandRequest) -> AnyView {
             ProjectCommandKind::Hook => format!("会代替你自己的钩子 {id}"),
         }
     });
-    let mut frame = surface_item_card(SpacingStep::Xs);
-    frame.style = frame
-        .style
-        .clone()
-        .border(SemanticColorRole::Border, HAIRLINE);
     widget(column().gap_step(SpacingStep::Sm))
         .children((
-            widget(frame).children((
-                widget(
-                    Stack::bar(0.0)
-                        .gap_step(SpacingStep::Sm)
-                        .align(AlignSpec::Center)
-                        .min_width(LengthSpec::Px(0.0)),
-                )
-                .children((
-                    widget(wrapped(
-                        name(command),
-                        TypeRole::Body,
-                        SemanticColorRole::Text,
-                    ))
-                    .flex_shrink(1.0)
-                    .min_width(LengthSpec::Px(0.0)),
-                    widget(Stack::spacer()),
-                    tag(kind_label(command)),
-                )),
+            widget(frame()).children((
+                heading(name(command), kind_label(command)),
                 command_text(command),
                 replaces
                     .map(|text| widget(wrapped(text, TypeRole::Hint, SemanticColorRole::Warning))),
@@ -107,11 +132,13 @@ pub(super) fn build_project_commands_dialog(
             let Some(prompt) = prompt else {
                 return ().into_any();
             };
-            let cards: Vec<AnyView> = prompt.requests.iter().map(card).collect();
+            let cards: Vec<AnyView> = (prompt.requests.iter().map(card))
+                .chain(prompt.code_hints.then(code_hints_card))
+                .collect();
             widget(column())
                 .children((
                     widget(
-                        Text::new(explanation(&prompt.requests))
+                        Text::new(explanation(prompt))
                             .role(TypeRole::Body)
                             .color(SemanticColorRole::Muted),
                     ),
@@ -139,8 +166,7 @@ pub(super) fn build_project_commands_dialog(
         .entity_ref(dialog_ref)
         .open(move || prompt.get().is_some())
         .bind(move |dialog| {
-            let requests = prompt.get().map(|prompt| prompt.requests);
-            dialog.title = Arc::from(title(&requests.unwrap_or_default()));
+            dialog.title = prompt.get().as_ref().map(title).unwrap_or_default().into();
         })
         .body(content)
         .close_action(widget(IconButton::tool(tabler::X, "暂不运行")).on_cx(
@@ -158,7 +184,12 @@ pub(super) fn build_project_commands_dialog(
             )
             .children((
                 dynamic(
-                    move || prompt.get().map_or(0, |prompt| prompt.requests.len()),
+                    move || {
+                        let count = |prompt: ProjectCommandsPrompt| {
+                            prompt.requests.len() + usize::from(prompt.code_hints)
+                        };
+                        prompt.get().map_or(0, count)
+                    },
                     |count| {
                         // The rest of a longer list is out of sight.
                         (*count > 1)

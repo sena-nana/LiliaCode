@@ -12,7 +12,8 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        if active_workspace_id(store) == project_id
+        if self.shows_code_hints(window_id)
+            && active_workspace_id(store) == project_id
             && store.tools().files().lsp_diagnostics().get_untracked() != diagnostics
         {
             store.tools().files().lsp_diagnostics().set(diagnostics);
@@ -103,24 +104,15 @@ impl LiliaDesktopApp {
         };
         let editor_text = editor_text(store, &trimmed);
         let lsp_manager = self.harness_read().lsp_manager();
+        let look_up = move || {
+            let found = ask_server(&root, |sandbox| {
+                lsp_manager.definition(sandbox, &trimmed, editor_text.as_deref(), line, character)
+            });
+            location_rows(&root, found)
+        };
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
-                let res = WorkspaceSandbox::new(&root)
-                    .map_err(|e| e.to_string())
-                    .and_then(|sandbox| {
-                        lsp_manager
-                            .definition(&sandbox, &trimmed, editor_text.as_deref(), line, character)
-                            .map_err(|e| e.to_string())
-                    })
-                    .map(|locs| {
-                        locs.into_iter()
-                            .map(|loc| lsp_location_to_row(&root, loc))
-                            .collect::<Vec<_>>()
-                    });
-                let (locations, error) = match res {
-                    Ok(locs) => (locs, None),
-                    Err(err) => (Vec::new(), Some(err)),
-                };
+                let (locations, error) = look_up();
                 dispatch_ctx.dispatch(
                     CodingMsg::LspDefinitionLoaded {
                         project_id: active_project,
@@ -132,17 +124,8 @@ impl LiliaDesktopApp {
             });
             return Ok(());
         }
-        let locations = WorkspaceSandbox::new(&root)
-            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
-            .and_then(|sandbox| {
-                lsp_manager
-                    .definition(&sandbox, &trimmed, editor_text.as_deref(), line, character)
-                    .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
-            })?
-            .into_iter()
-            .map(|loc| lsp_location_to_row(&root, loc))
-            .collect();
-        self.handle_lsp_definition_loaded(window_id, cx, context, &active_project, locations, None)
+        let (locations, error) = look_up();
+        self.handle_lsp_definition_loaded(window_id, cx, context, &active_project, locations, error)
     }
 
     pub(super) fn handle_lsp_definition_loaded(
@@ -218,20 +201,18 @@ impl LiliaDesktopApp {
         let location_label = format!("{trimmed}:{}:{}", line + 1, character + 1);
         let editor_text = editor_text(store, &trimmed);
         let lsp_manager = self.harness_read().lsp_manager();
+        let look_up = move || {
+            let found = ask_server(&root, |sandbox| {
+                lsp_manager.hover(sandbox, &trimmed, editor_text.as_deref(), line, character)
+            });
+            match found {
+                Ok(hover) => (hover.map(|hover| hover.contents).unwrap_or_default(), None),
+                Err(err) => (String::new(), Some(err)),
+            }
+        };
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
-                let res = WorkspaceSandbox::new(&root)
-                    .map_err(|e| e.to_string())
-                    .and_then(|sandbox| {
-                        lsp_manager
-                            .hover(&sandbox, &trimmed, editor_text.as_deref(), line, character)
-                            .map_err(|e| e.to_string())
-                    });
-                let (contents, error) = match res {
-                    Ok(Some(hover)) => (hover.contents, None),
-                    Ok(None) => (String::new(), None),
-                    Err(err) => (String::new(), Some(err)),
-                };
+                let (contents, error) = look_up();
                 dispatch_ctx.dispatch(
                     CodingMsg::LspHoverLoaded {
                         project_id: active_project,
@@ -244,21 +225,14 @@ impl LiliaDesktopApp {
             });
             return Ok(());
         }
-        let hover = WorkspaceSandbox::new(&root)
-            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
-            .and_then(|sandbox| {
-                lsp_manager
-                    .hover(&sandbox, &trimmed, editor_text.as_deref(), line, character)
-                    .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
-            })?;
-        let contents = hover.map(|h| h.contents).unwrap_or_default();
+        let (contents, error) = look_up();
         self.handle_lsp_hover_loaded(
             window_id,
             cx,
             &active_project,
             location_label,
             contents,
-            None,
+            error,
         )
     }
 
@@ -324,31 +298,16 @@ impl LiliaDesktopApp {
         let query_label = format!("{trimmed}:{}:{}", line + 1, character + 1);
         let editor_text = editor_text(store, &trimmed);
         let lsp_manager = self.harness_read().lsp_manager();
+        let look_up = move || {
+            let found = ask_server(&root, |sandbox| {
+                let text = editor_text.as_deref();
+                lsp_manager.references(sandbox, &trimmed, text, line, character, true)
+            });
+            location_rows(&root, found)
+        };
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
-                let res = WorkspaceSandbox::new(&root)
-                    .map_err(|e| e.to_string())
-                    .and_then(|sandbox| {
-                        lsp_manager
-                            .references(
-                                &sandbox,
-                                &trimmed,
-                                editor_text.as_deref(),
-                                line,
-                                character,
-                                true,
-                            )
-                            .map_err(|e| e.to_string())
-                    })
-                    .map(|locs| {
-                        locs.into_iter()
-                            .map(|loc| lsp_location_to_row(&root, loc))
-                            .collect::<Vec<_>>()
-                    });
-                let (locations, error) = match res {
-                    Ok(locs) => (locs, None),
-                    Err(err) => (Vec::new(), Some(err)),
-                };
+                let (locations, error) = look_up();
                 dispatch_ctx.dispatch(
                     CodingMsg::LspReferencesLoaded {
                         project_id: active_project,
@@ -361,30 +320,14 @@ impl LiliaDesktopApp {
             });
             return Ok(());
         }
-        let locations = WorkspaceSandbox::new(&root)
-            .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
-            .and_then(|sandbox| {
-                lsp_manager
-                    .references(
-                        &sandbox,
-                        &trimmed,
-                        editor_text.as_deref(),
-                        line,
-                        character,
-                        true,
-                    )
-                    .map_err(|e| DesktopError::Harness(HarnessError::Agent(e.to_string())))
-            })?
-            .into_iter()
-            .map(|loc| lsp_location_to_row(&root, loc))
-            .collect();
+        let (locations, error) = look_up();
         self.handle_lsp_references_loaded(
             window_id,
             cx,
             &active_project,
             query_label,
             locations,
-            None,
+            error,
         )
     }
 
@@ -448,35 +391,25 @@ impl LiliaDesktopApp {
         let lsp_manager = self.harness_read().lsp_manager();
         if let Some(dispatch_ctx) = self.dispatch_context_for(window_id, context) {
             std::thread::spawn(move || {
-                let (status_label, diagnostics) = match WorkspaceSandbox::new(&root) {
-                    Ok(sandbox) => (
-                        describe_lsp_status(&lsp_manager, &sandbox, &trimmed),
-                        collect_lsp_diagnostic_rows(&lsp_manager, &sandbox, &trimmed, false),
-                    ),
-                    Err(_) => (String::from("语言服务：未配置"), None),
-                };
-                dispatch_ctx.dispatch(
-                    CodingMsg::LspStatusUpdated {
-                        project_id: active_project,
-                        rel_path: trimmed,
-                        status_label,
-                        diagnostics,
-                    }
-                    .into(),
-                );
+                if let Ok(sandbox) = WorkspaceSandbox::new(&root)
+                    && let Some(diagnostics) =
+                        collect_lsp_diagnostic_rows(&lsp_manager, &sandbox, &trimmed, false)
+                {
+                    dispatch_ctx.dispatch(
+                        CodingMsg::LspDiagnosticsUpdated {
+                            project_id: active_project,
+                            diagnostics,
+                        }
+                        .into(),
+                    );
+                }
             });
             return Ok(());
         }
-        if let Ok(sandbox) = WorkspaceSandbox::new(&root) {
-            store
-                .tools()
-                .files()
-                .lsp_status_label()
-                .set(describe_lsp_status(&lsp_manager, &sandbox, &trimmed));
-            if let Some(rows) = collect_lsp_diagnostic_rows(&lsp_manager, &sandbox, &trimmed, false)
-            {
-                store.tools().files().lsp_diagnostics().set(rows);
-            }
+        if let Ok(sandbox) = WorkspaceSandbox::new(&root)
+            && let Some(rows) = collect_lsp_diagnostic_rows(&lsp_manager, &sandbox, &trimmed, false)
+        {
+            store.tools().files().lsp_diagnostics().set(rows);
         }
         cx.flush_reactive()?;
         Ok(())
@@ -489,6 +422,10 @@ impl LiliaDesktopApp {
         path: &str,
         diagnostics: Vec<LspDiagnosticRow>,
     ) -> Result<(), DesktopError> {
+        // Some still arrive after code hints were turned off.
+        if !self.shows_code_hints(window_id) {
+            return Ok(());
+        }
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
@@ -507,11 +444,13 @@ impl LiliaDesktopApp {
     }
 
     pub(in crate::app) fn sync_active_buffer_to_lsp(
-        &mut self,
+        &self,
         window_id: WindowId,
-        _cx: &mut AppContext,
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
     ) -> Result<(), DesktopError> {
+        if !self.shows_code_hints(window_id) {
+            return Ok(());
+        }
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(());
         };
@@ -648,28 +587,7 @@ impl LiliaDesktopApp {
     }
 }
 
-pub(in crate::app) fn describe_lsp_status(
-    lsp_manager: &lilia_harness::LspManager,
-    sandbox: &WorkspaceSandbox,
-    rel_path: &str,
-) -> String {
-    let Ok(resolved) = sandbox.resolve_existing(rel_path) else {
-        return String::from("语言服务：未配置");
-    };
-    let Some(cfg) = lsp_manager.config_for_path(&resolved) else {
-        return String::from("语言服务：未配置");
-    };
-    if !cfg.enabled {
-        return format!("语言服务：已禁用 ({})", cfg.language_id);
-    }
-    if lsp_manager.has_active_client_for_path(sandbox, rel_path) {
-        format!("语言服务：已连接 ({})", cfg.language_id)
-    } else {
-        format!("语言服务：就绪 ({})", cfg.language_id)
-    }
-}
-
-pub(super) fn lsp_location_to_row(root: &Path, loc: lilia_harness::LspLocation) -> LspLocationRow {
+pub(super) fn lsp_location_to_row(root: &Path, loc: LspLocation) -> LspLocationRow {
     let raw_path = loc.path.unwrap_or_else(|| loc.uri.clone());
     let norm_root = root.to_string_lossy().replace('\\', "/");
     let norm_raw = raw_path.replace('\\', "/");
@@ -685,6 +603,32 @@ pub(super) fn lsp_location_to_row(root: &Path, loc: lilia_harness::LspLocation) 
         line,
         character,
         preview,
+    }
+}
+
+/// Asks a language server, or says why there is no answer.
+fn ask_server<T>(
+    root: &Path,
+    ask: impl FnOnce(&WorkspaceSandbox) -> Result<T, CodingError>,
+) -> Result<T, String> {
+    let sandbox = WorkspaceSandbox::new(root).map_err(|err| err.to_string())?;
+    ask(&sandbox).map_err(|err| match err {
+        CodingError::LspServerMissing(program) => format!("这台电脑没有安装 {program}"),
+        CodingError::CodeHintsOff => String::from("代码提示没有开启"),
+        err => err.to_string(),
+    })
+}
+
+fn location_rows(
+    root: &Path,
+    found: Result<Vec<LspLocation>, String>,
+) -> (Vec<LspLocationRow>, Option<String>) {
+    match found {
+        Ok(found) => {
+            let rows = found.into_iter().map(|it| lsp_location_to_row(root, it));
+            (rows.collect(), None)
+        }
+        Err(err) => (Vec::new(), Some(err)),
     }
 }
 

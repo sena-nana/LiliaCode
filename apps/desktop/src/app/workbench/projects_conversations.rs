@@ -138,6 +138,7 @@ impl LiliaDesktopApp {
             project_id.to_owned(),
         ));
         self.drop_open_files_of(project_id);
+        self.tell_other_windows(window_id, || ShellMsg::RefreshProjectCommands.into());
 
         let active_project = store.shell().active_project_id().get_untracked();
         let active_conversation = store.shell().active_conversation_id().get_untracked();
