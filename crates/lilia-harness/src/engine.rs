@@ -1433,6 +1433,9 @@ pub(crate) struct ScannedSession {
     pub subagents: crate::subagent_run::ScannedSubagents,
 }
 
+/// More may work at the same time. Those that were not used last are read again.
+const SESSIONS_IN_MEMORY: usize = 16;
+
 /// In-process Mutsuki AgentKit engine backed by [`HostRuntime`] + [`AgentPluginBundle`]
 /// and durable [`SqliteSessionPersistence`].
 pub struct LiliaAgentEngine {
@@ -1526,7 +1529,7 @@ impl LiliaAgentEngine {
     pub fn boot(config: LiliaAgentEngineConfig) -> Result<Self, HarnessError> {
         let persistence = Arc::new(SqliteSessionPersistence::open(&config.writer)?);
         let sessions_db_path = persistence.path().to_path_buf();
-        let sessions = SessionStore::with_persistence(persistence.clone())
+        let sessions = SessionStore::on_demand(persistence.clone(), SESSIONS_IN_MEMORY)
             .map_err(|err| HarnessError::Persistence(err.to_string()))?;
 
         let profiles = if config.profiles.is_empty() {
@@ -2996,9 +2999,7 @@ impl LiliaAgentEngine {
         subagent_id: &str,
     ) -> Result<Vec<SubagentTranscriptEntry>, HarnessError> {
         let session_id = child_session_id(subagent_id);
-        let session = self
-            .get_session(&session_id)
-            .or_else(|err| self.persistence.stored(&session_id).ok_or(err))?;
+        let session = self.get_session(&session_id)?;
         let is_at_work = self.subagent_manager.is_at_work(subagent_id);
         Ok(transcript(&session, is_at_work))
     }
@@ -4062,10 +4063,8 @@ impl LiliaAgentEngine {
         };
         match self.bundle.sessions.get(request) {
             Ok(session) => Ok(Some(session)),
-            Err(_) if self.persistence.is_stored(session_id)? => {
-                Err(HarnessError::HistoryUnreadable)
-            }
-            Err(_) => Ok(None),
+            Err(error) if error.code == "agent.not_found" => Ok(None),
+            Err(error) => Err(crate::session_store::history_error(error)),
         }
     }
 
@@ -4857,9 +4856,13 @@ impl LiliaAgentEngine {
     pub(crate) fn scan_sessions(&self) -> Result<(Vec<ScannedSession>, Vec<String>), HarnessError> {
         let (mut scanned, mut unreadable) = (Vec::new(), Vec::new());
         for session_id in self.persistence.list_session_ids()? {
-            let Ok(session) = self.get_session(&session_id) else {
-                unreadable.push(session_id);
-                continue;
+            let session = match self.persistence.load_session(&session_id) {
+                Ok(Some(session)) => session,
+                Ok(None) => continue,
+                Err(_) => {
+                    unreadable.push(session_id);
+                    continue;
+                }
             };
             scanned.push(ScannedSession {
                 session_id,

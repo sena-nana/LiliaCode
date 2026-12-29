@@ -6,14 +6,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lilia_storage::{
     DbError, HomeWriter, LiliaDataPaths, open_owned_for_reading, open_read_only_connection,
 };
-use mutsuki_agent_contracts::{AgentError, AgentEvent, AgentResult, AgentRole, AgentSession};
-use mutsuki_agent_services::SessionPersistence;
-use rusqlite::{Connection, OptionalExtension, params};
+use mutsuki_agent_contracts::{
+    AgentError, AgentEvent, AgentMessage, AgentResult, AgentRole, AgentSession,
+};
+use mutsuki_agent_services::{OnDemandSessionPersistence, SessionPersistence};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::HarnessError;
 use crate::session_digest::SessionDigest;
-use crate::subagent::CHILD_SESSION_PREFIX;
 
 const AGENT_DIR_NAME: &str = "agent";
 const SESSIONS_DB_FILE: &str = "sessions.sqlite3";
@@ -156,14 +157,12 @@ impl SqliteSessionPersistence {
         };
         let mut digests = Vec::with_capacity(stored.len());
         for (session_id, updated_at_ms) in stored {
-            match self.digest(&session_id) {
-                Ok(Some(digest)) => digests.push(StoredDigest {
+            if let Ok(Some(digest)) = self.digest(&session_id) {
+                digests.push(StoredDigest {
                     session_id,
                     updated_at_ms,
                     digest,
-                }),
-                Ok(None) | Err(HarnessError::Serialization(_)) => {}
-                Err(error) => return Err(error),
+                });
             }
         }
         Ok(digests)
@@ -197,11 +196,11 @@ impl SqliteSessionPersistence {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+            .map_err(log_error)?;
         let Some((payload, next_seq, updated_at)) = row else {
             return Ok(None);
         };
-        let session: AgentSession = serde_json::from_str(&payload)?;
+        let session = decode_session(session_id, &payload)?;
         if let Ok(mut observed) = self.observed_versions.lock() {
             observed.insert(
                 session.session_id.clone(),
@@ -232,6 +231,14 @@ impl SqliteSessionPersistence {
         Ok(Some(digest))
     }
 
+    /// The messages of a session, none if it is not stored. Leaves the sessions in memory alone.
+    pub(crate) fn messages(&self, session_id: &str) -> Result<Vec<AgentMessage>, HarnessError> {
+        Ok(match self.session_after(session_id, None)? {
+            SessionSince::Changed { session, .. } => session.messages,
+            SessionSince::Missing | SessionSince::Same => Vec::new(),
+        })
+    }
+
     /// Reads a session only if it got events since `known`.
     pub(crate) fn session_after(
         &self,
@@ -248,25 +255,15 @@ impl SqliteSessionPersistence {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(|err| HarnessError::Persistence(err.to_string()))?;
+            .map_err(log_error)?;
         Ok(match row {
             None => SessionSince::Missing,
             Some((_, None)) => SessionSince::Same,
             Some((sequence, Some(payload))) => SessionSince::Changed {
                 sequence,
-                session: Box::new(serde_json::from_str(&payload)?),
+                session: Box::new(decode_session(session_id, &payload)?),
             },
         })
-    }
-
-    pub(crate) fn is_stored(&self, session_id: &str) -> Result<bool, HarnessError> {
-        lock(&self.conn)
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM agent_sessions WHERE session_id = ?1)",
-                [session_id],
-                |row| row.get(0),
-            )
-            .map_err(|err| HarnessError::Persistence(err.to_string()))
     }
 
     /// Returns `true` when SQLite has a newer version of `session` written by another process.
@@ -297,6 +294,46 @@ impl SqliteSessionPersistence {
             .ok()
             .and_then(|guard| guard.get(&session.session_id).copied());
         Ok(observed.is_some_and(|obs| db_updated_at > obs.updated_at))
+    }
+}
+
+fn decode_session(session_id: &str, payload: &str) -> Result<AgentSession, HarnessError> {
+    serde_json::from_str(payload)
+        .ok()
+        .filter(|session: &AgentSession| {
+            session.session_id == session_id && !session.profile_id.trim().is_empty()
+        })
+        .ok_or(HarnessError::HistoryUnreadable)
+}
+
+/// A log that is not text is damaged. What does not concern the files may be over the next time.
+fn log_error(error: rusqlite::Error) -> HarnessError {
+    match error {
+        rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..) => {
+            HarnessError::HistoryUnreadable
+        }
+        rusqlite::Error::SqliteFailure(failure, _)
+            if matches!(
+                failure.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+            ) =>
+        {
+            HarnessError::DatabaseDamaged
+        }
+        error => HarnessError::Persistence(error.to_string()),
+    }
+}
+
+const INVALID_SESSION: &str = "agent.session.persistence_invalid";
+const DAMAGED_DATABASE: &str = "agent.session.persistence_damaged";
+const FAILED: &str = "agent.session.persistence_failed";
+
+/// Tells a damaged log from one that the database does not give now.
+pub(crate) fn history_error(error: AgentError) -> HarnessError {
+    match error.code.as_str() {
+        INVALID_SESSION => HarnessError::HistoryUnreadable,
+        DAMAGED_DATABASE => HarnessError::DatabaseDamaged,
+        _ => HarnessError::Persistence(error.message),
     }
 }
 
@@ -497,80 +534,36 @@ pub fn detect_interrupted_turn(session: &AgentSession) -> Option<String> {
     detect_interrupted_turns(session).into_iter().next()
 }
 
-impl SqliteSessionPersistence {
-    /// The session as it is stored, also if it could not be read when the program started.
-    pub(crate) fn stored(&self, session_id: &str) -> Option<AgentSession> {
-        let conn = self.conn.lock().ok()?;
-        let payload: String = conn
-            .query_row(
-                "SELECT payload_json FROM agent_sessions WHERE session_id = ?1",
-                [session_id],
-                |row| row.get(0),
-            )
-            .ok()?;
-        serde_json::from_str(&payload).ok()
+impl OnDemandSessionPersistence for SqliteSessionPersistence {
+    fn session_ids(&self) -> AgentResult<Vec<String>> {
+        self.list_session_ids()
+            .map_err(|err| AgentError::new(FAILED, err.to_string()))
+    }
+
+    fn load_session(&self, session_id: &str) -> AgentResult<Option<AgentSession>> {
+        Self::load_session(self, session_id).map_err(|err| {
+            let code = match err {
+                HarnessError::HistoryUnreadable => INVALID_SESSION,
+                HarnessError::DatabaseDamaged => DAMAGED_DATABASE,
+                _ => FAILED,
+            };
+            AgentError::new(code, err.to_string())
+        })
     }
 }
 
 impl SessionPersistence for SqliteSessionPersistence {
     fn load(&self) -> AgentResult<Vec<AgentSession>> {
-        let conn = self.conn.lock().map_err(|_| {
-            AgentError::new(
-                "agent.session.persistence_failed",
-                "session store mutex poisoned",
-            )
-        })?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT session_id, payload_json, next_event_sequence, updated_at
-                 FROM agent_sessions ORDER BY rowid ASC",
-            )
-            .map_err(|err| AgentError::new("agent.session.persistence_failed", err.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
-            .map_err(|err| AgentError::new("agent.session.persistence_failed", err.to_string()))?;
         let mut sessions = Vec::new();
-        let mut watermarks = HashMap::new();
-        for row in rows {
-            let (session_id, payload, next_seq, updated_at) = row.map_err(|err| {
-                AgentError::new("agent.session.persistence_failed", err.to_string())
-            })?;
-            let session: AgentSession = match serde_json::from_str(&payload) {
-                Ok(session) => session,
-                // Only how one subagent got to its result is lost. The row stays as it is.
-                Err(_) if session_id.starts_with(CHILD_SESSION_PREFIX) => continue,
-                Err(err) => {
-                    return Err(AgentError::new(
-                        "agent.session.persistence_invalid",
-                        format!("failed to decode persisted session: {err}"),
-                    ));
-                }
-            };
-            watermarks.insert(
-                session.session_id.clone(),
-                ObservedSessionVersion {
-                    next_event_sequence: u64::try_from(next_seq.max(0)).unwrap_or(0),
-                    updated_at,
-                },
-            );
-            sessions.push(session);
-        }
-        if let Ok(mut observed) = self.observed_versions.lock() {
-            *observed = watermarks;
+        for session_id in self.session_ids()? {
+            sessions.extend(OnDemandSessionPersistence::load_session(self, &session_id)?);
         }
         Ok(sessions)
     }
 
     fn store(&self, session: &AgentSession) -> AgentResult<()> {
         let payload = serde_json::to_string(session)
-            .map_err(|err| AgentError::new("agent.session.persistence_failed", err.to_string()))?;
+            .map_err(|err| AgentError::new(FAILED, err.to_string()))?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -579,15 +572,13 @@ impl SessionPersistence for SqliteSessionPersistence {
         let turn_count_i64 = i64::try_from(session.turn_count).unwrap_or(i64::MAX);
         let next_seq_i64 = i64::try_from(session.next_event_sequence).unwrap_or(i64::MAX);
 
-        let mut conn = self.conn.lock().map_err(|_| {
-            AgentError::new(
-                "agent.session.persistence_failed",
-                "session store mutex poisoned",
-            )
-        })?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AgentError::new(FAILED, "session store mutex poisoned"))?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|err| AgentError::new("agent.session.persistence_failed", err.to_string()))?;
+            .map_err(|err| AgentError::new(FAILED, err.to_string()))?;
 
         let existing: Option<(i64, i64)> = tx
             .query_row(
@@ -597,7 +588,7 @@ impl SessionPersistence for SqliteSessionPersistence {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(|err| AgentError::new("agent.session.persistence_failed", err.to_string()))?;
+            .map_err(|err| AgentError::new(FAILED, err.to_string()))?;
 
         let mut updated_at_i64 = now_i64;
         if let Some((db_seq_i64, db_updated_at)) = existing {
@@ -645,10 +636,10 @@ impl SessionPersistence for SqliteSessionPersistence {
                 updated_at_i64,
             ],
         )
-        .map_err(|err| AgentError::new("agent.session.persistence_failed", err.to_string()))?;
+        .map_err(|err| AgentError::new(FAILED, err.to_string()))?;
 
         tx.commit()
-            .map_err(|err| AgentError::new("agent.session.persistence_failed", err.to_string()))?;
+            .map_err(|err| AgentError::new(FAILED, err.to_string()))?;
 
         if let Ok(mut observed) = self.observed_versions.lock() {
             observed.insert(

@@ -6,14 +6,11 @@ use std::sync::Arc;
 use lilia_contracts::{AgentSessionBinding, AgentSessionRef, BindingId, ProductRevision};
 use lilia_harness::{
     ConversationId, ConversationRunState, HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime,
-    LiliaMode,
+    LiliaHomeReader, LiliaMode,
 };
 use lilia_storage::LiliaDataPaths;
 use serde_json::json;
-use support::{ScriptedAdapter, text};
-
-/// The start skips sessions of subagents that cannot be read and refuses others.
-const DAMAGED: &str = "sess-subagent-damaged";
+use support::{FailingLogs, ScriptedAdapter, text};
 
 fn open(home: &Path, adapter: &Arc<ScriptedAdapter>) -> LiliaHarnessRuntime {
     let workspace = home.join("workspace");
@@ -55,55 +52,151 @@ fn logs(home: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open(home.join("agent/sessions.sqlite3")).unwrap()
 }
 
+fn stored(home: &Path, session: &str) -> String {
+    let query = "SELECT payload_json FROM agent_sessions WHERE session_id = ?1";
+    logs(home)
+        .query_row(query, [session], |row| row.get(0))
+        .unwrap()
+}
+
+/// Cuts the end off, as a write that was not finished does.
+fn damage(home: &Path, session: &str) -> String {
+    logs(home)
+        .execute(
+            "UPDATE agent_sessions SET payload_json = substr(payload_json, 1, 200)
+             WHERE session_id = ?1",
+            [session],
+        )
+        .unwrap();
+    stored(home, session)
+}
+
 #[test]
-fn nothing_takes_the_place_of_a_history_that_cannot_be_read() {
+fn a_history_that_cannot_be_read_is_kept_and_harms_no_other_conversation() {
+    let home = tempfile::tempdir().unwrap();
+    let adapter = ScriptedAdapter::with_script(|_| text("ok"));
+    let runtime = open(home.path(), &adapter);
+    let [damaged, other] = ["Damaged", "Other"].map(|title| {
+        let id = runtime.create_conversation(None, title).unwrap().id;
+        runtime.run_conversation_prompt(&id, "hi").unwrap();
+        id
+    });
+    let session = bound(&runtime, &damaged);
+    drop(runtime);
+    let bytes = damage(home.path(), &session);
+
+    for _ in 0..2 {
+        let runtime = open(home.path(), &adapter);
+        let failures = runtime.conversation_recovery_diagnostics();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].session_id.as_ref(), Some(&session));
+        let listed = runtime.list_conversations().unwrap();
+        assert!(listed.iter().any(|listed| listed.id == damaged));
+        let state = runtime.run_states().state(&damaged);
+        assert_eq!(state, ConversationRunState::Failed);
+
+        let refusals = [
+            runtime.conversation_messages(&damaged).err(),
+            runtime.ensure_conversation_session(&damaged).err(),
+            runtime.run_conversation_prompt(&damaged, "go on").err(),
+            runtime.fork_conversation(&damaged, None).err(),
+        ];
+        for refusal in refusals {
+            assert!(
+                matches!(refusal, Some(HarnessError::HistoryUnreadable)),
+                "{refusal:?}"
+            );
+        }
+        runtime.run_conversation_prompt(&other, "hi").unwrap();
+        assert_eq!(bound(&runtime, &damaged), session);
+        assert_eq!(stored(home.path(), &session), bytes);
+        let reader = LiliaHomeReader::open(LiliaDataPaths::from_home(home.path())).unwrap();
+        let reported = reader.list_conversations().unwrap();
+        let status = |id: &ConversationId| {
+            let one = reported.iter().find(|one| one.conversation.id == *id);
+            one.unwrap().status
+        };
+        assert_eq!((status(&damaged), status(&other)), ("waiting", "done"));
+    }
+
+    let runtime = open(home.path(), &adapter);
+    assert_eq!(runtime.conversation_messages(&other).unwrap().len(), 6);
+    runtime.delete_conversation(&damaged).unwrap();
+    let left = runtime.list_conversations().unwrap();
+    assert_eq!(left.iter().map(|one| &one.id).collect::<Vec<_>>(), [&other]);
+}
+
+#[test]
+fn a_history_that_the_database_does_not_give_now_is_not_damaged() {
+    let home = tempfile::tempdir().unwrap();
+    let adapter = ScriptedAdapter::with_script(|_| text("ok"));
+    let runtime = open(home.path(), &adapter);
+    let chat = runtime.create_conversation(None, "Chat").unwrap().id;
+    runtime.run_conversation_prompt(&chat, "hi").unwrap();
+    drop(runtime);
+    let runtime = open(home.path(), &adapter);
+
+    let failing = FailingLogs::new(home.path(), "payload_json", "TRUE");
+    let errors = [
+        runtime.conversation_messages(&chat).err(),
+        runtime.run_conversation_prompt(&chat, "go on").err(),
+        runtime.fork_conversation(&chat, None).err(),
+    ];
+    for error in errors {
+        assert!(
+            matches!(error, Some(HarnessError::Persistence(_))),
+            "{error:?}"
+        );
+    }
+
+    drop(failing);
+    runtime.run_conversation_prompt(&chat, "go on").unwrap();
+    assert_eq!(runtime.conversation_messages(&chat).unwrap().len(), 4);
+}
+
+#[test]
+fn a_history_that_is_damaged_while_the_program_runs_is_kept() {
     let home = tempfile::tempdir().unwrap();
     let adapter = ScriptedAdapter::with_script(|_| text("ok"));
     let runtime = open(home.path(), &adapter);
     let chat = runtime.create_conversation(None, "Damaged").unwrap().id;
-    let other = runtime.create_conversation(None, "Other").unwrap().id;
-    bind(&runtime, &chat, DAMAGED);
-    logs(home.path())
-        .execute(
-            "INSERT INTO agent_sessions(session_id, profile_id, payload_json) VALUES (?1, '', '{')",
-            [DAMAGED],
-        )
-        .unwrap();
-    let refuses = |runtime: &LiliaHarnessRuntime| {
-        let unreadable = |error| matches!(error, HarnessError::HistoryUnreadable);
-        assert!(unreadable(
-            runtime.run_conversation_prompt(&chat, "go on").unwrap_err()
-        ));
-        assert!(unreadable(
-            runtime.ensure_conversation_session(&chat).unwrap_err()
-        ));
-        assert!(unreadable(
-            runtime.conversation_messages(&chat).unwrap_err()
-        ));
-        assert_eq!(bound(runtime, &chat), DAMAGED);
-        let row: String = logs(home.path())
-            .query_row(
-                "SELECT payload_json FROM agent_sessions WHERE session_id = ?1",
-                [DAMAGED],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(row, "{");
-    };
-    refuses(&runtime);
+    runtime.run_conversation_prompt(&chat, "hi").unwrap();
     drop(runtime);
+    let runtime = open(home.path(), &adapter);
+    let session = bound(&runtime, &chat);
+    let bytes = damage(home.path(), &session);
+
+    let refused = runtime.run_conversation_prompt(&chat, "go on").unwrap_err();
+
+    assert!(matches!(refused, HarnessError::HistoryUnreadable));
+    assert_eq!(bound(&runtime, &chat), session);
+    assert_eq!(stored(home.path(), &session), bytes);
+}
+
+#[test]
+fn a_history_that_belongs_to_another_conversation_is_not_continued() {
+    let home = tempfile::tempdir().unwrap();
+    let adapter = ScriptedAdapter::with_script(|_| text("ok"));
+    let runtime = open(home.path(), &adapter);
+    let [mixed_up, healthy] = ["Mixed up", "Healthy"].map(|title| {
+        let id = runtime.create_conversation(None, title).unwrap().id;
+        runtime.run_conversation_prompt(&id, "hi").unwrap();
+        id
+    });
+    let [session, other] = [&mixed_up, &healthy].map(|id| bound(&runtime, id));
+    drop(runtime);
+    let bytes = stored(home.path(), &other);
+    let mix_up = "UPDATE agent_sessions SET payload_json = ?2 WHERE session_id = ?1";
+    let mix_up = logs(home.path()).execute(mix_up, [&session, &bytes]);
+    assert_eq!(mix_up.unwrap(), 1);
 
     let runtime = open(home.path(), &adapter);
+    let refused = runtime.run_conversation_prompt(&mixed_up, "go on");
 
-    let failures = runtime.conversation_recovery_diagnostics();
-    assert_eq!(failures.len(), 1, "{failures:?}");
-    assert_eq!(failures[0].session_id.as_deref(), Some(DAMAGED));
-    let state = runtime.run_states().state(&chat);
-    assert_eq!(state, ConversationRunState::Failed);
-    refuses(&runtime);
-    assert!(adapter.requests().is_empty());
-    runtime.run_conversation_prompt(&other, "hi").unwrap();
-    assert_eq!(runtime.conversation_messages(&other).unwrap().len(), 2);
+    assert!(matches!(refused, Err(HarnessError::HistoryUnreadable)));
+    assert_eq!(stored(home.path(), &other), bytes);
+    runtime.run_conversation_prompt(&healthy, "go on").unwrap();
+    assert_eq!(runtime.conversation_messages(&healthy).unwrap().len(), 4);
 }
 
 #[test]

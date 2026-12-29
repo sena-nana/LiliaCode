@@ -4749,13 +4749,10 @@ impl<'a> LiliaConversationBridge<'a> {
         });
         let refusal = || {
             let access = self.conversation_access_state(conversation_id);
-            let archived = access.map_or(
-                Some(SubagentContinueRefusal::ConversationArchived),
-                refusal_of_access,
-            );
+            let refused = access.ok().and_then(refusal_of_access);
             let is_busy = !self.engine.conversation_turns().is_free(conversation_id)
                 || self.is_waiting(conversation_id);
-            archived.or(is_busy.then_some(SubagentContinueRefusal::ConversationAtWork))
+            refused.or(is_busy.then_some(SubagentContinueRefusal::ConversationAtWork))
         };
         let refusal = is_any_unfinished.then(refusal).flatten();
         manager.overviews(&session, subagents, refusal)
@@ -4793,9 +4790,14 @@ impl<'a> LiliaConversationBridge<'a> {
         }
         // Calls that never returned must not look as if they had not run.
         let log = child_session_id(subagent_id);
-        if let Ok(session) = self.engine.get_session(&log) {
-            let open = crate::session_store::detect_interrupted_turns(&session);
-            self.engine.close_turns_of_subagent(&log, &open);
+        match self.engine.find_session(&log) {
+            Ok(Some(session)) => {
+                let open = crate::session_store::detect_interrupted_turns(&session);
+                self.engine.close_turns_of_subagent(&log, &open);
+            }
+            Err(error) if !error.is_log_lost() => return Err(error),
+            // Refused below.
+            Ok(None) | Err(_) => {}
         }
         let session = self.ensure_conversation_session(conversation_id)?;
         let permission_mode = self.effective_permission_mode_for_conversation(conversation_id);

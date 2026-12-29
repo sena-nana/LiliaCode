@@ -95,6 +95,14 @@ use crate::store::active_workspace_id;
 use lilia_contracts::ConversationWorkspace;
 use lilia_harness::{WindowWorkspace, WorkspaceRef};
 
+/// Trying again only helps if the database is not damaged.
+fn load_failure(error: &DesktopError) -> String {
+    match error {
+        DesktopError::Harness(error @ HarnessError::DatabaseDamaged) => error.user_message(),
+        _ => "会话加载失败，请重试".into(),
+    }
+}
+
 /// What a window shows with `conversation_id`: its worktree, or the directory of the project.
 fn shown_workspace(
     guard: &LiliaHarnessRuntime,
@@ -406,8 +414,11 @@ impl LiliaDesktopApp {
             ShellMsg::ConversationSelectionLoaded(payload) => {
                 self.handle_conversation_selection_loaded(window_id, cx, context, *payload)?;
             }
-            ShellMsg::ConversationSelectionFailed { request_seq } => {
-                self.handle_conversation_selection_failed(window_id, cx, request_seq)?;
+            ShellMsg::ConversationSelectionFailed {
+                request_seq,
+                message,
+            } => {
+                self.handle_conversation_selection_failed(window_id, cx, request_seq, &message)?;
             }
             ShellMsg::ViewportResized { width, height } => {
                 let _ = self.close_sidebar_context_menu(window_id, cx);
@@ -1074,6 +1085,20 @@ impl LiliaDesktopApp {
                 .then_some(layout_prefs.active_conversation_id.as_str()),
             ),
         };
+        let select = |conversations, conversation| {
+            resolve_selection_with_harness(
+                &guard,
+                &projects,
+                conversations,
+                preferred_project,
+                conversation,
+            )
+        };
+        let (selection, load_failure) = match select(&conversations, preferred_conversation) {
+            Ok(selection) => (selection, None),
+            // The window opens all the same, and the user can try again.
+            Err(error) => (select(&[], None)?, Some(load_failure(&error))),
+        };
         let ResolvedSelection {
             project_id: active_project_id,
             conversation_id: active_conversation_id,
@@ -1081,13 +1106,7 @@ impl LiliaDesktopApp {
             trajectory_view,
             last_copied_turn,
             subagents,
-        } = resolve_selection_with_harness(
-            &guard,
-            &projects,
-            &conversations,
-            preferred_project,
-            preferred_conversation,
-        )?;
+        } = selection;
         let provider_ready = guard.has_registered_provider();
         let mut initial = WorkbenchStore::from_persisted(
             guard.active_mode(),
@@ -1101,6 +1120,11 @@ impl LiliaDesktopApp {
             provider_ready,
         );
         initial.conversation.timeline.last_copied_turn = last_copied_turn;
+        if let Some(message) = load_failure {
+            initial.shell.toast_visible = true;
+            initial.shell.toast_tone = String::from("error");
+            initial.shell.toast_message = message;
+        }
         initial.shell.providers_initialized = !defer_heavy_io;
         initial.shell.theme_name = appearance_name(self.ui.appearance).to_owned();
         initial.shell.theme_preference = self.ui.theme_preference.as_str().to_owned();
@@ -1368,7 +1392,7 @@ impl LiliaDesktopApp {
         initial.conversation.workplace = WorkplaceStore::new(
             &workspace,
             match ConversationId::new(&initial.shell.active_conversation_id) {
-                Ok(conversation) => guard.conversation_started(&conversation)?,
+                Ok(conversation) => guard.conversation_started(&conversation).unwrap_or(true),
                 Err(_) => false,
             },
         );
@@ -2503,7 +2527,10 @@ impl LiliaDesktopApp {
         std::thread::spawn(move || {
             let answer = match load() {
                 Ok(payload) => ShellMsg::ConversationSelectionLoaded(Box::new(payload)),
-                Err(_) => ShellMsg::ConversationSelectionFailed { request_seq },
+                Err(error) => ShellMsg::ConversationSelectionFailed {
+                    request_seq,
+                    message: load_failure(&error),
+                },
             };
             dispatch_ctx.dispatch(answer.into());
         });
@@ -2515,6 +2542,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
         request_seq: u64,
+        message: &str,
     ) -> Result<(), DesktopError> {
         let Some(store) = self.windows.get(&window_id).map(|session| session.store) else {
             return Ok(());
@@ -2529,7 +2557,7 @@ impl LiliaDesktopApp {
         let awaited = store.conversation().timeline().awaited_message();
         awaited.set(None);
         if chosen {
-            self.show_toast(store, "error", "会话加载失败，请重试");
+            self.show_toast(store, "error", message);
         }
         cx.flush_reactive()?;
         Ok(())
@@ -2838,18 +2866,26 @@ pub(super) fn resolve_selection_with_harness(
         })
         .unwrap_or_default();
 
+    let read_history = || -> Result<_, DesktopError> {
+        let conversation_id =
+            ConversationId::new(&active_conversation_id).map_err(HarnessError::from)?;
+        let messages = harness.conversation_messages(&conversation_id)?;
+        let trajectory = harness.conversation_trajectory(&conversation_id)?;
+        let subagents = subagent_rows(harness, &conversation_id)?;
+        // Without it nothing tells where a fork begins to be its own.
+        let last_copied_turn = harness.last_copied_turn(&conversation_id).unwrap_or(None);
+        Ok((messages, Some(trajectory), last_copied_turn, subagents))
+    };
+    let nothing = (Vec::new(), None, None, Vec::new());
     let (messages, trajectory_view, last_copied_turn, subagents) =
-        if !active_conversation_id.is_empty() {
-            let conversation_id =
-                ConversationId::new(&active_conversation_id).map_err(HarnessError::from)?;
-            let messages = harness.conversation_messages(&conversation_id)?;
-            let trajectory = harness.conversation_trajectory(&conversation_id)?;
-            let subagents = subagent_rows(harness, &conversation_id)?;
-            // Without it nothing tells where a fork begins to be its own.
-            let last_copied_turn = harness.last_copied_turn(&conversation_id).unwrap_or(None);
-            (messages, Some(trajectory), last_copied_turn, subagents)
+        if active_conversation_id.is_empty() {
+            nothing
         } else {
-            (Vec::new(), None, None, Vec::new())
+            match read_history() {
+                // It can still be selected, to be deleted.
+                Err(DesktopError::Harness(HarnessError::HistoryUnreadable)) => nothing,
+                read => read?,
+            }
         };
 
     Ok(ResolvedSelection {

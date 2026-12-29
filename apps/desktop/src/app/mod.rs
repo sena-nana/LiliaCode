@@ -519,36 +519,44 @@ impl LiliaDesktopApp {
         let attachment_cleanup_handle = std::thread::Builder::new()
             .name(String::from("lilia-attachment-cleanup"))
             .spawn(move || {
-                let history_refs = {
-                    let guard = match cleanup_harness.read() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    let mut collected = Vec::new();
-                    for id in existing_conversation_ids {
-                        match ConversationId::new(id.as_str())
-                            .map_err(HarnessError::from)
-                            .and_then(|id| guard.conversation_messages(&id))
-                        {
-                            Ok(messages) => collected.extend(messages),
-                            Err(err) => {
-                                eprintln!(
-                                    "warning: unused attachments are kept because conversation \
-                                     `{id}` cannot be read: {err}"
-                                );
-                                return;
-                            }
-                        }
-                    }
-                    HistoryAttachmentRefs::from_messages(&collected)
-                };
-                cleanup_orphaned_attachment_files(
+                let mut unused = attachments_not_in_drafts(
                     &cleanup_home,
                     &cleanup_draft_snapshot,
                     &removed_draft_paths,
-                    Some(&initial_att_files),
-                    |file_name| history_refs.contains_file(file_name, None),
+                    &initial_att_files,
                 );
+                for id in existing_conversation_ids {
+                    if unused.is_empty() {
+                        return;
+                    }
+                    // Not held for longer: changing the mode waits for it.
+                    let messages = {
+                        let guard = cleanup_harness
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        ConversationId::new(id.as_str())
+                            .map_err(HarnessError::from)
+                            .and_then(|id| guard.stored_conversation_messages(&id))
+                    };
+                    match messages {
+                        Ok(messages) => unused.retain(|path| {
+                            let name = path.file_name().and_then(|name| name.to_str());
+                            name.is_some_and(|name| {
+                                !messages.iter().any(|message| names_file(message, name))
+                            })
+                        }),
+                        Err(err) => {
+                            eprintln!(
+                                "warning: unused attachments are kept because conversation \
+                                 `{id}` cannot be read: {err}"
+                            );
+                            return;
+                        }
+                    }
+                }
+                for path in unused {
+                    let _ = std::fs::remove_file(path);
+                }
             })
             .ok();
         Ok(Self {
@@ -1846,94 +1854,36 @@ pub(crate) fn write_drafts_to_home(
     write_home_file_atomically(&view_state_dir, "drafts.json", &json)
 }
 
-pub(crate) struct HistoryAttachmentRefs {
-    exact_names: HashSet<String>,
-    exact_paths: HashSet<String>,
-    slot_ids: HashSet<String>,
-    text_blobs: Vec<String>,
-}
+/// Whether the message has the attachment that is stored as `file_name`, or mentions it.
+fn names_file(message: &lilia_harness::AgentMessage, file_name: &str) -> bool {
+    use lilia_harness::{AgentContentPart, ResourceAccess};
 
-impl HistoryAttachmentRefs {
-    pub(crate) fn from_messages<'a>(
-        msgs: impl IntoIterator<Item = &'a lilia_harness::AgentMessage>,
-    ) -> Self {
-        let mut out = Self {
-            exact_names: HashSet::new(),
-            exact_paths: HashSet::new(),
-            slot_ids: HashSet::new(),
-            text_blobs: Vec::new(),
-        };
-        for msg in msgs {
-            if !msg.content.is_empty() {
-                out.text_blobs.push(msg.content.clone());
+    let is_named_after = |id: &str| {
+        let id = id.trim();
+        !id.is_empty()
+            && (file_name
+                .strip_prefix(id)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+                || file_name == format!("clipboard-{id}.png"))
+    };
+    message.content.contains(file_name)
+        || message.parts.iter().any(|part| match part {
+            AgentContentPart::Text { text } => text.contains(file_name),
+            AgentContentPart::RemoteUrl { url, .. } => url.contains(file_name),
+            AgentContentPart::Image { resource, .. }
+            | AgentContentPart::Audio { resource, .. }
+            | AgentContentPart::Document { resource, .. } => {
+                let is_its_file = matches!(
+                    &resource.access,
+                    ResourceAccess::MmapFile { path, .. }
+                        if Path::new(path.trim()).file_name() == Some(file_name.as_ref())
+                );
+                let attachment = resource.ref_id.as_str().trim().strip_prefix("attachment:");
+                is_its_file
+                    || is_named_after(&resource.resource_id.slot_id)
+                    || attachment.is_some_and(is_named_after)
             }
-            for part in &msg.parts {
-                match part {
-                    lilia_harness::AgentContentPart::Text { text } => {
-                        if !text.is_empty() {
-                            out.text_blobs.push(text.clone());
-                        }
-                    }
-                    lilia_harness::AgentContentPart::RemoteUrl { url, .. } => {
-                        if !url.is_empty() {
-                            out.text_blobs.push(url.clone());
-                        }
-                    }
-                    lilia_harness::AgentContentPart::Image { resource, .. }
-                    | lilia_harness::AgentContentPart::Audio { resource, .. }
-                    | lilia_harness::AgentContentPart::Document { resource, .. } => {
-                        if let lilia_harness::ResourceAccess::MmapFile { path, .. } =
-                            &resource.access
-                        {
-                            let trimmed = path.trim();
-                            if !trimmed.is_empty() {
-                                out.exact_paths.insert(trimmed.to_owned());
-                                if let Some(name) =
-                                    Path::new(trimmed).file_name().and_then(|n| n.to_str())
-                                {
-                                    out.exact_names.insert(name.to_owned());
-                                }
-                            }
-                        }
-                        let slot_id = resource.resource_id.slot_id.trim();
-                        if !slot_id.is_empty() {
-                            out.slot_ids.insert(slot_id.to_owned());
-                        }
-                        if let Some(id_part) =
-                            resource.ref_id.as_str().trim().strip_prefix("attachment:")
-                        {
-                            let trimmed = id_part.trim();
-                            if !trimmed.is_empty() {
-                                out.slot_ids.insert(trimmed.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    pub(crate) fn contains_file(&self, file_name: &str, full_path: Option<&str>) -> bool {
-        if let Some(path) = full_path
-            && self.exact_paths.contains(path)
-        {
-            return true;
-        }
-        if self.exact_names.contains(file_name) {
-            return true;
-        }
-        if self.slot_ids.iter().any(|id| {
-            file_name == id
-                || file_name.starts_with(&format!("{id}-"))
-                || file_name == format!("clipboard-{id}.png")
-        }) {
-            return true;
-        }
-        self.text_blobs
-            .iter()
-            .any(|blob| blob.contains(file_name) || full_path.is_some_and(|p| blob.contains(p)))
-    }
+        })
 }
 
 pub(crate) fn prune_orphaned_drafts_state(
@@ -1978,70 +1928,29 @@ pub(crate) fn prune_orphaned_drafts_state(
     (mutated, removed_paths)
 }
 
-pub(crate) fn cleanup_orphaned_attachment_files<F>(
+/// The attachments that no draft and no waiting message has: those of `removed_paths`, and those
+/// that were there when the program started.
+fn attachments_not_in_drafts(
     home: &Path,
     state: &PersistedDraftsState,
     removed_paths: &[String],
-    initial_files: Option<&HashSet<std::path::PathBuf>>,
-    is_referenced_in_history: F,
-) where
-    F: Fn(&str) -> bool,
-{
-    let still_referenced: HashSet<String> = state
-        .conversation_drafts
-        .values()
-        .flat_map(|(_, atts)| atts.iter().map(|a| a.stored_path.clone()))
-        .chain(state.queued_prompts.values().flat_map(|q| {
-            q.iter()
-                .flat_map(|item| item.attachments.iter().map(|a| a.stored_path.clone()))
-        }))
+    initial_files: &HashSet<std::path::PathBuf>,
+) -> HashSet<std::path::PathBuf> {
+    let drafts = state.conversation_drafts.values().map(|(_, atts)| atts);
+    let queued = state.queued_prompts.values().flatten();
+    let kept: HashSet<&std::ffi::OsStr> = drafts
+        .chain(queued.map(|item| &item.attachments))
+        .flatten()
+        .filter_map(|attachment| Path::new(&attachment.stored_path).file_name())
         .collect();
-    let still_referenced_names: HashSet<String> = still_referenced
+    let root = crate::composer::attachments_dir(home);
+    removed_paths
         .iter()
-        .filter_map(|p| {
-            Path::new(p)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_owned)
-        })
-        .collect();
-    let att_root = crate::composer::attachments_dir(home);
-    for path_str in removed_paths {
-        if !still_referenced.contains(path_str.as_str()) {
-            let p = Path::new(path_str);
-            let referenced_in_history = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(&is_referenced_in_history);
-            if !referenced_in_history && p.starts_with(&att_root) && p.is_file() {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-    }
-    if att_root.is_dir()
-        && let Ok(entries) = std::fs::read_dir(&att_root)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if let Some(allowed) = initial_files
-                && !allowed.contains(&path)
-            {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if still_referenced_names.contains(name) {
-                continue;
-            }
-            if !is_referenced_in_history(name) {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-    }
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.starts_with(&root) && path.is_file())
+        .chain(initial_files.iter().cloned())
+        .filter(|path| path.file_name().is_some_and(|name| !kept.contains(name)))
+        .collect()
 }
 
 pub fn enqueue_cli_prompt(home: &Path, prompt: &str) -> std::io::Result<()> {

@@ -17,6 +17,52 @@ use mutsuki_agent_contracts::{
 };
 use serde_json::Value;
 
+/// The session database, which only gives errors for `column` of the logs that `which` selects
+/// until this is dropped. Nothing can be stored in the meantime.
+pub struct FailingLogs(std::path::PathBuf);
+
+impl FailingLogs {
+    pub fn new(home: &std::path::Path, column: &str, which: &str) -> Self {
+        let path = home.join("agent/sessions.sqlite3");
+        let columns = [
+            "rowid",
+            "session_id",
+            "next_event_sequence",
+            "payload_json",
+            "updated_at",
+        ];
+        let columns = columns.map(|one| {
+            if one == column {
+                // Overflows.
+                let fails = "abs(-9223372036854775807 - 1)";
+                format!("CASE WHEN {which} THEN {fails} ELSE {one} END AS {one}")
+            } else {
+                format!("{one} AS {one}")
+            }
+        });
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "ALTER TABLE agent_sessions RENAME TO kept_sessions;
+                 CREATE VIEW agent_sessions AS SELECT {} FROM kept_sessions;",
+                columns.join(", ")
+            ))
+            .unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for FailingLogs {
+    fn drop(&mut self) {
+        rusqlite::Connection::open(&self.0)
+            .unwrap()
+            .execute_batch(
+                "DROP VIEW agent_sessions; ALTER TABLE kept_sessions RENAME TO agent_sessions;",
+            )
+            .unwrap();
+    }
+}
+
 /// Keeps tests away from the keyring of the machine. The store is shared by the whole test process.
 pub fn use_in_memory_credentials() {
     static INSTALL: std::sync::Once = std::sync::Once::new();

@@ -9337,8 +9337,10 @@ fn an_unreadable_conversation_keeps_its_draft_and_the_attachments_of_its_history
         .execute("UPDATE conversations SET revision = 0", [])
         .expect("break the row");
     drop(app);
+    std::fs::write(&unused, b"unused").expect("unused file");
 
     let app = start();
+    assert!(unused.exists(), "the row may be readable again later");
     assert!(
         app.harness_read()
             .list_conversations()

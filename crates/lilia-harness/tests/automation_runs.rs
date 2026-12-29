@@ -370,10 +370,7 @@ fn run_after(home: &Path, damage: &str) -> AutomationRunRecord {
 
 #[test]
 fn a_run_whose_conversation_cannot_be_read_says_so_and_is_not_repeated() {
-    // The start skips only sessions of subagents that cannot be read.
-    let log = "UPDATE agent_session_bindings SET agent_session = 'sess-subagent-damaged';
-        UPDATE logs.agent_sessions
-        SET session_id = 'sess-subagent-damaged', payload_json = '{';";
+    let log = "UPDATE logs.agent_sessions SET payload_json = '{';";
     let binding = "UPDATE agent_session_bindings SET agent_session = '';";
     for damage in [log, binding] {
         let home = tempfile::tempdir().unwrap();

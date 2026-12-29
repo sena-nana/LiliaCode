@@ -65,6 +65,7 @@ use crate::permission_mode::{
 };
 use crate::plan_mode::PLAN_PROFILE_SUFFIX;
 use crate::profile_store::shortened_display_name;
+use crate::session_store::history_error;
 use crate::subagent_run::{
     DefinitionSource, EndedRun, RunEnd, SUBAGENT_RUN_META, ScannedSubagents, SubagentLog,
     SubagentOverview, SubagentProgress, SubagentRun, cause_in, delivered, details_of, goes_on_from,
@@ -1874,7 +1875,7 @@ impl SubagentManager {
             Ok(session) => session.messages,
             // It ended before it began.
             Err(err) if err.code == "agent.not_found" => Vec::new(),
-            Err(err) => return Err(HarnessError::Agent(err.to_string())),
+            Err(err) => return Err(history_error(err)),
         };
         let request = SubagentSpawnRequest {
             background: true,
@@ -2029,8 +2030,18 @@ impl SubagentManager {
         let request = AgentSessionGetRequest {
             session_id: child.clone(),
         };
-        let session = self.sessions.get(request).ok();
-        let session = session.ok_or(SubagentContinueRefusal::NoRecord)?;
+        let session = match self.sessions.get(request) {
+            Ok(session) => session,
+            Err(err) if err.code == "agent.not_found" => {
+                return Err(SubagentContinueRefusal::NoRecord.into());
+            }
+            Err(err) => {
+                return Err(match history_error(err) {
+                    err if err.is_log_lost() => SubagentContinueRefusal::NoRecord.into(),
+                    err => err,
+                });
+            }
+        };
         let ended = EndedRun::of(&session);
         let agents = OnceCell::new();
         if let Some(refusal) = self.refusal(parent_session_id, subagent_id, &ended, &agents) {

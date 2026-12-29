@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 
 use lilia_contracts::ConversationId;
 use lilia_harness::{
-    AgentRunResult, AgentRunStatus, ChangeScope, CheckpointRestorePreview, HarnessError, HookEvent,
-    HookRule, HookScope, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaMode, LiliaPermissionMode,
-    McpConfigScope, McpServerConfig, PermissionDecisionKind, PermissionRule, PermissionRuleAction,
-    RestoreAnyway, RestoreChoice,
+    AgentRunResult, AgentRunStatus, ChangeScope, CheckpointRestorePreview, ConversationRunState,
+    HarnessError, HookEvent, HookRule, HookScope, LiliaHarnessOptions, LiliaHarnessRuntime,
+    LiliaMode, LiliaPermissionMode, McpConfigScope, McpServerConfig, PermissionDecisionKind,
+    PermissionRule, PermissionRuleAction, RestoreAnyway, RestoreChoice,
 };
 use mutsuki_agent_contracts::{AgentRole, AgentToolCall, AgentUsage, ModelGenerateRequest};
 use serde_json::{Value, json};
@@ -955,4 +955,54 @@ fn mcp_tools_of_two_conversations_run_at_the_same_time() {
             );
         }
     });
+}
+
+#[test]
+fn more_conversations_than_stay_in_memory_work_at_the_same_time() {
+    const COUNT: usize = 20;
+    let mut fixture = Fixture::new();
+    let ids: Vec<_> = (0..COUNT).map(|_| fixture.trusted()).collect();
+    thread::scope(|scope| {
+        let _let_go = LetGo(fixture.workspace.path());
+        for (index, id) in ids.iter().enumerate() {
+            let fixture = &fixture;
+            scope.spawn(move || {
+                let first = format!("touch started-{index}; {HOLD}; echo first-{index}");
+                fixture.run(id, &[shell(first)]);
+                fixture.run(id, &[shell(format!("echo second-{index}"))]);
+            });
+        }
+        // No more commands than these run at once; the other turns wait.
+        wait_until("commands", || {
+            let started = |index: &usize| fixture.path(&format!("started-{index}")).exists();
+            (0..COUNT).filter(started).count() == 16
+        });
+        let states = fixture.runtime.run_states();
+        let is_running = |id: &ConversationId| states.state(id) == ConversationRunState::Running;
+        wait_until("turns", || ids.iter().all(is_running));
+        fixture.let_go();
+    });
+
+    for _ in 0..2 {
+        for (index, id) in ids.iter().enumerate() {
+            let messages = fixture.runtime.conversation_messages(id).unwrap();
+            let outputs: Vec<_> = messages
+                .iter()
+                .filter(|message| message.role == AgentRole::Tool)
+                .map(|message| message.content.as_str())
+                .collect();
+            assert_eq!(outputs.len(), 2);
+            assert!(
+                outputs[0].contains(&format!("first-{index}")),
+                "{outputs:?}"
+            );
+            assert!(
+                outputs[1].contains(&format!("second-{index}")),
+                "{outputs:?}"
+            );
+            let answers = messages.iter().filter(|message| message.content == "done");
+            assert_eq!(answers.count(), 2);
+        }
+        fixture.restart();
+    }
 }

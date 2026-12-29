@@ -212,8 +212,11 @@ pub enum HarnessError {
     #[error("会话正在运行，请先停止")]
     ConversationRunning,
     /// A session is stored but cannot be read. Nothing may take its place.
-    #[error("无法读取这个会话的历史，数据没有被修改")]
+    #[error("这个会话的历史无法读取，数据没有被修改。")]
     HistoryUnreadable,
+    /// SQLite found the session database itself damaged.
+    #[error("会话数据库已损坏，无法读取这个会话。")]
+    DatabaseDamaged,
 }
 
 impl From<SubagentContinueRefusal> for HarnessError {
@@ -225,6 +228,11 @@ impl From<SubagentContinueRefusal> for HarnessError {
 impl HarnessError {
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled { .. })
+    }
+
+    /// Whether the log that was wanted will not be readable later either.
+    pub(crate) fn is_log_lost(&self) -> bool {
+        matches!(self, Self::HistoryUnreadable | Self::DatabaseDamaged)
     }
 
     /// Without what only says where it comes from.
@@ -1886,6 +1894,19 @@ impl LiliaHarnessRuntime {
     ) -> Result<Vec<AgentMessage>, HarnessError> {
         self.conversation_bridge()
             .conversation_messages(conversation_id)
+    }
+
+    /// Reads them from the database without keeping the session in memory.
+    pub fn stored_conversation_messages(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<Vec<AgentMessage>, HarnessError> {
+        self.product_store.get_conversation(conversation_id)?;
+        let session = self.conversation_bridge().bound_session(conversation_id)?;
+        session.map_or_else(
+            || Ok(Vec::new()),
+            |session| self.engine.persistence().messages(&session),
+        )
     }
 
     pub fn conversation_timeline_projection(

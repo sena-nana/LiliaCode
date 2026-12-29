@@ -358,6 +358,7 @@ pub enum ShellMsg {
     ConversationSelectionLoaded(Box<ConversationSelectionPayload>),
     ConversationSelectionFailed {
         request_seq: u64,
+        message: String,
     },
     ViewportResized {
         width: f32,
