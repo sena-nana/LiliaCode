@@ -14,14 +14,14 @@ pub use config::{
     InMemoryCredentialResolver, KeyringCredentialResolver, MCP_CONFIG_FILE_NAME, McpConfigScope,
     McpConfigStore, McpCredentialResolver, McpCredentialSpace, McpOAuthConfig, McpOAuthDiscovery,
     McpOAuthTokenSet, McpServerConfig, McpTransportConfig, WORKSPACE_MCP_CONFIG_FILE_NAME,
-    build_oauth_authorize_url, delete_oauth_tokens, delete_server_auth_token,
+    build_oauth_authorize_url, check_server_address, delete_oauth_tokens, delete_server_auth_token,
     discover_oauth_metadata, exchange_oauth_authorization_code, expand_env_vars,
     generate_pkce_challenge, has_server_auth_token, import_claude_desktop_config,
     new_credential_label, parse_claude_desktop_config_with_report, persist_oauth_tokens,
     read_oauth_tokens, read_server_auth_token, refresh_oauth_token_if_needed,
     resolve_oauth_access_token, resolve_oauth_token_set, run_oauth_pkce_login,
-    scoped_oauth_credential_key, sign_in, store_oauth_tokens, store_server_auth_token,
-    validate_server_name,
+    scoped_oauth_credential_key, sends_sign_in_unencrypted, sign_in, store_oauth_tokens,
+    store_server_auth_token, validate_server_name,
 };
 pub use error::McpError;
 pub use manager::{McpManager, McpServerStatus, McpStartHistory};

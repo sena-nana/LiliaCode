@@ -2267,14 +2267,8 @@ fn migrate_server_secrets(
                 if trimmed.is_empty() || contains_env_placeholder(trimmed) {
                     continue;
                 }
-                let upper = header_name.to_ascii_uppercase();
-                if upper == "AUTHORIZATION"
-                    || upper.contains("API-KEY")
-                    || upper.contains("API_KEY")
-                    || upper.contains("TOKEN")
-                    || looks_like_raw_secret(trimmed)
-                {
-                    let sanitized_header = sanitize_server_name(&upper);
+                if is_secret_header(header_name) || looks_like_raw_secret(trimmed) {
+                    let sanitized_header = sanitize_server_name(&header_name.to_ascii_uppercase());
                     let cred_key = format!("mcp.{server_name}.header.{sanitized_header}");
                     if let Some(resolver) = credentials
                         && resolver.store_secret(&cred_key, trimmed).is_ok()
@@ -2322,6 +2316,82 @@ fn is_secret_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     SECRET_SUBSTRINGS.iter().any(|s| upper.contains(s))
         || SECRET_PREFIXES.iter().any(|p| upper.starts_with(p))
+}
+
+fn is_secret_header(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == "AUTHORIZATION"
+        || ["API-KEY", "API_KEY", "TOKEN"]
+            .iter()
+            .any(|part| upper.contains(part))
+}
+
+/// Whether a header or query parameter of this name usually signs a request in.
+fn names_a_sign_in(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace(['-', '_', '.'], "");
+    [
+        "authoriz",
+        "apikey",
+        "accesskey",
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "cookie",
+        "credential",
+        "signature",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+        || name.contains("auth") && !name.contains("author")
+        || ["key", "xkey", "pass", "pwd", "sig"].contains(&name.as_str())
+}
+
+/// Whether the address itself contains what signs in.
+fn signs_in_by_address(url: &str) -> bool {
+    url.contains("${keyring:")
+        || Url::parse(&sanitize_url_for_validation(url)).is_ok_and(|url| {
+            !url.username().is_empty()
+                || url.password().is_some()
+                || url
+                    .query_pairs()
+                    .any(|(name, value)| !value.is_empty() && names_a_sign_in(&name))
+        })
+}
+
+/// Whether what signs in to the server is sent to another computer unencrypted.
+pub fn sends_sign_in_unencrypted(server: &McpServerConfig) -> bool {
+    let McpTransportConfig::Http {
+        url,
+        headers,
+        auth_credential_key,
+        ..
+    } = &server.transport
+    else {
+        return false;
+    };
+    let readable = |url: &str| address::is_readable_on_the_way(&sanitize_url_for_validation(url));
+    let secret_header = |(name, value): (&String, &String)| {
+        names_a_sign_in(name)
+            || looks_like_raw_secret(value.trim())
+            || contains_env_placeholder(value)
+    };
+    let signs_in = auth_credential_key.is_some()
+        || server.oauth.is_some()
+        || headers.iter().any(secret_header)
+        || signs_in_by_address(url);
+    signs_in && readable(url)
+        || server.oauth.as_ref().is_some_and(|oauth| {
+            [&oauth.auth_url, &oauth.token_url]
+                .into_iter()
+                .flatten()
+                .any(|url| readable(url.trim()))
+        })
+}
+
+/// Fails if a server may never be reached at `url`.
+pub fn check_server_address(url: &str) -> Result<(), McpError> {
+    address::check(url.trim())
 }
 
 fn looks_like_raw_secret(value: &str) -> bool {
@@ -2588,6 +2658,87 @@ fn sha256_bytes(input: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_sign_in_that_others_can_read_is_reported() {
+        let server = |url: &str| McpServerConfig::http("a", url);
+        let with_token = |url: &str| {
+            let mut server = server(url);
+            if let McpTransportConfig::Http {
+                auth_credential_key,
+                ..
+            } = &mut server.transport
+            {
+                *auth_credential_key = Some("mcp.a".into());
+            }
+            server
+        };
+        let with_header = |name: &str, value: &str| {
+            let mut server = server("http://192.168.1.5/mcp");
+            if let McpTransportConfig::Http { headers, .. } = &mut server.transport {
+                headers.insert(name.into(), value.into());
+            }
+            server
+        };
+        assert!(sends_sign_in_unencrypted(&with_token(
+            "http://nas.local/mcp"
+        )));
+        for name in [
+            "X-Api-Key",
+            "X-Auth",
+            "X-Auth-Key",
+            "X-Access-Key",
+            "Proxy-Authorization",
+            "X-Key",
+        ] {
+            let server = with_header(name, "value");
+            assert!(sends_sign_in_unencrypted(&server), "{name}");
+        }
+        for value in ["${MY_LOGIN}", "id ${keyring:mcp.a}"] {
+            let server = with_header("X-Workspace", value);
+            assert!(sends_sign_in_unencrypted(&server), "{value}");
+        }
+        for name in ["X-Workspace", "X-Author"] {
+            let server = with_header(name, "value");
+            assert!(!sends_sign_in_unencrypted(&server), "{name}");
+        }
+        for url in [
+            "http://me:secret@nas.local/mcp",
+            "http://me@nas.local/mcp",
+            "http://nas.local/mcp?api_key=1",
+            "http://nas.local/mcp?key=1",
+            "http://nas.local/mcp?view=a&access_token=${LILIA_TEST_UNSET:-1}",
+        ] {
+            assert!(sends_sign_in_unencrypted(&server(url)), "{url}");
+            let encrypted = url.replace("http:", "https:");
+            assert!(!sends_sign_in_unencrypted(&server(&encrypted)), "{url}");
+        }
+        for url in [
+            "http://nas.local/mcp",
+            "http://nas.local/mcp?view=all&keyword=a",
+        ] {
+            assert!(!sends_sign_in_unencrypted(&server(url)), "{url}");
+        }
+        assert!(!sends_sign_in_unencrypted(&with_token(
+            "https://a.test/mcp"
+        )));
+        for url in [
+            "http://127.0.0.1:9000/",
+            "http://localhost/",
+            "http://localhost.:9000/",
+            "http://0.0.0.0:9000/",
+            "http://[::]:9000/",
+        ] {
+            assert!(!sends_sign_in_unencrypted(&with_token(url)), "{url}");
+        }
+
+        let mut signs_in_elsewhere = server("https://a.test/mcp");
+        signs_in_elsewhere.oauth = Some(McpOAuthConfig {
+            token_url: Some("http://login.test/token".into()),
+            ..McpOAuthConfig::default()
+        });
+        assert!(sends_sign_in_unencrypted(&signs_in_elsewhere));
+    }
 
     #[test]
     fn a_redirect_may_only_encrypt_the_same_service() {

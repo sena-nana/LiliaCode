@@ -170,10 +170,10 @@ pub use lilia_plugin_mcp::{
     McpConfigScope, McpConfigStore, McpCredentialResolver, McpElicitationRequest, McpError,
     McpManager, McpOAuthConfig, McpOAuthDiscovery, McpOAuthTokenSet, McpPromptDefinition,
     McpResourceDefinition, McpServerConfig, McpServerStatus, McpTransportConfig, TOOL_GET_PROMPT,
-    TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE, delete_oauth_tokens,
-    delete_server_auth_token, discover_oauth_metadata, persist_oauth_tokens, read_oauth_tokens,
-    read_server_auth_token, run_oauth_pkce_login, scoped_oauth_credential_key, sign_in,
-    store_oauth_tokens, store_server_auth_token,
+    TOOL_LIST_PROMPTS, TOOL_LIST_RESOURCES, TOOL_READ_RESOURCE, check_server_address,
+    delete_oauth_tokens, delete_server_auth_token, discover_oauth_metadata, persist_oauth_tokens,
+    read_oauth_tokens, read_server_auth_token, run_oauth_pkce_login, scoped_oauth_credential_key,
+    sends_sign_in_unencrypted, sign_in, store_oauth_tokens, store_server_auth_token,
 };
 pub use lilia_plugin_project::{ApprovalChange, ApprovalDescription, Outdated};
 pub use lilia_plugin_ptc::{

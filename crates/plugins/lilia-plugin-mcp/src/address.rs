@@ -83,6 +83,11 @@ pub(crate) fn check(url: &str) -> Result<(), McpError> {
     Ok(())
 }
 
+/// Whether what is sent there can be read on the way to another computer.
+pub(crate) fn is_readable_on_the_way(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| url.scheme() == "http" && !is_this_computer(&url))
+}
+
 pub(crate) fn is_this_computer(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(name)) => {

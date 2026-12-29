@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use lilia_harness::check_server_address;
 use nana_ui::ButtonKind;
 use nana_ui::CardKind;
 use nana_ui::icons_tabler as tabler;
@@ -22,7 +23,7 @@ use crate::store::{
     HookRuleRowStoreFields, McpElicitationRowStoreFields, McpServerRowStoreFields, SettingsEditor,
     SettingsStoreStoreFields, ShellStoreStoreFields, SkillDetailRowStoreFields,
     SkillParseWarningRowStoreFields, WorkbenchStore, WorkbenchStoreStoreFields,
-    draft_hook_action_missing,
+    draft_hook_action_missing, draft_mcp_sign_in_readable,
 };
 use crate::target_ids::{self, bind_target, bind_target_dynamic};
 
@@ -32,6 +33,9 @@ use super::{
     settings_empty_action_card, settings_footer_bar, settings_item_header,
     settings_row_actions_bar, settings_section_column, subtle_small_button,
 };
+
+const SIGN_IN_READABLE: &str =
+    "登录信息发送时没有加密，网络中的其他人可能看到。建议改用 https:// 地址。";
 
 pub(crate) fn hook_event_label_zh(event: &str) -> &'static str {
     match event {
@@ -665,6 +669,15 @@ pub(super) fn build_mcp_management_card(store: Store<WorkbenchStore>) -> impl In
                             .quiet()
                         },
                     ),
+                    when(
+                        move || row.sign_in_readable().get(),
+                        || {
+                            callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, || {
+                                String::from(SIGN_IN_READABLE)
+                            })
+                            .quiet()
+                        },
+                    ),
                     dynamic(
                         move || row.tool_names().get(),
                         |tools| {
@@ -1120,6 +1133,10 @@ pub(super) fn build_mcp_editor_body(store: Store<WorkbenchStore>) -> AnyView {
                             let trimmed = raw.trim();
                             (!trimmed.is_empty() && !is_http_url(trimmed))
                                 .then(|| Arc::from("服务地址必须以 http:// 或 https:// 开头"))
+                                .or_else(|| {
+                                    let refused = check_server_address(trimmed).err()?;
+                                    Some(Arc::from(refused.to_string()))
+                                })
                         })
                         .control(bind_target(
                             text_input()
@@ -1135,10 +1152,22 @@ pub(super) fn build_mcp_editor_body(store: Store<WorkbenchStore>) -> AnyView {
                                     }
                                     let raw = settings.draft_mcp_url().get();
                                     let trimmed = raw.trim();
-                                    inp.invalid = !trimmed.is_empty() && !is_http_url(trimmed);
+                                    inp.invalid = !trimmed.is_empty()
+                                        && (!is_http_url(trimmed)
+                                            || check_server_address(trimmed).is_err());
                                 }),
                             target_ids::SETTINGS_MCP_URL,
                         ))
+                },
+            )
+            .into_any(),
+            when(
+                move || draft_mcp_sign_in_readable(store),
+                || {
+                    callout(tabler::ALERT_TRIANGLE, StatusTone::Warning, || {
+                        String::from(SIGN_IN_READABLE)
+                    })
+                    .quiet()
                 },
             )
             .into_any(),
@@ -1362,7 +1391,8 @@ pub(super) fn build_mcp_editor_footer(store: Store<WorkbenchStore>) -> AnyView {
                     settings.draft_mcp_transport().get().as_str(),
                     "http" | "sse"
                 ) {
-                    !is_http_url(&settings.draft_mcp_url().get())
+                    let url = settings.draft_mcp_url().get();
+                    !is_http_url(&url) || check_server_address(&url).is_err()
                 } else {
                     settings.draft_mcp_command().get().trim().is_empty()
                 }

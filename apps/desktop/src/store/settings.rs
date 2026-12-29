@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use lilia_harness::{
     DetectedEnvProvider, LiliaMode, LiliaModelLimits, LiliaProviderProfile, LiliaTrajectoryView,
-    PluginConsent, PluginContents, PluginStart, ProjectCommand, RuntimeIntrospection,
-    RuntimeScopeSummary, UserPluginSummary, has_provider_credential, is_local_keyless_endpoint,
+    McpOAuthConfig, McpServerConfig, McpTransportConfig, PluginConsent, PluginContents,
+    PluginStart, ProjectCommand, RuntimeIntrospection, RuntimeScopeSummary, UserPluginSummary,
+    has_provider_credential, is_local_keyless_endpoint, sends_sign_in_unencrypted,
 };
 use nana_ui::runtime::view::{Store, StorePath};
 
@@ -24,6 +25,8 @@ pub struct McpServerRow {
     pub connected: bool,
     /// One of a project does not start until the user allows it.
     pub allowed: bool,
+    /// What signs in to it is sent to another computer unencrypted.
+    pub sign_in_readable: bool,
     pub tool_names: Vec<String>,
     pub last_error: String,
     /// The definition behind this row if it belongs to the project, which a click allows.
@@ -962,6 +965,68 @@ pub fn draft_hook_action_missing(store: Store<WorkbenchStore>) -> bool {
         "prompt" => settings.draft_hook_prompt().get().trim().is_empty(),
         _ => settings.draft_hook_command().get().trim().is_empty(),
     }
+}
+
+/// Tracked: whether the server form would send what signs in to another computer unencrypted.
+pub fn draft_mcp_sign_in_readable(store: Store<WorkbenchStore>) -> bool {
+    let settings = store.settings();
+    if !matches!(
+        settings.draft_mcp_transport().get().as_str(),
+        "http" | "sse"
+    ) {
+        return false;
+    }
+    let mut server = McpServerConfig::http("", settings.draft_mcp_url().get().trim());
+    let has_token = !settings.draft_mcp_auth_token().get().trim().is_empty() || {
+        let name = settings.draft_mcp_editing_name().get();
+        let scope = settings.draft_mcp_editing_scope().get();
+        settings.mcp_servers().with(|rows| {
+            rows.iter()
+                .any(|row| row.name == name && row.scope == scope && row.has_auth_token)
+        })
+    };
+    if let McpTransportConfig::Http {
+        headers,
+        auth_credential_key,
+        ..
+    } = &mut server.transport
+    {
+        *headers = parse_kv_lines(&settings.draft_mcp_headers().get(), ':');
+        *auth_credential_key = has_token.then(String::new);
+    }
+    if !settings.draft_mcp_oauth_client_id().get().trim().is_empty() {
+        server.oauth = Some(McpOAuthConfig {
+            auth_url: Some(settings.draft_mcp_oauth_auth_url().get()),
+            token_url: Some(settings.draft_mcp_oauth_token_url().get()),
+            ..McpOAuthConfig::default()
+        });
+    }
+    sends_sign_in_unencrypted(&server)
+}
+
+pub(crate) fn parse_kv_lines(raw: &str, default_sep: char) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pair = trimmed.split_once(default_sep).or_else(|| {
+            if default_sep == ':' {
+                trimmed.split_once('=')
+            } else {
+                trimmed.split_once(':')
+            }
+        });
+        if let Some((k, v)) = pair {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() {
+                map.insert(key.to_owned(), val.to_owned());
+            }
+        }
+    }
+    map
 }
 
 /// Parses an optional amount in US dollars into cents.

@@ -4484,6 +4484,7 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
             has_auth_token: false,
             connected: true,
             allowed: true,
+            sign_in_readable: false,
             tool_names: vec![String::from("read_file")],
             last_error: String::new(),
         });
@@ -4612,6 +4613,17 @@ fn stage2_settings_controls_select_unit_textarea_switch_a11y_and_footers() {
                 !find_entities::<Switch>(document.context(), mounted.roots()).is_empty(),
                 "MCP form must mount Switch for requires_approval"
             );
+            let settings = store.settings();
+            settings.draft_mcp_transport().set(String::from("http"));
+            let warns = |url: &str, token: &str| {
+                settings.draft_mcp_url().set(url.to_owned());
+                settings.draft_mcp_auth_token().set(token.to_owned());
+                crate::store::draft_mcp_sign_in_readable(store)
+            };
+            assert!(warns("http://192.168.1.20/mcp", "token"));
+            assert!(!warns("http://192.168.1.20/mcp", ""));
+            assert!(!warns("http://localhost:9000/mcp", "token"));
+            assert!(!warns("https://mcp.example.com/", "token"));
             store
                 .settings()
                 .active_editor()

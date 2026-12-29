@@ -7,6 +7,7 @@ use lilia_harness::{
     HookRule, HookScope, LiliaHarnessRuntime, McpConfigScope, McpOAuthConfig, McpServerConfig,
     McpTransportConfig, PluginStart, ProjectCommand, ReloadOptions, ScaffoldPluginRequest,
     SkillDescriptor, SkillScope, UserPluginKind, WindowWorkspace, WorkspaceSandbox,
+    check_server_address, sends_sign_in_unencrypted,
 };
 use nana_ui::runtime::AppContext;
 use nana_ui::runtime::view::{Store, StorePath};
@@ -19,7 +20,7 @@ use crate::store::{
     ComposerStoreStoreFields, ConversationStoreStoreFields, HookRuleExtra, HookRuleRow,
     McpElicitationFieldRow, McpElicitationRow, McpServerExtra, McpServerRow, SettingsEditor,
     SettingsStoreStoreFields, SkillDetailRow, SkillParseWarningRow, WorkbenchStore,
-    WorkbenchStoreStoreFields, WorkbenchTab,
+    WorkbenchStoreStoreFields, WorkbenchTab, parse_kv_lines,
 };
 
 /// The form edits only the main field; what it does not show is kept from the saved rule.
@@ -634,6 +635,7 @@ impl LiliaDesktopApp {
                     "请输入以 http:// 或 https:// 开头的 MCP 服务地址",
                 ))));
             }
+            check_server_address(trimmed_url).map_err(HarnessError::from)?;
         } else if command.trim().is_empty() {
             return Err(DesktopError::Harness(HarnessError::Agent(String::from(
                 "请输入 MCP 启动命令",
@@ -2534,6 +2536,7 @@ pub(in crate::app) fn collect_mcp_server_rows(
             let shown = cfg.project_command();
             let allowed = directory.server_is_allowed(&cfg);
             let has_auth_token = directory.has_auth_token(&cfg);
+            let sign_in_readable = sends_sign_in_unencrypted(&cfg);
             let connected = live.is_some_and(|s| s.connected);
             let tool_names = live.map(|s| s.tool_names.clone()).unwrap_or_default();
             let last_error = live.and_then(|s| s.last_error.clone()).unwrap_or_default();
@@ -2558,6 +2561,7 @@ pub(in crate::app) fn collect_mcp_server_rows(
                         has_auth_token,
                         connected,
                         allowed,
+                        sign_in_readable,
                         tool_names,
                         last_error,
                         shown,
@@ -2580,6 +2584,7 @@ pub(in crate::app) fn collect_mcp_server_rows(
                     has_auth_token,
                     connected,
                     allowed,
+                    sign_in_readable,
                     tool_names,
                     last_error,
                     shown,
@@ -3154,31 +3159,6 @@ fn format_shell_args(args: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn parse_kv_lines(raw: &str, default_sep: char) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let pair = trimmed.split_once(default_sep).or_else(|| {
-            if default_sep == ':' {
-                trimmed.split_once('=')
-            } else {
-                trimmed.split_once(':')
-            }
-        });
-        if let Some((k, v)) = pair {
-            let key = k.trim();
-            let val = v.trim();
-            if !key.is_empty() {
-                map.insert(key.to_owned(), val.to_owned());
-            }
-        }
-    }
-    map
 }
 
 fn format_kv_lines(map: &BTreeMap<String, String>, sep: char) -> String {

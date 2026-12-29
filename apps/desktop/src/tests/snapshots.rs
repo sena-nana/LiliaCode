@@ -1642,6 +1642,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
             has_auth_token: false,
             connected: true,
             allowed: true,
+            sign_in_readable: false,
             tool_names: vec![String::from("read_file"), String::from("list_directory")],
             last_error: String::new(),
         });
@@ -1662,9 +1663,40 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
             has_auth_token: true,
             connected: false,
             allowed: true,
+            sign_in_readable: false,
             tool_names: Vec::new(),
             last_error: String::new(),
         });
+
+    mcp_store
+        .settings
+        .mcp_servers
+        .push(crate::store::McpServerRow {
+            shown: None,
+            name: String::from("office-tools"),
+            transport: String::from("http"),
+            command: String::new(),
+            args_text: String::new(),
+            url: String::from("http://192.168.1.20:8080/mcp"),
+            target_summary: String::from("http://192.168.1.20:8080/mcp"),
+            enabled: true,
+            requires_approval: true,
+            scope: String::from("global"),
+            has_auth_token: true,
+            connected: true,
+            allowed: true,
+            sign_in_readable: true,
+            tool_names: Vec::new(),
+            last_error: String::new(),
+        });
+    let mut mcp_form_store = mcp_store.clone();
+    let form = &mut mcp_form_store.settings;
+    form.active_editor = crate::store::SettingsEditor::Mcp;
+    form.draft_mcp_name = String::from("office-tools");
+    form.draft_mcp_editing_name = form.draft_mcp_name.clone();
+    form.draft_mcp_editing_scope = String::from("global");
+    form.draft_mcp_transport = String::from("http");
+    form.draft_mcp_url = String::from("http://192.168.1.20:8080/mcp");
 
     // Case 3: Settings -> Skills section
     let mut skills_store = populated_sample_store();
@@ -1709,6 +1741,7 @@ fn offscreen_snapshots_render_m8_command_palette_composer_and_extension_views() 
     let cases = [
         ("m8-conversation-rich", rich_conv),
         ("m8-settings-mcp", mcp_store),
+        ("m8-settings-mcp-form", mcp_form_store),
         ("m8-settings-skills", skills_store),
         ("m8-settings-websearch", websearch_store),
     ];
