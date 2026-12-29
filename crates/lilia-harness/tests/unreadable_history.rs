@@ -8,6 +8,8 @@ use lilia_harness::{
     ConversationId, ConversationRunState, HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime,
     LiliaMode,
 };
+use lilia_storage::LiliaDataPaths;
+use serde_json::json;
 use support::{ScriptedAdapter, text};
 
 /// The start skips sessions of subagents that cannot be read and refuses others.
@@ -116,4 +118,29 @@ fn a_conversation_whose_session_is_gone_gets_a_new_one() {
 
     assert_ne!(bound(&runtime, &chat), "sess-gone");
     assert_eq!(runtime.conversation_messages(&chat).unwrap().len(), 2);
+}
+
+#[test]
+fn imported_messages_that_cannot_be_read_now_are_not_given_up() {
+    let home = tempfile::tempdir().unwrap();
+    let adapter = ScriptedAdapter::with_script(|_| text("ok"));
+    let runtime = open(home.path(), &adapter);
+    let chat = runtime.create_conversation(None, "Imported").unwrap().id;
+    let products = LiliaDataPaths::from_home(home.path()).product_db();
+    let products = rusqlite::Connection::open(products).unwrap();
+    let imported = json!({
+        "id": "m1", "conversationId": chat.as_str(), "role": "user", "content": "from before",
+    });
+    let insert = "INSERT INTO product_entities(kind, id, payload_json, revision)
+                  VALUES ('legacy_message', 'm1', CAST(?1 AS BLOB), 1)";
+    products.execute(insert, [imported.to_string()]).unwrap();
+
+    runtime.run_conversation_prompt(&chat, "hi").unwrap_err();
+
+    let repair = "UPDATE product_entities SET payload_json = CAST(payload_json AS TEXT)
+                  WHERE kind = 'legacy_message'";
+    products.execute(repair, []).unwrap();
+    runtime.run_conversation_prompt(&chat, "hi").unwrap();
+    let messages = runtime.conversation_messages(&chat).unwrap();
+    assert_eq!(messages[0].content, "from before");
 }

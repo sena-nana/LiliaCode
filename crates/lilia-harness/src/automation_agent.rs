@@ -121,7 +121,7 @@ impl StepAgent for LiliaTurnExecutor {
             },
         };
         Ok(StepResult {
-            agent_session: self.session_of(&conversation.id),
+            agent_session: self.session_of(&conversation.id).unwrap_or(None),
             ..result
         })
     }
@@ -135,10 +135,12 @@ impl StepAgent for LiliaTurnExecutor {
     }
 
     fn turns_since(&self, conversation: &ConversationId, at: i64) -> Turns {
-        let Some(session) = self.session_of(conversation) else {
-            return Ok(Vec::new());
+        let Some(session) = self.session_of(conversation)? else {
+            return Ok(Some(Vec::new()));
         };
-        let session = self.engine.get_session(session.as_str())?;
+        let Some(session) = self.engine.find_session(session.as_str())? else {
+            return Ok(None);
+        };
         let events = session.events.into_iter();
         let turns = events
             .filter(|event| logged_at(event) >= at)
@@ -148,7 +150,7 @@ impl StepAgent for LiliaTurnExecutor {
                 } => Some((turn_id, content)),
                 _ => None,
             });
-        Ok(turns.collect())
+        Ok(Some(turns.collect()))
     }
 
     fn logged_result(&self, step: &WorkflowStepRun) -> Result<Option<StepResult>, HarnessError> {
@@ -160,13 +162,13 @@ impl StepAgent for LiliaTurnExecutor {
             // Older versions did not record it. The one that asked is the last one.
             None => {
                 let turns = self.turns_since(conversation_id, step.started_at.max(1))?;
-                let Some((turn, _)) = turns.into_iter().last() else {
+                let Some((turn, _)) = turns.into_iter().flatten().last() else {
                     return Ok(None);
                 };
                 turn
             }
         };
-        let Some(session_id) = self.session_of(conversation_id) else {
+        let Some(session_id) = self.session_of(conversation_id)? else {
             return Ok(None);
         };
         let Some(session) = self.engine.find_session(session_id.as_str())? else {
@@ -348,9 +350,12 @@ impl LiliaTurnExecutor {
         Ok(())
     }
 
-    fn session_of(&self, conversation: &ConversationId) -> Option<AgentSessionRef> {
+    fn session_of(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<Option<AgentSessionRef>, HarnessError> {
         let session = self.conversation_bridge().bound_session(conversation)?;
-        AgentSessionRef::new(session).ok()
+        Ok(session.map(AgentSessionRef::new).transpose()?)
     }
 }
 

@@ -837,14 +837,13 @@ impl<'a> LiliaConversationBridge<'a> {
             return Ok(session);
         }
 
+        let legacy_msgs = self
+            .product_store
+            .list_legacy_messages_for_conversation(conversation_id)?;
         let mut session = self
             .engine
             .create_session(&target_profile_id, Some(conversation.title.clone()))?;
-        if let Ok(legacy_msgs) = self
-            .product_store
-            .list_legacy_messages_for_conversation(conversation_id)
-            && !legacy_msgs.is_empty()
-        {
+        if !legacy_msgs.is_empty() {
             let mut hydrated_messages = Vec::with_capacity(legacy_msgs.len());
             let mut hydrated_events = Vec::with_capacity(legacy_msgs.len());
             let mut seq: u64 = 0;
@@ -892,16 +891,12 @@ impl<'a> LiliaConversationBridge<'a> {
                     });
                 }
             }
-            if !hydrated_messages.is_empty()
-                && let Ok(updated) = self.engine.append_session_history(
-                    &session.session_id,
-                    hydrated_messages,
-                    hydrated_events,
-                    has_user,
-                )
-            {
-                session = updated;
-            }
+            session = self.engine.append_session_history(
+                &session.session_id,
+                hydrated_messages,
+                hydrated_events,
+                has_user,
+            )?;
         }
         if let Some(updated) =
             self.fire_session_start_hooks(&session.session_id, conversation_id)?
@@ -1348,7 +1343,7 @@ impl<'a> LiliaConversationBridge<'a> {
     ) {
         // What follows is kept per conversation, so it must not reach the turn before.
         let place = self.enter(conversation_id, &turn_id);
-        if let Some(session) = self.bound_session(conversation_id) {
+        if let Ok(Some(session)) = self.bound_session(conversation_id) {
             self.engine.hook_effects().take(&session);
         }
         let mut worked_in = None;
@@ -1498,7 +1493,7 @@ impl<'a> LiliaConversationBridge<'a> {
         &self,
         conversation_id: &ConversationId,
     ) -> Result<Option<AgentSession>, HarnessError> {
-        match self.bound_session(conversation_id) {
+        match self.bound_session(conversation_id)? {
             Some(session_id) => self.engine.find_session(&session_id),
             None => Ok(None),
         }
@@ -1713,18 +1708,14 @@ impl<'a> LiliaConversationBridge<'a> {
         let active = self.engine.run_states().start(conversation_id, resuming);
         let is_stopped = || self.is_turn_over(conversation_id);
         let mcp = self.engine.mcp();
-        let cancelled = is_stopped()
-            || self
-                .bound_session(conversation_id)
-                .is_some_and(|id| !mcp.start_for_run(conversation_id, &id, &is_stopped));
-        let servers = if cancelled {
-            Err(HarnessError::Cancelled {
+        let servers = self.bound_session(conversation_id).and_then(|session| {
+            let is_ready = !is_stopped()
+                && session.is_none_or(|id| mcp.start_for_run(conversation_id, &id, &is_stopped));
+            is_ready.then_some(()).ok_or(HarnessError::Cancelled {
                 reason: "cancelled before the turn began".into(),
                 partial_output: None,
             })
-        } else {
-            Ok(())
-        };
+        });
         let result = run(servers);
         let logged = result
             .is_err()
@@ -1782,7 +1773,7 @@ impl<'a> LiliaConversationBridge<'a> {
             return Ok(());
         };
         let message = problem.user_message();
-        if let Some(session_id) = self.bound_session(conversation_id) {
+        if let Some(session_id) = self.bound_session(conversation_id)? {
             let subagents = self.engine.subagent_manager();
             subagents.abort_for_parent(&session_id, StartedBy::Runs)?;
             self.engine
@@ -1905,7 +1896,7 @@ impl<'a> LiliaConversationBridge<'a> {
         if let Some(turn_id) = turn_id
             && let Some(_others_wait) = turns.end(conversation_id, turn_id)
         {
-            if let Some(session_id) = self.bound_session(conversation_id) {
+            if let Some(session_id) = self.bound_session(conversation_id)? {
                 self.engine.interrupt_turn_of_run(&session_id)?;
             }
             return Ok(());
@@ -1915,7 +1906,7 @@ impl<'a> LiliaConversationBridge<'a> {
             return Ok(());
         };
         let states = self.engine.run_states();
-        let session_id = self.bound_session(conversation_id);
+        let session_id = self.bound_session(conversation_id)?;
         let Some(session_id) = session_id
             .filter(|_| states.state(conversation_id) == ConversationRunState::WaitingUser)
         else {
@@ -1936,12 +1927,15 @@ impl<'a> LiliaConversationBridge<'a> {
         Ok(())
     }
 
-    pub(crate) fn bound_session(&self, conversation_id: &ConversationId) -> Option<String> {
+    pub(crate) fn bound_session(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> Result<Option<String>, HarnessError> {
         let bindings = self
             .product_store
-            .list_bindings_for_conversation(conversation_id)
-            .ok()?;
-        Some(bindings.first()?.agent_session.as_str().to_owned())
+            .list_bindings_for_conversation(conversation_id)?;
+        let session = bindings.first().map(|binding| &binding.agent_session);
+        Ok(session.map(|session| session.as_str().to_owned()))
     }
 
     /// Keeps a message whose turn was cancelled before it was recorded.
@@ -2289,6 +2283,8 @@ impl<'a> LiliaConversationBridge<'a> {
                     self.note_effects(conversation_id, Some(&active_session_id), &turn_id);
                     if overflow_compaction_attempts < MAX_OVERFLOW_COMPACTION_ATTEMPTS
                         && is_context_overflow_error(&err)
+                        && let Ok(completed_tools) = self
+                            .collect_completed_turn_tool_actions(&active_session_id, pre_turn_seq)
                     {
                         let committed_side_effects = self.turn_committed_side_effects(
                             &active_session_id,
@@ -2303,14 +2299,6 @@ impl<'a> LiliaConversationBridge<'a> {
                                 &profile_id,
                             );
                         }
-                        let completed_tools = if committed_side_effects {
-                            self.collect_completed_turn_tool_actions(
-                                &active_session_id,
-                                pre_turn_seq,
-                            )?
-                        } else {
-                            Vec::new()
-                        };
                         let plan = self.budget_plan_for_conversation(conversation_id, &profile_id);
                         let prefer_keep_one =
                             overflow_compaction_attempts == 0 && !committed_side_effects;
@@ -3079,7 +3067,7 @@ impl<'a> LiliaConversationBridge<'a> {
             return;
         }
         let session = session.map(str::to_owned);
-        let session = session.or_else(|| self.bound_session(conversation_id));
+        let session = session.or_else(|| self.bound_session(conversation_id).ok()?);
         if session.is_none_or(|session| {
             self.engine.hook_effects().take(&session) || !self.surely_did_nothing(&session, turn_id)
         }) {
@@ -4565,8 +4553,11 @@ impl<'a> LiliaConversationBridge<'a> {
         if !advanced {
             return Ok(None);
         }
-        let completed_tools =
-            self.collect_completed_turn_tool_actions(&session.session_id, pre_resolve_seq)?;
+        let Ok(completed_tools) =
+            self.collect_completed_turn_tool_actions(&session.session_id, pre_resolve_seq)
+        else {
+            return Ok(None);
+        };
         let plan = self.budget_plan_for_conversation(conversation_id, &session.profile_id);
         self.engine
             .push_conversation_status_note(conversation_id, "上下文超出上限，正在自动压缩...");
@@ -4746,7 +4737,7 @@ impl<'a> LiliaConversationBridge<'a> {
         conversation_id: &ConversationId,
         subagents: &[SubagentNode],
     ) -> BTreeMap<String, SubagentOverview> {
-        let Some(session) = self.bound_session(conversation_id) else {
+        let Ok(Some(session)) = self.bound_session(conversation_id) else {
             return BTreeMap::new();
         };
         let manager = self.engine.subagent_manager();

@@ -282,10 +282,7 @@ fn a_failure_is_news_until_the_user_saw_it_or_the_conversation_ran_again() {
     let AttentionReason::Failed(Some(reason)) = &found[0].reason else {
         panic!("{found:?}");
     };
-    assert!(
-        reason.message.contains("the service refused"),
-        "{reason:?}"
-    );
+    assert!(reason.message.contains("the service refused"), "{reason:?}");
 
     drop(runtime);
     let runtime = open_with(home.path(), &adapter);
@@ -785,6 +782,39 @@ fn a_summary_counts_although_the_compaction_failed() {
     assert!(runtime.compact_conversation_session(&id).unwrap().compacted);
     assert_eq!(tokens(&runtime, &id), 105);
     assert_eq!(counted_globally(&runtime), (105, 105));
+}
+
+#[test]
+fn every_answer_counts_once_after_a_subagent_a_fork_and_a_compaction() {
+    let home = home();
+    let adapter = ScriptedAdapter::with_script(|_| text("done"));
+    let mut runtime = open_with(home.path(), &adapter);
+    let source = chat(&runtime, "source").id;
+    runtime
+        .set_conversation_model_override(&source, Some("deepseek-chat"))
+        .unwrap();
+    for _ in 0..4 {
+        runtime.run_conversation_prompt(&source, "go").unwrap();
+    }
+    spawn(&runtime, &source, None);
+    let fork = runtime.fork_conversation(&source, None).unwrap().id;
+    runtime.run_conversation_prompt(&fork, "go").unwrap();
+    let report = runtime.compact_conversation_session(&source).unwrap();
+    assert!(report.compacted);
+    runtime.run_conversation_prompt(&source, "go").unwrap();
+
+    let requests = adapter.requests().len() as u64;
+    assert_eq!(requests, 8);
+    for _ in 0..2 {
+        let stats = runtime.global_usage_stats().unwrap();
+        assert_eq!(stats.total_tokens, 15 * requests);
+        // Those of six turns and of the subagent.
+        assert_eq!(stats.total_messages, 14);
+        let models: Vec<_> = stats.models.iter().map(|model| &model.model_id).collect();
+        assert_eq!(models, ["deepseek-chat"]);
+        drop(runtime);
+        runtime = open_with(home.path(), &adapter);
+    }
 }
 
 #[test]

@@ -226,7 +226,7 @@ pub struct StepWork<'a> {
 }
 
 /// The ids of turns, each with what it was asked.
-pub(crate) type Turns = Result<Vec<(String, String)>, HarnessError>;
+pub(crate) type Turns = Result<Option<Vec<(String, String)>>, HarnessError>;
 
 /// Executes the agent steps of workflows.
 pub trait StepAgent {
@@ -253,7 +253,8 @@ pub trait StepAgent {
 
     fn is_busy(&self, conversation: &ConversationId) -> bool;
 
-    /// The turns that started in the conversation since `at`, each with what it was asked.
+    /// The turns that started in the conversation since `at`, each with what it was asked. `None`
+    /// if its log is gone.
     fn turns_since(&self, conversation: &ConversationId, at: i64) -> Turns;
 
     /// How the turn of `step` ended, or that it waits for the user, and when. `None` if
@@ -1587,7 +1588,7 @@ impl AutomationService {
     ) -> Result<Option<ProductWorkflowRun>, HarnessError> {
         let turns = match &step.conversation_id {
             Some(id) => match agent.turns_since(id, step.started_at) {
-                Ok(turns) => Some(turns),
+                Ok(turns) => turns,
                 Err(error) => return self.finish_step(run, step, settled(Err(error))),
             },
             // The conversation of a first run was recorded only at its end.
@@ -2998,7 +2999,7 @@ mod tests {
         }
 
         fn turns_since(&self, _: &ConversationId, _: i64) -> Turns {
-            Ok(Vec::new())
+            Ok(Some(Vec::new()))
         }
 
         fn logged_result(&self, _: &WorkflowStepRun) -> Result<Option<StepResult>, HarnessError> {
@@ -3463,7 +3464,7 @@ mod tests {
         }
 
         fn turns_since(&self, _: &ConversationId, _: i64) -> Turns {
-            Ok(Vec::new())
+            Ok(Some(Vec::new()))
         }
 
         fn logged_result(&self, _: &WorkflowStepRun) -> Result<Option<StepResult>, HarnessError> {

@@ -2828,7 +2828,7 @@ impl LiliaHarnessRuntime {
     /// What to call the agents that a conversation can send off, by their names in lower case.
     pub fn subagent_labels(&self, conversation: &ConversationId) -> BTreeMap<String, String> {
         let bridge = self.conversation_bridge();
-        let Some(session) = bridge.bound_session(conversation) else {
+        let Ok(Some(session)) = bridge.bound_session(conversation) else {
             return Default::default();
         };
         let agents = self.engine.discover_custom_agents(&session);

@@ -105,12 +105,16 @@ impl LiliaHomeReader {
                 Some(ConversationRunState::Failed)
             } else {
                 // One unreadable session does not hide the other conversations.
-                store
+                let stored = store
                     .as_ref()
                     .zip(sessions.get(&conversation.id))
-                    .and_then(|(store, session)| store.load_session(session.as_str()).ok()?)
-                    .and_then(|session| ConversationRunState::from_session(&session))
-                    .or_else(|| imported_state(&conversation))
+                    .map(|(store, session)| store.load_session(session.as_str()));
+                match stored {
+                    Some(Err(_)) => Some(ConversationRunState::Failed),
+                    Some(Ok(Some(session))) => ConversationRunState::from_session(&session),
+                    Some(Ok(None)) | None => None,
+                }
+                .or_else(|| imported_state(&conversation))
             };
             reported.push(ReportedConversation {
                 status: reported_status(state),
