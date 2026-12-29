@@ -319,7 +319,10 @@ pub(super) fn build_file_editor(store: Store<WorkbenchStore>) -> impl IntoView {
             let file_tools_group = widget(
                 Stack::row(0.0)
                     .gap_step(SpacingStep::Xs)
-                    .align(AlignSpec::Center),
+                    .align(AlignSpec::Center)
+                    .shrink(1.0)
+                    .min_width(LengthSpec::Px(0.0))
+                    .with_layout(|layout| layout.flex_wrap = FlexWrap::Wrap),
             )
             .children((
                 has_code_hints.then(|| {

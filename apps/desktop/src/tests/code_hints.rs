@@ -234,6 +234,30 @@ fn choose(desk: &mut Desk, item: &str) {
     desk.emit::<ActionMenuItem, _>(item, Activate);
 }
 
+#[test]
+fn every_action_of_a_file_is_in_sight_in_a_narrow_window() {
+    let home = tempfile::tempdir().unwrap();
+    language_server(home.path());
+    let workspace = repository();
+    let mut desk = open(home.path(), &workspace.path().canonicalize().unwrap());
+    let actions = [
+        target_ids::FILES_CODE_HINTS_MENU,
+        target_ids::FILES_SAVE,
+        target_ids::FILES_REVEAL_IN_FM,
+        target_ids::FILES_RENAME,
+        target_ids::FILES_DELETE,
+    ];
+    for width in [VIEWPORT.width, 760] {
+        desk.viewport.width = width;
+        open_file(&mut desk, "src/a.rs");
+        desk.layout();
+        desk.layout();
+        for action in actions {
+            assert!(desk.is_whole(action), "{action} at {width}");
+        }
+    }
+}
+
 /// Set `LILIA_CODE_HINTS_SNAPSHOT_DIR` to keep the images.
 #[test]
 fn code_hints_fit_in_both_themes_and_a_narrow_window() {

@@ -200,6 +200,20 @@ impl Desk {
         left >= port.x - 0.5 && left + at.width <= port.x + port.width + 0.5
     }
 
+    /// Whether nothing around the control at `target` cuts off its sides.
+    pub(super) fn is_whole(&self, target: &str) -> bool {
+        let world = self.document.context().world();
+        let session = self.app.window_session(WindowId::PRIMARY).unwrap();
+        let node = session.targets.mounted_node_id(world, target).unwrap();
+        let at = world.node_viewport_bounds(node).unwrap();
+        assert!(at.width > 0.0, "{target} is not laid out");
+        std::iter::successors(world.parent_id(node), |node| world.parent_id(*node))
+            .filter_map(|node| world.node_viewport_bounds(node))
+            .all(|around| {
+                at.x >= around.x - 0.5 && at.x + at.width <= around.x + around.width + 0.5
+            })
+    }
+
     pub(super) fn press(&mut self, target: &str) {
         self.emit::<Button, _>(target, Activate);
     }
