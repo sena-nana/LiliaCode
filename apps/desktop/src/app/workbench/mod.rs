@@ -1194,6 +1194,7 @@ impl LiliaDesktopApp {
             .filter(|t| t.pinned && !t.archived)
             .map(|t| t.id.as_str().to_owned())
             .collect();
+        initial.shell.unreadable_conversation_ids = unreadable_conversation_ids(&guard);
         initial.shell.archived_conversation_ids = conversations
             .iter()
             .filter(|t| t.archived)
@@ -2162,6 +2163,11 @@ impl LiliaDesktopApp {
                 .pinned_conversation_ids()
                 .set(next_pinned_conversations.clone());
         }
+        let next_unreadable = unreadable_conversation_ids(&self.harness_read());
+        let unreadable = store.shell().unreadable_conversation_ids();
+        if unreadable.get_untracked() != next_unreadable {
+            unreadable.set(next_unreadable);
+        }
         let next_archived_conversations: Vec<String> = conversations
             .iter()
             .filter(|t| t.archived)
@@ -2818,6 +2824,11 @@ pub(super) fn select_default_active_conversation_id(
         })
         .max_by_key(|conversation| conversation.updated_at)
         .map(|conversation| conversation.id.as_str().to_owned())
+}
+
+fn unreadable_conversation_ids(harness: &lilia_harness::LiliaHarnessRuntime) -> Vec<String> {
+    let ids = harness.unreadable_conversations().into_iter();
+    ids.map(|id| id.as_str().to_owned()).collect()
 }
 
 pub(super) fn resolve_selection_with_harness(

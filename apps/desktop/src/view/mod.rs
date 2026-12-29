@@ -217,8 +217,13 @@ pub fn compute_breadcrumb_items(store: Store<WorkbenchStore>) -> Vec<BreadcrumbI
         .into_iter()
         .find(|row| row.id == project_id)
         .map(|row| row.name);
-    let is_archived =
-        crate::store::conversation_read_only_reason_untracked(store, &conversation_id).is_some();
+    let is_archived = matches!(
+        crate::store::conversation_read_only_reason_untracked(store, &conversation_id),
+        Some(
+            lilia_harness::ConversationReadOnlyReason::ConversationArchived
+                | lilia_harness::ConversationReadOnlyReason::ProjectArchived
+        )
+    );
     let conversation_title = shell
         .conversations()
         .get_untracked()

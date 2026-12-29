@@ -372,6 +372,7 @@ pub const COMPOSER_QUEUE_CANCEL_PREFIX: &str = "lilia.task-session.composer.queu
 pub const COMPOSER_QUEUE_STEER_PREFIX: &str = "lilia.task-session.composer.queue-steer.";
 pub const CONVERSATION_ARCHIVED_BANNER: &str = "lilia.task-session.archived.banner";
 pub const CONVERSATION_UNARCHIVE: &str = "lilia.task-session.archived.unarchive";
+pub const CONVERSATION_UNREADABLE_DELETE: &str = "lilia.task-session.unreadable.delete";
 pub const CONVERSATION_ARCHIVED_NEW_CONVERSATION: &str = "lilia.task-session.archived.new-task";
 pub const TIMELINE: &str = "lilia.task-session.timeline";
 pub const TIMELINE_JUMP_BOTTOM: &str = "lilia.task-session.timeline.jump-bottom";

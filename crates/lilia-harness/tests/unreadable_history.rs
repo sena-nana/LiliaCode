@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use lilia_contracts::{AgentSessionBinding, AgentSessionRef, BindingId, ProductRevision};
 use lilia_harness::{
-    ConversationId, ConversationRunState, HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime,
-    LiliaHomeReader, LiliaMode,
+    ConversationAccessState, ConversationId, ConversationReadOnlyReason, ConversationRunState,
+    HarnessError, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaHomeReader, LiliaMode,
 };
 use lilia_storage::LiliaDataPaths;
 use serde_json::json;
@@ -91,6 +91,14 @@ fn a_history_that_cannot_be_read_is_kept_and_harms_no_other_conversation() {
         assert!(listed.iter().any(|listed| listed.id == damaged));
         let state = runtime.run_states().state(&damaged);
         assert_eq!(state, ConversationRunState::Failed);
+        assert_eq!(
+            runtime.unreadable_conversations(),
+            std::slice::from_ref(&damaged)
+        );
+        assert_eq!(
+            runtime.conversation_access_state(&damaged).unwrap(),
+            ConversationAccessState::ReadOnly(ConversationReadOnlyReason::HistoryUnreadable)
+        );
 
         let refusals = [
             runtime.conversation_messages(&damaged).err(),
@@ -131,9 +139,14 @@ fn a_history_that_the_database_does_not_give_now_is_not_damaged() {
     let home = tempfile::tempdir().unwrap();
     let adapter = ScriptedAdapter::with_script(|_| text("ok"));
     let runtime = open(home.path(), &adapter);
-    let chat = runtime.create_conversation(None, "Chat").unwrap().id;
-    runtime.run_conversation_prompt(&chat, "hi").unwrap();
+    let [chat, damaged] = ["Chat", "Damaged"].map(|title| {
+        let id = runtime.create_conversation(None, title).unwrap().id;
+        runtime.run_conversation_prompt(&id, "hi").unwrap();
+        id
+    });
+    let session = bound(&runtime, &damaged);
     drop(runtime);
+    damage(home.path(), &session);
     let runtime = open(home.path(), &adapter);
 
     let failing = FailingLogs::new(home.path(), "payload_json", "TRUE");
@@ -148,6 +161,10 @@ fn a_history_that_the_database_does_not_give_now_is_not_damaged() {
             "{error:?}"
         );
     }
+    runtime.conversation_messages(&damaged).unwrap_err();
+    assert_eq!(runtime.unreadable_conversations(), [damaged]);
+    let access = runtime.conversation_access_state(&chat).unwrap();
+    assert_eq!(access, ConversationAccessState::Writable);
 
     drop(failing);
     runtime.run_conversation_prompt(&chat, "go on").unwrap();
@@ -179,6 +196,7 @@ fn a_damaged_database_is_told_from_one_that_fails_for_a_while() {
             "{refused:?}"
         );
     }
+    assert_eq!(runtime.unreadable_conversations(), []);
     assert_eq!(runtime.conversation_messages(&other).unwrap().len(), 2);
 }
 

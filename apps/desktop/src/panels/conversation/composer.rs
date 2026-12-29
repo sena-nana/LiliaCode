@@ -40,26 +40,28 @@ pub(super) fn build_composer_block(store: Store<WorkbenchStore>) -> impl IntoVie
     dynamic(
         move || active_conversation_read_only_reason(store),
         move |reason| match *reason {
-            Some(r) => build_archived_composer_bar(store, r).into_any(),
+            Some(lilia_harness::ConversationReadOnlyReason::HistoryUnreadable) => ().into_any(),
+            Some(r) => {
+                let of_project = r == lilia_harness::ConversationReadOnlyReason::ProjectArchived;
+                build_archived_composer_bar(store, of_project).into_any()
+            }
             None => build_active_composer_block(store).into_any(),
         },
     )
 }
 
-fn build_archived_composer_bar(
-    store: Store<WorkbenchStore>,
-    reason: lilia_harness::ConversationReadOnlyReason,
-) -> impl IntoView {
+fn build_archived_composer_bar(store: Store<WorkbenchStore>, of_project: bool) -> impl IntoView {
     let shell = store.shell();
-    let (hint_copy, unarchive_label) = match reason {
-        lilia_harness::ConversationReadOnlyReason::ConversationArchived => (
-            "此对话已归档，当前为只读状态，取消归档后可继续对话",
-            "取消归档",
-        ),
-        lilia_harness::ConversationReadOnlyReason::ProjectArchived => (
+    let (hint_copy, unarchive_label) = if of_project {
+        (
             "所属工作区已归档，当前为只读状态，取消归档工作区后可继续对话",
             "取消归档工作区",
-        ),
+        )
+    } else {
+        (
+            "此对话已归档，当前为只读状态，取消归档后可继续对话",
+            "取消归档",
+        )
     };
     let leading = widget(
         Stack::row(0.0)
@@ -96,22 +98,14 @@ fn build_archived_composer_bar(
                 .size(ControlSize::Small)
                 .icon(tabler::ARCHIVE_OFF),
         )
-        .on_cx(move |_, _: &Activate, cx| match reason {
-            lilia_harness::ConversationReadOnlyReason::ConversationArchived => {
-                let conversation_id = shell.active_conversation_id().get_untracked();
-                if !conversation_id.is_empty() {
-                    cx.dispatch_program_all(DesktopMessage::from(
-                        ShellMsg::ToggleArchiveConversation(conversation_id),
-                    ));
-                }
-            }
-            lilia_harness::ConversationReadOnlyReason::ProjectArchived => {
-                let active_conversation = shell.active_conversation_id().get_untracked();
+        .on_cx(move |_, _: &Activate, cx| {
+            let conversation_id = shell.active_conversation_id().get_untracked();
+            if of_project {
                 let project_id = shell
                     .conversations()
                     .get_untracked()
                     .into_iter()
-                    .find(|t| t.id == active_conversation)
+                    .find(|t| t.id == conversation_id)
                     .map(|t| t.project_id)
                     .unwrap_or_else(|| shell.active_project_id().get_untracked());
                 if !project_id.is_empty() {
@@ -119,6 +113,10 @@ fn build_archived_composer_bar(
                         project_id,
                     )));
                 }
+            } else if !conversation_id.is_empty() {
+                cx.dispatch_program_all(DesktopMessage::from(ShellMsg::ToggleArchiveConversation(
+                    conversation_id,
+                )));
             }
         }),
         target_ids::CONVERSATION_UNARCHIVE,

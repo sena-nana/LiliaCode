@@ -18,6 +18,7 @@ mod subagents;
 mod support;
 mod turn_result;
 mod undos;
+mod unreadable_history;
 mod user_plugins;
 mod windows;
 mod workbench;

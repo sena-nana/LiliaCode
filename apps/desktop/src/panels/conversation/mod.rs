@@ -18,7 +18,7 @@ pub(crate) use composer::{reasoning_effort_to_step, step_to_reasoning_effort};
 pub use timeline_row::build_timeline_row;
 pub(crate) use workplace::build_workplace_menu;
 
-use lilia_harness::ConversationRunState;
+use lilia_harness::{ConversationReadOnlyReason, ConversationRunState};
 use nana_ui::ButtonKind;
 use nana_ui::icons_tabler as tabler;
 use nana_ui::runtime::view::{
@@ -30,7 +30,9 @@ use nana_ui::runtime::{
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingStep, TextWeight, TypeRole};
 
-use crate::messages::{ConversationMsg, DesktopMessage, SettingsMsg, ShellMsg};
+use crate::messages::{
+    ConversationMsg, DesktopMessage, PendingConfirmAction, SettingsMsg, ShellMsg,
+};
 use crate::panels::{
     CHAT_CONTENT_MAX_WIDTH, beside_outputs, build_dock_tool_pane, build_project_page,
     build_settings_view,
@@ -266,6 +268,11 @@ fn build_dock_workspace(store: Store<WorkbenchStore>) -> impl IntoView {
         ))
 }
 
+fn is_unreadable(store: Store<WorkbenchStore>) -> bool {
+    active_conversation_capabilities(store).read_only_reason
+        == Some(ConversationReadOnlyReason::HistoryUnreadable)
+}
+
 fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
     let conv = store.conversation();
     let is_empty = move || {
@@ -273,8 +280,11 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
             && conv.undos().with(|undos| undos.undos.is_empty())
             && !is_active_stream_visible(store)
     };
-    let top_stage_inner = dynamic(is_empty, move |empty| {
-        if *empty {
+    let shows_nothing = move || (is_empty(), is_unreadable(store));
+    let top_stage_inner = dynamic(shows_nothing, move |(empty, unreadable)| {
+        if *unreadable {
+            ().into_any()
+        } else if *empty {
             let v_spacer = |grow: f32| {
                 widget(Stack::column(0.0).with_layout(move |l| {
                     l.height = Some(LengthSpec::Px(0.0));
@@ -444,6 +454,32 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
         },
     );
 
+    let unreadable_banner = when(
+        move || is_unreadable(store),
+        move || {
+            callout(
+                tabler::ALERT_TRIANGLE,
+                StatusTone::Warning,
+                ConversationReadOnlyReason::HistoryUnreadable.user_message(),
+            )
+            .trailing(bind_target(
+                widget(
+                    Button::new("删除会话")
+                        .kind(ButtonKind::Danger)
+                        .size(ControlSize::Small)
+                        .icon(tabler::TRASH),
+                )
+                .on_cx(move |_, _: &Activate, cx| {
+                    let conversation_id = store.shell().active_conversation_id().get_untracked();
+                    cx.dispatch_program_all(DesktopMessage::from(ShellMsg::RequestConfirm(
+                        PendingConfirmAction::DeleteConversation(conversation_id),
+                    )));
+                }),
+                target_ids::CONVERSATION_UNREADABLE_DELETE,
+            ))
+        },
+    );
+
     let blocking_interactions = when(
         move || active_conversation_capabilities(store).show_blocking_interactions,
         move || {
@@ -500,6 +536,7 @@ fn build_conversation_canvas(store: Store<WorkbenchStore>) -> impl IntoView {
     .children((
         interrupted_banner,
         provider_warning_banner,
+        unreadable_banner,
         top_stage,
         blocking_interactions,
         build_composer_block(store),

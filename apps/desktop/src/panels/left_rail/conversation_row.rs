@@ -58,6 +58,7 @@ pub(super) fn build_conversation_row(
                 let attention_id = conversation_id.clone();
                 let stop_id = conversation_id.clone();
                 let worktree_id = conversation_id.clone();
+                let unreadable_id = conversation_id.clone();
                 let stop_check_id = conversation_id.clone();
 
                 let row_target = target_ids::conversation_target_id(&conversation_id);
@@ -125,6 +126,22 @@ pub(super) fn build_conversation_row(
                     },
                 );
 
+                let unreadable_mark = when(
+                    move || {
+                        shell
+                            .unreadable_conversation_ids()
+                            .with(|ids| ids.contains(&unreadable_id))
+                    },
+                    || {
+                        widget(
+                            IconGlyph::new(tabler::ALERT_TRIANGLE)
+                                .size_role(TypeRole::Hint)
+                                .role(SemanticColorRole::Warning)
+                                .decorative(),
+                        )
+                    },
+                );
+
                 let mut time_text = Text::new("")
                     .role(TypeRole::Hint)
                     .color(SemanticColorRole::Faint)
@@ -146,6 +163,7 @@ pub(super) fn build_conversation_row(
                         .shrink(0.0),
                 )
                 .children((
+                    unreadable_mark,
                     worktree_mark,
                     running_spinner,
                     unread_dot,

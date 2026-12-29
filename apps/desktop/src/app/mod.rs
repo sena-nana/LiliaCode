@@ -781,6 +781,7 @@ impl LiliaDesktopApp {
         let active_conversation = store.shell().active_conversation_id().get_untracked();
         let workspace = self.window_workspace(store).ok();
         let _ = self.sync_workspace_tree_for_project(window_id, Some(context), true);
+        self.reload_visible_changes(store);
         let dispatch_ctx = context.clone();
         let harness = self.harness_arc();
         std::thread::spawn(move || {
@@ -2895,11 +2896,7 @@ impl LiliaDesktopApp {
 fn keep_worktree_copy(end: WorktreeEnd, shared_with: &[String]) -> (String, String, String) {
     let kept = workplace::kept_worktree_note(shared_with);
     let (title, effect, action) = if end == WorktreeEnd::Delete {
-        (
-            "删除会话",
-            "确定删除该会话和历史轨迹吗？此操作不可撤销。",
-            "删除会话",
-        )
+        ("删除会话", "确定删除该会话吗？此操作不可撤销。", "删除会话")
     } else {
         ("不再使用工作树", "会话记录会保留。", "不再使用")
     };
@@ -2916,7 +2913,7 @@ fn leave_worktree_copy(end: WorktreeEnd, error: &str) -> (String, String, String
         WorktreeEnd::Archive => ("归档会话", "归档后工作树会原样保留。", "归档"),
         WorktreeEnd::Delete => (
             "删除会话",
-            "会话和历史轨迹会被删除，无法恢复；工作树的文件和分支会原样保留。",
+            "会话会被删除，无法恢复；工作树的文件和分支会原样保留。",
             "删除会话",
         ),
         WorktreeEnd::Remove => (
@@ -2948,7 +2945,7 @@ fn end_worktree_copy(
         ),
         (WorktreeEnd::Delete, None) => (
             "删除会话",
-            String::from("确定删除该会话、历史轨迹和它的工作树吗？此操作不可撤销。"),
+            String::from("确定删除该会话和它的工作树吗？此操作不可撤销。"),
             "删除会话",
         ),
         (WorktreeEnd::Delete, Some(left)) => (
@@ -3044,7 +3041,7 @@ fn confirm_copy_for_action(
         ),
         PendingConfirmAction::DeleteConversation(_) => (
             String::from("删除会话"),
-            String::from("确定删除该会话及历史轨迹吗？此操作不可撤销。"),
+            String::from("确定删除该会话吗？此操作不可撤销。"),
             String::from("删除会话"),
         ),
         PendingConfirmAction::DeleteTask { message, .. } => (

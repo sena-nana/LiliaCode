@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -60,6 +60,8 @@ pub struct SqliteSessionPersistence {
     conn: Mutex<Connection>,
     observed_versions: Mutex<HashMap<String, ObservedSessionVersion>>,
     digests: Mutex<HashMap<String, (StoredAs, Arc<SessionDigest>)>>,
+    /// The sessions whose log was damaged when it was last wanted.
+    unreadable: Mutex<HashSet<String>>,
     /// Set when the database is writable. Declared last: the home is released after the file is
     /// closed.
     _writer: Option<HomeWriter>,
@@ -116,6 +118,7 @@ impl SqliteSessionPersistence {
             conn: Mutex::new(conn),
             observed_versions: Mutex::new(HashMap::new()),
             digests: Mutex::default(),
+            unreadable: Mutex::default(),
             _writer: writer,
         }
     }
@@ -198,6 +201,30 @@ impl SqliteSessionPersistence {
     /// Loads the latest persisted version of a single session directly from SQLite and refreshes
     /// this process's observed version watermark for it.
     pub fn load_session(&self, session_id: &str) -> Result<Option<AgentSession>, HarnessError> {
+        let session = self.read_session(session_id);
+        let mut unreadable = lock(&self.unreadable);
+        match &session {
+            Ok(_) => {
+                unreadable.remove(session_id);
+            }
+            Err(HarnessError::HistoryUnreadable) => {
+                unreadable.insert(session_id.to_owned());
+            }
+            Err(_) => {}
+        }
+        session
+    }
+
+    /// Whether the log was damaged when it was last wanted.
+    pub(crate) fn is_unreadable(&self, session_id: &str) -> bool {
+        lock(&self.unreadable).contains(session_id)
+    }
+
+    pub(crate) fn unreadable_sessions(&self) -> Vec<String> {
+        lock(&self.unreadable).iter().cloned().collect()
+    }
+
+    fn read_session(&self, session_id: &str) -> Result<Option<AgentSession>, HarnessError> {
         let conn = self
             .conn
             .lock()
@@ -263,6 +290,11 @@ impl SqliteSessionPersistence {
         version: Option<i64>,
     ) -> Result<Option<Summary>, HarnessError> {
         type Row = (i64, i64, Option<String>, Option<String>);
+        let mark = |error: &HarnessError| {
+            if matches!(error, HarnessError::HistoryUnreadable) {
+                lock(&self.unreadable).insert(session_id.to_owned());
+            }
+        };
         let row: Option<Row> = lock(&self.conn)
             .query_row(
                 "SELECT log.next_event_sequence, log.updated_at, known.summary_json,
@@ -276,7 +308,8 @@ impl SqliteSessionPersistence {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
-            .map_err(log_error)?;
+            .map_err(log_error)
+            .inspect_err(mark)?;
         let Some((sequence, updated_at, known, payload)) = row else {
             return Ok(None);
         };
@@ -286,7 +319,8 @@ impl SqliteSessionPersistence {
                 Err(_) => return self.summary_of_version(session_id, None),
             }
         } else {
-            let session = decode_session(session_id, &payload.unwrap_or_default())?;
+            let session =
+                decode_session(session_id, &payload.unwrap_or_default()).inspect_err(mark)?;
             let summary = (SessionDigest::of(&session), ScannedSession::of(&session));
             // Without it the log is read again the next time.
             let _ = lock(&self.conn).execute(

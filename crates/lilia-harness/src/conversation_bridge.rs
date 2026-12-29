@@ -127,6 +127,7 @@ struct RunPlace {
 /// Conversation-first bridge over [`ProductRepository`] (`product.db`) and [`LiliaAgentEngine`] (`sessions.sqlite3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConversationReadOnlyReason {
+    HistoryUnreadable,
     ConversationArchived,
     ProjectArchived,
 }
@@ -134,6 +135,7 @@ pub enum ConversationReadOnlyReason {
 impl ConversationReadOnlyReason {
     pub const fn user_message(self) -> &'static str {
         match self {
+            Self::HistoryUnreadable => "这个会话的历史无法读取，数据没有被修改。",
             Self::ConversationArchived => "该对话已归档，无法继续对话，请先取消归档",
             Self::ProjectArchived => "该对话所属工作区已归档，无法继续对话，请先取消归档工作区",
         }
@@ -150,6 +152,9 @@ pub enum ConversationAccessState {
 fn refusal_of_access(access: ConversationAccessState) -> Option<SubagentContinueRefusal> {
     match access {
         ConversationAccessState::Writable => None,
+        ConversationAccessState::ReadOnly(ConversationReadOnlyReason::HistoryUnreadable) => {
+            Some(SubagentContinueRefusal::NoRecord)
+        }
         ConversationAccessState::ReadOnly(ConversationReadOnlyReason::ConversationArchived) => {
             Some(SubagentContinueRefusal::ConversationArchived)
         }
@@ -755,6 +760,11 @@ impl<'a> LiliaConversationBridge<'a> {
         let conversation = self.product_store.get_conversation(conversation_id)?;
         let session = self.bound_session(conversation_id)?;
         if let Some(session) = session {
+            if self.engine.persistence().is_unreadable(&session) {
+                return Ok(ConversationAccessState::ReadOnly(
+                    ConversationReadOnlyReason::HistoryUnreadable,
+                ));
+            }
             recover_missed(self.engine, self.product_store, conversation_id, &session)?;
         }
         if conversation.archived {
@@ -781,6 +791,9 @@ impl<'a> LiliaConversationBridge<'a> {
             ConversationAccessState::Writable => {
                 require_readable_workspace(&conversation)?;
                 Ok(conversation)
+            }
+            ConversationAccessState::ReadOnly(ConversationReadOnlyReason::HistoryUnreadable) => {
+                Err(HarnessError::HistoryUnreadable)
             }
             ConversationAccessState::ReadOnly(reason) => {
                 Err(HarnessError::Agent(reason.user_message().into()))

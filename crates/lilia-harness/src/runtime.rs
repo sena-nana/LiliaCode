@@ -797,6 +797,19 @@ impl LiliaHarnessRuntime {
             .unwrap_or_default()
     }
 
+    /// The conversations whose history could not be read when it was last wanted.
+    pub fn unreadable_conversations(&self) -> Vec<ConversationId> {
+        let sessions = self.engine.persistence().unreadable_sessions();
+        let bridge = self.conversation_bridge();
+        let conversations = sessions.into_iter().filter_map(|session| {
+            let id = self.product_store.find_conversation_by_session(&session);
+            // Not one that this session belonged to before.
+            let id = id.ok().flatten()?;
+            (bridge.bound_session(&id).ok()? == Some(session)).then_some(id)
+        });
+        conversations.collect()
+    }
+
     /// Fills the run states from the session logs, and remembers which conversations an unexpected
     /// exit cut off until the user continues them. A conversation that cannot be recovered does not
     /// keep the others from opening.

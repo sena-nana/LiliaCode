@@ -202,6 +202,12 @@ pub fn active_conversation_read_only_reason(
         return None;
     }
     if shell
+        .unreadable_conversation_ids()
+        .with(|ids| ids.contains(&active_conversation))
+    {
+        return Some(lilia_harness::ConversationReadOnlyReason::HistoryUnreadable);
+    }
+    if shell
         .archived_conversation_ids()
         .get()
         .iter()
@@ -230,6 +236,14 @@ pub fn conversation_read_only_reason_untracked(
         return None;
     }
     let shell = store.shell();
+    if shell
+        .unreadable_conversation_ids()
+        .get_untracked()
+        .iter()
+        .any(|id| id == conversation_id)
+    {
+        return Some(lilia_harness::ConversationReadOnlyReason::HistoryUnreadable);
+    }
     if shell
         .archived_conversation_ids()
         .get_untracked()
@@ -269,7 +283,13 @@ pub fn active_conversation_capabilities(
         read_only_reason,
         can_send: writable,
         can_mutate_timeline: writable,
-        show_archived_status: !writable,
+        show_archived_status: matches!(
+            read_only_reason,
+            Some(
+                lilia_harness::ConversationReadOnlyReason::ConversationArchived
+                    | lilia_harness::ConversationReadOnlyReason::ProjectArchived
+            )
+        ),
         show_provider_warning: writable
             && shell.providers_initialized().get()
             && !settings.provider_ready().get()
@@ -500,6 +520,8 @@ pub struct ShellStore {
     pub sidebar_search: String,
     pub pinned_conversation_ids: Vec<String>,
     pub archived_conversation_ids: Vec<String>,
+    /// Their history cannot be read.
+    pub unreadable_conversation_ids: Vec<String>,
     pub conversation_sort_mode: String,
     pub close_to_tray: bool,
     pub diff_split_layout: bool,
@@ -580,6 +602,7 @@ impl ShellStore {
             sidebar_search: String::new(),
             pinned_conversation_ids: Vec::new(),
             archived_conversation_ids: Vec::new(),
+            unreadable_conversation_ids: Vec::new(),
             conversation_sort_mode: default_conversation_sort_mode(),
             close_to_tray: false,
             diff_split_layout: false,
