@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::PtyTabRow;
 
 pub(super) fn build_interactive_pty_track(
     store: Store<WorkbenchStore>,
@@ -342,33 +343,24 @@ pub(super) fn build_interactive_pty_track(
                 {
                     let alive_sid = active_id.clone();
                     let alive_sid_tone = active_id.clone();
-                    status_badge(move || {
-                        let alive = tools
-                            .terminal()
-                            .pty_tabs()
-                            .get()
-                            .into_iter()
-                            .find(|t| t.session_id == alive_sid)
-                            .is_some_and(|t| t.alive);
-                        if alive {
-                            Arc::<str>::from("运行中")
-                        } else {
-                            Arc::<str>::from("已退出")
-                        }
+                    let tab = move |id: &str| {
+                        let tabs = tools.terminal().pty_tabs().get();
+                        tabs.into_iter().find(|tab| tab.session_id == id)
+                    };
+                    status_badge(move || match tab(&alive_sid) {
+                        Some(tab) if tab.alive => Arc::from("运行中"),
+                        Some(PtyTabRow {
+                            exit_code: Some(code),
+                            ..
+                        }) => Arc::from(format!("已退出 · 退出码 {code}")),
+                        _ => Arc::from("已退出"),
                     })
-                    .tone(move || {
-                        let alive = tools
-                            .terminal()
-                            .pty_tabs()
-                            .get()
-                            .into_iter()
-                            .find(|t| t.session_id == alive_sid_tone)
-                            .is_some_and(|t| t.alive);
-                        if alive {
-                            StatusTone::Success
-                        } else {
-                            StatusTone::Neutral
+                    .tone(move || match tab(&alive_sid_tone) {
+                        Some(tab) if tab.alive => StatusTone::Success,
+                        Some(tab) if tab.exit_code.is_some_and(|code| code != 0) => {
+                            StatusTone::Danger
                         }
+                        _ => StatusTone::Neutral,
                     })
                     .compact(true)
                 },

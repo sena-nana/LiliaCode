@@ -4245,6 +4245,7 @@ fn stage1_terminal_switches_ansi_palette_with_theme_automatically() {
         cwd: String::from("G:\\LiliaCode"),
         shell: String::from("pwsh.exe"),
         alive: true,
+        exit_code: None,
     }];
     initial.tools.terminal.active_pty_id = String::from("pty-theme");
     initial.tools.terminal.pty_screen = super::sample_grid_snapshot(

@@ -29,6 +29,7 @@ pub struct PtyTabRow {
     pub cwd: String,
     pub shell: String,
     pub alive: bool,
+    pub exit_code: Option<i32>,
 }
 
 pub fn extract_terminal_links(text: &str) -> Vec<PtyDetectedLinkRow> {

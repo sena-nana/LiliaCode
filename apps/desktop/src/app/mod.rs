@@ -91,6 +91,9 @@ pub enum DesktopError {
     Framework(#[from] FrameworkError),
     #[error(transparent)]
     Harness(#[from] HarnessError),
+    /// Why a terminal did not start, in words for the user.
+    #[error("{0}")]
+    TerminalStart(String),
 }
 
 struct ResolvedSelection {

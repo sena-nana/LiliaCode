@@ -11,7 +11,7 @@ use lilia_harness::{
     BrowserHostDecision, BrowserHostRequestKind, BrowserMouseButton, BrowserOperation,
     BrowserPointerEventKind, BrowserScope, BrowserState, BrowserSurfaceCompositionInput,
     BrowserSurfaceKeyInput, BrowserSurfacePointerInput, BrowserSurfaceWheelInput, ConversationId,
-    HarnessError, ProjectId, is_opaque_browser_resource_ref,
+    HarnessError, ProjectId, TerminalError, is_opaque_browser_resource_ref,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::view::{Store, StoreList, StorePath};

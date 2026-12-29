@@ -31,7 +31,7 @@ impl LiliaDesktopApp {
         let cleaned_shell = shell.map(str::trim).filter(|s| !s.is_empty());
         let info = terminal_service
             .spawn_session(&cwd, cleaned_shell, cols, rows)
-            .map_err(|err| DesktopError::Harness(HarnessError::Agent(err.to_string())))?;
+            .map_err(|err| DesktopError::TerminalStart(terminal_start_failure(&err)))?;
         let sid = info.session_id.clone();
 
         store
@@ -877,6 +877,18 @@ pub(super) fn open_url_in_system_browser(url: &str) -> Result<(), String> {
     }
 }
 
+fn terminal_start_failure(error: &TerminalError) -> String {
+    match error {
+        TerminalError::Spawn { program, source } => match source.kind() {
+            std::io::ErrorKind::NotFound => format!("没有找到终端程序 {program}"),
+            std::io::ErrorKind::PermissionDenied => format!("没有权限运行终端程序 {program}"),
+            _ => format!("无法启动终端程序 {program}，请稍后再试"),
+        },
+        TerminalError::InvalidInput(_) => String::from("无法打开当前文件夹，终端没有启动"),
+        _ => String::from("终端没有启动，请稍后再试"),
+    }
+}
+
 pub(in crate::app) fn pty_tab_rows_from_sessions(
     sessions: &[lilia_harness::PtySessionInfo],
 ) -> Vec<PtyTabRow> {
@@ -894,6 +906,7 @@ pub(in crate::app) fn pty_tab_rows_from_sessions(
                 cwd: info.cwd.to_string_lossy().into_owned(),
                 shell: info.shell.clone(),
                 alive: info.alive,
+                exit_code: info.exit_code,
             }
         })
         .collect()

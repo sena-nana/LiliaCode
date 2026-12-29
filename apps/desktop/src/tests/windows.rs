@@ -844,6 +844,24 @@ fn a_terminal_goes_on_whichever_window_shows_it() {
         .turn_until("both windows show the same terminal", |running| {
             shows(running, MAIN, "x60004") && shows(running, other, "x60004")
         });
+
+    windows.dispatch(
+        other,
+        TerminalBrowserMsg::PtySendInput {
+            session_id: first.clone(),
+            bytes: b"exit 3\n".to_vec(),
+        },
+    );
+    windows
+        .running
+        .turn_until("both windows know how it ended", |running| {
+            [MAIN, other].into_iter().all(|window| {
+                let tabs = running.store(window).tools().terminal().pty_tabs();
+                tabs.get_untracked()
+                    .iter()
+                    .any(|tab| tab.session_id == first && tab.exit_code == Some(3))
+            })
+        });
 }
 
 #[test]

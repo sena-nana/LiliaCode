@@ -1892,6 +1892,7 @@ fn offscreen_snapshots_render_m9_m10_workbench_views() {
         cwd: String::from("G:\\LiliaCode"),
         shell: String::from("powershell.exe"),
         alive: true,
+        exit_code: None,
     }];
     term_store.tools.terminal.active_pty_id = String::from("pty-1");
     term_store.tools.terminal.pty_screen = super::sample_grid_snapshot(
@@ -3873,6 +3874,7 @@ fn offscreen_snapshots_stage1_components_in_light_and_dark_themes() {
         cwd: String::from("G:\\LiliaCode"),
         shell: String::from("pwsh.exe"),
         alive: true,
+        exit_code: None,
     }];
     term_ansi_store.tools.terminal.active_pty_id = String::from("pty-ansi");
     term_ansi_store.tools.terminal.pty_screen = super::sample_grid_snapshot(
