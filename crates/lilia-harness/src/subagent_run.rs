@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use lilia_contracts::{
-    SubagentContinueRefusal, SubagentEndCause, harness_subagent_not_run,
-    harness_subagent_unknown_result,
+    SubagentContinueRefusal, SubagentEndCause, harness_subagent_lost_result,
+    harness_subagent_not_run, harness_subagent_unknown_result,
 };
 use mutsuki_agent_contracts::{
     AgentEvent, AgentRole, AgentSession, AgentToolCall, AgentToolResultMetadata, AgentUsage,
@@ -315,6 +315,30 @@ pub(crate) struct NamedSubagent {
     pub summary: String,
     pub end_cause: Option<SubagentEndCause>,
     pub turn_id: String,
+}
+
+/// Whether the agent of `session` was told the result of its subagent `id`, or that it is lost.
+pub(crate) fn tells_result(session: &AgentSession, id: &str) -> bool {
+    let start = format!("<subagent-result id=\"{id}\"");
+    let lost = harness_subagent_lost_result();
+    session.messages.iter().any(|message| match message.role {
+        AgentRole::User => message.content.split(&start).skip(1).any(|report| {
+            let report = report.split("</subagent-result>").next().unwrap_or(report);
+            let head = report.lines().next().unwrap_or_default();
+            head.contains("status=\"Completed\"") || report.contains(lost)
+        }),
+        AgentRole::Tool if message.content.contains(id) => {
+            let Ok(output) = serde_json::from_str::<Value>(&message.content) else {
+                // Shortened.
+                return true;
+            };
+            let runs = ["finished", "runs"].map(|key| output[key].as_array());
+            runs.into_iter().flatten().flatten().any(|run| {
+                run["subagent_id"] == id && (run["status"] == "completed" || run["output"] == lost)
+            })
+        }
+        _ => false,
+    })
 }
 
 /// What a log says about the subagents of its session at startup, and about its own if it is one.

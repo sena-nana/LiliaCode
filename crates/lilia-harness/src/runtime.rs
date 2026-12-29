@@ -835,7 +835,8 @@ impl LiliaHarnessRuntime {
                 self.engine.run_states().settle(&conversation_id, failed);
             }
             if !matches!(error, HarnessError::HistoryUnreadable) {
-                self.engine.missed_at_startup().insert(session_id.clone());
+                let mut missed = self.engine.missed_at_startup();
+                missed.sessions.insert(session_id.clone());
             }
         }
         for session in &scan.sessions {
@@ -845,8 +846,7 @@ impl LiliaHarnessRuntime {
         }
         let subagents = self.engine.subagent_manager();
         let waiting = subagents.waiting_for_logs(&scan);
-        let waiting = waiting.into_keys().map(str::to_owned);
-        self.engine.missed_at_startup().extend(waiting);
+        self.engine.missed_at_startup().subagents = waiting;
         if let Err(err) = subagents.settle_after_restart(&scan, None) {
             report(None, err.to_string());
         }

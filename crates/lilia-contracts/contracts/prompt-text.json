@@ -34,6 +34,7 @@
       "continuation": "You were stopped before this subtask was finished, and the user asks you to continue it. The workspace may have changed since then, and a tool call whose result is unknown may have run completely, partly, or not at all. Look at the present state first. Do not repeat steps that are already done. Then finish the assigned subtask and report as instructed.",
       "unknownResult": "This call did not return. Its result is unknown: it may have run completely, partly, or not at all.",
       "notRun": "This call was not run: the subagent stopped before it.",
+      "lostResult": "This subagent may have finished, but its record is damaged and its result cannot be read any more. Look at the present state of the files, and do the subtask again if the result is still needed.",
       "roles": {
         "explorer": "Role: Codebase Explorer (read-only). Map entrypoints, module boundaries, call chains, and data contracts rapidly using glob/search/code_index/LSP. Return concise file:line maps and key invariants without editing files.",
         "researcher": "Role: Technical Researcher. Gather authoritative facts from codebase docs, contracts, or web/MCP sources. Cross-check claims against actual code or primary docs and cite exact sources.",

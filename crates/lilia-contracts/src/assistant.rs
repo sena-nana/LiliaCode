@@ -51,6 +51,7 @@ struct HarnessSubagentPrompts {
     continuation: String,
     unknown_result: String,
     not_run: String,
+    lost_result: String,
     roles: BTreeMap<String, String>,
 }
 
@@ -249,6 +250,11 @@ pub fn harness_subagent_not_run() -> &'static str {
     &prompt_contract().harness.subagents.not_run
 }
 
+/// Stands for the result of a subagent whose log is damaged.
+pub fn harness_subagent_lost_result() -> &'static str {
+    &prompt_contract().harness.subagents.lost_result
+}
+
 pub fn harness_subagent_role_prompt(role: &str) -> Option<&'static str> {
     let normalized = role.trim().to_ascii_lowercase();
     prompt_contract()
@@ -434,6 +440,7 @@ mod tests {
         assert!(!harness_subagent_continuation().trim().is_empty());
         assert!(!harness_subagent_unknown_result().trim().is_empty());
         assert!(!harness_subagent_not_run().trim().is_empty());
+        assert!(!harness_subagent_lost_result().trim().is_empty());
         for role in [
             "explorer",
             "researcher",

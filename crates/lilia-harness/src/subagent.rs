@@ -67,9 +67,9 @@ use crate::plan_mode::PLAN_PROFILE_SUFFIX;
 use crate::profile_store::shortened_display_name;
 use crate::session_store::{history_error, storage_error};
 use crate::subagent_run::{
-    DefinitionSource, EndedRun, RunEnd, SUBAGENT_RUN_META, ScannedSubagents, SubagentLog,
-    SubagentOverview, SubagentProgress, SubagentRun, cause_in, delivered, details_of, goes_on_from,
-    telling_role,
+    DefinitionSource, EndedRun, NamedSubagent, RunEnd, SUBAGENT_RUN_META, ScannedSubagents,
+    SubagentLog, SubagentOverview, SubagentProgress, SubagentRun, cause_in, delivered, details_of,
+    goes_on_from, telling_role, tells_result,
 };
 use lilia_storage::SqliteProductStore;
 
@@ -1100,11 +1100,7 @@ fn end_found_in(
             interrupted.user_message().to_owned(),
             Some(interrupted),
         ),
-        None => (
-            SubAgentRunStatus::Failed,
-            format!("{}，过程无法读取", interrupted.user_message()),
-            Some(interrupted),
-        ),
+        None => (SubAgentRunStatus::Failed, lost_log(), Some(interrupted)),
     };
     PendingParentStatus {
         parent_turn_id,
@@ -2283,11 +2279,8 @@ impl SubagentManager {
         of: Option<(&lilia_contracts::ConversationId, &str)>,
     ) -> Result<(), HarnessError> {
         let sessions = &scan.sessions;
-        let missed: HashSet<&str> = missed_subagents(scan).map(|(id, _)| id).collect();
-        let by_id: HashMap<&str, &ScannedSession> = sessions
-            .iter()
-            .map(|session| (session.session_id.as_str(), session))
-            .collect();
+        let missed: HashSet<&str> = missed_subagents(scan).collect();
+        let by_id = by_id(sessions);
         let log_of = |id: &str| {
             let child = by_id.get(child_session_id(id).as_str())?;
             child.subagents.own.as_ref()
@@ -2341,55 +2334,115 @@ impl SubagentManager {
             }
         }
         let owner = of.map(|(conversation, _)| conversation.as_str());
-        self.find_undelivered(sessions, &by_id, &worktrees, owner);
+        self.find_undelivered(scan, &by_id, &worktrees, owner);
         settled
     }
 
-    /// The sessions that may still get the result of a subagent whose log the database did not give,
-    /// each with the reason.
-    pub(crate) fn waiting_for_logs<'a>(
-        &self,
-        scan: &'a SessionScan,
-    ) -> HashMap<&'a str, &'a HarnessError> {
-        let by_id: HashMap<&str, &ScannedSession> = scan
-            .sessions
-            .iter()
-            .map(|session| (session.session_id.as_str(), session))
-            .collect();
-        let mut waiting = HashMap::new();
-        for (id, error) in missed_subagents(scan) {
-            let worktree = self.preserved_worktree(id);
-            let parent = worktree.map(|worktree| worktree.parent_session_id);
-            let look = |session_id: &str| {
-                let subagents = &by_id.get(session_id)?.subagents;
-                let named = subagents.named.get(id);
-                let is_wanted = named.is_some_and(|named| {
-                    is_open(&named.status) || named.status == SubAgentRunStatus::Completed
-                });
-                Some((is_wanted, subagents.compacted_from.clone()))
-            };
-            let waits = |session: &&ScannedSession| {
-                goes_on_from(
-                    &session.session_id,
-                    parent.as_deref().unwrap_or_default(),
-                    look,
-                )
-            };
-            let sessions = scan.sessions.iter().filter(waits);
-            waiting.extend(sessions.map(|session| (session.session_id.as_str(), error)));
+    /// The logs of subagents that the database did not give and whose results the agent may not know
+    /// yet, by the session that waits for them.
+    pub(crate) fn waiting_for_logs(&self, scan: &SessionScan) -> HashMap<String, Vec<String>> {
+        let by_id = by_id(&scan.sessions);
+        let mut waiting: HashMap<String, Vec<String>> = HashMap::new();
+        for id in missed_subagents(scan) {
+            if let Some(hearer) = self.hearer_of(id, &by_id)
+                && hearer.end_of(id).is_none_or(may_have_result)
+                && !self.is_told(&hearer, id)
+            {
+                let session = hearer.session().to_owned();
+                waiting
+                    .entry(session)
+                    .or_default()
+                    .push(child_session_id(id));
+            }
         }
         waiting
     }
 
+    /// Who has the subagent `id`, found without its log. A fork heard nothing more of it.
+    fn hearer_of<'a>(
+        &self,
+        id: &str,
+        by_id: &HashMap<&'a str, &'a ScannedSession>,
+    ) -> Option<Hearer<'a>> {
+        let store = self.product_store.as_ref()?;
+        let worktree = self.preserved_worktree(id);
+        let parent = worktree.map(|worktree| worktree.parent_session_id);
+        let has_it = |session: &ScannedSession| {
+            session.subagents.named.contains_key(id) || parent.as_ref() == Some(&session.session_id)
+        };
+        let lines = by_id.keys().map(|session| line_of(session, by_id));
+        let lines = lines.filter(|line| line.iter().any(|session| has_it(session)));
+        let hearers = lines.filter_map(|line| {
+            let session = line.first()?.session_id.as_str();
+            let conversation = store.find_conversation_by_session(session).ok()??;
+            let bindings = store.list_bindings_for_conversation(&conversation).ok()?;
+            (bindings.first()?.agent_session.as_str() == session).then_some(())?;
+            let conversation = store.get_conversation(&conversation).ok()?;
+            let age = (conversation.created_at, conversation.forked_from.is_some());
+            Some((age, conversation.id.as_str().to_owned(), line))
+        });
+        let (_, conversation, line) = hearers.min_by_key(|(age, ..)| *age)?;
+        Some(Hearer { conversation, line })
+    }
+
+    fn is_told(&self, hearer: &Hearer<'_>, id: &str) -> bool {
+        hearer.line.iter().any(|session| {
+            let session_id = session.session_id.clone();
+            let log = self.sessions.get(AgentSessionGetRequest { session_id });
+            log.is_ok_and(|log| tells_result(&log, id))
+        })
+    }
+
+    /// Says of the subagents with a damaged log that their results are gone, unless the agent knows
+    /// the result or this already.
+    fn lost_results(
+        &self,
+        scan: &SessionScan,
+        by_id: &HashMap<&str, &ScannedSession>,
+        owner: Option<&str>,
+    ) -> Vec<(TurnsOf, SubagentRunOutcome)> {
+        let lost = scan.failed.iter().filter(|(_, error)| error.is_log_lost());
+        let lost = lost.filter_map(|(session, _)| session.strip_prefix(CHILD_SESSION_PREFIX));
+        lost.filter_map(|id| {
+            let hearer = self.hearer_of(id, by_id)?;
+            let is_open = hearer
+                .end_of(id)
+                .is_none_or(|end| may_have_result(end) || end.summary == lost_log());
+            if owner.is_some_and(|owner| owner != hearer.conversation)
+                || !is_open
+                || self.is_told(&hearer, id)
+            {
+                return None;
+            }
+            let turns = TurnsOf {
+                owner: hearer.conversation,
+                automation: None,
+            };
+            let reason = lilia_contracts::harness_subagent_lost_result();
+            let budget = DelegationBudget {
+                max_context_tokens: None,
+                max_total_tokens: None,
+                max_cost_microunits: None,
+                deadline_unix_ms: None,
+                max_child_steps: None,
+            };
+            let spec = SubagentTaskSpec::default();
+            let mut outcome = failed_outcome(id.to_owned(), &spec, &budget, reason);
+            outcome.output = reason.to_owned();
+            Some((turns, outcome))
+        })
+        .collect()
+    }
+
     fn find_undelivered(
         &self,
-        sessions: &[ScannedSession],
+        scan: &SessionScan,
         by_id: &HashMap<&str, &ScannedSession>,
         worktrees: &BTreeMap<String, PreservedSubagentWorktree>,
         owner: Option<&str>,
     ) {
         let mut found = Vec::new();
-        for session in sessions {
+        for session in &scan.sessions {
             let Some(id) = session.session_id.strip_prefix(CHILD_SESSION_PREFIX) else {
                 continue;
             };
@@ -2441,12 +2494,16 @@ impl SubagentManager {
             found.push((log.last_event_ms, turns, outcome));
         }
         found.sort_by_key(|(at, ..)| *at);
+        let found = found
+            .into_iter()
+            .map(|(_, turns, outcome)| (turns, outcome));
+        let found: Vec<_> = found.chain(self.lost_results(scan, by_id, owner)).collect();
         if let Ok(mut background) = self.background.lock() {
             // What was found without the log of the conversation.
             background
                 .finished
                 .retain(|turns, _| owner != Some(turns.owner.as_str()));
-            for (_, turns, outcome) in found {
+            for (turns, outcome) in found {
                 background.finished.entry(turns).or_default().push(outcome);
             }
         }
@@ -2499,13 +2556,16 @@ impl SubagentManager {
             let own = log(child_session_id(subagent_id)).ok()?;
             Some(SubagentRun::of(&own)?.parent_session)
         });
-        parent.is_some_and(|parent| {
-            goes_on_from(session_id, &parent, |session_id| {
-                let session = log(session_id.to_owned()).ok()?;
-                let subagents = ScannedSubagents::of(&session);
-                let names_it = subagents.named.contains_key(subagent_id);
-                Some((names_it, subagents.compacted_from))
-            })
+        let parent = parent.or_else(|| {
+            let worktree = self.preserved_worktree(subagent_id)?;
+            Some(worktree.parent_session_id)
+        });
+        // Without its log, the sessions that name it still tell.
+        goes_on_from(session_id, &parent.unwrap_or_default(), |session_id| {
+            let session = log(session_id.to_owned()).ok()?;
+            let subagents = ScannedSubagents::of(&session);
+            let names_it = subagents.named.contains_key(subagent_id);
+            Some((names_it, subagents.compacted_from))
         })
     }
 
@@ -4953,10 +5013,62 @@ impl SubagentManager {
     }
 }
 
+/// A conversation that may still be told about a subagent.
+struct Hearer<'a> {
+    conversation: String,
+    /// Its session, and before it those that it was compacted from.
+    line: Vec<&'a ScannedSession>,
+}
+
+impl<'a> Hearer<'a> {
+    fn session(&self) -> &'a str {
+        &self.line[0].session_id
+    }
+
+    /// What was last said about the subagent `id`.
+    fn end_of(&self, id: &str) -> Option<&'a NamedSubagent> {
+        let mut line = self.line.iter();
+        line.find_map(|session| session.subagents.named.get(id))
+    }
+}
+
+fn line_of<'a>(
+    session_id: &str,
+    by_id: &HashMap<&'a str, &'a ScannedSession>,
+) -> Vec<&'a ScannedSession> {
+    let mut line: Vec<&ScannedSession> = by_id.get(session_id).copied().into_iter().collect();
+    let mut at = 0;
+    while let Some(session) = line.get(at).copied() {
+        for before in &session.subagents.compacted_from {
+            let is_known = line.iter().any(|one| one.session_id == *before);
+            line.extend(by_id.get(before.as_str()).filter(|_| !is_known));
+        }
+        at += 1;
+    }
+    line
+}
+
+fn by_id(sessions: &[ScannedSession]) -> HashMap<&str, &ScannedSession> {
+    let sessions = sessions.iter();
+    sessions
+        .map(|session| (session.session_id.as_str(), session))
+        .collect()
+}
+
+fn may_have_result(named: &NamedSubagent) -> bool {
+    is_open(&named.status) || named.status == SubAgentRunStatus::Completed
+}
+
+/// How a subagent ended whose log cannot be read.
+fn lost_log() -> String {
+    let interrupted = SubagentEndCause::Interrupted;
+    format!("{}，过程无法读取", interrupted.user_message())
+}
+
 /// The subagents whose log the database did not give, although it may do so later.
-fn missed_subagents(scan: &SessionScan) -> impl Iterator<Item = (&str, &HarnessError)> {
+fn missed_subagents(scan: &SessionScan) -> impl Iterator<Item = &str> {
     let failed = scan.failed.iter().filter(|(_, error)| !error.is_log_lost());
-    failed.filter_map(|(session, error)| Some((session.strip_prefix(CHILD_SESSION_PREFIX)?, error)))
+    failed.filter_map(|(session, _)| session.strip_prefix(CHILD_SESSION_PREFIX))
 }
 
 pub fn tools_plugin(manager: Arc<SubagentManager>) -> PluginBuilder {

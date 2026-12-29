@@ -65,7 +65,7 @@ use crate::project_overview::spent_usd;
 use crate::prompt_engine::ResolvedPromptTarget;
 use crate::run_state::{ActiveRun, ConversationRunState};
 use crate::sent_message::{self, SentMessage};
-use crate::session_recovery::recover_missed;
+use crate::session_recovery::{recover_missed, recover_missed_for_reading};
 use crate::subagent::{
     StartedBy, SubagentExecutionResult, SubagentNode, SubagentSpawnRequest, SubagentWorktreeDiff,
     SubagentWorktreeMergeResult, child_session_id,
@@ -765,7 +765,7 @@ impl<'a> LiliaConversationBridge<'a> {
                     ConversationReadOnlyReason::HistoryUnreadable,
                 ));
             }
-            recover_missed(self.engine, self.product_store, conversation_id, &session)?;
+            recover_missed_for_reading(self.engine, self.product_store, conversation_id, &session)?;
         }
         if conversation.archived {
             return Ok(ConversationAccessState::ReadOnly(
@@ -782,6 +782,16 @@ impl<'a> LiliaConversationBridge<'a> {
         Ok(ConversationAccessState::Writable)
     }
 
+    /// Nothing may go on before the results of all subagents are known that worked at the last exit.
+    fn require_recovered(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
+        match self.bound_session(conversation_id)? {
+            Some(session) => {
+                recover_missed(self.engine, self.product_store, conversation_id, &session)
+            }
+            None => Ok(()),
+        }
+    }
+
     fn require_mutable_conversation(
         &self,
         conversation_id: &ConversationId,
@@ -789,6 +799,7 @@ impl<'a> LiliaConversationBridge<'a> {
         let conversation = self.product_store.get_conversation(conversation_id)?;
         match self.conversation_access_state(conversation_id)? {
             ConversationAccessState::Writable => {
+                self.require_recovered(conversation_id)?;
                 require_readable_workspace(&conversation)?;
                 Ok(conversation)
             }
@@ -4620,7 +4631,7 @@ impl<'a> LiliaConversationBridge<'a> {
             return Ok(Vec::new());
         };
         let session = binding.agent_session.as_str();
-        recover_missed(self.engine, self.product_store, conversation_id, session)?;
+        recover_missed_for_reading(self.engine, self.product_store, conversation_id, session)?;
         Ok(self.engine.get_session(session)?.messages)
     }
 
@@ -4786,6 +4797,7 @@ impl<'a> LiliaConversationBridge<'a> {
         if let Some(refusal) = refusal_of_access(self.conversation_access_state(conversation_id)?) {
             return Err(refusal.into());
         }
+        self.require_recovered(conversation_id)?;
         require_readable_workspace(&self.product_store.get_conversation(conversation_id)?)?;
         let turns = self.engine.conversation_turns();
         let place = new_turn_id();

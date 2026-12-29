@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lilia_contracts::ConversationId;
 use lilia_storage::ProductRepository;
 
-use crate::engine::{LiliaAgentEngine, ScannedSession};
+use crate::engine::{LiliaAgentEngine, ScannedSession, SessionScan};
 use crate::{ConversationRunState, HarnessError};
 
 /// Marks a session as interrupted and ends its turns if an unexpected exit cut it off, and fills
@@ -70,33 +70,98 @@ pub(crate) fn recover_missed(
     conversation_id: &ConversationId,
     session_id: &str,
 ) -> Result<(), HarnessError> {
+    recover_missed_session(engine, products, conversation_id, session_id)?;
+    recover_missed_subagents(engine, products, conversation_id, session_id)
+}
+
+/// Like [`recover_missed`], but the results of subagents may still be missing. That is enough to
+/// read the conversation.
+pub(crate) fn recover_missed_for_reading(
+    engine: &LiliaAgentEngine,
+    products: &dyn ProductRepository,
+    conversation_id: &ConversationId,
+    session_id: &str,
+) -> Result<(), HarnessError> {
+    recover_missed_session(engine, products, conversation_id, session_id)?;
+    // Tried again before anything goes on.
+    let _ = recover_missed_subagents(engine, products, conversation_id, session_id);
+    Ok(())
+}
+
+fn recover_missed_session(
+    engine: &LiliaAgentEngine,
+    products: &dyn ProductRepository,
+    conversation_id: &ConversationId,
+    session_id: &str,
+) -> Result<(), HarnessError> {
     let mut missed = engine.missed_at_startup();
-    if !missed.contains(session_id) {
+    if !missed.sessions.contains(session_id) {
         return Ok(());
     }
     if let Some((_, session)) = engine.persistence().summary(session_id)? {
         let scan = engine.scan_sessions()?;
-        let subagents = engine.subagent_manager();
-        if let Some(error) = subagents.waiting_for_logs(&scan).get(session_id) {
-            return Err(HarnessError::Persistence(error.to_string()));
+        settle(engine, products, conversation_id, &session, &scan)?;
+        let mut waiting = engine.subagent_manager().waiting_for_logs(&scan);
+        if let Some(logs) = waiting.remove(session_id) {
+            missed.subagents.insert(session_id.to_owned(), logs);
+        } else {
+            engine.tell_recovered(conversation_id)?;
         }
-        let mut failure = None;
-        recover_session(engine, products, &session, |err| failure = Some(err));
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
-        let of = Some((conversation_id, session_id));
-        subagents.settle_after_restart(&scan, of)?;
-        if products
-            .get_conversation(conversation_id)?
-            .interrupted_at
-            .is_some()
-        {
-            let failed = Some(ConversationRunState::Failed);
-            engine.run_states().settle(conversation_id, failed);
-        }
-        engine.tell_recovered(conversation_id)?;
     }
-    missed.remove(session_id);
+    missed.sessions.remove(session_id);
+    Ok(())
+}
+
+fn recover_missed_subagents(
+    engine: &LiliaAgentEngine,
+    products: &dyn ProductRepository,
+    conversation_id: &ConversationId,
+    session_id: &str,
+) -> Result<(), HarnessError> {
+    let mut missed = engine.missed_at_startup();
+    let Some(logs) = missed.subagents.get(session_id) else {
+        return Ok(());
+    };
+    // Reading all sessions is of no use before these can be read.
+    for log in logs {
+        if let Err(error) = engine.persistence().summary(log)
+            && !error.is_log_lost()
+        {
+            return Err(error);
+        }
+    }
+    let scan = engine.scan_sessions()?;
+    let session = scan
+        .sessions
+        .iter()
+        .find(|one| one.session_id == session_id);
+    if let Some(session) = session {
+        // What stopped the reading may have stopped the writing at startup too.
+        settle(engine, products, conversation_id, session, &scan)?;
+    }
+    engine.tell_recovered(conversation_id)?;
+    missed.subagents.remove(session_id);
+    Ok(())
+}
+
+fn settle(
+    engine: &LiliaAgentEngine,
+    products: &dyn ProductRepository,
+    conversation_id: &ConversationId,
+    session: &ScannedSession,
+    scan: &SessionScan,
+) -> Result<(), HarnessError> {
+    let mut failure = None;
+    recover_session(engine, products, session, |err| failure = Some(err));
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    let of = Some((conversation_id, session.session_id.as_str()));
+    engine.subagent_manager().settle_after_restart(scan, of)?;
+    let conversation = products.get_conversation(conversation_id)?;
+    if conversation.interrupted_at.is_some() {
+        let failed = Some(ConversationRunState::Failed);
+        engine.run_states().settle(conversation_id, failed);
+    }
     Ok(())
 }

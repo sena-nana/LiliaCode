@@ -294,7 +294,7 @@ pub struct AutomationService {
     /// The runs that the exit before this start cut off.
     cut_off: Arc<Mutex<Vec<CutOff>>>,
     /// The runs that wait until the log of their conversation can be read.
-    missed: Arc<Mutex<Vec<(WorkflowRunId, ConversationId)>>>,
+    missed: Arc<Mutex<Vec<MissedStep>>>,
     at_work: Arc<(Mutex<Vec<WorkingRun>>, Condvar)>,
     is_closed: Arc<AtomicBool>,
     run_states: Arc<OnceLock<Weak<ConversationRunStates>>>,
@@ -307,6 +307,21 @@ struct CutOff {
     conversation: Option<ConversationId>,
     /// The user has to decide about the others.
     is_single_step: bool,
+}
+
+/// The step that a run was at when the program started, and whose log could not be read.
+#[derive(Clone)]
+struct MissedStep {
+    run: WorkflowRunId,
+    step: String,
+    attempt: u32,
+    conversation: ConversationId,
+}
+
+impl MissedStep {
+    fn is(&self, step: &WorkflowStepRun) -> bool {
+        self.step == step.step_id && self.attempt == step.attempt
+    }
 }
 
 /// A run that a thread executes.
@@ -1531,7 +1546,12 @@ impl AutomationService {
             let conversation = step.conversation_id.as_ref();
             let recovered = conversation.map_or(Ok(()), |id| agent.recover(id));
             if let Err(error) = recovered.and_then(|()| self.settle_cut_off(&run, step, agent)) {
-                let missed = conversation.map(|id| (run.id.clone(), id.clone()));
+                let missed = conversation.map(|conversation| MissedStep {
+                    run: run.id.clone(),
+                    step: step.step_id.clone(),
+                    attempt: step.attempt,
+                    conversation: conversation.clone(),
+                });
                 lock(&self.missed).extend(missed);
                 failures.push(error);
             }
@@ -1583,32 +1603,35 @@ impl AutomationService {
     }
 
     fn is_missed(&self, run: &WorkflowRunId) -> bool {
-        lock(&self.missed).iter().any(|(missed, _)| missed == run)
+        lock(&self.missed).iter().any(|one| one.run == *run)
     }
 
     /// Settles the runs that [`Self::recover`] left because the log of `conversation` could not be
-    /// read. It must have been recovered by now, and nothing may have gone on there.
+    /// read. It must have been recovered by now. A run that went on since is left alone.
     pub(crate) fn settle_missed(
         &self,
         conversation: &ConversationId,
         agent: &impl StepAgent,
     ) -> Result<(), HarnessError> {
         let missed = lock(&self.missed).clone();
-        for (id, _) in missed.iter().filter(|(_, place)| place == conversation) {
+        let missed = missed
+            .iter()
+            .filter(|one| one.conversation == *conversation);
+        for missed in missed {
             let active = self.product_store.list_active_workflow_runs()?;
-            if let Some(run) = active.iter().find(|run| run.id == *id)
-                && let Some(step) = run.steps.last()
+            if let Some(run) = active.iter().find(|run| run.id == missed.run)
+                && let Some(step) = run.steps.last().filter(|step| missed.is(step))
             {
                 self.settle_cut_off(run, step, agent)?;
             }
-            lock(&self.missed).retain(|(run, _)| run != id);
+            lock(&self.missed).retain(|one| one.run != missed.run);
         }
         self.close_turns_of_ended_steps(None, agent)
     }
 
     fn retry_missed(&self, agent: &impl StepAgent) {
         let missed = lock(&self.missed).clone();
-        for (_, conversation) in &missed {
+        for conversation in missed.iter().map(|one| &one.conversation) {
             let is_at_work = agent.is_busy(conversation) && !agent.waits_for_user(conversation);
             if !is_at_work && agent.recover(conversation).is_ok() {
                 // What fails is tried again.
@@ -3022,7 +3045,10 @@ mod tests {
     use super::*;
 
     /// Answers with a function. Conversations cost nothing and are never busy.
-    struct Agent<F>(F);
+    struct Agent<F> {
+        answer: F,
+        gives_logs: bool,
+    }
 
     impl<F> StepAgent for Agent<F>
     where
@@ -3049,11 +3075,12 @@ mod tests {
         }
 
         fn run(&self, work: &StepWork<'_>) -> Result<StepResult, HarnessError> {
-            (self.0)(work)
+            (self.answer)(work)
         }
 
         fn recover(&self, _: &ConversationId) -> Result<(), HarnessError> {
-            Ok(())
+            let missed = || HarnessError::Persistence("simulated".into());
+            self.gives_logs.then_some(()).ok_or_else(missed)
         }
 
         fn waits_for_user(&self, _: &ConversationId) -> bool {
@@ -3078,7 +3105,10 @@ mod tests {
     }
 
     fn agent(answer: impl Fn(&StepWork<'_>) -> Result<StepResult, HarnessError>) -> impl StepAgent {
-        Agent(answer)
+        Agent {
+            answer,
+            gives_logs: true,
+        }
     }
 
     impl AutomationService {
@@ -3283,6 +3313,45 @@ mod tests {
         );
         let automation = service.get_automation("hourly").unwrap().unwrap();
         assert_eq!(automation.last_run_at_ms, Some(run.started_at_ms));
+    }
+
+    #[test]
+    fn a_step_that_began_after_a_missed_one_is_not_settled_in_its_place() {
+        let (_, service) = hourly();
+        let step = |id: &str| WorkflowStep {
+            id: id.into(),
+            name: id.into(),
+            action: WorkflowAction::Agent(AgentStep {
+                prompt: id.into(),
+                ..AgentStep::default()
+            }),
+        };
+        let mut two = input("");
+        two.steps = vec![step("first"), step("second")];
+        service.save_automation(two).unwrap();
+        let missed = std::cell::OnceCell::new();
+
+        let run = service.run_automation_now(
+            "hourly",
+            now_unix_ms(),
+            &agent(|work| {
+                if missed.set(work.conversation.clone()).is_ok() {
+                    let failing = Agent {
+                        answer: |_: &StepWork<'_>| unreachable!(),
+                        gives_logs: false,
+                    };
+                    assert_eq!(service.recover(&failing).len(), 1);
+                } else {
+                    let first = missed.get().unwrap();
+                    let recovered = agent(|_| unreachable!());
+                    service.settle_missed(first, &recovered).unwrap();
+                }
+                Ok(completed("done"))
+            }),
+        );
+
+        assert_eq!(run.unwrap().status, ProductWorkflowRunStatus::Completed);
+        assert!(lock(&service.missed).is_empty());
     }
 
     #[test]

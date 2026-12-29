@@ -1449,6 +1449,14 @@ impl ScannedSession {
 type RecoveryListener =
     Arc<dyn Fn(&lilia_contracts::ConversationId) -> Result<(), HarnessError> + Send + Sync>;
 
+/// What the database did not give at startup.
+#[derive(Default)]
+pub(crate) struct MissedAtStartup {
+    pub sessions: HashSet<String>,
+    /// The logs of subagents, by the session that may still get their results.
+    pub subagents: HashMap<String, Vec<String>>,
+}
+
 #[derive(Default)]
 pub(crate) struct SessionScan {
     pub sessions: Vec<ScannedSession>,
@@ -1464,7 +1472,7 @@ pub struct LiliaAgentEngine {
     runtime: HostRuntime,
     bundle: AgentPluginBundle,
     persistence: Arc<SqliteSessionPersistence>,
-    missed_at_startup: Mutex<HashSet<String>>,
+    missed_at_startup: Mutex<MissedAtStartup>,
     recovery_listener: Mutex<Option<RecoveryListener>>,
     scope_manager: PluginScopeManager,
     root_scope: ScopeId,
@@ -4910,8 +4918,7 @@ impl LiliaAgentEngine {
         Ok(scan)
     }
 
-    /// The sessions that the database did not give at startup, or not the log of a subagent of them.
-    pub(crate) fn missed_at_startup(&self) -> MutexGuard<'_, HashSet<String>> {
+    pub(crate) fn missed_at_startup(&self) -> MutexGuard<'_, MissedAtStartup> {
         self.missed_at_startup
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
