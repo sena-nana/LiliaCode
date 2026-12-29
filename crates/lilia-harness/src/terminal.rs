@@ -403,17 +403,19 @@ impl LiliaPtyTerminalService {
                         },
                     );
                 }
-                let exit_code = pty_ref.get_session(&sid).and_then(|s| s.exit_code);
-                emit_wakeup(
-                    &subscribers,
-                    &sink_ref,
-                    TerminalWakeupEvent {
-                        session_id: sid,
-                        revision: last_rev,
-                        exited: true,
-                        exit_code,
-                    },
-                );
+                let mut ended = TerminalWakeupEvent {
+                    exit_code: pty_ref.get_session(&sid).and_then(|s| s.exit_code),
+                    session_id: sid,
+                    revision: last_rev,
+                    exited: true,
+                };
+                emit_wakeup(&subscribers, &sink_ref, ended.clone());
+                if ended.exit_code.is_none() {
+                    ended.exit_code = sub.wait_exit_code();
+                    if ended.exit_code.is_some() {
+                        emit_wakeup(&subscribers, &sink_ref, ended);
+                    }
+                }
             })
             .map_err(TerminalError::Io)?;
 
@@ -840,12 +842,12 @@ mod tests {
                     b"i=0; while [ $i -lt 25 ]; do echo $i; i=$((i+1)); done; exit 7\n",
                 )
                 .expect("write input");
-            // The exit wakeup is the last one the shell causes.
+            // The wakeup with the exit code is the last one the shell causes.
             let exit = loop {
                 let event = rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("shell exit wakeup");
-                if event.exited {
+                if event.exit_code.is_some() {
                     break event;
                 }
             };
@@ -865,5 +867,58 @@ mod tests {
                 .close_session(&info.session_id)
                 .expect("close session");
         }
+    }
+
+    /// The shell has left its terminal. It ends with code 7 once something is written to `gate`.
+    #[cfg(unix)]
+    fn shell_without_terminal(
+        directory: &Path,
+    ) -> (LiliaPtyTerminalService, TerminalWakeupSubscription, String) {
+        let service = LiliaPtyTerminalService::new(Arc::new(PtySessionManager::new()));
+        let wakeups = service.subscribe_wakeups();
+        let info = service
+            .spawn_session(directory, Some("/bin/sh"), 80, 10)
+            .expect("spawn pty session");
+        let leave = b"mkfifo gate; trap '' HUP; exec sh -c 'read x < gate; exit 7' <&- >&- 2>&-\n";
+        service
+            .write_input(&info.session_id, leave)
+            .expect("write input");
+        assert_eq!(next_exit(&wakeups), None);
+        (service, wakeups, info.session_id)
+    }
+
+    #[cfg(unix)]
+    fn next_exit(wakeups: &TerminalWakeupSubscription) -> Option<i32> {
+        loop {
+            let event = wakeups
+                .recv_timeout(Duration::from_secs(60))
+                .expect("wakeup");
+            if event.exited {
+                return event.exit_code;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_ends_after_its_output_still_reports_its_exit_code() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (service, wakeups, id) = shell_without_terminal(temp.path());
+        let shown = service.get_session(&id).expect("session");
+        assert!(!shown.alive && shown.exit_code.is_none());
+
+        std::fs::write(temp.path().join("gate"), "\n").expect("open the gate");
+        assert_eq!(next_exit(&wakeups), Some(7));
+        let shown = service.get_session(&id).expect("session");
+        assert_eq!(shown.exit_code, Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_left_its_terminal_can_be_closed() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (service, _wakeups, id) = shell_without_terminal(temp.path());
+        service.close_session(&id).expect("close session");
+        assert!(service.list_sessions().is_empty());
     }
 }

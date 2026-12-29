@@ -12,6 +12,7 @@ use crate::TerminalError;
 /// Default bounded scrollback buffer capacity per interactive PTY session (256 KiB).
 pub const DEFAULT_PTY_SCROLLBACK_BYTES: usize = 256 * 1024;
 const PTY_READ_CHUNK_BYTES: usize = 4 * 1024;
+const MAX_EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Descriptor for an available interactive shell preset.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +135,7 @@ pub struct PtyOutputChunk {
 #[derive(Debug)]
 pub struct PtyOutputSubscription {
     rx: mpsc::Receiver<PtyOutputChunk>,
+    exit: mpsc::Receiver<i32>,
 }
 
 impl PtyOutputSubscription {
@@ -153,6 +155,12 @@ impl PtyOutputSubscription {
     /// Attempts to read the next PTY output chunk without blocking.
     pub fn try_recv(&self) -> Result<PtyOutputChunk, mpsc::TryRecvError> {
         self.rx.try_recv()
+    }
+
+    /// Blocks until the shell process has ended, which can be some time after its output closed.
+    /// `None` if it has no exit code or the session was closed.
+    pub fn wait_exit_code(&self) -> Option<i32> {
+        self.exit.recv().ok()
     }
 }
 
@@ -351,6 +359,8 @@ struct SharedPtyState {
     osc7: Osc7Tracker,
     next_seq: u64,
     subscribers: Vec<mpsc::Sender<PtyOutputChunk>>,
+    /// `None` once nobody waits for the process any more.
+    exit_watchers: Option<Vec<mpsc::Sender<i32>>>,
 }
 
 impl SharedPtyState {
@@ -388,7 +398,7 @@ impl SharedPtyState {
         self.subscribers.retain(|tx| tx.send(chunk.clone()).is_ok());
     }
 
-    fn mark_exited(&mut self, exit_code: Option<i32>) {
+    fn output_closed(&mut self) {
         if !self.utf8_carry.is_empty() {
             let text = String::from_utf8_lossy(&self.utf8_carry).into_owned();
             self.utf8_carry.clear();
@@ -404,8 +414,46 @@ impl SharedPtyState {
             }
         }
         self.info.alive = false;
-        self.info.exit_code = exit_code;
         self.subscribers.clear();
+    }
+
+    fn process_ended(&mut self, exit_code: Option<i32>) {
+        let Some(watchers) = self.exit_watchers.take() else {
+            return;
+        };
+        self.info.exit_code = exit_code;
+        if let Some(code) = exit_code {
+            for watcher in watchers {
+                let _ = watcher.send(code);
+            }
+        }
+    }
+}
+
+enum ProcessCheck {
+    Running,
+    Ended(Option<i32>),
+}
+
+/// `check` waits up to the given time for the process. The state stays readable in between.
+fn follow_process(state: &Mutex<SharedPtyState>, mut check: impl FnMut(Duration) -> ProcessCheck) {
+    if let Ok(mut guard) = state.lock() {
+        guard.output_closed();
+    }
+    let mut interval = Duration::from_millis(5);
+    loop {
+        let checked = check(interval);
+        let Ok(mut guard) = state.lock() else {
+            return;
+        };
+        if let ProcessCheck::Ended(exit_code) = checked {
+            guard.process_ended(exit_code);
+        }
+        if guard.exit_watchers.is_none() {
+            return;
+        }
+        drop(guard);
+        interval = (interval * 2).min(MAX_EXIT_CHECK_INTERVAL);
     }
 }
 
@@ -419,6 +467,9 @@ impl LivePtySession {
     fn close(&self) {
         if let Ok(mut backend) = self.backend.lock() {
             backend.close_and_terminate();
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state.process_ended(None);
         }
         if let Ok(mut thread_slot) = self.reader_thread.lock()
             && let Some(handle) = thread_slot.take()
@@ -531,6 +582,7 @@ impl PtySessionManager {
             osc7: Osc7Tracker::default(),
             next_seq: 0,
             subscribers: Vec::new(),
+            exit_watchers: Some(Vec::new()),
         }));
 
         let reader_state = Arc::clone(&state);
@@ -595,6 +647,7 @@ impl PtySessionManager {
     ) -> Result<PtyOutputSubscription, TerminalError> {
         let session = self.lookup_session(session_id)?;
         let (tx, rx) = mpsc::channel();
+        let (exit_tx, exit) = mpsc::channel();
         let mut state = session
             .state
             .lock()
@@ -602,7 +655,12 @@ impl PtySessionManager {
         if state.info.alive {
             state.subscribers.push(tx);
         }
-        Ok(PtyOutputSubscription { rx })
+        if let Some(code) = state.info.exit_code {
+            let _ = exit_tx.send(code);
+        } else if let Some(watchers) = state.exit_watchers.as_mut() {
+            watchers.push(exit_tx);
+        }
+        Ok(PtyOutputSubscription { rx, exit })
     }
 
     /// Returns a UTF-8 snapshot of the bounded scrollback ring buffer for `session_id`.
@@ -767,8 +825,11 @@ mod platform {
     use std::path::Path;
     use std::ptr::{null, null_mut};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    use super::{PTY_READ_CHUNK_BYTES, SharedPtyState, SpawnedPlatformPty};
+    use super::{
+        PTY_READ_CHUNK_BYTES, ProcessCheck, SharedPtyState, SpawnedPlatformPty, follow_process,
+    };
     use crate::TerminalError;
     use crate::runner::win_job;
 
@@ -776,7 +837,8 @@ mod platform {
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
-    const STILL_ACTIVE: u32 = 259;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -935,26 +997,33 @@ mod platform {
                 }
             }
 
-            let mut exit_code: Option<i32> = None;
-            if !self.process_handle_dup.is_null() {
-                unsafe {
-                    WaitForSingleObject(self.process_handle_dup, 500);
-                    let mut raw_code: u32 = STILL_ACTIVE;
-                    if GetExitCodeProcess(self.process_handle_dup, &mut raw_code) != 0
-                        && raw_code != STILL_ACTIVE
-                    {
-                        exit_code = Some(raw_code as i32);
-                    }
-                    CloseHandle(self.process_handle_dup);
-                }
-            }
             if !self.output_read.is_null() {
                 unsafe {
                     CloseHandle(self.output_read);
                 }
             }
-            if let Ok(mut guard) = state.lock() {
-                guard.mark_exited(exit_code);
+            follow_process(&state, |wait| self.check_process(wait));
+            if !self.process_handle_dup.is_null() {
+                unsafe {
+                    CloseHandle(self.process_handle_dup);
+                }
+            }
+        }
+
+        fn check_process(&self, wait: Duration) -> ProcessCheck {
+            if self.process_handle_dup.is_null() {
+                return ProcessCheck::Ended(None);
+            }
+            unsafe {
+                match WaitForSingleObject(self.process_handle_dup, wait.as_millis() as u32) {
+                    WAIT_OBJECT_0 => {
+                        let mut raw_code: u32 = 0;
+                        let known = GetExitCodeProcess(self.process_handle_dup, &mut raw_code);
+                        ProcessCheck::Ended((known != 0).then_some(raw_code as i32))
+                    }
+                    WAIT_TIMEOUT => ProcessCheck::Running,
+                    _ => ProcessCheck::Ended(None),
+                }
             }
         }
     }
@@ -1286,8 +1355,11 @@ mod platform {
     use std::path::Path;
     use std::process::{Child, Command};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    use super::{PTY_READ_CHUNK_BYTES, SharedPtyState, SpawnedPlatformPty};
+    use super::{
+        PTY_READ_CHUNK_BYTES, ProcessCheck, SharedPtyState, SpawnedPlatformPty, follow_process,
+    };
     use crate::TerminalError;
 
     #[cfg(target_os = "macos")]
@@ -1349,38 +1421,29 @@ mod platform {
                     Err(_) => break,
                 }
             }
-            let exit_code = self.reap_child_exit_code();
-            if let Ok(mut guard) = state.lock() {
-                guard.mark_exited(exit_code);
-            }
+            follow_process(&state, |wait| self.check_process(wait));
         }
 
-        fn reap_child_exit_code(&self) -> Option<i32> {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-            loop {
-                {
-                    let Ok(mut guard) = self.child.lock() else {
-                        return None;
-                    };
-                    let child = guard.as_mut()?;
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            let code = status.code();
-                            *guard = None;
-                            return code;
-                        }
-                        Ok(None) => {}
-                        Err(_) => {
-                            *guard = None;
-                            return None;
-                        }
-                    }
+        fn check_process(&self, wait: Duration) -> ProcessCheck {
+            {
+                let Ok(mut guard) = self.child.lock() else {
+                    return ProcessCheck::Ended(None);
+                };
+                let Some(child) = guard.as_mut() else {
+                    return ProcessCheck::Ended(None);
+                };
+                let ended = match child.try_wait() {
+                    Ok(None) => None,
+                    Ok(Some(status)) => Some(status.code()),
+                    Err(_) => Some(None),
+                };
+                if let Some(exit_code) = ended {
+                    *guard = None;
+                    return ProcessCheck::Ended(exit_code);
                 }
-                if std::time::Instant::now() >= deadline {
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            std::thread::sleep(wait);
+            ProcessCheck::Running
         }
     }
 
@@ -1543,6 +1606,7 @@ mod tests {
             osc7: Osc7Tracker::default(),
             next_seq: 0,
             subscribers: vec![tx],
+            exit_watchers: None,
         };
 
         let sample = "你好世界🚀UTF8";
@@ -1580,6 +1644,7 @@ mod tests {
             osc7: Osc7Tracker::default(),
             next_seq: 0,
             subscribers: Vec::new(),
+            exit_watchers: None,
         };
 
         // 1. BEL terminator split across chunks with percent-encoded space.
