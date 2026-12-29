@@ -574,6 +574,43 @@ pub fn unpublished_base_commits(
     Ok(all.saturating_sub(own))
 }
 
+/// The titles of the commits that `branch` has and `base_branch` lacks, the oldest first and merges
+/// left out.
+pub fn branch_commit_titles(
+    repository: &WorkspaceSandbox,
+    branch: &str,
+    base_branch: &str,
+) -> Result<Vec<String>, CodingError> {
+    const NEWEST: &str = "--max-count=50";
+    let branch_ref = format!("refs/heads/{}", checked_branch_name(repository, branch)?);
+    let base_ref = format!(
+        "refs/heads/{}",
+        checked_branch_name(repository, base_branch)?
+    );
+    if resolve_commit(repository, &base_ref)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let args = [
+        "log",
+        "--no-merges",
+        "--reverse",
+        NEWEST,
+        "--format=%s",
+        &branch_ref,
+        "--not",
+        &base_ref,
+        "--",
+    ];
+    let output = read_git(repository, &args, 256 * 1024)?;
+    check_git_success(&output, "git log")?;
+    let titles = String::from_utf8_lossy(&output.stdout);
+    Ok(titles
+        .lines()
+        .map(|title| title.trim().to_owned())
+        .filter(|title| !title.is_empty())
+        .collect())
+}
+
 /// Reports what merging `source_branch` into the directory that has `base_branch` checked out would
 /// do, without changing its files, index or any ref.
 pub fn merge_preflight(

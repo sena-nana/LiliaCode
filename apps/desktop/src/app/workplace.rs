@@ -1245,6 +1245,11 @@ fn show_overview(
                 merge.target().set(MergeTarget::Push);
                 merge.pull_request_lost().set(true);
             }
+            let mut state = merge.get_untracked();
+            state.suggest_text(&overview);
+            merge
+                .pull_request_text()
+                .set_if_changed(state.pull_request_text);
             let shown = merge.overview().get_untracked();
             let ignored = overview.ignored_files.clone();
             merge.overview().set(Some(Arc::new(*overview)));
@@ -1299,8 +1304,9 @@ fn carry_out(
         }
         MergeTarget::PullRequest => {
             let title = request.pull_request_title.trim();
+            let text = request.pull_request_text.trim();
             let pull_request = workspaces
-                .create_pull_request(conversation, push()?, &overview.source_commit, title, "")
+                .create_pull_request(conversation, push()?, &overview.source_commit, title, text)
                 .map_err(|error| format!("分支已推送，但没有创建 PR：{}", said(error)))?;
             let message = match pull_request.outcome {
                 PullRequestOutcome::Created => "已创建 PR",

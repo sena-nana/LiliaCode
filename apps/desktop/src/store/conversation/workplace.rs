@@ -85,6 +85,7 @@ pub struct MergeStore {
     /// Edits in open files, in any window, that would go with the worktree.
     pub unsaved_files: Vec<String>,
     pub pull_request_title: String,
+    pub pull_request_text: String,
     pub busy: bool,
     pub error: String,
 }
@@ -137,6 +138,21 @@ impl MergeStore {
                     }
             })
     }
+
+    /// Fills in the text for a new pull request, unless the user changed what was filled in for the
+    /// commits known before.
+    pub fn suggest_text(&mut self, overview: &MergeOverview) {
+        let known = self.overview.as_deref();
+        if self.pull_request_text == known.map(suggested_text).unwrap_or_default() {
+            self.pull_request_text = suggested_text(overview);
+        }
+    }
+}
+
+fn suggested_text(overview: &MergeOverview) -> String {
+    let titles = overview.commit_titles.iter();
+    let lines: Vec<_> = titles.map(|title| format!("- {title}")).collect();
+    lines.join("\n")
 }
 
 /// Why no pull request can be created, as far as that is known.

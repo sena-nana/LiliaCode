@@ -364,6 +364,7 @@ case "$2" in
   create)
     [ -f refuse ] && { cat refuse >&2; exit 1; }
     echo created >> created
+    cat > description
     echo "https://github.com/acme/app/pull/$(wc -l < created | tr -d ' ')" > open
     echo OPEN > state
     git --git-dir="$(cat remote)" rev-parse work > head
@@ -477,6 +478,39 @@ fn a_refused_push_makes_no_pull_request() {
     publishing.desk.click(target_ids::MERGE_CONFIRM);
     publishing.assert_published();
     assert_eq!(publishing.created(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_pull_request_is_described_by_its_commits_until_the_user_says_otherwise() {
+    let mut publishing = Publishing::new();
+    publishing.install_gh();
+    let commit = |publishing: &Publishing, title: &str| {
+        let args = ["commit", "-q", "--allow-empty", "-m", title];
+        git(&publishing.worktree, &args);
+    };
+    commit(&publishing, "说明写入顺序");
+    publishing.desk.send(WorkplaceMsg::OpenMerge);
+    publishing.desk.click(target_ids::MERGE_TARGET_PULL_REQUEST);
+    assert_eq!(
+        publishing.merge().pull_request_text,
+        "- work\n- 说明写入顺序"
+    );
+
+    // Commits made since are listed as well, but not over what the user wrote.
+    commit(&publishing, "补上测试");
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    let text = publishing.merge().pull_request_text;
+    assert_eq!(text, "- work\n- 说明写入顺序\n- 补上测试");
+    let merge = publishing.desk.store().conversation().workplace().merge();
+    merge.pull_request_text().set("自己写的\n--draft".into());
+    commit(&publishing, "再补一处");
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    assert_eq!(publishing.merge().pull_request_text, "自己写的\n--draft");
+    publishing.desk.click(target_ids::MERGE_CONFIRM);
+    assert!(!publishing.merge().open, "{}", publishing.merge().error);
+    let sent = std::fs::read_to_string(publishing.github.path().join("description"));
+    assert_eq!(sent.unwrap(), "自己写的\n--draft");
 }
 
 #[cfg(unix)]

@@ -9,7 +9,7 @@ use nana_ui::runtime::view::{
 use nana_ui::runtime::{
     Activate, AlignSpec, Checkbox, Dialog, DialogToggled, IconButton, IconGlyph, JustifySpec,
     LengthSpec, ListItem, ListItemRole, PointerEventsSpec, ScrollAxes, ScrollView,
-    SemanticColorRole, Spinner, Stack, StatusTone, Text, ToggleChanged,
+    SemanticColorRole, Spinner, Stack, StatusTone, Text, TextArea, ToggleChanged,
 };
 use nana_ui::theme::{HAIRLINE, RadiusTier, SpacingRole, SpacingStep, TypeRole, type_scale};
 use nana_ui::{ButtonKind, DialogSize};
@@ -349,15 +349,51 @@ fn options(store: Store<WorkbenchStore>, overview: &MergeOverview) -> impl IntoV
         when(
             move || merge.target().get() == MergeTarget::PullRequest,
             move || {
-                bind_target(
-                    text_input()
-                        .label("PR 标题")
-                        .placeholder("PR 标题")
-                        .model(merge.pull_request_title()),
-                    target_ids::MERGE_PULL_REQUEST_TITLE,
+                let mut text = TextArea::new(merge.pull_request_text().get_untracked())
+                    .accessible_name("PR 说明")
+                    .auto_grow(3, 8);
+                {
+                    let layout = text.style.layout_mut();
+                    layout.width = Some(LengthSpec::Fill);
+                    layout.min_width = Some(LengthSpec::Px(0.0));
+                }
+                (
+                    field(
+                        "标题",
+                        bind_target(
+                            text_input()
+                                .label("PR 标题")
+                                .model(merge.pull_request_title()),
+                            target_ids::MERGE_PULL_REQUEST_TITLE,
+                        ),
+                    ),
+                    field(
+                        "说明",
+                        bind_target(
+                            widget(text).model(merge.pull_request_text()),
+                            target_ids::MERGE_PULL_REQUEST_TEXT,
+                        ),
+                    ),
                 )
             },
         ),
+    ))
+}
+
+fn field(label: &'static str, input: impl IntoView) -> impl IntoView {
+    widget(
+        Stack::column(0.0)
+            .gap_step(SpacingStep::Xs)
+            .width(LengthSpec::Fill)
+            .min_width(LengthSpec::Px(0.0)),
+    )
+    .children((
+        widget(
+            Text::new(label)
+                .role(TypeRole::Hint)
+                .color(SemanticColorRole::Muted),
+        ),
+        input,
     ))
 }
 

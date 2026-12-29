@@ -116,6 +116,7 @@ pub const MERGE_TARGET_BASE: &str = "lilia.merge.target.base";
 pub const MERGE_TARGET_PULL_REQUEST: &str = "lilia.merge.target.pull-request";
 pub const MERGE_TARGET_PUSH: &str = "lilia.merge.target.push";
 pub const MERGE_PULL_REQUEST_TITLE: &str = "lilia.merge.pull-request-title";
+pub const MERGE_PULL_REQUEST_TEXT: &str = "lilia.merge.pull-request-text";
 pub const MERGE_REMOVE_WORKTREE: &str = "lilia.merge.remove-worktree";
 pub const MERGE_COMMIT_FIRST: &str = "lilia.merge.commit-first";
 pub const MERGE_RESOLVE_CONFLICTS: &str = "lilia.merge.resolve-conflicts";

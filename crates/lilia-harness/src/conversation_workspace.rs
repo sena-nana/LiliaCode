@@ -10,10 +10,10 @@ use lilia_contracts::{
 use lilia_plugin_coding::{
     CodingError, GhCli, MergeOutcome, MergePreflight, MergeRejection, MergeRequest, PullRequest,
     PullRequestDraft, PullRequestSupport, SessionWorktreeBase, WorktreeUnavailable,
-    WorktreeUnfinished, create_session_worktree, git_branch_commit, git_branch_delete,
-    git_default_remote, git_publish_branch, git_worktree_remove_under, merge_execute,
-    merge_preflight, session_worktree_base, suggest_branch_name, unpublished_base_commits,
-    worktree_unfinished,
+    WorktreeUnfinished, branch_commit_titles, create_session_worktree, git_branch_commit,
+    git_branch_delete, git_default_remote, git_publish_branch, git_worktree_remove_under,
+    merge_execute, merge_preflight, session_worktree_base, suggest_branch_name,
+    unpublished_base_commits, worktree_unfinished,
 };
 use lilia_plugin_workspace::WorkspaceSandbox;
 use lilia_storage::SqliteProductStore;
@@ -72,6 +72,8 @@ pub struct MergeOverview {
     /// What the branch points to, and the only commit that is pushed once the user agrees.
     pub source_commit: String,
     pub base_branch: String,
+    /// See [`branch_commit_titles`].
+    pub commit_titles: Vec<String>,
     pub files: Vec<MergeFile>,
     pub uncommitted_files: Vec<String>,
     /// The error says why the project directory cannot take the merge at all.
@@ -693,6 +695,7 @@ impl ConversationWorkspaces {
                 .preflight_merge(conversation)
                 .map_err(|error| error.to_string()),
             tests: self.latest_test_outcome(conversation)?,
+            commit_titles: branch_commit_titles(&sandbox, &worktree.branch, &worktree.base_branch)?,
             branch: worktree.branch,
             source_commit,
             base_branch: worktree.base_branch,
