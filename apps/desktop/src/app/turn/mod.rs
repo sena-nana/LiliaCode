@@ -874,6 +874,7 @@ impl LiliaDesktopApp {
         if self.guard_conversation_writable(window_id, cx, &current_conversation)? {
             return Ok(());
         }
+        self.hold_to_shown_permission(store)?;
         let (project_id, conversation_id) = if current_conversation.is_empty() {
             let (pid, tid) = self.begin_conversation(window_id, &current_project)?;
             (pid, tid)
@@ -1994,6 +1995,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
+        self.hold_to_shown_permission(store)?;
         let conversation_id = store.shell().active_conversation_id().get_untracked();
         if Self::is_conversation_generating(store, &conversation_id) {
             self.show_toast(

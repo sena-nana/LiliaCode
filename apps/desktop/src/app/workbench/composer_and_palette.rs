@@ -246,7 +246,7 @@ impl LiliaDesktopApp {
                 self.schedule_attachment_thumbnails(window_id, context, &rows);
             }
             // An edit of a sent message is not the draft of the conversation.
-            let is_edit = is_open && self.composer.pre_edit_drafts.contains_key(&conversation);
+            let is_edit = is_open && composer.editing_user_turn_index().get_untracked().is_some();
             if !is_edit {
                 self.persistence
                     .set_conversation_draft(key, draft, attachments);

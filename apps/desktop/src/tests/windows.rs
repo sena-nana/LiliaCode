@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use lilia_contracts::{Actor, ConversationId, ProductConversation};
 use lilia_harness::{
-    ConversationRunState, LiliaPermissionMode, LiliaProviderProfile, PermissionDecisionKind,
-    SaveAutomationInput, SubagentApprovalBroker,
+    ConversationRunState, LiliaProviderProfile, PermissionDecisionKind, SaveAutomationInput,
+    SubagentApprovalBroker,
 };
 use lilia_product::{NewTask, ProductCommand, TaskChange};
 use mutsuki_agent_contracts::{ProtocolError, ProtocolErrorClass};
@@ -1040,15 +1040,8 @@ fn a_process_started_in_a_window_that_closed_is_seen_to_end() {
     let other = windows.other;
     let shown = windows.main_conversation.clone();
     windows.show(other, &shown);
-    {
-        let harness = windows.running.host.program().state.inner.harness_arc();
-        let id = ConversationId::new(&shown).unwrap();
-        let bypass = LiliaPermissionMode::Bypass;
-        let harness = harness.read().unwrap();
-        harness
-            .set_conversation_lilia_permission_mode(&id, bypass)
-            .unwrap();
-    }
+    let bypass = ConversationMsg::SetConversationPermissionMode("bypass".into());
+    windows.dispatch(other, bypass);
     let asked = AtomicBool::new(false);
     windows.adapter.set_script(move |_| {
         if asked.swap(true, Ordering::SeqCst) {

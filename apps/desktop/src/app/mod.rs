@@ -910,13 +910,13 @@ impl LiliaDesktopApp {
 
     /// Where the draft that `window_id` shows is kept. An edit of a sent message is not kept.
     fn shown_draft_key(&self, window_id: WindowId) -> Option<String> {
-        let shell = self.windows.get(&window_id)?.store.shell();
-        let conversation = shell.active_conversation_id().get_untracked();
+        let store = self.windows.get(&window_id)?.store;
+        let conversation = store.shell().active_conversation_id().get_untracked();
         if conversation.is_empty() {
             return Some(NEW_CONVERSATION_DRAFT_KEY.to_owned());
         }
-        let is_edit = self.composer.pre_edit_drafts.contains_key(&conversation);
-        (!is_edit).then_some(conversation)
+        let edited = store.conversation().composer().editing_user_turn_index();
+        edited.get_untracked().is_none().then_some(conversation)
     }
 
     /// Forgets the draft of the page of a new conversation, except what another window shows there.

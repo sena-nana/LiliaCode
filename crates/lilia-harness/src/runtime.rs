@@ -1476,8 +1476,7 @@ impl LiliaHarnessRuntime {
         &self,
         effort: ReasoningEffort,
     ) -> Result<(), HarnessError> {
-        self.engine
-            .conversation_overrides()
+        self.conversation_bridge()
             .set_default_reasoning_effort(effort)
     }
 

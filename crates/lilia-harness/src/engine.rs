@@ -382,14 +382,25 @@ impl ConversationModelSettingsRegistry {
             .unwrap_or(ReasoningEffort::Auto)
     }
 
-    pub fn set_default_reasoning_effort(
+    /// Those of the `conversations` without an effort of their own keep the one they had.
+    pub(crate) fn set_default_reasoning_effort(
         &self,
         effort: ReasoningEffort,
+        conversations: impl IntoIterator<Item = lilia_contracts::ConversationId>,
     ) -> Result<(), HarnessError> {
         let mut guard = self
             .state
             .write()
             .map_err(|_| HarnessError::Runtime("task overrides lock poisoned".into()))?;
+        let before = guard.default_reasoning_effort.unwrap_or_default();
+        if before != effort {
+            for conversation in conversations {
+                let own = guard
+                    .reasoning_efforts
+                    .entry(conversation.as_str().to_owned());
+                own.or_insert(before);
+            }
+        }
         guard.default_reasoning_effort = (effort != ReasoningEffort::Auto).then_some(effort);
         let cloned = guard.clone();
         drop(guard);
@@ -3375,22 +3386,29 @@ impl LiliaAgentEngine {
         profile_id: Option<&str>,
         fallback: LiliaPermissionMode,
     ) -> LiliaPermissionMode {
-        let chosen = match conversation_id {
-            Some(conversation) => self.permission_modes.lilia_mode_for(conversation),
-            None => self.permission_modes.global_default(),
-        };
-        chosen.unwrap_or_else(|| self.unchosen_lilia_permission_mode(profile_id, fallback))
+        if let Some(explicit) =
+            conversation_id.and_then(|tid| self.permission_modes.lilia_mode_for(tid))
+        {
+            return explicit;
+        }
+        self.default_lilia_permission_mode(profile_id, fallback)
     }
 
-    /// The mode of a conversation as long as none was chosen for it or globally.
-    pub(crate) fn unchosen_lilia_permission_mode(
+    /// The mode of a conversation without one of its own.
+    pub(crate) fn default_lilia_permission_mode(
         &self,
         profile_id: Option<&str>,
         fallback: LiliaPermissionMode,
     ) -> LiliaPermissionMode {
-        profile_id
-            .and_then(|pid| self.effective_lilia_permission_for_profile(pid))
-            .unwrap_or(fallback)
+        if let Some(global) = self.permission_modes.global_default() {
+            return global;
+        }
+        if let Some(profile_default) =
+            profile_id.and_then(|pid| self.effective_lilia_permission_for_profile(pid))
+        {
+            return profile_default;
+        }
+        fallback
     }
 
     pub fn conversation_overrides(&self) -> &Arc<ConversationModelSettingsRegistry> {

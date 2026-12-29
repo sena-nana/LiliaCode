@@ -9,7 +9,7 @@ use std::time::Duration;
 use lilia_contracts::ConversationId;
 use lilia_harness::{
     AgentRunStatus, LiliaHarnessOptions, LiliaHarnessRuntime, LiliaHomeEditor, LiliaMode,
-    LiliaPermissionMode, PermissionDecisionKind, RemoteCommandHandler,
+    LiliaPermissionMode, PermissionDecisionKind, ReasoningEffort, RemoteCommandHandler,
 };
 use serde_json::json;
 use support::{Reply, ScriptedAdapter, text, tool_call};
@@ -53,6 +53,9 @@ fn a_mode_chosen_elsewhere_reaches_no_conversation_there_is() {
         let conversations = [created, forked, from_phone];
 
         runtime.set_global_lilia_permission_mode(Bypass).unwrap();
+        runtime
+            .set_default_reasoning_effort(ReasoningEffort::High)
+            .unwrap();
         let later = runtime.create_conversation(None, "later").unwrap().id;
         // That one was there before anything was chosen.
         let mode = runtime.conversation_lilia_permission_mode(&from_command_line);
@@ -60,10 +63,14 @@ fn a_mode_chosen_elsewhere_reaches_no_conversation_there_is() {
         for conversation in &conversations {
             let mode = runtime.conversation_lilia_permission_mode(conversation);
             assert_eq!(mode, shown);
+            let effort = runtime.conversation_reasoning_effort(conversation);
+            assert_eq!(effort, ReasoningEffort::Auto);
         }
         let fork = runtime.fork_conversation(&conversations[0], None).unwrap();
         let mode = runtime.conversation_lilia_permission_mode(&fork.id);
         assert_eq!(mode, shown);
+        let effort = runtime.conversation_reasoning_effort(&fork.id);
+        assert_eq!(effort, ReasoningEffort::Auto);
 
         runtime.set_global_lilia_permission_mode(Ask).unwrap();
         let mode = runtime.conversation_lilia_permission_mode(&later);

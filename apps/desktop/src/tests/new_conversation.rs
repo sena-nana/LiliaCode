@@ -10,10 +10,11 @@ use nana_ui_platform::WindowId;
 
 use super::desk::Desk;
 use super::support::{ScriptedAdapter, text};
-use crate::messages::{ConversationMsg, DesktopMessage, ShellMsg};
+use crate::messages::{ConversationMsg, ConversationSelectionPayload, DesktopMessage, ShellMsg};
 use crate::store::{
     ComposerStoreStoreFields, ConversationModes, ConversationStoreStoreFields,
-    ShellStoreStoreFields, WorkbenchStoreStoreFields, parse_lilia_permission_mode,
+    ShellStoreStoreFields, TimelineStoreStoreFields, WorkbenchStoreStoreFields,
+    parse_lilia_permission_mode,
 };
 
 const MAIN: WindowId = WindowId::PRIMARY;
@@ -121,7 +122,11 @@ impl Windows {
     /// Makes the most permissive modes the defaults of `project`, or takes its defaults away.
     fn set_defaults(&mut self, window: WindowId, project: &str, is_free: bool) {
         self.send(window, ShellMsg::OpenWorkspaceSettings(project.to_owned()));
-        let (permission, effort) = if is_free { ("bypass", "high") } else { ("", "") };
+        let (permission, effort) = if is_free {
+            ("bypass", "high")
+        } else {
+            ("", "")
+        };
         for message in [
             ShellMsg::SetWorkspaceSettingsPermissionMode(permission.into()),
             ShellMsg::SetWorkspaceSettingsReasoningEffort(effort.into()),
@@ -268,4 +273,127 @@ fn a_draft_is_saved_for_the_conversation_of_its_window() {
     assert_eq!(windows.draft(MAIN), "二");
     select(&mut windows, OTHER, &first);
     assert_eq!(windows.draft(OTHER), "一");
+}
+
+#[test]
+fn a_mode_set_in_one_conversation_is_not_that_of_another() {
+    for window in [MAIN, OTHER] {
+        let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut windows = Windows::open(home.path(), root.path());
+        let project = windows.project("shared");
+        windows.choose(MAIN, "ask", "auto");
+        let in_sidebar = || ShellMsg::NewConversationInProject(project.clone());
+        windows.send(MAIN, in_sidebar());
+        let first = windows.active(MAIN);
+        windows.write(MAIN, "开始");
+        windows.send(MAIN, ConversationMsg::SubmitPrompt);
+        let launched = ShellMsg::ProjectFolderOpened {
+            result: Ok(project.clone()),
+            pending_new_conversation_title: Some("启动时新建".into()),
+            pending_prompt: None,
+        };
+        windows.send(MAIN, launched);
+        let second = windows.active(MAIN);
+
+        windows.send(window, in_sidebar());
+        let other = windows.active(window);
+        assert!(other != first && other != second);
+        windows.choose(window, "bypass", "high");
+        let raised = ConversationModes {
+            plan: false,
+            ..FREE
+        };
+        assert_eq!(windows.modes(&other), raised);
+        if window == OTHER {
+            assert_eq!(windows.active(MAIN), second);
+            assert_eq!(windows.shown(MAIN), ASK);
+        }
+        for conversation in [first, second] {
+            assert_eq!(windows.modes(&conversation), ASK);
+            let select = ShellMsg::SelectConversation(conversation.clone());
+            windows.send(MAIN, select);
+            assert_eq!(windows.shown(MAIN), ASK);
+            // The page does not know of it, so the turn does not have it either.
+            let id = ConversationId::new(&conversation).unwrap();
+            let harness = windows.desk.app.harness_arc();
+            let harness = harness.read().unwrap();
+            harness
+                .set_conversation_lilia_permission_mode(&id, LiliaPermissionMode::Bypass)
+                .unwrap();
+            drop(harness);
+            windows.write(MAIN, "继续");
+            windows.send(MAIN, ConversationMsg::SubmitPrompt);
+            assert_eq!(windows.modes(&conversation), ASK);
+        }
+    }
+}
+
+#[test]
+fn a_late_load_shows_the_modes_of_now() {
+    let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut windows = Windows::open(home.path(), root.path());
+    let project = windows.project("loading");
+    windows.choose(MAIN, "bypass", "high");
+    windows.select_project(MAIN, &project);
+    let load = |windows: &Windows, conversation: &str| {
+        let app = &windows.desk.app;
+        let request_seq = app.begin_conversation_selection(windows.desk.store());
+        let harness = app.harness_arc();
+        let harness = harness.read().unwrap();
+        ShellMsg::ConversationSelectionLoaded(Box::new(ConversationSelectionPayload {
+            request_seq,
+            projects: harness.list_projects().unwrap(),
+            conversations: harness.list_conversations().unwrap(),
+            project_id: project.clone(),
+            conversation_id: conversation.to_owned(),
+            conversation_provider_override: None,
+            conversation_model_override: None,
+            messages: Vec::new(),
+            trajectory: None,
+            last_copied_turn: None,
+            subagents: Vec::new(),
+            interactions: Vec::new(),
+            checkpoints: Vec::new(),
+        }))
+    };
+    let loaded = load(&windows, "");
+    windows.set_defaults(OTHER, &project, true);
+    windows.send(MAIN, loaded);
+    assert_eq!(windows.active(MAIN), "");
+    assert_eq!(windows.shown(MAIN), FREE);
+
+    let begun = windows.begin(MAIN);
+    let loaded = load(&windows, &begun);
+    windows.choose(MAIN, "ask", "auto");
+    windows.send(MAIN, loaded);
+    assert_eq!(windows.shown(MAIN), ASK);
+    assert_eq!(windows.modes(&begun), ASK);
+}
+
+#[test]
+fn an_edit_in_one_window_leaves_the_draft_of_the_other_to_be_kept() {
+    let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut windows = Windows::open(home.path(), root.path());
+    let project = windows.project("edited");
+    windows.select_project(MAIN, &project);
+    let conversation = windows.begin(MAIN);
+    windows.write(MAIN, "原来的草稿");
+    let select = ShellMsg::SelectConversation(conversation.clone());
+    windows.send(OTHER, select);
+
+    let entries = windows.desk.store().conversation().timeline();
+    let entries = entries.timeline_entries().get_untracked();
+    let sent = entries.iter().find(|row| row.user_turn_index.is_some());
+    let edit = ConversationMsg::TimelineStartEdit(sent.unwrap().id.clone());
+    windows.send(MAIN, edit);
+    windows.write(MAIN, "改过的消息");
+    let kept = |windows: &mut Windows| {
+        windows.desk.app.persist_drafts_sync();
+        let mut kept = crate::app::read_drafts_from_home(home.path());
+        kept.conversation_drafts.remove(&conversation).unwrap().0
+    };
+    assert_eq!(kept(&mut windows), "原来的草稿");
+
+    windows.write(OTHER, "另一个窗口的草稿");
+    assert_eq!(kept(&mut windows), "另一个窗口的草稿");
 }

@@ -595,6 +595,7 @@ impl LiliaDesktopApp {
         if self.guard_conversation_writable(window_id, cx, &active_conversation)? {
             return Ok(());
         }
+        self.hold_to_shown_permission(store)?;
         let raw_prompt = override_prompt.clone().unwrap_or_else(|| {
             store
                 .conversation()
@@ -924,6 +925,7 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
+        self.hold_to_shown_permission(store)?;
         let conversation_id = store.shell().active_conversation_id().get_untracked();
         if Self::is_conversation_generating(store, &conversation_id) {
             let msg = "当前会话正在生成回复，请等待完成或先点击停止";

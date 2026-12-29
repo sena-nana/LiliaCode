@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lilia_harness::{LiliaPermissionMode, ReasoningEffort};
 use nana_ui::runtime::view::StorePath;
@@ -340,6 +340,11 @@ fn only_a_few_paths_are_looked_at_at_once() {
     assert_eq!(dropped.files, paths[1..]);
     assert_eq!(dropped.folders, paths[..1]);
     assert!((2..=16).contains(&MOST.load(Ordering::SeqCst)));
+
+    let start = Instant::now();
+    let nothing = sort_dropped(Vec::new(), Duration::from_secs(60), is_dir);
+    assert_eq!(nothing, Dropped::default());
+    assert!(start.elapsed() < Duration::from_secs(30));
 }
 
 #[test]

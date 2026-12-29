@@ -440,9 +440,12 @@ impl<'a> LiliaConversationBridge<'a> {
         &self,
         conversation_id: &ConversationId,
     ) -> LiliaPermissionMode {
-        let chosen = self.engine.permission_modes().chosen_mode(conversation_id);
-        chosen.unwrap_or_else(|| {
-            self.engine.unchosen_lilia_permission_mode(
+        let own = self
+            .engine
+            .permission_modes()
+            .own_lilia_mode(conversation_id);
+        own.unwrap_or_else(|| {
+            self.engine.default_lilia_permission_mode(
                 Some(&self.effective_profile_id_for_conversation(conversation_id)),
                 self.default_permission_mode,
             )
@@ -455,25 +458,42 @@ impl<'a> LiliaConversationBridge<'a> {
         &self,
         mode: LiliaPermissionMode,
     ) -> Result<(), HarnessError> {
-        let kept = self.product_store.list_conversations()?.into_iter();
-        let kept: Vec<_> = kept
-            .filter(|conversation| conversation.workflow_run_id.is_none())
-            .map(|conversation| {
-                let mode = self.conversation_lilia_permission_mode(&conversation.id);
-                (conversation.id, mode)
-            })
-            .collect();
+        let kept = self.conversations_of_the_user()?.into_iter().map(|id| {
+            let mode = self.conversation_lilia_permission_mode(&id);
+            (id, mode)
+        });
+        let kept: Vec<_> = kept.collect();
         self.engine
             .permission_modes()
             .set_global_default(mode, kept)
     }
 
+    /// For conversations from now on, like [`Self::set_global_lilia_permission_mode`].
+    pub fn set_default_reasoning_effort(
+        &self,
+        effort: ReasoningEffort,
+    ) -> Result<(), HarnessError> {
+        self.engine
+            .conversation_overrides()
+            .set_default_reasoning_effort(effort, self.conversations_of_the_user()?)
+    }
+
+    fn conversations_of_the_user(&self) -> Result<Vec<ConversationId>, HarnessError> {
+        let conversations = self.product_store.list_conversations()?.into_iter();
+        Ok(conversations
+            .filter(|conversation| conversation.workflow_run_id.is_none())
+            .map(|conversation| conversation.id)
+            .collect())
+    }
+
     /// What `conversation_id` may do no longer changes with what is chosen elsewhere. As long as
     /// nothing was chosen anywhere, its agent decides that.
     fn pin_permission_mode(&self, conversation_id: &ConversationId) -> Result<(), HarnessError> {
-        self.engine
-            .permission_modes()
-            .pin_mode(conversation_id, None)
+        let modes = self.engine.permission_modes();
+        match modes.global_default() {
+            Some(mode) => modes.pin_mode(conversation_id, mode),
+            None => Ok(()),
+        }
     }
 
     pub fn set_conversation_permission_mode(
@@ -3865,7 +3885,10 @@ impl<'a> LiliaConversationBridge<'a> {
                 .set_enabled(&new_conversation.id, true);
         }
         let modes = self.engine.permission_modes();
-        modes.pin_mode(&new_conversation.id, modes.own_lilia_mode(conversation_id))?;
+        match modes.own_lilia_mode(conversation_id) {
+            Some(mode) => modes.pin_mode(&new_conversation.id, mode)?,
+            None => self.pin_permission_mode(&new_conversation.id)?,
+        }
         if let Some(provider_override) = self.conversation_provider_override(conversation_id) {
             let _ = self
                 .set_conversation_provider_override(&new_conversation.id, Some(&provider_override));
@@ -3875,9 +3898,7 @@ impl<'a> LiliaConversationBridge<'a> {
                 self.set_conversation_model_override(&new_conversation.id, Some(&model_override));
         }
         let reasoning_effort = self.conversation_reasoning_effort(conversation_id);
-        if reasoning_effort != ReasoningEffort::Auto {
-            let _ = self.set_conversation_reasoning_effort(&new_conversation.id, reasoning_effort);
-        }
+        let _ = self.set_conversation_reasoning_effort(&new_conversation.id, reasoning_effort);
         if let Some(mode) = self.conversation_mode_override(conversation_id) {
             let _ = self.set_conversation_mode_override(&new_conversation.id, Some(mode));
         }

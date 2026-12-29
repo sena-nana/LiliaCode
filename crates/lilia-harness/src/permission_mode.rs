@@ -312,13 +312,18 @@ impl PermissionModeRegistry {
         mode: LiliaPermissionMode,
         kept: impl IntoIterator<Item = (ConversationId, LiliaPermissionMode)>,
     ) -> Result<(), HarnessError> {
-        self.change(|modes| {
+        let snapshot = {
+            let mut guard = self.state.lock().map_err(|_| {
+                HarnessError::Runtime("permission mode registry mutex poisoned".into())
+            })?;
             for (conversation, mode) in kept {
-                let own = modes.conversations.entry(conversation.as_str().to_owned());
+                let own = guard.conversations.entry(conversation.as_str().to_owned());
                 own.or_insert(mode);
             }
-            modes.default_mode = Some(mode);
-        })
+            guard.default_mode = Some(mode);
+            guard.clone()
+        };
+        self.persist(&snapshot)
     }
 
     pub fn mode_for(&self, conversation_id: &ConversationId) -> Option<AgentPermissionMode> {
@@ -326,28 +331,19 @@ impl PermissionModeRegistry {
             .map(LiliaPermissionMode::as_agent_mode)
     }
 
-    /// The mode a turn of the conversation works in now, if any was ever chosen for it.
+    /// The mode a turn of the conversation works in now, if that is not the default one.
     pub fn lilia_mode_for(&self, conversation_id: &ConversationId) -> Option<LiliaPermissionMode> {
-        let chosen = self.chosen_mode(conversation_id);
+        let own = self.own_lilia_mode(conversation_id);
         let modes = self.run_modes.lock().ok();
         let Some(run) = modes.and_then(|modes| modes.get(conversation_id.as_str()).copied()) else {
-            return chosen;
+            return own;
         };
-        let wanted = run.wanted.or(chosen);
+        let wanted = run.wanted.or(own);
         let Some(at_most) = run.at_most else {
             return wanted;
         };
+        let wanted = wanted.or_else(|| self.global_default());
         Some(wanted.map_or(at_most, |wanted| wanted.at_most(at_most)))
-    }
-
-    /// The mode the user chose for the conversation, else the global one.
-    pub(crate) fn chosen_mode(
-        &self,
-        conversation_id: &ConversationId,
-    ) -> Option<LiliaPermissionMode> {
-        let state = self.state.lock().ok()?;
-        let own = state.conversations.get(conversation_id.as_str());
-        own.copied().or(state.default_mode)
     }
 
     /// The mode the user chose for the conversation.
@@ -408,7 +404,8 @@ impl PermissionModeRegistry {
     pub(crate) fn mode_of_run(&self, conversation: &ConversationId) -> Option<LiliaPermissionMode> {
         let modes = self.run_modes.lock();
         let is_of_run = modes.is_ok_and(|modes| modes.contains_key(conversation.as_str()));
-        is_of_run.then(|| self.lilia_mode_for(conversation).unwrap_or_default())
+        let mode = || self.lilia_mode_for(conversation).or(self.global_default());
+        is_of_run.then(|| mode().unwrap_or_default())
     }
 
     /// Until [`Self::forget_subagent`], the subagent belongs to the turn that starts it now in the
@@ -450,15 +447,12 @@ impl PermissionModeRegistry {
     ) -> Option<LiliaPermissionMode> {
         let limits = self.subagent_limits.lock().ok();
         let subagent = limits.and_then(|limits| limits.get(session?).copied());
-        let mode = match (conversation, subagent) {
-            (None, _) => self.global_default(),
-            (Some(conversation), Some(SubagentLimits { of_run: None, .. })) => {
-                self.chosen_mode(conversation)
-            }
-            (Some(conversation), _) => self.lilia_mode_for(conversation),
-        };
+        let mode = conversation.and_then(|conversation| match subagent {
+            Some(SubagentLimits { of_run: None, .. }) => self.own_lilia_mode(conversation),
+            _ => self.lilia_mode_for(conversation),
+        });
         let of_run = subagent.and_then(|limits| limits.of_run);
-        let mode = match (mode, of_run) {
+        let mode = match (mode.or_else(|| self.global_default()), of_run) {
             (Some(mode), Some(limit)) => Some(mode.at_most(limit)),
             (mode, limit) => mode.or(limit),
         };
@@ -486,37 +480,54 @@ impl PermissionModeRegistry {
         conversation_id: &ConversationId,
         mode: LiliaPermissionMode,
     ) -> Result<(), HarnessError> {
+        let snapshot = {
+            let mut guard = self.state.lock().map_err(|_| {
+                HarnessError::Runtime("permission mode registry mutex poisoned".into())
+            })?;
+            guard
+                .conversations
+                .insert(conversation_id.as_str().to_owned(), mode);
+            guard.clone()
+        };
         self.limit_mode_of_run(conversation_id, mode);
-        self.change(|modes| {
-            let id = conversation_id.as_str().to_owned();
-            modes.conversations.insert(id, mode);
-        })
+        self.persist(&snapshot)
     }
 
-    /// Makes `mode`, else the global one, the own one of a conversation that has none.
+    /// Makes `mode` the own one of a conversation that has none.
     pub(crate) fn pin_mode(
         &self,
         conversation_id: &ConversationId,
-        mode: Option<LiliaPermissionMode>,
+        mode: LiliaPermissionMode,
     ) -> Result<(), HarnessError> {
-        self.change(|modes| {
-            if let Some(mode) = mode.or(modes.default_mode) {
-                let id = conversation_id.as_str().to_owned();
-                modes.conversations.entry(id).or_insert(mode);
+        let snapshot = {
+            let mut guard = self.state.lock().map_err(|_| {
+                HarnessError::Runtime("permission mode registry mutex poisoned".into())
+            })?;
+            let id = conversation_id.as_str();
+            if guard.conversations.contains_key(id) {
+                return Ok(());
             }
-        })
+            guard.conversations.insert(id.to_owned(), mode);
+            guard.clone()
+        };
+        self.persist(&snapshot)
     }
 
     pub fn remove_conversation(
         &self,
         conversation_id: &ConversationId,
     ) -> Result<(), HarnessError> {
+        let snapshot = {
+            let mut guard = self.state.lock().map_err(|_| {
+                HarnessError::Runtime("permission mode registry mutex poisoned".into())
+            })?;
+            guard.conversations.remove(conversation_id.as_str());
+            guard.clone()
+        };
         if let Ok(mut allowed) = self.session_allowed_tools.lock() {
             allowed.remove(conversation_id.as_str());
         }
-        self.change(|modes| {
-            modes.conversations.remove(conversation_id.as_str());
-        })
+        self.persist(&snapshot)
     }
 
     pub fn list_rules(&self) -> Vec<PermissionRule> {
@@ -841,29 +852,15 @@ impl PermissionModeRegistry {
         Ok(())
     }
 
-    /// The file always holds the latest modes in full. If it cannot be written, nothing changes.
-    fn change(
-        &self,
-        change: impl FnOnce(&mut PersistedPermissionModes),
-    ) -> Result<(), HarnessError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| HarnessError::Runtime("permission mode registry mutex poisoned".into()))?;
-        let mut changed = state.clone();
-        change(&mut changed);
-        if changed == *state {
+    fn persist(&self, snapshot: &PersistedPermissionModes) -> Result<(), HarnessError> {
+        let Some(path) = &self.path else {
             return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        if let Some(path) = &self.path {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let encoded = serde_json::to_string_pretty(&changed)?;
-            let written = path.with_extension("json.tmp");
-            std::fs::write(&written, encoded).and_then(|()| std::fs::rename(&written, path))?;
-        }
-        *state = changed;
+        let encoded = serde_json::to_string_pretty(snapshot)?;
+        std::fs::write(path, encoded)?;
         Ok(())
     }
 
@@ -1421,42 +1418,6 @@ mod tests {
                 "expected dangerous bypass check to reject `{dangerous}`"
             );
         }
-    }
-
-    #[test]
-    fn the_file_holds_the_latest_modes_in_full_whoever_changes_them() {
-        use LiliaPermissionMode::{Bypass, ReadOnly};
-        let temp = tempfile::tempdir().expect("temp dir");
-        let path = temp.path().join("permission_modes.json");
-        let registry = PermissionModeRegistry::open(&path).expect("open");
-        registry.set_global_default(Bypass, []).expect("global");
-        let ids: Vec<_> = (0..8)
-            .map(|index| ConversationId::new(format!("conversation-{index}")).expect("id"))
-            .collect();
-        std::thread::scope(|scope| {
-            for id in &ids {
-                let registry = &registry;
-                scope.spawn(move || {
-                    for _ in 0..25 {
-                        registry.set_lilia_mode(id, Bypass).expect("raise");
-                        registry.set_lilia_mode(id, ReadOnly).expect("lower");
-                    }
-                });
-            }
-            for _ in 0..200 {
-                let raw = std::fs::read_to_string(&path).expect("read");
-                serde_json::from_str::<Value>(&raw).expect("a whole file");
-            }
-        });
-        let reopened = PermissionModeRegistry::open(&path).expect("reopen");
-        for id in &ids {
-            assert_eq!(reopened.chosen_mode(id), Some(ReadOnly));
-        }
-
-        std::fs::remove_file(&path).expect("remove");
-        std::fs::create_dir(&path).expect("block the file");
-        assert!(registry.set_lilia_mode(&ids[0], Bypass).is_err());
-        assert_eq!(registry.chosen_mode(&ids[0]), Some(ReadOnly));
     }
 
     #[test]

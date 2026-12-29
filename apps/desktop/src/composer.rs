@@ -132,9 +132,8 @@ pub fn sort_dropped(paths: Vec<PathBuf>, limit: Duration, is_dir: fn(&Path) -> b
         .count();
     if started == 0 {
         look();
-    } else {
-        drop(look);
     }
+    drop(look);
     let end = Instant::now() + limit;
     let mut folders = vec![None; paths.len()];
     while let Ok((index, is_dir)) = told.recv_timeout(end.saturating_duration_since(Instant::now()))

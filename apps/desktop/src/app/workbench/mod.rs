@@ -1005,10 +1005,15 @@ impl LiliaDesktopApp {
             Some(project) if project.archive == ProjectArchiveState::Active => project,
             _ => self.harness_read().ensure_default_workspace_project()?,
         };
-        let blank = self.reusable_blank_conversation(&project.id);
-        let is_reused = blank.is_some();
-        let conversation_id = match blank {
-            Some(conversation_id) => conversation_id,
+        let conversation_id = match self.reusable_blank_conversation(&project.id) {
+            Some(conversation_id) => {
+                let guard = self.harness_read();
+                let modes = new_conversation_modes(&guard, Some(&project), Default::default());
+                guard.set_conversation_lilia_permission_mode(&conversation_id, modes.permission)?;
+                guard
+                    .set_conversation_reasoning_effort(&conversation_id, modes.reasoning_effort)?;
+                conversation_id
+            }
             None => {
                 self.harness_read()
                     .create_conversation(
@@ -1021,11 +1026,6 @@ impl LiliaDesktopApp {
         let _ = self
             .harness_read()
             .ensure_conversation_session(&conversation_id)?;
-        if is_reused {
-            let guard = self.harness_read();
-            let mode = guard.global_lilia_permission_mode();
-            guard.set_conversation_lilia_permission_mode(&conversation_id, mode)?;
-        }
         self.apply_project_defaults_to_conversation(&project, &conversation_id);
         self.show_modes_of(conversation_id.as_str());
         Ok((
@@ -1064,6 +1064,25 @@ impl LiliaDesktopApp {
         }
         self.show_modes_of(&conversation);
         Ok((project, conversation))
+    }
+
+    /// Before a turn starts: the conversation shown in `store` may do no more than is shown.
+    pub(in crate::app) fn hold_to_shown_permission(
+        &self,
+        store: Store<WorkbenchStore>,
+    ) -> Result<(), DesktopError> {
+        let conversation = store.shell().active_conversation_id().get_untracked();
+        let Ok(id) = ConversationId::new(conversation) else {
+            return Ok(());
+        };
+        let shown = store.conversation().composer().permission_mode();
+        let shown = parse_lilia_permission_mode(&shown.get_untracked());
+        let harness = self.harness_read();
+        let mode = harness.conversation_lilia_permission_mode(&id);
+        if shown.at_most(mode) != mode {
+            harness.set_conversation_lilia_permission_mode(&id, shown)?;
+        }
+        Ok(())
     }
 
     /// In every window that has the conversation open.
@@ -1585,7 +1604,6 @@ impl LiliaDesktopApp {
                 .set(mode_str.clone());
         }
         let (
-            modes,
             conversation_provider_override,
             conversation_model_override,
             interactions,
@@ -1594,7 +1612,6 @@ impl LiliaDesktopApp {
             && let Ok(parsed_conversation) = ConversationId::new(&active_conversation_id)
         {
             (
-                Some(conversation_modes(&guard, &parsed_conversation)),
                 guard.conversation_provider_override(&parsed_conversation),
                 guard.conversation_model_override(&parsed_conversation),
                 guard
@@ -1603,7 +1620,7 @@ impl LiliaDesktopApp {
                 load_conversation_checkpoints(&guard, &parsed_conversation),
             )
         } else {
-            (None, None, None, Vec::new(), Vec::new())
+            (None, None, Vec::new(), Vec::new())
         };
         let provider_models = guard
             .list_provider_profiles()
@@ -1666,7 +1683,6 @@ impl LiliaDesktopApp {
             &conversations,
             &active_project_id,
             &active_conversation_id,
-            modes,
             conversation_provider_override.as_deref(),
             conversation_model_override.as_deref(),
             &interactions,
@@ -1721,7 +1737,6 @@ impl LiliaDesktopApp {
         conversations: &[ProductConversation],
         active_project_id: &str,
         active_conversation_id: &str,
-        modes: Option<ConversationModes>,
         conversation_provider_override: Option<&str>,
         conversation_model_override: Option<&str>,
         interactions: &[InteractionRequest],
@@ -2009,13 +2024,18 @@ impl LiliaDesktopApp {
             }
         }
         let (ask_rows, plan_rows) = interaction_rows_from_requests(interactions);
-        let modes = modes.unwrap_or_else(|| {
-            let choice = store.conversation().composer().new_conversation_choice();
-            let project = projects
-                .iter()
-                .find(|project| project.id.as_str() == active_project_id);
-            new_conversation_modes(&self.harness_read(), project, choice.get_untracked())
-        });
+        // A load may have begun before they changed.
+        let modes = {
+            let guard = self.harness_read();
+            if let Ok(conversation) = ConversationId::new(active_conversation_id) {
+                conversation_modes(&guard, &conversation)
+            } else {
+                let project = ProjectId::new(active_project_id).ok();
+                let project = project.and_then(|id| guard.product_store().get_project(&id).ok());
+                let choice = store.conversation().composer().new_conversation_choice();
+                new_conversation_modes(&guard, project.as_ref(), choice.get_untracked())
+            }
+        };
         show_modes(store, modes);
         self.sync_session_state(store, active_conversation_id);
         let next_provider_override = conversation_provider_override
@@ -2324,7 +2344,6 @@ impl LiliaDesktopApp {
             preferred_conversation_id,
         )?;
         let (
-            modes,
             conversation_provider_override,
             conversation_model_override,
             interactions,
@@ -2333,7 +2352,6 @@ impl LiliaDesktopApp {
             && let Ok(parsed_conversation) = ConversationId::new(&active_conversation_id)
         {
             (
-                Some(conversation_modes(&guard, &parsed_conversation)),
                 guard.conversation_provider_override(&parsed_conversation),
                 guard.conversation_model_override(&parsed_conversation),
                 guard
@@ -2342,7 +2360,7 @@ impl LiliaDesktopApp {
                 load_conversation_checkpoints(&guard, &parsed_conversation),
             )
         } else {
-            (None, None, None, Vec::new(), Vec::new())
+            (None, None, Vec::new(), Vec::new())
         };
         let active_workspace = projects
             .iter()
@@ -2366,7 +2384,6 @@ impl LiliaDesktopApp {
             &conversations,
             &active_project_id,
             &active_conversation_id,
-            modes,
             conversation_provider_override.as_deref(),
             conversation_model_override.as_deref(),
             &interactions,
@@ -2518,7 +2535,6 @@ impl LiliaDesktopApp {
                 resolved_conversation.as_deref(),
             )?;
             let (
-                modes,
                 conversation_provider_override,
                 conversation_model_override,
                 interactions,
@@ -2527,7 +2543,6 @@ impl LiliaDesktopApp {
                 && let Ok(parsed_conversation) = ConversationId::new(&conversation_id)
             {
                 (
-                    Some(conversation_modes(&guard, &parsed_conversation)),
                     guard.conversation_provider_override(&parsed_conversation),
                     guard.conversation_model_override(&parsed_conversation),
                     guard
@@ -2536,7 +2551,7 @@ impl LiliaDesktopApp {
                     load_conversation_checkpoints(&guard, &parsed_conversation),
                 )
             } else {
-                (None, None, None, Vec::new(), Vec::new())
+                (None, None, Vec::new(), Vec::new())
             };
             drop(guard);
             Ok(ConversationSelectionPayload {
@@ -2545,7 +2560,6 @@ impl LiliaDesktopApp {
                 conversations,
                 project_id,
                 conversation_id,
-                modes,
                 conversation_provider_override,
                 conversation_model_override,
                 messages,
@@ -2615,7 +2629,6 @@ impl LiliaDesktopApp {
             &payload.conversations,
             &payload.project_id,
             &payload.conversation_id,
-            payload.modes,
             payload.conversation_provider_override.as_deref(),
             payload.conversation_model_override.as_deref(),
             &payload.interactions,

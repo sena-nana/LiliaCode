@@ -671,19 +671,8 @@ fn a_message_that_the_provider_refuses_comes_back() {
 #[test]
 fn a_message_refused_after_a_step_stays_where_the_next_answer_knows_it() {
     let mut conversation = Conversation::open(vec![vec![]]);
-    let id = ConversationId::new(&conversation.id).unwrap();
-    let harness = conversation
-        .running
-        .host
-        .program()
-        .state
-        .inner
-        .harness_arc();
-    let mode = LiliaPermissionMode::Bypass;
-    let set = harness.read().unwrap();
-    set.set_conversation_lilia_permission_mode(&id, mode)
-        .unwrap();
-    drop(set);
+    let bypass = String::from("bypass");
+    conversation.dispatch(ConversationMsg::SetConversationPermissionMode(bypass));
     let input = serde_json::json!({ "program": "touch", "args": ["made"] });
     let mut step = Some(tool_call("call", "terminal.exec", input));
     let script = move |_: &_| step.take().unwrap_or_else(refusal);

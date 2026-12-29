@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lilia_contracts::ConversationWorkspace;
-use lilia_harness::{ConversationId, LiliaPermissionMode, ProjectId, WorktreeRemoval};
+use lilia_harness::{ConversationId, ProjectId, WorktreeRemoval};
 use nana_ui::runtime::DocumentId;
 use nana_ui::runtime::host::RuntimeDocument;
 use nana_ui::runtime::view::StorePath;
@@ -82,16 +82,9 @@ impl Desk {
         assert_eq!(answer["ok"], true, "{target}: {answer}");
     }
 
-    fn allow_edits(&self, conversation: &str) {
-        self.app
-            .harness_arc()
-            .read()
-            .unwrap()
-            .set_conversation_lilia_permission_mode(
-                &ConversationId::new(conversation).unwrap(),
-                LiliaPermissionMode::Bypass,
-            )
-            .unwrap();
+    fn allow_edits(&mut self) {
+        let mode = String::from("bypass");
+        self.send(ConversationMsg::SetConversationPermissionMode(mode));
     }
 
     /// Sends the first message of a new conversation in its own worktree, which writes `path`.
@@ -106,7 +99,7 @@ impl Desk {
         self.send(WorkplaceMsg::Choose { worktree: true });
         self.send(WorkplaceMsg::SetBranch(branch.to_owned()));
         let conversation = self.active();
-        self.allow_edits(&conversation);
+        self.allow_edits();
         write_next(adapter, path, content);
         self.submit("改一个文件");
         assert_eq!(self.kind(), Workplace::Worktree);

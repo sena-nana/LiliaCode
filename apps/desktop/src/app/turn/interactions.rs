@@ -95,7 +95,6 @@ impl LiliaDesktopApp {
             let shown = session.store.shell().active_conversation_id();
             self.show_modes_of(&shown.get_untracked());
         }
-        self.show_modes_of(&current_conversation);
         if was_plan {
             store
                 .conversation()
