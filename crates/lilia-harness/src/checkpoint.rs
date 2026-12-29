@@ -1216,7 +1216,7 @@ impl WorkspaceCheckpointStore {
         let held = self.running_calls.hold(root);
         let dir = self.undo_dir(conversation_id)?;
         let taken = take_last_back(&dir, root, undo_id, |undo| {
-            let began = undo.header().at_unix_ms * 1_000_000;
+            let began = (undo.header().at_unix_ms + 1) * 1_000_000;
             let (_, others) = self.other_turns(root, conversation_id, began, &BTreeSet::new())?;
             let (_, _, taken) = held.change("", undo.paths(), || undo.take_back(root, &others));
             taken

@@ -1080,3 +1080,29 @@ fn what_the_turn_wrote_is_undone_wherever_its_commands_moved_it() {
     assert_eq!(shared.undo(A), []);
     shared.assert_files(&[("x", "same")]);
 }
+
+#[test]
+fn an_undo_right_after_the_work_of_another_can_be_taken_back() {
+    let shared = Shared::new(&[]);
+    shared.write(B, "f", "by B");
+    shared.rename(A, "f", "g");
+    let before = shared.files();
+    assert_eq!(shared.undo(A), []);
+
+    let turn_dir = shared.store.turn_dir("b", &turn_id("b", "1")).expect("dir");
+    let turn = read_manifest_if_exists(&turn_dir).expect("read");
+    let at = turn.expect("manifest").touches["f"][0].found_at / 1_000_000;
+    let log = shared
+        .store
+        .undo_dir("a")
+        .expect("dir")
+        .join("1/steps.jsonl");
+    let text = fs::read_to_string(&log).expect("log");
+    let (header, steps) = text.split_once('\n').expect("a header");
+    let mut header: serde_json::Value = serde_json::from_str(header).expect("json");
+    header["Undo"]["at_unix_ms"] = json!(at);
+    fs::write(&log, format!("{header}\n{steps}")).expect("write");
+
+    assert_eq!(shared.take_back("a"), Vec::<String>::new());
+    assert_eq!(shared.files(), before);
+}
