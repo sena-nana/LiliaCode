@@ -583,8 +583,9 @@ fn extract_office_document_text(
     })?;
     let mut target_entries: Vec<String> = Vec::new();
     for idx in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(idx) {
-            let name = entry.name().to_owned();
+        if let Ok(entry) = archive.by_index(idx)
+            && let Ok(name) = entry.name()
+        {
             let wanted = match format {
                 OfficeFormat::Docx => name == "word/document.xml",
                 OfficeFormat::Xlsx => {
@@ -596,7 +597,7 @@ fn extract_office_document_text(
                 }
             };
             if wanted {
-                target_entries.push(name);
+                target_entries.push(name.into_owned());
             }
         }
     }
@@ -816,7 +817,7 @@ fn next_attachment_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Seek;
+    use std::io::{Seek, Write};
 
     use super::*;
 
@@ -913,5 +914,53 @@ mod tests {
         let bin_prep = prepare_file_attachment(temp.path(), &bin).expect("prep bin");
         let bin_parts = attachments_to_content_parts(&[bin_prep]);
         assert!(matches!(bin_parts[0], AgentContentPart::Text { .. }));
+    }
+
+    #[test]
+    fn office_documents_are_stored_as_their_text() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let text_of = |name: &str, parts: &[(&str, &str)]| {
+            let source = temp.path().join(name);
+            let mut archive = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+            for (part, xml) in parts {
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                archive.start_file(*part, options).unwrap();
+                archive.write_all(xml.as_bytes()).unwrap();
+            }
+            archive.finish().unwrap();
+            let prepared = prepare_file_attachment(temp.path(), &source).unwrap();
+            assert_eq!(prepared.mime_type(), "text/plain");
+            fs::read_to_string(&prepared.attachment.path).unwrap()
+        };
+
+        let docx = text_of(
+            "a.docx",
+            &[
+                ("[Content_Types].xml", "<Types>not text</Types>"),
+                (
+                    "word/document.xml",
+                    "<w:p><w:t>第一段</w:t></w:p><w:p><w:t>A &amp; B</w:t></w:p>",
+                ),
+            ],
+        );
+        assert!(docx.contains("第一段\nA & B") && !docx.contains("not text"));
+        let xlsx = text_of(
+            "a.xlsx",
+            &[
+                ("xl/worksheets/sheet1.xml", "<row><c><v>42</v></c></row>"),
+                ("xl/sharedStrings.xml", "<si><t>名称</t></si>"),
+            ],
+        );
+        assert!(xlsx.contains("42") && xlsx.contains("名称"));
+        let pptx = text_of(
+            "a.pptx",
+            &[
+                ("ppt/slides/slide2.xml", "<a:p><a:t>第二页</a:t></a:p>"),
+                ("ppt/slides/slide1.xml", "<a:p><a:t>第一页</a:t></a:p>"),
+            ],
+        );
+        assert!(pptx.find("第一页") < pptx.find("第二页"));
+        assert!(pptx.contains("第一页"));
     }
 }

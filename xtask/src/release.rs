@@ -278,4 +278,24 @@ mod tests {
         assert_eq!(parse_tag("v1.2.3").unwrap(), Version::new(1, 2, 3));
         assert_eq!(parse_tag("1.2.3").unwrap_err().code, "release_tag_invalid");
     }
+
+    #[test]
+    fn the_update_archive_holds_the_installer_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = dir.path().join("LiliaCode-setup.exe");
+        let contents: Vec<u8> = (0..200_000_u32).flat_map(u32::to_le_bytes).collect();
+        std::fs::write(&installer, &contents).unwrap();
+        let output = dir.path().join("update.zip");
+        create_update_archive(&installer, &output).unwrap();
+
+        let mut archive = zip::ZipArchive::new(File::open(&output).unwrap()).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut stored = Vec::new();
+        archive
+            .by_name("LiliaCode-setup.exe")
+            .unwrap()
+            .read_to_end(&mut stored)
+            .unwrap();
+        assert!(stored == contents);
+    }
 }
