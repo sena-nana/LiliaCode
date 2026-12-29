@@ -12,8 +12,10 @@ const GROUP_WRITES: u32 = 0o020;
 const SET_GROUP: u32 = 0o2000;
 const STICKY: u32 = 0o1000;
 
-/// Everything LiliaCode keeps directly in its home. Files being replaced are named `.<name>.tmp`.
+/// Everything LiliaCode keeps directly in its home. Files being replaced are named `.<name>.tmp` or
+/// `<name>.tmp`.
 const OWN_ENTRIES: &[&str] = &[
+    ".claude",
     "agent",
     "agents",
     "appearance-settings.json",
@@ -33,7 +35,6 @@ const OWN_ENTRIES: &[&str] = &[
     "profiles",
     "providers.json",
     "remote",
-    "requests",
     "rules.md",
     "run",
     "skills",
@@ -93,13 +94,21 @@ fn holds_nothing_else(home: &Path) -> bool {
             let Some(name) = name.to_str() else {
                 return false;
             };
-            let replaced = name
-                .strip_prefix('.')
-                .and_then(|name| name.strip_suffix(".tmp"));
-            // Finder leaves this in every folder it shows.
-            name == ".DS_Store" || OWN_ENTRIES.contains(&replaced.unwrap_or(name))
+            let own = |name: &str| OWN_ENTRIES.contains(&name);
+            own(name)
+                || name
+                    .strip_suffix(".tmp")
+                    .is_some_and(|name| own(name.strip_prefix('.').unwrap_or(name)))
+                || is_left_by_system(name)
         })
     })
+}
+
+/// File systems and file managers put these into any folder.
+fn is_left_by_system(name: &str) -> bool {
+    [".DS_Store", ".directory", "lost+found"].contains(&name)
+        || name.starts_with(".Trash-")
+        || name.starts_with("._")
 }
 
 fn mode_of(path: &Path) -> Option<u32> {
@@ -159,7 +168,15 @@ mod tests {
         assert_eq!(start_in(&paths), (0o755, 0));
 
         fs::remove_file(home.join("holiday.jpg")).unwrap();
-        fs::write(home.join(".workspace-layout.json.tmp"), "").unwrap();
+        for name in [
+            ".workspace-layout.json.tmp",
+            "flow_settings.json.tmp",
+            ".directory",
+            ".Trash-1000",
+            "._config",
+        ] {
+            fs::write(home.join(name), "").unwrap();
+        }
         assert_eq!(start_in(&paths), (0o700, 0));
     }
 

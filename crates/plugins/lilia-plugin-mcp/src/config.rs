@@ -2334,7 +2334,6 @@ fn names_a_sign_in(name: &str) -> bool {
         "apikey",
         "accesskey",
         "secret",
-        "token",
         "password",
         "passwd",
         "cookie",
@@ -2344,12 +2343,14 @@ fn names_a_sign_in(name: &str) -> bool {
     .iter()
     .any(|part| name.contains(part))
         || name.contains("auth") && !name.contains("author")
+        // Unlike `max_tokens` or `token_limit`.
+        || name.ends_with("token") && !name.starts_with("max") && !name.starts_with("min")
         || ["key", "xkey", "pass", "pwd", "sig"].contains(&name.as_str())
 }
 
 /// Whether the address itself contains what signs in.
 fn signs_in_by_address(url: &str) -> bool {
-    url.contains("${keyring:")
+    contains_env_placeholder(url)
         || Url::parse(&sanitize_url_for_validation(url)).is_ok_and(|url| {
             !url.username().is_empty()
                 || url.password().is_some()
@@ -2707,7 +2708,8 @@ mod tests {
             "http://me@nas.local/mcp",
             "http://nas.local/mcp?api_key=1",
             "http://nas.local/mcp?key=1",
-            "http://nas.local/mcp?view=a&access_token=${LILIA_TEST_UNSET:-1}",
+            "http://nas.local/mcp?view=a&access_token=1",
+            "http://nas.local/${LILIA_TEST_UNSET}/mcp",
         ] {
             assert!(sends_sign_in_unencrypted(&server(url)), "{url}");
             let encrypted = url.replace("http:", "https:");
@@ -2716,6 +2718,7 @@ mod tests {
         for url in [
             "http://nas.local/mcp",
             "http://nas.local/mcp?view=all&keyword=a",
+            "http://nas.local/mcp?max_tokens=100&token_limit=5",
         ] {
             assert!(!sends_sign_in_unencrypted(&server(url)), "{url}");
         }
