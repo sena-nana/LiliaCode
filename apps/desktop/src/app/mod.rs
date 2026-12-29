@@ -908,22 +908,15 @@ impl LiliaDesktopApp {
             .map(|session| session.store)
     }
 
-    pub(super) fn active_draft_key(&self) -> &str {
-        let active_conversation = &self.persistence.layout_prefs().active_conversation_id;
-        if active_conversation.is_empty() {
-            NEW_CONVERSATION_DRAFT_KEY
-        } else {
-            active_conversation.as_str()
+    /// Where the draft that `window_id` shows is kept. An edit of a sent message is not kept.
+    fn shown_draft_key(&self, window_id: WindowId) -> Option<String> {
+        let shell = self.windows.get(&window_id)?.store.shell();
+        let conversation = shell.active_conversation_id().get_untracked();
+        if conversation.is_empty() {
+            return Some(NEW_CONVERSATION_DRAFT_KEY.to_owned());
         }
-    }
-
-    pub(super) fn is_editing_active_user_turn(&self) -> bool {
-        let active_conversation = &self.persistence.layout_prefs().active_conversation_id;
-        !active_conversation.is_empty()
-            && self
-                .composer
-                .pre_edit_drafts
-                .contains_key(active_conversation)
+        let is_edit = self.composer.pre_edit_drafts.contains_key(&conversation);
+        (!is_edit).then_some(conversation)
     }
 
     /// Forgets the draft of the page of a new conversation, except what another window shows there.
@@ -970,8 +963,7 @@ impl LiliaDesktopApp {
                 .draft_prompt()
                 .set(prompt.clone());
         }
-        if !self.is_editing_active_user_turn() {
-            let key = self.active_draft_key().to_owned();
+        if let Some(key) = self.shown_draft_key(window_id) {
             self.persistence.set_conversation_draft_prompt(&key, prompt);
         }
     }
@@ -996,8 +988,7 @@ impl LiliaDesktopApp {
                 .composer_attachments()
                 .set(attachments.clone());
         }
-        if !self.is_editing_active_user_turn() {
-            let key = self.active_draft_key().to_owned();
+        if let Some(key) = self.shown_draft_key(window_id) {
             self.persistence
                 .set_conversation_draft_attachments(&key, attachments);
         }
@@ -1045,13 +1036,14 @@ impl LiliaDesktopApp {
                     .set(std::collections::BTreeMap::new());
             }
         }
-        if !self.is_editing_active_user_turn() {
-            let key = self.active_draft_key().to_owned();
-            if key == NEW_CONVERSATION_DRAFT_KEY {
+        match self.shown_draft_key(window_id) {
+            Some(key) if key == NEW_CONVERSATION_DRAFT_KEY => {
                 self.remove_new_conversation_draft(window_id);
-            } else {
+            }
+            Some(key) => {
                 self.persistence.remove_conversation_draft(&key);
             }
+            None => {}
         }
     }
 

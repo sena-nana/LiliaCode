@@ -247,3 +247,25 @@ fn two_windows_with_the_page_of_a_new_conversation() {
     windows.select_project(MAIN, &fourth);
     assert_eq!(windows.draft(MAIN), "另一个窗口的草稿");
 }
+
+#[test]
+fn a_draft_is_saved_for_the_conversation_of_its_window() {
+    let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut windows = Windows::open(home.path(), root.path());
+    let [first, second] = ["first", "second"].map(|title| {
+        let harness = windows.desk.app.harness_arc();
+        let made = harness.read().unwrap().create_conversation(None, title);
+        made.unwrap().id.as_str().to_owned()
+    });
+    let select = |windows: &mut Windows, window, id: &str| {
+        windows.send(window, ShellMsg::SelectConversation(id.to_owned()));
+    };
+    select(&mut windows, MAIN, &first);
+    select(&mut windows, OTHER, &second);
+    windows.write(OTHER, "二");
+    windows.write(MAIN, "一");
+    select(&mut windows, MAIN, &second);
+    assert_eq!(windows.draft(MAIN), "二");
+    select(&mut windows, OTHER, &first);
+    assert_eq!(windows.draft(OTHER), "一");
+}
