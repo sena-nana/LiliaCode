@@ -6952,6 +6952,7 @@ fn markdown_link_lightbox_and_stale_conversation_selection_guard() {
                 conversations: Vec::new(),
                 project_id: project.id.as_str().to_owned(),
                 conversation_id: conversation_a.id.as_str().to_owned(),
+                modes: None,
                 conversation_provider_override: None,
                 conversation_model_override: None,
                 messages: Vec::new(),
@@ -7011,6 +7012,7 @@ fn a_selection_that_loads_is_only_replaced_by_a_later_one_of_its_own_window() {
             conversations: conversations.clone(),
             project_id: row.expect("row").project_id.as_str().to_owned(),
             conversation_id: conversation.to_owned(),
+            modes: None,
             conversation_provider_override: None,
             conversation_model_override: None,
             messages: Vec::new(),
@@ -7108,6 +7110,7 @@ fn a_conversation_may_do_no_more_than_its_window_shows() {
         conversations: harness.read().unwrap().list_conversations().expect("rows"),
         project_id: open.as_str().to_owned(),
         conversation_id: first.as_str().to_owned(),
+        modes: None,
         conversation_provider_override: None,
         conversation_model_override: None,
         messages: Vec::new(),
@@ -7123,10 +7126,10 @@ fn a_conversation_may_do_no_more_than_its_window_shows() {
         .expect("loaded");
     assert_eq!(shown(), "bypass");
 
-    // Its project lets a conversation do less than the page shows.
+    // The page shows what its project lets a conversation do.
     app.select_project(windows[0], one, read_only.as_str())
         .expect("select the project");
-    assert_eq!((active().as_str(), shown().as_str()), ("", "bypass"));
+    assert_eq!((active().as_str(), shown().as_str()), ("", "read_only"));
     app.toggle_plan_mode(windows[0], one).expect("begin");
     assert_eq!(mode_of(&active()), ReadOnly);
     assert_eq!(shown(), "read_only");

@@ -459,7 +459,7 @@ impl LiliaDesktopApp {
         context: Option<&RuntimeProgramContext<DesktopMessage>>,
         worktree: bool,
     ) -> Result<(), DesktopError> {
-        let Some(conversation_id) = self.ensure_active_conversation(window_id)? else {
+        let Some(conversation_id) = self.ensure_active_conversation(window_id, cx)? else {
             return Ok(());
         };
         // Recorded right away: the next message may follow at once.
@@ -512,9 +512,10 @@ impl LiliaDesktopApp {
     }
 
     /// The shown conversation, created first when the window shows none yet.
-    fn ensure_active_conversation(
+    pub(super) fn ensure_active_conversation(
         &mut self,
         window_id: WindowId,
+        cx: &mut AppContext,
     ) -> Result<Option<String>, DesktopError> {
         let Some(session) = self.windows.get(&window_id) else {
             return Ok(None);
@@ -526,19 +527,16 @@ impl LiliaDesktopApp {
         }
         let project = store.shell().active_project_id().get_untracked();
         let (project, conversation) = self.begin_conversation(window_id, &project)?;
-        // Selecting another conversation replaces the draft with that conversation's own.
         let composer = store.conversation().composer();
         let prompt = composer.draft_prompt().get_untracked();
         let attachments = composer.composer_attachments().get_untracked();
         let parallel = store.conversation().workplace().parallel().get_untracked();
-        self.sync_active_conversation_projection(
-            window_id,
-            store,
-            Some(&project),
-            Some(&conversation),
-        )?;
-        composer.draft_prompt().set(prompt);
-        composer.composer_attachments().set(attachments);
+        // Shows the draft of the conversation that is selected.
+        self.persistence
+            .set_conversation_draft(&conversation, prompt, attachments);
+        self.activate_created_conversation(window_id, cx, &project, &conversation)?;
+        self.remove_new_conversation_draft(window_id);
+        self.persist_drafts_sync();
         store.conversation().workplace().parallel().set(parallel);
         let skipped = forget_skipped_editor_files(store, &active);
         skip_editor_files(store, &conversation, skipped);
@@ -641,7 +639,7 @@ impl LiliaDesktopApp {
         match choice {
             ParallelChoice::ProjectDirectory => self.send_held_prompt(window_id, cx, context),
             ParallelChoice::Worktree => {
-                let Some(conversation_id) = self.ensure_active_conversation(window_id)? else {
+                let Some(conversation_id) = self.ensure_active_conversation(window_id, cx)? else {
                     return Ok(());
                 };
                 let ready = WorkplaceMsg::ParallelReady(conversation_id.clone());
@@ -678,7 +676,7 @@ impl LiliaDesktopApp {
         window_id: WindowId,
         cx: &mut AppContext,
     ) -> Result<(), DesktopError> {
-        let Some(conversation_id) = self.ensure_active_conversation(window_id)? else {
+        let Some(conversation_id) = self.ensure_active_conversation(window_id, cx)? else {
             return Ok(());
         };
         let Some(session) = self.windows.get(&window_id) else {

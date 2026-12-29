@@ -901,6 +901,30 @@ impl LiliaDesktopApp {
                 .contains_key(active_conversation)
     }
 
+    /// Forgets the draft of the page of a new conversation, except what another window shows there.
+    pub(super) fn remove_new_conversation_draft(&mut self, window_id: WindowId) {
+        let left = self.windows.iter().find_map(|(id, session)| {
+            let active = session.store.shell().active_conversation_id();
+            if *id == window_id || !active.get_untracked().is_empty() {
+                return None;
+            }
+            let composer = session.store.conversation().composer();
+            let prompt = composer.draft_prompt().get_untracked();
+            let attachments = composer.composer_attachments().get_untracked();
+            (!prompt.is_empty() || !attachments.is_empty()).then_some((prompt, attachments))
+        });
+        if let Some((prompt, attachments)) = left {
+            self.persistence.set_conversation_draft(
+                NEW_CONVERSATION_DRAFT_KEY,
+                prompt,
+                attachments,
+            );
+        } else {
+            self.persistence
+                .remove_conversation_draft(NEW_CONVERSATION_DRAFT_KEY);
+        }
+    }
+
     pub(super) fn set_active_draft_prompt(
         &mut self,
         window_id: WindowId,
@@ -998,7 +1022,11 @@ impl LiliaDesktopApp {
         }
         if !self.is_editing_active_user_turn() {
             let key = self.active_draft_key().to_owned();
-            self.persistence.remove_conversation_draft(&key);
+            if key == NEW_CONVERSATION_DRAFT_KEY {
+                self.remove_new_conversation_draft(window_id);
+            } else {
+                self.persistence.remove_conversation_draft(&key);
+            }
         }
     }
 

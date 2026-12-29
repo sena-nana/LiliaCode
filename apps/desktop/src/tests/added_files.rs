@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use lilia_harness::{LiliaPermissionMode, ReasoningEffort};
 use nana_ui::runtime::view::StorePath;
 use nana_ui_platform::{FileDragInput, FileDragKind, InputModifiers, InputPayload, WindowId};
 
@@ -7,7 +8,7 @@ use super::desk::{Desk, open_app, repository};
 use super::found_messages::Running;
 use super::support::{ScriptedAdapter, text};
 use crate::composer::{add_files, file_mentions};
-use crate::messages::{ConversationMsg, ShellMsg};
+use crate::messages::{ConversationMsg, DesktopMessage, ShellMsg, WorkplaceMsg};
 use crate::store::{
     ComposerStore, ConversationStoreStoreFields, FileDrag, ShellStoreStoreFields,
     WorkbenchStoreStoreFields, WorkspaceFileEntryRow,
@@ -232,13 +233,111 @@ fn files_for_a_new_conversation_stay_with_it() {
     running.turn();
     let begun = active(&running);
     assert!(!begun.is_empty() && begun != other);
-    let before = composer(&running).draft_prompt;
     arrive(&mut running, "");
-    assert_eq!(
-        composer(&running).draft_prompt,
-        format!("{before}@src/a.rs ")
-    );
+    assert_eq!(composer(&running).draft_prompt, "@src/a.rs @src/a.rs ");
     assert_eq!(composer(&running).refused_files[&begun].len(), 1);
+}
+
+#[test]
+fn a_new_conversation_takes_over_what_was_prepared_for_it() {
+    type Begin = fn(&str) -> DesktopMessage;
+    let begin: [(Begin, bool); 3] = [
+        (|_| ConversationMsg::TogglePlanMode.into(), true),
+        (
+            |project| ShellMsg::NewConversationInProject(project.to_owned()).into(),
+            false,
+        ),
+        (|_| WorkplaceMsg::Choose { worktree: false }.into(), false),
+    ];
+    for (begin, is_plan) in begin {
+        let (home, root) = (tempfile::tempdir().unwrap(), repository());
+        let adapter = ScriptedAdapter::with_script(|_| text("好的。"));
+        let mut desk = Desk::open(home.path(), root.path(), &adapter);
+        let harness = desk.app.harness_arc();
+        let unused = {
+            let harness = harness.read().unwrap();
+            let mut project = harness.list_projects().unwrap().remove(0);
+            for (key, value) in [
+                ("default_permission_mode", "bypass"),
+                ("default_reasoning_effort", "high"),
+                ("default_plan_mode", "true"),
+            ] {
+                project.settings.values.insert(key.into(), value.into());
+            }
+            project.revision = project.revision.next();
+            harness.product_store().upsert_project(&project).unwrap();
+            harness.create_project("unused", None).unwrap().id
+        };
+        let project = desk.store().shell().active_project_id().get_untracked();
+        desk.send(ShellMsg::SelectProject(project.clone()));
+        assert_eq!(desk.active(), "");
+
+        let outside = tempfile::tempdir().unwrap();
+        let notes = outside.path().join("notes.txt");
+        std::fs::write(&notes, "outside\n").unwrap();
+        let paths = [root.path().join("src/a.rs"), notes];
+        desk.send(ConversationMsg::FilesAdded {
+            conversation: String::new(),
+            added: Box::new(add_files(home.path(), Some(root.path()), &paths)),
+        });
+        desk.send(ConversationMsg::DraftPromptChanged("看 @src/a.rs ".into()));
+        desk.send(ConversationMsg::SetConversationPermissionMode(
+            "read_only".into(),
+        ));
+        desk.send(ConversationMsg::SetConversationReasoningEffort(
+            "low".into(),
+        ));
+        let prepared = |desk: &Desk| {
+            let composer = desk.store().conversation().composer().get_untracked();
+            (composer.draft_prompt, composer.composer_attachments)
+        };
+        let before = prepared(&desk);
+        assert_eq!(before.1.len(), 1);
+
+        desk.send(begin(&project));
+        let begun = desk.active();
+        assert!(!begun.is_empty());
+        assert_eq!(prepared(&desk), before);
+        let id = lilia_harness::ConversationId::new(&begun).unwrap();
+        {
+            let harness = harness.read().unwrap();
+            let permission = harness.conversation_lilia_permission_mode(&id);
+            assert_eq!(permission, LiliaPermissionMode::ReadOnly);
+            let effort = harness.conversation_reasoning_effort(&id);
+            assert_eq!(effort, ReasoningEffort::Low);
+            assert_eq!(harness.is_conversation_plan_mode(&id), is_plan);
+        }
+
+        // It is in that conversation, and no longer in the next new one.
+        let cx = desk.document.context_mut();
+        desk.app.select_project(MAIN, cx, unused.as_str()).unwrap();
+        assert_eq!(desk.active(), "");
+        assert_eq!(prepared(&desk), (String::new(), Vec::new()));
+        let cx = desk.document.context_mut();
+        desk.app.select_conversation(MAIN, cx, &begun).unwrap();
+        assert_eq!(prepared(&desk), before);
+    }
+}
+
+#[test]
+fn a_skill_that_begins_the_conversation_leaves_the_draft_in_it() {
+    let (home, root) = (tempfile::tempdir().unwrap(), repository());
+    let adapter = ScriptedAdapter::with_script(|_| text("好的。"));
+    let app = open_app(home.path(), root.path(), &adapter, |_| {});
+    let mut running = Running::with(app, vec![home, root]);
+    assert_eq!(active(&running), "");
+    running.send(MAIN, ConversationMsg::DraftPromptChanged("还没写完".into()));
+    running.send(
+        MAIN,
+        ConversationMsg::SkillPromptLoaded {
+            skill_name: "review".into(),
+            prompt: "检查写入顺序".into(),
+        },
+    );
+    running.turn_until("the conversation begins", |running| {
+        !active(running).is_empty()
+    });
+    assert_eq!(composer(&running).draft_prompt, "还没写完");
 }
 
 #[test]

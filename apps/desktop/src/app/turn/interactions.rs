@@ -77,6 +77,14 @@ impl LiliaDesktopApp {
                     let _ = guard.set_conversation_plan_mode(&parsed_conversation, false);
                 }
                 guard.set_conversation_lilia_permission_mode(&parsed_conversation, mode)?;
+            } else {
+                let choice = store.conversation().composer().new_conversation_choice();
+                choice.update(|choice| {
+                    choice.permission = Some(mode);
+                    if was_plan {
+                        choice.plan = Some(false);
+                    }
+                });
             }
         }
         for session in self.windows.values() {
@@ -87,6 +95,7 @@ impl LiliaDesktopApp {
             let shown = session.store.shell().active_conversation_id();
             self.show_modes_of(&shown.get_untracked());
         }
+        self.show_modes_of(&current_conversation);
         if was_plan {
             store
                 .conversation()

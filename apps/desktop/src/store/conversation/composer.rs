@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lilia_contracts::{ChatAttachment, ChatAttachmentKind};
-use lilia_harness::{EditorContext, LiliaMode, LiliaPermissionMode, PreparedChatAttachment};
+use lilia_harness::{
+    EditorContext, LiliaMode, LiliaPermissionMode, PreparedChatAttachment, ReasoningEffort,
+};
 use nana_ui::runtime::view::Store;
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +99,22 @@ pub struct RefusedFile {
     pub reason: String,
 }
 
+/// How a conversation works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConversationModes {
+    pub permission: LiliaPermissionMode,
+    pub reasoning_effort: ReasoningEffort,
+    pub plan: bool,
+}
+
+/// What was set for a new conversation, by the user on its page or in the settings of the project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NewConversationChoice {
+    pub permission: Option<LiliaPermissionMode>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub plan: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Store)]
 pub struct ComposerStore {
     pub active_mode: String,
@@ -116,6 +134,7 @@ pub struct ComposerStore {
     pub plan_mode_enabled: bool,
     pub editing_user_turn_index: Option<usize>,
     pub permission_mode: String,
+    pub new_conversation_choice: NewConversationChoice,
     pub conversation_provider_override: Option<String>,
     pub conversation_model_override: Option<String>,
     pub conversation_reasoning_effort: String,
@@ -142,6 +161,7 @@ impl ComposerStore {
             plan_mode_enabled: false,
             editing_user_turn_index: None,
             permission_mode: String::from("ask"),
+            new_conversation_choice: NewConversationChoice::default(),
             conversation_provider_override: None,
             conversation_model_override: None,
             conversation_reasoning_effort: String::from("auto"),

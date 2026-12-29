@@ -725,8 +725,17 @@ impl LiliaDesktopApp {
         let current_project = store.shell().active_project_id().get_untracked();
         let current_conversation = store.shell().active_conversation_id().get_untracked();
         let (project_id, conversation_id) = if current_conversation.is_empty() {
-            let (pid, tid) = self.begin_conversation(window_id, &current_project)?;
-            (pid, tid)
+            if !clear_draft {
+                // What is in the composer is not what is sent.
+                self.ensure_active_conversation(window_id, cx)?;
+                let shell = store.shell();
+                (
+                    shell.active_project_id().get_untracked(),
+                    shell.active_conversation_id().get_untracked(),
+                )
+            } else {
+                self.begin_conversation(window_id, &current_project)?
+            }
         } else {
             (current_project, current_conversation)
         };

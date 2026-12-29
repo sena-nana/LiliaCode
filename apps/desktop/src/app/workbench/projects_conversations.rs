@@ -520,7 +520,18 @@ impl LiliaDesktopApp {
             .mode_override()
             .get_untracked()
             .and_then(|key| LiliaMode::ALL.into_iter().find(|mode| mode.as_str() == key));
-        let (resolved_project_id, conversation_id) = self.create_bound_conversation(project_id)?;
+        let shell = store.shell();
+        let is_begun_here = shell.active_conversation_id().get_untracked().is_empty()
+            && shell.active_project_id().get_untracked() == project_id;
+        let (resolved_project_id, conversation_id) = if is_begun_here {
+            self.ensure_active_conversation(window_id, cx)?;
+            (
+                shell.active_project_id().get_untracked(),
+                shell.active_conversation_id().get_untracked(),
+            )
+        } else {
+            self.create_bound_conversation(project_id)?
+        };
         if let Some(mode) = inherited_mode {
             self.switch_session_mode(&conversation_id, mode)?;
         }

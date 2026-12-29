@@ -260,6 +260,8 @@ pub struct ConversationSelectionPayload {
     pub conversations: Vec<lilia_harness::ProductConversation>,
     pub project_id: String,
     pub conversation_id: String,
+    /// `None` for the page of a new conversation.
+    pub modes: Option<crate::store::ConversationModes>,
     pub conversation_provider_override: Option<String>,
     pub conversation_model_override: Option<String>,
     pub messages: Vec<lilia_harness::AgentMessage>,

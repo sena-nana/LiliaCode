@@ -15,9 +15,9 @@ use lilia_harness::{
     AgentEvent, AskUserAnswer, ContextCompactionReport, ConversationId, ConversationStreamHandle,
     EditorContext, HarnessError, InteractionRequest, LiveTerminalChunk, ModelStreamEvent,
     PermissionDecision, PermissionDecisionKind, PermissionRule, PermissionRuleAction,
-    ReasoningEffort, TerminalStreamKind, TimelineAttachedFile, approve_plan_resolution,
-    build_ask_user_resolution, cancel_interaction_resolution, new_turn_id, parse_ask_user_form,
-    parse_plan_submission, reject_plan_with_feedback_resolution,
+    TerminalStreamKind, TimelineAttachedFile, approve_plan_resolution, build_ask_user_resolution,
+    cancel_interaction_resolution, new_turn_id, parse_ask_user_form, parse_plan_submission,
+    reject_plan_with_feedback_resolution,
 };
 use nana_ui::RuntimeProgramContext;
 use nana_ui::runtime::view::StorePath;
@@ -46,6 +46,7 @@ use crate::timeline::{StepKind, TimelineRole};
 use self::streaming::attached_files;
 use super::coding::{forget_skipped_editor_files, skip_editor_files};
 use super::file_dialog::FileDialogPurpose;
+use super::workbench::{parse_reasoning_effort, reasoning_effort_key};
 use super::workplace::prepare_directory;
 use super::{ApprovalResolution, DesktopError, EditedMessage, LiliaDesktopApp, SubmittedDraft};
 
@@ -1497,17 +1498,14 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let current_project = store.shell().active_project_id().get_untracked();
         let current_conversation = store.shell().active_conversation_id().get_untracked();
         if self.guard_conversation_writable(window_id, cx, &current_conversation)? {
             return Ok(());
         }
-        let (project_id, conversation_id) = if current_conversation.is_empty() {
-            let (pid, tid) = self.begin_conversation(window_id, &current_project)?;
-            (pid, tid)
-        } else {
-            (current_project, current_conversation)
+        let Some(conversation_id) = self.ensure_active_conversation(window_id, cx)? else {
+            return Ok(());
         };
+        let project_id = store.shell().active_project_id().get_untracked();
         let parsed_conversation =
             ConversationId::new(&conversation_id).map_err(HarnessError::from)?;
         let next = !self
@@ -1964,31 +1962,23 @@ impl LiliaDesktopApp {
             return Ok(());
         };
         let store = session.store;
-        let effort = match effort_key.trim().to_ascii_lowercase().as_str() {
-            "low" => ReasoningEffort::Low,
-            "medium" => ReasoningEffort::Medium,
-            "high" => ReasoningEffort::High,
-            _ => ReasoningEffort::Auto,
-        };
-        let normalized = match effort {
-            ReasoningEffort::Low => "low",
-            ReasoningEffort::Medium => "medium",
-            ReasoningEffort::High => "high",
-            ReasoningEffort::Auto => "auto",
-        };
+        let effort = parse_reasoning_effort(effort_key);
         let conversation_id = store.shell().active_conversation_id().get_untracked();
         {
             let guard = self.harness_read();
             guard.set_default_reasoning_effort(effort)?;
             if let Ok(parsed_conversation) = ConversationId::new(&conversation_id) {
                 guard.set_conversation_reasoning_effort(&parsed_conversation, effort)?;
+            } else {
+                let choice = store.conversation().composer().new_conversation_choice();
+                choice.update(|choice| choice.reasoning_effort = Some(effort));
             }
         }
         store
             .conversation()
             .composer()
             .conversation_reasoning_effort()
-            .set(normalized.to_owned());
+            .set(reasoning_effort_key(effort).to_owned());
         cx.flush_reactive()?;
         Ok(())
     }

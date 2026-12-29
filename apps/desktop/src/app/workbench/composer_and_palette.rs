@@ -1799,16 +1799,6 @@ impl LiliaDesktopApp {
         } else if !plan_on {
             self.toggle_plan_mode(window_id, cx)?;
         } else {
-            let current_conversation = store.shell().active_conversation_id().get_untracked();
-            if let Ok(parsed_conversation) = ConversationId::new(&current_conversation) {
-                self.harness_read()
-                    .set_conversation_plan_mode(&parsed_conversation, false)?;
-            }
-            store
-                .conversation()
-                .composer()
-                .plan_mode_enabled()
-                .set(false);
             self.set_conversation_permission_mode(window_id, cx, "ask")?;
         }
         Ok(())

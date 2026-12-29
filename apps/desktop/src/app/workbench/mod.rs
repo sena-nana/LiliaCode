@@ -54,14 +54,14 @@ use crate::messages::{
     TerminalBrowserMsg, WorkplaceMsg, WorktreeEnd,
 };
 use crate::store::{
-    ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields,
+    ApprovalRow, BrowserStoreStoreFields, ComposerStoreStoreFields, ConversationModes,
     ConversationOverlaysStoreStoreFields, ConversationRow, ConversationStoreStoreFields, FileDrag,
     FilesStoreStoreFields, GitStoreStoreFields, InteractionsStoreStoreFields,
-    LiveStreamStoreStoreFields, ModalSurface, OutputsStoreStoreFields, ProjectRow, SelectionLoad,
-    SessionStoreStoreFields, SettingsSection, SettingsStoreStoreFields, ShellStoreStoreFields,
-    SubagentRow, SubagentsStoreStoreFields, TelemetrySnapshot, TerminalRecordRow,
-    TerminalStoreStoreFields, TimelineStoreStoreFields, ToolsStoreStoreFields, TrajectoryRow,
-    WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, activate_dock_tab,
+    LiveStreamStoreStoreFields, ModalSurface, NewConversationChoice, OutputsStoreStoreFields,
+    ProjectRow, SelectionLoad, SessionStoreStoreFields, SettingsSection, SettingsStoreStoreFields,
+    ShellStoreStoreFields, SubagentRow, SubagentsStoreStoreFields, TelemetrySnapshot,
+    TerminalRecordRow, TerminalStoreStoreFields, TimelineStoreStoreFields, ToolsStoreStoreFields,
+    TrajectoryRow, WorkbenchStore, WorkbenchStoreStoreFields, WorkbenchTab, activate_dock_tab,
     active_modal_untracked, approval_rows_from_view, browser_host_request_rows_from_requests,
     browser_tab_rows_from_states, context_provider_rows_from_introspection, default_dock_hidden,
     default_dock_root, detected_env_rows_from_harness, diff_file_rows_from_result, dock_id_for_tab,
@@ -148,46 +148,85 @@ pub(in crate::app) fn reconcile_servers(
     );
 }
 
+/// What the settings of `project` say of its new conversations.
+fn project_choice(project: &Project) -> NewConversationChoice {
+    let set = |key: &str| {
+        let value = project.settings.values.get(key)?;
+        (!value.trim().is_empty()).then_some(value.as_str())
+    };
+    NewConversationChoice {
+        permission: set("default_permission_mode").map(parse_lilia_permission_mode),
+        reasoning_effort: set("default_reasoning_effort").map(parse_reasoning_effort),
+        plan: set("default_plan_mode")
+            .is_some_and(|value| value == "true")
+            .then_some(true),
+    }
+}
+
 pub(in crate::app) fn apply_project_defaults(
     guard: &LiliaHarnessRuntime,
     project: &Project,
     conversation_id: &ConversationId,
 ) {
-    if let Some(mode_key) = project
-        .settings
-        .values
-        .get("default_permission_mode")
-        .map(String::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        let _ = guard.set_conversation_lilia_permission_mode(
-            conversation_id,
-            crate::store::parse_lilia_permission_mode(mode_key),
-        );
+    let NewConversationChoice {
+        permission,
+        reasoning_effort,
+        plan,
+    } = project_choice(project);
+    if let Some(mode) = permission {
+        let _ = guard.set_conversation_lilia_permission_mode(conversation_id, mode);
     }
-    if let Some(effort_key) = project
-        .settings
-        .values
-        .get("default_reasoning_effort")
-        .map(String::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        let effort = match effort_key.trim().to_ascii_lowercase().as_str() {
-            "low" => ReasoningEffort::Low,
-            "medium" => ReasoningEffort::Medium,
-            "high" => ReasoningEffort::High,
-            _ => ReasoningEffort::Auto,
-        };
+    if let Some(effort) = reasoning_effort {
         let _ = guard.set_conversation_reasoning_effort(conversation_id, effort);
     }
-    if project
-        .settings
-        .values
-        .get("default_plan_mode")
-        .is_some_and(|v| v == "true")
-    {
-        let _ = guard.set_conversation_plan_mode(conversation_id, true);
+    if let Some(plan) = plan {
+        let _ = guard.set_conversation_plan_mode(conversation_id, plan);
     }
+}
+
+/// How a new conversation of `project` works: as chosen on its page, else as the project says,
+/// else as everywhere.
+fn new_conversation_modes(
+    guard: &LiliaHarnessRuntime,
+    project: Option<&Project>,
+    choice: NewConversationChoice,
+) -> ConversationModes {
+    let default = project.map(project_choice).unwrap_or_default();
+    ConversationModes {
+        permission: choice
+            .permission
+            .or(default.permission)
+            .unwrap_or_else(|| guard.global_lilia_permission_mode()),
+        reasoning_effort: choice
+            .reasoning_effort
+            .or(default.reasoning_effort)
+            .unwrap_or_else(|| guard.default_reasoning_effort()),
+        plan: choice.plan.or(default.plan).unwrap_or_default(),
+    }
+}
+
+fn conversation_modes(
+    guard: &LiliaHarnessRuntime,
+    conversation_id: &ConversationId,
+) -> ConversationModes {
+    ConversationModes {
+        permission: guard.conversation_lilia_permission_mode(conversation_id),
+        reasoning_effort: guard.conversation_reasoning_effort(conversation_id),
+        plan: guard.is_conversation_plan_mode(conversation_id),
+    }
+}
+
+fn show_modes(store: Store<WorkbenchStore>, modes: ConversationModes) {
+    let composer = store.conversation().composer();
+    let permission = lilia_permission_mode_key(modes.permission);
+    let effort = reasoning_effort_key(modes.reasoning_effort);
+    composer
+        .permission_mode()
+        .set_if_changed(permission.to_owned());
+    composer
+        .conversation_reasoning_effort()
+        .set_if_changed(effort.to_owned());
+    composer.plan_mode_enabled().set_if_changed(modes.plan);
 }
 
 impl LiliaDesktopApp {
@@ -995,46 +1034,6 @@ impl LiliaDesktopApp {
         ))
     }
 
-    /// A conversation that begins from the page of `store` may do no more than the page shows.
-    pub(in crate::app) fn hold_to_shown_permission(
-        &self,
-        store: Store<WorkbenchStore>,
-        conversation: &str,
-    ) -> Result<(), DesktopError> {
-        let id = ConversationId::new(conversation).map_err(HarnessError::from)?;
-        let shown = store.conversation().composer().permission_mode();
-        let shown = parse_lilia_permission_mode(&shown.get_untracked());
-        let harness = self.harness_read();
-        let mode = harness.conversation_lilia_permission_mode(&id);
-        if shown.at_most(mode) != mode {
-            harness.set_conversation_lilia_permission_mode(&id, shown)?;
-        }
-        drop(harness);
-        self.show_modes_of(conversation);
-        Ok(())
-    }
-
-    /// In every window that has the conversation open.
-    pub(in crate::app) fn show_modes_of(&self, conversation: &str) {
-        let Ok(id) = ConversationId::new(conversation) else {
-            return;
-        };
-        let (permission, plan) = {
-            let harness = self.harness_read();
-            let permission = harness.conversation_lilia_permission_mode(&id);
-            (permission, harness.is_conversation_plan_mode(&id))
-        };
-        for session in self.windows.values() {
-            let active = session.store.shell().active_conversation_id();
-            if active.get_untracked() == conversation {
-                let composer = session.store.conversation().composer();
-                let permission = lilia_permission_mode_key(permission).to_owned();
-                composer.permission_mode().set_if_changed(permission);
-                composer.plan_mode_enabled().set_if_changed(plan);
-            }
-        }
-    }
-
     /// Makes the page of a new conversation in `window_id` a real one.
     pub(in crate::app) fn begin_conversation(
         &mut self,
@@ -1044,16 +1043,40 @@ impl LiliaDesktopApp {
         let (project, conversation) = self.create_bound_conversation(project_id)?;
         if let Some(session) = self.windows.get_mut(&window_id) {
             session.begun_conversation = Some(conversation.clone());
+            // As the page showed it: the defaults may have changed since.
+            let shown = session.store.conversation().composer();
+            let permission = parse_lilia_permission_mode(&shown.permission_mode().get_untracked());
+            let effort = shown.conversation_reasoning_effort().get_untracked();
+            let plan = shown.plan_mode_enabled().get_untracked();
+            let id = ConversationId::new(&conversation).map_err(HarnessError::from)?;
+            let harness = self.harness.read().expect("harness lock poisoned");
+            harness.set_conversation_plan_mode(&id, plan)?;
+            harness.set_conversation_lilia_permission_mode(&id, permission)?;
+            harness.set_conversation_reasoning_effort(&id, parse_reasoning_effort(&effort))?;
+            drop(harness);
             let refused = session.store.conversation().composer().refused_files();
             refused.update(|refused| {
                 if let Some(files) = refused.remove("") {
                     refused.insert(conversation.clone(), files);
                 }
             });
-            let store = session.store;
-            self.hold_to_shown_permission(store, &conversation)?;
         }
+        self.show_modes_of(&conversation);
         Ok((project, conversation))
+    }
+
+    /// In every window that has the conversation open.
+    pub(in crate::app) fn show_modes_of(&self, conversation: &str) {
+        let Ok(id) = ConversationId::new(conversation) else {
+            return;
+        };
+        let modes = conversation_modes(&self.harness_read(), &id);
+        for session in self.windows.values() {
+            let active = session.store.shell().active_conversation_id();
+            if active.get_untracked() == conversation {
+                show_modes(session.store, modes);
+            }
+        }
     }
 
     pub(in crate::app) fn apply_project_defaults_to_conversation(
@@ -1325,10 +1348,15 @@ impl LiliaDesktopApp {
                 initial.conversation.timeline.checkpoints = checkpoints;
             }
         } else {
-            initial.conversation.composer.permission_mode =
-                lilia_permission_mode_key(guard.global_lilia_permission_mode()).to_owned();
-            initial.conversation.composer.conversation_reasoning_effort =
-                reasoning_effort_key(guard.default_reasoning_effort()).to_owned();
+            let project = projects
+                .iter()
+                .find(|project| project.id.as_str() == active_project_id);
+            let modes = new_conversation_modes(&guard, project, NewConversationChoice::default());
+            let composer = &mut initial.conversation.composer;
+            composer.permission_mode = lilia_permission_mode_key(modes.permission).to_owned();
+            composer.conversation_reasoning_effort =
+                reasoning_effort_key(modes.reasoning_effort).to_owned();
+            composer.plan_mode_enabled = modes.plan;
         }
         let (used_tokens, context_window, context_percent, cost_label) =
             telemetry_conversation_metrics(trajectory_view.as_ref());
@@ -1556,6 +1584,7 @@ impl LiliaDesktopApp {
                 .set(mode_str.clone());
         }
         let (
+            modes,
             conversation_provider_override,
             conversation_model_override,
             interactions,
@@ -1564,6 +1593,7 @@ impl LiliaDesktopApp {
             && let Ok(parsed_conversation) = ConversationId::new(&active_conversation_id)
         {
             (
+                Some(conversation_modes(&guard, &parsed_conversation)),
                 guard.conversation_provider_override(&parsed_conversation),
                 guard.conversation_model_override(&parsed_conversation),
                 guard
@@ -1572,7 +1602,7 @@ impl LiliaDesktopApp {
                 load_conversation_checkpoints(&guard, &parsed_conversation),
             )
         } else {
-            (None, None, Vec::new(), Vec::new())
+            (None, None, None, Vec::new(), Vec::new())
         };
         let provider_models = guard
             .list_provider_profiles()
@@ -1635,6 +1665,7 @@ impl LiliaDesktopApp {
             &conversations,
             &active_project_id,
             &active_conversation_id,
+            modes,
             conversation_provider_override.as_deref(),
             conversation_model_override.as_deref(),
             &interactions,
@@ -1689,6 +1720,7 @@ impl LiliaDesktopApp {
         conversations: &[ProductConversation],
         active_project_id: &str,
         active_conversation_id: &str,
+        modes: Option<ConversationModes>,
         conversation_provider_override: Option<&str>,
         conversation_model_override: Option<&str>,
         interactions: &[InteractionRequest],
@@ -1698,22 +1730,6 @@ impl LiliaDesktopApp {
         checkpoints: &[ConversationCheckpointInfo],
         last_copied_turn: Option<String>,
     ) -> bool {
-        // A load may have begun before they changed.
-        let (plan_enabled, permission_mode, conversation_reasoning_effort) = {
-            let guard = self.harness_read();
-            match ConversationId::new(active_conversation_id) {
-                Ok(id) => (
-                    guard.is_conversation_plan_mode(&id),
-                    lilia_permission_mode_key(guard.conversation_lilia_permission_mode(&id)),
-                    reasoning_effort_key(guard.conversation_reasoning_effort(&id)),
-                ),
-                Err(_) => (
-                    false,
-                    lilia_permission_mode_key(guard.global_lilia_permission_mode()),
-                    reasoning_effort_key(guard.default_reasoning_effort()),
-                ),
-            }
-        };
         let shell = store.shell();
         shell
             .selection_shown()
@@ -1849,11 +1865,19 @@ impl LiliaDesktopApp {
                     .composer()
                     .composer_attachments()
                     .get_untracked();
-                self.persistence.set_conversation_draft(
-                    &prev_draft_key,
-                    prev_draft,
-                    prev_attachments,
-                );
+                if previous_conversation_id.is_empty()
+                    && prev_draft.is_empty()
+                    && prev_attachments.is_empty()
+                {
+                    let window = store.shell().window().get_untracked();
+                    self.remove_new_conversation_draft(WindowId(window));
+                } else {
+                    self.persistence.set_conversation_draft(
+                        &prev_draft_key,
+                        prev_draft,
+                        prev_attachments,
+                    );
+                }
             }
             let next_draft_key = if active_conversation_id.is_empty() {
                 super::NEW_CONVERSATION_DRAFT_KEY
@@ -1928,6 +1952,8 @@ impl LiliaDesktopApp {
             }
         }
         if project_switched || conversation_switched {
+            let choice = store.conversation().composer().new_conversation_choice();
+            choice.set_if_changed(Default::default());
             if store
                 .conversation()
                 .composer()
@@ -1982,32 +2008,14 @@ impl LiliaDesktopApp {
             }
         }
         let (ask_rows, plan_rows) = interaction_rows_from_requests(interactions);
-        if store
-            .conversation()
-            .composer()
-            .plan_mode_enabled()
-            .get_untracked()
-            != plan_enabled
-        {
-            store
-                .conversation()
-                .composer()
-                .plan_mode_enabled()
-                .set(plan_enabled);
-        }
-        if store
-            .conversation()
-            .composer()
-            .permission_mode()
-            .get_untracked()
-            != permission_mode
-        {
-            store
-                .conversation()
-                .composer()
-                .permission_mode()
-                .set(permission_mode.to_owned());
-        }
+        let modes = modes.unwrap_or_else(|| {
+            let choice = store.conversation().composer().new_conversation_choice();
+            let project = projects
+                .iter()
+                .find(|project| project.id.as_str() == active_project_id);
+            new_conversation_modes(&self.harness_read(), project, choice.get_untracked())
+        });
+        show_modes(store, modes);
         self.sync_session_state(store, active_conversation_id);
         let next_provider_override = conversation_provider_override
             .map(str::trim)
@@ -2042,19 +2050,6 @@ impl LiliaDesktopApp {
                 .composer()
                 .conversation_model_override()
                 .set(next_model_override);
-        }
-        if store
-            .conversation()
-            .composer()
-            .conversation_reasoning_effort()
-            .get_untracked()
-            != conversation_reasoning_effort
-        {
-            store
-                .conversation()
-                .composer()
-                .conversation_reasoning_effort()
-                .set(conversation_reasoning_effort.to_owned());
         }
         if store
             .conversation()
@@ -2328,6 +2323,7 @@ impl LiliaDesktopApp {
             preferred_conversation_id,
         )?;
         let (
+            modes,
             conversation_provider_override,
             conversation_model_override,
             interactions,
@@ -2336,6 +2332,7 @@ impl LiliaDesktopApp {
             && let Ok(parsed_conversation) = ConversationId::new(&active_conversation_id)
         {
             (
+                Some(conversation_modes(&guard, &parsed_conversation)),
                 guard.conversation_provider_override(&parsed_conversation),
                 guard.conversation_model_override(&parsed_conversation),
                 guard
@@ -2344,7 +2341,7 @@ impl LiliaDesktopApp {
                 load_conversation_checkpoints(&guard, &parsed_conversation),
             )
         } else {
-            (None, None, Vec::new(), Vec::new())
+            (None, None, None, Vec::new(), Vec::new())
         };
         let active_workspace = projects
             .iter()
@@ -2368,6 +2365,7 @@ impl LiliaDesktopApp {
             &conversations,
             &active_project_id,
             &active_conversation_id,
+            modes,
             conversation_provider_override.as_deref(),
             conversation_model_override.as_deref(),
             &interactions,
@@ -2519,6 +2517,7 @@ impl LiliaDesktopApp {
                 resolved_conversation.as_deref(),
             )?;
             let (
+                modes,
                 conversation_provider_override,
                 conversation_model_override,
                 interactions,
@@ -2527,6 +2526,7 @@ impl LiliaDesktopApp {
                 && let Ok(parsed_conversation) = ConversationId::new(&conversation_id)
             {
                 (
+                    Some(conversation_modes(&guard, &parsed_conversation)),
                     guard.conversation_provider_override(&parsed_conversation),
                     guard.conversation_model_override(&parsed_conversation),
                     guard
@@ -2535,7 +2535,7 @@ impl LiliaDesktopApp {
                     load_conversation_checkpoints(&guard, &parsed_conversation),
                 )
             } else {
-                (None, None, Vec::new(), Vec::new())
+                (None, None, None, Vec::new(), Vec::new())
             };
             drop(guard);
             Ok(ConversationSelectionPayload {
@@ -2544,6 +2544,7 @@ impl LiliaDesktopApp {
                 conversations,
                 project_id,
                 conversation_id,
+                modes,
                 conversation_provider_override,
                 conversation_model_override,
                 messages,
@@ -2613,6 +2614,7 @@ impl LiliaDesktopApp {
             &payload.conversations,
             &payload.project_id,
             &payload.conversation_id,
+            payload.modes,
             payload.conversation_provider_override.as_deref(),
             payload.conversation_model_override.as_deref(),
             &payload.interactions,
@@ -2994,6 +2996,15 @@ pub(in crate::app) fn write_atomic_trajectory_file(
         format!("保存轨迹文件失败: {err}")
     })?;
     Ok(())
+}
+
+pub(in crate::app) fn parse_reasoning_effort(key: &str) -> ReasoningEffort {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "low" => ReasoningEffort::Low,
+        "medium" => ReasoningEffort::Medium,
+        "high" => ReasoningEffort::High,
+        _ => ReasoningEffort::Auto,
+    }
 }
 
 pub(in crate::app) fn reasoning_effort_key(effort: ReasoningEffort) -> &'static str {
