@@ -8,7 +8,7 @@ use lilia_contracts::{
     TerminalCellColor, TerminalCursorShape, TerminalGridCell, TerminalGridCursor,
     TerminalGridDelta, TerminalGridPosition, TerminalGridRowDelta, TerminalGridSnapshot,
 };
-use lilia_plugin_terminal::{PtySessionInfo, PtySessionManager, TerminalError};
+use lilia_plugin_terminal::{PtyEvent, PtySessionInfo, PtySessionManager, TerminalError};
 
 pub const DEFAULT_TERMINAL_SCROLLBACK_ROWS: usize = 5000;
 const MAX_ONE_SHOT_ANSI_BYTES: usize = 64 * 1024;
@@ -379,42 +379,32 @@ impl LiliaPtyTerminalService {
         }
 
         let sub = self.pty.subscribe_output(&sid)?;
-        let pty_ref = Arc::clone(&self.pty);
         let subscribers = Arc::clone(&self.wakeup_subscribers);
         let sink_ref = Arc::clone(&self.wakeup_sink);
 
         std::thread::Builder::new()
             .name(format!("lilia-vt100-feed-{sid}"))
             .spawn(move || {
-                let mut last_rev = 0u64;
-                // Blocking receive wakes immediately on PTY output or channel disconnect (no polling).
-                while let Ok(chunk) = sub.recv() {
-                    if let Ok(mut emu) = emulator.lock() {
-                        last_rev = emu.process(&chunk.data);
-                    }
-                    emit_wakeup(
-                        &subscribers,
-                        &sink_ref,
-                        TerminalWakeupEvent {
-                            session_id: sid.clone(),
-                            revision: last_rev,
-                            exited: false,
-                            exit_code: None,
-                        },
-                    );
-                }
-                let mut ended = TerminalWakeupEvent {
-                    exit_code: pty_ref.get_session(&sid).and_then(|s| s.exit_code),
+                let mut wakeup = TerminalWakeupEvent {
                     session_id: sid,
-                    revision: last_rev,
-                    exited: true,
+                    revision: 0,
+                    exited: false,
+                    exit_code: None,
                 };
-                emit_wakeup(&subscribers, &sink_ref, ended.clone());
-                if ended.exit_code.is_none() {
-                    ended.exit_code = sub.wait_exit_code();
-                    if ended.exit_code.is_some() {
-                        emit_wakeup(&subscribers, &sink_ref, ended);
+                // Blocking receive wakes immediately on PTY output or channel disconnect (no polling).
+                while let Ok(event) = sub.recv() {
+                    match event {
+                        PtyEvent::Output(chunk) => {
+                            if let Ok(mut emu) = emulator.lock() {
+                                wakeup.revision = emu.process(&chunk.data);
+                            }
+                        }
+                        PtyEvent::Ended { exit_code } => {
+                            wakeup.exited = true;
+                            wakeup.exit_code = exit_code;
+                        }
                     }
+                    emit_wakeup(&subscribers, &sink_ref, wakeup.clone());
                 }
             })
             .map_err(TerminalError::Io)?;
@@ -842,7 +832,6 @@ mod tests {
                     b"i=0; while [ $i -lt 25 ]; do echo $i; i=$((i+1)); done; exit 7\n",
                 )
                 .expect("write input");
-            // The wakeup with the exit code is the last one the shell causes.
             let exit = loop {
                 let event = rx
                     .recv_timeout(Duration::from_secs(10))
@@ -852,12 +841,29 @@ mod tests {
                 }
             };
             assert_eq!(exit.exit_code, Some(7));
+            // The shell's end can be known before its last output is read.
+            while service
+                .scrollback_len(&info.session_id)
+                .expect("scrollback")
+                < 5
+            {
+                rx.recv_timeout(Duration::from_secs(10))
+                    .expect("late output");
+            }
 
             let rev = service
                 .set_scrollback(&info.session_id, 5)
                 .expect("scroll after exit");
+            let scrolled = loop {
+                let event = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("scroll wakeup");
+                if event.revision == rev {
+                    break event;
+                }
+            };
             assert_eq!(
-                rx.try_recv().expect("scroll wakeup"),
+                scrolled,
                 TerminalWakeupEvent {
                     revision: rev,
                     ..exit

@@ -25,7 +25,7 @@ pub use processes::{
     TerminalReadRequest, TerminalStartRequest, TerminalStopRequest, TerminalWriteRequest,
 };
 pub use pty::{
-    DEFAULT_PTY_SCROLLBACK_BYTES, PtyOutputChunk, PtyOutputSubscription, PtySessionInfo,
+    DEFAULT_PTY_SCROLLBACK_BYTES, PtyEvent, PtyOutputChunk, PtyOutputSubscription, PtySessionInfo,
     PtySessionManager, ShellPreset, list_available_shells,
 };
 pub use runner::{
@@ -986,6 +986,98 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn in_time<T: Send + 'static>(what: &str, run: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(run()));
+        rx.recv_timeout(Duration::from_secs(60)).expect(what)
+    }
+
+    /// A terminal whose shell has run `line`. A job in it that opened `alive` for writing holds
+    /// the returned file open; `gate` is for the test to let the job go on.
+    #[cfg(unix)]
+    fn terminal_with_job(
+        root: &std::path::Path,
+        line: &str,
+    ) -> (PtySessionManager, PtyOutputSubscription, std::fs::File) {
+        let made = std::process::Command::new("mkfifo")
+            .args([root.join("alive"), root.join("gate")])
+            .status()
+            .expect("make pipes");
+        assert!(made.success());
+        let manager = PtySessionManager::new();
+        let id = manager
+            .spawn_session(root, Some("/bin/sh"), 80, 24)
+            .expect("spawn interactive PTY session")
+            .session_id;
+        let sub = manager.subscribe_output(&id).expect("subscribe");
+        manager
+            .write_input(&id, format!("{line}\n").as_bytes())
+            .expect("start the job");
+        let alive = root.join("alive");
+        let alive = in_time("the job starts", move || std::fs::File::open(alive));
+        (manager, sub, alive.expect("open the job's pipe"))
+    }
+
+    #[cfg(unix)]
+    fn wait_until_gone(mut alive: std::fs::File) {
+        in_time("the job is gone", move || {
+            std::io::Read::read_to_end(&mut alive, &mut Vec::new())
+        })
+        .expect("read the job's pipe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_terminal_ends_its_background_jobs() {
+        let root = tempdir().expect("workspace tempdir");
+        let (manager, _sub, alive) =
+            terminal_with_job(root.path(), "sh -c 'read x < gate' 5> alive &");
+        in_time("the terminal closes", move || manager.close_all());
+        wait_until_gone(alive);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_a_terminal_does_not_wait_for_a_program_that_left_its_session() {
+        let root = tempdir().expect("workspace tempdir");
+        let (manager, _sub, alive) =
+            terminal_with_job(root.path(), "setsid sh -c 'exec 5> alive; read x < gate' &");
+        in_time("the terminal closes", move || manager.close_all());
+
+        let gate = root.path().join("gate");
+        in_time("the program still runs", move || std::fs::write(gate, "\n"))
+            .expect("open the gate");
+        wait_until_gone(alive);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_shell_that_ended_shows_its_code_while_a_job_still_uses_the_terminal() {
+        let root = tempdir().expect("workspace tempdir");
+        let (manager, sub, alive) = terminal_with_job(
+            root.path(),
+            "sh -c 'read x < gate; echo LATE; read x < gate' 5> alive & exit 5",
+        );
+        let id = manager.list_sessions().remove(0).session_id;
+        let next = || sub.recv_timeout(Duration::from_secs(60)).expect("event");
+        while next() != (PtyEvent::Ended { exit_code: Some(5) }) {}
+        let shown = manager.get_session(&id).expect("session");
+        assert_eq!((shown.alive, shown.exit_code), (false, Some(5)));
+
+        let gate = root.path().join("gate");
+        in_time("the job still runs", move || std::fs::write(gate, "\n")).expect("open the gate");
+        let mut output = String::new();
+        while !output.contains("LATE") {
+            if let PtyEvent::Output(chunk) = next() {
+                output.push_str(&chunk.text);
+            }
+        }
+
+        in_time("the terminal closes", move || manager.close_all());
+        wait_until_gone(alive);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn other_programs_get_no_access_to_an_open_terminal() {
@@ -1047,7 +1139,8 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline && !collected.contains("LILIA_PTY_ROUNDTRIP_OK") {
             match sub.recv_timeout(Duration::from_millis(200)) {
-                Ok(chunk) => collected.push_str(&chunk.text),
+                Ok(PtyEvent::Output(chunk)) => collected.push_str(&chunk.text),
+                Ok(PtyEvent::Ended { .. }) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -1237,7 +1330,8 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && !collected.contains("COLOR=truecolor") {
             match sub.recv_timeout(Duration::from_millis(200)) {
-                Ok(chunk) => collected.push_str(&chunk.text),
+                Ok(PtyEvent::Output(chunk)) => collected.push_str(&chunk.text),
+                Ok(PtyEvent::Ended { .. }) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -1272,7 +1366,10 @@ mod tests {
                 vec!["-n".to_owned(), "2".to_owned(), "127.0.0.1".to_owned()],
             )
         } else {
-            ("sh".to_owned(), vec!["-c".to_owned(), "sleep 0.4; echo B_OK".to_owned()])
+            (
+                "sh".to_owned(),
+                vec!["-c".to_owned(), "sleep 0.4; echo B_OK".to_owned()],
+            )
         };
 
         let root_a = root.path().to_path_buf();

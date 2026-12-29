@@ -12,7 +12,6 @@ use crate::TerminalError;
 /// Default bounded scrollback buffer capacity per interactive PTY session (256 KiB).
 pub const DEFAULT_PTY_SCROLLBACK_BYTES: usize = 256 * 1024;
 const PTY_READ_CHUNK_BYTES: usize = 4 * 1024;
-const MAX_EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Descriptor for an available interactive shell preset.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,36 +130,37 @@ pub struct PtyOutputChunk {
     pub text: String,
 }
 
+/// What a live PTY session reports. The subscription ends once both its shell and its output have
+/// ended, in either order, or the session is closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PtyEvent {
+    Output(PtyOutputChunk),
+    /// The session counts as ended. Comes again if the exit code is known only later.
+    Ended {
+        exit_code: Option<i32>,
+    },
+}
+
 /// Live subscription to a PTY session's stdout/stderr stream.
 #[derive(Debug)]
 pub struct PtyOutputSubscription {
-    rx: mpsc::Receiver<PtyOutputChunk>,
-    exit: mpsc::Receiver<i32>,
+    rx: mpsc::Receiver<PtyEvent>,
 }
 
 impl PtyOutputSubscription {
-    /// Blocks until the next PTY output chunk arrives or the session closes.
-    pub fn recv(&self) -> Result<PtyOutputChunk, mpsc::RecvError> {
+    /// Blocks until the next PTY event arrives or the session closes.
+    pub fn recv(&self) -> Result<PtyEvent, mpsc::RecvError> {
         self.rx.recv()
     }
 
-    /// Waits up to `timeout` for the next PTY output chunk.
-    pub fn recv_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Result<PtyOutputChunk, mpsc::RecvTimeoutError> {
+    /// Waits up to `timeout` for the next PTY event.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<PtyEvent, mpsc::RecvTimeoutError> {
         self.rx.recv_timeout(timeout)
     }
 
-    /// Attempts to read the next PTY output chunk without blocking.
-    pub fn try_recv(&self) -> Result<PtyOutputChunk, mpsc::TryRecvError> {
+    /// Attempts to read the next PTY event without blocking.
+    pub fn try_recv(&self) -> Result<PtyEvent, mpsc::TryRecvError> {
         self.rx.try_recv()
-    }
-
-    /// Blocks until the shell process has ended, which can be some time after its output closed.
-    /// `None` if it has no exit code or the session was closed.
-    pub fn wait_exit_code(&self) -> Option<i32> {
-        self.exit.recv().ok()
     }
 }
 
@@ -358,9 +358,9 @@ struct SharedPtyState {
     utf8_carry: Vec<u8>,
     osc7: Osc7Tracker,
     next_seq: u64,
-    subscribers: Vec<mpsc::Sender<PtyOutputChunk>>,
-    /// `None` once nobody waits for the process any more.
-    exit_watchers: Option<Vec<mpsc::Sender<i32>>>,
+    subscribers: Vec<mpsc::Sender<PtyEvent>>,
+    output_open: bool,
+    shell_running: bool,
 }
 
 impl SharedPtyState {
@@ -395,7 +395,11 @@ impl SharedPtyState {
             data: bytes.to_vec(),
             text,
         };
-        self.subscribers.retain(|tx| tx.send(chunk.clone()).is_ok());
+        self.report(PtyEvent::Output(chunk));
+    }
+
+    fn report(&mut self, event: PtyEvent) {
+        self.subscribers.retain(|tx| tx.send(event.clone()).is_ok());
     }
 
     fn output_closed(&mut self) {
@@ -410,75 +414,68 @@ impl SharedPtyState {
                     data: Vec::new(),
                     text,
                 };
-                self.subscribers.retain(|tx| tx.send(chunk.clone()).is_ok());
+                self.report(PtyEvent::Output(chunk));
             }
         }
-        self.info.alive = false;
-        self.subscribers.clear();
+        self.output_open = false;
+        self.ended(false);
     }
 
-    fn process_ended(&mut self, exit_code: Option<i32>) {
-        let Some(watchers) = self.exit_watchers.take() else {
+    fn shell_ended(&mut self, exit_code: Option<i32>) {
+        if !self.shell_running {
             return;
-        };
+        }
+        self.shell_running = false;
         self.info.exit_code = exit_code;
-        if let Some(code) = exit_code {
-            for watcher in watchers {
-                let _ = watcher.send(code);
-            }
-        }
+        self.ended(exit_code.is_some());
     }
-}
 
-enum ProcessCheck {
-    Running,
-    Ended(Option<i32>),
-}
-
-/// `check` waits up to the given time for the process. The state stays readable in between.
-fn follow_process(state: &Mutex<SharedPtyState>, mut check: impl FnMut(Duration) -> ProcessCheck) {
-    if let Ok(mut guard) = state.lock() {
-        guard.output_closed();
-    }
-    let mut interval = Duration::from_millis(5);
-    loop {
-        let checked = check(interval);
-        let Ok(mut guard) = state.lock() else {
-            return;
-        };
-        if let ProcessCheck::Ended(exit_code) = checked {
-            guard.process_ended(exit_code);
+    fn ended(&mut self, code_is_new: bool) {
+        if self.info.alive || code_is_new {
+            self.info.alive = false;
+            self.report(PtyEvent::Ended {
+                exit_code: self.info.exit_code,
+            });
         }
-        if guard.exit_watchers.is_none() {
-            return;
+        if !self.output_open && !self.shell_running {
+            self.subscribers.clear();
         }
-        drop(guard);
-        interval = (interval * 2).min(MAX_EXIT_CHECK_INTERVAL);
     }
 }
 
 struct LivePtySession {
     state: Arc<Mutex<SharedPtyState>>,
     backend: Mutex<PlatformPtyBackend>,
-    reader_thread: Mutex<Option<JoinHandle<()>>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl LivePtySession {
+    fn start_thread(
+        &self,
+        name: String,
+        run: impl FnOnce() + Send + 'static,
+    ) -> Result<(), TerminalError> {
+        let thread = std::thread::Builder::new().name(name).spawn(run)?;
+        if let Ok(mut threads) = self.threads.lock() {
+            threads.push(thread);
+        }
+        Ok(())
+    }
+
     fn close(&self) {
         if let Ok(mut backend) = self.backend.lock() {
-            backend.close_and_terminate();
+            let shell_ended = backend.terminate();
+            if let Ok(mut threads) = self.threads.lock() {
+                // A shell that cannot be ended is not waited for.
+                for thread in threads.drain(..).filter(|_| shell_ended) {
+                    let _ = thread.join();
+                }
+            }
+            backend.release();
         }
         if let Ok(mut state) = self.state.lock() {
-            state.process_ended(None);
-        }
-        if let Ok(mut thread_slot) = self.reader_thread.lock()
-            && let Some(handle) = thread_slot.take()
-        {
-            let _ = handle.join();
-        }
-        if let Ok(mut state) = self.state.lock() {
-            state.info.alive = false;
-            state.subscribers.clear();
+            state.shell_ended(None);
+            state.output_closed();
         }
     }
 }
@@ -582,23 +579,30 @@ impl PtySessionManager {
             osc7: Osc7Tracker::default(),
             next_seq: 0,
             subscribers: Vec::new(),
-            exit_watchers: Some(Vec::new()),
+            output_open: true,
+            shell_running: true,
         }));
 
-        let reader_state = Arc::clone(&state);
-        let reader_handle = spawned.reader;
-        let reader_thread = std::thread::Builder::new()
-            .name(format!("lilia-pty-read-{session_id}"))
-            .spawn(move || {
-                reader_handle.run_read_loop(reader_state);
-            })
-            .map_err(TerminalError::Io)?;
-
         let session = Arc::new(LivePtySession {
-            state,
+            state: Arc::clone(&state),
             backend: Mutex::new(spawned.backend),
-            reader_thread: Mutex::new(Some(reader_thread)),
+            threads: Mutex::new(Vec::new()),
         });
+        let reader_state = Arc::clone(&state);
+        let reader = spawned.reader;
+        session.start_thread(format!("lilia-pty-read-{session_id}"), move || {
+            reader.run_read_loop(&reader_state);
+            if let Ok(mut state) = reader_state.lock() {
+                state.output_closed();
+            }
+        })?;
+        let shell = spawned.shell;
+        session.start_thread(format!("lilia-pty-wait-{session_id}"), move || {
+            let exit_code = shell.wait();
+            if let Ok(mut state) = state.lock() {
+                state.shell_ended(exit_code);
+            }
+        })?;
 
         let mut sessions = self
             .sessions
@@ -647,20 +651,19 @@ impl PtySessionManager {
     ) -> Result<PtyOutputSubscription, TerminalError> {
         let session = self.lookup_session(session_id)?;
         let (tx, rx) = mpsc::channel();
-        let (exit_tx, exit) = mpsc::channel();
         let mut state = session
             .state
             .lock()
             .map_err(|_| TerminalError::Pty("PTY state lock poisoned".into()))?;
-        if state.info.alive {
+        if !state.info.alive {
+            let _ = tx.send(PtyEvent::Ended {
+                exit_code: state.info.exit_code,
+            });
+        }
+        if state.output_open || state.shell_running {
             state.subscribers.push(tx);
         }
-        if let Some(code) = state.info.exit_code {
-            let _ = exit_tx.send(code);
-        } else if let Some(watchers) = state.exit_watchers.as_mut() {
-            watchers.push(exit_tx);
-        }
-        Ok(PtyOutputSubscription { rx, exit })
+        Ok(PtyOutputSubscription { rx })
     }
 
     /// Returns a UTF-8 snapshot of the bounded scrollback ring buffer for `session_id`.
@@ -812,6 +815,7 @@ struct SpawnedPlatformPty {
     pid: u32,
     backend: PlatformPtyBackend,
     reader: PlatformPtyReader,
+    shell: PlatformShell,
 }
 
 // ============================================================================
@@ -824,12 +828,9 @@ mod platform {
     use std::mem::{size_of, zeroed};
     use std::path::Path;
     use std::ptr::{null, null_mut};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::sync::Mutex;
 
-    use super::{
-        PTY_READ_CHUNK_BYTES, ProcessCheck, SharedPtyState, SpawnedPlatformPty, follow_process,
-    };
+    use super::{PTY_READ_CHUNK_BYTES, SharedPtyState, SpawnedPlatformPty};
     use crate::TerminalError;
     use crate::runner::win_job;
 
@@ -838,7 +839,7 @@ mod platform {
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
     const WAIT_OBJECT_0: u32 = 0;
-    const WAIT_TIMEOUT: u32 = 258;
+    const INFINITE: u32 = u32::MAX;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -943,6 +944,7 @@ mod platform {
             lp_overlapped: *mut c_void,
         ) -> i32;
         fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
         fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
         fn DuplicateHandle(
             h_source_process_handle: *mut c_void,
@@ -970,13 +972,30 @@ mod platform {
 
     pub(super) struct PlatformPtyReader {
         output_read: *mut c_void,
-        process_handle_dup: *mut c_void,
     }
 
     unsafe impl Send for PlatformPtyReader {}
 
+    pub(super) struct PlatformShell {
+        process_handle: *mut c_void,
+    }
+
+    unsafe impl Send for PlatformShell {}
+
+    impl PlatformShell {
+        pub(super) fn wait(self) -> Option<i32> {
+            unsafe {
+                let mut raw_code: u32 = 0;
+                let known = WaitForSingleObject(self.process_handle, INFINITE) == WAIT_OBJECT_0
+                    && GetExitCodeProcess(self.process_handle, &mut raw_code) != 0;
+                CloseHandle(self.process_handle);
+                known.then_some(raw_code as i32)
+            }
+        }
+    }
+
     impl PlatformPtyReader {
-        pub(super) fn run_read_loop(self, state: Arc<Mutex<SharedPtyState>>) {
+        pub(super) fn run_read_loop(self, state: &Mutex<SharedPtyState>) {
             let mut buf = [0u8; PTY_READ_CHUNK_BYTES];
             loop {
                 let mut bytes_read: u32 = 0;
@@ -1000,29 +1019,6 @@ mod platform {
             if !self.output_read.is_null() {
                 unsafe {
                     CloseHandle(self.output_read);
-                }
-            }
-            follow_process(&state, |wait| self.check_process(wait));
-            if !self.process_handle_dup.is_null() {
-                unsafe {
-                    CloseHandle(self.process_handle_dup);
-                }
-            }
-        }
-
-        fn check_process(&self, wait: Duration) -> ProcessCheck {
-            if self.process_handle_dup.is_null() {
-                return ProcessCheck::Ended(None);
-            }
-            unsafe {
-                match WaitForSingleObject(self.process_handle_dup, wait.as_millis() as u32) {
-                    WAIT_OBJECT_0 => {
-                        let mut raw_code: u32 = 0;
-                        let known = GetExitCodeProcess(self.process_handle_dup, &mut raw_code);
-                        ProcessCheck::Ended((known != 0).then_some(raw_code as i32))
-                    }
-                    WAIT_TIMEOUT => ProcessCheck::Running,
-                    _ => ProcessCheck::Ended(None),
                 }
             }
         }
@@ -1217,9 +1213,9 @@ mod platform {
 
             let mut dup_proc: *mut c_void = null_mut();
             const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
-            unsafe {
+            let duplicated = unsafe {
                 let cur = GetCurrentProcess();
-                let _ = DuplicateHandle(
+                DuplicateHandle(
                     cur,
                     pi.h_process,
                     cur,
@@ -1227,22 +1223,32 @@ mod platform {
                     0,
                     0,
                     DUPLICATE_SAME_ACCESS,
-                );
+                )
+            };
+            let backend = Self {
+                hpc,
+                input_write: pty_in_write,
+                job_handle,
+                process_handle: pi.h_process,
+                thread_handle: pi.h_thread,
+                closed: false,
+            };
+            if duplicated == 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(pty_out_read);
+                }
+                return Err(TerminalError::Io(err));
             }
 
             Ok(SpawnedPlatformPty {
                 pid: pi.dw_process_id,
-                backend: Self {
-                    hpc,
-                    input_write: pty_in_write,
-                    job_handle,
-                    process_handle: pi.h_process,
-                    thread_handle: pi.h_thread,
-                    closed: false,
-                },
+                backend,
                 reader: PlatformPtyReader {
                     output_read: pty_out_read,
-                    process_handle_dup: dup_proc,
+                },
+                shell: PlatformShell {
+                    process_handle: dup_proc,
                 },
             })
         }
@@ -1296,15 +1302,21 @@ mod platform {
             Ok(())
         }
 
-        pub(super) fn close_and_terminate(&mut self) {
+        /// Says whether the shell has ended.
+        pub(super) fn terminate(&mut self) -> bool {
+            const LONGEST_WAIT_MS: u32 = 3_000;
             if self.closed {
-                return;
+                return true;
             }
             self.closed = true;
 
             if !self.job_handle.is_null() {
                 win_job::terminate_and_close(self.job_handle);
                 self.job_handle = null_mut();
+            } else if !self.process_handle.is_null() {
+                unsafe {
+                    TerminateProcess(self.process_handle, 1);
+                }
             }
             if !self.input_write.is_null() {
                 unsafe {
@@ -1324,42 +1336,45 @@ mod platform {
                 }
                 self.thread_handle = null_mut();
             }
-            if !self.process_handle.is_null() {
-                unsafe {
-                    CloseHandle(self.process_handle);
-                }
-                self.process_handle = null_mut();
+            if self.process_handle.is_null() {
+                return true;
             }
+            let waited = unsafe { WaitForSingleObject(self.process_handle, LONGEST_WAIT_MS) };
+            unsafe {
+                CloseHandle(self.process_handle);
+            }
+            self.process_handle = null_mut();
+            waited == WAIT_OBJECT_0
         }
+
+        pub(super) fn release(&mut self) {}
     }
 
     impl Drop for PlatformPtyBackend {
         fn drop(&mut self) {
-            self.close_and_terminate();
+            self.terminate();
         }
     }
 }
 
 // ============================================================================
-// Unix POSIX PTY Backend (/dev/ptmx + setsid/TIOCSCTTY + killpg)
+// Unix POSIX PTY Backend (/dev/ptmx + setsid/TIOCSCTTY)
 // ============================================================================
 #[cfg(unix)]
 mod platform {
-    use std::ffi::{CStr, OsStr};
+    use std::collections::BTreeSet;
+    use std::ffi::{CStr, OsStr, c_char};
     use std::fs::File;
-    use std::io::{self, Read, Write};
+    use std::io::{self, PipeReader, PipeWriter, Read, Write};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Child, Command};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::sync::Mutex;
 
-    use super::{
-        PTY_READ_CHUNK_BYTES, ProcessCheck, SharedPtyState, SpawnedPlatformPty, follow_process,
-    };
+    use super::{PTY_READ_CHUNK_BYTES, SharedPtyState, SpawnedPlatformPty};
     use crate::TerminalError;
 
     #[cfg(target_os = "macos")]
@@ -1388,28 +1403,74 @@ mod platform {
     unsafe extern "C" {
         fn grantpt(fd: i32) -> i32;
         fn unlockpt(fd: i32) -> i32;
-        fn ptsname(fd: i32) -> *const core::ffi::c_char;
+        fn ptsname_r(fd: i32, name: *mut c_char, length: usize) -> i32;
         fn setsid() -> i32;
         fn ioctl(fd: i32, request: u64, ...) -> i32;
         fn kill(pid: i32, sig: i32) -> i32;
+        fn getsid(pid: i32) -> i32;
+        fn getpgid(pid: i32) -> i32;
+        fn waitid(id_type: i32, id: u32, info: *mut SigInfo, options: i32) -> i32;
+        fn poll(fds: *mut PollFd, count: PollCount, timeout: i32) -> i32;
+        #[cfg(target_os = "macos")]
+        fn proc_listallpids(buffer: *mut core::ffi::c_void, size: i32) -> i32;
     }
+
+    #[cfg(target_os = "macos")]
+    type PollCount = u32;
+    #[cfg(not(target_os = "macos"))]
+    type PollCount = core::ffi::c_ulong;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    /// `siginfo_t`. Larger and more strictly aligned than any of the supported systems needs.
+    #[repr(C, align(16))]
+    struct SigInfo([i32; 32]);
+
+    const SI_CODE: usize = 2;
+    #[cfg(all(not(target_os = "macos"), target_pointer_width = "64"))]
+    const SI_STATUS: usize = 6;
+    #[cfg(not(all(not(target_os = "macos"), target_pointer_width = "64")))]
+    const SI_STATUS: usize = 5;
 
     pub(super) struct PlatformPtyBackend {
         master_write: Option<File>,
-        child: Arc<Mutex<Option<Child>>>,
-        pgid: i32,
-        closed: bool,
+        stop_reader: Option<PipeWriter>,
+        /// Collected only when the session is closed: until then its number, which is also the
+        /// number of the terminal's session, cannot be given to another process.
+        child: Option<Child>,
     }
 
     pub(super) struct PlatformPtyReader {
         master_read: File,
-        child: Arc<Mutex<Option<Child>>>,
+        stop: PipeReader,
     }
 
     impl PlatformPtyReader {
-        pub(super) fn run_read_loop(mut self, state: Arc<Mutex<SharedPtyState>>) {
+        /// Reads until every program has let go of the terminal or the session is closed.
+        pub(super) fn run_read_loop(mut self, state: &Mutex<SharedPtyState>) {
+            const POLLIN: i16 = 1;
             let mut buf = [0u8; PTY_READ_CHUNK_BYTES];
             loop {
+                let mut fds =
+                    [self.stop.as_raw_fd(), self.master_read.as_raw_fd()].map(|fd| PollFd {
+                        fd,
+                        events: POLLIN,
+                        revents: 0,
+                    });
+                if unsafe { poll(fds.as_mut_ptr(), fds.len() as PollCount, -1) } < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if fds[0].revents != 0 {
+                    break;
+                }
                 match self.master_read.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
@@ -1421,29 +1482,77 @@ mod platform {
                     Err(_) => break,
                 }
             }
-            follow_process(&state, |wait| self.check_process(wait));
         }
+    }
 
-        fn check_process(&self, wait: Duration) -> ProcessCheck {
-            {
-                let Ok(mut guard) = self.child.lock() else {
-                    return ProcessCheck::Ended(None);
-                };
-                let Some(child) = guard.as_mut() else {
-                    return ProcessCheck::Ended(None);
-                };
-                let ended = match child.try_wait() {
-                    Ok(None) => None,
-                    Ok(Some(status)) => Some(status.code()),
-                    Err(_) => Some(None),
-                };
-                if let Some(exit_code) = ended {
-                    *guard = None;
-                    return ProcessCheck::Ended(exit_code);
+    pub(super) struct PlatformShell {
+        pid: u32,
+    }
+
+    impl PlatformShell {
+        /// Leaves the ended process for the backend to collect.
+        pub(super) fn wait(self) -> Option<i32> {
+            const P_PID: i32 = 1;
+            const WEXITED: i32 = 4;
+            #[cfg(target_os = "macos")]
+            const WNOWAIT: i32 = 0x20;
+            #[cfg(not(target_os = "macos"))]
+            const WNOWAIT: i32 = 0x0100_0000;
+            const CLD_EXITED: i32 = 1;
+
+            let mut info = SigInfo([0; 32]);
+            while unsafe { waitid(P_PID, self.pid, &mut info, WEXITED | WNOWAIT) } != 0 {
+                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return None;
                 }
             }
-            std::thread::sleep(wait);
-            ProcessCheck::Running
+            (info.0[SI_CODE] == CLD_EXITED).then_some(info.0[SI_STATUS] & 0xff)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn all_pids() -> Vec<i32> {
+        let room = unsafe { proc_listallpids(core::ptr::null_mut(), 0) }.max(0) as usize + 256;
+        let mut pids = vec![0i32; room];
+        let size = (room * size_of::<i32>()) as i32;
+        let found = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), size) };
+        pids.truncate(found.max(0) as usize);
+        pids
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn all_pids() -> Vec<i32> {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+
+    /// Kills everything that still runs in the terminal's session. A shell gives each background
+    /// job a process group of its own.
+    fn kill_session(session: i32) {
+        const SIGKILL: i32 = 9;
+        let mut killed = BTreeSet::from([session]);
+        unsafe {
+            kill(-session, SIGKILL);
+        }
+        loop {
+            let left: BTreeSet<i32> = all_pids()
+                .into_iter()
+                .filter(|pid| *pid > 0 && unsafe { getsid(*pid) } == session)
+                .map(|pid| unsafe { getpgid(pid) })
+                .filter(|group| *group > 0 && !killed.contains(group))
+                .collect();
+            if left.is_empty() {
+                return;
+            }
+            for group in left {
+                unsafe {
+                    kill(-group, SIGKILL);
+                }
+                killed.insert(group);
+            }
         }
     }
 
@@ -1467,11 +1576,11 @@ mod platform {
             if unsafe { grantpt(master_fd) } != 0 || unsafe { unlockpt(master_fd) } != 0 {
                 return Err(TerminalError::Io(io::Error::last_os_error()));
             }
-            let slave_name = unsafe { ptsname(master_fd) };
-            if slave_name.is_null() {
+            let mut slave_name = [0 as c_char; 128];
+            if unsafe { ptsname_r(master_fd, slave_name.as_mut_ptr(), slave_name.len()) } != 0 {
                 return Err(TerminalError::Io(io::Error::last_os_error()));
             }
-            let slave_name = unsafe { CStr::from_ptr(slave_name) };
+            let slave_name = unsafe { CStr::from_ptr(slave_name.as_ptr()) };
             let slave = open_terminal(OsStr::from_bytes(slave_name.to_bytes()))?;
 
             let ws = Winsize {
@@ -1505,25 +1614,22 @@ mod platform {
             }
 
             let master_read = master.try_clone()?;
+            let (stop, stop_reader) = io::pipe()?;
             let child = cmd.spawn().map_err(|source| TerminalError::Spawn {
                 program: shell.to_owned(),
                 source,
             })?;
             let pid = child.id();
-            let shared_child = Arc::new(Mutex::new(Some(child)));
 
             Ok(SpawnedPlatformPty {
                 pid,
                 backend: Self {
                     master_write: Some(master),
-                    child: Arc::clone(&shared_child),
-                    pgid: i32::try_from(pid).unwrap_or(0),
-                    closed: false,
+                    stop_reader: Some(stop_reader),
+                    child: Some(child),
                 },
-                reader: PlatformPtyReader {
-                    master_read,
-                    child: shared_child,
-                },
+                reader: PlatformPtyReader { master_read, stop },
+                shell: PlatformShell { pid },
             })
         }
 
@@ -1552,35 +1658,35 @@ mod platform {
             Ok(())
         }
 
-        pub(super) fn close_and_terminate(&mut self) {
-            if self.closed {
-                return;
-            }
-            self.closed = true;
-            const SIGKILL: i32 = 9;
-            if self.pgid > 0 {
-                unsafe {
-                    kill(-self.pgid, SIGKILL);
-                }
-            }
-            if let Ok(mut guard) = self.child.lock()
-                && let Some(mut child) = guard.take()
+        /// Says whether the shell has ended or is about to.
+        pub(super) fn terminate(&mut self) -> bool {
+            if let Some(child) = &self.child
+                && let Ok(session) = i32::try_from(child.id())
             {
+                kill_session(session);
+            }
+            self.stop_reader = None;
+            self.master_write = None;
+            true
+        }
+
+        pub(super) fn release(&mut self) {
+            if let Some(mut child) = self.child.take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            self.master_write = None;
         }
     }
 
     impl Drop for PlatformPtyBackend {
         fn drop(&mut self) {
-            self.close_and_terminate();
+            self.terminate();
+            self.release();
         }
     }
 }
 
-use platform::{PlatformPtyBackend, PlatformPtyReader};
+use platform::{PlatformPtyBackend, PlatformPtyReader, PlatformShell};
 
 #[cfg(test)]
 mod tests {
@@ -1606,7 +1712,8 @@ mod tests {
             osc7: Osc7Tracker::default(),
             next_seq: 0,
             subscribers: vec![tx],
-            exit_watchers: None,
+            output_open: true,
+            shell_running: true,
         };
 
         let sample = "你好世界🚀UTF8";
@@ -1618,7 +1725,7 @@ mod tests {
         state.push_output(&raw[14..]);
 
         let mut combined = String::new();
-        while let Ok(chunk) = rx.try_recv() {
+        while let Ok(PtyEvent::Output(chunk)) = rx.try_recv() {
             combined.push_str(&chunk.text);
         }
         assert_eq!(combined, sample);
@@ -1644,7 +1751,8 @@ mod tests {
             osc7: Osc7Tracker::default(),
             next_seq: 0,
             subscribers: Vec::new(),
-            exit_watchers: None,
+            output_open: true,
+            shell_running: true,
         };
 
         // 1. BEL terminator split across chunks with percent-encoded space.

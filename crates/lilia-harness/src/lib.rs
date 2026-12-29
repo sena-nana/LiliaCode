@@ -191,7 +191,7 @@ pub use lilia_plugin_terminal::{
     isolation_support,
 };
 pub use lilia_plugin_terminal::{
-    DEFAULT_PTY_SCROLLBACK_BYTES, PtyOutputChunk, PtyOutputSubscription, PtySessionInfo,
+    DEFAULT_PTY_SCROLLBACK_BYTES, PtyEvent, PtyOutputChunk, PtyOutputSubscription, PtySessionInfo,
     PtySessionManager, ShellPreset, TerminalCancelToken, TerminalError, TerminalExecOutput,
     TerminalExecutionTracker, TerminalStreamChunk, TerminalStreamKind, TerminalStreamListener,
     list_available_shells,
